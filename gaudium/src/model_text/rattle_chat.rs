@@ -37,7 +37,7 @@ impl SameBits for SegsAnswer {
 }
 
 /// Iteratively flattens `root` into `tape`, returning its root node index.
-// TODO(rusty-bends-overhaul): iterative flattening matches recursive JSON tree order without stack growth.
+// TODO(proof #1217): iterative flattening matches recursive JSON tree order without stack growth.
 pub(crate) fn push_json(tape: &mut TapeBuilder, root: &JsonValue) -> usize {
     #[derive(Clone, Copy)]
     enum Frame<'a> {

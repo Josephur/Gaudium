@@ -1,8 +1,8 @@
 //! Host readiness and pre-open Gaudi 2 preflight diagnostics.
 //!
-//! All admission, warning, and severity decisions live in `gaudium/verified/host_preflight.bend`
-//! and are called through `crate::verified::hp_*`. This Rust shell performs only procfs/sysfs/dev
-//! I/O, text parsing, and operator-facing formatting (`AGENTS.md` §3a).
+//! All admission, warning, and severity decisions live in `gaudium/decisions/src/host_preflight.rs`
+//! and are called through `crate::decisions::hp_*`. This module performs only procfs/sysfs/dev
+//! I/O, text parsing, and operator-facing formatting.
 
 use std::collections::BTreeSet;
 use std::ffi::{c_char, c_int, CString};
@@ -12,7 +12,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::synapse::comm_layer;
-use crate::verified::{
+use crate::decisions::{
     hp_accel_admit, hp_accel_blocks, hp_accel_warns, hp_iommu_check, hp_iommu_warns, hp_overall,
     hp_overall_blocks, hp_overall_passes, hp_pcs_check, hp_pcs_warns, hp_uverbs_check,
     hp_uverbs_needs_attention, HpAccelVerdict, HpIommuDomain, HpIommuVerdict, HpOverall,
@@ -174,7 +174,7 @@ pub struct PreflightReport {
 }
 
 /// Informational host OS tuning telemetry reported by `gaudium --doctor` (decides nothing;
-/// stays in Rust per `AGENTS.md` §3a).
+/// stays here).
 #[derive(Debug, Clone, Default)]
 pub struct HostTuningSnapshot {
     pub swappiness: Option<String>,
@@ -247,7 +247,7 @@ pub fn run_doctor() -> (PreflightReport, HostTuningSnapshot) {
     (report, tuning)
 }
 
-/// Runs host preflight against injectable `proc`/`sys`/`dev` roots using the verified core.
+/// Runs host preflight against injectable `proc`/`sys`/`dev` roots using the decision crate.
 pub fn run_preflight(paths: &PreflightPaths, opts: PreflightOptions) -> PreflightReport {
     let kernel_release = read_kernel_release(&paths.proc_root);
     let kernel_version = kernel_release.as_deref().and_then(parse_kernel_release);

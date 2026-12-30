@@ -386,7 +386,7 @@ impl<'a> Cabac<'a> {
     }
 
     /// Reads a transform block (clause 7.3.8.11) into `out`. Returns whether it has no transform.
-    // TODO(rusty-bends-overhaul): every place that goes into `out` is inside the block, and none comes twice.
+    // TODO(proof #1217): every place that goes into `out` is inside the block, and none comes twice.
     pub fn residual(&mut self, r: &Rules, out: &mut Levels) -> Read<bool> {
         let chroma = usize::from(r.chroma);
         let skip = r.may_skip && !r.bypass && self.c.bit(NO_TRANSFORM + chroma);

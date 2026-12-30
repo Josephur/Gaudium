@@ -4,14 +4,14 @@ use super::*;
 
 /// The decode programs a running reply uses at every step: one token, and a draft of two or three
 /// tokens with its check.
-// TODO(rusty-bends-overhaul): a tier before `Incremental` never frees a program for which this holds.
+// TODO(proof #1217): a tier before `Incremental` never frees a program for which this holds.
 pub(super) fn hot(key: &DecodeProgramKey) -> bool {
     key.expert_class == ExpertClass::Writing && matches!(key.sub_rows, 1 | 3 | 4)
 }
 
 /// Prompts of many lengths run in tiles of these widths, a load with two resident widths in both.
 /// Any other width below the widest is the rest of one prompt length.
-// TODO(rusty-bends-overhaul): every tile width a load can be given is shared, beside a wider one too.
+// TODO(proof #1217): every tile width a load can be given is shared, beside a wider one too.
 fn shared_width(rows: u32) -> bool {
     SUPPORTED_PREFILL_TILE_ROWS.contains(&rows) || is_canonical_wide_prefill_rows(rows)
 }
@@ -25,7 +25,7 @@ const PREPARED_LENGTH: u32 = 32_768;
 /// Prompt tiles and their experts go first, by age, or all tiles before any expert with
 /// `prompt_before_wide`. A long prompt builds them again once, a lost writing program stalls the
 /// reply that needs it next.
-// TODO(rusty-bends-overhaul): only idle, unpinned and unspared entries leave, exactly once each. A
+// TODO(proof #1217): only idle, unpinned and unspared entries leave, exactly once each. A
 // hot decode or draft program leaves only when no other entry is left that may go. A program that masks
 // leaves by age only when no idle one for complete tiles alone is left: that one is never built again.
 #[allow(clippy::too_many_arguments)]
@@ -55,7 +55,7 @@ pub(super) fn idle<S, W, P, D, M>(
     if matches!(mode, ReclaimMode::Tails(_) | ReclaimMode::TailsAll) {
         let widest = prompt.iter().map(|(k, _)| k.sub_rows).chain(wide.iter().map(|(k, _)| k.sub_rows)).max();
         let running: Vec<_> = prompt.iter().filter(|(k, _)| prompt.is_pinned(k)).map(|(k, _)| k.sub_rows).collect();
-        // TODO(rusty-bends-overhaul): neither a shared width nor the width of a running tile is a tail.
+        // TODO(proof #1217): neither a shared width nor the width of a running tile is a tail.
         let stays = |rows: u32| Some(rows) == widest || shared_width(rows) || running.contains(&rows);
         let keep_wide: Vec<_> = wide.iter().map(|(k, _)| *k).filter(|k| stays(k.sub_rows)).collect();
         let keep_prompt: Vec<_> = prompt.iter().map(|(k, _)| *k)

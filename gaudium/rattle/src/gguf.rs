@@ -102,7 +102,7 @@ impl Room {
 }
 
 /// `types`: what a tensor may be, by its number. The keys read so far come with the error.
-// TODO(rusty-bends-overhaul): no more of the two buffers is read than the library filled.
+// TODO(proof #1217): no more of the two buffers is read than the library filled.
 pub fn head<'a>(b: &[u8], types: &[Type], room: &'a mut Room) -> Result<Head<'a>, (Wrong, &'a [Kv])> {
     /// Of `ALIGNMENT`, the one error that is about a key it has read: every key is written then.
     const ALIGNMENT: u8 = 15;

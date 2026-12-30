@@ -27,7 +27,7 @@ impl MmeCores {
         self.indirect_v2 && self.usable()
     }
 
-    // TODO(rusty-bends-overhaul): Bind both verified sessions to the image before the first write.
+    // TODO(proof #1217): Bind both verified sessions to the image before the first write.
     pub(super) fn check_boot_pair(c0: &MmeCoreLink, c2: &MmeCoreLink, expected: u32) -> Result<(), String> {
         if [c0.caps, c2.caps] != [expected; 2] {
             return Err(format!(
@@ -39,7 +39,7 @@ impl MmeCores {
         Self::check_v2_pair(c0, c2, expected & g2cf_proto::mme_indirect::CAP_COMPACT_BUCKETS != 0)
     }
 
-    // TODO(rusty-bends-overhaul): Both live controls must belong to this session before mode 3.
+    // TODO(proof #1217): Both live controls must belong to this session before mode 3.
     pub(super) fn check_v2_pair(c0: &MmeCoreLink, c2: &MmeCoreLink, compact: bool) -> Result<(), String> {
         let pair = [c0.v2_identity()?, c2.v2_identity()?];
         let result = if compact {

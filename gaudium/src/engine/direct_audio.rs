@@ -44,7 +44,7 @@ impl AudioInput {
 
     /// The input rows of a clip. Its last row is zero behind its last frame, as the encoder reads the
     /// frames behind a clip.
-    // TODO(rusty-bends-overhaul): a clip is `tokens` whole rows, and its frames end in the last one.
+    // TODO(proof #1217): a clip is `tokens` whole rows, and its frames end in the last one.
     pub(super) fn clip(&self, c: ClipFeatures) -> Result<Clip, String> {
         let row = self.dims.row_values() as usize;
         let whole = c.tokens.checked_mul(row).ok_or("an audio clip past the address space")?;
@@ -62,7 +62,7 @@ impl AudioInput {
     }
 
     /// The values of a clip of `tokens` rows, which come off `left`.
-    // TODO(rusty-bends-overhaul): a clip's rows and the sum over a request are inside the plan and
+    // TODO(proof #1217): a clip's rows and the sum over a request are inside the plan and
     // the context before their values are read.
     fn size(&self, tokens: u64, left: &mut u64) -> Result<usize, String> {
         if tokens == 0 || tokens > self.budget.clip_tokens || tokens > *left {

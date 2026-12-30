@@ -30,7 +30,7 @@ use crate::{
     model_spec::{ModelFamily, ModelSpec},
     nic::insight::InsightTap,
     steer::Steering,
-    verified::{KvDtype, VisDevice},
+    decisions::{KvDtype, VisDevice},
     vision::{kept::KeptImages, preprocess::PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::sampling::dev_params;
@@ -69,7 +69,7 @@ use crate::engine::direct_refusal;
 pub(super) fn add_drafter(mem_report: &mut crate::engine::mem_report::MemReport, layout: &super::layout::ModelLayout) {
     if layout.draft_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatWeights,
+            crate::decisions::HbmCat::CatWeights,
             "draft-weights",
             match layout.draft.fp8 {
                 true => "DFlash2 drafter weights (fp8 o_proj / mlp / lm_head), KV and scratch",
@@ -91,7 +91,7 @@ fn layout_report(
 ) -> crate::engine::mem_report::MemReport {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
-        crate::verified::HbmCat::CatWeights,
+        crate::decisions::HbmCat::CatWeights,
         "target-weights",
         if layout.fp8.is_some() {
             "fp8 dense projections, bf16 embeddings / lm_head / norms"
@@ -103,13 +103,13 @@ fn layout_report(
         layout.weight_bytes,
     );
     mem_report.add(
-        crate::verified::HbmCat::CatKv,
+        crate::decisions::HbmCat::CatKv,
         "kv-target",
         if layout.values8 { "kv caches (bf16 keys, fp8 values)" } else { "kv caches (bf16)" },
         layout.kv_bytes,
     );
     mem_report.add(
-        crate::verified::HbmCat::CatScratch,
+        crate::decisions::HbmCat::CatScratch,
         "direct-scratch",
         "activations",
         layout.scratch_bytes + layout.block_bytes + layout.prefill_bytes,
@@ -117,7 +117,7 @@ fn layout_report(
     add_drafter(&mut mem_report, layout);
     if layout.steer_weight_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatWeights,
+            crate::decisions::HbmCat::CatWeights,
             "steer-direction",
             "activation steering direction vector (--steer)",
             layout.steer_weight_bytes,
@@ -125,7 +125,7 @@ fn layout_report(
     }
     if layout.steer_scratch_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatScratch,
+            crate::decisions::HbmCat::CatScratch,
             "steer-workspace",
             "activation steering dose cell and residual buffers (--steer)",
             layout.steer_scratch_bytes,
@@ -135,7 +135,7 @@ fn layout_report(
     let accounted = mem_report.total_bytes() - tap_bytes;
     if prefix_slots > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             PREFIX_PART,
             "sliding-window caches at kept prompt positions",
             prompt::slots_bytes(layout, prefix_slots),
@@ -143,7 +143,7 @@ fn layout_report(
     }
     if let Some(p) = park {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             PARK_PART,
             "prompts parked beside the held one (--prefix-park-gb)",
             p.bytes(),
@@ -151,7 +151,7 @@ fn layout_report(
     }
     if layout.total_bytes > accounted {
         mem_report.add(
-            crate::verified::HbmCat::CatOther,
+            crate::decisions::HbmCat::CatOther,
             "layout",
             "alignment pad",
             layout.total_bytes - accounted,
@@ -162,7 +162,7 @@ fn layout_report(
     }
     let padding = layout.total_bytes.next_multiple_of(4096) - layout.total_bytes;
     mem_report.add(
-        crate::verified::HbmCat::CatOther,
+        crate::decisions::HbmCat::CatOther,
         "session",
         "data reserve, commands, H6 and page padding",
         SESSION_BYTES + padding,
@@ -174,8 +174,8 @@ fn layout_report(
 pub(super) fn add_taps(report: &mut crate::engine::mem_report::MemReport, planes: u64, workspace: u64) {
     let (kept, own) = ("layer outputs and one query block kept for the taps", "reader workspace");
     for (cat, name, what, bytes) in [
-        (crate::verified::HbmCat::CatScratch, "tap-planes", kept, planes),
-        (crate::verified::HbmCat::CatOther, "nic-taps", own, workspace),
+        (crate::decisions::HbmCat::CatScratch, "tap-planes", kept, planes),
+        (crate::decisions::HbmCat::CatOther, "nic-taps", own, workspace),
     ] {
         if bytes > 0 {
             report.add(cat, name, what, bytes);
@@ -185,8 +185,8 @@ pub(super) fn add_taps(report: &mut crate::engine::mem_report::MemReport, planes
 
 /// Adds the encoder on the card to a plan: its weights and its scratch.
 pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [weights, scratch]: [u64; 2]) {
-    report.add(crate::verified::HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", weights);
-    report.add(crate::verified::HbmCat::CatScratch, "vision-scratch", "vision encoder activations", scratch);
+    report.add(crate::decisions::HbmCat::CatWeights, "vision-weights", "bf16 vision tower and adapter", weights);
+    report.add(crate::decisions::HbmCat::CatScratch, "vision-scratch", "vision encoder activations", scratch);
 }
 
 /// Itemised HBM plan for the resident BF16 layout, built without a device so the
@@ -194,7 +194,7 @@ pub(super) fn add_vision(report: &mut crate::engine::mem_report::MemReport, [wei
 /// opens the card. The child publishes the identical report
 /// from its resident layout at load. `draft`: with the DFlash2 assistant drafter
 /// (a DFusion seed adds no HBM: the block verifier's scratch is in every layout).
-// TODO(rusty-bends-overhaul): prove plan totals equal the resident layout totals.
+// TODO(proof #1217): prove plan totals equal the resident layout totals.
 #[cfg(test)]
 pub(crate) fn plan_report_for(
     draft: Drafter,
@@ -477,7 +477,7 @@ enum AutoProbeNext {
     ReplayLiveOverride(f32),
 }
 
-// TODO(rusty-bends-overhaul): whenever Phase-1 `Mode::Auto` armed and cut short (`armed &&
+// TODO(proof #1217): whenever Phase-1 `Mode::Auto` armed and cut short (`armed &&
 // mark.is_some()`), `resolve_auto_probe_next` returns a full-prompt replay (`ReplayArmed` or
 // `ReplayLiveOverride`) and NEVER `KeepRan*`, so a truncated probe pass can never enter decode.
 fn resolve_auto_probe_next(
@@ -517,7 +517,7 @@ fn resolve_auto_probe_next(
     AutoProbeNext::KeepRan
 }
 
-// TODO(rusty-bends-overhaul): neither `serve_k0` nor `serve_block` reads logits or starts decode
+// TODO(proof #1217): neither `serve_k0` nor `serve_block` reads logits or starts decode
 // from a prompt pass whose `rows < prompt_len`; a short pass is accepted only when cancelled.
 fn check_prefill_complete(rows: usize, prompt_len: usize, cancelled: bool) -> Reply<bool> {
     if rows < prompt_len {
@@ -720,7 +720,7 @@ pub(super) struct Engine {
 
 /// The block verifier `cfg.spec` asks for, and the assistant checkpoint
 /// directory when the device drafter is part of it.
-// TODO(rusty-bends-overhaul): a drafter or seed is admitted only with the single verified width, and
+// TODO(proof #1217): a drafter or seed is admitted only with the single verified width, and
 // a seed only on one lane.
 pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
     let Some(sc) = cfg.spec.as_ref() else {
@@ -749,7 +749,7 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
 
 /// The formats a load of `cfg` runs. Its admission, its memory plan and what it shows take them from
 /// here, and its worker is told them.
-// TODO(rusty-bends-overhaul): a load gets the values `--kv-cache` names or none at all; lanes without
+// TODO(proof #1217): a load gets the values `--kv-cache` names or none at all; lanes without
 // pages attend over BF16 values.
 pub(crate) fn formats_of(cfg: &EngineConfig) -> Reply<Formats> {
     formats_with(cfg, cfg.lanes > 1)
@@ -762,7 +762,7 @@ pub(super) fn batch_formats_of(cfg: &EngineConfig) -> Reply<Formats> {
 
 /// The weights a load of `cfg` runs: those asked for, else FP8 for an FP8 checkpoint, whose scales are
 /// measured in BF16. `None`: ones this engine does not have.
-// TODO(rusty-bends-overhaul): a format that was asked for is not replaced.
+// TODO(proof #1217): a format that was asked for is not replaced.
 fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
     let own = || crate::engine::model_spec(&cfg.model_dir).is_ok_and(|s| s.fp8_quantized) && !cfg.fp8_calibrate;
     match cfg.precision {
@@ -778,7 +778,7 @@ fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
 }
 
 /// `lanes`: how the lanes of a batch owner attend (`None`: the owner of one lane, which has pages).
-// TODO(rusty-bends-overhaul): the formats come back as they were named, or not at all.
+// TODO(proof #1217): the formats come back as they were named, or not at all.
 fn settled(formats: Formats, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
     let paged = !matches!(lanes, Some(super::batch::LaneAttn::Single));
     if formats.values8 && !(formats.fp8() && paged) {
@@ -808,7 +808,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
         );
     }
     steer_plan_of(cfg)?;
-    // TODO(rusty-bends-overhaul): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
+    // TODO(proof #1217): FP8 dense weights run on 1 lane or batched lanes; LBF16 runs on
     // 1 lane only, never with FP8 calibration or FP8 activation scales.
     let wmode = weight_mode(cfg).ok_or(
         "--precision hybrid-moe-fp8 is for mixture-of-experts models; Direct Muse Glimmer takes bf16, fp8 or lbf16",
@@ -827,7 +827,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     let fp8 = wmode.is_fp8();
     Calibration::of(cfg, fp8)?;
     let (mode, draft_dir) = mode_of(cfg)?;
-    // TODO(rusty-bends-overhaul): a Muse Glimmer load without a DFlash2 drafter never silently
+    // TODO(proof #1217): a Muse Glimmer load without a DFlash2 drafter never silently
     // discards `--draft-fp8` or starts first-load calibration with an unused drafter precision.
     if !mode.has_drafter() && cfg.step.draft_fp8.is_some() {
         return Err("a drafter precision needs a drafter".into());
@@ -950,7 +950,7 @@ impl Vision {
 /// Encode a request's images and map their rows onto the prompt's pad-token runs
 /// (image/video placeholders in prompt order, one run per tower input). With them, what the
 /// encoder did (`None`: the request has no images).
-// TODO(rusty-bends-overhaul): prove run lengths equal each input's token count.
+// TODO(proof #1217): prove run lengths equal each input's token count.
 fn encode_request_images(
     vision: Option<&Vision>,
     session: &mut DagSession,
@@ -1377,7 +1377,7 @@ fn owner_loop(
     // (an encoder on the host is loaded by then and no longer in what the host has left)
     let coded = crate::engine::model_spec(&load.model_dir)?.fp8_quantized;
     crate::engine::direct_load::host::check(&super::runtime::host_steps(load.fp8.as_ref(), coded, load.drafter, load_threads()), [])?;
-    // TODO(rusty-bends-overhaul): every header and configuration this load reads is parsed ahead of the grant.
+    // TODO(proof #1217): every header and configuration this load reads is parsed ahead of the grant.
     let drafter = load.draft_dir.as_deref().filter(|_| load.mode.has_drafter());
     let files = WeightFiles::open(&load.model_dir, drafter)?;
     let draft_scale = drafter.map(super::spec::read_draft_logit_scale).transpose();
@@ -1702,7 +1702,7 @@ fn note_close(close: Result<(), impl std::fmt::Display>, teardown: &Teardown) {
 
 /// A request fits when it has a prompt and the prompt plus its reply budget stay within the
 /// configured context.
-// TODO(rusty-bends-overhaul): admit iff 0 < prompt and prompt + max_new <= context, with no
+// TODO(proof #1217): admit iff 0 < prompt and prompt + max_new <= context, with no
 // overflow; context is the configured --max-ctx, not the rounded-up K/V allocation.
 fn fits_context(prompt: usize, max_new: usize, context: u32) -> bool {
     prompt > 0 && prompt.checked_add(max_new).is_some_and(|n| n <= context as usize)
@@ -1804,7 +1804,7 @@ pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn 
 
 /// Load with the DFlash2 drafter (assistant checkpoint directory) enabled.
 /// `cfg.spec` is unset or names the same directory with `SpecMethod::DFlash2`.
-// TODO(rusty-bends-overhaul): spec acceptance must stay token-identical to K=0.
+// TODO(proof #1217): spec acceptance must stay token-identical to K=0.
 pub fn load_spec(
     cfg: &EngineConfig,
     h6: &Path,
@@ -1816,7 +1816,7 @@ pub fn load_spec(
 
 /// `cfg` of a load with the DFlash2 drafter of the assistant checkpoint in `draft_dir`: its `spec` is
 /// unset, or names the same directory with `SpecMethod::DFlash2`.
-// TODO(rusty-bends-overhaul): a drafter directory named beside the configuration is the one the load runs, or it is refused.
+// TODO(proof #1217): a drafter directory named beside the configuration is the one the load runs, or it is refused.
 pub(crate) fn with_assistant(cfg: &EngineConfig, draft_dir: &Path) -> Reply<EngineConfig> {
     if !draft_dir.is_dir() {
         return Err(format!(
@@ -1983,7 +1983,7 @@ enum Pumped {
 /// Serve one request's events on the thread that issued it, until the owner
 /// reports its end. Tokens and DFusion calls arrive in one ordered stream, so
 /// `generated` always holds exactly the tokens a call refers to.
-// TODO(rusty-bends-overhaul): every DFusion call sees all and only the tokens the
+// TODO(proof #1217): every DFusion call sees all and only the tokens the
 // verifier committed before it; a failed call cancels the request and fails it.
 fn pump(
     events: &Receiver<Reply<Event>>,
@@ -2165,7 +2165,7 @@ impl Engine {
         host: &mut dyn Host,
     ) -> Reply<GenReport> {
         let images = std::mem::take(&mut self.pending_images);
-        // TODO(rusty-bends-overhaul): every prompt and forced token indexes inside the
+        // TODO(proof #1217): every prompt and forced token indexes inside the
         // embedding table before it reaches the card.
         if prompt.is_empty() || prompt.iter().any(|&t| !fusion::token_ok(t)) {
             return Err(

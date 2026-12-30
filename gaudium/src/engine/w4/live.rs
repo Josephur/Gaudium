@@ -34,7 +34,7 @@ pub struct LiveExpertScan {
 /// Scans one expert's raw checkpoint MXFP4 `(w1_codes, w1_scales, w2_codes, w2_scales)`
 /// (`w1: [d_exp, d_lat]`, `w2: [d_lat, d_exp]`) and identifies all mathematically exact live
 /// hidden channels `live_j` and per-32-block prefix counts `blk_off`.
-// TODO(rusty-bends-overhaul): blk_off.len() == d_exp / 32 + 1, blk_off[0] == 0,
+// TODO(proof #1217): blk_off.len() == d_exp / 32 + 1, blk_off[0] == 0,
 // blk_off[d_exp/32] == live_j.len(), blk_off is monotonic with step <= 32, and any dropped channel
 // j has all w1[j,:] or all w2[:,j] nibbles in {0, 8} while all scales of the expert are < 253.
 pub fn scan_mxfp4_live_expert(
@@ -206,7 +206,7 @@ pub const fn v2_w2_chunks_shift(d_exp: u32) -> u32 {
 
 /// Precomputes a 16-byte magnitude bitmask (`[u64; 2]`) per 32-element MXFP4 block for
 /// `NibbleOrder::Interleaved`, setting `0x07` for even live lanes and `0x70` for odd live lanes.
-// TODO(rusty-bends-overhaul): `interleaved_blk_has_nz(&row[b*16..b*16+16], masks[b])` is true iff
+// TODO(proof #1217): `interleaved_blk_has_nz(&row[b*16..b*16+16], masks[b])` is true iff
 // some `oj in blk_cols[b]` has `(extract_mxfp4_nibble(row, oj, Interleaved) & 7) != 0`.
 #[inline]
 pub(super) fn build_interleaved_blk_masks(blk_cols: &[Vec<usize>]) -> Vec<[u64; 2]> {
@@ -245,7 +245,7 @@ pub(super) const INTERLEAVED_FULL_NZ_MASK: [u64; 2] = [0x7777_7777_7777_7777; 2]
 ///   avoiding `e_base = 0` which encodes `BF16 +0.0` and silently zeroes the row). Every scale
 ///   `s <= max_s <= 5` then has `d = s - 1 in [-1, +4]`, keeping every unpacked FP8-143 weight
 ///   strictly normal with zero overflow and exact `e4m3_to_f32(fp8) * 2^-126 == mxfp4_value_f32(c, s)`.
-// TODO(rusty-bends-overhaul): for every row_has_nz == true and max_s in 0..=254,
+// TODO(proof #1217): for every row_has_nz == true and max_s in 0..=254,
 // v2_row_base_exp(true, max_s) lies in 1..=249 (nonzero normal BF16 multiplier), equals max_s - 5
 // for max_s >= 6, and yields d = s - e_base in -5..=5 whenever s <= max_s && max_s - s <= 10.
 #[inline]
@@ -355,7 +355,7 @@ pub(super) fn compute_v2_l_live4_and_ovf_count(
 /// Packs one expert's compacted live `w1` rows (`live_j`) into tiled HBM buffers:
 /// `dst_codes: [256, d_lat / 2, tiles_live]` and `dst_scales: [256, d_lat / 32, tiles_live]`.
 /// Tail rows `[live_j.len() .. tiles_live * 256)` are zero-padded (`code = 0`, `scale = 127`).
-// TODO(rusty-bends-overhaul): every live row lc < live_j.len() packs bit-identically to
+// TODO(proof #1217): every live row lc < live_j.len() packs bit-identically to
 // mxfp4_tiled_code_pos/scale_pos and every padding row decodes to +0.0 BF16.
 pub fn pack_mxfp4_live_w1_into(
     src_codes: &[u8],
@@ -419,7 +419,7 @@ pub fn pack_mxfp4_live_w1_into(
 /// (`rows tt*256..(tt+1)*256`) into `[256, pairs_live]` (`U8`), using the exact 128-byte-half
 /// `SW_UNPCK_4_TO_8` nibble layout read by `mxfp4_deq_w2_live_gaudi2.o`.
 /// Also packs the expert's original unmodified `w2` scales `[256, d_exp / 32]` for tile `tt`.
-// TODO(rusty-bends-overhaul): every live column lc < live_j.len() packs into pair lc>>1 half
+// TODO(proof #1217): every live column lc < live_j.len() packs into pair lc>>1 half
 // (lc&1)*128 with lo=row 2r, hi=row 2r+1; trailing odd half (when live_j.len() is odd) is zero.
 pub fn pack_mxfp4_live_w2_tile_into(
     src_codes: &[u8],
@@ -469,7 +469,7 @@ pub fn pack_mxfp4_live_w2_tile_into(
 /// Computes the per-layer compacted hidden ceiling `d_exp_live` from the maximum per-expert live
 /// channel count `max_n_live`: rounds up to a positive multiple of 256 (and to an even number of
 /// 256-row tiles when `> 4,096` so `p_w1 = 2` divides evenly), capped at `d_exp_orig`.
-// TODO(rusty-bends-overhaul): d_exp_live >= max_n_live, d_exp_live % 256 == 0,
+// TODO(proof #1217): d_exp_live >= max_n_live, d_exp_live % 256 == 0,
 // d_exp_live <= d_exp_orig, and if d_exp_live > 4096 then (d_exp_live / 256) % 2 == 0.
 pub const fn round_d_exp_live(max_n_live: u32, d_exp_orig: u32) -> u32 {
     let mut tiles = if max_n_live == 0 { 1 } else { max_n_live.div_ceil(256) };

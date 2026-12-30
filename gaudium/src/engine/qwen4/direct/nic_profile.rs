@@ -42,7 +42,7 @@ pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {
 /// Refuses the firmware several lanes would open the card with, if their open would refuse it. The
 /// environment only names a staged profile: `check` reads it. The other two were checked when they
 /// were chosen.
-// TODO(rusty-bends-overhaul): no staged profile passes unless `check` read and accepted it.
+// TODO(proof #1217): no staged profile passes unless `check` read and accepted it.
 fn check_lanes(firmware: Firmware, check: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     match firmware {
         Firmware::Staged(root) => check(&root).map_err(|e| {

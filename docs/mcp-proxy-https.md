@@ -14,8 +14,8 @@ For these, the Gaudium server offers a proxy: the page sends the request to its 
 HTTPS listener that lets the Web UI be opened over `https://`.
 
 Sources: `gaudium/src/server/proxy.rs`, `gaudium/src/server/conn.rs`, `gaudium/base/src/tls.rs`;
-the decisions are in `gaudium/verified/mcp_proxy.bend`, `gaudium/verified/server_names.bend` and
-`gaudium/verified/tls_listener.bend`.
+the decisions are in `gaudium/decisions/src/mcp_proxy.rs`, `gaudium/decisions/src/server_names.rs` and
+`gaudium/decisions/src/tls_listener.rs`.
 
 ## Turning it on
 
@@ -154,8 +154,8 @@ not browsers (no `Origin`, no `Sec-Fetch-Site`) are not either.
   a server's tool list. Usage sums every round; `gaudium_tool_loop` gives the rounds and calls.
 - The decisions (admission, where a call goes, whether a round's calls run, whether each call
   runs and whether another round follows, the output limit over the rounds, and the bounds) are
-  in `gaudium/verified/server_tools.bend`, how a generation ended (a call the parser closed never
-  counts as the call limit) in `gaudium/verified/tool_calls.bend`; the loop is
+  in `gaudium/decisions/src/server_tools.rs`, how a generation ended (a call the parser closed never
+  counts as the call limit) in `gaudium/decisions/src/tool_calls.rs`; the loop is
   `gaudium/src/server/tool_loop.rs`, the client `gaudium/src/server/mcp_client.rs`.
 
 ## Threat model and guards
@@ -270,7 +270,7 @@ loopback client too, so the traffic it forwards is answered over plain HTTP in t
 `strict` behind such a forwarder unless the forwarder ends TLS itself. `strict` closes that too; `allow` is
 for tools on other machines that cannot speak HTTPS, and leaves their traffic readable on the
 network. Without HTTPS (no options, or no TLS library) plain HTTP is answered in every mode. The
-rule is `ls_plain_act` in `gaudium/verified/tls_listener.bend`.
+rule is `ls_plain_act` in `gaudium/decisions/src/tls_listener.rs`.
 
 A client sent to HTTPS gets `308 Permanent Redirect` to the same host, port and target with
 scheme `https`, and the connection is closed. 308 keeps the method and the body, so a POST is

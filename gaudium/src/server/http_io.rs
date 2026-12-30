@@ -216,7 +216,7 @@ pub(super) fn write_json(stream: &mut Conn, status: u16, json: &str) {
 /// What `GET /health` says. A server that loads, or loads again behind a failed request, is well: only
 /// one whose card stays closed until it starts again is not, and one whose worker has failed. Answered without a key,
 /// so it says nothing of the fault itself. One that stops, since when, says what it waits for.
-// TODO(rusty-bends-overhaul): a server is unwell exactly while it stops, its card is closed for good or its worker has failed.
+// TODO(proof #1217): a server is unwell exactly while it stops, its card is closed for good or its worker has failed.
 pub(super) fn health(closed_for_good: bool, worker_failed: bool, stopping: Option<(Instant, fault_exit::Waits)>) -> (u16, String) {
     let unwell = |status, reason, message: &str, more: String| {
         (503, format!(r#"{{"status":"{status}","reason":"{reason}"{more},"error":{{"message":"{message}","type":"server_error","code":503}}}}"#))
@@ -324,7 +324,7 @@ pub(super) fn credential<'a>(cfg: &'a ServerConfig, req: &HttpRequest) -> Option
 /// Whether `presented` equals the configured key `expected`, in time that depends only on the
 /// length of `expected`: every byte of the key is compared whatever the first mismatch, so the
 /// response time does not tell a client how much of a guess was right.
-// TODO(rusty-bends-overhaul): key_matches(a, b) == (a == b) for every a and b, and its work depends only on b.len().
+// TODO(proof #1217): key_matches(a, b) == (a == b) for every a and b, and its work depends only on b.len().
 pub(super) fn key_matches(presented: &str, expected: &str) -> bool {
     let (p, e) = (presented.as_bytes(), expected.as_bytes());
     let mut diff = u8::from(p.len() != e.len());

@@ -45,13 +45,13 @@ const PICTURE: u8 = 5;
 const FAILED: u8 = 6;
 
 /// Whether the processor decodes this format; HEVC only when the server was told to.
-// TODO(rusty-bends-overhaul): no decoder process gets HEVC without `--vdec-cpu-hevc`.
+// TODO(proof #1217): no decoder process gets HEVC without `--vdec-cpu-hevc`.
 pub(crate) fn decodes(codec: MediaCodec, hevc: bool) -> bool {
     codec == MediaCodec::H264 || codec == MediaCodec::Hevc && hevc
 }
 
 /// What one process may use, from the largest picture it can get.
-// TODO(rusty-bends-overhaul): the memory of all processes of a video is at most `WORKERS` times this.
+// TODO(proof #1217): the memory of all processes of a video is at most `WORKERS` times this.
 fn memory((width, height): (u32, u32)) -> u64 {
     let pixels = u64::from(width.next_multiple_of(16)) * u64::from(height.next_multiple_of(16));
     // (two bytes a sample, and the vectors of a macroblock)
@@ -86,7 +86,7 @@ struct Decoder {
 }
 
 impl Drop for Decoder {
-    // TODO(rusty-bends-overhaul): no decoder process outlives the request that started it.
+    // TODO(proof #1217): no decoder process outlives the request that started it.
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         gaudium_both::panic_guard::ended(self.child.id());
@@ -160,7 +160,7 @@ impl Decoder {
     }
 
     /// Waits for the answer to a packet.
-    // TODO(rusty-bends-overhaul): no more memory is taken for an answer than the largest picture needs.
+    // TODO(proof #1217): no more memory is taken for an answer than the largest picture needs.
     fn answer(&mut self, until: Instant, gone: &dyn Fn() -> bool) -> Result<Option<RgbImage>, String> {
         match self.byte(until, gone)? {
             NOTHING => Ok(None),
@@ -217,7 +217,7 @@ impl Pictures for Decoder {
 const ALL: u64 = 3 << 30;
 
 /// How many processes a video gets, when each may use `one` byte of the `free` ones.
-// TODO(rusty-bends-overhaul): the processes of a video use at most `ALL` and half of what is free, or
+// TODO(proof #1217): the processes of a video use at most `ALL` and half of what is free, or
 // there is one, which fits in what is free.
 fn processes(one: u64, free: u64, threads: usize) -> Result<usize, String> {
     if one > free {
@@ -315,7 +315,7 @@ pub mod trial;
 mod tests {
     use super::*;
 
-    // TODO(rusty-bends-overhaul): see `decodes`.
+    // TODO(proof #1217): see `decodes`.
     #[test]
     fn hevc_is_for_the_processor_only_when_asked_for() {
         assert!(!crate::VdecConfig::default().cpu_hevc);
@@ -325,7 +325,7 @@ mod tests {
         }
     }
 
-    // TODO(rusty-bends-overhaul): see `processes`.
+    // TODO(proof #1217): see `processes`.
     #[test]
     fn a_video_gets_as_many_processes_as_there_is_room_for() {
         const GIB: u64 = 1 << 30;

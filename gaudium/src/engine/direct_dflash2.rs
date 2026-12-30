@@ -130,7 +130,7 @@ macro_rules! ops {
 /// The launch of a node of kernel `guid` with the parameter words `params` and operands of `dims`
 /// (inputs, then outputs, fastest axis first), or `None` where the kernel is not one of the
 /// drafter's or was not written for these shapes.
-// TODO(rusty-bends-overhaul): the object, scalar words and index space are those the glue gives the
+// TODO(proof #1217): the object, scalar words and index space are those the glue gives the
 // node, and the kernel touches no element outside operands of these shapes.
 pub(crate) fn launch(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Launch> {
     const B: Operand = Input(Bf16);

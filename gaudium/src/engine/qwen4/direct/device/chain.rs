@@ -10,7 +10,7 @@ use g2cf_exec::{
     tpc::{Authenticated, KERNEL_BYTES},
 };
 
-// TODO(rusty-bends-overhaul): Never arm a TPC dependency unless the complete group is live.
+// TODO(proof #1217): Never arm a TPC dependency unless the complete group is live.
 fn tpc_signals(ctx: &Context) -> Result<u32> {
     let tpc = ctx.lookup(ctx.api.scal_get_cluster_handle_by_name, c"compute_tpc")?;
     let mut cluster = ClusterInfo::default();
@@ -59,7 +59,7 @@ fn run_all(dev: &mut Device, signals: [u32; 2], batch: &[MmeTpcMme]) -> Result<[
     Ok([start.elapsed(), time].map(|t| t.as_secs_f64() * 1e6))
 }
 
-// TODO(rusty-bends-overhaul): A stage drains its last ordered credit before any consumer is issued.
+// TODO(proof #1217): A stage drains its last ordered credit before any consumer is issued.
 fn run_stages(dev: &mut Device, batch: &[Page]) -> Result<[f64; 2]> {
     use g2cf_exec::packets::Group;
     if batch.len() != STAGE_PAGES as usize
@@ -91,7 +91,7 @@ fn run_stages(dev: &mut Device, batch: &[Page]) -> Result<[f64; 2]> {
     Ok([start.elapsed(), time].map(|t| t.as_secs_f64() * 1e6))
 }
 
-// TODO(rusty-bends-overhaul): All data and executable bindings remain disjoint and live through the last drain.
+// TODO(proof #1217): All data and executable bindings remain disjoint and live through the last drain.
 pub(in super::super) fn run(
     reference: &Reference<'_>,
     kernel: &Authenticated<'_>,

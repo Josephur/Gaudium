@@ -46,7 +46,7 @@ use crate::synapse::graph::{GraphBuilder, TensorId};
 use crate::synapse::ops::u32_params;
 
 pub use crate::engine::graph_shared::step_bucket;
-use crate::verified::{
+use crate::decisions::{
     align_up, ik_bias_off, ik_bias_width, ik_gate_off, ik_heads_width, ik_kx_width, ik_qx_width,
     ik_rel_off, ik_tile_last_row,
 };
@@ -107,7 +107,7 @@ pub fn dump_dir_from_env() -> Option<std::path::PathBuf> {
 
 /// Whether `spec`'s MoE dimensions fit the Inkling 2 routed expert kernels and fit in u64 pools.
 pub fn inkling2_routed_ok(spec: &ModelSpec) -> bool {
-    if !crate::verified::ikr_dims_valid(
+    if !crate::decisions::ikr_dims_valid(
         spec.hidden,
         spec.moe_intermediate,
         spec.n_experts,
@@ -117,8 +117,8 @@ pub fn inkling2_routed_ok(spec: &ModelSpec) -> bool {
     ) {
         return false;
     }
-    let gu_tiles = crate::verified::ikr_gu_tiles(spec.moe_intermediate);
-    let dn_tiles = crate::verified::ikr_dn_tiles(spec.hidden);
+    let gu_tiles = crate::decisions::ikr_gu_tiles(spec.moe_intermediate);
+    let dn_tiles = crate::decisions::ikr_dn_tiles(spec.hidden);
     [packer::IkExpertFmt::W4, packer::IkExpertFmt::W8]
         .into_iter()
         .all(|fmt| {
@@ -144,7 +144,7 @@ pub const IK_CHUNK: u64 = 4096;
 const IK_DENSE_PREFILL_MIN_ROWS: u64 = 32;
 
 /// A prefill tile of `t` rows runs its routed experts in the dense form.
-// TODO(rusty-bends-overhaul): dense prefill iff routed && t >= IK_DENSE_PREFILL_MIN_ROWS; plans size both forms' scratch
+// TODO(proof #1217): dense prefill iff routed && t >= IK_DENSE_PREFILL_MIN_ROWS; plans size both forms' scratch
 fn ik_dense_prefill(routed: bool, t: u64) -> bool {
     routed && t >= IK_DENSE_PREFILL_MIN_ROWS
 }
@@ -198,7 +198,7 @@ pub struct IkDims {
     pub logit_softcap: f32,
     /// The message gates' second projection accumulates in f32 (as the reference does).
     pub fg_f32: bool,
-    /// Routed expert execution (`verified::ikr_use_routed`) and per-layer weight format.
+    /// Routed expert execution (`decisions::ikr_use_routed`) and per-layer weight format.
     pub routed: bool,
     pub layer_fmt: Vec<packer::IkExpertFmt>,
     /// Every graph runs the experts as one routed pass over expanded banks (the Direct backend),
@@ -312,7 +312,7 @@ impl IkDims {
     }
 
     /// Whether a prompt tile of `t` rows that reads `nch` chunks computes its global attention in halves.
-    // TODO(rusty-bends-overhaul): a tile in halves has an even number of rows.
+    // TODO(proof #1217): a tile in halves has an even number of rows.
     pub(crate) fn halved(&self, t: u64, nch: u64) -> bool {
         t > 1 && t % 2 == 0 && t.saturating_mul(nch) > self.attend && !self.pages(t, nch)
     }
@@ -345,7 +345,7 @@ impl IkDims {
 
     /// Channels of one block of a gate's f32 rows `[f | g]`, and the blocks: the widest the matrix
     /// engine's fast walk takes on the Direct backend, all in one elsewhere.
-    // TODO(rusty-bends-overhaul): cols * blocks == 2 * hid and cols is a multiple of 128.
+    // TODO(proof #1217): cols * blocks == 2 * hid and cols is a multiple of 128.
     pub(crate) fn gate_blocks(&self) -> (u64, u64) {
         let n = 2 * self.hid;
         let cols = (1..=8).rev().map(|c| 512 * c).find(|&c| self.pieced && n % c == 0).unwrap_or(n);
@@ -367,8 +367,8 @@ impl IkDims {
 
     pub fn with_kv_fp8(mut self, kv_fp8: bool, max_ctx: u64) -> Result<Self, String> {
         self.kv_fp8 = kv_fp8;
-        self.ring = crate::verified::ikf_kv_ring_min(self.ring, kv_fp8);
-        if !crate::verified::ikf_kv_shape_ok(
+        self.ring = crate::decisions::ikf_kv_ring_min(self.ring, kv_fp8);
+        if !crate::decisions::ikf_kv_shape_ok(
             self.head_dim,
             self.ring,
             self.chunk,
@@ -761,7 +761,7 @@ fn append_ik_attention(
 /// values of all rows are stored before the first, and both use the same bytes for their scores and
 /// probabilities, which are then half as large. A row sees the keys up to its own position alone, so the
 /// halves have the values of the whole.
-// TODO(rusty-bends-overhaul): every row is in one half, at the position cursors[0] + its row, and no half
+// TODO(proof #1217): every row is in one half, at the position cursors[0] + its row, and no half
 // reads a score or probability of the other.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention_halved(
@@ -1177,8 +1177,8 @@ fn append_ik_app(
         let u8t = SynDataType::Uint8;
         let f16t = SynDataType::Fp16;
         let is_w8 = matches!(fmt, packer::IkExpertFmt::W8);
-        let gu_tiles = crate::verified::ikr_gu_tiles(d.ef);
-        let dn_tiles = crate::verified::ikr_dn_tiles(hid);
+        let gu_tiles = crate::decisions::ikr_gu_tiles(d.ef);
+        let dn_tiles = crate::decisions::ikr_dn_tiles(hid);
         let gu_ext = packer::routed_layer_extents(fmt, hid, gu_tiles, d.ne)?;
         let dn_ext = packer::routed_layer_extents(fmt, d.ef, dn_tiles, d.ne)?;
         let rids = gb.add_persistent_tensor(format!("{a}rids"), i32t, &[d.ek, t]);
@@ -1191,7 +1191,7 @@ fn append_ik_app(
             &u32_params(&[d.ek as u32, f32_bits(d.route_scale)]),
         );
         let plan_len = align_up(
-            crate::verified::ikr_plan_len(d.ek, t)
+            crate::decisions::ikr_plan_len(d.ek, t)
                 .ok_or_else(|| "ikr_plan_len overflow".to_string())?,
             64,
         );
@@ -1206,7 +1206,7 @@ fn append_ik_app(
         let xq = gb.add_persistent_tensor(
             format!("{a}exq"),
             i8t,
-            &[256, crate::verified::ik_f8_row_scales(hid), t],
+            &[256, crate::decisions::ik_f8_row_scales(hid), t],
         );
         let xs = gb.add_persistent_tensor(format!("{a}exs"), f32t, &[64, gu_ext.nblk, t]);
         gb.add_node(
@@ -1285,7 +1285,7 @@ fn append_ik_app(
         );
         mo
     } else {
-        let wide = crate::verified::ikh_stack(d.ef, d.ne)
+        let wide = crate::decisions::ikh_stack(d.ef, d.ne)
             .ok_or_else(|| format!("dense expert width {} * {} overflows u64", d.ne, d.ef))?;
         let wd2 = gb.add_persistent_tensor(format!("{a}wd2"), f32t, &[d.ne / 2, 2, t]);
         gb.add_node(
@@ -1408,9 +1408,9 @@ fn append_ik_dense_experts(
     let (bf, f32t) = (SynDataType::Bf16, SynDataType::Float);
     let is_w8 = matches!(fmt, packer::IkExpertFmt::W8);
     let codes_t = if is_w8 { SynDataType::Int8 } else { SynDataType::Uint8 };
-    let gu_ext = packer::routed_layer_extents(fmt, hid, crate::verified::ikr_gu_tiles(d.ef), d.ne)?;
-    let dn_ext = packer::routed_layer_extents(fmt, d.ef, crate::verified::ikr_dn_tiles(hid), d.ne)?;
-    let wide = crate::verified::ikh_stack(d.ef, d.ne)
+    let gu_ext = packer::routed_layer_extents(fmt, hid, crate::decisions::ikr_gu_tiles(d.ef), d.ne)?;
+    let dn_ext = packer::routed_layer_extents(fmt, d.ef, crate::decisions::ikr_dn_tiles(hid), d.ne)?;
+    let wide = crate::decisions::ikh_stack(d.ef, d.ne)
         .ok_or_else(|| format!("dense expert width {} * {} overflows u64", d.ne, d.ef))?;
     let wd2 = gb.add_persistent_tensor(format!("{a}wd2"), f32t, &[d.ne / 2, 2, t]);
     gb.add_node(
@@ -1848,7 +1848,7 @@ const PF_DUMMIES: usize = 8;
 /// Every token the head can emit must have an embedding row: an emitted (or forced) token is fed
 /// back to the gather of `vocab_in` rows, so a model whose output vocabulary is wider is refused
 /// at load (#157).
-// TODO(rusty-bends-overhaul): Ok iff 0 < vocab_out <= vocab_in.
+// TODO(proof #1217): Ok iff 0 < vocab_out <= vocab_in.
 fn ik_vocab_ok(vocab_in: u64, vocab_out: u64) -> Result<(), String> {
     if vocab_out == 0 || vocab_out > vocab_in {
         return Err(format!(
@@ -2082,7 +2082,7 @@ pub(super) mod tests {
 
     #[test]
     fn an_automatic_load_takes_the_routed_experts_where_they_fit() {
-        use crate::verified::{ikr_decide_moe, IkMoeDecision, IkMoeForm};
+        use crate::decisions::{ikr_decide_moe, IkMoeDecision, IkMoeForm};
         assert_eq!(
             ikr_decide_moe(true, IkMoeForm::IkMoeAuto, true),
             IkMoeDecision::IkDecRouted
@@ -2131,7 +2131,7 @@ pub(super) mod tests {
 
     #[test]
     fn plan_sizing_goes_through_the_verified_core() {
-        use crate::verified::{ikh_buf_bytes, ikh_buf_unit, ikh_bytes_add, ikh_plan_add, ikh_stack};
+        use crate::decisions::{ikh_buf_bytes, ikh_buf_unit, ikh_bytes_add, ikh_plan_add, ikh_stack};
         // today's arena unit and rounding (the laws only bound them)
         assert_eq!(ikh_buf_unit(), 256);
         assert_eq!(ikh_buf_bytes(0), Some(256));
@@ -2155,7 +2155,7 @@ pub(super) mod tests {
 
     #[test]
     fn routed_extent_overflow_is_refused_without_panicking() {
-        use crate::verified::{ikr_decide_moe, IkMoeDecision, IkMoeForm};
+        use crate::decisions::{ikr_decide_moe, IkMoeDecision, IkMoeForm};
 
         let mut huge = mini();
         huge.hidden = 1 << 26;
@@ -2251,7 +2251,7 @@ pub(super) mod tests {
 
     #[test]
     fn ikl_lanes_ok_enforces_serial_debug_and_drafter_kind() {
-        use crate::verified::{
+        use crate::decisions::{
             ikl_drafter_lane_safe, ikl_lanes_admit, ikl_lanes_ok, ikl_single_stream_only,
             DraftKind, LaneDrafter,
         };
@@ -2263,7 +2263,7 @@ pub(super) mod tests {
         assert!(!ikl_lanes_ok(true, true, true, true));
         assert!(!ikl_lanes_ok(true, false, true, false));
 
-        // Verified concrete admission predicates in Bend (`ikl_lanes_admit` / `ikl_single_stream_only`).
+        // The admission rules of the decision crate (`ikl_lanes_admit` / `ikl_single_stream_only`).
         assert!(ikl_lanes_admit(
             true,
             false,

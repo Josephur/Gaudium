@@ -38,7 +38,7 @@ use crate::safetensors::SafetensorsStore;
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
-use crate::verified::{ds_ctx_rows, ds_ring_pick};
+use crate::decisions::{ds_ctx_rows, ds_ring_pick};
 
 #[path = "packer_dflash2.rs"]
 pub(crate) mod packer_dflash2;
@@ -125,13 +125,13 @@ impl DFlash2Cfg {
     /// Ids a step hands to the next one: the block's, then the lookup rows.
     #[cfg(test)]
     pub fn step_ids(&self) -> u64 {
-        crate::verified::ds_step_ids(self.block, self.lookup.rows)
+        crate::decisions::ds_step_ids(self.block, self.lookup.rows)
     }
 
     /// Whether the checkpoint in `dir` is a drafter of this kind, readable or not. A DSpine
     /// checkpoint has a `dflash_config` too: the block convolutions and the candidate selector
     /// are this drafter's own.
-    // TODO(rusty-bends-overhaul): no checkpoint is taken for both a DSpine and a DFlash2 drafter.
+    // TODO(proof #1217): no checkpoint is taken for both a DSpine and a DFlash2 drafter.
     pub fn names_itself(dir: &Path) -> bool {
         crate::gguf::dflash2::is_dflash_gguf(dir)
             || std::fs::read_to_string(dir.join("config.json"))
@@ -432,7 +432,7 @@ fn conv_coef(
 /// The rows of a draft block at which the convolution's block kernel restarts its second tap, or
 /// `None` when the `t` rows are one block (`t <= block`), the plain kernel's case. The kernel's
 /// block is never 0 (it would never start a block again) and fits its u32 scalar.
-// TODO(rusty-bends-overhaul): conv_blocks(t, b) = Some(k) iff t > b, and then 1 <= k and k = b when 1 <= b <= u32::MAX
+// TODO(proof #1217): conv_blocks(t, b) = Some(k) iff t > b, and then 1 <= k and k = b when 1 <= b <= u32::MAX
 pub(in crate::engine) fn conv_blocks(t: u64, block: u64) -> Option<u32> {
     (t > block).then(|| u32::try_from(block.max(1)).unwrap_or(u32::MAX))
 }
@@ -1198,7 +1198,7 @@ pub(crate) fn checked_bf16_bytes(name: &str, shape: &[u64]) -> Result<u64, Strin
 /// Lazy tensors without direct mapped BF16 bytes (for example quantised or F32-to-BF16 GGUF views
 /// where `LazyRows::mapped_bytes` returns `None`) preserve lazy decode while still verifying
 /// dtype, shape, and a non-overflowing BF16 byte count.
-// TODO(rusty-bends-overhaul): every mapped BF16 drafter tensor admitted by header validation has
+// TODO(proof #1217): every mapped BF16 drafter tensor admitted by header validation has
 // exact dtype, shape, and checked `2 * prod(shape)` mapped bytes without reading payload pages.
 pub(crate) fn check_bf16_meta(
     store: &SafetensorsStore,
@@ -1421,7 +1421,7 @@ impl DFlash2 {
 
     /// Validates every BF16 checkpoint tensor header and mapped byte count required by this
     /// drafter without touching payload bytes (preserving lazy GGUF views).
-    // TODO(rusty-bends-overhaul): every tensor `DFlash2::pack` reads from the checkpoint store
+    // TODO(proof #1217): every tensor `DFlash2::pack` reads from the checkpoint store
     // is validated against its header and mapped byte count before calibration or card acquisition.
     pub(crate) fn check_headers(&self) -> Result<(), String> {
         let weights = self.weights()?;

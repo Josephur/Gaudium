@@ -68,7 +68,7 @@ impl Mask {
         self.view(Control::Wave as u64 + index as u64, 8)
     }
 
-    // TODO(rusty-bends-overhaul): only the wave containing valid-1 may leave pending rows.
+    // TODO(proof #1217): only the wave containing valid-1 may leave pending rows.
     // Its local chunk parity selects scratch, global chunk parity selects the live slot.
     pub(super) fn pack(
         self,
@@ -102,7 +102,7 @@ impl Mask {
     }
 }
 
-// TODO(rusty-bends-overhaul): each packed row range lies in disjoint, line-aligned tensors
+// TODO(proof #1217): each packed row range lies in disjoint, line-aligned tensors
 // with a common word stride and signed 32-bit offsets. Empty ranges never store.
 fn validate(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [words, src, dst] = *s else {
@@ -166,7 +166,7 @@ pub(super) fn commit(
 
 /// Stage every persistent sparse output at cursor zero. Commit the indexer before its
 /// scan, and K/V before the first gather. Scales follow exactly the same row interval.
-// TODO(rusty-bends-overhaul): each temporary holds one full physical tile in the live
+// TODO(proof #1217): each temporary holds one full physical tile in the live
 // format. The cache destination capacity is measured in rows of that same format.
 pub(in crate::engine::nemochonk::cards) fn stage_cache(
     sc: &mut crate::engine::nemochonk::cards::direct_stage::ScratchBump,

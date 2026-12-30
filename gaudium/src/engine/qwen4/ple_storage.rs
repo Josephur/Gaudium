@@ -8,7 +8,7 @@ pub(crate) const DIRECT_CACHE_RAM_ENV: &str = crate::engine::direct_host::BUDGET
 /// Host memory available for Direct Qwen4 PLE: the table comes first while keeping at least
 /// `hostmem::ROOM` (16 GiB) free for model loads and OS work, plus any prompt-cache budget
 /// (`prefix`, set by `direct_host::tell` via `GAUDIUM_DIRECT_CACHE_RAM`).
-// TODO(rusty-bends-overhaul): Direct PLE checks host and cgroup bounds, keeps hostmem::ROOM free, and honors the shared prompt-cache reservation.
+// TODO(proof #1217): Direct PLE checks host and cgroup bounds, keeps hostmem::ROOM free, and honors the shared prompt-cache reservation.
 pub(crate) fn direct_ram_available(memory: &HostMemory, prefix: Option<u64>) -> u64 {
     if !memory.limits_known() {
         return 0;

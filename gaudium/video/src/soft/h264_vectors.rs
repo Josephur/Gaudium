@@ -189,7 +189,7 @@ impl Direct {
 const MISSING: &str = "a picture that is needed for a later one is missing";
 
 /// The vectors of macroblock `at`, which is not intra.
-// TODO(rusty-bends-overhaul): every reference number that comes out names a picture of its list.
+// TODO(proof #1217): every reference number that comes out names a picture of its list.
 pub(super) fn derive(s: &Sources, motion: &[Motion], around: &Around, at: usize, mb: &Macroblock) -> Result<Motion, &'static str> {
     let mut m = Motion::NONE;
     let mut g = [0, 1].map(|l| Grid::new(motion, around, l));

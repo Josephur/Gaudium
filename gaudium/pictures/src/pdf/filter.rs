@@ -12,7 +12,7 @@
 
 use super::lex::{Dict, Obj};
 use super::{Budget, Fail};
-use gaudium_base::verified as v;
+use gaudium_base::decisions as v;
 
 /// Decodes `data` through the filters named in `dict`. The raw bytes are charged first; each
 /// stage may produce the bytes the budget still has room for, and its output is charged.

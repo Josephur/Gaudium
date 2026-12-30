@@ -25,7 +25,7 @@
 //! drains what it queued before it returns, on an error too ([`then_drained`]), and the ring
 //! drains both transfer streams once more when it is dropped, whenever that is.
 //!
-//! How a copy is packed is the verified core's (`verified/host_cache.bend`, section 17): the
+//! How a copy is packed is the decision crate's (`gaudium/decisions/src/host_cache.rs`): the
 //! bytes placed next (`xf_take`), when a buffer is handed over (`xf_buf_full`), which buffer
 //! follows (`xf_next_buf`), which bytes join the command before them (`xf_cmd_joins`), and
 //! how one buffer's host copy is cut among the threads (`xf_part_take`, `xf_part_full`). This

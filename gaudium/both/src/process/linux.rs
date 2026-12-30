@@ -37,7 +37,7 @@ struct SpawnPlan {
     _pad: i32,
 }
 
-// TODO(rusty-bends-overhaul): SpawnPlan size, alignment and field offsets match spawn_x86_64.S.
+// TODO(proof #1217): SpawnPlan size, alignment and field offsets match spawn_x86_64.S.
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
     assert!(size_of::<SpawnPlan>() == 112);
@@ -125,7 +125,7 @@ fn candidate_paths(
     Ok((candidates, true))
 }
 
-// TODO(rusty-bends-overhaul): every descriptor action and candidate path is validated before clone3,
+// TODO(proof #1217): every descriptor action and candidate path is validated before clone3,
 // every pidfd installed by clone3 is owned and closed on failure, and no failed child remains unreaped.
 pub(super) fn start(
     args: &[CString],
@@ -138,7 +138,7 @@ pub(super) fn start(
         return Err(bad_input());
     }
     // Validate every stdio and pass entry before creating any descriptor copies or child process.
-    // TODO(rusty-bends-overhaul): descriptor remapping is child-only and no source aliases a target.
+    // TODO(proof #1217): descriptor remapping is child-only and no source aliases a target.
     for &fd in stdio {
         if fd < -2 {
             return Err(bad_input());
@@ -153,7 +153,7 @@ pub(super) fn start(
     // Mark every original owned stdio source FD_CLOEXEC in the child unless
     // that descriptor slot is itself a redirected stdio target (0..3). Runs
     // before `pass` so an explicit `inherit_fd()` grant still survives exec.
-    // TODO(rusty-bends-overhaul): no ungranted owned stdio source survives exec at its original fd.
+    // TODO(proof #1217): no ungranted owned stdio source survives exec at its original fd.
     let mut cloexec = [-1i32; 3];
     for (i, &orig) in orig_stdio.iter().enumerate() {
         if orig >= 3 || ((0..3).contains(&orig) && orig_stdio[orig as usize] == -1) {
@@ -284,7 +284,7 @@ struct PollFd {
 pub(super) fn capture(mut pipes: [Option<io::PipeReader>; 2]) -> io::Result<[Vec<u8>; 2]> {
     use std::io::Read;
 
-    // TODO(rusty-bends-overhaul): each helper report is bounded independently.
+    // TODO(proof #1217): each helper report is bounded independently.
     const MAX_BYTES: usize = 16 * 1024 * 1024;
     let mut results = [Vec::new(), Vec::new()];
     let poll_fd = |pipe: &Option<io::PipeReader>| PollFd {
@@ -346,7 +346,7 @@ pub(super) fn exec_waiter(parent: i32, fd: i32, args: &[CString]) {
     const F_SETFD: i32 = 2;
     const FD_CLOEXEC: i32 = 1;
     let argv = pointers(args);
-    // TODO(rusty-bends-overhaul): the starter waits until the stop is armed and the exec closes the pipe.
+    // TODO(proof #1217): the starter waits until the stop is armed and the exec closes the pipe.
     // SAFETY: Linux scalar arguments. The explicit parent check covers
     // process death before prctl. The pipe keeps the initiating thread
     // alive through the handoff even if other threads outlive that one.

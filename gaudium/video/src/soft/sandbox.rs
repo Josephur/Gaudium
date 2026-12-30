@@ -73,7 +73,7 @@ const ALLOWED: [u32; 17] = [
 /// Allowed unless the memory shall hold program text.
 const MEMORY: [u32; 2] = [9, 10]; // mmap, mprotect
 
-// TODO(rusty-bends-overhaul): the filter ends in "allow" only for the calls named here.
+// TODO(proof #1217): the filter ends in "allow" only for the calls named here.
 fn filter() -> Vec<Step> {
     const LOAD: u16 = 0x20;
     const SAME: u16 = 0x15;

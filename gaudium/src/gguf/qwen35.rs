@@ -13,7 +13,7 @@
 //! - with more value heads than key heads, the value heads are stored tiled `(r, k)` instead of
 //!   grouped `(k, r)` in the V rows of `in_proj_qkv`, the rows of `in_proj_z` / `in_proj_a` /
 //!   `in_proj_b`, the V channels of conv1d, `A_log`, `dt_bias` and the columns of `out_proj`
-//!   (index map: [`crate::verified::gg_vhead_src`]);
+//!   (index map: [`crate::decisions::gg_vhead_src`]);
 //! - routed experts are stacked (`{H, F, E}`): one view per expert selects its rows.
 //!
 //!
@@ -22,7 +22,7 @@
 //!   the `qwen35.*` keys (the tokenizer, chat template and sampling defaults come from the
 //!   file's own metadata through `model_text`);
 //! - the MTP head: the file's own `nextn` block, or a file of MTP blocks only beside the model
-//!   (`mtp*.gguf`), found by the verified rule of `verified/qwen35_gguf.bend` ([`find_head`]);
+//!   (`mtp*.gguf`), found by the verified rule of `gaudium/decisions/src/qwen35_gguf.rs` ([`find_head`]);
 //! - the weight store the Qwen packers read ([`open_store`]): every tensor a lazy view, BF16
 //!   tensors without a transform read in place, the others decoded on read.
 
@@ -33,8 +33,8 @@ use super::adapter::{register, Registered, ViewSpec};
 use super::{err, GgmlType, Gguf, GgufError, TensorInfo};
 use crate::model_spec::checked_layers;
 use crate::safetensors::SafetensorsStore;
-use crate::verified as v;
-use crate::verified::{MmpPick, QgHead};
+use crate::decisions as v;
+use crate::decisions::{MmpPick, QgHead};
 
 const P: &str = "model.language_model.";
 
@@ -553,7 +553,7 @@ pub fn head_candidates(model: &Path) -> Vec<PathBuf> {
 /// Preference rank of an MTP file by the type of its fusion matrix (`mmp_rank`: BF16, F32, F16,
 /// then the others).
 fn head_rank(g: &Gguf, n_layers: u64) -> u64 {
-    use crate::verified::MmpPrecision as P;
+    use crate::decisions::MmpPrecision as P;
     let p = match g
         .tensor(&format!("blk.{n_layers}.nextn.eh_proj.weight"))
         .map(|t| t.ty)

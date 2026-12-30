@@ -52,7 +52,7 @@ impl<P> Overlay<P> {
     /// Puts the candidate's program for `key` on the card. With `paging`, while `build` is `short`
     /// of room the program used longest ago leaves through `release`. With nothing left to
     /// release, the error of `build` stands: the program fits no arena beside the load.
-    // TODO(rusty-bends-overhaul): a program leaves only through `release`, none is held twice,
+    // TODO(proof #1217): a program leaves only through `release`, none is held twice,
     // and a failed attempt changes nothing but which programs are on the card.
     pub(super) fn place<C, E>(
         &mut self,

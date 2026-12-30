@@ -63,7 +63,7 @@ const MAX_STATES: usize = 4096;
 
 /// As `regex::compile`: the 256 steps of each state, and whether the string may end there. An error is the number of
 /// the pattern (`usize::MAX`: all together) and what is wrong.
-// TODO(rusty-bends-overhaul): no more of the two buffers is read than the library has written.
+// TODO(proof #1217): no more of the two buffers is read than the library has written.
 pub fn regex(patterns: &[&str], min: u32, max: u32, avoid: &[&[u8]]) -> Result<(Vec<u32>, Vec<bool>), (usize, PatternWrong)> {
     let mut text = Vec::with_capacity(patterns.iter().map(|p| p.len()).chain(avoid.iter().map(|a| a.len())).sum());
     let mut span = |b: &[u8]| {

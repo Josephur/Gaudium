@@ -76,7 +76,7 @@ extern "C" {
 }
 
 /// Scans top-level JSON sections of `tekken.json`.
-// TODO(rusty-bends-overhaul): every present `Span` has `start + len <= text.len()` and falls on
+// TODO(proof #1217): every present `Span` has `start + len <= text.len()` and falls on
 // UTF-8 boundaries because quotes, colons, braces, brackets, and commas are ASCII.
 pub fn split_sections(text: &str) -> TekkenSections {
     let b = text.as_bytes();
@@ -95,7 +95,7 @@ pub fn split_sections(text: &str) -> TekkenSections {
 }
 
 /// Decodes a JSON-encoded base64 string (unescaping `\/` / `\x`) into raw bytes.
-// TODO(rusty-bends-overhaul): decoded byte length is at most `raw.len() / 4 * 3 + 3`.
+// TODO(proof #1217): decoded byte length is at most `raw.len() / 4 * 3 + 3`.
 pub fn decode_b64(raw: &str) -> Option<Vec<u8>> {
     let b = raw.as_bytes();
     let room = b.len() / 4 * 3 + 3;
@@ -110,7 +110,7 @@ pub fn decode_b64(raw: &str) -> Option<Vec<u8>> {
 
 /// Streams the `vocab` JSON array of `tekken.json` into decoded byte spans up to
 /// `inner_vocab_size` entries.
-// TODO(rusty-bends-overhaul): every returned entry satisfies `offset + len <= arena.len()` and
+// TODO(proof #1217): every returned entry satisfies `offset + len <= arena.len()` and
 // the first 256 entries are verified single bytes `0x00..=0xFF`.
 pub fn parse_vocab(
     vocab_slice: &str,

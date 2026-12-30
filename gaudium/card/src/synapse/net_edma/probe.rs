@@ -14,7 +14,7 @@ use crate::synapse::comm_layer;
 pub fn probe(gib: u64) -> Result<(), String> {
     use crate::synapse::device::HpuDevice;
     use crate::synapse::ffi::SynapseApi;
-    use crate::verified::HbmCat;
+    use crate::decisions::HbmCat;
     use std::sync::Arc;
     const MIB: u64 = 1 << 20;
     const KIB: u64 = 1 << 10;

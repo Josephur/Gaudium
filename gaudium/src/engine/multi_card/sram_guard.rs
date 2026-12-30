@@ -10,7 +10,7 @@
 pub const DEVICE_SRAM_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
 
 /// Named byte slice `[start, start + bytes)` within a device's on-die SRAM.
-// TODO(rusty-bends-overhaul): `bytes > 0`, `start + bytes <= DEVICE_SRAM_TOTAL_BYTES`, and
+// TODO(proof #1217): `bytes > 0`, `start + bytes <= DEVICE_SRAM_TOTAL_BYTES`, and
 // `overlaps(a, b)` is symmetric and exact for half-open intervals `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SramRange {
@@ -97,7 +97,7 @@ struct InFlightProgram {
 
 /// Per-card runtime submission guard ensuring no stage program is launched while an earlier
 /// in-flight program using an overlapping SRAM range is still executing on the device.
-// TODO(rusty-bends-overhaul): for every pair of active entries `(e1, e2)` in `in_flight`, every
+// TODO(proof #1217): for every pair of active entries `(e1, e2)` in `in_flight`, every
 // `r1 in e1.ranges` and `r2 in e2.ranges` satisfy `!r1.overlaps(r2)`.
 #[derive(Debug, Default)]
 pub struct SramFlightGuard {

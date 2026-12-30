@@ -5,7 +5,7 @@
 //! The store is bounded by a number of entries and a number of bytes (`--response-store`,
 //! `--response-store-mb`). Whether a new entry is taken, waits for the oldest entry to leave or
 //! is refused, and the account of what the store holds, are the verified decision
-//! (`verified/response_store.bend`: `rs_put`, `rs_add`, `rs_remove`); this file keeps the entries
+//! (`gaudium/decisions/src/response_store.rs`: `rs_put`, `rs_add`, `rs_remove`); this file keeps the entries
 //! themselves, oldest first, and measures each one's size. An entry holds its texts as
 //! serialised JSON (parsed again when it is read), so the size it is counted with is what it
 //! holds: its texts, its id as the store's index keeps it, and a fixed overhead per entry.
@@ -21,7 +21,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::json::{parse_json, JsonValue};
-use crate::verified::{rs_add, rs_admit, rs_empty, rs_keep, rs_put, rs_remove, RsAcct, RsPut};
+use crate::decisions::{rs_add, rs_admit, rs_empty, rs_keep, rs_put, rs_remove, RsAcct, RsPut};
 
 use super::responses::Head;
 

@@ -9,7 +9,7 @@ impl DraftPlan {
     /// reads arrives as N rows of K and leaves as K rows of N, so a folded
     /// product finds part `i` in rows `i * k..(i + 1) * k`. Each element
     /// keeps its bits. Every other weight passes through unchanged.
-    // TODO(rusty-bends-overhaul): The packed bytes are a permutation of the source's elements onto exactly the planned region.
+    // TODO(proof #1217): The packed bytes are a permutation of the source's elements onto exactly the planned region.
     pub fn pack<'a>(&self, name: &str, source: &'a [u8]) -> Result<Cow<'a, [u8]>> {
         let region = self
             .storage

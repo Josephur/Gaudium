@@ -52,7 +52,7 @@ pub(super) enum Part {
 
 impl Part {
     /// The parts of a tile that reads `nch` of a context's `all` pages, in their order.
-    // TODO(rusty-bends-overhaul): the groups cover the first nch pages, each page once, and none begins
+    // TODO(proof #1217): the groups cover the first nch pages, each page once, and none begins
     // behind them.
     pub(super) fn all(nch: u64) -> impl Iterator<Item = Self> {
         let groups = (0..nch).step_by(GROUP as usize).map(Self::Pages);
@@ -60,7 +60,7 @@ impl Part {
     }
 
     /// Its operations in the application `l`.
-    // TODO(rusty-bends-overhaul): Front, one of the groups, Merge and Back name every operation once.
+    // TODO(proof #1217): Front, one of the groups, Merge and Back name every operation once.
     pub(super) fn ops(self, l: &Lowered) -> Result<Range<usize>, String> {
         let [at, merge] = places(l)?;
         Ok(match self {
@@ -85,7 +85,7 @@ fn places(l: &Lowered) -> Result<[usize; 2], String> {
 
 /// The application `l` with a merge of its first `nch` pages alone: the pages are the last dim of what it
 /// reads, so the others lie behind.
-// TODO(rusty-bends-overhaul): the merge reads the first nch pages of the parts and the statistics, and
+// TODO(proof #1217): the merge reads the first nch pages of the parts and the statistics, and
 // nothing behind them.
 pub(super) fn merging(mut l: Lowered, nch: u64) -> Result<Lowered, String> {
     let [at, merge] = places(&l)?;
@@ -142,7 +142,7 @@ impl Paged {
     }
 
     /// The attention a graph's node asks for.
-    // TODO(rusty-bends-overhaul): the node's tensors hold what the units of its pages read and write, and
+    // TODO(proof #1217): the node's tensors hold what the units of its pages read and write, and
     // nothing else.
     pub(super) fn of(n: &NodeIoView<'_>, params: &[u32]) -> Result<Self, String> {
         let bad = |what: &str| format!("{}: {what}", n.name);
@@ -192,7 +192,7 @@ impl Paged {
     }
 
     /// Unit `i` of page `page` of the operation `op`: its three operations.
-    // TODO(rusty-bends-overhaul): the units of a page cover every row of every query head once, and a unit
+    // TODO(proof #1217): the units of a page cover every row of every query head once, and a unit
     // reads the queries, bias, keys and values of its own head, rows and page alone.
     fn unit(self, page: u64, i: u64, at: &[Span; 7], [scores, probs]: [Span; 2]) -> Result<[Piece; 3], String> {
         let e = |e: &dyn std::fmt::Display| format!("unit {i} of page {page}: {e}");
@@ -228,7 +228,7 @@ impl Paged {
 
     /// The pieces of the pages from `first` on, and what the SDK does not infer of their order: the units of
     /// a page after the other, their scores and probabilities in the places of `area` in turn.
-    // TODO(rusty-bends-overhaul): every unit of every page has its three operations once, and none writes a
+    // TODO(proof #1217): every unit of every page has its three operations once, and none writes a
     // place an unfinished one still reads.
     pub(super) fn group(self, op: &Op, spans: &[Span], first: u64, area: Span) -> Result<(Vec<Piece>, Vec<(usize, usize)>), String> {
         let views: Vec<Span> = op.inputs.iter().chain(&op.outputs).map(|v: &Operand| bind::view(spans, v)).collect::<Result<_, _>>()?;

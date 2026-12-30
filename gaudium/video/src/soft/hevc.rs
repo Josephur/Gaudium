@@ -46,7 +46,7 @@ struct Grid {
 }
 
 impl Grid {
-    // TODO(rusty-bends-overhaul): every block of the picture comes exactly once.
+    // TODO(proof #1217): every block of the picture comes exactly once.
     fn new(s: &Sps, tiles: &Tiles) -> Result<Self, String> {
         let (w, h) = s.ctbs();
         let (columns, rows) = tiles.sizes((w, h))?;
@@ -198,7 +198,7 @@ impl<'a, S: Sample> Canvas<'a, S> {
 
     /// Whether the luma sample at `to`, near the block at `from` in the current coding tree block, was
     /// drawn before it and may be used (clause 6.4.1).
-    // TODO(rusty-bends-overhaul): what this allows is inside the picture and already drawn.
+    // TODO(proof #1217): what this allows is inside the picture and already drawn.
     fn there(&self, from: [usize; 2], to: [i32; 2]) -> bool {
         let [Ok(x), Ok(y)] = to.map(usize::try_from) else { return false };
         if x >= self.width || y >= self.height {
@@ -870,7 +870,7 @@ impl<S: Sample> Engine<S> {
         Ok(g)
     }
 
-    // TODO(rusty-bends-overhaul): a picture that comes out has every coding tree block from exactly one slice.
+    // TODO(proof #1217): a picture that comes out has every coding tree block from exactly one slice.
     #[allow(clippy::too_many_arguments)]
     fn draw(&self, sets: &Sets, s: &Sps, p: &Pps, grid: &Grid, units: &[&[u8]], poc: i32, near: &[Vec<Named>; 2]) -> Result<Picture<S>, String> {
         let until = Instant::now() + LIMIT;
@@ -1019,7 +1019,7 @@ mod tests {
         Ok(Stream::new().decode(&packet, true, most, false)?.and_then(|c| c.frame).into_iter().collect())
     }
 
-    // TODO(rusty-bends-overhaul): a damaged picture is an error or a picture of the announced size.
+    // TODO(proof #1217): a damaged picture is an error or a picture of the announced size.
     #[test]
     fn a_changed_bit_costs_no_more_than_the_picture() {
         let good = &small()[..3];

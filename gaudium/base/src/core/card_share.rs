@@ -1,7 +1,7 @@
 //! The server as a member of the card queue (`docs/card-sharing.md`): its membership state and
 //! its idle rules.
 //!
-//! Every decision is the verified core's (`verified/card_share.bend`). [`CardMember`] holds the
+//! Every decision is the decision crate's (`gaudium/decisions/src/card_share.rs`). [`CardMember`] holds the
 //! state and changes it only through `cs_step`; each transition says what the shell must do
 //! (start or stop the waiter, open the device, give the lock back) through the verified
 //! `cs_joins_queue`, `cs_leaves_queue`, `cs_starts_open` and `cs_unlocks`; `cs_may_open` says
@@ -9,7 +9,7 @@
 //! say when the server queues, leaves the queue or gives an unused grant back; [`idle_releases`]
 //! is `cs_idle_action`.
 
-use crate::verified::{
+use crate::decisions::{
     cs_abandons_open, cs_device_free, cs_granted, cs_has_ticket, cs_has_turn, cs_holds_lock,
     cs_idle_action, cs_joins_queue, cs_leaves_queue, cs_lock_lost, cs_may_load, cs_may_open,
     cs_may_reopen, cs_may_unlock, cs_release_done, cs_starts_open, cs_step, cs_unlocks,
@@ -218,7 +218,7 @@ pub struct IdleFacts {
 
 /// The oldest waiting job has waited `--card-fair-max-wait`: no request starts until the card has
 /// gone back, which it does as soon as nothing runs, whatever the pause and the requests that wait.
-// TODO(rusty-bends-overhaul): max_wait_due only for a holder without hold, with a waiter, a max wait
+// TODO(proof #1217): max_wait_due only for a holder without hold, with a waiter, a max wait
 // set (> 0) and reached; then idle_releases is true iff nothing runs (active == 0) or a park is due.
 pub fn max_wait_due(st: CsState, f: &IdleFacts, l: &IdleLimits) -> bool {
     st == CsState::CsHeld && !f.hold && f.waiters > 0 && l.max_wait_s > 0 && f.waited_s >= l.max_wait_s

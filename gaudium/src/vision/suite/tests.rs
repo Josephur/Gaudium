@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::verified::{vs_method_opt_in, vs_row_verdict, vs_suite_ok, VsIdentity};
+use crate::decisions::{vs_method_opt_in, vs_row_verdict, vs_suite_ok, VsIdentity};
 
 use gaudium_engine_alias::DirectEngine;
 use super::runner::{row_runtime, selected};

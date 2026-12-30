@@ -21,7 +21,7 @@ const THEN: &str = "; then ";
 /// The reasons `before` and then `why`, in the order they came: a text that tells more of the last ones takes
 /// their place, and one that is told already adds nothing. Where another reason came in between, `why` goes
 /// behind it, also if it repeats an earlier cause.
-// TODO(rusty-bends-overhaul): no reason is told ahead of one that came before it.
+// TODO(proof #1217): no reason is told ahead of one that came before it.
 fn joined(before: String, why: &str) -> String {
     if before.contains(why) {
         return before;
@@ -49,7 +49,7 @@ fn joined(before: String, why: &str) -> String {
 
 /// Notes why the card must stay closed, and returns it. Every reason stays once, in the order they came
 /// ([`joined`]).
-// TODO(rusty-bends-overhaul): no reason to keep a card closed is ever taken back here.
+// TODO(proof #1217): no reason to keep a card closed is ever taken back here.
 pub(crate) fn keep_closed(teardown: &Mutex<Option<String>>, why: impl Into<String>) -> String {
     let why = why.into();
     let mut told = teardown.lock().unwrap_or_else(|p| p.into_inner());
@@ -61,7 +61,7 @@ pub(crate) fn keep_closed(teardown: &Mutex<Option<String>>, why: impl Into<Strin
 /// How two steps of a close ended that both ran, the earlier one `first`. A single error comes back as it
 /// is, and two as one text that tells each once, in this order ([`joined`]). `Result::and` would lose the
 /// later one.
-// TODO(rusty-bends-overhaul): Ok only if both steps are, and no error of either is lost.
+// TODO(proof #1217): Ok only if both steps are, and no error of either is lost.
 pub(crate) fn both<T>(first: Result<T, impl Into<Boxed>>, then: Result<(), impl Into<Boxed>>) -> Result<T, Boxed> {
     match (first.map_err(Into::into), then.map_err(Into::into)) {
         (first, Ok(())) => first,
@@ -89,7 +89,7 @@ pub(crate) enum Left {
 
 impl Left {
     /// The owner's last look at its programs, where the session still allows one.
-    // TODO(rusty-bends-overhaul): the last look is left out only behind a refused route word.
+    // TODO(proof #1217): the last look is left out only behind a refused route word.
     pub(crate) fn verified<E>(self, verify: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
         match self {
             Self::Whole => verify(),
@@ -129,7 +129,7 @@ impl Failed {
     /// rows behind its cursor the weight 0, and 0 times NaN is NaN. So the model closes and loads again,
     /// whether or not the card refused anything. `doubt`: rows of another request, an earlier one or one that
     /// is read beside it, have no scores that anyone saw, so the value may be from there.
-    // TODO(rusty-bends-overhaul): behind scores that are not finite no request runs on a load that did not
+    // TODO(proof #1217): behind scores that are not finite no request runs on a load that did not
     // clear every row and state of the request they are of.
     pub(crate) fn not_finite(doubt: bool) -> Self {
         let doubt = if doubt { MAYBE_EARLIER } else { "" };
@@ -160,7 +160,7 @@ impl Failed {
 
     /// Whether the owner leaves its loop as behind its last request, and closes by the same checks.
     /// Otherwise it ends with this error.
-    // TODO(rusty-bends-overhaul): only a refused report of a finished step, a refused route word, scores of
+    // TODO(proof #1217): only a refused report of a finished step, a refused route word, scores of
     // a finished step that are not finite, a link
     // lost between two steps and a stop that was asked for end an owner without an error. Whatever else
     // comes back from the card, and every error without a kind, keeps it closed.
@@ -218,7 +218,7 @@ impl From<Boxed> for Failed {
 }
 
 /// Classify the concrete session error before formatting its message.
-// TODO(rusty-bends-overhaul): a failure counts as a refused route word by its type, never by its text.
+// TODO(proof #1217): a failure counts as a refused route word by its type, never by its text.
 fn sorted(e: Boxed, refused: impl FnOnce(&Boxed) -> bool) -> Failed {
     match e.downcast::<Failed>() {
         Ok(f) => *f,
@@ -287,7 +287,7 @@ pub(crate) fn tells_of_doubt(why: &str) -> bool {
 
 /// The error `why` of all lanes as the request on `lane` is told it. A refused tile of a prompt is only the
 /// failure of the request whose prompt it is, and so are scores that are not finite.
-// TODO(rusty-bends-overhaul): of all lanes only the one whose prompt tile was refused is told its rows, and
+// TODO(proof #1217): of all lanes only the one whose prompt tile was refused is told its rows, and
 // only the one whose scores are not finite that they are its own.
 pub(crate) fn told_to(lane: usize, why: &str) -> String {
     let first = |text: &str| text.split(|c: char| !c.is_ascii_digit()).next()?.parse::<usize>().ok();
@@ -321,7 +321,7 @@ pub(crate) fn refused_rows(why: &str) -> Option<usize> {
 /// fails does not make the close fail, so its error is told too: a table is written and the card used
 /// again only behind an `Ok`. A single error comes back as it is, and more as one text that tells each
 /// once, in this order ([`keep_closed`]).
-// TODO(rusty-bends-overhaul): every program is released once and the session closed once, whatever fails,
+// TODO(proof #1217): every program is released once and the session closed once, whatever fails,
 // and Ok only if every step is.
 pub(crate) fn release_and_close<S, P, R: Into<Boxed>, C: Into<Boxed>>(
     settled: impl IntoIterator<Item = Result<(), String>>,
@@ -356,7 +356,7 @@ impl Repeats {
 
     /// The worker has closed cleanly. Why the card stays closed all the same: requests ended a model
     /// too often.
-    // TODO(rusty-bends-overhaul): a model is loaded again behind a failed request only where the server's
+    // TODO(proof #1217): a model is loaded again behind a failed request only where the server's
     // count of reloads and restarts allows one more.
     pub(crate) fn closed(&mut self) -> Option<String> {
         let why = self.failed.take()?;
@@ -381,7 +381,7 @@ impl Repeats {
 
 /// Of the choices of a request that `failed`, the error it ends with: one that would cost another load,
 /// where any does, so that neither the list of refused prompts nor the client misses it.
-// TODO(rusty-bends-overhaul): a request ends with an error that costs a load whenever one of its choices does.
+// TODO(proof #1217): a request ends with an error that costs a load whenever one of its choices does.
 pub(crate) fn telling<'a>(failed: &[&'a String]) -> Option<&'a String> {
     failed.iter().find(|e| costs_a_load(e)).or(failed.first()).copied()
 }

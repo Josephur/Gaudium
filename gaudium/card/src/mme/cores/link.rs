@@ -321,7 +321,7 @@ impl MmeCoreLink {
     }
 
     /// Delegates the quietness decision over observed hardware/protocol facts to the verified
-    /// [`v::mme_quiet_evidence`] predicate (`verified/mme_indirect.bend`):
+    /// [`v::mme_quiet_evidence`] predicate (`gaudium/decisions/src/mme_indirect.rs`):
     /// - firmware halted (`STATE_FAULT`), OR
     /// - `ack_seq == cfg_seq` with `FAULT_NONE` for a passthrough restore (`!pending_active`), OR
     /// - `ack_seq == cfg_seq` with refusal (`ack_status != 0`) from prior passthrough

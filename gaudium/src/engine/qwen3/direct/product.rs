@@ -48,7 +48,7 @@ use crate::engine::direct_fp8::fp8 as fp;
 // The sliding draft cache exceeds the single reduction limit. The
 // split adds one BF16 rounding to proposals only. Target verification
 // is independent and always uses the unsplit, full attention result.
-// TODO(rusty-bends-overhaul): both inner ranges partition one head and
+// TODO(proof #1217): both inner ranges partition one head and
 // the pitched A view of each range ends inside the same head.
 pub(super) fn draft_values(a: Span, b: Span, out: [Span; 2]) -> Result<Vec<Operation>> {
     const R: u64 = super::RING;
@@ -87,7 +87,7 @@ pub(super) fn draft_values(a: Span, b: Span, out: [Span; 2]) -> Result<Vec<Opera
 
 /// Whether a BF16 projection of `k` to `n` channels reads its weight as the checkpoint has it, a
 /// row per output (`[n, k]`); any other reads it transposed.
-// TODO(rusty-bends-overhaul): the upload transposes exactly the weights whose products read them
+// TODO(proof #1217): the upload transposes exactly the weights whose products read them
 // transposed (`Layout::kn`).
 pub(super) const fn keeps_rows(k: u32, n: u32) -> bool {
     k >= NARROW && (n.is_multiple_of(512) || n >= 8192)
@@ -109,7 +109,7 @@ impl Dense {
             n,
             batches,
         } = self;
-        // TODO(rusty-bends-overhaul): only the QK and PV of the six or eight query heads of one
+        // TODO(proof #1217): only the QK and PV of the six or eight query heads of one
         // 512-row prompt tile exceed the 2048-row single-list limit.
         let tall = matches!(kind, Format::Scores | Format::Values) && matches!(m, 3072 | 4096);
         if [m, k, n, batches].contains(&0)
@@ -130,7 +130,7 @@ impl Dense {
             .ok_or_else(|| Error::from("projection extent overflow"))
     }
 
-    // TODO(rusty-bends-overhaul): batch slices partition all views and all
+    // TODO(proof #1217): batch slices partition all views and all
     // products emit one complete reduction per output, including the tail.
     pub(super) fn products(self, buffers: [Span; 3]) -> Result<Vec<Operation>> {
         self.for_prefix(buffers, ALL)
@@ -148,7 +148,7 @@ impl Dense {
         keys: u32,
         input: Input,
     ) -> Result<Vec<Operation>> {
-        // TODO(rusty-bends-overhaul): a product off the SRAM bank walks panels, whose weight is read
+        // TODO(proof #1217): a product off the SRAM bank walks panels, whose weight is read
         // as the checkpoint has it.
         let local = input == Input::Sram;
         if local
@@ -162,7 +162,7 @@ impl Dense {
         let bytes = self.bytes()?;
         check_operands(&buffers, bytes, self.batches)
             .map_err(|index| format!("invalid input or result {index} of {self:?} at {buffers:?}"))?;
-        // TODO(rusty-bends-overhaul): preserve the full K/V batch stride. Only
+        // TODO(proof #1217): preserve the full K/V batch stride. Only
         // intermediate scores and probabilities are packed by active width.
         if keys != ALL
             && matches!(self.kind, Format::Scores | Format::Values)
@@ -215,7 +215,7 @@ impl Dense {
                         bf(b, pitch),
                         Fp32Matrix::new(c.address(), c.bytes(), n),
                     )?;
-                    // TODO(rusty-bends-overhaul): a product of more than 2,048 rows is one
+                    // TODO(proof #1217): a product of more than 2,048 rows is one
                     // looped descriptor over complete 512-row blocks.
                     let r = if m > 2048 {
                         if kind == Format::Scores {
@@ -232,7 +232,7 @@ impl Dense {
                     }
                     out.push(Operation::Fp32(r));
                 }
-                // TODO(rusty-bends-overhaul): one product covers every row and column once, and no
+                // TODO(proof #1217): one product covers every row and column once, and no
                 // activation of it is wider than an owner with routed experts takes.
                 Format::Bf16 | Format::Quant if shared_walk(k, n) => {
                     use crate::engine::direct_dense::{bf16_nk_by, fp8_nk_by, ROUTED_COLUMNS};
@@ -244,7 +244,7 @@ impl Dense {
                     out.push(Operation::Gemm(g));
                 }
                 Format::Bf16 | Format::Quant => {
-                    // TODO(rusty-bends-overhaul): retain A across full-K column walks
+                    // TODO(proof #1217): retain A across full-K column walks
                     // only for the checked 256- and 512-row FP8 projections.
                     let is_panel = |rows: u32, columns: u32| match input {
                         Input::Hbm => false,
@@ -306,7 +306,7 @@ impl Dense {
                         } else if rows >= 128 {
                             p.with_tall_nk().ok_or("no tall path for this product")?
                         } else {
-                            // TODO(rusty-bends-overhaul): this changes only N traversal, never K or the view strides.
+                            // TODO(proof #1217): this changes only N traversal, never K or the view strides.
                             p.with_repeated_nk(32768).unwrap_or(p)
                         };
                         if p.tile_count() > 64
@@ -317,7 +317,7 @@ impl Dense {
                         }
                         Ok(Operation::Gemm(p))
                     };
-                    // TODO(rusty-bends-overhaul): splits keep full K and share B.
+                    // TODO(proof #1217): splits keep full K and share B.
                     // Each row block is a complete reduction of its own rows.
                     let rows = if m >= 128 && kind == Format::Bf16 && !keeps_rows(k, n) {
                         // (a weight read transposed has no tall path)

@@ -129,7 +129,7 @@ type Before = [u8; 32];
 
 /// [`Before`] each of `inputs`, which lie at `runs` of `prompt`, with the inputs `beside` them that another
 /// encoder reads.
-// TODO(rusty-bends-overhaul): two inputs have equal ones only if their prompts are the same up to them.
+// TODO(proof #1217): two inputs have equal ones only if their prompts are the same up to them.
 fn before<P: Copy + Into<i64>, T: Input>(prompt: &[P], inputs: &[Arc<T>], runs: &[(usize, usize)], beside: &[ImageId]) -> Vec<Before> {
     let (mut hash, mut read, mut out) = (Sha256::new(), 0, Vec::with_capacity(runs.len()));
     let mut beside = beside.iter().peekable();
@@ -168,7 +168,7 @@ struct Kept<T> {
 }
 
 /// Bytes of the values and rows of `held`, each allocation once: a lane and the shelf may share some.
-// TODO(rusty-bends-overhaul): an allocation is counted once however many hold it.
+// TODO(proof #1217): an allocation is counted once however many hold it.
 fn distinct<'a, T: Input + 'a>(held: impl Iterator<Item = (&'a Arc<T>, Option<&'a Rows>)>) -> u64 {
     let (mut inputs, mut all_rows, mut bytes) = (HashSet::new(), HashSet::new(), 0);
     for (x, rows) in held {
@@ -193,7 +193,7 @@ impl<T: Input> Shelf<T> {
 
     /// Each place is charged in full, also one that shares its values and rows with another: that bounds
     /// how many there are.
-    // TODO(rusty-bends-overhaul): the shelf never holds more than `most` bytes nor more places than fit in
+    // TODO(proof #1217): the shelf never holds more than `most` bytes nor more places than fit in
     // them, and an input is on it once for each beginning of a prompt.
     fn put(&mut self, before: Before, input: Arc<T>, rows: Rows) {
         self.held.retain(|k| k.before != before || k.input != input);
@@ -205,7 +205,7 @@ impl<T: Input> Shelf<T> {
     }
 
     /// The input equal to `input` behind the same beginning with its rows, which counts as used now.
-    // TODO(rusty-bends-overhaul): the rows are those of an input with equal values in an equal grid.
+    // TODO(proof #1217): the rows are those of an input with equal values in an equal grid.
     fn find(&mut self, before: &Before, input: &T) -> Option<(Arc<T>, Rows)> {
         let at = self.held.iter().position(|k| k.before == *before && *k.input == *input)?;
         let found = self.held.remove(at)?;
@@ -253,7 +253,7 @@ impl<T: Input> LaneMedia<T> {
 
     /// The lane admits that request: `place` finds the rows of what it holds in the prompt. A failed
     /// one leaves a request without any. What the `shelf` has rows for keeps them.
-    // TODO(rusty-bends-overhaul): run i is that of input i, an input has rows only if it equals one they
+    // TODO(proof #1217): run i is that of input i, an input has rows only if it equals one they
     // were encoded from, and equal inputs of a request have the same rows or none.
     fn begin<E, P: Copy + Into<i64>>(&mut self, shelf: &mut Shelf<T>, (prompt, beside): (&[P], &[ImageId]), place: impl FnOnce(&[Arc<T>]) -> Result<Vec<(usize, usize)>, E>) -> Result<(), E> {
         self.end(shelf);
@@ -282,7 +282,7 @@ impl<T: Input> LaneMedia<T> {
     }
 
     /// The lane's request ended, however it did: what it holds goes, and what has rows goes on the `shelf`.
-    // TODO(rusty-bends-overhaul): a lane without a running request holds neither input values nor rows.
+    // TODO(proof #1217): a lane without a running request holds neither input values nor rows.
     fn end(&mut self, shelf: &mut Shelf<T>) {
         if self.ended.is_some() {
             return;
@@ -312,7 +312,7 @@ impl<T: Input> LaneMedia<T> {
     /// Has those encoded that have rows in `at` of the prompt and none yet, up to the first that takes
     /// the card or is not ready. Returns whether there was such a one: the lane's turn ends with it.
     /// `encode` is offered the ones behind them too, which it may do along with them.
-    // TODO(rusty-bends-overhaul): behind a `false`, every input with a row in `at` has its rows.
+    // TODO(proof #1217): behind a `false`, every input with a row in `at` has its rows.
     pub(super) fn encode_next<E>(&mut self, at: Range<usize>, mut encode: impl FnMut(&[Arc<T>]) -> Result<Encoded, E>) -> Result<bool, E> {
         self.from.get_or_insert(at.start);
         loop {
@@ -352,7 +352,7 @@ impl<T: Input> LaneMedia<T> {
 
     /// The rows in `at` of the prompt that inputs take the place of, each counted from the start of `at`
     /// and with its `width` values.
-    // TODO(rusty-bends-overhaul): a row of the prompt gets the row of the input that covers it, at its
+    // TODO(proof #1217): a row of the prompt gets the row of the input that covers it, at its
     // place in that input, and every input with a row in `at` has been encoded.
     pub(super) fn rows_in(&self, at: Range<usize>, width: usize) -> Result<Vec<(u32, &[u16])>, String> {
         let mut out = Vec::new();
@@ -373,7 +373,7 @@ impl<T: Input> LaneMedia<T> {
 
     /// How many of the request's inputs the encoder did not run for: they kept their rows, are the same
     /// as another one, or lie in rows of the prompt that the lane took over.
-    // TODO(rusty-bends-overhaul): of a prompt that was read to its end these and the encoded ones are all.
+    // TODO(proof #1217): of a prompt that was read to its end these and the encoded ones are all.
     pub(super) fn reused(&self) -> usize {
         if let Some(reused) = self.ended {
             return reused;
@@ -574,7 +574,7 @@ pub(super) fn admit(lane: usize, all: &mut [&mut dyn Waiting]) -> Result<(), Str
     admit_on(HostMemory::read, lane, all)
 }
 
-// TODO(rusty-bends-overhaul): behind an `Ok` the rows still to come of every lane and encoder fit together
+// TODO(proof #1217): behind an `Ok` the rows still to come of every lane and encoder fit together
 // in what the host has available.
 fn admit_on(host: impl Fn() -> HostMemory, lane: usize, all: &mut [&mut dyn Waiting]) -> Result<(), String> {
     if !all.iter().any(|x| x.holds(lane)) {
@@ -672,7 +672,7 @@ impl Orders {
     }
 
     /// Ends the order `id`, with what was made for it.
-    // TODO(rusty-bends-overhaul): rows are held only for an order that is open, so a lane that gives its
+    // TODO(proof #1217): rows are held only for an order that is open, so a lane that gives its
     // request up frees them, whether they are made already or later.
     fn take(&mut self, id: u64) -> Option<Made> {
         let at = self.open.iter().position(|(o, _)| *o == id)?;
@@ -740,7 +740,7 @@ impl<T: Send + Sync + 'static> EncoderThread<T> {
 
     /// What there is of the rows of `input` for lane `lane`: the first time it is asked for, its place
     /// behind what the others asked for.
-    // TODO(rusty-bends-overhaul): the rows a lane gets are those of the input it asks for.
+    // TODO(proof #1217): the rows a lane gets are those of the input it asks for.
     pub(super) fn rows(&mut self, lane: usize, input: &Arc<T>) -> Result<Encoded, String> {
         let ended = || "the image encoder on the host has ended".to_string();
         if !self.lanes[lane].as_ref().is_some_and(|a| Arc::ptr_eq(&a.input, input)) {
@@ -1337,7 +1337,7 @@ mod tests {
         assert_eq!(did(9), ["6 stopped"]);
     }
 
-    // TODO(rusty-bends-overhaul): the queue keeps no input alive that its lane gave up.
+    // TODO(proof #1217): the queue keeps no input alive that its lane gave up.
     #[test]
     fn an_input_that_was_given_up_takes_no_memory_in_the_queue() {
         let (mut t, go, log) = slow(2);
