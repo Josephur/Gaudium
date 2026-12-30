@@ -670,7 +670,7 @@ mod tests {
             assert_eq!(p.paged, plan::MAX_TILE);
             let d = IkDims { paged: p.paged, ..whole.clone() };
             let (t, all) = (p.tile, plan::chunks(&d, max_ctx));
-            assert_eq!((plan::tile_chunks(&d, t, max_ctx), plan::tile_rows(&d, t, max_ctx, max_ctx - t, &|_| all)), (all, t));
+            assert_eq!((plan::tile_chunks(&d, t, max_ctx), plan::next_tile(&d, t, max_ctx, max_ctx - t, u64::MAX, &|_| all).1), (all, t));
             let mut arena = Arena::hbm(0x1001_6000_0000_0000, 120 << 30).unwrap();
             let bufs: BTreeMap<String, _> = p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
             let rows = runtime::Rows::carve(&d, t, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string())).unwrap();

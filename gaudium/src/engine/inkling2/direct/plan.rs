@@ -338,23 +338,23 @@ pub(crate) fn tile_chunks(d: &IkDims, rows: u64, max_ctx: u64) -> u64 {
     if d.pages(rows, all) { all } else { (i32::MAX as u64 / (d.gq * rows * d.nkv * d.chunk)).min(all) }
 }
 
-/// The widest prompt tile at position `pos`: the plan's `tile`, halved until the chunks it reads
-/// (`bucket` of the position after it) are within [`tile_chunks`].
-pub(crate) fn tile_rows(d: &IkDims, tile: u64, max_ctx: u64, pos: u64, bucket: &dyn Fn(u64) -> u64) -> u64 {
-    let mut t = tile;
-    while t > 1 && bucket(pos + t) > tile_chunks(d, t, max_ctx) {
-        t /= 2;
-    }
-    t
+/// The prompt tile at position `pos` of a prompt with `left` rows to go, at most `tile` wide: the rows it takes
+/// and its width. Each width is asked for itself whether it may read as many chunks (`bucket` of the position
+/// after it) as it does there ([`tile_chunks`]). One that attends page by page may at depths where narrower
+/// ones may not, so the widest says nothing of the others.
+// TODO(proof #1217): (rows, t) = next_tile(..) => bucket(pos + t) <= tile_chunks(d, t, max_ctx) or t = 1, so the
+// load's scratch holds the tile.
+pub(crate) fn next_tile(d: &IkDims, tile: u64, max_ctx: u64, pos: u64, left: u64, bucket: &dyn Fn(u64) -> u64) -> (u64, u64) {
+    tile_at(left, max_ctx - pos, &|t| t <= tile && bucket(pos + t) <= tile_chunks(d, t, max_ctx))
 }
 
 /// The tile that reads the next of `left` prompt rows with `room` positions to go: the rows it
-/// takes and its width, one or an expert pass's from [`MIN_TILE`] on within `widest`. The last rows are
+/// takes and its width, one or an expert pass's from [`MIN_TILE`] on that `may` be. The last rows are
 /// padded up to the next width where the context has the room, else split.
-// TODO(proof #1217): 1 <= rows <= width <= min(widest, room) and rows <= left, for every
-// left, widest and room of at least 1.
-pub(crate) fn tile_at(left: u64, widest: u64, room: u64) -> (u64, u64) {
-    let fit = || pieces::WIDTHS.iter().copied().filter(|&w| (w == 1 || w >= MIN_TILE) && w <= widest.min(room));
+// TODO(proof #1217): 1 <= rows <= width <= room and rows <= left, and may(width) or width = 1, for every
+// left and room of at least 1.
+pub(crate) fn tile_at(left: u64, room: u64, may: &dyn Fn(u64) -> bool) -> (u64, u64) {
+    let fit = || pieces::WIDTHS.iter().copied().filter(|&w| (w == 1 || w >= MIN_TILE) && w <= room && may(w));
     let t = fit().find(|&w| w >= left).or_else(|| fit().last()).unwrap_or(1);
     (left.min(t), t)
 }
@@ -925,12 +925,12 @@ mod tests {
     #[test]
     fn a_tile_is_as_wide_as_an_expert_pass() {
         for (want, left, widest, room) in [((174, 256), 174, 256, 9000), ((256, 256), 4270, 256, 9000), ((128, 128), 174, 256, 200), ((1, 1), 1, 256, 1), ((1, 1), 3, 4, 7)] {
-            assert_eq!(tile_at(left, widest, room), want);
+            assert_eq!(tile_at(left, room, &|w| w <= widest), want);
         }
         for left in 1..600 {
             for widest in [1, 4, 64, 256] {
                 for room in [left, left + 1, left + 700] {
-                    let (rows, t) = tile_at(left, widest, room);
+                    let (rows, t) = tile_at(left, room, &|w| w <= widest);
                     assert!((1..=t).contains(&rows) && rows <= left && t <= widest && t <= room && pieces::WIDTHS.contains(&t));
                 }
             }
@@ -1114,14 +1114,41 @@ mod tests {
             let bucket = |end: u64| crate::engine::inkling2::step_bucket(end.div_ceil(d.chunk), chunks(&d, max_ctx));
             let mut last = MAX_TILE;
             for pos in (0..max_ctx).step_by(1024) {
-                let t = tile_rows(&d, MAX_TILE, max_ctx, pos, &bucket);
+                let t = next_tile(&d, MAX_TILE, max_ctx, pos, u64::MAX, &bucket).1;
                 assert!(t >= MIN_TILE && t <= last, "{t} rows at {pos}");
                 assert!(d.gq * t * d.nkv * d.chunk * bucket(pos + t) <= i32::MAX as u64);
                 last = t;
             }
-            assert_eq!(tile_rows(&d, MAX_TILE, max_ctx, 0, &bucket), MAX_TILE);
+            assert_eq!(next_tile(&d, MAX_TILE, max_ctx, 0, u64::MAX, &bucket).1, MAX_TILE);
             // The scores of the deepest tile fit, and those of one twice as tall would not.
             assert!(last == MAX_TILE || d.gq * 2 * last * d.nkv * d.chunk * chunks(&d, max_ctx) > i32::MAX as u64);
+        }
+    }
+
+    /// Every tile a prompt can ask for, whatever is left of it and however wide a lane may read, is one the plan
+    /// counted, in a load whose widest tiles attend page by page too: there a tile of half their rows may read
+    /// fewer chunks than they do. (A rest of 512 rows behind 184,832 once ran as one of 512 that was not planned.)
+    #[test]
+    fn every_tile_of_a_prompt_is_a_planned_one() {
+        for (pages, paged) in [(64, MAX_TILE), (64, 0), (8, MAX_TILE), (256, 0)] {
+            let d = IkDims { paged, ..mini_routed(MAX_TILE) };
+            let max_ctx = pages * IK_CHUNK;
+            let shapes: std::collections::BTreeSet<_> = prompt_shapes(&d, MAX_TILE, max_ctx).into_iter().collect();
+            let bucket = |end: u64| crate::engine::inkling2::step_bucket(end.div_ceil(d.chunk), chunks(&d, max_ctx));
+            let mut paged_late = 0;
+            for pos in (0..max_ctx).step_by(8).filter(|p| p % 512 == 0 || p % 5_000 < 8) {
+                for left in [1, 7, 100, 256, 257, 300, 511, 512, 513, 1023, 1024, 5000] {
+                    for tile in [MAX_TILE, MAX_TILE / 2] {
+                        let (rows, t) = next_tile(&d, tile, max_ctx, pos, left.min(max_ctx - pos), &bucket);
+                        let nch = bucket(pos + t);
+                        assert!(1 <= rows && rows <= t && rows <= left && t <= tile && pos + t <= max_ctx);
+                        assert!(nch <= tile_chunks(&d, t, max_ctx) && (d.pages(t, nch) || shapes.iter().any(|&(w, n)| w == t && n >= nch)), "{t} rows over {nch} chunks at {pos}, {left} left");
+                        paged_late += u64::from(d.pages(t, nch) && rows <= 512 && nch > 42);
+                    }
+                }
+            }
+            assert_eq!(paged_late > 0, paged > 0 && pages > 42);
+            assert_eq!(next_tile(&d, MAX_TILE, max_ctx, 0, u64::MAX, &bucket), (MAX_TILE, MAX_TILE));
         }
     }
 

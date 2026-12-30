@@ -326,7 +326,7 @@ fn rapid_control_uses_the_serving_mini_prompt_and_step_lowering() {
     let ctx = super::IK_CHUNK;
     let p = plan::build(&d, ctx, plan::MAX_TILE).unwrap();
     let build = |rows| {
-        let (_, t) = plan::tile_at(rows, p.tile, ctx);
+        let (_, t) = plan::tile_at(rows, ctx, &|w| w <= p.tile);
         let prompt = prompt_graph(
             &d,
             None,
@@ -453,8 +453,7 @@ mod tests {
                     let mut at = pos;
                     while at < end {
                         // (as `Engine::tile` asks, with the whole of the rows left as its prompt)
-                        let widest = plan::tile_rows(&d, tile, ctx, at, &bucket);
-                        let (rows, t) = plan::tile_at(end - at, widest, ctx - at);
+                        let (rows, t) = plan::next_tile(&d, tile, ctx, at, end - at, &bucket);
                         assert!(rows >= 1 && at + rows <= end && at + t <= ctx, "tile at {at}: {rows} of {t} rows");
                         assert!(bucket(at + t) <= plan::tile_chunks(&d, t, ctx) || t == 1, "tile at {at} reads too many chunks");
                         at += rows;
@@ -482,8 +481,7 @@ mod tests {
                     let (mut at, mut tiles) = (pos, 0);
                     while at < end {
                         // (as `Engine::tile` asks, with the whole of the rows left as its prompt)
-                        let widest = plan::tile_rows(&d, tile, ctx, at, &bucket);
-                        let (rows, t) = plan::tile_at(end - at, widest, ctx - at);
+                        let (rows, t) = plan::next_tile(&d, tile, ctx, at, end - at, &bucket);
                         assert!(rows >= 1 && at + rows <= end && at + t <= ctx, "tile at {at}: {rows} of {t} rows");
                         assert!(rows == t || at + rows == end, "a padded tile at {at} before the end of rows {pos}..{end}");
                         (at, tiles) = (at + rows, tiles + 1);

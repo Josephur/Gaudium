@@ -1802,8 +1802,7 @@ impl Engine {
         }
         let (tile, n_apps) = ((self.model.plan.tile >> u32::from(half)).max(plan::MIN_TILE), self.model.d.n_apps);
         let max_ctx = self.model.plan.max_ctx;
-        let widest = plan::tile_rows(&self.model.d, tile, max_ctx, pos, &|end| self.bucket(end - 1));
-        let (tv, t) = plan::tile_at(len - pos, widest, max_ctx - pos);
+        let (tv, t) = plan::next_tile(&self.model.d, tile, max_ctx, pos, len - pos, &|end| self.bucket(end - 1));
         let nch = self.bucket(pos + t - 1);
         let last = pos + tv >= whole;
         let mut keys = vec![PromptKey::Embed(t)];
