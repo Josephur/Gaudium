@@ -160,7 +160,13 @@ impl DirectStageBackend {
         // The burst order of joined BF16 was measured on one card only.
         let stage_order = stage_order.or_automatic(bf16_join, automatic && arena.world_size == 1, &formats);
         if auto_join || default_order != Schedule::Default {
-            eprintln!("[stage {}] automatic schedule={default_order:?} prefill-chain={prefill_chain} bf16-join={bf16_join}", arena.rank);
+            let _ = emit_auto_schedule(
+                &mut std::io::stderr().lock(),
+                arena.rank,
+                default_order,
+                prefill_chain,
+                bf16_join,
+            );
         }
         let tiles = prefill_options.tiles;
         tiles.check_rows(arena.border_rows)?;
@@ -760,5 +766,79 @@ fn long_indexer_stages_merge_pins_before_the_first_program() {
             cache.idx_k_cache = None;
             assert!(indexer_pins(geom, cache, scratch).unwrap().is_empty());
         }
+    }
+}
+
+/// Format and emit a rank's automatic schedule line in a single `write_all` call so concurrent
+/// multi-card workers sharing `stderr` do not interleave fragments mid-line (#740).
+fn emit_auto_schedule(
+    sink: &mut impl std::io::Write,
+    rank: usize,
+    schedule: Schedule,
+    prefill_chain: bool,
+    bf16_join: bool,
+) -> std::io::Result<()> {
+    let line = format!(
+        "[stage {rank}] automatic schedule={schedule:?} prefill-chain={prefill_chain} bf16-join={bf16_join}\n"
+    );
+    sink.write_all(line.as_bytes())
+}
+
+#[test]
+fn auto_schedule_log_emits_one_intact_line_per_rank_under_concurrency() {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    struct CallCounter(Vec<Vec<u8>>);
+    impl Write for CallCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = CallCounter(Vec::new());
+    emit_auto_schedule(&mut counter, 2, Schedule::ChainPolishBurst, true, false).unwrap();
+    assert_eq!(counter.0.len(), 1, "must emit the entire line in a single write call");
+    assert_eq!(
+        String::from_utf8(counter.0.pop().unwrap()).unwrap(),
+        "[stage 2] automatic schedule=ChainPolishBurst prefill-chain=true bf16-join=false\n"
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "gaudium-auto-sched-log-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = OpenOptions::new().create(true).write(true).truncate(true).open(&path).unwrap();
+
+    const RANKS: usize = 4;
+    const ROUNDS: usize = 32;
+    std::thread::scope(|s| {
+        for rank in 0..RANKS {
+            let path = &path;
+            s.spawn(move || {
+                let mut f = OpenOptions::new().append(true).open(path).unwrap();
+                for _ in 0..ROUNDS {
+                    emit_auto_schedule(&mut f, rank, Schedule::ChainPolishBurst, true, false)
+                        .unwrap();
+                }
+            });
+        }
+    });
+
+    let body = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), RANKS * ROUNDS);
+    for rank in 0..RANKS {
+        let want = format!(
+            "[stage {rank}] automatic schedule=ChainPolishBurst prefill-chain=true bf16-join=false"
+        );
+        let seen = lines.iter().filter(|&&l| l == want).count();
+        assert_eq!(seen, ROUNDS, "rank {rank} missing or corrupted lines");
     }
 }
