@@ -61,7 +61,7 @@ not stored in the prefix cache (card, host RAM, or disk). On Qwen 4 MoE Direct u
 prompt reading before the last token (`back > 0`), prefix reuse and keeping cover all grid positions up to
 the reading row (`<= verdict_row`).
 
-**Per-token readouts on Direct engines:** every steered Direct family (Gemma 4, Qwen 3 / 3.5 / 3.6, Qwen 4 MoE
+**Per-token readouts on Direct engines:** every steered Direct family (Gemma 4, Qwen 3 / 3.5 / 3.6 / 3.8, Qwen 4 MoE
 block verifier and multi-lane, Muse Glimmer, and Inkling 2) emits per-token `steer` insight frames directly from
 committed unsteered BF16 residual rows after each drained decode step (using the same fixed-point twin
 arithmetic as the NIC patcher, without requiring `--direct-nic`). Requests without `gaudium_insight` perform
@@ -441,15 +441,15 @@ an array of frames, one for the prompt boundary and one per decode step whose re
 | `sat` | hidden values that reached the limit of the reading's fixed point in this step |
 | `core_us` | the time the readings of the step took |
 | `applied` | the dose the projection ran with for these rows; absent on a model that applies none |
-| `prompt` | `true` on the prompt boundary's frame only: one row, the prompt's last token, of which the trigger layer's cell is the reading (the other layers' cells are 0). Its `armed` is the rule's verdict and its `applied` the dose the reply begins with. It names no reply token (`from` is 0) |
+| `prompt` | `true` on the prompt boundary's frame only: one row, the prompt's last token, of which the trigger layer's cell is the reading (the other layers' cells are `null`). Its `armed` is the rule's verdict and its `applied` the dose the reply begins with. It names no reply token (`from` is 0) |
 | `reading` | on the prompt boundary's frame, when the verdict came from one of the patch's prompt readings: `i`, its place in `/props`' `prompt`, and `x`, what it read, to be held against that entry's threshold and means. The frame's row is then that reading's token, and its `dot` still the trigger layer's reading of it |
 
 The reply's token texts come in `gaudium_insight.tokens` as for the mind reader.
 
-In mode `auto` the prompt boundary's frame comes from the host's verdict and needs no NIC core. The frames of the
-reply tokens are not sent yet (#1109). A request with `"gaudium_insight": true` that takes no verdict (mode
-`manual` or `off`) gets `"unavailable"` with the reason on a load without other readouts; with `--context-radar`,
-`--mind-reader` or `--observatory` the stream carries their readings beside any prompt frame.
+Both the prompt boundary's frame (in mode `auto`) and the per-token reply frames come from the host's readout of
+committed unsteered residual rows and need no NIC core (`--direct-nic`). Layers whose rows are not retained in the
+active layout serialize as JSON `null` in `dot` and `norm`. With `--context-radar`, `--mind-reader` or
+`--observatory` the stream carries their readings beside the steering frames.
 
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the
 reply's readings), and with `GAUDIUM_RADAR_DUMP=1` one `STEER-ROW` line per token.
@@ -937,7 +937,6 @@ refusal and judge rates, which still count every reply that has text.
 
 ## What remains
 
-1. The readings of the reply tokens on the stream (#1109).
-2. Applying the projection on Qwen 3 MoE and NemoChonk (`steer::apply_status_for`).
-3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
+1. Applying the projection on Qwen 3 MoE and NemoChonk (`steer::apply_status_for`).
+2. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.
