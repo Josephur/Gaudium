@@ -522,9 +522,11 @@ impl Host {
                 }
                 let mut frame = Vec::new();
                 let mut at = 0;
+                let mut stopped = false;
                 let mut fresh = |mut dst: &mut [u8]| -> Result<(), String> {
                     while !dst.is_empty() {
                         if done.job.cancel.load(Ordering::Acquire) {
+                            stopped = true;
                             return Err("cancelled".into());
                         }
                         if at == frame.len() {
@@ -543,11 +545,13 @@ impl Host {
                 } else {
                     fresh(body)
                 };
-                if done.job.cancel.load(Ordering::Acquire) {
+                // TODO(rusty-bends-overhaul): cancellation observed during a card READ
+                // still lets every transfer error reach the session's drain path.
+                if stopped {
                     return Ok(false);
                 }
                 result?;
-                Ok(pull.done(&layout) && at == frame.len())
+                Ok(!done.job.cancel.load(Ordering::Acquire) && pull.done(&layout) && at == frame.len())
             },
         );
         if id.is_err()

@@ -891,6 +891,7 @@ fn four_rank_failure_or_late_cancel_never_commits_a_partial_prefix() {
             rank: if cancel { 3 } else { 2 },
             upload,
             cancel: cancel.then(|| flag.clone()),
+            short_frame: false,
         });
         let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, 4)
             .with_builtin_mtp(3, 0)
@@ -926,6 +927,74 @@ fn four_rank_failure_or_late_cancel_never_commits_a_partial_prefix() {
         if upload && cancel {
             let states = seen.at_close.lock().unwrap();
             assert!(states.iter().all(|rank| rank[0].0 == 0));
+        }
+    }
+}
+
+#[test]
+fn cancelled_checkpoint_read_drains_on_a_bad_frame_before_taking_the_next_job() {
+    use crate::engine::nemochonk::runtime::scheduler::{serve_lane_feed_with_prefix, StaticFeed};
+
+    for short_frame in [false, true] {
+        let cache = ram();
+        let (mut cluster, seen) = four_cards(prefix_setup(1, false));
+        let mut prefix = PrefixTracker::new(1, 1024);
+        prefix.host = Some(Host::new(
+            Some(cache.clone()),
+            None,
+            "weights",
+            StageFormats::BF16,
+            &cluster,
+        ));
+        let cancel = Arc::new(AtomicBool::new(false));
+        *seen.prefix_fault.lock().unwrap() = Some(cards::PrefixFault {
+            rank: 2,
+            upload: false,
+            cancel: Some(cancel.clone()),
+            short_frame,
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut first = snapshot_job(cancel);
+        let want = reply_alone(&first.prompt, 8);
+        let first_tx = tx.clone();
+        first.out = Box::new(move |ev| {
+            if let LaneOut::Done(done) = ev {
+                first_tx.send(done.report).unwrap();
+            }
+        });
+        let mut second = snapshot_job(Arc::default());
+        second.id = 2;
+        second.params.cache_prompt = false;
+        second.out = Box::new(move |ev| {
+            if let LaneOut::Done(done) = ev {
+                tx.send(done.report).unwrap();
+            }
+        });
+        let mut feed = StaticFeed { jobs: [first, second].into() };
+        let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, 1024, 4);
+        let result = serve_lane_feed_with_prefix(
+            &mut cluster, &mut NullDrafter, cfg, &mut feed, &mut prefix,
+        );
+
+        assert!(seen.prefix_fault.lock().unwrap().is_none());
+        assert_eq!(cache.stats().saves, 0);
+        assert_eq!(cache.stats().entries, 0);
+        let reports = rx.try_iter().collect::<Vec<_>>();
+        if short_frame {
+            let error = result.unwrap_err();
+            assert!(error.contains("inconsistent stage prefix size"), "{error}");
+            assert_eq!(reports.len(), 1);
+            assert!(reports[0].as_ref().unwrap_err().contains("inconsistent stage prefix size"));
+            assert_eq!(feed.jobs.len(), 1);
+            assert!(!cluster.is_healthy());
+        } else {
+            result.unwrap();
+            assert_eq!(reports.len(), 2);
+            for report in reports {
+                assert_eq!(report.unwrap().generated_tokens, want);
+            }
+            assert!(feed.jobs.is_empty());
+            cluster.close_all().unwrap();
         }
     }
 }
