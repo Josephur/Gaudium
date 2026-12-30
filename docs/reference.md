@@ -426,7 +426,8 @@ Usage:
                         --image-latents <new.f32> saves final HWC (64 channels),
                         little-endian, before VAE scaling. Single renders only.
                         --rapid-image flow|vae|both screens a candidate against the
-                        control on one load with fresh conditioning. Requires --kernels.
+                        control on one load with fresh conditioning. vae replays the
+                        served BF16 VAE packing (duplicate, exactness only). Requires --kernels.
                         Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).
                         --serve --model <id>=<pipeline> --precision <id>=bf16|fp8
                         serves image aliases with --parallel 1 to 16 (kernels above 1).
