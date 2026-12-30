@@ -104,7 +104,7 @@ pub struct RankTable {
 
 impl RankTable {
     /// Builds a flat power-of-two open-addressing table (`load <= 0.5`) from a rank map.
-    // TODO(rusty-bends-overhaul): every non-negative rank entry in `ranks` is stored in an
+    // TODO(proof #1217): every non-negative rank entry in `ranks` is stored in an
     // addressable slot with `offset + len <= arena.len()` and table capacity > `ranks.len()`.
     pub fn from_map(ranks: &HashMap<Vec<u8>, i32>) -> Self {
         let cap = ranks.len().saturating_mul(2).max(16).next_power_of_two();
@@ -137,7 +137,7 @@ pub struct MergeTable {
 
 impl MergeTable {
     /// Builds a flat power-of-two open-addressing table (`load <= 0.5`) from a merge map.
-    // TODO(rusty-bends-overhaul): every non-negative merge rank entry in `merges` is stored at
+    // TODO(proof #1217): every non-negative merge rank entry in `merges` is stored at
     // a unique slot with table capacity > `merges.len()`.
     pub fn from_map(merges: &HashMap<u64, (i32, i32)>) -> Self {
         let cap = merges.len().saturating_mul(2).max(16).next_power_of_two();
@@ -159,7 +159,7 @@ impl MergeTable {
 }
 
 /// Rank-table BPE merge of `raw` bytes using `table`, returning merged token IDs.
-// TODO(rusty-bends-overhaul): a piece of `n` bytes merges into at most `n` tokens and performs
+// TODO(proof #1217): a piece of `n` bytes merges into at most `n` tokens and performs
 // at most `3 * n` min-heap pushes.
 pub fn tiktoken_merge(table: &RankTable, raw: &[u8]) -> Vec<i32> {
     let n = raw.len();
@@ -236,7 +236,7 @@ pub fn tiktoken_merge(table: &RankTable, raw: &[u8]) -> Vec<i32> {
 }
 
 /// Pair-table BPE merge of `ids` using `table`, returning merged token IDs.
-// TODO(rusty-bends-overhaul): a sequence of `n` IDs merges into at most `n` tokens and performs
+// TODO(proof #1217): a sequence of `n` IDs merges into at most `n` tokens and performs
 // at most `3 * n` min-heap pushes.
 pub fn bpe_merge_all(table: &MergeTable, ids: &[i32]) -> Vec<i32> {
     let n = ids.len();

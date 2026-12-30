@@ -8,7 +8,7 @@
 //!   bias) are packed in the split layout: lanes `[0, 64)` of a block of 128 hold its even
 //!   channels, `[64, 128)` the odd ones.
 //! - The relative-position projection becomes a block-diagonal matrix over eight heads whose
-//!   rows are reversed and padded (`verified::ik_bias_src`), so a softmax block loads the
+//!   rows are reversed and padded (`decisions::ik_bias_src`), so a softmax block loads the
 //!   biases of 64 consecutive keys with one vector load.
 //! - Expert matrices stored as 4-bit codes with a scale per 16 values and a per-expert factor
 //!   (NVFP4), or as 8-bit floats with a power-of-two scale per 32 values (MXFP8), are decoded to
@@ -24,7 +24,7 @@ use crate::core::gemma4::lane_in_block;
 use crate::engine::w4::{self, W4Format};
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
-use crate::verified::{
+use crate::decisions::{
     ik_f8_row_ok, ik_f8_row_scales, ik_nib_row_bytes, ik_nib_row_scales, ik_row_admit,
     ik_row_at, ik_stacked_bytes, ikf_kv_v_row, ikf_kv_vcw_lane, ikr_dn_tiles, ikr_gu_tiles,
     ikr_scale_bytes, ikr_scale_lane_pos, ikr_scale_vec_off, ikr_src_row, ikr_w4_code_bytes,
@@ -409,7 +409,7 @@ struct StExperts<'a> {
 }
 
 /// Row `r` of expert `e` of a stacked tensor of `rows` rows of `rb` bytes per expert
-/// (`verified::ik_row_at`); `None` when the row is not inside `bytes`.
+/// (`decisions::ik_row_at`); `None` when the row is not inside `bytes`.
 fn stacked_row(bytes: &[u8], e: usize, rows: usize, r: usize, rb: usize) -> Option<&[u8]> {
     let at = ik_row_at(e as u64, rows as u64, r as u64, rb as u64)?;
     let at = usize::try_from(at).ok()?;
@@ -417,8 +417,8 @@ fn stacked_row(bytes: &[u8], e: usize, rows: usize, r: usize, rb: usize) -> Opti
 }
 
 /// Whether `len` bytes hold the bytes a stacked tensor's shape `[ne, rows, rb]` names
-/// (`verified::ik_stacked_bytes`), so every row `stacked_row` reads below `ne` and `rows` is inside
-/// them (`verified::ik_row_at_in_tensor`).
+/// (`decisions::ik_stacked_bytes`), so every row `stacked_row` reads below `ne` and `rows` is inside
+/// them (`decisions::ik_row_at_in_tensor`).
 fn holds_stacked_rows(len: usize, ne: u64, rows: u64, rb: u64) -> bool {
     ik_stacked_bytes(ne, rows, rb).is_some_and(|n| n <= len as u64)
 }
@@ -433,7 +433,7 @@ impl ExpertRows for StExperts<'_> {
             None => (self.cols, ik_f8_row_scales(self.cols as u64) as usize),
         };
         // a row at or past the expert's row count would read the next expert's rows
-        // (`verified::ik_row_admit_in_expert`)
+        // (`decisions::ik_row_admit_in_expert`)
         let (true, Some(w), Some(s)) = (
             ik_row_admit(self.rows as u64, r as u64),
             stacked_row(self.w, e, self.rows, r, rb),
@@ -1662,7 +1662,7 @@ mod tests {
 
     #[test]
     fn ikr_use_routed_defaults_to_routed_only_for_valid_inkling2() {
-        use crate::verified::{ikr_use_routed, IkMoeForm};
+        use crate::decisions::{ikr_use_routed, IkMoeForm};
         assert!(ikr_use_routed(true, IkMoeForm::IkMoeAuto, true));
         assert!(!ikr_use_routed(true, IkMoeForm::IkMoeAuto, false));
         assert!(!ikr_use_routed(true, IkMoeForm::IkMoeDense, true));
@@ -1725,7 +1725,7 @@ mod tests {
             assert_eq!(got, c, "c={c} dst={dst}");
             // Verified PACK8_128 store destination within each 128-row head equals lane128(c)
             let lane = lane_in_block((c % 128) as u64);
-            assert_eq!(crate::verified::ikf_st8_dst((dst % 128) as u64), lane);
+            assert_eq!(crate::decisions::ikf_st8_dst((dst % 128) as u64), lane);
         }
 
         let nat: Vec<f32> = (0..256).map(|i| i as f32).collect();
@@ -1733,7 +1733,7 @@ mod tests {
         let sp8 = split_table_v(&nat, true);
         for c in 0..256usize {
             let vr = ikf_kv_v_row(c as u64, true);
-            let lane = crate::verified::ikf_kv_vcw_lane(c as u64, true) as usize;
+            let lane = crate::decisions::ikf_kv_vcw_lane(c as u64, true) as usize;
             assert_eq!(sp8[lane], nat[c], "vcw mismatch at c={c}");
             assert_eq!((lane / 128) as u64, (c / 128) as u64);
             assert_eq!((lane % 128) as u64, lane_in_block(vr % 128));

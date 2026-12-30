@@ -21,14 +21,14 @@ fn sites(pair: &Pair<'_>) -> Result<Vec<Site>> {
 
 /// Folds the first `rows` rows of `sites` into `cal`, from the workspace that the step's reply holds
 /// (`running`).
-// TODO(rusty-bends-overhaul): nobody is lent the workspace before the last site is read.
+// TODO(proof #1217): nobody is lent the workspace before the last site is read.
 fn measure(cal: &Calibration, s: &mut Session<'_, '_>, sites: &[Site], rows: usize, _running: &Running) -> Result<()> {
     Ok(cal.fold(s.s, s.buf.scratch, sites, rows)?)
 }
 
 /// The next tile of a text of which `left` is still to be read: the widest of `widths` that it
 /// fills, or 8 rows, padded with its last token.
-// TODO(rusty-bends-overhaul): a tile holds the next tokens in order, and only the last one of a
+// TODO(proof #1217): a tile holds the next tokens in order, and only the last one of a
 // text is padded.
 fn tile(widths: &[usize], left: &[i32]) -> Result<(Vec<i32>, usize)> {
     let last = *left.last().ok_or("a calibration tile without tokens")?;
@@ -41,7 +41,7 @@ fn tile(widths: &[usize], left: &[i32]) -> Result<(Vec<i32>, usize)> {
 
 impl Resident<'_, '_> {
     /// Measures `prompt`, read from its start, and generates nothing.
-    // TODO(rusty-bends-overhaul): every token is read once and in order, and only the rows of tokens
+    // TODO(proof #1217): every token is read once and in order, and only the rows of tokens
     // are measured, never the padding behind the last.
     pub(in crate::engine::qwen4::direct) fn calibrate(&mut self, prompt: &[i32], cal: &Calibration, stop: &AtomicBool) -> Result<GenReport> {
         let s = &mut self.session;

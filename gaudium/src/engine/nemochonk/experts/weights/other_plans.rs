@@ -67,7 +67,7 @@ impl MtpMoeWeightsPlan {
         Self::from_spec_with_precision(spec, layer_idx, DensePrecision::Bf16)
     }
 
-    // TODO(rusty-bends-overhaul): when proj_precision == Fp8, down_proj/up_proj/shared_w1/shared_w2
+    // TODO(proof #1217): when proj_precision == Fp8, down_proj/up_proj/shared_w1/shared_w2
     // satisfy fits_fp8_linear(k, n), every scale slice is 128B-aligned, and all slices are pairwise
     // disjoint within total_bytes.
     pub fn from_spec_with_precision(
@@ -420,7 +420,7 @@ impl HeadWeightsPlan {
         Self::from_spec_with_precision(spec, DensePrecision::Bf16)
     }
 
-    // TODO(rusty-bends-overhaul): when precision == Fp8, fits_fp8_linear(dim, vocab_size) holds,
+    // TODO(proof #1217): when precision == Fp8, fits_fp8_linear(dim, vocab_size) holds,
     // output_w is vocab_size * dim bytes, output_w_scale is vocab_size * 2 bytes (128B-aligned),
     // and all slices are pairwise disjoint within total_bytes.
     pub fn from_spec_with_precision(

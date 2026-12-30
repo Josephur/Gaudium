@@ -21,7 +21,7 @@ pub struct V2Placement {
 /// Each supplied scan names a V2 block, its shared expert precision and the estimated
 /// nanoseconds saved per step by expanding it. Zero keeps that block packed.
 /// Host headroom is the available concurrent staging budget after other reservations.
-// TODO(rusty-bends-overhaul): only the scanned FFN charge changes, with all other reservations and the largest scratch retained.
+// TODO(proof #1217): only the scanned FFN charge changes, with all other reservations and the largest scratch retained.
 pub fn plan_v2_storage<'a>(
     spec: &NemoChonkSpec,
     mut request: PlacementRequest,

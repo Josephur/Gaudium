@@ -162,7 +162,7 @@ pub fn resolve_budget(
     beside_bytes: u64,
     mem: &crate::hostmem::HostMemory,
 ) -> Result<(u64, String), String> {
-    use crate::verified::{
+    use crate::decisions::{
         hc_beside_pinned, hc_budget_fits, hc_default_allowed, hc_default_budget, hc_default_share,
     };
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;

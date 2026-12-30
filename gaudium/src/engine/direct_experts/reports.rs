@@ -69,7 +69,7 @@ impl Counters {
     }
 
     /// Switches the reports of `s` on. The first one is asked for here, behind `granted`.
-    // TODO(rusty-bends-overhaul): the first report has the same limit as every later one, and is asked
+    // TODO(proof #1217): the first report has the same limit as every later one, and is asked
     // for only while this process holds the grant of the card.
     pub(crate) fn start(s: &mut impl Reporting, granted: impl FnOnce() -> Result<()>) -> Result<Self> {
         s.limit(MME_REPORT_LIMIT)?;
@@ -81,7 +81,7 @@ impl Counters {
     /// Between two programs, before a step or a request: the host reads the counters itself from here on
     /// where the session's reports might not last. Their numbers never start again. This sends nothing to
     /// the card.
-    // TODO(rusty-bends-overhaul): no step and no request starts with fewer than SPARE reports left.
+    // TODO(proof #1217): no step and no request starts with fewer than SPARE reports left.
     pub(crate) fn before_step(&mut self, s: &mut impl Reporting) -> Result<()> {
         let left = s.left().unwrap_or(0);
         if self.0 && left < SPARE {
@@ -99,7 +99,7 @@ pub(crate) struct Looked(Option<String>);
 
 /// Where an engine of `s` still owes a report, looks for it, at most [`LAST_LOOK`] long. The owner asks
 /// before anything else of its own reaches the card, the readers of its displays too.
-// TODO(rusty-bends-overhaul): an owner waits for a missing report for a limited time only.
+// TODO(proof #1217): an owner waits for a missing report for a limited time only.
 pub(crate) fn last_look(s: &mut impl Reporting) -> Looked {
     look_within(s, LAST_LOOK)
 }
@@ -126,7 +126,7 @@ pub(crate) fn look_within(s: &mut impl Reporting, longest: Duration) -> Looked {
 /// Closes `s` behind its last look. An error if a report was still missing at that look, even one that
 /// came during it. (One that came before is as good as any: the session closes in order, and the error of
 /// the program it belongs to tells what follows: behind the first one the load has failed.)
-// TODO(rusty-bends-overhaul): a session whose engines owe a report at its last look is never closed
+// TODO(proof #1217): a session whose engines owe a report at its last look is never closed
 // without an error.
 pub(crate) fn end(s: impl Reporting, looked: Looked) -> Result<()> {
     s.end()?;

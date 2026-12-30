@@ -40,7 +40,7 @@ pub struct StreamSplit {
 
 impl StreamSplit {
     /// The split of a scan over `active_keys`, `None` where it stays whole.
-    // TODO(rusty-bends-overhaul): for every key count in 1..=active_keys exactly one head runs, and its
+    // TODO(proof #1217): for every key count in 1..=active_keys exactly one head runs, and its
     // top is not below that count.
     pub fn of(active_keys: u32) -> Option<Self> {
         if active_keys < STREAM_SPLIT_MIN_KEYS || !active_keys.is_multiple_of(DSA_STREAM_TILE_K) {

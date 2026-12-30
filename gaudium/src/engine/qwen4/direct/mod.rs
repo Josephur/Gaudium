@@ -75,7 +75,7 @@ const HEADER: usize = MAGIC.len() + 64;
 const PAGE: u64 = 4096;
 const POISON: u8 = 0xa5;
 
-// TODO(rusty-bends-overhaul): Only complete, finite BF16 operands at the pinned geometry enter replay.
+// TODO(proof #1217): Only complete, finite BF16 operands at the pinned geometry enter replay.
 fn validate(input: &[u8], weights: &[u8], expected: &[u8]) -> Result<(), String> {
     if (input.len(), weights.len(), expected.len()) != (ROW, EXPERTS * MATRIX, EXPERTS * OUT) {
         return Err("Qwen4 W12 capture has the wrong geometry".into());
@@ -170,7 +170,7 @@ struct Memory {
 }
 
 impl Memory {
-    // TODO(rusty-bends-overhaul): The data pool cannot overlap any byte of the executable pages.
+    // TODO(proof #1217): The data pool cannot overlap any byte of the executable pages.
     fn new(sram: Span, pages: Span, weights: Span) -> Result<Self, String> {
         if sram
             != Arena::sram(SRAM_BYTES)
@@ -202,7 +202,7 @@ struct Plan {
     page: Span,
 }
 
-// TODO(rusty-bends-overhaul): All resident tensors and guarded scratch are disjoint, with one whole page per slot.
+// TODO(proof #1217): All resident tensors and guarded scratch are disjoint, with one whole page per slot.
 fn plan(memory: Memory, program: usize) -> Result<Plan, String> {
     if program >= PROGRAMS {
         return Err("W12 program out of range".into());
@@ -235,7 +235,7 @@ fn plan(memory: Memory, program: usize) -> Result<Plan, String> {
     allocate().map_err(|e| e.to_string())
 }
 
-// TODO(rusty-bends-overhaul): Two complete engine programs, one WD and the per-engine ECB lists fit a single page.
+// TODO(proof #1217): Two complete engine programs, one WD and the per-engine ECB lists fit a single page.
 // Pinned G2CFirm direct MME layout, Tier A. The static and dynamic fetches
 // share the command page. A program length describes one engine.
 fn command(memory: Memory, index: usize, signals: u32) -> Result<(Job, Vec<u8>), String> {
@@ -303,7 +303,7 @@ fn mme_activation(
     Ok((job, image))
 }
 
-// TODO(rusty-bends-overhaul): No disabled output row or guard changes, including on repeated submissions.
+// TODO(proof #1217): No disabled output row or guard changes, including on repeated submissions.
 fn compare(index: usize, bytes: &[u8], expected: &[u8]) -> Result<(), String> {
     if bytes.len() != (TILE_ROWS as usize + 2) * OUT
         || expected.len() != OUT

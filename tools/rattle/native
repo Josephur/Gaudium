@@ -21,7 +21,7 @@ DRIVER = Path(__file__).resolve()
 ENGINE = DRIVER.parents[2] / "gaudium"
 # Dependency order. The last crate is the entry point. Use the original Rust
 # edition for shared sources and the file's dialect for OpenRattle sources.
-SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
+DECISIONS = ("gaudium_decisions", "decisions/src/lib.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = "both/src/process/spawn_x86_64.S"
@@ -41,7 +41,7 @@ ENGINE_PROGRAMS = {
     "rapid-family": ("rapid-family",),
 }
 ENGINE_CRATES = [
-    SNAPSHOT, FILES, TEXT, BOTH,
+    DECISIONS, FILES, TEXT, BOTH,
     ("gaudium_base", "base/src/lib.rs"),
     PICTURES, VIDEO,
     ("gaudium_card", "card/src/lib.rs"),
@@ -69,7 +69,7 @@ ASSEMBLY = {
 }
 TABLE_BYTES = 16 << 20
 MEDIA = [
-    SNAPSHOT,
+    DECISIONS,
     FILES,
     BOTH,
     ("gaudium_base", "base/src/openrattle_media.rs"),
@@ -89,7 +89,7 @@ PROGRAMS = {
         ("gaudium_stream_check", "card/tests/stream_contract.rs"),
     ],
     "checkpoint": [
-        SNAPSHOT,
+        DECISIONS,
         FILES,
         TEXT,
         ("gaudium_tokens", "src/cli/tokens.rs"),

@@ -53,7 +53,7 @@ impl Group {
 
     /// Refuses, before a card is opened, what cards that read together cannot do yet: whether the load has
     /// it, and what it is.
-    // TODO(rusty-bends-overhaul): no request of a load that passed gets another reply than on one card.
+    // TODO(proof #1217): no request of a load that passed gets another reply than on one card.
     pub(crate) fn check(&self, not_yet: &[(bool, &str)]) -> Result<()> {
         match not_yet.iter().find(|(asked, _)| *asked) {
             Some((_, what)) => Err(format!("{} cards that read prompts together do not take {what} yet", self.cards).into()),
@@ -84,7 +84,7 @@ fn range(s: Span) -> Range<u64> {
 impl Leaves {
     /// Those of a load whose prompts leave `state`, in blocks of `rows` rows. `parts`: its caches and the
     /// pieces its state consists of, each with the layer it belongs to.
-    // TODO(rusty-bends-overhaul): the pieces are the whole state, each byte once, and every cache is named.
+    // TODO(proof #1217): the pieces are the whole state, each byte once, and every cache is named.
     pub(crate) fn of(state: &PromptState, rows: u64, parts: &[(Span, usize)]) -> std::result::Result<Self, String> {
         let no = |why: String| Err(format!("{}: {why}", state.what));
         let caches: Vec<Span> = state.rows.iter().flat_map(|p| p.caches.iter().copied()).collect();
@@ -108,7 +108,7 @@ impl Leaves {
 
     /// Blocks that leave this and blocks that leave `other` by turns, the first one this. The two differ
     /// only in where the state lies.
-    // TODO(rusty-bends-overhaul): blocks of all kinds hand on the same things in the same order.
+    // TODO(proof #1217): blocks of all kinds hand on the same things in the same order.
     pub(crate) fn in_turn_with(mut self, other: Self) -> std::result::Result<Self, String> {
         let told = |l: &Self| -> Vec<(Goes, u64, String)> { l.carried[0].iter().map(|(c, name)| (c.goes, c.from.end - c.from.start, name.clone())).collect() };
         let rows = |l: &Self| -> Vec<_> { l.carried[0].iter().filter(|(c, _)| c.goes == Goes::All).map(|(c, _)| c.clone()).collect() };
@@ -138,7 +138,7 @@ pub(crate) struct Moves {
 
 impl Moves {
     /// `uses`: what each launch of a block reads and writes of what `leaves` names, for every kind of block.
-    // TODO(rusty-bends-overhaul): a thing leaves behind the same launch of every block and arrives in front
+    // TODO(proof #1217): a thing leaves behind the same launch of every block and arrives in front
     // of the same one, of whatever kind the two are.
     pub(crate) fn new(leaves: &Leaves, uses: &[Vec<Uses>]) -> Result<Self> {
         let carried: Vec<Vec<Carried>> = leaves.carried.iter().map(|kind| kind.iter().map(|c| c.0.clone()).collect()).collect();
@@ -163,7 +163,7 @@ impl Moves {
         let caches: Vec<_> = moves.iter().map(of).collect();
         let names = moves.iter().map(|m| leaves.carried[0][m.what[0]].1.clone()).collect();
         let grain = leaves.saved.iter().map(|s| s.block).max().unwrap_or(1);
-        // TODO(rusty-bends-overhaul): a block of prompt rows is whole pieces of every form of cache.
+        // TODO(proof #1217): a block of prompt rows is whole pieces of every form of cache.
         if leaves.rows == 0 || leaves.saved.iter().any(|s| s.block == 0 || !grain.is_multiple_of(s.block)) || !leaves.rows.is_multiple_of(grain) {
             return Err(format!("{}: blocks of {} rows do not end where its caches' rows do", leaves.what, leaves.rows).into());
         }
@@ -188,7 +188,7 @@ impl Moves {
         self.ranges(m, pos, |c| &c.to)
     }
 
-    // TODO(rusty-bends-overhaul): the ranges of a cache are exactly the block's rows of it, and what
+    // TODO(proof #1217): the ranges of a cache are exactly the block's rows of it, and what
     // leaves and what arrives have the same lengths in the same order.
     fn ranges(&self, m: usize, pos: u64, side: impl Fn(&Carried) -> &Range<u64>) -> Result<Vec<Range<u64>>> {
         let at = &self.moves[m];
@@ -361,7 +361,7 @@ impl Relay {
     }
 
     /// It is over: if this card did not read it with the others, they learn that now.
-    // TODO(rusty-bends-overhaul): every card answers once for each request that all got.
+    // TODO(proof #1217): every card answers once for each request that all got.
     pub(crate) fn over(&self) {
         if !self.told.replace(true) {
             self.board.pass();
@@ -370,7 +370,7 @@ impl Relay {
 
     /// This card cannot read the prompt it got with the others. They learn it now and not when its reply is
     /// complete: they wait [`PATIENCE`] for it and give up the group behind that.
-    // TODO(rusty-bends-overhaul): a card that got a prompt with the others begins it with them or says at once
+    // TODO(proof #1217): a card that got a prompt with the others begins it with them or says at once
     // that it does not.
     pub(crate) fn alone(&self, who: Together) -> Read {
         self.over();
@@ -438,7 +438,7 @@ impl Relay {
     }
 
     /// Whether the drafter reads the rows of `block`.
-    // TODO(rusty-bends-overhaul): from the first block it reads on it reads every one.
+    // TODO(proof #1217): from the first block it reads on it reads every one.
     fn drafts(&self, block: usize) -> bool {
         self.now.is_some_and(|(_, first, from)| from.is_some_and(|row| first + (block + 1) * self.rows() > row))
     }
@@ -466,7 +466,7 @@ impl Relay {
     /// Reads the blocks of `asked` together with the other cards. Every card calls this with the same.
     /// `cancelled` and `progress` (told the rows read, says whether to stop) of the card that goes on end
     /// the prompt for all cards. The other cards' own are not asked.
-    // TODO(rusty-bends-overhaul): every block is read by one card, behind the state of the block before
+    // TODO(proof #1217): every block is read by one card, behind the state of the block before
     // it and the rows of all, and only the card that has them all goes on.
     pub(crate) fn read(&mut self, reader: &mut impl Reader, asked: &Asked<'_>, cancelled: &dyn Fn() -> bool, progress: &dyn Fn(usize) -> Result<bool>) -> Result<Read> {
         let who = asked.who;
@@ -530,7 +530,7 @@ impl Relay {
             if !whole {
                 return Ok(None);
             }
-            // TODO(rusty-bends-overhaul): behind its block a card has handed on all that the next one needs.
+            // TODO(proof #1217): behind its block a card has handed on all that the next one needs.
             if turn.launch != turn.relay.moves.launches || turn.drafted != turn.relay.drafts(block) {
                 return Err(format!("a block of {} launches, of which {} ran in turn", turn.relay.moves.launches, turn.launch).into());
             }
@@ -576,7 +576,7 @@ pub(crate) struct Turn<'r> {
 
 impl Turn<'_> {
     /// In front of launch `launch`.
-    // TODO(rusty-bends-overhaul): the launches of a block come in order, none left out.
+    // TODO(proof #1217): the launches of a block come in order, none left out.
     pub(crate) fn before(&mut self, card: &mut impl Hbm, launch: usize) -> Result<()> {
         if launch != self.launch {
             return Err(format!("launch {launch} of a block in the place of {}", self.launch).into());
@@ -594,7 +594,7 @@ impl Turn<'_> {
     }
 
     /// The runs of launches between which nothing comes or goes, for a family that submits several at once.
-    // TODO(rusty-bends-overhaul): the runs are all launches in order, and every move lies between two.
+    // TODO(proof #1217): the runs are all launches in order, and every move lies between two.
     pub(crate) fn runs(&self) -> Vec<Range<usize>> {
         let moves = &self.relay.moves;
         let mut cuts: Vec<usize> = moves.moves.iter().flat_map(|m| [m.before, m.after + 1]).chain([0, moves.launches]).collect();

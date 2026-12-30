@@ -25,7 +25,7 @@ pub struct VdecConfig {
 impl Default for VdecConfig {
     // A damaged video can make a decoder core report an uncorrectable memory error, and the driver
     // answers that with a reset of the card: the cores are used only by choice.
-    // TODO(rusty-bends-overhaul): without `--vdec auto` or `gaudi2` no decoder core is opened.
+    // TODO(proof #1217): without `--vdec auto` or `gaudi2` no decoder core is opened.
     fn default() -> Self {
         Self {
             mode: VdecMode::VdecModeCpu,

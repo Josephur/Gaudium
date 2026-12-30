@@ -341,8 +341,8 @@ its own layout fails its load. The response reports what parking did under
 The decisions (what is parked and when, slot layout, which tiles a copy skips, which entry a
 request is restored from; for the transport: whether it may open, range checks, command ring
 placement and wrap, submission size against the counter, completion, and the rule that
-nothing is freed under a copy that may still run) are in `gaudium/verified/prefix_park.bend`
-and `gaudium/verified/net_edma.bend`.
+nothing is freed under a copy that may still run) are in `gaudium/decisions/src/prefix_park.rs`
+and `gaudium/decisions/src/net_edma.rs`.
 
 ## Several lanes
 

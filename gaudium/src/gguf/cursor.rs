@@ -1,6 +1,6 @@
 //! Bounds-checked binary cursor and header / KV / tensor-index parser for GGUF v2/v3 files.
 
-use crate::verified as v;
+use crate::decisions as v;
 
 use super::file::TensorInfo;
 use super::types::{GgmlType, ValueType};

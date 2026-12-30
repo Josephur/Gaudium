@@ -66,7 +66,7 @@ pub(crate) enum MixerSplit {
 
 impl MixerSplit {
     /// The pieces of a tile of `rows` when it runs in a loop.
-    // TODO(rusty-bends-overhaul): the pieces are whole, cover the tile and are at most MAX_PIECES.
+    // TODO(proof #1217): the pieces are whole, cover the tile and are at most MAX_PIECES.
     pub(crate) fn pieces(self, rows: u32) -> Option<u32> {
         let n = rows / PREFILL_MIXER_CHUNK_ROWS;
         (self != Self::Off && n > 1 && n as usize <= MAX_PIECES && rows.is_multiple_of(PREFILL_MIXER_CHUNK_ROWS))
@@ -106,7 +106,7 @@ impl Default for TileOptions {
 }
 
 impl TileOptions {
-    // TODO(rusty-bends-overhaul): a setting that needs another one is refused without it, never dropped.
+    // TODO(proof #1217): a setting that needs another one is refused without it, never dropped.
     #[cfg(test)]
     pub(super) fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Self::parse_in(get, None)
@@ -115,7 +115,7 @@ impl TileOptions {
     /// [`Self::parse`] with the command area of the load: `area` where the parent of a load chose
     /// it for the load it is starting, else that of the profile the process itself runs on (a
     /// worker's is the one its parent started it on).
-    // TODO(rusty-bends-overhaul): a parent plans with its choice and a worker with the patch it was
+    // TODO(proof #1217): a parent plans with its choice and a worker with the patch it was
     // started on, which is the one its parent planned with.
     pub(super) fn parse_in(get: impl Fn(&str) -> Option<String>, area: Option<u64>) -> Result<Self, String> {
         let word = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -179,7 +179,7 @@ impl TileOptions {
     /// The widest tile whose load on `cards` cards takes the chained schedule without being asked:
     /// on one card the widest one the engine admits by itself, on more cards 1,024 rows, the
     /// widest their chain was measured with.
-    // TODO(rusty-bends-overhaul): the plan of a load and the stage that opens the card name the same
+    // TODO(proof #1217): the plan of a load and the stage that opens the card name the same
     // width, so a chain the plan kept scratch for is the chain the stage runs.
     pub(crate) const fn auto_chain_rows(&self, cards: usize) -> u32 {
         if cards == 1 && self.two_resident() { MAX_WIDE_MOE_ROWS } else { NEMOCHONK_TILE_ROWS }
@@ -187,7 +187,7 @@ impl TileOptions {
 
     /// The width of a prompt's tiles on cards opened with tiles of `full`, where the length of
     /// the prompt asks for `rows`: with two resident widths, one of those two.
-    // TODO(rusty-bends-overhaul): with two resident widths no prompt asks for a third one.
+    // TODO(proof #1217): with two resident widths no prompt asks for a third one.
     pub(crate) fn resident_width(&self, rows: u32, full: u32) -> u32 {
         if self.two_resident() && rows < full { NEMOCHONK_TILE_ROWS.min(full) } else { rows.min(full) }
     }
@@ -195,7 +195,7 @@ impl TileOptions {
     /// The rows a masked prompt cuts its rest into below a full tile of `full`: with two resident
     /// widths the narrow one, which is prepared at the start, so the rest never asks for a third
     /// width. Without them `None`, and the rest takes its largest power of two.
-    // TODO(rusty-bends-overhaul): `Some` only where the narrow width is resident beside a wider full one.
+    // TODO(proof #1217): `Some` only where the narrow width is resident beside a wider full one.
     pub(crate) const fn rest_rows(&self, full: u32) -> Option<usize> {
         if self.two_resident() && full > NEMOCHONK_TILE_ROWS { Some(NEMOCHONK_TILE_ROWS as usize) } else { None }
     }
@@ -209,7 +209,7 @@ impl TileOptions {
     /// was asked for is that of tiles wider than 1,024 rows, and narrower tiles keep the common one:
     /// their experts have few rows each, so slots of 64 rows are mostly padding (a tile of 1,024
     /// rows ran 280 ms with them and 247 to 251 ms with slots of 32).
-    // TODO(rusty-bends-overhaul): the height a program is built with is the one its pages and its
+    // TODO(proof #1217): the height a program is built with is the one its pages and its
     // scratch were counted with; outside the wide command area it is the one asked for.
     pub(crate) const fn slot_rows(&self, rows: u32) -> u32 {
         if self.wide_commands() > 0 && rows <= NEMOCHONK_TILE_ROWS { DEFAULT_PREFILL_SLOT_H } else { self.slot_h }
@@ -224,7 +224,7 @@ impl TileOptions {
         }
     }
 
-    // TODO(rusty-bends-overhaul): no card opens with tiles above 4,096 rows unless the experts have
+    // TODO(proof #1217): no card opens with tiles above 4,096 rows unless the experts have
     // slots of 64 rows, the mixers run in pieces and one context length is resident at a time.
     pub(crate) fn check_rows(&self, rows: u32) -> Result<(), String> {
         if rows == 0 || rows > V2_MAX_WIDE_MOE_ROWS {
@@ -239,7 +239,7 @@ impl TileOptions {
     }
 
     /// Refuses, before a card opens, the weight formats and attention settings these have no programs for.
-    // TODO(rusty-bends-overhaul): a load that runs in pieces has a program for each of its formats.
+    // TODO(proof #1217): a load that runs in pieces has a program for each of its formats.
     pub(crate) fn check_formats(&self, rows: u32, formats: &StageFormats) -> Result<(), String> {
         if self.split == MixerSplit::Off || rows <= PREFILL_MIXER_CHUNK_ROWS {
             return Ok(());
@@ -260,7 +260,7 @@ impl TileOptions {
     /// Short prompts need enough tiles to keep every card busy: twice as many as there are cards.
     /// With 512 as the short width there are only two widths, so no prompt waits for a third set
     /// of programs.
-    // TODO(rusty-bends-overhaul): a width in 512..=rows; one card or no setting keeps `rows`.
+    // TODO(proof #1217): a width in 512..=rows; one card or no setting keeps `rows`.
     pub(crate) fn prompt_width(&self, left: usize, rows: u32, cards: usize) -> u32 {
         let Some(short) = self.short_tile.filter(|_| cards > 1 && rows > SHORT_TILE_ROWS) else {
             return rows;

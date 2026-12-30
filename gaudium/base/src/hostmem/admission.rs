@@ -10,7 +10,7 @@ pub const ROOM: u64 = 16 << 30;
 /// that may take up to `prompts`: whether the table goes to memory, and the most the prompts may
 /// take beside it. The table comes first, and the prompts give way to it, unless their budget is
 /// `named` by the user: that one stays whole.
-// TODO(rusty-bends-overhaul): a table in memory, the prompts beside it and ROOM fit in `free`; the
+// TODO(proof #1217): a table in memory, the prompts beside it and ROOM fit in `free`; the
 // prompts never get more than `prompts`, and all of it without a table or with a named budget.
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn share(free: u64, table: u64, prompts: u64, named: bool) -> (bool, u64) {
@@ -44,7 +44,7 @@ pub struct Stage {
 }
 
 /// The most host memory the steps `stages` hold at one moment, and the step that is.
-// TODO(rusty-bends-overhaul): the peak is the largest, over the steps, of what all steps up to it keep
+// TODO(proof #1217): the peak is the largest, over the steps, of what all steps up to it keep
 // plus its own scratch; it never falls when a step is added or grows.
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn peak(stages: &[Stage]) -> (u64, &'static str) {
@@ -173,7 +173,7 @@ impl Admitted {
     /// Asks for `need` bytes with `available` bytes available at this moment ([`HostMemory`]
     /// read now, or the store's reading of it): the verified `hm_admit`. `None`: refused.
     pub fn ask(need: u64, available: u64) -> Option<Self> {
-        crate::verified::hm_admit(need, available).then_some(Self { left: need })
+        crate::decisions::hm_admit(need, available).then_some(Self { left: need })
     }
 
     /// Bytes not yet taken out of the leave.
@@ -184,13 +184,13 @@ impl Admitted {
     /// Takes `bytes` out of the leave for one mapping or one pinned allocation (the verified
     /// `hm_covers`, `hm_left`). A leave that has less is an error and stays as it is.
     pub fn draw(&mut self, bytes: u64) -> Result<(), String> {
-        if !crate::verified::hm_covers(self.left, bytes) {
+        if !crate::decisions::hm_covers(self.left, bytes) {
             return Err(format!(
                 "host memory: {bytes} bytes were not admitted ({} bytes of the leave are left)",
                 self.left
             ));
         }
-        self.left = crate::verified::hm_left(self.left, bytes);
+        self.left = crate::decisions::hm_left(self.left, bytes);
         Ok(())
     }
 }

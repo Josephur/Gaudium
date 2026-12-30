@@ -209,7 +209,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let stage = placement.stages.get(open.rank).ok_or("unknown worker rank")?;
         let gdp_state_slots = if open.max_step_rows > 1 || include_mtp { 2 } else { 1 };
         let gdp_max_draft_rows = open.max_step_rows.max(4);
-        // TODO(rusty-bends-overhaul): the stage this worker loads is the one its parent placed:
+        // TODO(proof #1217): the stage this worker loads is the one its parent placed:
         // the same checkpoint, settings and sizes give the same cut and the same formats.
         // The readers and the tower beside them are part of the bytes both count.
         if stage.total_hbm_bytes != open.planned_hbm_bytes {
@@ -344,7 +344,7 @@ pub struct LiveClusterLaunch {
 /// Validates requested multi-card transport BEFORE opening any card or spawning workers
 /// (`AGENTS.md §3b`, `§6.3`). Never silently downgrades `NicRawDb` / `NicWtd` / `VendorNicFw`
 /// to `HostMemory`.
-// TODO(rusty-bends-overhaul): no live card is opened when an unsupported or unauthenticated
+// TODO(proof #1217): no live card is opened when an unsupported or unauthenticated
 // multi-card transport is requested; every refusal is explicit and pre-open.
 pub fn validate_live_transport_launch(
     world_size: usize,
@@ -402,7 +402,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     workspace: Option<BlockWorkspace>,
     grant: direct_owner::Grant<'_>,
 ) -> Result<(CardCluster, PlacementPlan), String> {
-    // TODO(rusty-bends-overhaul): reuse only the sizing index for the selected checkpoint.
+    // TODO(proof #1217): reuse only the sizing index for the selected checkpoint.
     if spec.checkpoint_dir.as_ref() != Some(&launch.model_dir) {
         return Err("NemoChonk launch checkpoint changed".into());
     }
@@ -418,7 +418,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let _ = Coefficients::verify(H6_VERSION, &launch.h6_bytes)
         .map_err(|e| format!("verify H6: {e}"))?;
     let requested = parse_pci_list(&launch.raw_pcis)?;
-    // TODO(rusty-bends-overhaul): never forward a single-card queue lease to multiple rank workers.
+    // TODO(proof #1217): never forward a single-card queue lease to multiple rank workers.
     if requested.len() > 1 && grant.is_some() {
         return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
     }
@@ -461,7 +461,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             .ok_or_else(|| format!("HBM probe failed on {}", info.pci))?;
         dram_min = dram_min.min(total);
     }
-    // TODO(rusty-bends-overhaul): plan with the same minimum capacity sent to every worker so their stage boundaries agree.
+    // TODO(proof #1217): plan with the same minimum capacity sent to every worker so their stage boundaries agree.
     let budgets: Vec<CardBudget> = resolved.iter()
         .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram_min, false))
         .collect();
@@ -525,7 +525,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
         let options = PrefillOptions::from_env()?;
         let vision = vision_weights(spec, include_vision, vision_max_patches)?;
-        // TODO(rusty-bends-overhaul): reject any oversized rank before the first worker can acquire a device.
+        // TODO(proof #1217): reject any oversized rank before the first worker can acquire a device.
         let check = |stage: &_| {
             let arena = StageArenaPlan::plan_with_formats(
                 spec, &placement, &arena_budget(stage, vision)?, state_opts, tile_rows, 2, max_step_rows, &formats,

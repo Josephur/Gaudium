@@ -275,7 +275,7 @@ impl<F> Reorder<F> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every picture comes out exactly once.
+    // TODO(proof #1217): every picture comes out exactly once.
     pub fn push(&mut self, c: Coded<F>) {
         if c.first {
             self.release(0);

@@ -160,7 +160,7 @@ impl BaseSummary {
 
 #[inline]
 pub(super) fn validate_rank(rank: usize) -> Result<(), String> {
-    // TODO(rusty-bends-overhaul): prove rank in 1..=MAX_RANK enforces bounded allocations and gradient-live factors
+    // TODO(proof #1217): prove rank in 1..=MAX_RANK enforces bounded allocations and gradient-live factors
     if rank == 0 || rank > MAX_RANK {
         return Err(format!("rank must be in 1..={MAX_RANK}, got {rank}"));
     }

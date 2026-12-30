@@ -9,7 +9,7 @@ use std::ops::Range;
 const THREADS: usize = 16;
 
 /// Calls `job(i, row i)` for every `per` elements of `out`.
-// TODO(rusty-bends-overhaul): every row of `out` goes to one call, with its own index.
+// TODO(proof #1217): every row of `out` goes to one call, with its own index.
 pub(crate) fn par_rows<T: Send>(out: &mut [T], per: usize, job: impl Fn(usize, &mut [T]) + Sync) -> Result<(), Parked> {
     par_rows_with_threads(out, per, host_vision_threads().min(THREADS), job)
 }
@@ -17,7 +17,7 @@ pub(crate) fn par_rows<T: Send>(out: &mut [T], per: usize, job: impl Fn(usize, &
 /// Calls `job(i, row i)` for every `per` elements of `out`, strictly bounded to at most
 /// `threads.clamp(1, THREADS)` simultaneous threads (`threads == 1` executes inline with zero
 /// spawned OS threads).
-// TODO(rusty-bends-overhaul): every row of `out` goes to one call with its own index, using at
+// TODO(proof #1217): every row of `out` goes to one call with its own index, using at
 // most `threads.clamp(1, THREADS)` concurrent workers and zero spawned threads when `threads <= 1`.
 pub(crate) fn par_rows_with_threads<T: Send>(
     out: &mut [T],
@@ -99,7 +99,7 @@ impl<'p, T> Picked<'p, T> {
     }
 
     /// The next piece, whole values of `N` bytes.
-    // TODO(rusty-bends-overhaul): part i holds the values of its range that arrived, in order.
+    // TODO(proof #1217): part i holds the values of its range that arrived, in order.
     pub(super) fn take<const N: usize>(&mut self, piece: &[u8], of: impl Fn([u8; N]) -> T) {
         let values = piece.as_chunks::<N>().0;
         for (part, out) in self.parts.iter().zip(&mut self.out) {

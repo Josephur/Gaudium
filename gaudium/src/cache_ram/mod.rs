@@ -15,8 +15,8 @@
 //! - the prompt's tokens and image runs, by which a later prompt is compared with it.
 //!
 //! The store knows no device. The engine (`engine/host_tier.rs`) asks it where bytes go and
-//! copies them through its transfer ring. Every decision here is the verified core's
-//! (`verified/host_cache.bend`, and the host-tier section of `verified/kv_pool.bend`): which
+//! copies them through its transfer ring. Every decision here is the decision crate's
+//! (`gaudium/decisions/src/host_cache.rs`, and the host-tier section of `gaudium/decisions/src/kv_pool.rs`): which
 //! entry a prompt may resume from and where, whether a prompt continues an entry, the life of
 //! an entry with its bounded commit, who leaves when the budget is full, and the byte ledger
 //! (`allocated + free == budget`, the locked rules of the block pool counted in bytes).
@@ -47,8 +47,8 @@ use crate::core::kv_pool::BlockPoolTracker;
 use crate::engine::qwen3::prefix_cache::ImageId;
 use crate::hostmem::{Admitted, AnonMap};
 #[cfg(test)]
-use crate::verified::{hc_continue_pick, hc_resume_better, hc_ring_due, hc_save_need};
-use crate::verified::{
+use crate::decisions::{hc_continue_pick, hc_resume_better, hc_ring_due, hc_save_need};
+use crate::decisions::{
     hc_busy, hc_can_evict, hc_evict_before, hc_host_counted, hc_pins, hc_room, hc_spare_credit,
     hc_spares_return, hc_take_now, hc_tiles, hm_fresh, pc_boundary, HcRoom,
 };
@@ -373,7 +373,7 @@ impl HostCache {
     /// One kept position leaves that its conversation can do without ([`Entry::extras`]): of the entry
     /// used least recently that has one and that no copy reads or writes, the one nearest the start of
     /// the prompt. With `spare_own` none of `target`'s. `false`: there is none.
-    // TODO(rusty-bends-overhaul): an entry with a position to resume from still has its last one
+    // TODO(proof #1217): an entry with a position to resume from still has its last one
     // afterwards, and an entry that is read, or that another save writes, loses none.
     fn drop_state(&mut self, target: Option<u64>, spare_own: bool, need: u64) -> bool {
         let mut victim: Option<(u64, u64, u64)> = None;

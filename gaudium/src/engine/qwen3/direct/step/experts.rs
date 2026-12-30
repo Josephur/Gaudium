@@ -87,7 +87,7 @@ impl Words for Taking<'_> {
     }
     /// These programs have the addresses of a plan, where a session may have its words: only their kernels
     /// and tables count.
-    // TODO(rusty-bends-overhaul): no program lowered through this one runs.
+    // TODO(proof #1217): no program lowered through this one runs.
     fn storage(&self) -> Result<Span> {
         self.0.routes.stand_in()
     }
@@ -102,7 +102,7 @@ impl Words for Taking<'_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): a program prepared from a staged library has the words and kernels it was
+// TODO(proof #1217): a program prepared from a staged library has the words and kernels it was
 // given before, or is refused.
 impl Words for &Taken {
     fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
@@ -168,7 +168,7 @@ impl Lower<'_> {
 }
 
 /// Lowers the passes into their places, each section's behind the route words of its descriptors.
-// TODO(rusty-bends-overhaul): the word of descriptor `n` of a program is word `n` of its table, and
+// TODO(proof #1217): the word of descriptor `n` of a program is word `n` of its table, and
 // a pass publishes exactly the words of its own descriptors.
 pub(in super::super) fn place(waiting: Vec<Waiting>, parts: &mut [Section], to: &mut dyn Words) -> Result<()> {
     let mut tables = BTreeMap::new();

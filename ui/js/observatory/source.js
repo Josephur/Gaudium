@@ -1,6 +1,8 @@
 // Where the observatory's records come from: the live server or a file.
-import { frame, kept, ordered, parseTrace, SCHEMA, LIVE_PAGE_MS } from './trace.js';
-import { loadSettings } from '../lib/settings.js';
+import {
+  frame, HIDDEN_LIMIT_MS, HIDDEN_PAGE_MS, kept, LIVE_PAGE_MS, ordered, parseTrace, SCHEMA,
+} from './trace.js';
+import { BACKGROUND_KEY, loadBackground, loadSettings, saveBackground } from '../lib/settings.js';
 
 // Files and the example replays are local to this tab. No URL parameter
 // can redirect the authenticated request away from the serving origin.
@@ -9,7 +11,9 @@ export function source({ show, notify, state }) {
   let live = [], stream, cursor, losses = 0, retries = 0, frozen = false;
   const file = document.getElementById('file');
   const local = location.protocol === 'file:' || !!document.getElementById('embedded-trace');
-  const labels = {file:'File',replay:'Replay',snapshot:'Snapshot',live:'Paused'};
+  const title = document.title;
+  let hiddenAt = 0;
+  const labels = {file:'File',replay:'Demo',snapshot:'Snapshot',live:'Paused'};
   function stop() {
     version++;
     clearTimeout(timer);
@@ -24,26 +28,32 @@ export function source({ show, notify, state }) {
     token = '';
     losses = retries = 0;
   }
-  async function examples(follow = false) {
-    disconnect();
+  // The bundled captures are of other models, so they never pass for the user's own steps.
+  async function demo() {
     const id = version;
     try {
-      if (!replay) {
-        const text = document.getElementById('embedded-trace')?.textContent ??
-          await (await fetch('./observatory/replay.json')).text();
-        replay = parseTrace(text);
-      }
-      if (id !== version) return;
+      replay ??= parseTrace(document.getElementById('embedded-trace')?.textContent ??
+        await (await fetch('./observatory/replay.json')).text());
+      if (id !== version || live.length) return;
       mode = 'replay';
-      state('Replay','replay');
-      show(replay,'replay');
-      if (follow && !local) connect();
+      state(labels.replay,'replay');
+      show(replay,mode);
+      notify('This is a bundled demo, not your model.'+(watching ? ' Your own steps replace it.' : ''));
     } catch {
-      if (id !== version) return;
+      if (id !== version || live.length) return;
       notify('Could not load bundled captures. Open a Direct trace or choose Live.');
       state('Open trace','error');
-      if (follow && !local) connect();
     }
+  }
+  // Steps of this server come first. The demo is for a page that has none.
+  async function start() {
+    if (!local) {
+      state('Connecting','waiting');
+      const first = connect(), id = version;
+      await first;
+      if (id !== version || live.length) return;
+    }
+    await demo();
   }
   async function open(input) {
     if (!input) return;
@@ -60,15 +70,25 @@ export function source({ show, notify, state }) {
   }
   function schedule(delay) {
     clearTimeout(timer);
-    if (!document.hidden) timer = setTimeout(poll,delay);
+    timer = setTimeout(poll,delay);
+    mark();
+  }
+  // A page that keeps the server recording from a hidden tab says so in the tab's title.
+  // The switch is read each time: another tab may have turned it.
+  const expired = () => document.hidden &&
+    (frozen || !loadBackground() || performance.now()-hiddenAt >= HIDDEN_LIMIT_MS);
+  function mark() {
+    document.title = !document.hidden || !watching || frozen ? title :
+      (expired() ? 'Paused · ' : '● Recording · ')+title;
   }
   async function poll() {
-    if (!watching || pending || document.hidden || local || (frozen && mode === 'live')) return;
+    if (!watching || pending || local || (frozen && mode === 'live')) return;
+    if (expired()) { mark(); return; }
     const id = version;
     const abort = new AbortController();
     pending = abort;
     const timeout = setTimeout(()=>abort.abort(),4000);
-    let again = LIVE_PAGE_MS;
+    let again;
     try {
       const query = new URLSearchParams({limit:'256'});
       if (stream) {
@@ -129,6 +149,7 @@ export function source({ show, notify, state }) {
       cursor = page.next;
       retries = 0;
       if (records.length) {
+        if (mode !== 'live') frozen = false; // the pause was the demo's
         mode = 'live';
         state('Live','live');
         show(live,mode,true);
@@ -148,7 +169,8 @@ export function source({ show, notify, state }) {
       clearTimeout(timeout);
       if (version === id) {
         pending = null;
-        if (watching) schedule(again);
+        if (watching) schedule(again ?? (document.hidden ? HIDDEN_PAGE_MS : LIVE_PAGE_MS));
+        else mark();
       }
     }
   }
@@ -160,18 +182,28 @@ export function source({ show, notify, state }) {
     token = key?.trim() || '';
     watching = true;
     if (wanted) state('Connecting','waiting');
-    poll();
+    return poll();
   }
   file.onchange = () => { open(file.files[0]); file.value = ''; };
   document.getElementById('open').onclick = () => file.click();
   window.addEventListener('dragover',e=>e.preventDefault());
   window.addEventListener('drop',e=>{ e.preventDefault(); open(e.dataTransfer.files[0]); });
-  document.addEventListener('visibilitychange',()=>{ if (watching && !document.hidden) poll(); });
+  document.addEventListener('visibilitychange',()=>{
+    hiddenAt = performance.now();
+    mark();
+    if (watching && !document.hidden) poll();
+  });
+  // The switch was turned in another tab. Its title changes now, not at the next request.
+  window.addEventListener('storage',e=>{
+    if (e.key === BACKGROUND_KEY && watching && document.hidden) poll();
+  });
   return {
-    start:()=>examples(true), connect, replay:()=>examples(),
+    start, connect, replay() { disconnect(); demo(); },
     pause(value) {
-      if (!watching || mode !== 'live' || frozen === value) return;
+      if (!watching || frozen === value) return;
       frozen = value;
+      // Behind a paused demo a visible page still looks for the first live step.
+      if (mode !== 'live') return;
       if (value) { stop(); state('Paused','waiting'); }
       else {
         if (live.length) show(live,mode);
@@ -179,7 +211,8 @@ export function source({ show, notify, state }) {
       }
     },
     snapshot() { disconnect(); mode = 'snapshot'; state('Snapshot','replay'); },
-    info:() => ({mode,stream,cursor,losses,local,watching}),
+    background:saveBackground,
+    info:() => ({mode,stream,cursor,losses,local,watching,background:loadBackground()}),
   };
 }
 

@@ -176,7 +176,7 @@ impl WideMoeSchedule {
         let routes = routes.ok_or("batched BF16 writing requires routes")?;
         let sc = WideMoeScratchLayout::plan(cfg, rows, false)?;
         let plan = sc.plan;
-        // TODO(rusty-bends-overhaul): each extra bank fits entirely in this step's scratch.
+        // TODO(proof #1217): each extra bank fits entirely in this step's scratch.
         // The slab and every bank are cache-line multiples, so trailing slices move by
         // exactly the additional bank bytes. Rebind them before reserving route words.
         let spare = scratch.bytes().saturating_sub(sc.total_bytes);
@@ -334,7 +334,7 @@ impl WideMoeSchedule {
         self.v2.is_some_and(|(plan, ..)| !plan.paired) && !self.v2_is_single_chunk()
     }
 
-    // TODO(rusty-bends-overhaul): only a separate post program may reclaim the rotating banks.
+    // TODO(proof #1217): only a separate post program may reclaim the rotating banks.
     pub(crate) fn with_shared_activation(mut self, space: Option<Span>) -> Result<Self, String> {
         if let Some(sp) = space {
             if !self.v2_posts_alone() {
@@ -345,7 +345,7 @@ impl WideMoeSchedule {
         Ok(self)
     }
 
-    // TODO(rusty-bends-overhaul): both FP8 splits exclude all banks and each other, including
+    // TODO(proof #1217): both FP8 splits exclude all banks and each other, including
     // the W2 activation read a second time by the overflow correction.
     pub(crate) fn with_routed_activation(mut self, views: [Option<Span>; 2], banks: [Span; 2]) -> Result<Self, String> {
         let (_, sc, _) = self.v2.as_ref().ok_or("missing routed V2 plan")?;
@@ -570,7 +570,7 @@ impl WideMoeSchedule {
             };
             (bp, behind)
         } else if plan.whole_prompt() && live.is_none() && cfg.shared_precision == DensePrecision::Bf16 {
-            // TODO(rusty-bends-overhaul): keep zero passthrough words before and after all live route words, including packed lowering.
+            // TODO(proof #1217): keep zero passthrough words before and after all live route words, including packed lowering.
             (super::prompt_train::PLAIN_MARGIN, super::prompt_train::PLAIN_MARGIN)
         } else {
             // Mode 1 puts plain pre/post GEMMs in separate non-Compact sub-programs -> 0 plain

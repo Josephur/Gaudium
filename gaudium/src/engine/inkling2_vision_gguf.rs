@@ -20,7 +20,7 @@
 //!   vocabulary.
 //!
 //! Which file is used: the `mmproj*.gguf` files of the model's directory in name order, folded
-//! through the verified rule (`verified/inkling2_mmproj.bend`: a file matches when its projector
+//! through the verified rule (`gaudium/decisions/src/inkling2_mmproj.rs`: a file matches when its projector
 //! type is the family's and its projection width is the model's hidden size; among matching
 //! files the best precision rank wins, the first in name order on a tie). No candidate: the
 //! model is served text only. Candidates of which none matches: refused with every file's reason.
@@ -34,7 +34,7 @@ use crate::engine::inkling2::gguf_source;
 use crate::gguf::dequant::{rows_bf16, rows_f32};
 use crate::gguf::{GgmlType, Gguf, TensorInfo};
 use crate::model_spec::ModelSpec;
-use crate::verified::{
+use crate::decisions::{
     mmp_fit, mmp_matches, mmp_outcome, mmp_rank, mmp_step, MmpFit, MmpOutcome, MmpPick,
     MmpPrecision,
 };

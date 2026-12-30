@@ -34,7 +34,7 @@ pub(super) struct Weights {
     pub native: bool,
 }
 
-// TODO(rusty-bends-overhaul): only FP8 execution accepts native codes and no requested precision is downgraded.
+// TODO(proof #1217): only FP8 execution accepts native codes and no requested precision is downgraded.
 fn resolved(p: WeightPrecision, native: bool) -> Result<WeightPrecision> {
     use WeightPrecision::*;
     if p == Fp8All {
@@ -53,7 +53,7 @@ fn store_at(dir: &Path, part: &str, stem: &str) -> Result<Store> {
 }
 
 impl Weights {
-    // TODO(rusty-bends-overhaul): all three component indices and shards still match admission before upload.
+    // TODO(proof #1217): all three component indices and shards still match admission before upload.
     pub(super) fn unchanged(&self) -> Result<()> {
         [&self.text, &self.dit, &self.vae]
             .into_iter()
@@ -229,7 +229,7 @@ impl Weights {
         Ok(float_values(self.bytes(key)?, dtype))
     }
 
-    // TODO(rusty-bends-overhaul): padded rows and columns are zero, row scales track only real outputs.
+    // TODO(proof #1217): padded rows and columns are zero, row scales track only real outputs.
     pub fn pack(&self, key: &str, m: Matrix) -> Result<(Vec<u8>, Vec<f32>)> {
         self.store(key).stream_tensor_bytes(key, |raw| {
             if m.fp8 {
@@ -249,7 +249,7 @@ impl Weights {
     }
 }
 
-// TODO(rusty-bends-overhaul): F32 is a VAE source format only, and native FP8 is restricted to dense non-VAE weights.
+// TODO(proof #1217): F32 is a VAE source format only, and native FP8 is restricted to dense non-VAE weights.
 fn source_width(name: &str, dtype: &str, dense: bool) -> Option<usize> {
     match dtype {
         "BF16" => Some(2),
@@ -269,7 +269,7 @@ fn float_values(raw: &[u8], dtype: &str) -> Vec<f32> {
     }
 }
 
-// TODO(rusty-bends-overhaul): round each real VAE weight once and keep all padded BF16 rows and columns zero.
+// TODO(proof #1217): round each real VAE weight once and keep all padded BF16 rows and columns zero.
 fn pack_vae_f32(raw: &[u8], m: Matrix) -> Result<Vec<u8>> {
     if m.fp8 || raw.len() != m.n * m.k * 4 {
         return Err("invalid F32 VAE matrix".into());

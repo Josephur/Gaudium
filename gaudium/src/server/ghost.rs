@@ -100,8 +100,8 @@ impl GhostOut {
     /// shown for it settles, and a held draft takes its place.
     pub fn step(&mut self, accepted: u64, emitted: u64) {
         if let Some(shown) = self.shown.take() {
-            let solid = crate::verified::ghost_solid(shown, accepted, emitted);
-            let faded = crate::verified::ghost_faded(shown, accepted, emitted);
+            let solid = crate::decisions::ghost_solid(shown, accepted, emitted);
+            let faded = crate::decisions::ghost_faded(shown, accepted, emitted);
             self.member.push(format!(
                 "\"settle\":{{\"solid\":{solid},\"faded\":{faded}}}"
             ));

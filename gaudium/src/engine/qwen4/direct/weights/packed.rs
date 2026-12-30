@@ -21,13 +21,13 @@ pub(in crate::engine::qwen4) struct Fp8Source {
 
 /// Whether every matrix `p` multiplies by is one of `banks`, in the same form. A prompt tile uses
 /// fewer of them than a step that predicts tokens.
-// TODO(rusty-bends-overhaul): no width reads a matrix the load does not hold, or in another form.
+// TODO(proof #1217): no width reads a matrix the load does not hold, or in another form.
 pub(in super::super) fn uses_only(p: &RowsPlan, banks: &BTreeMap<String, Matrix>) -> Result<bool> {
     let own = catalog(p)?;
     Ok(if p.prompt_only { own.iter().all(|(name, m)| banks.get(name) == Some(m)) } else { own == *banks })
 }
 
-// TODO(rusty-bends-overhaul): each logical projection consumes one complete
+// TODO(proof #1217): each logical projection consumes one complete
 // contiguous Kn bank with the same extent for every target width.
 pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>> {
     let mut map = BTreeMap::new();
@@ -73,7 +73,7 @@ pub(in super::super) fn catalog(p: &RowsPlan) -> Result<BTreeMap<String, Matrix>
     Ok(map)
 }
 
-// TODO(rusty-bends-overhaul): every derived constant comes from the scale
+// TODO(proof #1217): every derived constant comes from the scale
 // tensors its node names, and its bytes equal its planned bank.
 /// The derived FP8 constants of a plan, keyed by their Direct names.
 fn derived(p: &RowsPlan) -> Result<BTreeMap<String, Derived>> {
@@ -111,7 +111,7 @@ pub(in super::super) fn upload_with(
 /// Produce every model weight of a plan in its device byte order, layer by
 /// layer, each at the span `place` gives for its name. `keep` selects the names
 /// (all of them for an upload). Returns the bytes produced.
-// TODO(rusty-bends-overhaul): every weight of the layout is produced once,
+// TODO(proof #1217): every weight of the layout is produced once,
 // with exactly its planned bytes, and no planned matrix is left unbound.
 #[allow(clippy::too_many_arguments)]
 pub(in super::super) fn each_weight(

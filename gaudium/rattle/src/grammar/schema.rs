@@ -79,7 +79,7 @@ pub struct Trie {
 
 /// The trie over words, each with what its end means, its nodes numbered from `base` on. `None`: it takes more than the
 /// budget has. The second is the budget's `used` behind it.
-// TODO(rusty-bends-overhaul): the buffers have room for a trie of any words: a node and an entry for each byte, one more
+// TODO(proof #1217): the buffers have room for a trie of any words: a node and an entry for each byte, one more
 // node, and one more entry for each word.
 pub fn trie<'a>(words: impl Iterator<Item = (&'a [u8], u32)> + Clone, base: u32, budget: &Budget, listed: bool) -> (Option<Trie>, u64) {
     let bytes = words.clone().map(|w| w.0.len()).sum::<usize>();

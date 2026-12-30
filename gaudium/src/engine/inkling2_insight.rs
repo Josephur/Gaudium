@@ -26,7 +26,7 @@
 use super::*;
 use crate::core::kv_cache::KvDtype;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The description of this engine's step tensors for a configuration.
 pub(super) fn tap_model(d: &IkDims) -> TapModel {

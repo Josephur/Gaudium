@@ -14,7 +14,7 @@ fn baseline(setup: Setup, users: &[User]) -> Outcome {
     )
 }
 
-// TODO(rusty-bends-overhaul): every completed lane agrees with its K=0 stream and all ranks finish with identical lane digests.
+// TODO(proof #1217): every completed lane agrees with its K=0 stream and all ranks finish with identical lane digests.
 fn parity(reference: &Outcome, out: &Outcome) {
     let lanes = reference.replies.len();
     assert_eq!(out.replies.len(), lanes);

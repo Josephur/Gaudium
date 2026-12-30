@@ -247,7 +247,7 @@ impl WeightPrecision {
 pub use crate::mme::fp8_names::*;
 
 /// Pre-folds exact power-of-two activation scale `sa` with per-channel weight scales `sb` into
-/// 128-lane deinterleaved `lane256` order (`verified::lane256`), matching the lane order of
+/// 128-lane deinterleaved `lane256` order (`decisions::lane256`), matching the lane order of
 /// Gaudi 2's `v_convert_bf16_to_f32_all_b` in fused downstream TPC consumers (`moe_act_fp8`,
 /// `hc_comb_norm_fp8`, `hc_combine_fp8`).
 pub fn pre_fold_eff_lane256(sa: f32, sb: &[f32]) -> Result<Vec<f32>, String> {

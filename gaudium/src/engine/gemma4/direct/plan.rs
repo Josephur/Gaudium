@@ -27,7 +27,7 @@ pub(super) const STATS_ROW: u64 = 64 * 2 * 4;
 /// A width as the matrix engine carries it: the packed walks (`Gemm::bf16_long_nk`,
 /// `Gemm::bf16_panel_nk`) take K and N in multiples of 128. A width between two is carried with
 /// zero padding: zero weight columns and zero activation channels add nothing.
-// TODO(rusty-bends-overhaul): pad(w) >= w, pad(w) - w < 128 and pad(w) % 128 == 0.
+// TODO(proof #1217): pad(w) >= w, pad(w) - w < 128 and pad(w) % 128 == 0.
 pub(crate) fn pad(w: u64) -> u64 {
     w.next_multiple_of(128)
 }
@@ -154,7 +154,7 @@ pub(crate) struct G4SteerLayout {
 }
 
 /// Sorted token ids as runs of neighbours `[first, count]`; ids past the vocabulary have no logit.
-// TODO(rusty-bends-overhaul): the runs hold each id below `vocab` once and nothing else.
+// TODO(proof #1217): the runs hold each id below `vocab` once and nothing else.
 pub(crate) fn runs(ids: &[u32], vocab: u64) -> Result<Vec<[u32; 2]>, String> {
     let mut out: Vec<[u32; 2]> = Vec::new();
     for &id in ids.iter().filter(|&&id| u64::from(id) < vocab) {
@@ -506,7 +506,7 @@ impl std::ops::Deref for Layout {
 
 /// The layers a prompt tile runs: those that write keys. The ones behind them only read keys, so a
 /// prompt needs them for the row whose logits it ends with, and for no other.
-// TODO(rusty-bends-overhaul): every layer whose keys a later pass reads is below the count.
+// TODO(proof #1217): every layer whose keys a later pass reads is below the count.
 pub(crate) fn prompt_layers(d: &G4Dims) -> usize {
     d.first_shared.min(d.n_layers)
 }
@@ -518,7 +518,7 @@ pub(crate) fn dims(spec: &ModelSpec) -> Result<G4Dims, String> {
 }
 
 /// A context a load may request: a positive multiple of [`CHUNK`] up to the model's limit.
-// TODO(rusty-bends-overhaul): an admitted context is a multiple of CHUNK in CHUNK..=limit.
+// TODO(proof #1217): an admitted context is a multiple of CHUNK in CHUNK..=limit.
 pub(crate) fn check_context(ctx: u64, limit: u64) -> Result<u32, String> {
     if ctx == 0 || !ctx.is_multiple_of(u64::from(CHUNK)) || ctx > limit || ctx > u64::from(u32::MAX) {
         return Err(format!(
@@ -591,7 +591,7 @@ fn keys_of(kv: &[Option<LayerKv>], l: Option<usize>) -> Result<LayerKv, String> 
 }
 
 /// `more`: bytes at the end of the rings' allocation for the rings of a block drafter.
-// TODO(rusty-bends-overhaul): the rings of the layers that own one, and `more`, tile their span, once each.
+// TODO(proof #1217): the rings of the layers that own one, and `more`, tile their span, once each.
 fn caches(a: &mut Bump, d: &G4Dims, ctx: u32, more: u64) -> Result<Caches, String> {
     let bytes = |l: usize| {
         let glob = d.is_global(l);
@@ -761,7 +761,7 @@ impl Layout {
             Ok(layers)
         };
         let layers = decoder(&mut a, d, &mut w)?;
-        // TODO(rusty-bends-overhaul): an embedder's rows hold the largest image, and its output rows
+        // TODO(proof #1217): an embedder's rows hold the largest image, and its output rows
         // are as wide as the decoder's.
         let soft_w = match soft {
             Some(z) if z.budget > 0 && z.budget <= TILE => {
@@ -850,7 +850,7 @@ impl Layout {
         let [_, asked] = global_blocks(d);
         let gqb = |rows: u64| asked.count * rows * asked.row;
         let q = vec(&mut a, gqb(t), &mut ab)?;
-        // TODO(rusty-bends-overhaul): two writes of one tile buffer in a program have one length.
+        // TODO(proof #1217): two writes of one tile buffer in a program have one length.
         let inputs = (0..d.n_layers).filter(|&l| d.fp8_matrix(l, "W_qg")).count();
         let mixed = inputs > 0 && inputs < d.n_layers;
         let mut tile = |f: Flow| -> Result<Acts, String> {
@@ -867,7 +867,7 @@ impl Layout {
         let s = u64::from(rows);
         // A step runs on the first tile's flow. What a tile and the step programs behind it hold at
         // once is the step's own.
-        // TODO(rusty-bends-overhaul): behind a prompt tile, no step program from the tail's first
+        // TODO(proof #1217): behind a prompt tile, no step program from the tail's first
         // layer on writes a byte the tile's selection still reads.
         let mut on = flows[0];
         on.ple = ple.map(|_| vec(&mut a, s * pw * bf, &mut ab)).transpose()?;
@@ -881,7 +881,7 @@ impl Layout {
         // Steering scratch for the 1-lane / staging layout (1 dose cell and projected/pre-projection
         // residuals) allocated before step so `step[steer.layer + 1].x[0]` binds directly to `step_out`.
         // Multi-lane rounds allocate their own per-lane dose cells in `LaneLayout::build`.
-        // TODO(rusty-bends-overhaul): the staging/single `Layout` always binds exactly 1 dose slot
+        // TODO(proof #1217): the staging/single `Layout` always binds exactly 1 dose slot
         // regardless of `sp.lanes` so 1-row staging steps never observe multi-lane dose slot counts.
         let steer_layout = match (steer, steer_r) {
             (Some(sp), Some(r_span)) => {
@@ -1123,10 +1123,10 @@ impl LaneLayout {
     }
 
     /// Lays the lanes out from `base` on, in an allocation of `room` bytes.
-    // TODO(rusty-bends-overhaul): no byte of a lane's caches, attention rows, cursor or kept rings is
+    // TODO(proof #1217): no byte of a lane's caches, attention rows, cursor or kept rings is
     // another lane's or a shelf's, and a shelf has whole chunks of every global cache.
     pub(crate) fn build(one: &Layout, lanes: u32, kept: LaneKeep, base: u64, room: u64) -> Result<Self, String> {
-        // TODO(rusty-bends-overhaul): an admitted load has 1 to MAX_LANES lanes.
+        // TODO(proof #1217): an admitted load has 1 to MAX_LANES lanes.
         if lanes == 0 || lanes > MAX_LANES {
             return Err(format!("Gemma 4 Direct runs up to {MAX_LANES} lanes, not {lanes}"));
         }
@@ -1157,7 +1157,7 @@ impl LaneLayout {
         // A lane's own steps leave their choices in the line right behind its tokens, so the host reads
         // both at once and nothing else. That is the first token line of the next lane: every step has the
         // token lines it reads written before it.
-        // TODO(rusty-bends-overhaul): no step reads a token line that the host or a draft pass has not
+        // TODO(proof #1217): no step reads a token line that the host or a draft pass has not
         // written since the last step of any lane.
         let tokens = n * u64::from(one.rows) * LINE;
         let drafter = one.draft.as_ref().map(|dr| -> Result<_, String> {
@@ -1266,7 +1266,7 @@ impl LaneLayout {
 
 /// The output rows of `layers` layers, `bytes` each, one behind the other: a row of all of them is one
 /// transfer for a reader.
-// TODO(rusty-bends-overhaul): each layer has rows of its own, in the order of the layers.
+// TODO(proof #1217): each layer has rows of its own, in the order of the layers.
 fn side_by_side(layers: usize, bytes: u64, take: impl FnOnce(u64) -> Result<Span, String>) -> Result<Vec<Span>, String> {
     let all = take(layers as u64 * bytes)?;
     (0..layers as u64).map(|l| all.subspan(l * bytes, bytes).map_err(|e| format!("the rows of layer {l}: {e}"))).collect()
@@ -1274,7 +1274,7 @@ fn side_by_side(layers: usize, bytes: u64, take: impl FnOnce(u64) -> Result<Span
 
 /// The buffers of a step of `each` rows of every lane, whose tokens and positions are those of `flow`
 /// (or the drafter's tokens), beside its states `fin` and its choices.
-// TODO(rusty-bends-overhaul): rows `lane * each..(lane + 1) * each` of a step are that lane's, in every
+// TODO(proof #1217): rows `lane * each..(lane + 1) * each` of a step are that lane's, in every
 // buffer of it.
 #[allow(clippy::too_many_arguments)]
 fn round(
@@ -1295,7 +1295,7 @@ fn round(
     }
     let n = u64::from(rows);
     let flow = Flow { ple: flow.ple.map(|_| a.take(n * d.n_layers as u64 * d.ple * bf)).transpose()?, ..flow };
-    // TODO(rusty-bends-overhaul): when `--steer` is configured on multi-lane Gemma 4, each round
+    // TODO(proof #1217): when `--steer` is configured on multi-lane Gemma 4, each round
     // gets its own strict-SSA `step_out` / `step_unread` buffers and layer `sl + 1` binds `step_out`
     // directly while `step[sl].x[1]` preserves the unsteered residual.
     let round_steer = match (one.steer, round_doses) {
@@ -1390,7 +1390,7 @@ pub(crate) fn session_bytes(layout_bytes: u64) -> u64 {
 }
 
 /// Refuses a plan that does not fit `usable` bytes, with the numbers.
-// TODO(rusty-bends-overhaul): an admitted load's session bytes never exceed `usable`.
+// TODO(proof #1217): an admitted load's session bytes never exceed `usable`.
 pub(crate) fn check_fit(layout: &Layout, usable: u64) -> Result<u64, String> {
     let need = session_bytes(layout.total());
     crate::core::hbm::check_hbm_fit(need, usable).map_err(|_| {

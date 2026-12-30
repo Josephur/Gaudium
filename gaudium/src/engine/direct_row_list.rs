@@ -60,7 +60,7 @@ pub(crate) const fn steps(rows: u32) -> IndexSpace {
 macro_rules! program {
     ($scores:expr, $rows:expr) => {{
         use $crate::engine::direct_row_list as row;
-        // TODO(rusty-bends-overhaul): one point per row, whole vectors and disjoint lists.
+        // TODO(proof #1217): one point per row, whole vectors and disjoint lists.
         const _: () = assert!(row::lists($scores));
         $crate::engine::direct_abi::signature!(
             row::FILE, row::ROW_LIST_PIN, row::steps($rows),
@@ -81,7 +81,7 @@ pub(crate) fn operands(scores: u32, rows: u32) -> (Vec<(Operand, Vec<u32>)>, Vec
 /// The kernel for engines whose other programs do not hold it.
 static KERNEL: [TableKernel; 1] = [TableKernel { file: FILE, pin: ROW_LIST_PIN, operands: OPS, scalars: 1, validate: checked }];
 
-// TODO(rusty-bends-overhaul): a launch reads whole rows of one size and writes the list of each to a range of its own.
+// TODO(proof #1217): a launch reads whole rows of one size and writes the list of each to a range of its own.
 fn checked(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [rows, out] = args else { return Err(PacketError::Job) };
     let (scores, count) = (rows.size[0], rows.size[1]);
@@ -106,7 +106,7 @@ pub(crate) fn texts(kernels: &Path) -> Result<TableTexts, Box<dyn std::error::Er
 }
 
 /// The program that writes the lists of `rows` (of `scores` scores each, as [`Lister::build`] says) to `lists`.
-// TODO(rusty-bends-overhaul): it reads whole rows of `rows` alone and writes the first of `lists`, one list a row.
+// TODO(proof #1217): it reads whole rows of `rows` alone and writes the first of `lists`, one list a row.
 pub(crate) fn prepared(session: &mut DagSession, table: &TableKernels<'_>, scores: u32, rows: Span, lists: Span) -> Result<PreparedDag, Box<dyn std::error::Error>> {
     let count = u32::try_from(rows.bytes() / (2 * u64::from(scores)))?;
     let ([own, out], words) = (shapes(scores, count), [scores / LANES as u32]);
@@ -138,7 +138,7 @@ impl Lister {
         for &(hbm, rows, lists) in launches {
             match prepared(session, &table, scores, rows, lists) {
                 Ok(program) => made.push(Listing { program, hbm, lists }),
-                // TODO(rusty-bends-overhaul): a list of launches that is not whole leaves no program behind.
+                // TODO(proof #1217): a list of launches that is not whole leaves no program behind.
                 Err(e) => return Err(preparation_failed(e, direct_prefix::release(session, made.into_iter().map(|l| l.program)))),
             }
         }
@@ -156,7 +156,7 @@ impl Lister {
     }
 
     /// The buffers of `rows` that need a launch: each address once, with the most rows it has.
-    // TODO(rusty-bends-overhaul): every buffer of `rows` starts where one of these does and is no longer.
+    // TODO(proof #1217): every buffer of `rows` starts where one of these does and is no longer.
     pub(crate) fn distinct(rows: impl IntoIterator<Item = Span>) -> Vec<Span> {
         let mut all: Vec<Span> = Vec::new();
         for r in rows {
@@ -176,7 +176,7 @@ impl Lister {
 
     /// The list of row `row` of launch `i`, whose rows a step wrote after the last [`Self::stale`]. They are listed
     /// once, and read `together` at a time. `lease`: the card's grant, looked at before a program runs.
-    // TODO(rusty-bends-overhaul): a list is one of the rows the last step wrote, and no program runs without the grant.
+    // TODO(proof #1217): a list is one of the rows the last step wrote, and no program runs without the grant.
     pub(crate) fn row(&mut self, session: &mut DagSession, lease: &Lease, i: usize, row: usize, together: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
         let at = self.launches.get(i).ok_or("no program lists these rows")?;
         if self.now.as_ref().is_none_or(|n| n.0 != i) {
@@ -223,7 +223,7 @@ pub(crate) fn serves(sampled: Option<&DevSampleParams>) -> bool {
 
 /// The token of a row from its list: the largest score's (`None`), or the draw at `seq_pos`.
 /// `Ok(None)`: the list does not decide it, or the row holds a score that is no finite number.
-// TODO(rusty-bends-overhaul): a token only where the whole row gives the same one: it, and every token its draw weighs, lie above the largest score left out.
+// TODO(proof #1217): a token only where the whole row gives the same one: it, and every token its draw weighs, lie above the largest score left out.
 pub(crate) fn pick(list: &[u8], vocab: usize, sampled: Option<&DevSampleParams>, seq_pos: u32) -> Result<Option<u32>, String> {
     let words = planes(list)?;
     let plane = |p: usize| words[p].map(i16::from_le_bytes);
@@ -270,7 +270,7 @@ fn token(vector: i16, lane: usize) -> i32 {
 
 /// All a list says of its row: the listed tokens, their scores, and the key of the largest score each lane
 /// leaves out (`i16::MIN`: none). None: the row holds a score that is no finite number.
-// TODO(rusty-bends-overhaul): every token of the vocabulary is listed with its score or has at most its lane's bound.
+// TODO(proof #1217): every token of the vocabulary is listed with its score or has at most its lane's bound.
 pub(crate) fn part(list: &[u8], vocab: usize) -> Result<Option<(Vec<i32>, Vec<u16>, [i16; LANES])>, String> {
     let words = planes(list)?;
     if !finite(words) {
@@ -296,7 +296,7 @@ pub(crate) fn part(list: &[u8], vocab: usize) -> Result<Option<(Vec<i32>, Vec<u1
 ///
 /// Neither the cap nor the step below the capped top lets a smaller score pass a larger one, so what a lane
 /// leaves out is still below what it lists, and at most its capped bound.
-// TODO(rusty-bends-overhaul): every token below `scored` is listed with its score of the capped row, or that is at most its lane's bound.
+// TODO(proof #1217): every token below `scored` is listed with its score of the capped row, or that is at most its lane's bound.
 pub(crate) fn capped(list: &[u8], scored: usize, cap: f32) -> Result<Option<Vec<u8>>, String> {
     let words = planes(list)?;
     if !finite(words) {
@@ -345,7 +345,7 @@ pub(crate) fn window(largest: i16, dev: &DevSampleParams) -> f32 {
 /// The sampler's key below which no token of a row can be drawn, by the row's largest score `m` alone: the end
 /// of the window or, without top-p, the min-p floor. Top-p weighs all of the window before min-p cuts it, so
 /// with it the scores between the two still move the threshold.
-// TODO(rusty-bends-overhaul): never above the key of the threshold `row_support` ends at.
+// TODO(proof #1217): never above the key of the threshold `row_support` ends at.
 fn floor_key(m: f32, dev: &DevSampleParams) -> i32 {
     let window = key_ceil(m - dev.f[1]);
     if dev.i[3] & (F_MINP | F_TOPP) == F_MINP {
@@ -445,7 +445,7 @@ pub(crate) fn supported(dev: &DevSampleParams) -> bool {
 /// The draw of [`crate::sampler::sample_row`] from a part of the row: `ids` / `bits` hold every
 /// token whose score may be above `tail_max` (`tail_bits` its BF16), and at least top-k of them
 /// reach it, unless the sampler's window or its min-p floor ([`floor_key`]) ends above it.
-// TODO(rusty-bends-overhaul): Never emit a token unless thr_A > tail_max strictly and every entry at or above thr_A is listed.
+// TODO(proof #1217): Never emit a token unless thr_A > tail_max strictly and every entry at or above thr_A is listed.
 pub(crate) fn sample_entries(
     ids: &[i32],
     bits: &[u16],
@@ -472,7 +472,7 @@ pub(crate) fn sample_entries(
     }
 
     // Phase A (rounds 0..NIT): exact 16-ary threshold search for top_k.
-    // TODO(rusty-bends-overhaul): unused threshold lanes must be strictly
+    // TODO(proof #1217): unused threshold lanes must be strictly
     // above every logit. The full sampler also fixes the sign of a zero
     // maximum by its block and token order, which the shortlist reorders.
     if m >= PINF

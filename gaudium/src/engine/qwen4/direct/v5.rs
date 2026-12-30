@@ -70,7 +70,7 @@ struct Plan {
 }
 
 impl Plan {
-    // TODO(rusty-bends-overhaul): both eight-slot Compact trains have one
+    // TODO(proof #1217): both eight-slot Compact trains have one
     // contiguous route array. All active and guard bytes fit this owner's
     // private allocation. Only the up bank can use the separate SRAM profile.
     fn allocate(layout: ProgramLayout) -> Result<Self> {
@@ -246,7 +246,7 @@ impl Plan {
             stream: true,
             refresh: Refresh::Resident,
         })?;
-        // TODO(rusty-bends-overhaul): each consumer waits for the producer
+        // TODO(proof #1217): each consumer waits for the producer
         // of the complete tensor, including eDMA reading the reduction.
         let waits = [
             0,

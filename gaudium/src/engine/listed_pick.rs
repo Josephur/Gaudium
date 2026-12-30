@@ -28,7 +28,7 @@ pub(super) struct Part<'a> {
 /// Whether a part of a row can give the tokens of a host-picked request: greedy, or sampled over a top-k that a
 /// list covers, without forced tokens, log probabilities or a sample check, and with penalties whose adjustment
 /// never falls as the score grows.
-// TODO(rusty-bends-overhaul): a request whose reply needs more of a row than its token never takes one from a part.
+// TODO(proof #1217): a request whose reply needs more of a row than its token never takes one from a part.
 pub(super) fn serves(p: &GenParams, vocab: u64) -> bool {
     p.host_picked()
         && p.force_tokens.is_none()
@@ -81,7 +81,7 @@ pub(super) fn of_list(p: &GenParams, vocab: usize, list: &[u8], counts: &Penalty
 /// looked at from the best one down. The first one admitted is the greedy token. A draw needs top-k admitted ones,
 /// or a sampler's window that ends above what was not looked at: every total the sampler compares is then made of
 /// tokens it has. Where that fails, the format's mask tells which lanes leave out a token it admits at all.
-// TODO(rusty-bends-overhaul): a token only when the whole adjusted row's pick is that token: no admitted token that was not looked at reaches the bound, and a pick that fails on the whole row gives none.
+// TODO(proof #1217): a token only when the whole adjusted row's pick is that token: no admitted token that was not looked at reaches the bound, and a pick that fails on the whole row gives none.
 pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &PenaltyState, gate: Gate<'_>, next: u32, pos: u32) -> Result<Option<i32>, String> {
     if !serves(p, vocab as u64) || !counts.matches(next) {
         return Ok(None);
@@ -124,7 +124,7 @@ pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &Penalt
     };
     // The listed tokens whose adjusted keys are above `bound`. None: one has a score the sampler cannot order.
     // Where nothing raises a score only those above it before are looked at: the others stay below it.
-    // TODO(rusty-bends-overhaul): no listed token above the bound after its adjustment is missing, and each has its adjusted key.
+    // TODO(proof #1217): no listed token above the bound after its adjustment is missing, and each has its adjusted key.
     let above = |bound: i16| {
         let mut near = Vec::with_capacity(LANES);
         for (&id, &raw) in part.ids.iter().zip(part.bits) {
@@ -171,7 +171,7 @@ pub(super) fn pick(p: &GenParams, vocab: usize, part: &Part<'_>, counts: &Penalt
         token = above(admitted).and_then(|near| decide(near, admitted, vocab, dev.as_ref(), pos, |id| Some(mask.has(id))));
     }
     // (a token of the padding behind the request's vocabulary is refused with the whole row's words)
-    let emit = crate::verified::pen_emit_vocab(vocab as u64, pen.vocab);
+    let emit = crate::decisions::pen_emit_vocab(vocab as u64, pen.vocab);
     Ok(token.filter(|&t| t >= 0 && (t as u64) < emit))
 }
 
@@ -197,7 +197,7 @@ impl Ids {
 fn decide(near: Vec<(i16, i32)>, bound: i16, vocab: usize, dev: Option<&DevSampleParams>, pos: u32, mut admits: impl FnMut(u32) -> Option<bool>) -> Option<i32> {
     let Some(dev) = dev else {
         // the first token of the largest score, whatever the sign of a zero (the key of -0 is just below that of +0)
-        // TODO(rusty-bends-overhaul): no token of a score the sampler takes for none ([`NEG`]) comes from a part.
+        // TODO(proof #1217): no token of a score the sampler takes for none ([`NEG`]) comes from a part.
         let mut best: BinaryHeap<_> = near.into_iter().map(|(key, id)| (if key == -1 { 0 } else { key }, Reverse(id))).collect();
         while let Some((_, Reverse(id))) = best.pop().filter(|e| score(e.0) > score(bound).max(NEG)) {
             if admits(id as u32)? {
@@ -321,7 +321,7 @@ mod tests {
             for _ in 0..n.next(30) {
                 let id = any(&mut n);
                 // a banned token is never emitted, so it is never counted either
-                if !matches!(p.penalties.bias.class(id), crate::verified::PenBias::PbBan) {
+                if !matches!(p.penalties.bias.class(id), crate::decisions::PenBias::PbBan) {
                     counts.commit(&p.penalties, id as i32).unwrap();
                 }
             }

@@ -105,7 +105,7 @@ mod tests {
     use super::test_gguf::{tiny_vocab, write_gguf, Kv};
     use super::*;
     use crate::tokenizer::{Tokenizer, LETTER_CASE_PATTERN};
-    use crate::verified::{self as v, MtTokKind};
+    use crate::decisions::{self as v, MtTokKind};
     use std::path::PathBuf;
 
     fn file(tag: &str, kvs: &[(String, Kv)]) -> (PathBuf, Gguf) {

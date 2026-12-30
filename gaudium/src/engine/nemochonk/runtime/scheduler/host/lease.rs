@@ -20,7 +20,7 @@ unsafe impl Send for Lease {}
 unsafe impl Sync for Lease {}
 
 impl Lease {
-    // TODO(rusty-bends-overhaul): a pinned lease covers exactly one checked row block, released once on every exit.
+    // TODO(proof #1217): a pinned lease covers exactly one checked row block, released once on every exit.
     pub(super) fn pin(
         shared: &Arc<SharedCache>,
         store: &mut HostCache,
