@@ -152,7 +152,7 @@ Replies has these and all others in groups, each with one line of help:
 | Thinking | on or off, effort, longest thinking (`thinking_budget_tokens`) |
 | Speed | draft tokens, drafting method, reuse of what was read (`cache_prompt`) |
 | Tools | whether the model calls tools (`tool_choice`), several calls at once |
-| Rarely needed | loop guard, token bias, `coupled`, `draft_trunc`, `ignore_eos` |
+| Rarely needed | loop guard, token bias, `coupled`, `draft_trunc`, `ignore_eos`, with X-Ray on the number of `top_logprobs` |
 
 Values are kept in this browser for each model. A value from before that applies to every model until it is
 changed for one.

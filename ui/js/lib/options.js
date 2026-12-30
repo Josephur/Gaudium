@@ -41,6 +41,7 @@ export const OPTIONS = [
   { key: 'bias', group: 'rare', label: 'Token bias', kind: 'bias', help: 'One per line: a token number and a value from -100 (never) to 100 (always).', placeholder: '1234 -100' },
   { key: 'coupled', group: 'rare', label: 'Drafts share the random numbers', choices: ON_OFF, help: 'With a temperature above 0, more drafts are right when they use the random numbers of the reply. Changes the speed only.' },
   { key: 'draftTrunc', group: 'rare', label: 'Drafts follow top-k and top-p', choices: ON_OFF, help: 'Drafts keep to the tokens the reply may use. Changes the speed only.' },
+  { key: 'xrayTop', group: 'rare', label: 'X-Ray: likeliest tokens', help: 'How many of the likeliest tokens X-Ray shows at each place.', min: 1, max: 20, step: 1, whole: true, empty: 'default: 5', only: (s) => !!s.xray },
   { key: 'ignoreEos', group: 'rare', label: 'Write past the end', choices: ON_OFF, help: 'Goes on after the model has finished, up to the longest reply. For speed tests.' },
 ];
 const KEPT = OPTIONS.map((o) => o.key).filter((k) => k !== 'draftTokens');   // (the draft tokens have their own map, lib/drafts.js)
@@ -147,6 +148,12 @@ export function replyFields(s, { tools = 0, after = '', plain = false } = {}) {
   }
   if (s.ignoreEos === 'on' && !blocked('ignoreEos', s, { tools })) b.ignore_eos = true;
   return b;
+}
+
+// The likeliest tokens asked for with X-Ray: the number typed, or 5.
+export function xrayTop(s) {
+  const o = OPTIONS.find((x) => x.key === 'xrayTop');
+  return s.xrayTop === '' || s.xrayTop == null || wrongNumber(o, s.xrayTop) ? 5 : Number(s.xrayTop);
 }
 
 // What is wrong with a typed number, naming the range ('' = nothing). The server refuses the same values.
