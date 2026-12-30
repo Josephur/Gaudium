@@ -76,23 +76,6 @@ pub(crate) fn all<E: Into<Boxed>>(results: impl IntoIterator<Item = Result<(), E
     results.into_iter().fold(Ok(()), both)
 }
 
-/// How the SDK refuses all work, a release too, behind a step or transfer that failed. It has no type for it.
-const TAINTED: &str = "DAG session tainted by previous hardware or transfer error";
-
-/// How a release before the close of a session counts there. One that was refused only because something had
-/// failed before is given to `tell`: the close itself says whether the card is well. Any other failure counts,
-/// also beside such a refusal.
-// TODO(rusty-bends-overhaul): no failure is dropped, and only a refusal for that one cause is Ok.
-pub(crate) fn unless_tainted(released: Result<(), impl Into<Boxed>>, tell: impl FnOnce(&str)) -> Result<(), Boxed> {
-    match released.map_err(Into::into) {
-        Err(e) if e.to_string() == TAINTED => {
-            tell(TAINTED);
-            Ok(())
-        }
-        other => other,
-    }
-}
-
 /// What the last request leaves of the session an owner closes as usual.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]

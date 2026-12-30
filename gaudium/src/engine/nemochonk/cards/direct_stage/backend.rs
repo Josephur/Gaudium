@@ -3,7 +3,6 @@
 mod open;
 mod run;
 mod prefix;
-use crate::engine::direct_close::unless_tainted;
 use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 
 use super::*;
@@ -755,35 +754,53 @@ impl CardStageBackend for DirectStageBackend {
             Err(_) => return both(closed, Err("SharedCardSession poisoned")).map_err(|e| e.to_string()),
         };
         if let Some(mut live) = guard.take() {
-            let gone = Released::default();
-            if let Some(vision) = self.vision.take() {
-                gone.note(vision.release(&mut live.session).map_err(Into::into));
+            let tainted = live.session.is_tainted();
+            if tainted {
+                // Drop owned handles without touching the tainted session; close() still runs below.
+                let _ = self.vision.take();
+                self.prefill_cache.release_all(|_| {});
+                self.decode_packed_cache.release_all(|_| {});
+                self.decode_cache.release_all(|_| {});
+                self.wide_moe_cache.release_all(|_| {});
+                self.mtp_cache.release_all(|_| {});
             }
-            // Count actual owner releases so shared prompt DAGs are charged just once.
-            let before = live.session.free_command_pages();
-            self.prefill_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            if self.profile_enabled {
-                let packed = self.decode_packed_cache.stats();
-                let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
-                write_stage_stderr_line(&format!(
-                    "[PROFILE residency stage {}] packed={}/{}/{} pages packed={} decode={} mtp={} wide={} prefill={}\n",
-                    self.arena.rank, packed.hits, packed.misses, packed.evictions,
-                    self.decode_packed_cache.used_command_pages(),
-                    self.decode_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
-                    self.mtp_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
-                    self.wide_moe_cache.iter().map(|(_, ds)| pages(ds)).sum::<usize>(),
-                    live.session.free_command_pages().saturating_sub(before),
-                ));
-            }
-            self.decode_packed_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            self.decode_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
-            self.mtp_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            closed = programs_released(self.arena.rank, closed, gone.ended(), write_stage_stderr_line);
+            closed = programs_released(
+                self.arena.rank,
+                closed,
+                tainted,
+                || {
+                    let gone = Released::default();
+                    if let Some(vision) = self.vision.take() {
+                        gone.note(vision.release(&mut live.session).map_err(Into::into));
+                    }
+                    // Count actual owner releases so shared prompt DAGs are charged just once.
+                    let before = live.session.free_command_pages();
+                    self.prefill_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    if self.profile_enabled {
+                        let packed = self.decode_packed_cache.stats();
+                        let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
+                        write_stage_stderr_line(&format!(
+                            "[PROFILE residency stage {}] packed={}/{}/{} pages packed={} decode={} mtp={} wide={} prefill={}\n",
+                            self.arena.rank, packed.hits, packed.misses, packed.evictions,
+                            self.decode_packed_cache.used_command_pages(),
+                            self.decode_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
+                            self.mtp_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
+                            self.wide_moe_cache.iter().map(|(_, ds)| pages(ds)).sum::<usize>(),
+                            live.session.free_command_pages().saturating_sub(before),
+                        ));
+                    }
+                    self.decode_packed_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    self.decode_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
+                    self.mtp_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    gone.ended()
+                },
+                write_stage_stderr_line,
+            );
             live.sram_guard.mark_all_drained();
             let ended = live.session.close();
             closed = both(closed, ended.map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank)));
@@ -809,44 +826,71 @@ fn finish_stage_tap_writer(
     both(closed, ended)
 }
 
-/// `closed`, behind the release of the vision tower and the cached programs of stage `rank`. A session that takes no
-/// more work refuses them and may still close well, so that alone is told and does not make the stage unclean.
+/// `closed`, behind the release of the vision tower and the cached programs of stage `rank`.
+/// When `tainted` is already true before the first release, those releases are skipped and logged once
+/// so the session close itself decides whether the stage ended cleanly; otherwise every release error counts.
+// TODO(rusty-bends-overhaul): program releases are skipped only when the session was already tainted
+// before the first release; otherwise every release failure is preserved alongside `closed`.
 fn programs_released(
-    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), Box<dyn std::error::Error>>, tell: impl FnOnce(&str),
+    rank: usize,
+    closed: Result<(), Box<dyn std::error::Error>>,
+    tainted: bool,
+    release_all: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    tell: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its programs: {e}\n"))))
+    if tainted {
+        tell(&format!(
+            "[nemochonk] stage {rank} did not release its programs: session tainted by previous hardware or transfer error\n"
+        ));
+        closed
+    } else {
+        both(closed, release_all())
+    }
 }
 
 #[cfg(test)]
 mod close_tests {
     use super::*;
 
-    /// A stage with vision behind a failed step: the refused release is told, and the close of the session decides.
-    /// Any other failure of the release counts, and so does one of the readers.
+    /// A stage behind a failed step: when `is_tainted()` is true before the first release, program releases are
+    /// skipped and logged once, and the session close decides. When `is_tainted()` is false, every release runs
+    /// and every failure counts (even one that taints the session on the way), alongside reader and close errors.
     #[test]
     fn a_tainted_session_does_not_make_a_good_close_unclean() {
-        const TAINTED: &str = "DAG session tainted by previous hardware or transfer error";
+        const TAINTED_ERR: &str = "DAG session tainted by previous hardware or transfer error";
         const BUSY: &str = "released or invalid PreparedDag command slot";
         const CLOSE: &str = "stage 1 DagSession close: D2H did not drain";
-        let mixed = format!("{BUSY}; then {TAINTED}");
-        for (readers, vision, session, tells, ends) in [
-            (None, None, None, false, None),
-            (None, Some(TAINTED), None, true, None),
-            (None, Some(TAINTED), Some(CLOSE), true, Some(CLOSE.to_owned())),
-            (None, None, Some(CLOSE), false, Some(CLOSE.to_owned())),
-            (None, Some(BUSY), None, false, Some(BUSY.to_owned())),
-            (None, Some(&mixed), None, false, Some(mixed.clone())),
-            (Some("reader stopped"), Some(TAINTED), None, true, Some("reader stopped".to_owned())),
+        let mixed = format!("{BUSY}; then {TAINTED_ERR}");
+        for (readers, tainted, release_err, session, ran_want, tells, ends) in [
+            (None, false, None, None, true, false, None),
+            (None, true, Some(BUSY), None, false, true, None),
+            (None, true, Some(BUSY), Some(CLOSE), false, true, Some(CLOSE.to_owned())),
+            (None, false, None, Some(CLOSE), true, false, Some(CLOSE.to_owned())),
+            (None, false, Some(BUSY), None, true, false, Some(BUSY.to_owned())),
+            // An untainted session that fails or taints during release keeps every error.
+            (None, false, Some(TAINTED_ERR), None, true, false, Some(TAINTED_ERR.to_owned())),
+            (None, false, Some(&mixed), None, true, false, Some(mixed.clone())),
+            (Some("reader stopped"), true, Some(BUSY), None, false, true, Some("reader stopped".to_owned())),
         ] {
             let of = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
             let mut told = String::new();
-            // The tower and three cached programs are refused for one cause, which is told once.
-            let gone = Released::default();
-            (0..4).for_each(|_| gone.note(of(vision).map_err(Into::into)));
-            let closed = programs_released(1, of(readers).map_err(Into::into), gone.ended(), |e| told = e.to_owned());
+            let mut ran = false;
+            let closed = programs_released(
+                1,
+                of(readers).map_err(Into::into),
+                tainted,
+                || {
+                    ran = true;
+                    let gone = Released::default();
+                    (0..4).for_each(|_| gone.note(of(release_err).map_err(Into::into)));
+                    gone.ended()
+                },
+                |e| told = e.to_owned(),
+            );
             let closed = both(closed, of(session));
+            assert_eq!(ran, ran_want);
             assert_eq!(closed.err().map(|e| e.to_string()), ends);
-            assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");
+            assert_eq!((!told.is_empty(), told.contains("tainted")), (tells, tells), "{told}");
         }
     }
 
