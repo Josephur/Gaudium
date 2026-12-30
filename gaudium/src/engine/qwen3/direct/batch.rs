@@ -3568,6 +3568,9 @@ impl LaneEngine for Engine<'_, '_> {
                     if let Some((_, st)) = &mut self.steer {
                         st.clear_pending(lane);
                     }
+                    if let Some(ro) = self.steer_readout.as_mut() {
+                        ro.end(lane);
+                    }
                     return Err(Refused(e).into());
                 }
             };
@@ -3585,6 +3588,9 @@ impl LaneEngine for Engine<'_, '_> {
             if let Err(e) = p.begin(lane, &request.prompt, limits) {
                 if let Some((_, st)) = &mut self.steer {
                     st.clear_pending(lane);
+                }
+                if let Some(ro) = self.steer_readout.as_mut() {
+                    ro.end(lane);
                 }
                 return Err(Refused(e.to_string()).into());
             }

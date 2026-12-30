@@ -2820,6 +2820,9 @@ impl LaneEngine for BatchEngine {
                 if let Some((_, st)) = &mut self.steer {
                     st.clear_pending(lane);
                 }
+                if let Some(ro) = self.steer_readout.as_mut() {
+                    ro.end(lane);
+                }
                 return Err(Refused(e).into());
             }
         };

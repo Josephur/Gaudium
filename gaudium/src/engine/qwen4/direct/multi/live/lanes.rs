@@ -1912,7 +1912,7 @@ impl LaneEngine for Lanes<'_, '_> {
             p.ended(lane);
         }
         if let Some(ro) = self.steer_readout.as_mut() {
-            ro.clear_all();
+            ro.end(lane);
         }
         if let Some(st) = &mut self.steer {
             if let Some(dev) = &mut self.model.session.steer {
@@ -1959,9 +1959,9 @@ impl LaneEngine for Lanes<'_, '_> {
         self.check_steer_fault()?;
         if let Err(e) = admitted(&request.prompt, &request.params, self.max_ctx()) {
             if let Some(ro) = self.steer_readout.as_mut() {
-            ro.clear_all();
-        }
-        if let Some(st) = &mut self.steer {
+                ro.end(lane);
+            }
+            if let Some(st) = &mut self.steer {
                 st.clear_pending(lane);
             }
             return Err(e.into());
@@ -1969,17 +1969,14 @@ impl LaneEngine for Lanes<'_, '_> {
         let limits = [VOCAB as u64, self.plan.max_ctx()];
         if let Err(e) = self.pictures.as_mut().map_or(Ok(()), |p| p.begin(lane, &request.prompt, limits)) {
             if let Some(ro) = self.steer_readout.as_mut() {
-            ro.clear_all();
-        }
-        if let Some(st) = &mut self.steer {
+                ro.end(lane);
+            }
+            if let Some(st) = &mut self.steer {
                 st.clear_pending(lane);
             }
             return Err(Refused(e.to_string()).into());
         }
         self.clear_lane(lane)?;
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.clear_all();
-        }
         if let Some(st) = &mut self.steer {
             use crate::engine::direct_steer::{fixed_dose_mark, SteerStart};
             let dev = self.model.session.steer.as_mut().ok_or("Qwen4 Direct steering missing device")?;
@@ -1993,6 +1990,9 @@ impl LaneEngine for Lanes<'_, '_> {
                 }
                 SteerStart::Auto { reading, verdict_row } => {
                     if verdict_row >= request.prompt.len() {
+                        if let Some(ro) = self.steer_readout.as_mut() {
+                            ro.end(lane);
+                        }
                         st.clear_pending(lane);
                         return Err(Refused("auto steering verdict row out of range".into()).into());
                     }

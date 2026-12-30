@@ -4988,11 +4988,16 @@ impl ResidentModel {
     /// Updates both device dose and readout mode when a live control word arrives.
     pub(super) fn steer_update_mode(&mut self, dose: f32, wire_mode: u8) -> Result<bool> {
         let changed = self.steer_update(dose)?;
+        self.steer_note_live(wire_mode);
+        Ok(changed)
+    }
+
+    /// Propagates a live wire mode change to the host steering readout using the active device dose.
+    pub(super) fn steer_note_live(&mut self, wire_mode: u8) {
         let cur = self.steer_current_dose();
         if let Some(ro) = &mut self.steer_readout {
             ro.note_live(0, wire_mode, cur);
         }
-        Ok(changed)
     }
 
     pub(super) fn steer_is_dirty(&self) -> bool {

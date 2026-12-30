@@ -1673,6 +1673,7 @@ struct ReadoutLane {
     step: u64,
     emitted: u64,
     mode: u32,
+    last_live: (u8, i32),
     model: crate::nic::twin::SteerLane,
 }
 
@@ -1777,6 +1778,7 @@ impl SteerReadout {
         l.tap = tap;
         l.step = 0;
         l.emitted = 0;
+        l.last_live = (wire_mode, steer::dose_fixed(f64::from(dose)));
         apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, wire_mode, dose, true);
     }
 
@@ -1799,6 +1801,7 @@ impl SteerReadout {
         l.tap = None;
         l.step = 0;
         l.emitted = 0;
+        l.last_live = (wire_mode, steer::dose_fixed(f64::from(dose)));
         apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, wire_mode, dose, true);
     }
 
@@ -1819,10 +1822,13 @@ impl SteerReadout {
             _ => self.rule,
         };
         let _ = crate::nic::steer::replay(&mut l.model, &rule, &[verdict.raw_dot]);
+        let mode = if verdict.armed { WIRE_MODE_AUTO_ARMED } else { WIRE_MODE_AUTO_UNARMED };
+        l.last_live = (mode, steer::dose_fixed(f64::from(verdict.dose)));
     }
 
     /// Applies a mid-request live mode/dose change on `lane` without clearing `step`, `emitted`,
-    /// or accumulated `fired_all`/`rows_all`.
+    /// or accumulated `fired_all`/`rows_all`. Idempotent on unchanged `(wire_mode, dose_fixed)`
+    /// so repeated live polling never resets `hold` or `ramp`.
     pub(crate) fn note_live(&mut self, lane: usize, wire_mode: u8, dose: f32) {
         let Some(l) = self.lanes.get_mut(lane) else {
             return;
@@ -1830,6 +1836,11 @@ impl SteerReadout {
         if !l.active {
             return;
         }
+        let key = (wire_mode, steer::dose_fixed(f64::from(dose)));
+        if l.last_live == key {
+            return;
+        }
+        l.last_live = key;
         apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, wire_mode, dose, false);
     }
 
@@ -1845,6 +1856,7 @@ impl SteerReadout {
         l.base = 0;
         l.step = 0;
         l.emitted = 0;
+        l.last_live = (WIRE_MODE_OFF, 0);
         apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, WIRE_MODE_OFF, 0.0, true);
     }
 
@@ -3009,5 +3021,186 @@ pub(crate) mod tests {
         assert_eq!((fr0.base, fr0.gen_from, fr0.mode, fr0.armed, fr0.applied), (17, 17, "auto", true, Some(1.5)));
         assert_eq!((fr1.base, fr1.gen_from, fr1.mode, fr1.armed, fr1.applied), (0, 0, "manual", false, Some(0.5)));
         assert!(fr0.dot[0][0].unwrap() > 0.5 && fr1.dot[0][0].unwrap() < -1.0, "two lanes must read disjoint lane slices");
+    }
+
+    #[test]
+    fn steer_readout_note_live_polling_preserves_hold_disarm_and_ramp_progression() {
+        use crate::engine::insight::direct::{
+            host_rows::{HostRows, TapKey},
+            lanes::StepPlanes,
+        };
+        use std::collections::BTreeMap;
+
+        let hidden = 128usize;
+        let row_bytes = (hidden * 2) as u64;
+        // Build a plan with finite hold=2 and ramp=4 so both disarm and ramp are observable.
+        let mut dir = vec![0.0f32; hidden];
+        dir[0] = 1.0;
+        let (weights, w_unit, quant_cos) = steer::quantise(&dir);
+        let d = Direction {
+            direction: dir,
+            weights,
+            w_unit,
+            quant_cos,
+            threshold: 0.5,
+            mean_base: 0.0,
+            std_base: 1.0,
+            mean_target: 1.0,
+        };
+        let patch = SteerPatch {
+            name: "hold-ramp-test".into(),
+            title: "Hold Ramp Test".into(),
+            what: "unit test".into(),
+            base_label: "base".into(),
+            target_label: "target".into(),
+            model: "test".into(),
+            hidden: hidden as u64,
+            x_base: 127,
+            layers: vec![Layer { layer: 10, dir: d }],
+            trigger: 0,
+            prompt: Vec::new(),
+            rule: RuleSpec {
+                alpha: 1.0,
+                release: 0.25,
+                ramp: 0.25,
+                hold: Some(2),
+            },
+            alpha_min: -2.0,
+            alpha_max: 2.0,
+        };
+        let steering = Arc::new(Steering::new(patch));
+        let digest = patch_digest(&steering);
+        let plan = SteerPlan {
+            steering,
+            layer: 10,
+            hidden: hidden as u64,
+            padded_hidden: hidden as u64,
+            lanes: 1,
+            max_rows: 1,
+            digest,
+        };
+        let hbm = Arena::hbm(0x1001_6000_3000_0000, 1 << 20).unwrap().backing();
+        let span = hbm.subspan(0x1000, row_bytes).unwrap();
+        let mut host_rows = HostRows::bind_with_views(
+            1,
+            row_bytes,
+            row_bytes,
+            vec![TapKey::hidden(10)],
+            BTreeMap::from([((0usize, 1u32, false), vec![Some((hbm, span))])]),
+            BTreeMap::new(),
+        )
+        .unwrap();
+
+        let high_row = bf16_row_bytes(hidden, row_bytes as usize, &[(0, 1.0)]);
+        let low_row = bf16_row_bytes(hidden, row_bytes as usize, &[(0, 0.0)]);
+
+        // Part A: Resumed WIRE_MODE_AUTO_ARMED with finite hold=2 must disarm after low readings
+        // even if live polling calls note_live every step with unchanged (WIRE_MODE_AUTO_ARMED, 1.0).
+        let mut ro = SteerReadout::new(&plan, 1);
+        ro.begin_headless(0, true, 10, WIRE_MODE_AUTO_ARMED, 1.0);
+        let mut disarmed = false;
+        for _ in 0..4 {
+            ro.note_live(0, WIRE_MODE_AUTO_ARMED, 1.0);
+            host_rows.begin_step();
+            let mut dl = |_b: Span, _o: u64, _l: u64| Ok(low_row.clone());
+            let f = ro
+                .step_lane_with(&mut host_rows, StepPlanes::Own { width: 1, odd: false }, 0, 1, 1.0, &mut dl)
+                .unwrap()
+                .unwrap();
+            if !f.armed {
+                disarmed = true;
+                break;
+            }
+        }
+        assert!(disarmed, "finite hold must disarm despite repeated unchanged note_live calls");
+
+        // Part B: Unarmed Auto with ramp=4 must ramp alpha up smoothly across high readings
+        // even when note_live is polled every step with unchanged (WIRE_MODE_AUTO_UNARMED, 0.0).
+        let mut ro_ramp = SteerReadout::new(&plan, 1);
+        ro_ramp.begin_headless(0, true, 0, WIRE_MODE_AUTO_UNARMED, 0.0);
+        let mut alphas = Vec::new();
+        for _ in 0..4 {
+            ro_ramp.note_live(0, WIRE_MODE_AUTO_UNARMED, 0.0);
+            host_rows.begin_step();
+            let mut dl = |_b: Span, _o: u64, _l: u64| Ok(high_row.clone());
+            let f = ro_ramp
+                .step_lane_with(&mut host_rows, StepPlanes::Own { width: 1, odd: false }, 0, 1, 0.0, &mut dl)
+                .unwrap()
+                .unwrap();
+            alphas.push(f.alpha[0]);
+        }
+        assert!(
+            alphas[0] > 0.0 && alphas[0] < 1.0 && alphas[1] > alphas[0] && alphas[3] >= 0.99,
+            "ramp > 0 must progress monotonically instead of snapping every step: {alphas:?}"
+        );
+
+        // Part C: An actual live switch (Auto -> Manual -> Off) must still take effect immediately.
+        ro_ramp.note_live(0, WIRE_MODE_MANUAL, 0.5);
+        host_rows.begin_step();
+        let mut dl = |_b: Span, _o: u64, _l: u64| Ok(low_row.clone());
+        let f_man = ro_ramp
+            .step_lane_with(&mut host_rows, StepPlanes::Own { width: 1, odd: false }, 0, 1, 0.5, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_man.mode, "manual");
+        assert!((f_man.alpha[0] - 0.5).abs() < 1e-3);
+        ro_ramp.note_live(0, WIRE_MODE_OFF, 0.0);
+        host_rows.begin_step();
+        let f_off = ro_ramp
+            .step_lane_with(&mut host_rows, StepPlanes::Own { width: 1, odd: false }, 0, 1, 0.0, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_off.mode, "off");
+        assert_eq!(f_off.alpha[0], 0.0);
+    }
+
+    #[test]
+    fn steer_readout_per_lane_end_preserves_other_lanes_and_queued_next_mode() {
+        use crate::engine::insight::direct::{
+            host_rows::{HostRows, TapKey},
+            lanes::StepPlanes,
+        };
+        use std::collections::BTreeMap;
+
+        let hidden = 128usize;
+        let row_bytes = (hidden * 2) as u64;
+        let plan = multi_layer_plan(hidden as u64, &[10], 0);
+        let hbm = Arena::hbm(0x1001_6000_4000_0000, 1 << 20).unwrap().backing();
+        let span = hbm.subspan(0x1000, row_bytes * 2).unwrap();
+        let mut host_rows = HostRows::bind_with_views(
+            2,
+            row_bytes,
+            row_bytes,
+            vec![TapKey::hidden(10)],
+            BTreeMap::new(),
+            BTreeMap::from([((2u32, 1u32), vec![Some((hbm, span))])]),
+        )
+        .unwrap();
+        let row = bf16_row_bytes(hidden, row_bytes as usize, &[(0, 1.0)]);
+
+        let mut ro = SteerReadout::new(&plan, 2);
+        // Lane 1 is already active in Manual mode with insight ON.
+        ro.begin_headless(1, true, 0, WIRE_MODE_MANUAL, 0.75);
+        // Lane 0 queues Auto mode, then gets admitted (no clear_all!) -> lane 1 stays untouched and
+        // lane 0 keeps its queued next mode until consumed.
+        ro.set_next(0, WIRE_MODE_AUTO_UNARMED, 0.0);
+        assert!(ro.wants_readout(1));
+        assert_eq!(ro.lanes[0].next, Some((WIRE_MODE_AUTO_UNARMED, 0.0)));
+
+        // Ending or refusing lane 0 clears ONLY lane 0, never lane 1.
+        ro.end(0);
+        assert!(!ro.wants_readout(0));
+        assert!(ro.lanes[0].next.is_none());
+        assert!(ro.wants_readout(1), "ro.end(0) must not wipe active lane 1");
+
+        host_rows.begin_step();
+        let mut dl = |_b: Span, _o: u64, _l: u64| Ok(row.clone());
+        let f1 = ro
+            .step_lane_with(&mut host_rows, StepPlanes::Shared(1), 1, 1, 0.75, &mut dl)
+            .unwrap()
+            .unwrap();
+        assert_eq!(f1.mode, "manual");
+        assert!((f1.alpha[0] - 0.75).abs() < 1e-3);
+        assert_eq!(f1.step, 0);
     }
 }

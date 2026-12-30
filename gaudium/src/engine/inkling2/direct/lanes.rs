@@ -335,24 +335,28 @@ impl LaneEngine for Engine {
             None => Ok(()),
         };
         let (ctx, vocab, n) = (self.max_ctx(), self.card.model.spec.vocab, request.prompt.len());
-        let fail_clear = |steer: &mut Option<LaneSteerState>| {
+        let fail_clear = |steer: &mut Option<LaneSteerState>,
+                          readout: &mut Option<crate::engine::direct_steer::SteerReadout>| {
             if let Some(st) = steer.as_mut() {
                 st.clear_pending(lane);
+            }
+            if let Some(ro) = readout.as_mut() {
+                ro.end(lane);
             }
         };
         if let Err(why) = begun {
             // (its dose goes with it, or the lane's next request would have it)
-            fail_clear(&mut self.steer);
+            fail_clear(&mut self.steer, &mut self.steer_readout);
             return Err(Refused(why).into());
         }
         if n == 0 || n >= ctx || request.prompt.iter().any(|&t| u64::from(t) >= vocab) {
-            fail_clear(&mut self.steer);
+            fail_clear(&mut self.steer, &mut self.steer_readout);
             return Err(Refused(format!("Inkling 2 Direct: a prompt of {n} tokens does not fit a context of {ctx}")).into());
         }
         let widths = match direct_batch_worker::request_widths(&self.counts, &request.params) {
             Ok(w) => w,
             Err(why) => {
-                fail_clear(&mut self.steer);
+                fail_clear(&mut self.steer, &mut self.steer_readout);
                 return Err(Refused(why).into());
             }
         };
@@ -367,6 +371,9 @@ impl LaneEngine for Engine {
                 SteerStart::Auto { reading, verdict_row } => {
                     if verdict_row >= n {
                         st.clear_pending(lane);
+                        if let Some(ro) = self.steer_readout.as_mut() {
+                            ro.end(lane);
+                        }
                         return Err(Refused(format!(
                             "Inkling 2 Direct: auto steering verdict row {verdict_row} is past prompt length {n}"
                         ))

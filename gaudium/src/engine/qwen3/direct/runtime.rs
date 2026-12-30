@@ -763,18 +763,22 @@ impl Runner<'_> {
         &mut self,
         cell: Option<&std::sync::atomic::AtomicU32>,
         mode_cell: Option<&std::sync::atomic::AtomicU8>,
+        live_overridden: bool,
     ) -> Result<()> {
         let (Some(rt), Some(cell)) = (&mut self.steer, cell) else {
             return Ok(());
         };
         let dose = f32::from_bits(cell.load(std::sync::atomic::Ordering::Relaxed));
-        if rt.update_dose(self.s, 0, dose)? {
+        let dose_changed = rt.update_dose(self.s, 0, dose)?;
+        if dose_changed {
             if let Some(cache) = self.cache.as_mut() {
                 cache.taint();
             }
         }
-        if let (Some(ro), Some(mc)) = (self.steer_readout.as_mut(), mode_cell) {
-            ro.note_live(0, mc.load(std::sync::atomic::Ordering::Acquire), rt.current_dose(0));
+        if dose_changed || live_overridden {
+            if let (Some(ro), Some(mc)) = (self.steer_readout.as_mut(), mode_cell) {
+                ro.note_live(0, mc.load(std::sync::atomic::Ordering::Acquire), rt.current_dose(0));
+            }
         }
         Ok(())
     }
@@ -3371,7 +3375,11 @@ impl Runner<'_> {
                         .transpose()?
                         .unwrap_or(false))
                 },
-                || self.check_steer_live(dose_cell, mode_cell),
+                || self.check_steer_live(
+                    dose_cell,
+                    mode_cell,
+                    remote.is_some_and(|c| c.steer_live_overridden()),
+                ),
             )? {
                 report.stopped_by_cancel = true;
                 break;
@@ -3470,10 +3478,16 @@ impl Runner<'_> {
                             let _ = r.reply.send(Ok(Event::SteerVerdict(verdict)));
                         }
                         if verdict.armed && verdict.dose != 0.0 {
-                            // Armed: mirror dose into live cell, drop unsteered probe state, and
-                            // restart prompt from row 0 at verdict.dose + fixed_dose_mark.
+                            // Armed: mirror dose and armed mode into live cells, drop unsteered
+                            // probe state, and restart prompt from row 0 at verdict.dose + fixed_dose_mark.
                             if let Some(cell) = dose_cell {
                                 cell.store(verdict.dose.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                            }
+                            if let Some(mc) = mode_cell {
+                                mc.store(
+                                    crate::engine::direct_steer::WIRE_MODE_AUTO_ARMED,
+                                    std::sync::atomic::Ordering::Release,
+                                );
                             }
                             if let Some(cache) = self.cache.as_mut() {
                                 cache.taint();

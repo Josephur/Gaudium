@@ -538,24 +538,28 @@ impl LaneEngine for Engine {
         self.check_steer_fault()?;
         let prompt: Vec<i32> = request.prompt.iter().map(|&t| t as i32).collect();
         let ctx = self.max_ctx();
-        let fail_clear = |steer: &mut Option<crate::engine::direct_steer::LaneSteerState>| {
+        let fail_clear = |steer: &mut Option<crate::engine::direct_steer::LaneSteerState>,
+                          readout: &mut Option<crate::engine::direct_steer::SteerReadout>| {
             if let Some(st) = steer.as_mut() {
                 st.clear_pending(lane);
             }
+            if let Some(ro) = readout.as_mut() {
+                ro.end(lane);
+            }
         };
         if let Err(e) = self.media.as_mut().map_or(Ok(()), |m| m.begin(lane, &prompt)) {
-            fail_clear(&mut self.steer);
+            fail_clear(&mut self.steer, &mut self.steer_readout);
             return Err(Refused(e).into());
         }
         if let Err(e) = check_prompt(&prompt, ctx, self.vocab()[1]) {
-            fail_clear(&mut self.steer);
+            fail_clear(&mut self.steer, &mut self.steer_readout);
             return Err(Refused(e).into());
         }
         (request.params.coupled, request.params.draft_trunc) = (true, true);
         let widths = match request_widths(&self.widths, &request.params) {
             Ok(w) => w,
             Err(e) => {
-                fail_clear(&mut self.steer);
+                fail_clear(&mut self.steer, &mut self.steer_readout);
                 return Err(Refused(e).into());
             }
         };
@@ -571,6 +575,9 @@ impl LaneEngine for Engine {
                 crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
                     if let Err(why) = self.resident.check_auto_verdict_row(prompt.len(), verdict_row) {
                         st.clear_pending(lane);
+                        if let Some(ro) = self.steer_readout.as_mut() {
+                            ro.end(lane);
+                        }
                         return Err(Refused(why).into());
                     }
                     let _ = self.resident.steer_set_lane(lane, 0.0)?;

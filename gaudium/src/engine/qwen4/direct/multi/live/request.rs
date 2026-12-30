@@ -1137,15 +1137,20 @@ impl Resident<'_, '_> {
             if let Some(st) = s.steer.as_mut() {
                 let (ov, next_dose, next_mode) = read_live_steer(st, active_dose, active_mode, steer_local_verdict);
                 if ov {
+                    let mut changed = false;
                     if next_dose.to_bits() != active_dose.to_bits() {
                         st.set_dose(s.s, s.lease, next_dose)?;
                         active_dose = next_dose;
+                        changed = true;
                     }
                     if next_mode != active_mode {
                         active_mode = next_mode;
+                        changed = true;
                     }
-                    if let Some(ro) = steer_readout.as_deref_mut() {
-                        ro.note_live(0, active_mode, active_dose);
+                    if changed {
+                        if let Some(ro) = steer_readout.as_deref_mut() {
+                            ro.note_live(0, active_mode, active_dose);
+                        }
                     }
                 }
             }

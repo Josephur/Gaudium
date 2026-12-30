@@ -246,10 +246,11 @@ fn run_inner(
             // Finding 3: if a live STEER_DOSE arrived mid-probe (even 0.0 for Auto -> Off),
             // cancel auto arming, apply the live dose, and never overwrite the live dose cell.
             if let Some(cell) = steer_dose {
-                let packed = cell.load(std::sync::atomic::Ordering::Acquire);
-                if (packed & super::engine::STEER_LIVE_OVERRIDE) != 0 {
-                    let live_d = f32::from_bits(packed as u32);
-                    if resident.steer_update(live_d)? {
+                let (live_d, live_mode, live_ov) = crate::engine::direct_steer::unpack_dose_cell(
+                    cell.load(std::sync::atomic::Ordering::Acquire),
+                );
+                if live_ov {
+                    if resident.steer_update_mode(live_d, live_mode)? {
                         live_tainted = true;
                     }
                     return Ok(false);
@@ -258,10 +259,11 @@ fn run_inner(
             let (reading, _) = auto_probe.unwrap();
             let (v, mark) = resident.steer_eval_auto(reading, src, row_in_src)?;
             if let Some(cell) = steer_dose {
-                let packed = cell.load(std::sync::atomic::Ordering::Acquire);
-                if (packed & super::engine::STEER_LIVE_OVERRIDE) != 0 {
-                    let live_d = f32::from_bits(packed as u32);
-                    let _ = resident.steer_update(live_d)?;
+                let (live_d, live_mode, live_ov) = crate::engine::direct_steer::unpack_dose_cell(
+                    cell.load(std::sync::atomic::Ordering::Acquire),
+                );
+                if live_ov {
+                    let _ = resident.steer_update_mode(live_d, live_mode)?;
                     live_tainted = true;
                     return Ok(false);
                 }
