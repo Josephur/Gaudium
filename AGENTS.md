@@ -1,6 +1,6 @@
 # Gaudium contributor instructions
 
-Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). Use **OpenRattle** for new and migrated host code. Use **assembly where measurements show it is faster**. G2CFirm remains an independent project and owns custom Stage-5 ARC firmware and its shared ABI.
+Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). The release is built with **OpenRattle**. Write host code for it, prove what must not go wrong, and use **assembly where measurements show it is faster** (§3). G2CFirm remains an independent project and owns custom Stage-5 ARC firmware and its shared ABI.
 
 **Before editing**, read the gitignored `AGENTS.local.md` if present. Check the main checkout if your worktree lacks it. Use it for site operations, current serving configuration, model paths and sprint priorities. Keep site details out of tracked files.
 
@@ -13,10 +13,52 @@ Gaudium is a clean-room inference engine for Intel Gaudi 2 (HL-225). Use **OpenR
 - Close a losing experiment with its result in the issue or PR, so nobody repeats it.
 - Do not leave a gain only on a branch, in a report or behind a switch that is off. Merge it or open an issue that names it.
 
+- To find code, start with the [project layout](#project-layout).
 - For model or feature work, follow §3b–3c. A working demo does not complete model support.
 - For performance work, start with §1a. For hardware questions, follow §2.
 - Before opening a card, follow §6 and the local queue rules. After testing, follow §8.
 - Verify critical invariants with OpenRattle (§3). Only RustyBends verification is paused. Run the host checks in §4.
+
+## Project layout
+
+Start here before searching the tree. Each file opens with a `//!` line that says what it does, so `grep -m1 '^//!' gaudium/src/engine/*.rs` lists a folder's contents. When you add, move or remove a folder named here, update this section in the same PR.
+
+**Direct is the only engine.** It builds its own command lists and launches them through the G2CFirm SDK. The older engine that used the vendor's graph compiler is gone. `gaudium_base::graph` remains as the neutral description that Direct code lowers into programs. Remaining uses of "Wave" or "recipe" are leftovers or helpers, not a second path to extend.
+
+| Work on | Where |
+|---|---|
+| Command line, help, options | `gaudium/src/cli/`, entry point `gaudium/src/main.rs` |
+| HTTP server, model loading and switching, tools, chat formats | `gaudium/src/server/` (`routes.rs`, `admission.rs`, `lifecycle.rs`, `ctx_budget.rs` for the context split, `lanes.rs`) |
+| Reading a checkpoint's configuration | `gaudium/src/model_spec/`, GGUF in `gaudium/src/gguf/` |
+| Parts all models share: loading, prompts, lanes, scheduling, sampling, drafting, workers | `gaudium/src/engine/direct_*` and `gaudium/src/engine/shared/` |
+| Which formats and options each family supports | `gaudium/src/engine/load_formats.rs`, `gaudium/src/engine/option_support.rs` |
+| Several cards | `gaudium/src/engine/multi_card/` |
+| One model family | `gaudium/src/engine/{gemma4,inkling2,muse_glimmer,qwen3,qwen4}/direct/`, `gaudium/src/engine/qwen_image/` |
+| NemoChonk (Nano, Flash) | `gaudium/src/engine/nemochonk/`: `runtime/` scheduler and drafter, `cards/` placement and prefill and decode programs, `experts/` routed experts, `recurrent/`, `sparse/` attention and index |
+| Weight formats | `gaudium/src/engine/fp8_pack/`, `gaudium/src/engine/w4/`, `gaudium/src/engine/lbf16/` |
+| Radar, mind reader, observatory, steering | `gaudium/src/engine/insight/`, `gaudium/src/observatory/`, `gaudium/src/steer/` |
+| Learned drafts, prompt cache, prompts on disk | `gaudium/src/dfusion/`, `gaudium/src/cache_ram/`, `gaudium/src/prompt_store/` |
+| Images and video for models | `gaudium/src/vision/`, `gaudium/src/engine/direct_vit/` |
+| Programs that run on the card | `kernels/tpc/` (C and assembly), pins in `kernels/tpc/direct_sources.txt`, simulator in `kernels/sim/` |
+| Browser code | `ui/js/`, tests in `ui/test/` |
+| Terminal client | `cli/` |
+| Tuning, quality and measurement tools | `tools/rapid` with `tools/rapid_lib/`, `tools/quality/`, `tools/bench/`, `tools/gate/` |
+| OpenRattle builds and proofs | `tools/rattle/`, `tools/check-native`, [guide](docs/rattle.md) |
+| Releases and packages | `packaging/`, [guide](docs/releasing.md) |
+
+The crates below the engine, lowest first. A crate uses only those above it in this table.
+
+| Crate | Holds |
+|---|---|
+| `gaudium/both/` | Processes, signals, panics, and the choice between Rust and OpenRattle parts |
+| `gaudium/snapshot/` | Decision functions copied from the paused Bend proofs |
+| `gaudium/files/` | JSON, base64, safetensors headers |
+| `gaudium/text/` | Tokenizers and grammars |
+| `gaudium/base/` | States and memory plans, host memory, neutral graph, TLS |
+| `gaudium/pictures/`, `gaudium/video/` | Media readers and the video decoder |
+| `gaudium/card/` | Device access, firmware start, transfers, live telemetry |
+
+`gaudium/rattle/` stands beside them: `rt/src/` holds the OpenRattle modules, `rt/proofs/` their proofs, `src/` the safe Rust border and `planner/` the native schedule planner. Tests that check the whole engine are in `gaudium/tests/`. Import rules between families and crates are in [module ownership](docs/module-ownership.md). `gaudium/verified/` and `rusty-bends-build/` belong to the paused RustyBends work (§3).
 
 ## 1. Design for Gaudi 2
 
@@ -34,7 +76,7 @@ Use other stacks only for measurement. Never copy code, kernels, scheduling, fir
 
 Before optimizing one model, list the speed techniques the other families already use (attention, prefill overlap, chaining, drafting, caching) and mark which this model lacks. Reuse and share those first (§3b), add new techniques only for gaps no family covers, and put the list in the PR. Avoid a PR targeting less than 5% end-to-end improvement unless explicitly requested or needed for a larger change.
 
-Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. SynapseAI, stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result in the issue or PR. Use §5 for the scorecard.
+Investigate routed MoE traffic, wide speculation, concurrent serving, prefill and launch or SRAM bottlenecks where the data warrants it. Stock firmware and historical shape or precision caps can be replaced when justified. Preserve authentication and bounds checks. Keep optimizations only after a measured speed, fidelity, concurrency or memory win. Remove losing experiments and record the result in the issue or PR. Use §5 for the scorecard.
 
 ### Rapid for prefill and decode
 
@@ -53,7 +95,7 @@ The agent who finds a promising gain owns it through integration and validation.
 - Compare against the baseline under matched conditions per §5. Report end-to-end results separately from kernel timings. For a confirmed gain, finish the shared implementation and submit it for review with evidence under §9. For a loss or failed correctness check, fix and retest or remove the candidate and record why it was rejected.
 - If blocked, record the exact blocker, reproducible artifacts, remaining tests, owner and next action. Resume when unblocked. Report the work as incomplete until resolved, unless the maintainer explicitly closes it.
 
-Before changing a shared path, check the migration tracker with the Direct coordinator. Record the shared component, family-specific exceptions, affected consumers, owner, branch, dependencies, baselines and qualification gaps. Resolve overlapping work before editing. Keep site details in the private tracker.
+Before changing a shared path, search the open issues and PRs for other work on it. Record in your issue the shared component, family-specific exceptions, affected consumers, owner, branch, dependencies, baselines and qualification gaps. Resolve overlapping work before editing.
 
 ## 2. Hardware evidence
 
@@ -61,13 +103,26 @@ For Gaudi 2 hardware questions, consult **both Gaudi Grimoire MCP and web search
 
 ## 3. Runtime and verification
 
-OpenRattle is the primary host language and compiler. Set `RATTLE_HOME` explicitly to the pinned OpenRattle source checkout with its built compiler and standard library. Never substitute legacy Rattle or rely on a `rattle` found on `PATH`. The tool names under `tools/rattle/` and Cargo feature names are retained for compatibility.
+### Host code: one source, two compilers
 
-Before building, check the checkout, compiler and standard library against `tools/rattle/openrattle.pin` with `python3 -B tools/rattle/identity.py --mode build`. Stop if a check fails. For a migration branch that predates those files, use the checker and pin from #797 with the same explicit `RATTLE_HOME`. That bootstrap revision is `3d22193931f0e99a0a9a245365735cbd0e3807e6`. Once the files are present on the branch, its pin is authoritative.
+OpenRattle builds the release (`tools/rattle/native`) from the same `.rs` files that Cargo builds for development and tests. Every change to the engine must work in both.
 
-Keep OpenRattle modules in `gaudium/rattle/rt/`. Share existing source where OpenRattle can compile it directly. During the migration, keep the Rust engine in `gaudium/src/` and the shared crates in `gaudium/base/src/` and `gaudium/card/src/` working with stable Rust (`~/.cargo/bin` first on `PATH`). Keep device kernels and graph glue in `kernels/` and browser code in `ui/`. Build TPC C and assembly with the device toolchain (`tpc-clang` and Gaudi SDK headers on the SDK host or container).
+- **Ordinary engine and server code** goes into the `.rs` files of its crate. Use only the standard library and the workspace crates. Start processes through `gaudium_both::process`. `tools/check-native --source-only` finds the calls that OpenRattle cannot build.
+- **Parsers of outside input, and decisions about memory, addresses, bounds or state** also get an OpenRattle module (`.rt`) with a stated contract and proof in `gaudium/rattle/rt/`, reached through `gaudium/rattle/src/`. Extend the module of that topic before adding one. The release compiles the `.rs` version, and the `.rt` version runs in the mixed build (feature `rattle`). Keep both and compare them with `GAUDIUM_RATTLE=both`. A proof of the `.rt` module does not cover the `.rs` version.
+- **Assembly** is for a hot path where a measurement shows a gain. See below.
+- Use `cfg(feature = "openrattle-native")` only where the two compilers need different code, and keep that part small.
 
-For host or device assembly, keep a reference implementation, test equivalence and guard target features. Confirm which instructions ran. Apply §1a and §5 to the exact workload before promoting a faster path.
+### Toolchain
+
+Set `RATTLE_HOME` explicitly to the pinned OpenRattle source checkout with its built compiler and standard library. Never substitute legacy Rattle or rely on a `rattle` found on `PATH`. The pin is `tools/rattle/openrattle.pin`. Check against it before building with `python3 -B tools/rattle/identity.py --mode build` and stop if the check fails. For Cargo, use stable Rust with `~/.cargo/bin` first on `PATH`. Build TPC C and assembly with the device toolchain (`tpc-clang` and Gaudi SDK headers on the SDK host or container).
+
+### Assembly
+
+- **Host:** put the routine in a `.S` file beside the module that calls it, as in `gaudium/src/prompt_store/crc_x86_64.S`. Keep a plain reference version, choose the fast one only after a processor check, state the bytes it reads and writes, and add it to `tools/rattle/native`. The Cargo build uses intrinsics for the same operation.
+- **Card:** put a `.s` kernel beside the C kernels in `kernels/tpc/`. Read the compiler's output for the C version first. It shows whether hand scheduling can win anything.
+- For both, test equivalence with the reference, including edge sizes and alignment, and confirm which instructions ran. Apply §1a and §5 to the exact workload before promoting the faster path. Remove assembly that does not win.
+
+### Proofs
 
 Prioritize OpenRattle proofs of bounds, address arithmetic, resource accounting, command validation and state transitions. Record the exact properties checked, assumptions and uncovered boundaries. A whole-binary proof is optional. An unproved link or a passing test supplies no proof. Retain runtime checks at FFI, device and input boundaries.
 
@@ -81,7 +136,7 @@ You may relax a historical cap in the snapshot or replace its caller with a shar
 
 ## 3b. Share implementations across models
 
-Start with the closest existing family. Trace its loader, precision resolution, execution, scheduling, sampling and telemetry. Build toward one shared Direct runtime on `GenEngine`, `LaneEngine` and the shared Direct modules. Compose a model description from geometry, ordered layer kinds, state, buffers, tensor mappings and model-specific math. Derive limits from that description and measured constraints. Avoid model-name lists and fixed shape lists.
+Start with the closest existing family. Trace its loader, precision resolution, execution, scheduling, sampling and telemetry. Build toward one shared Direct runtime on `GenEngine`, `LaneEngine` and the shared Direct modules. Compose a model description from geometry, ordered layer kinds, state, buffers, tensor mappings and model-specific math. Derive limits from that description and measured constraints. Avoid model-name lists and fixed shape lists. The number of parallel slots is a setting (`--parallel N`): no limit, table or code path may depend on a particular count. Whatever fits the memory plan runs, and the total context is split evenly between the slots.
 
 At load time, resolve that description and the served alias settings below into an optimized execution plan. Share loading, memory planning, scheduling, prefill and decode orchestration, caching, batching, sampling, speculation, workers and telemetry wherever behavior matches. Adding a family using existing operations should normally require only its description, weight mapping, small adapters and tests. Explain any additional runtime code in review.
 
@@ -165,7 +220,7 @@ For execution changes, require matched before/after card results for each affect
 2. Start `LiveReporter::for_active_device` in the opener before SCAL initialization. Report real upload, prefill and decode progress through teardown, including child workers and experiments. For new launch paths verify fresh dashboard `source=engine` records for that PID during load and generation. Investigate `LIVE_MISSING` before repeating.
 3. Authenticate loaded firmware before any custom ARC opcode or DCCM write. Verify the required magic, ABI version, capability bits or code-cave readback. Fail closed on missing or mismatched evidence. Never send custom commands to stock firmware.
 4. Validate HBM, SRAM, VLM, 256 MiB `ARC_REGION6_HBM2` windows, persistent section exclusivity and alignment before launch. Never allocate untracked HBM during decode. Budget pinned memory, hugepages and mapped weights against host and cgroup limits.
-5. Destroy Synapse graphs with `synGraphDestroy` immediately after compiling and extracting tensor IDs. Fingerprint all compilation inputs, exclude build paths from kernel ELF hashes and check stale recipes first on unexplained regressions. Namespace C/C++ FFI symbols against `libSynapse` and `libscal`.
+5. Fingerprint all inputs of a prepared program and exclude build paths from kernel ELF hashes. On an unexplained regression, check for stale kernels and cached programs first. Namespace C/C++ FFI symbols against `libSynapse` and `libscal`.
 6. **Drain compute, H2D and D2H on every exit**, including failures. Stop or reset custom ARC queues before teardown. Releasing DMA mappings with work queued can reset the device.
 
 For CPU-only Python or HF scripts on Gaudi hosts, set `TORCH_DEVICE_BACKEND_AUTOLOAD=0` and `HABANA_VISIBLE_DEVICES=`.
