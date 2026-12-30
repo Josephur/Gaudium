@@ -1024,13 +1024,16 @@ impl<F: Clone> Dpb<F> {
 const SMALL: u32 = 16;
 
 /// Checks the pictures of a stream as [`Stream::decode`] does before a core gets them, without a
-/// card. Returns how many pictures there are.
+/// card. With a parameter set for CABAC anywhere in it, every slice of the stream is read to its end.
+/// Returns how many pictures there are.
 pub fn check_h264(packets: &[Vec<u8>]) -> Result<usize, String> {
     check_within(packets, CHECK_LIMIT)
 }
 
 pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize, String> {
-    let mut s = Sets::new();
+    // Known before the first picture: a picture behind the set may take from one that comes before it.
+    let cabac = packets.iter().any(|p| units(p).iter().any(|u| chooses_cabac(u) == Ok(true)));
+    let mut s = Sets { cabac, ..Sets::new() };
     let mut dpb = Dpb::new();
     let mut n = 0;
     for p in packets {
@@ -1049,9 +1052,10 @@ pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize
 pub(crate) struct Sets {
     pub sps: Vec<Option<Sps>>,
     pub pps: Vec<Option<Pps>>,
-    /// Whether any set so far was for CABAC: one changed bit can make a later one say CAVLC. The slices
-    /// before that set were not read, so a block that takes its reference from one of their pictures is
-    /// refused.
+    /// Whether the slices are read to their end: from the first set for CABAC on, because one changed
+    /// bit can make a later one say CAVLC, or from the start if the caller knows that such a set comes.
+    /// Without that, a block that takes its reference from a picture before the set is refused, because
+    /// nobody read which pictures that one takes from.
     cabac: bool,
 }
 
@@ -1291,6 +1295,13 @@ pub(crate) mod tests {
         assert!(refuse_cabac(&packet(&[0b1110_1110])).unwrap_err().contains("CABAC"));
         assert!(refuse_cabac(&packet(&[0b0010_0101, 0x80])).is_ok());
         assert!(refuse_cabac(&packet(&[0b0010_0110, 0x80])).unwrap_err().contains("CABAC"));
+        // From such a set on the slices are read, also behind one that says CAVLC.
+        let set = |pps: &[u8]| [&[0, 0, 0, 1, 0x68][..], pps].concat();
+        let mut sets = Sets::new();
+        for (pps, cabac) in [([0b1100_1110, 0x38, 0x80], false), ([0b1110_1110, 0x38, 0x80], true), ([0b1100_1110, 0x38, 0x80], true)] {
+            assert!(sets.read(&set(&pps)).unwrap().is_none());
+            assert_eq!(sets.cabac, cabac);
+        }
         // Two sets, the second for CABAC, and one that ends too early.
         assert!(refuse_cabac(&[packet(&[0b1100_1110]), packet(&[0b0101_1110])].concat()).is_err());
         assert!(refuse_cabac(&packet(&[0x01])).is_err());

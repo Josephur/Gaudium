@@ -719,6 +719,22 @@ mod tests {
         00000001019e6134477ffa2a1c304200000001019e636a477fab8100000001419a6649a84168994c14f1dff7900c2ee100000001019e\
         852a477fab81";
 
+    /// 48x32, 5 pictures: I, P, B, P, B in CAVLC, each B with temporal prediction.
+    const ONE_GOP_CAVLC: &str = "\
+        000000016764000aacecd6c044000003000400000300403c4894e00000000168caa0c4b22c0000000165888403fa21115706042fc380\
+        00f7f8012f49c795f603a4132c6457f11f463acd893dc310c375abf7a65b8b27f3adef3cd479e5965c7a39b1d88df48f3629d1be8101\
+        11cb0a06228019cd384c78743d8d7b38fcf03fa42b20f774707b072a641457048accf1a2a845423f1b5383c59c4fdfd2f10000573800\
+        e6e49c6cafb3def3a3d27dda39b3e46fa377feea022a4954f4666918afad3b5d34483aa29a2cb75608140ec03602211bcb01d35a0a07\
+        92ab7e700be9ef8737ffbf36b367d946771be7062d96dc7bf38c3819822182d4dd7b27d9710dfb04328261a62ae8a354e90bc0a75a3f\
+        cbbe1490970ab26c332f31fc385c848941d197812d9d2f5c37bf996530ab15598ab236d3c3a0341868668f61414d23ec942e22868a8c\
+        0d14dc7bf182a581a36c393cba22b20cc33f1ddffefc8003e10fc1679fc410288010bcf73d7dcc3c8573c3c85733e780010604002410\
+        123118e27c30f681d02f00000001419a299fe7840aba855200200d338c6e00a1c04474886050e68000000001019e44e13e7859403a01\
+        4f2a9fff3400000001419a503fe79dd23df5fe6800000001019e6ce139e0";
+    /// The pictures behind the first one in CABAC, and before them the set that they name (number 1).
+    const ONE_GOP_CABAC: &str = "\
+        00000001685aa8312c8b0000000141990a67ffdea50d9c8a03f182f0b71ffaee4c150b792e0000c2eb623f00000001019d113927fee1\
+        194757a174bfcfa73381000000014199140fffdd3ab8e83d6000000001019d1b3927c081";
+
     fn packets(hex: &str) -> Vec<Vec<u8>> {
         let b: Vec<u8> = (0..hex.len() / 2).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
         let mut all: Vec<Vec<u8>> = vec![Vec::new()];
@@ -733,6 +749,11 @@ mod tests {
             all.last_mut().unwrap().extend([&[0, 0, 0, 1][..], u].concat());
         }
         all
+    }
+
+    fn decode(p: &[Vec<u8>]) -> Result<(), String> {
+        let mut d = Decoder::new(MediaCodec::H264, (4096, 4096)).unwrap();
+        p.iter().enumerate().try_for_each(|(n, p)| d.picture(p, true).map(|_| ()).map_err(|e| format!("picture {n}: {e}")))
     }
 
     #[test]
@@ -815,10 +836,6 @@ mod tests {
     /// finds the vectors as well, ends at the same picture; whatever passes here it decodes.
     #[test]
     fn a_block_without_its_picture_is_refused_where_the_decoder_ends() {
-        let decode = |p: &[Vec<u8>]| {
-            let mut d = Decoder::new(MediaCodec::H264, (4096, 4096)).unwrap();
-            p.iter().enumerate().try_for_each(|(n, p)| d.picture(p, true).map(|_| ()).map_err(|e| format!("picture {n}: {e}")))
-        };
         let good = packets(TEMPORAL);
         let mut passed = 0;
         for k in 1..good.len() {
@@ -847,9 +864,48 @@ mod tests {
         assert_eq!(check_h264(&[&cabac[..], &cavlc, &cabac].concat()), Ok(24));
     }
 
-    /// A set for CABAC that no slice uses: from there on the CAVLC slices are read to their end, too.
+    /// The set for CABAC comes in the middle of a group of pictures, and those behind it take from the
+    /// CAVLC pictures before it, also through their references.
     #[test]
-    fn cavlc_slices_are_read_behind_a_set_for_cabac() {
+    fn pictures_behind_a_late_set_for_cabac_take_from_those_before_it() {
+        let (cavlc, mut cabac) = (packets(ONE_GOP_CAVLC), packets(ONE_GOP_CABAC));
+        let all = cavlc.len();
+        assert_eq!((all, cabac.len()), (5, 4));
+        let first = units(&cabac[0])[1].to_vec();
+        let set = [&[0, 0, 0, 1][..], units(&cabac[0])[0]].concat();
+        cabac[0] = [&[0, 0, 0, 1][..], &first].concat();
+        for k in 1..all {
+            // The slices behind the set in CABAC, or in CAVLC as before.
+            for behind in [&cabac[k - 1..], &cavlc[k..]] {
+                let mut good = [&cavlc[..k], behind].concat();
+                good[k].splice(0..0, set.clone());
+                assert_eq!((check_h264(&good), decode(&good)), (Ok(all), Ok(())), "set before picture {k}");
+                // The first P is needed by all that follow. Its set stays when it carries that.
+                let mut lost = good.clone();
+                lost.remove(1);
+                if k == 1 {
+                    lost[1].splice(0..0, set.clone());
+                }
+                assert!(check_h264(&lost).is_err(), "set before picture {k}");
+                // Damage to the header of a slice, before the set and behind it: what passes can be decoded.
+                // (without its bit for CABAC the set would make this a file of which only headers are read)
+                for at in 1..all {
+                    let from = if at == k { set.len() } else { 0 };
+                    for bit in 8 * from..8 * good[at].len().min(from + 16) {
+                        let mut p = good.clone();
+                        p[at][bit / 8] ^= 0x80 >> (bit % 8);
+                        if check_h264(&p).is_ok() {
+                            assert_eq!(decode(&p), Ok(()), "set before picture {k}, picture {at}, bit {bit}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A set for CABAC that no slice uses: the CAVLC slices are read to their end, too, wherever it is.
+    #[test]
+    fn cavlc_slices_are_read_with_a_set_for_cabac() {
         let good = packets(CAVLC_INTER);
         // Set 1 of sequence 0, then the bit for CABAC.
         let set = [0, 0, 0, 1, 0x68, 0x5b, 0x8e, 0x20];
@@ -864,7 +920,7 @@ mod tests {
                     p.truncate(p.len() - 1);
                 }
                 assert_eq!(check_h264(&plain), Ok(good.len()), "picture {at}");
-                assert_eq!(check_h264(&cut).is_err(), at >= k, "set before picture {k}, picture {at} cut");
+                assert!(check_h264(&cut).is_err(), "set before picture {k}, picture {at} cut");
             }
         }
     }
