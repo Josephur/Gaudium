@@ -9,7 +9,7 @@
 
 use super::bind::{self, up};
 pub(crate) use super::lower::{STEER_DIR, STEER_DOSE, STEER_IN};
-use super::{draft, lower};
+use super::{draft, lower, pages::Paged};
 use crate::engine::direct_steer::DOSE_CELL_BYTES;
 use crate::engine::inkling2::{
     build_embed_graph_ir, build_final_graph_ir, build_head_graph_ir, is_hist_name, is_kv_name,
@@ -78,6 +78,8 @@ pub(crate) struct Plan {
     pub tile: u64,
     /// What a prompt tile's global attention computes at once ([`IkDims::attend`]).
     pub attend: u64,
+    /// The rows of the tiles that attend page by page ([`IkDims::paged`]).
+    pub paged: u64,
     /// Weights and tables (expert codes as packed, dense matrices in the layout the products read).
     pub weights: u64,
     /// Global layers' K/V caches, which grow with the context.
@@ -331,7 +333,9 @@ impl Plan {
 // TODO(rusty-bends-overhaul): n = tile_chunks(..) => n * (gq * rows * nkv * chunk) <= i32::MAX
 // and n <= chunks(d, max_ctx).
 pub(crate) fn tile_chunks(d: &IkDims, rows: u64, max_ctx: u64) -> u64 {
-    (i32::MAX as u64 / (d.gq * rows * d.nkv * d.chunk)).min(chunks(d, max_ctx))
+    let all = chunks(d, max_ctx);
+    // (what a tile of pages keeps of each is 32 times smaller)
+    if d.pages(rows, all) { all } else { (i32::MAX as u64 / (d.gq * rows * d.nkv * d.chunk)).min(all) }
 }
 
 /// The widest prompt tile at position `pos`: the plan's `tile`, halved until the chunks it reads
@@ -371,8 +375,9 @@ fn prompt_shapes(d: &IkDims, tile: u64, max_ctx: u64) -> Vec<(u64, u64)> {
     loop {
         let nch = tile_chunks(d, t, max_ctx);
         of.push((t, nch.max(1)));
-        of.extend(lengths.range(..nch).map(|&n| (t, n)));
-        if t == 1 || nch >= chunks(d, max_ctx) {
+        // (tiles of pages are lowered for the whole context, whatever they read)
+        of.extend(lengths.range(..nch).filter(|&&n| !d.pages(t, n)).map(|&n| (t, n)));
+        if t == 1 || nch >= chunks(d, max_ctx) && !d.pages(t, nch) {
             return of;
         }
         t /= 2;
@@ -649,7 +654,8 @@ pub(crate) fn build_lanes_steered(
 /// it steers and what its step taps read. The rest of `p` is empty.
 pub(crate) fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     let Plan { max_ctx, tile, attend, lanes, keep, steer_app, .. } = p;
-    let d = &IkDims { attend, ..d.clone() };
+    p.paged = if d.paged == 0 { 0 } else { Paged::tiles(d, tile, max_ctx) };
+    let d = &IkDims { attend, paged: p.paged, ..d.clone() };
     if max_ctx == 0 || max_ctx % IK_CHUNK != 0 || tile == 0 {
         return Err(format!("context {max_ctx} must be a positive multiple of {IK_CHUNK}, tile {tile} positive"));
     }
