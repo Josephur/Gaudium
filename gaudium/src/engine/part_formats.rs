@@ -48,7 +48,7 @@ pub const OPTIONS: [&str; 6] = ["--experts", "--dense", "--recurrent", "--attent
 
 impl PartFormats {
     /// Reads `word` as the format of the part `option` names.
-    // TODO(rusty-bends-overhaul): an option sets its own part and no other.
+    // TODO(proof #1217): an option sets its own part and no other.
     pub fn set(&mut self, option: &str, word: &str) -> Result<(), String> {
         let experts = matches!(option, "--experts" | "--draft-experts");
         let format = match word.trim() {
@@ -80,7 +80,7 @@ impl PartFormats {
 
     /// `--precision` with these parts, for a family whose engine runs its matrices in one format and its
     /// experts in another at most (all but NemoChonk, which has a format for each part).
-    // TODO(rusty-bends-overhaul): the result runs every named part in its format, or the load is refused.
+    // TODO(proof #1217): the result runs every named part in its format, or the load is refused.
     pub fn with(self, asked: WeightPrecision, spec: &ModelSpec) -> Result<WeightPrecision, String> {
         use PartFormat::{Bf16, File, Fp8};
         if self == Self::default() {

@@ -14,7 +14,7 @@ pub(crate) struct Commands<T> {
 }
 
 // The engine sees the context per lane after the server has divided the total.
-// TODO(rusty-bends-overhaul): neither overflow nor a total above the measured limit may enable a multi-lane plan.
+// TODO(proof #1217): neither overflow nor a total above the measured limit may enable a multi-lane plan.
 fn measured_total(cfg: &Qwen3Config) -> bool {
     cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= WIDE_TILES_MEASURED_CTX)
 }
@@ -39,13 +39,13 @@ pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
 
 /// Whether several lanes may take the larger command area: a load of the formats it was measured with, FP8
 /// experts and a full FP8 draft head, on that model.
-// TODO(rusty-bends-overhaul): the answer depends on the formats of the load and never changes them.
+// TODO(proof #1217): the answer depends on the formats of the load and never changes them.
 fn lanes_measured(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, formats: &StageFormats, mtp: bool,
     get: impl Fn(&str) -> Option<String>,
 ) -> bool {
     use crate::engine::step_opts::DraftHead;
-    use crate::verified::KvDtype;
+    use crate::decisions::KvDtype;
     if !(2..=4).contains(&cfg.lanes) || !measured_total(cfg) || !mtp || spec.mtp.is_none()
         || (spec.dim, spec.num_blocks, spec.num_moe_blocks()) != (3072, 40, 28)
         || cfg.indexer_kv_dtype == Some(KvDtype::KvBf16)
@@ -62,7 +62,7 @@ fn lanes_measured(
 }
 
 /// Admission and launch try the same areas: the larger one where it was measured and fits, else the common one.
-// TODO(rusty-bends-overhaul): no common-area fallback retains the wide command reservation.
+// TODO(proof #1217): no common-area fallback retains the wide command reservation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_commands<T>(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, cards: usize, reader: bool, mtp: bool,
@@ -145,7 +145,7 @@ mod tests {
         {
             assert!(!lanes_measured(&cfg, &nano, &pair, true, |k| (name == k).then(|| value.into())));
         }
-        cfg.indexer_kv_dtype = Some(crate::verified::KvDtype::KvBf16);
+        cfg.indexer_kv_dtype = Some(crate::decisions::KvDtype::KvBf16);
         assert!(!lanes_measured(&cfg, &nano, &pair, true, |_| None));
     }
 

@@ -218,9 +218,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let raw = options.scoped_value()?;
                 let (opts, form) = model_opt(&mut per_model, &raw, "--moe-form")?;
                 opts.moe_form = Some(match form.to_str() {
-                    Some("auto") => gaudium::verified::IkMoeForm::IkMoeAuto,
-                    Some("routed") => gaudium::verified::IkMoeForm::IkMoeRouted,
-                    Some("dense") => gaudium::verified::IkMoeForm::IkMoeDense,
+                    Some("auto") => gaudium::decisions::IkMoeForm::IkMoeAuto,
+                    Some("routed") => gaudium::decisions::IkMoeForm::IkMoeRouted,
+                    Some("dense") => gaudium::decisions::IkMoeForm::IkMoeDense,
                     _ => {
                         return Err(format!(
                             "--moe-form expects <model id>=auto|dense|routed, got '{raw}'"
@@ -394,7 +394,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                         opts.vision_device = None;
                     }
                     Some("host") => {
-                        opts.vision_device = Some(gaudium::verified::VisDevice::VisHost);
+                        opts.vision_device = Some(gaudium::decisions::VisDevice::VisHost);
                         opts.vision_patches = None;
                     }
                     Some(s) if s.starts_with("host:") => {
@@ -407,7 +407,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                                     "--model-vision expects <model id>=<patches>|off|host[:<patches>], got '{raw}'"
                                 )
                             })?;
-                        opts.vision_device = Some(gaudium::verified::VisDevice::VisHost);
+                        opts.vision_device = Some(gaudium::decisions::VisDevice::VisHost);
                         opts.vision_patches = Some(n);
                     }
                     other => {
@@ -419,7 +419,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                                     "--model-vision expects <model id>=<patches>|off|host[:<patches>], got '{raw}'"
                                 )
                             })?;
-                        opts.vision_device = Some(gaudium::verified::VisDevice::VisCard);
+                        opts.vision_device = Some(gaudium::decisions::VisDevice::VisCard);
                         opts.vision_patches = Some(n);
                     }
                 }
@@ -461,8 +461,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let raw = options.scoped_value()?;
                 let (opts, d) = model_opt(&mut per_model, &raw, "--indexer-cache")?;
                 let parsed = match d.to_str() {
-                    Some("fp8") => gaudium::verified::KvDtype::KvFp8,
-                    Some("bf16") => gaudium::verified::KvDtype::KvBf16,
+                    Some("fp8") => gaudium::decisions::KvDtype::KvFp8,
+                    Some("bf16") => gaudium::decisions::KvDtype::KvBf16,
                     _ => {
                         return Err(format!(
                             "--indexer-cache expects <model id>=fp8|bf16, got '{raw}'"
@@ -638,7 +638,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 prefix_slots = s
                     .parse()
                     .ok()
-                    .filter(|&n| gaudium::verified::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
+                    .filter(|&n| gaudium::decisions::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
                     .ok_or_else(|| {
                         format!("invalid --prefix-cache '{s}' (0..={MAX_PREFIX_SLOTS} positions)")
                     })?;
@@ -652,7 +652,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                         n.to_str()
                             .and_then(|v| v.parse::<u64>().ok())
                             .filter(|&n| {
-                                gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
+                                gaudium::decisions::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
                             })
                             .ok_or_else(|| {
                                 format!(
@@ -666,7 +666,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                         .parse()
                         .ok()
                         .filter(|&n| {
-                            gaudium::verified::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
+                            gaudium::decisions::ln_lanes_arg_ok(n, gaudium::engine::MAX_EMBED_LANES)
                         })
                         .ok_or_else(|| {
                             format!(
@@ -681,7 +681,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 max_choices = s
                     .parse()
                     .ok()
-                    .filter(|&n| gaudium::verified::ch_n_ok(n, gaudium::server::MAX_CHOICES))
+                    .filter(|&n| gaudium::decisions::ch_n_ok(n, gaudium::server::MAX_CHOICES))
                     .ok_or_else(|| {
                         format!(
                             "invalid --max-choices '{s}' (1 to {} choices)",
@@ -1085,7 +1085,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         direct.serve(&models, standalone_q3, diagnostic_q4)?;
         // Apply the standalone front-option guard to routes that open a standalone Direct server
         // (`ids` empty), and the shared routed guard to every routed server (one model or several).
-        // TODO(rusty-bends-overhaul): every standalone Direct server route checks standalone front
+        // TODO(proof #1217): every standalone Direct server route checks standalone front
         // controls before global setup, and every routed server route (one model or several) checks
         // routed front controls consistently.
         for ((target, file), ids) in gaudium::engine::direct_target::FAMILIES
@@ -1117,7 +1117,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if prompt_commit && direct_h6.is_none() {
         return Err("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT=1 requires a Qwen4 Direct model".into());
     }
-    // TODO(rusty-bends-overhaul): a managed registry start never bypasses restoration into the
+    // TODO(proof #1217): a managed registry start never bypasses restoration into the
     // standalone diagnostic Qwen4 path or silently drops pending registry additions.
     if managed_registry && diagnostic {
         // A routed alias says first which value, lane count or schedule it refuses.
@@ -1231,7 +1231,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         recheck_s: 15,
         tool,
     });
-    // TODO(rusty-bends-overhaul): both `serve` and `--serve` run `turn.begin()` only after
+    // TODO(proof #1217): both `serve` and `--serve` run `turn.begin()` only after
     // option, queue, H6, kernels, route, observatory and NIC profile validation succeed.
     if direct.ids.iter().any(|ids| !ids.is_empty()) {
         gaudium::server::check_routed_options(

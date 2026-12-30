@@ -71,7 +71,7 @@ fn tile_rule(spec: &NemoChonkSpec, cards: usize, context: u64) -> Result<Schedul
 
 /// Whether programs with chained experts fit a stage. The engine plans for them only when its own
 /// setting chains.
-// TODO(rusty-bends-overhaul): no program with chained experts runs in a stage without the scratch the engine requires for it.
+// TODO(proof #1217): no program with chained experts runs in a stage without the scratch the engine requires for it.
 fn chain_room(spec: &NemoChonkSpec, a: &StageArenaPlan) -> Result<(), String> {
     if prefill_chain_from_env(a.formats.v2_experts)? {
         return Ok(());
@@ -184,7 +184,7 @@ impl Session {
         })
     }
 
-    // TODO(rusty-bends-overhaul): every selected token and replacement object belongs to the checked batch and fits the loaded context.
+    // TODO(proof #1217): every selected token and replacement object belongs to the checked batch and fits the loaded context.
     fn read_batch(&mut self, i: usize) -> Result<Batch, String> {
         let dir = group::slot(&self.root, i);
         let pin = |raw: &str| hex(&g2cf_proto::crypto::sha384(raw.as_bytes()));
@@ -244,7 +244,7 @@ impl Session {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a refused or expired queue grant cannot start another experiment.
+    // TODO(proof #1217): a refused or expired queue grant cannot start another experiment.
     fn gate(&self, event: &str) -> Result<(), String> {
         let status = gaudium_base::process::Command::new(&self.queue)
             .arg(event)
@@ -333,7 +333,7 @@ thread_local! {
 }
 
 /// What the start of a worker group passes to every worker: the bundle and the session reserve.
-// TODO(rusty-bends-overhaul): no worker of this binary is spawned without the bundle and reserve of one coordinator call.
+// TODO(proof #1217): no worker of this binary is spawned without the bundle and reserve of one coordinator call.
 pub(super) fn handed() -> Result<(String, u64), String> {
     HANDED
         .take()
@@ -356,7 +356,7 @@ fn border_banks(a: &StageArenaPlan) -> Result<u64, String> {
     Ok(BorderBanksLayout::plan(a, buffers)?.map_or(0, |x| x.total_bytes))
 }
 
-// TODO(rusty-bends-overhaul): extra scratch belongs to the original per-card arena, after fixed state, border banks and the session reserve.
+// TODO(proof #1217): extra scratch belongs to the original per-card arena, after fixed state, border banks and the session reserve.
 pub(super) fn stage_arena(
     spec: &NemoChonkSpec,
     placement: &PlacementPlan,
@@ -449,7 +449,7 @@ pub(super) fn stage_arena(
 
 /// The weight formats of a load, in the words of the settings line. The off-card check prints
 /// them, so nobody has to open a card to learn what the engine chose.
-// TODO(rusty-bends-overhaul): the off-card check and the loaded stage name the weight formats from this one list.
+// TODO(proof #1217): the off-card check and the loaded stage name the weight formats from this one list.
 fn format_words(f: &StageFormats, vocab: u64) -> Vec<(&'static str, String)> {
     let on = |x: bool| u8::from(x).to_string();
     let mut all = vec![("fp8", on(f.fp8_mode)), ("full-fp8", on(f.full_fp8))];
@@ -464,7 +464,7 @@ fn format_words(f: &StageFormats, vocab: u64) -> Vec<(&'static str, String)> {
     all
 }
 
-// TODO(rusty-bends-overhaul): every rank agrees on the same complete block partition and meets its own budget before the first open.
+// TODO(proof #1217): every rank agrees on the same complete block partition and meets its own budget before the first open.
 fn preflight(
     spec: &NemoChonkSpec,
     formats: &StageFormats,
@@ -507,7 +507,7 @@ fn preflight(
     // (`direct_owner::nemo_area`: one lane on one card, in the formats and up to the context they
     // were measured with). This runner keeps the common area, so its control is then the program
     // of the engine with that area switched off, and the report has to say so.
-    // TODO(rusty-bends-overhaul): a load the engine would serve from its wide command area is never reported as the served program.
+    // TODO(proof #1217): a load the engine would serve from its wide command area is never reported as the served program.
     let wide = run.cards == 1
         && formats.wide_tiles_measured(
             run.kv == KvCacheFormat::Bf16,
@@ -552,7 +552,7 @@ fn preflight(
     Ok((expected, chain))
 }
 
-// TODO(rusty-bends-overhaul): one card process receives precisely its assigned PCI device, block slice, step layout and border shape.
+// TODO(proof #1217): one card process receives precisely its assigned PCI device, block slice, step layout and border shape.
 pub(super) fn check_worker(open: &WorkerOpenSpec, a: &StageArenaPlan) -> Result<(), String> {
     let pci = std::env::var("GAUDI_CARD_PCI").map_err(|_| "no worker PCI")?;
     if !(1..=group::MAX_CARDS).contains(&open.world_size)
@@ -618,7 +618,7 @@ fn command(args: &[String]) -> Result<(), String> {
     let (model, kernels) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
     // The formats of this load as the engine's own launcher resolves them: what the settings name.
-    // TODO(rusty-bends-overhaul): coordinator and workers resolve one set of formats, the one the settings name.
+    // TODO(proof #1217): coordinator and workers resolve one set of formats, the one the settings name.
     let (formats, settings) =
         StageFormats::of_load(&spec, crate::engine::fp8_graph::WeightPrecision::Auto, FormatSettings::from_env())?;
     let spec = spec.with_scan(&formats, true)?;
@@ -683,7 +683,7 @@ fn command(args: &[String]) -> Result<(), String> {
             .min(dram);
     }
     // The engine cuts the stages for the smallest card of the group, so the preflight does too.
-    // TODO(rusty-bends-overhaul): coordinator and workers plan from one capacity, so their stage boundaries agree.
+    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
     let budgets = resolved
         .iter()
         .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))

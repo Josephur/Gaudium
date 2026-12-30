@@ -62,7 +62,7 @@ pub enum WeightPrecision {
 
 /// Validate every precision input before a fixed-format loader builds its
 /// plan. A BF16 checkpoint may still have an explicit FP8 conversion request.
-/// TODO(rusty-bends-overhaul): no requested precision is lost at a worker boundary.
+/// TODO(proof #1217): no requested precision is lost at a worker boundary.
 pub(crate) fn require_bf16(cfg: &super::EngineConfig, route: &str) -> Result<(), String> {
     require_formats(cfg, route, false)
 }
@@ -75,7 +75,7 @@ pub(crate) fn require_bf16_or_converted(cfg: &super::EngineConfig, route: &str) 
 
 fn require_formats(cfg: &super::EngineConfig, route: &str, converted: bool) -> Result<(), String> {
     crate::core::kv_cache::check_values(cfg.kv_fp8_values, route)?;
-    use crate::verified::KvDtype;
+    use crate::decisions::KvDtype;
     use super::lm_head::LmHeadPrecision;
     let setting = if !converted && !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto) {
         "--precision"
@@ -108,8 +108,8 @@ fn fixed_precision_loaders_refuse_each_unconsumed_setting() {
         |c| c.fp8_act = Some("table".into()),
         |c| c.fp8_cache = Some("cache".into()),
         |c| c.fp8_calibrate = true,
-        |c| c.kv_dtype = crate::verified::KvDtype::KvFp8,
-        |c| c.kv_dtype = crate::verified::KvDtype::KvK8v4,
+        |c| c.kv_dtype = crate::decisions::KvDtype::KvFp8,
+        |c| c.kv_dtype = crate::decisions::KvDtype::KvK8v4,
         |c| c.kv_scales = Some("scales".into()),
         |c| c.kv_calibrate = true,
         |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8,
@@ -134,7 +134,7 @@ fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
         require_bf16_or_converted(&cfg(), "direct").unwrap();
         for change in [
             (|c: &mut super::EngineConfig| c.fp8_calibrate = true) as fn(&mut super::EngineConfig),
-            |c| c.kv_dtype = crate::verified::KvDtype::KvFp8,
+            |c| c.kv_dtype = crate::decisions::KvDtype::KvFp8,
             |c| c.kv_fp8_values = Some(true),
             |c| c.kv_scales = Some("scales".into()),
             |c| c.lm_head = super::lm_head::LmHeadPrecision::Fp8,
@@ -151,7 +151,7 @@ fn converting_loaders_take_fp8_weights_and_refuse_every_other_format() {
 impl WeightPrecision {
     /// The format a Direct load of `spec` runs: the one asked for, else the one its checkpoint is
     /// in. The FP8 release of Qwen4 keeps every matrix outside the routed experts in BF16.
-    // TODO(rusty-bends-overhaul): never `Auto`, and a format that was asked for is not replaced
+    // TODO(proof #1217): never `Auto`, and a format that was asked for is not replaced
     // but by the family's name of the same one.
     pub fn of_checkpoint(self, spec: &super::ModelSpec) -> Self {
         match self {
@@ -163,7 +163,7 @@ impl WeightPrecision {
     }
 
     /// This format under the one name it has for `family`.
-    // TODO(rusty-bends-overhaul): the forms of a family run the same matrices as the word asked for.
+    // TODO(proof #1217): the forms of a family run the same matrices as the word asked for.
     pub fn form(self, family: crate::model_spec::ModelFamily) -> Self {
         match (self, family == crate::model_spec::ModelFamily::Qwen4Moe) {
             (Self::Fp8, true) => Self::HybridMoeFp8,
@@ -188,7 +188,7 @@ impl WeightPrecision {
     }
 
     /// The weight format `spec` was resolved to.
-    // TODO(rusty-bends-overhaul): a worker given this format and the same table resolves the same matrices.
+    // TODO(proof #1217): a worker given this format and the same table resolves the same matrices.
     pub fn resolved(spec: &super::ModelSpec) -> Self {
         match (spec.fp8_weights, spec.fp8_moe_experts, spec.lbf16_weights) {
             (true, _, _) => Self::Fp8All.form(spec.family),
@@ -199,7 +199,7 @@ impl WeightPrecision {
     }
 
     /// The format that `--precision` names. `auto` named none: the engine chose one.
-    // TODO(rusty-bends-overhaul): never `Auto`: a user names a format, or leaves the option out.
+    // TODO(proof #1217): never `Auto`: a user names a format, or leaves the option out.
     pub fn named(word: &str) -> Result<Self, String> {
         match Self::parse(word) {
             Some(Self::Auto) => Err("--precision auto names no format: leave --precision out for the format the checkpoint is stored in, or write bf16, fp8, hybrid-moe-fp8 or lbf16".into()),
@@ -259,7 +259,7 @@ pub fn pre_fold_eff_lane256(sa: f32, sb: &[f32]) -> Result<Vec<f32>, String> {
     }
     let mut out = vec![0.0f32; sb.len()];
     for (c, &b) in sb.iter().enumerate() {
-        let dst = crate::verified::lane256(c as u64) as usize;
+        let dst = crate::decisions::lane256(c as u64) as usize;
         out[dst] = sa * b;
     }
     Ok(out)
@@ -271,7 +271,7 @@ pub fn pre_fold_eff_lane256(sa: f32, sb: &[f32]) -> Result<Vec<f32>, String> {
 /// Eligible when policy (`!keep_cal && use_interm`), dense FP8 weights (`gb.fp8_weights()`), and
 /// FP8 consumers (`W_gate`, `W_up`, `W_down` on matching prefix) are active, `align`, `ef`, and
 /// `inter` are positive, `ef` is a multiple of `align` (`256`), and `inter` is a multiple of `ef`.
-// TODO(rusty-bends-overhaul): prove `fp8_moe_act_safe` (requires policy, FP8 mode, FP8 consumer,
+// TODO(proof #1217): prove `fp8_moe_act_safe` (requires policy, FP8 mode, FP8 consumer,
 // positive align/ef/inter, `ef % align == 0`, `inter % ef == 0`) and `fp8_moe_act_accepts_aligned`.
 pub fn fp8_moe_act_eligible(
     fp8_weights: bool,
@@ -297,7 +297,7 @@ pub fn fp8_moe_act_eligible(
 /// Eligible when policy (`!keep_cal`), dense FP8 weights (`gb.fp8_weights()`), and an FP8 `W_o`
 /// on matching prefix are active, `align` and `hidden` are positive with `hidden % align == 0`
 /// (`256`), and `hc_count` is positive within `max_streams` (`4`).
-// TODO(rusty-bends-overhaul): prove `fp8_hc_combine_safe` (requires policy, FP8 mode, FP8 W_o
+// TODO(proof #1217): prove `fp8_hc_combine_safe` (requires policy, FP8 mode, FP8 W_o
 // consumer, positive aligned hidden, `1 <= hc_count <= max_streams`) and `fp8_hc_combine_accepts_aligned`.
 pub fn fp8_hc_combine_eligible(
     fp8_weights: bool,
@@ -506,7 +506,7 @@ pub(crate) fn fp8_gemm(
 struct Sizes([u64; 257]);
 
 impl Sizes {
-    // TODO(rusty-bends-overhaul): a value clips at scale 2^k exactly when |x| * 2^k > 240.
+    // TODO(proof #1217): a value clips at scale 2^k exactly when |x| * 2^k > 240.
     fn slot(x: u16) -> usize {
         // 240 = 1.875 * 2^7: its BF16 fraction is 0x70
         usize::from(x >> 7 & 0xff) + usize::from(x & 0x7f > 0x70)
@@ -516,7 +516,7 @@ impl Sizes {
     }
     /// Values that are not zero, and those of them that are at scale `2^k`: at most 240 / 2^18
     /// there, under half the smallest FP8 step of 2^-9.
-    // TODO(rusty-bends-overhaul): a value counted as lost is zero in FP8 at scale 2^k.
+    // TODO(proof #1217): a value counted as lost is zero in FP8 at scale 2^k.
     fn lost(&self, k: i32) -> (u64, u64) {
         let values = self.0.iter().enumerate().skip(1);
         (values.clone().map(|(_, n)| n).sum(), values.filter(|&(i, _)| i as i32 - 134 <= -18 - k).map(|(_, n)| n).sum())
@@ -657,7 +657,7 @@ impl ActCalibrator {
 
     /// The feed-forward sites to keep in BF16: a scale that holds the largest value turns more
     /// than half of the others into zero. Empty for an engine that cannot keep them.
-    // TODO(rusty-bends-overhaul): only the inputs of a feed-forward block are kept.
+    // TODO(proof #1217): only the inputs of a feed-forward block are kept.
     pub fn kept(&self) -> BTreeSet<String> {
         let mlp = |site: &str| split_layer_name(site).is_some_and(|(_, s)| MLP_SITES.contains(&s));
         self.sites.keys().filter(|s| self.keeps_mlp && mlp(s) && self.lost(s) > 0.5).cloned().collect()
@@ -771,7 +771,7 @@ mod tests {
                         let c = base + 2 * j + parity;
                         let lane_idx = base + parity * 64 + j;
                         assert_eq!(
-                            crate::verified::lane256(c as u64) as usize,
+                            crate::decisions::lane256(c as u64) as usize,
                             lane_idx,
                             "lane256 bijection check n={n} c={c}"
                         );
