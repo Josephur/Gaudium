@@ -88,6 +88,27 @@ fn refusal_depends_on_the_rounded_address_and_both_row_products() {
     assert_eq!(mem::kv_row_bytes(u64::MAX, 1, 2), None);
 }
 
+#[test]
+fn overflow_is_distinct_from_a_plan_that_does_not_fit() {
+    let max = u64::MAX;
+    for (n, bytes, planned, usable, expected) in [
+        (1, 1, max, max, None),
+        (max, 2, 0, max, None),
+        (1, 1, max - 1, max - 1, Some(0)),
+        (1, 1, max - 1, max, Some(1)),
+    ] {
+        assert_eq!(or_none(|| v::pc_grant_checked_in_rust(n, bytes, planned, usable)), expected);
+        assert_eq!(slots::grant_checked(n, bytes, planned, usable), expected);
+        let fits = expected.map(|grant| grant == n);
+        assert_eq!(or_none(|| v::ln_plan_fits_in_rust(n, bytes, planned, usable)), fits);
+        assert_eq!(mem::plan_fits(n, bytes, planned, usable), fits);
+    }
+    assert_eq!(v::kv_piece_len(2, 1, 8), 0);
+    assert_eq!(mem::piece_len(2, 1, 8), 0);
+    assert_eq!(v::cb_ring_slot(7, 0), 7);
+    assert_eq!(cb::ring_slot(7, 0), 7);
+}
+
 /// The memory of a plan: what is usable, what fits, and how much of it.
 fn memory(d: &mut Dice) {
     let (a, b) = (num(d), num(d));

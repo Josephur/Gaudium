@@ -9,7 +9,8 @@ from native.List use get_elem?
 abbrev pub safety-prefix_park-victim {𝓁} : safety-prefix_park-victim-given {𝓁, _}
 safety-prefix_park-victim = record {
   loop-i = λ now.
-    ((now.best ≡ 18446744073709551615) ⊎ ((now.best < length now.args.first.now) × (now.best ≢ now.args.keep))) ×
+    ((now.best ≡ 18446744073709551615) ⊎ ((now.best < length now.args.first.now) ×
+      (now.best < length now.args.free.now) × (now.best < length now.args.used.now) × (now.best ≢ now.args.keep))) ×
     (now.best ≡ 18446744073709551615 → (at : ℕ) → at < now.i → at ≡ now.args.keep);
 }
 

@@ -48,7 +48,7 @@ pub(crate) const NO_NUMBER: u8 = 2;
 /// `ln_plan_fits`.
 pub(crate) fn plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> u8
     ensures fits { result ≡ 1 → shared + n * lane_bytes ≤ usable }
-    ensures short { result ≡ 0 → usable < shared + n * lane_bytes }
+    ensures short { result ≡ 0 → (usable < shared + n * lane_bytes) × (shared + n * lane_bytes ≤ 18446744073709551615) }
     ensures flag { result ≤ 2 }
     ensures no_number { result ≡ 2 → 18446744073709551615 < shared + n * lane_bytes }
 {
@@ -128,6 +128,7 @@ pub(crate) fn range_inside(off: u64, len: u64, bytes: u64) -> bool
 
 /// `kv_piece_len`: the next piece of `len` bytes of which `done` are copied.
 pub(crate) fn piece_len(done: u64, len: u64, piece: u64) -> u64
+    ensures exhausted { len ≤ done → result ≡ 0 }
     ensures no_more { result ≤ piece }
     ensures inside { done ≤ len → done + result ≤ len }
     ensures all_that_fits { result < piece → done ≤ len → done + result ≡ len }

@@ -150,6 +150,7 @@ pub(crate) fn guard_step(kind: u8, value: u64, ev: u8, max_nudges: u64) -> Guard
 /// `cb_ring_slot`: where snapshot `seq` goes in a ring of `cap`.
 pub(crate) fn ring_slot(seq: u64, cap: u64) -> u64
     ensures inside { 0 < cap → result < cap }
+    ensures no_ring { cap ≡ 0 → result ≡ seq }
     ensures in_turn { 0 < cap → (seq / cap) * cap + result ≡ seq }
 {
     if cap == 0 { seq } else { seq % cap }
