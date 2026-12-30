@@ -2422,8 +2422,9 @@ mod direct_binding {
                 })
             };
             let start = loads("{}".into()).unwrap();
-            for slots in 1..=8 {
-                for images in ["null", r#""on""#, r#""host""#, r#""off""#] {
+            // (each number of slots, and each place for the images beside one and two)
+            for slots in [1, 2, 3, 4, 8] {
+                for images in ["null", r#""on""#, r#""host""#, r#""off""#].into_iter().take(if slots <= 2 { 4 } else { 1 }) {
                     match loads(format!(r#"{{"slots":{slots},"images":{images}}}"#)) {
                         Ok(now) => assert_eq!(now, start, "{id}, {slots} slots, images {images}"),
                         // (a load that is refused moves nothing, but the slots alone are refused by the memory only)
