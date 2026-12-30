@@ -262,6 +262,20 @@ class RapidTest(unittest.TestCase):
         for flag in ("--build", "--sdk", "--target"):
             self.assertIn(flag, build_help)
         self.assertIn("--build", run("run", "--help"))
+        doctor_help = run("doctor", "--help")
+        for flag in ("--target", "--sdk"):
+            self.assertIn(flag, doctor_help)
+
+    def test_doctor_checks_both_runners_by_default_and_names_source(self):
+        out = run("doctor", "--engine", "HEAD")
+        self.assertIn("(--engine): rapid-stage (builder: ", out)
+        self.assertIn("rapid-family (builder: ", out)
+        stage_only = run("doctor", "--engine", "HEAD", "--target", "rapid-stage")
+        self.assertIn("rapid-stage (builder: ", stage_only)
+        self.assertNotIn("rapid-family", stage_only)
+        family_only = run("doctor", "--engine", "HEAD", "--target", "rapid-family")
+        self.assertIn("rapid-family (builder: ", family_only)
+        self.assertNotIn("rapid-stage", family_only)
 
     def test_a_removed_engine_switch_is_not_offered(self):
         with self.assertRaisesRegex(ValueError,"unknown field 'merge'"):
