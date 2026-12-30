@@ -15,7 +15,7 @@ fn valid_id(id: i32) -> bool {
     (0..VOCAB as i32).contains(&id)
 }
 
-// TODO(rusty-bends-overhaul): Prompt, forced and predicted IDs are in the
+// TODO(proof #1217): Prompt, forced and predicted IDs are in the
 // embedding table. The configured cursor limit and invalid IDs never reach device code.
 pub(in crate::engine::qwen4::direct) fn admit(prompt: &[i32], p: &GenParams) -> Reply<SequenceBudget> {
     admit_at(prompt, p, KV_CHUNK)
@@ -55,7 +55,7 @@ struct Timing {
 
 impl Timing {
     fn add(&mut self, reports: &[RunReport], elapsed: Duration, predict: bool) -> Result<()> {
-        // TODO(rusty-bends-overhaul): Each row patches every routed WD of
+        // TODO(proof #1217): Each row patches every routed WD of
         // both bodies once and passes every stock WD through, whether the
         // groups run as separate programs or joined.
         let routed = 16 * WIDTH as u32;
@@ -96,7 +96,7 @@ struct Row {
     offset: u64,
     bytes: u64,
 }
-// TODO(rusty-bends-overhaul): A Direct export is wholly within the named
+// TODO(proof #1217): A Direct export is wholly within the named
 // field on this parity. An offset cannot wrap into a neighbouring field.
 fn export_offset(base: u64, bytes: u64, offset: u64, count: u64) -> Result<u64> {
     if count == 0 || offset > bytes || count > bytes - offset {
@@ -124,7 +124,7 @@ impl Row {
 }
 
 impl Model<'_> {
-    // TODO(rusty-bends-overhaul): Every host transfer targets only the named
+    // TODO(proof #1217): Every host transfer targets only the named
     // subspan of the current owner's data slab, disjoint from command pages.
     fn row(&self, name: &str) -> Result<Row> {
         self.slot(name, false)
@@ -215,7 +215,7 @@ impl Model<'_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): only the complete, single-assignment
+    // TODO(proof #1217): only the complete, single-assignment
     // token program retains the head input after the final drain.
     fn read_hidden(&self, session: &mut DagSession) -> Result<Vec<u8>> {
         let mut tiles = self
@@ -425,7 +425,7 @@ impl Model<'_> {
             self.live.set_cached(reuse.resume);
         }
         if let Some(archive) = &self.resume {
-            // TODO(rusty-bends-overhaul): The next input state is chosen by
+            // TODO(proof #1217): The next input state is chosen by
             // the number of logical rows, independent of the source tile count.
             let odd = r.prompt.len() % 2 == 1;
             archive.restore(&r.prompt, |name, bytes| {

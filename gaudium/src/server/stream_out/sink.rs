@@ -137,7 +137,7 @@ impl SseSink {
             // A client that left is found at once, not a heartbeat later: the card may be reading
             // a long prompt for it, with the next request waiting. One that closed only its
             // sending side looks the same until something is written, so it gets one line early.
-            // TODO(rusty-bends-overhaul): at most one line goes out before its heartbeat, and only
+            // TODO(proof #1217): at most one line goes out before its heartbeat, and only
             // to a client whose sending side is closed.
             let left = s.conn.dead();
             let ask = !probed && s.conn.peer_closed();

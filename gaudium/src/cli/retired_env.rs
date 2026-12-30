@@ -40,7 +40,7 @@ const RETIRED: &[(&str, &str)] = &[
 ];
 
 /// The notice of every retired variable that `set` finds.
-// TODO(rusty-bends-overhaul): a retired variable that is set is always named, one that is not never is.
+// TODO(proof #1217): a retired variable that is set is always named, one that is not never is.
 fn notices(set: impl Fn(&str) -> bool) -> Vec<String> {
     RETIRED.iter().filter(|(name, _)| set(name)).map(|(name, now)| format!("[gaudium] {name} is retired and has no effect: {now}")).collect()
 }

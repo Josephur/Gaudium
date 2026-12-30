@@ -50,7 +50,7 @@ const SPEC: KernelSpec<'static> = KernelSpec {
 
 pub(crate) const FILE: &str = "nc_fp8_descale_relu2_fp8_gaudi2.o";
 
-// TODO(rusty-bends-overhaul): prove `n > 0 && n % 256 == 0`, `rows > 0`, 1 scalar `clamp_bits`,
+// TODO(proof #1217): prove `n > 0 && n % 256 == 0`, `rows > 0`, 1 scalar `clamp_bits`,
 // and `space == rows_space(rows)` covers `0..rows` disjointly for `nc_fp8_descale_relu2_fp8`.
 fn validate_descale_relu2_fp8(
     t: &[Tensor],
@@ -82,7 +82,7 @@ fn validate_descale_relu2_fp8(
 
 /// Emits `nc_fp8_descale_relu2_fp8_gaudi2.o` (zero-SFU Large-VLM fused descale + clamped ReLU^2 +
 /// dynamic per-row FP8-143 quantization).
-// TODO(rusty-bends-overhaul): `out_fp8` and `act_scale` are pairwise disjoint from each other and
+// TODO(proof #1217): `out_fp8` and `act_scale` are pairwise disjoint from each other and
 // from all inputs, 128B-aligned, with `n > 0 && n % 256 == 0` and `rows > 0`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fp8_descale_relu2_fp8(

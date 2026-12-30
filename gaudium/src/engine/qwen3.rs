@@ -100,7 +100,7 @@ pub(crate) fn open_weights(
     drop(g);
     let (store, head) = crate::gguf::qwen35::open_store(model, verbose)?;
     if sc.is_some_and(|sc| matches!(sc.method, spec::SpecMethod::Mtp { .. }))
-        && !crate::verified::qgm_has_head(head)
+        && !crate::decisions::qgm_has_head(head)
     {
         return Err(format!(
             "--spec mtp: {} carries no MTP block and no matching mtp*.gguf file lies beside it",
@@ -208,8 +208,8 @@ pub(crate) fn plan_fp8_add_norm(
     fused_anorm: bool,
     consumer_fp8: bool,
     needs_bf16_y: bool,
-) -> crate::verified::Fp8AddNormPlan {
-    crate::verified::fp8_add_norm_plan(
+) -> crate::decisions::Fp8AddNormPlan {
+    crate::decisions::fp8_add_norm_plan(
         gb.fp8_weights(),
         consumer_fp8,
         needs_bf16_y,
@@ -231,7 +231,7 @@ pub(crate) fn can_fuse_gdn_post_fp8(
 ) -> bool {
     let consumer_fp8 =
         spfx == wpfx && super::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
-    crate::verified::fp8_gdn_post_eligible(
+    crate::decisions::fp8_gdn_post_eligible(
         gb.fp8_weights(),
         consumer_fp8,
         spec.family == ModelFamily::Qwen35Dense && !spec.is_moe(),
@@ -258,7 +258,7 @@ pub(crate) fn can_fuse_attn_post_fp8(
     let consumer_fp8 = slot_count == 1
         && spfx == wpfx
         && super::fp8_graph::is_fp8_matrix(&format!("{wpfx}W_o"));
-    crate::verified::fp8_attn_post_eligible(
+    crate::decisions::fp8_attn_post_eligible(
         gb.fp8_weights(),
         consumer_fp8,
         !spec.is_moe(),
@@ -343,7 +343,7 @@ pub(crate) fn append_post_and_mlp(
         && super::fp8_graph::is_fp8_matrix(&format!("{lpfx}W_up"));
     let h2_plan = plan_fp8_add_norm(gb, spec, fused_anorm, h2_consumer_fp8, spec.is_moe());
 
-    let (x2, h2) = if crate::verified::fp8_anorm_is_fused(h2_plan) {
+    let (x2, h2) = if crate::decisions::fp8_anorm_is_fused(h2_plan) {
         add_fused_add_norm_fp8(
             gb,
             spec,
@@ -354,7 +354,7 @@ pub(crate) fn append_post_and_mlp(
             &format!("{lpfx}h2"),
             t,
             false,
-            crate::verified::fp8_anorm_writes_y(h2_plan),
+            crate::decisions::fp8_anorm_writes_y(h2_plan),
         )
     } else if fused_anorm {
         add_fused_add_norm_as(
@@ -493,7 +493,7 @@ pub(crate) fn append_mlp_body(
             };
         let next_plan =
             plan_fp8_add_norm(gb, spec, fused_anorm, next_consumer_fp8, next_needs_bf16_y);
-        if crate::verified::fp8_anorm_is_fused(next_plan) {
+        if crate::decisions::fp8_anorm_is_fused(next_plan) {
             let (out, h_next) = add_fused_add_norm_fp8(
                 gb,
                 spec,
@@ -504,7 +504,7 @@ pub(crate) fn append_mlp_body(
                 next_h,
                 t,
                 true,
-                crate::verified::fp8_anorm_writes_y(next_plan),
+                crate::decisions::fp8_anorm_writes_y(next_plan),
             );
             return (out, Some(h_next));
         }
@@ -756,7 +756,7 @@ pub(crate) fn append_attn_core_slots(
     // Opt-in half-width core (`GAUDIUM_VERIFY_S16=1`, BF16 caches only via `kv_half_core_taken`):
     // BF16 scores + 128-lane EXP16 with interleaved P (no vnat on vcache).
     let s16_asked = std::env::var("GAUDIUM_VERIFY_S16").is_ok_and(|v| v == "1");
-    let s16 = crate::verified::kv_half_core_taken(s16_asked, kv8::cache_dtype(spec, wpfx));
+    let s16 = crate::decisions::kv_half_core_taken(s16_asked, kv8::cache_dtype(spec, wpfx));
     let sdt = if s16 {
         SynDataType::Bf16
     } else {
@@ -934,7 +934,7 @@ pub(crate) fn append_attn_core_slots(
             for (g, &n) in gsz.iter().enumerate() {
                 let gp = format!("{spfx}g{g}_");
                 let bg = nkv * n;
-                let base_u64 = crate::verified::attn_group_token_base(
+                let base_u64 = crate::decisions::attn_group_token_base(
                     nch,
                     max_groups,
                     g as u64,
@@ -1532,7 +1532,7 @@ mod tests {
 
     #[test]
     fn fp8_fused_kernel_eligibility_pins_current_shapes() {
-        use crate::verified::Fp8AddNormPlan;
+        use crate::decisions::Fp8AddNormPlan;
 
         let mut gb_fp8 = GraphBuilder::new("test_fp8");
         gb_fp8.set_fp8_weights(true);

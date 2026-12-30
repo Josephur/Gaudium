@@ -77,7 +77,7 @@ impl Cmd {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every packet writes only registers inside the page it names, and
+    // TODO(proof #1217): every packet writes only registers inside the page it names, and
     // is a whole number of 8-byte units long.
     fn write(&mut self, page: u32, reg: usize, v: &[u32]) {
         assert!(!v.is_empty() && v.len() < 1024 && reg + v.len() <= 1024);
@@ -277,7 +277,7 @@ impl Core {
         Ok(Status { irq: word(0), location: word(128), cycles: word(132) })
     }
 
-    // TODO(rusty-bends-overhaul): the core is resting before a submission, and is resting or marked
+    // TODO(proof #1217): the core is resting before a submission, and is resting or marked
     // dead after it, on every way out.
     fn run(&mut self, mut c: Cmd, limit: Duration) -> Result<(), String> {
         if self.dead || self.thunk.is_lost() {

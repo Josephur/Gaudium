@@ -109,7 +109,7 @@ pub(super) const NOT_YET: &str = "the first count ends 0.1 s after the first tok
 
 /// The `hbm` object of counted traffic: one window of every card of the model. Each card counts in
 /// windows of its own, so their rates are added, not their bytes.
-// TODO(rusty-bends-overhaul): the rate and the bytes of a step are the sums of the cards' own.
+// TODO(proof #1217): the rate and the bytes of a step are the sums of the cards' own.
 pub(super) fn counted_hbm(cards: &[Counted], of_reply: bool) -> String {
     let rate = |of: fn(&Counted) -> f64| jnum(cards.iter().map(|c| of(c) / c.secs).sum::<f64>() / 1e9, 1);
     let what = if !of_reply {
@@ -266,7 +266,7 @@ impl StepTimeline {
         self.last_emit_s = Some(now_s);
         let mut j = format!("{{\"level\":0,\"phase\":\"{phase}\"");
         self.push_steps(&mut j);
-        // TODO(rusty-bends-overhaul): where a card counts, no step's time stands without its traffic
+        // TODO(proof #1217): where a card counts, no step's time stands without its traffic
         // or the reason why that is missing.
         let not_yet = (self.counts && self.steps > 0).then(|| NOT_YET.to_string());
         if let (None, Some(why)) = (self.newest(true), self.uncounted().or(not_yet)) {
@@ -282,7 +282,7 @@ impl StepTimeline {
 
     /// What the cards counted, as the block shows it: the newest window of each, or all of an ended
     /// request.
-    // TODO(rusty-bends-overhaul): traffic is shown only when every card of the model counted.
+    // TODO(proof #1217): traffic is shown only when every card of the model counted.
     pub(super) fn newest(&self, of_reply: bool) -> Option<Vec<Counted>> {
         let all = self.traced(of_reply, |t| if self.over { t.newest.map(|_| t.all) } else { t.newest })?;
         (!all.is_empty()).then_some(all)

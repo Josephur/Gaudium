@@ -17,8 +17,8 @@
 //! not use, is refused: the split of a text would otherwise be a guess.
 
 use super::*;
-use crate::verified as v;
-use crate::verified::MtTokKind;
+use crate::decisions as v;
+use crate::decisions::MtTokKind;
 
 /// What is read here of a GGUF file's metadata. The reader of the file lies in a crate above this one.
 pub trait GgufMeta {

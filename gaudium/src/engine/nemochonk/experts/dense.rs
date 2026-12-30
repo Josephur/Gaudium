@@ -125,7 +125,7 @@ pub struct DenseFfnScratchLayout {
 }
 
 impl DenseFfnScratchLayout {
-    // TODO(rusty-bends-overhaul): slices are pairwise disjoint, 128-byte aligned, and fit in total_bytes.
+    // TODO(proof #1217): slices are pairwise disjoint, 128-byte aligned, and fit in total_bytes.
     pub fn plan(cfg: &DenseFfnConfig, rows: u32) -> Result<Self, String> {
         if rows == 0 {
             return Err("DenseFfnScratchLayout requires rows > 0".into());

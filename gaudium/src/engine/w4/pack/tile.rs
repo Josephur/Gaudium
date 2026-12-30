@@ -7,7 +7,7 @@
 /// 128 bytes, byte `row_in_tile >> 1` holds output row `2*b` in the low nibble and `2*b + 1` in
 /// the high nibble, so `v_u8_ld_tnsr_b(..., SW_UNPACK | SW_UNPCK_4_TO_8)` unpacks all 256 rows in
 /// linear natural order `0..255`.
-// TODO(rusty-bends-overhaul): returned byte offset is strictly below `256 * (in_cols / 2) * tiles`
+// TODO(proof #1217): returned byte offset is strictly below `256 * (in_cols / 2) * tiles`
 // and `(byte_off, shift)` is a bijection over `(tt, col, row_in_tile)`.
 #[inline]
 pub const fn mxfp4_tiled_code_pos(
@@ -26,7 +26,7 @@ pub const fn mxfp4_tiled_code_pos(
 
 /// Packed HBM byte offset of `(blk, row_in_tile)` inside one expert's tiled MXFP4 scale buffer
 /// `[256, in_cols / 32, tiles]`.
-// TODO(rusty-bends-overhaul): returned byte offset is strictly below `256 * (in_cols / 32) * tiles`
+// TODO(proof #1217): returned byte offset is strictly below `256 * (in_cols / 32) * tiles`
 // and is a bijection over `(tt, blk, row_in_tile)`.
 #[inline]
 pub const fn mxfp4_tiled_scale_pos(
@@ -278,7 +278,7 @@ pub(super) fn pack_mxfp4_tile_scales_scalar_from(
 
 /// Validates `[256, rb]` interleaved MXFP4 code tile slices and packs into tiled HBM layout.
 /// Overwrites every byte of `dst_tile` without requiring pre-zeroing.
-// TODO(rusty-bends-overhaul): prove bit-for-bit equivalence to per-nibble `mxfp4_tiled_code_pos`
+// TODO(proof #1217): prove bit-for-bit equivalence to per-nibble `mxfp4_tiled_code_pos`
 // for all `rb` with `256 * rb <= usize::MAX` and exact coverage of `dst_tile[0..256 * rb]`.
 pub(crate) fn pack_mxfp4_tile_codes_interleaved(
     src_tile: &[u8],
@@ -307,7 +307,7 @@ pub(crate) fn pack_mxfp4_tile_codes_interleaved(
         ))]
         {
             if rb >= 16 {
-                // TODO(rusty-bends-overhaul): assembly reads only `src_tile[0..256 * rb]` and
+                // TODO(proof #1217): assembly reads only `src_tile[0..256 * rb]` and
                 // writes only `dst_tile[0..256 * (rb & !15)]` with SSE2 baseline instructions.
                 // SAFETY: `src_tile` and `dst_tile` are non-overlapping slices of exact length
                 // `256 * rb` with no overflow; the leaf handles arbitrary alignment.
@@ -343,7 +343,7 @@ pub(crate) fn pack_mxfp4_tile_codes_interleaved(
 
 /// Validates `[256, rb]` split-half (GGUF) MXFP4 code tile slices and packs into tiled HBM layout.
 /// Overwrites every byte of `dst_tile` without requiring pre-zeroing.
-// TODO(rusty-bends-overhaul): prove bit-for-bit equivalence to per-nibble `mxfp4_tiled_code_pos`
+// TODO(proof #1217): prove bit-for-bit equivalence to per-nibble `mxfp4_tiled_code_pos`
 // for all `rb % 16 == 0` and exact coverage of `dst_tile[0..256 * rb]`.
 pub(crate) fn pack_mxfp4_tile_codes_split_half(
     src_tile: &[u8],
@@ -388,7 +388,7 @@ pub(crate) fn pack_mxfp4_tile_codes_split_half(
 /// Packs one 256-row tile of row-major MXFP4 UE8M0 scales (`[256, rs]`, `rs = in_cols / 32`) into
 /// its contiguous tiled HBM slice (`[256, rs]` transposed to `[rs, 256]`), transposing into a 4 KiB
 /// L1-hot stack buffer via SSE2 16x16 on `x86_64` and streaming contiguous 4 KiB bursts to `dst_tile`.
-// TODO(rusty-bends-overhaul): prove bit-for-bit equivalence to `mxfp4_tiled_scale_pos` for all
+// TODO(proof #1217): prove bit-for-bit equivalence to `mxfp4_tiled_scale_pos` for all
 // `rs` with `256 * rs <= usize::MAX` and exact coverage of `dst_tile[0..256 * rs]`.
 pub fn pack_mxfp4_tile_scales(
     src_tile: &[u8],
@@ -417,7 +417,7 @@ pub fn pack_mxfp4_tile_scales(
         ))]
         {
             if rs >= 16 {
-                // TODO(rusty-bends-overhaul): assembly reads only `src_tile[0..256 * rs]` and
+                // TODO(proof #1217): assembly reads only `src_tile[0..256 * rs]` and
                 // writes only `dst_tile[0..256 * (rs & !15)]` with SSE2 baseline instructions.
                 // SAFETY: `src_tile` and `dst_tile` are non-overlapping slices of exact length
                 // `256 * rs` with no overflow; the leaf handles arbitrary alignment.

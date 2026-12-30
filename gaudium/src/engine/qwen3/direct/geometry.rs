@@ -43,7 +43,7 @@ impl Geometry {
     }
 
     /// The sizes of the model `g` runs, any one of its programs.
-    // TODO(rusty-bends-overhaul): the attention layers are layers of the model with caches of one
+    // TODO(proof #1217): the attention layers are layers of the model with caches of one
     // shape, and the layers' names are 0 up to `layers` without a gap.
     pub(super) fn of(g: &GraphBuilder) -> Result<Self> {
         let mut out = Self::default();
@@ -116,7 +116,7 @@ impl Geometry {
 
     /// The sizes of a model whose programs have these and `other`: only the wider ones hold the
     /// drafter, and only the verify steps its block.
-    // TODO(rusty-bends-overhaul): two programs of one load differ in nothing but the drafter's parts
+    // TODO(proof #1217): two programs of one load differ in nothing but the drafter's parts
     // one of them lacks.
     pub(super) fn join(&mut self, other: Self) -> bool {
         self.draft_layers = self.draft_layers.max(other.draft_layers);

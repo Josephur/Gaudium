@@ -88,7 +88,7 @@ pub(crate) struct Pipeline<'a, 'k> {
 
 impl<'a, 'k> Pipeline<'a, 'k> {
     /// `slots` (two or more, disjoint) hold the scores of one unit each, taken in turn.
-    // TODO(rusty-bends-overhaul): with two or more slots, a unit's scores are never
+    // TODO(proof #1217): with two or more slots, a unit's scores are never
     // overwritten before its own value product was issued.
     pub(crate) fn new(kernels: &'a PageKernels<'k>, geometry: Geometry, slots: &[Span]) -> Result<Self, Error> {
         let apart = slots.iter().enumerate().all(|(i, s)| slots[..i].iter().all(|o| !o.overlaps(*s)));
@@ -136,7 +136,7 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         let g = self.geometry;
         let slot = self.next;
         self.next = (self.next + 1) % self.slots.len();
-        // TODO(rusty-bends-overhaul): a unit's views are exactly its operands' extents and its
+        // TODO(proof #1217): a unit's views are exactly its operands' extents and its
         // scores lie inside one slot.
         let score_bytes = matrix_bytes(u.key_rows, g.rows, 2);
         let scores = self.slots[slot]

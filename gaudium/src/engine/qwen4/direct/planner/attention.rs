@@ -16,7 +16,7 @@ pub struct Attention {
 // One FP32 indexer product has four rows per input and one column
 // per four context positions. The standard packed BF16 descriptor spans
 // 64 rows by 4096 columns. See the SDK's tile_shape and Partition::fits_work.
-// TODO(rusty-bends-overhaul): the product and one outgoing signal must
+// TODO(proof #1217): the product and one outgoing signal must
 // fit strictly below the 128-increment completion depth in a single window.
 pub(in super::super) fn indexer_fits(rows: u64, ctx: u64) -> bool {
     let m = rows.div_ceil(16);
@@ -94,7 +94,7 @@ impl Attention {
         [a, b, if self.beside() { 2 * c } else { c }]
     }
 
-    // TODO(rusty-bends-overhaul): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
+    // TODO(proof #1217): Batch planes partition three disjoint tensors without a transpose copy or reduction split.
     // Wide prompt indexer products (m > 256) split along M in 64-row chunks so each FP32 op stays <= 64 tiles through 1M context.
     pub(in super::super) fn bind(&self, buffers: [Span; 3]) -> Result<Vec<Fp32Gemm>> {
         self.bind_front(buffers, u64::MAX, false)
@@ -105,7 +105,7 @@ impl Attention {
     /// writers left holes. Without `planes` they are rows of `columns` scores. With them each
     /// activation of [`INDEX_COLUMNS`] blocks has a dense plane of its own, all rows of it, and every
     /// product is one tile ([`f32_tiles`]).
-    // TODO(rusty-bends-overhaul): the cut product reads the queries and the first `columns` keys of
+    // TODO(proof #1217): the cut product reads the queries and the first `columns` keys of
     // the whole one, its row chunks write one dense run of the score tensor, and either layout has
     // the same tiles.
     pub(in super::super) fn bind_front(&self, buffers: [Span; 3], columns: u64, planes: bool) -> Result<Vec<Fp32Gemm>> {
@@ -130,7 +130,7 @@ impl Attention {
         if self.beside() {
             // The values of both heads side by side: the weights of all 16 query
             // heads against 512 columns, of which each reads the 256 of its own.
-            // TODO(rusty-bends-overhaul): one product a row, over that row's weights and values alone.
+            // TODO(proof #1217): one product a row, over that row's weights and values alone.
             for i in 0..s.batch / 2 {
                 let plane = |x: Span| {
                     let bytes = x.bytes() / (s.batch / 2);
@@ -204,7 +204,7 @@ pub(in super::super) const INDEX_COLUMNS: u32 = 4096;
 /// arithmetic, which 64 rows by [`INDEX_COLUMNS`] do not outweigh.
 pub(in super::super) const INDEX_ROWS: u32 = 512;
 
-// TODO(rusty-bends-overhaul): Packed rows widen the indexer product in M and add
+// TODO(proof #1217): Packed rows widen the indexer product in M and add
 // one plane per row and KV head to the gathered products. Each plane keeps the
 // one-row M, K and N.
 fn width(s: &Shape, allow_wide_prompt: bool) -> Option<u64> {

@@ -106,7 +106,7 @@ struct Layout {
 }
 
 impl Layout {
-    // TODO(rusty-bends-overhaul): Summary, probe and staging intervals
+    // TODO(proof #1217): Summary, probe and staging intervals
     // are disjoint. The alternative placement fits a single ARC window.
     fn new(
         model: &TapModel,
@@ -147,7 +147,7 @@ impl Layout {
             None => query_row.max(hidden_row).checked_mul(lanes.rows),
         };
         let end = copies.and_then(|n| staging.checked_add(n)).and_then(|n| n.checked_next_multiple_of(CACHE_LINE));
-        // TODO(rusty-bends-overhaul): the observatory's lines are behind every other byte of the workspace.
+        // TODO(proof #1217): the observatory's lines are behind every other byte of the workspace.
         let lines = end.filter(|_| several && observe).map(|at| [at, watched]);
         let bytes = end
             .and_then(|n| n.checked_add(lines.map_or(0, |l| l[1])))
@@ -271,7 +271,7 @@ impl DirectPlan {
             kcache: radar.map(|r| (model.kcache_name)(r.unit)),
             hidden: unit.map(|u| (model.hidden_name)(u)),
         };
-        // TODO(rusty-bends-overhaul): a calibrating load reserves at least
+        // TODO(proof #1217): a calibrating load reserves at least
         // the workspace of any probe set its calibration can write.
         let shape = probes
             .as_ref()
@@ -282,7 +282,7 @@ impl DirectPlan {
         } else {
             Layout::new(&model, radar, shape, lanes, observe)?
         };
-        // TODO(rusty-bends-overhaul): every byte allocated by the observer staging buffer is
+        // TODO(proof #1217): every byte allocated by the observer staging buffer is
         // counted in `DirectPlan::hbm_bytes()` before launch and never allocated during decode.
         let cells_bytes = if observe && model.hidden_bf16 {
             observer::gather::staging_bytes(model.units, model.hidden)
@@ -414,7 +414,7 @@ impl DirectPlan {
     /// (zero when `--observatory` is off), for a family that bills its pages and whose shared steps
     /// take every lane. (Inkling 2 bills none: it prepares its steps in what is free. Its lanes share
     /// more kinds of steps, whose copies take more than this: 714 pages with four lanes.)
-    // TODO(rusty-bends-overhaul): `command_pages` is zero when `!self.observe` and, for steps that
+    // TODO(proof #1217): `command_pages` is zero when `!self.observe` and, for steps that
     // every lane takes, never below the command pages prepared by `SingleGather` or `LaneObserver`.
     pub(crate) fn command_pages(&self) -> usize {
         if !self.observe {
@@ -444,7 +444,7 @@ impl DirectPlan {
 
     /// `keys`: those of each lane, and behind those of several lanes the
     /// ones their prompts are read in, if there are any.
-    // TODO(rusty-bends-overhaul): Each lane owns a complete, disjoint
+    // TODO(proof #1217): Each lane owns a complete, disjoint
     // cache for this layer, including the padding of its last KV chunk.
     pub(crate) fn check_keys(&self, keys: &[Span]) -> Result<(), String> {
         let count = if self.radar.is_some() { self.lanes } else { 0 };
@@ -641,7 +641,7 @@ struct Workspace {
 }
 
 impl Workspace {
-    // TODO(rusty-bends-overhaul): The SDK checks both handles against the
+    // TODO(proof #1217): The SDK checks both handles against the
     // active owner. The private plane is reused only after an acknowledgement.
     fn stage(
         &self,
@@ -669,7 +669,7 @@ impl Workspace {
     }
 
     /// Writes `data` to the `room` bytes from `at` on. Returns its address.
-    // TODO(rusty-bends-overhaul): what is written stays inside the place it
+    // TODO(proof #1217): what is written stays inside the place it
     // was given and inside the workspace.
     fn put(&self, session: &mut DagSession, at: u64, data: &[u8], room: u64) -> Result<u64, String> {
         let offset = self
@@ -686,7 +686,7 @@ impl Workspace {
     }
 }
 
-// TODO(rusty-bends-overhaul): Keep the private query immutable until Radar
+// TODO(proof #1217): Keep the private query immutable until Radar
 // acknowledges it. With very wide rows, finish scoring before reusing offset
 // zero for the hidden plane. No second reservation is needed.
 fn hidden_offset(capacity: u64, query: u64, hidden: u64) -> Option<u64> {
@@ -801,7 +801,7 @@ fn core_us(cycles: u32) -> Result<f32, String> {
     Ok((f64::from(cycles) / selftest::CORE_HZ * 1e6) as f32)
 }
 
-// TODO(rusty-bends-overhaul): Only committed rows from this step are read,
+// TODO(proof #1217): Only committed rows from this step are read,
 // and only complete chunks of the new monotonic KV prefix are summarised.
 fn validate_rows(
     trows: u64,
@@ -842,7 +842,7 @@ fn check_plane(
     }
 }
 
-// TODO(rusty-bends-overhaul): one completed, disjoint range of whole key
+// TODO(proof #1217): one completed, disjoint range of whole key
 // chunks. An ACK advances the watermark before a later score can see it.
 fn completed_range(
     done: u64,
@@ -865,7 +865,7 @@ pub(crate) struct InPlace(u64);
 
 impl InPlace {
     /// The request goes on from `rows` rows, and some of them `came` from elsewhere for it.
-    // TODO(rusty-bends-overhaul): a key summary outlives a request only with the rows it sums up.
+    // TODO(proof #1217): a key summary outlives a request only with the rows it sums up.
     pub(crate) fn of(rows: u64, came: bool) -> Self {
         Self(if came { 0 } else { rows })
     }
@@ -875,7 +875,7 @@ impl InPlace {
     }
 }
 
-// TODO(rusty-bends-overhaul): a resumed lane can retain at most the
+// TODO(proof #1217): a resumed lane can retain at most the
 // acknowledged whole chunks of the exact in-place prefix. In particular,
 // discard every chunk touching a suffix that may be overwritten.
 fn retained_chunks(done: u64, reused: u64, size: u64, cap: u64) -> Result<u64, String> {
@@ -992,7 +992,7 @@ impl DirectTaps {
 
     /// Called after the producer drain and before the next overwrite.
     /// A failure retires the session. No fabricated or partial frames.
-    // TODO(rusty-bends-overhaul): all live KV reads finish here. The borrowed
+    // TODO(proof #1217): all live KV reads finish here. The borrowed
     // owner pins the summary table and both private planes until all pending
     // readers have acknowledged or the session has been retired.
     pub(crate) fn stage(
@@ -1017,7 +1017,7 @@ impl DirectTaps {
     /// [`Self::stage`] for an owner that publishes later. The readers work
     /// on the copies this call makes, so the owner may start its next
     /// program first and publish beside it ([`Self::settle_held`]).
-    // TODO(rusty-bends-overhaul): at most one step is held, and it is
+    // TODO(proof #1217): at most one step is held, and it is
     // published before the next one is staged or the request ends.
     pub(crate) fn stage_held(
         &mut self,

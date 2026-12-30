@@ -14,7 +14,7 @@ static INSTALL: Mutex<()> = Mutex::new(());
 /// Call only during startup with no concurrent environment readers
 /// (including C libraries) or writers. The lock serializes groups, but
 /// cannot protect foreign readers. Settings already in place write nothing.
-// TODO(rusty-bends-overhaul): a failed group undoes its changes in reverse order.
+// TODO(proof #1217): a failed group undoes its changes in reverse order.
 pub unsafe fn install(settings: &[(&str, &OsStr)]) -> Result<(), String> {
     let _one = INSTALL.lock().map_err(|_| "environment setup failed")?;
     let mut rollback = Rollback(Vec::new());

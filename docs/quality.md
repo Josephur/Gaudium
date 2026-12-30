@@ -112,8 +112,8 @@ written down before any variant was scored on them:
 - Code, 700 tokens each: the first script of `tools/` and the first file of `gaudium/src/`, in byte
   order.
 - Maths-like text, 700 tokens each: the page of `docs/` with the most mathematical signs per character outside
-  tables and code (the repository has no page of mathematics as such), and the first file of formal
-  proofs, `gaudium/verified/a2ui.bend`.
+  tables and code (the repository has no page of mathematics as such), and one file of formal
+  proofs from an earlier state of the repository, `framed/maths-a2ui.bend`.
 
 The files of this repository are frozen in `tools/quality/data/framed/` as they were at `11f6c731`
 (their first 6,000 characters). The list with every text's SHA-256 is `tools/quality/framed.json`; a

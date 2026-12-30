@@ -9,7 +9,7 @@ unsafe extern "C" {
     fn gaudium_fp8_f32(src: *const f32, dst: *mut u8, count: usize, scale: f32);
 }
 
-// TODO(rusty-bends-overhaul): each leaf gets only whole groups in the common prefix, on a host that saves YMM.
+// TODO(proof #1217): each leaf gets only whole groups in the common prefix, on a host that saves YMM.
 fn prefix(input: usize, output: usize) -> usize {
     let n = input.min(output) / 16 * 16;
     if n != 0 && has_avx2() { n } else { 0 }

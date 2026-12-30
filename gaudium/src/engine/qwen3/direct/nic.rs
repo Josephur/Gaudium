@@ -74,7 +74,7 @@ pub(super) fn watched(model: &ModelSpec) -> Option<u64> {
     o.radar_layer.or(m.default_radar_unit).filter(|l| m.attention_units.contains(l))
 }
 
-// TODO(rusty-bends-overhaul): The maximum-width target outputs all
+// TODO(proof #1217): The maximum-width target outputs all
 // belong to disjoint work slots. State, aliases and weights are excluded.
 pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
     (0..l.geom.layers)
@@ -83,7 +83,7 @@ pub(super) fn observer_planes(l: &Layout, slab: Span) -> Result<Vec<Span>> {
 }
 
 /// The widths of the steps a reader is bound to, up to the widest the load runs.
-// TODO(rusty-bends-overhaul): every step width of a load is bound, and none its rows do not hold.
+// TODO(proof #1217): every step width of a load is bound, and none its rows do not hold.
 fn step_widths(l: &Layout) -> Vec<u32> {
     [1, 8, 16].into_iter().filter(|&t| t <= l.step_rows).collect()
 }
@@ -101,7 +101,7 @@ struct Rows<'a> {
 type Place = std::result::Result<Span, String>;
 
 impl Rows<'_> {
-    // TODO(rusty-bends-overhaul): a field view starts past the weights and
+    // TODO(proof #1217): a field view starts past the weights and
     // stays inside its own field of the slab.
     fn field(&self, name: &str, n: u64) -> Place {
         let l = self.layout;

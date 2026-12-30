@@ -200,7 +200,7 @@ pub(super) static TABLE: [TableKernel; 11] = [
     crate::engine::direct_vit::head::WIDE_SOFTMAX_KERNEL,
 ];
 
-// TODO(rusty-bends-overhaul): every launch covers only complete rows and fits the allocated panel.
+// TODO(proof #1217): every launch covers only complete rows and fits the allocated panel.
 fn rows(t: &[Tensor], limit: usize) -> std::result::Result<u32, PacketError> {
     let n = t.first().ok_or(PacketError::Job)?.size[1];
     if n == 0 || n as usize > limit {
@@ -217,7 +217,7 @@ fn projection_limit(width: u32) -> usize {
     }
 }
 
-// TODO(rusty-bends-overhaul): every pack covers whole 256-element groups or one padded 64-channel latent.
+// TODO(proof #1217): every pack covers whole 256-element groups or one padded 64-channel latent.
 fn pack_views(
     t: &[Tensor],
     sp: &g2cf_exec::tpc::IndexSpace,
@@ -237,7 +237,7 @@ fn pack_views(
     )
 }
 
-// TODO(rusty-bends-overhaul): only resident DiT products need one F32 scale per real FP8 output channel.
+// TODO(proof #1217): only resident DiT products need one F32 scale per real FP8 output channel.
 pub(super) fn channel_bytes(key: &str, m: Matrix) -> Result<u64> {
     if m.fp8
         && [
@@ -265,7 +265,7 @@ const TARGET: usize = 5 * 1024 * 1024 / (SCALE * SCALE);
 const LATENT: u64 = (Z * 4) as u64;
 const PANEL: u64 = ROW * TILE as u64;
 const FULL: u64 = ROW * KEYS as u64;
-// TODO(rusty-bends-overhaul): the same aligned sizes drive preflight and the sole allocation of each scratch buffer.
+// TODO(proof #1217): the same aligned sizes drive preflight and the sole allocation of each scratch buffer.
 macro_rules! workspace {
     ($ty:ident, $sizes:ident; $($name:ident:$bytes:expr),+ $(,)?) => {
         struct $ty {$( $name: ResidentBuffer, )+}
@@ -304,7 +304,7 @@ pub(super) struct Files {
     pub replay: bool,
 }
 
-// TODO(rusty-bends-overhaul): replay and the shared scale area are selected together for a single lane before opening a device.
+// TODO(proof #1217): replay and the shared scale area are selected together for a single lane before opening a device.
 pub(super) fn replay_enabled(lanes: usize, setting: Option<&std::ffi::OsStr>) -> Result<bool> {
     match setting.map(std::ffi::OsStr::to_str) {
         None | Some(Some("1")) => Ok(lanes == 1),
@@ -404,7 +404,7 @@ impl<'k> Flow<'k> {
     }
 }
 
-// TODO(rusty-bends-overhaul): every KV view is bounded by its own panel and the mask sees only initialized keys.
+// TODO(proof #1217): every KV view is bounded by its own panel and the mask sees only initialized keys.
 fn mask(n: usize, prefix: usize, visible: Option<&[usize]>) -> Result<Vec<u32>> {
     let count = n
         .checked_add(prefix)
@@ -428,7 +428,7 @@ pub(super) fn check_keys(n: usize) -> Result<()> {
     }
     Ok(())
 }
-// TODO(rusty-bends-overhaul): each row contains exactly its own sigma's 256 features in the projected batch order.
+// TODO(proof #1217): each row contains exactly its own sigma's 256 features in the projected batch order.
 fn time_rows(sigmas: &[f32], capacity: usize) -> Result<Vec<f32>> {
     if sigmas.is_empty() || sigmas.len() > capacity {
         return Err("invalid image timestep batch".into());
@@ -1036,7 +1036,7 @@ impl Device<'_> {
 }
 
 impl Target {
-    // TODO(rusty-bends-overhaul): step i reads bank i mod 2 and writes the other, so the final read uses the step count.
+    // TODO(proof #1217): step i reads bank i mod 2 and writes the other, so the final read uses the step count.
     fn latents(&self, i: usize) -> (ResidentBuffer, ResidentBuffer) {
         if i % 2 == 0 {
             (self.even, self.odd)
@@ -1050,7 +1050,7 @@ fn tiles(n: usize) -> impl Iterator<Item = (usize, usize)> {
     (0..n).step_by(TILE).map(move |at| (at, (n - at).min(TILE)))
 }
 
-// TODO(rusty-bends-overhaul): every live view is a checked subspan, including short tails and padded MME rows.
+// TODO(proof #1217): every live view is a checked subspan, including short tails and padded MME rows.
 fn panel(b: ResidentBuffer, at: usize, n: usize, bytes: u64) -> Result<Span> {
     b.span()
         .subspan(at as u64 * bytes, n as u64 * bytes)
@@ -1065,8 +1065,8 @@ struct Projection {
     y: Span,
 }
 
-// TODO(rusty-bends-overhaul): only equal input shapes and formats share a pack. Each product and restore owns distinct output bytes.
-// TODO(rusty-bends-overhaul): only three D-by-D products may split V, with disjoint destinations partitioning all rows and scales.
+// TODO(proof #1217): only equal input shapes and formats share a pack. Each product and restore owns distinct output bytes.
+// TODO(proof #1217): only three D-by-D products may split V, with disjoint destinations partitioning all rows and scales.
 fn projection(
     bind: impl Fn(usize, &[(Span, &[u32])]) -> crate::engine::direct_graph::Result<Operation>,
     n: usize,

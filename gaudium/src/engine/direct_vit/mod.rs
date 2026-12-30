@@ -72,7 +72,7 @@ fn project(g: &mut Graph, [m, k, n]: [u32; 3], a: Span, w: Span, c: Span) -> Res
 const IMAGE_STEP: usize = 128;
 
 /// The slots that images of `sizes` patches have in one run.
-// TODO(rusty-bends-overhaul): they follow each other in order without overlap, each from a multiple of
+// TODO(proof #1217): they follow each other in order without overlap, each from a multiple of
 // `IMAGE_STEP` on.
 fn places(sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
     let mut end = 0usize;
@@ -85,7 +85,7 @@ fn places(sizes: &[usize]) -> Vec<std::ops::Range<usize>> {
 }
 
 /// The slots of a run on programs for `slots` that no image of `places` fills.
-// TODO(rusty-bends-overhaul): they and the images' slots are 0..slots, each slot once.
+// TODO(proof #1217): they and the images' slots are 0..slots, each slot once.
 fn gaps(places: &[std::ops::Range<usize>], slots: usize) -> Vec<std::ops::Range<usize>> {
     let ends = std::iter::once(0).chain(places.iter().map(|p| p.end));
     let starts = places.iter().map(|p| p.start).chain([slots]);
@@ -118,7 +118,7 @@ impl Ranges {
     }
 
     /// The bytes of the whole table; an unused slot attends to the first key.
-    // TODO(rusty-bends-overhaul): every row's range is non-empty and inside 0..slots.
+    // TODO(proof #1217): every row's range is non-empty and inside 0..slots.
     fn bytes(mut self, slots: u32) -> Result<Vec<u8>> {
         if self.0.len() > slots as usize {
             return Err("vision run holds more patches than its slots".into());
@@ -241,7 +241,7 @@ impl DirectVit {
     }
 
     /// [`Self::open`] of an encoder whose layers work in `borrowed`, the workspace of the model's steps.
-    // TODO(rusty-bends-overhaul): no weight lies in `borrowed`, and whatever a run reads there was written
+    // TODO(proof #1217): no weight lies in `borrowed`, and whatever a run reads there was written
     // in that run, under the same loan.
     pub(crate) fn open_in(session: &mut DagSession, kernels_dir: &Path, tower: Tower, borrowed: Option<Workspace>) -> Result<Self> {
         if borrowed.is_some_and(|w| !w.buffer.span().contains(w.span)) {
@@ -512,7 +512,7 @@ impl DirectVit {
 
     /// Runs the layers over all images and gives `take` the images of a run and their rows, for the last
     /// layer (0) and for every tap. Returns whether no `stop` ended it before.
-    // TODO(rusty-bends-overhaul): `take` gets every image once for the last layer and once for each tap.
+    // TODO(proof #1217): `take` gets every image once for the last layer and once for each tap.
     fn each_run(
         &self,
         session: &mut DagSession,
@@ -553,7 +553,7 @@ impl DirectVit {
     /// Run the layers on up to [`Tower::slots`] patches of one or more images. Returns every
     /// image's `[n, width]` BF16 rows behind the last norm, or behind the last layer of a tower
     /// that has none, in the order they came in; then the same of every tap.
-    // TODO(rusty-bends-overhaul): every layer runs once, in order, and a tap's rows are read behind
+    // TODO(proof #1217): every layer runs once, in order, and a tap's rows are read behind
     // its layer and in front of the next.
     fn encode(&self, session: &mut DagSession, images: &[Ready]) -> Result<Vec<Vec<Vec<u16>>>> {
         let places = self.enter(session, images)?;
@@ -569,7 +569,7 @@ impl DirectVit {
     }
 
     /// Uploads what the first layer reads. Returns the images' slots.
-    // TODO(rusty-bends-overhaul): image i's rows occupy its own slots ([`places`]) and its ranges name
+    // TODO(proof #1217): image i's rows occupy its own slots ([`places`]) and its ranges name
     // only those.
     fn enter(&self, session: &mut DagSession, images: &[Ready]) -> Result<Vec<std::ops::Range<usize>>> {
         let places = places(&images.iter().map(Ready::len).collect::<Vec<_>>());
@@ -628,7 +628,7 @@ impl DirectVit {
 
     /// Run the adapter with set `set` of its weights on the merged rows `[tokens, inputs]` (BF16) of the
     /// images of a run. Returns each one's `[tokens, outputs]` without the last projection's bias.
-    // TODO(rusty-bends-overhaul): image i's rows come from its own merged rows alone.
+    // TODO(proof #1217): image i's rows come from its own merged rows alone.
     fn adapt(&self, session: &mut DagSession, set: usize, merged: &[Vec<u16>], tokens: &[usize]) -> Result<Vec<Vec<f32>>> {
         let (&[inputs, ..], &[.., outputs]) = (self.tower.adapter.as_slice(), self.tower.adapter.as_slice()) else {
             return Err("this vision tower has no adapter".into());
@@ -751,7 +751,7 @@ pub(crate) struct EncodeProfile {
 
 /// Gives `run` every item of `items` in order, with what `make` makes of it. While `run` has one, a thread
 /// of its own makes the next. Returns whether no `run` returned `false`, which ends it.
-// TODO(rusty-bends-overhaul): `run` gets each item once, in order, with the product of that item.
+// TODO(proof #1217): `run` gets each item once, in order, with the product of that item.
 fn ahead<I: Sync, M: Send>(items: &[I], make: impl Fn(&I) -> M + Sync, mut run: impl FnMut(&I, M) -> Result<bool>) -> Result<bool> {
     let make = &make;
     crate::threads::scope_result(|s| {
@@ -772,7 +772,7 @@ fn ahead<I: Sync, M: Send>(items: &[I], make: impl Fn(&I) -> M + Sync, mut run: 
 /// time goes with its programs' slots (27 layers take 29 ms with 1,024 and 120 ms with 4,096), so these
 /// are the runs with the fewest slots in all, short ones among equals. Images share one of at most
 /// `shared` slots.
-// TODO(rusty-bends-overhaul): the runs cover every image once, in order, and each fits its programs. An
+// TODO(proof #1217): the runs cover every image once, in order, and each fits its programs. An
 // image that fits `shared` slots never runs on programs for more, which cut the attention in another way.
 fn runs(sizes: &[usize], slots: &[usize], shared: usize) -> Result<Vec<std::ops::Range<usize>>> {
     let largest = slots.last().copied().unwrap_or(0);

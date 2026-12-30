@@ -104,7 +104,7 @@ impl W4Format {
 
     /// Packed code bytes of one row of `cols` weights (`cols / 2`), if `cols` is a positive
     /// multiple of `block_len`.
-    // TODO(rusty-bends-overhaul): Some(b) => cols > 0 && cols % block_len == 0 && b * 2 == cols.
+    // TODO(proof #1217): Some(b) => cols > 0 && cols % block_len == 0 && b * 2 == cols.
     pub const fn row_code_bytes(self, cols: u64) -> Option<u64> {
         if cols == 0 || cols % self.block_len != 0 {
             return None;
@@ -114,7 +114,7 @@ impl W4Format {
 
     /// Scale bytes of one row of `cols` weights (`cols / block_len`), if `cols` is a positive
     /// multiple of `block_len`.
-    // TODO(rusty-bends-overhaul): Some(s) => cols > 0 && s * block_len == cols.
+    // TODO(proof #1217): Some(s) => cols > 0 && s * block_len == cols.
     pub const fn row_scale_bytes(self, cols: u64) -> Option<u64> {
         if cols == 0 || cols % self.block_len != 0 {
             return None;
@@ -123,7 +123,7 @@ impl W4Format {
     }
 
     /// Exact checkpoint `(code_bytes, scale_bytes)` for one `[rows, cols]` matrix.
-    // TODO(rusty-bends-overhaul): checked multiplication with no overflow; total packed bytes
+    // TODO(proof #1217): checked multiplication with no overflow; total packed bytes
     // equal `rows * (cols / 2 + cols / block_len)`.
     pub const fn matrix_bytes(self, rows: u64, cols: u64) -> Option<(u64, u64)> {
         if rows == 0 {
@@ -162,7 +162,7 @@ impl W4Format {
 
     /// Extents of the shared 256-row tiled on-card pools given an explicit `tiles` count (also
     /// covers paired gate+up tiles where each tile holds 128 gate + 128 up rows).
-    // TODO(rusty-bends-overhaul): code_bytes == 256 * (in_cols / 2) * tiles * experts and
+    // TODO(proof #1217): code_bytes == 256 * (in_cols / 2) * tiles * experts and
     // scale_bytes == 256 * (in_cols / block_len) * tiles * experts * device_scale_bytes, with
     // every intermediate multiplication overflow-checked and 128-byte aligned per column slice.
     pub fn tiled_extents_with_tiles(
@@ -367,7 +367,7 @@ pub fn mxfp4_value_f32(code: u8, scale: u8) -> f32 {
 /// This is the exact formula implemented in `kernels/tpc/mxfp4_common.h`: no floating-point
 /// denormal flushing, no FP16 exponent truncation, bit-exact against `f32_to_bf16_rne(mxfp4_value_f32)`
 /// across all `16 * 256 = 4,096` combinations.
-// TODO(rusty-bends-overhaul): for every code in 0..16 and scale in 0..=255, the returned u16 equals
+// TODO(proof #1217): for every code in 0..16 and scale in 0..=255, the returned u16 equals
 // the exact BF16 encoding of `E2M1_F32[code] * ue8m0_to_f32(scale)` (with canonical qNaN 0x7FC0 for
 // scale == 255, signed zero for code in {0, 8}, exact subnormals for raw_exp <= 0, and signed Inf
 // for raw_exp >= 255).
@@ -487,7 +487,7 @@ impl Mxfp4MemoryPlan {
     /// Plans memory for one `[out_rows, in_cols]` expert projection across `experts` experts,
     /// keeping all experts packed in HBM and budgeting `unpacked_slots` temporary unpacked BF16
     /// matrices (`0` when running direct TPC GEMV, or a bounded chunk / SRAM window for MME).
-    // TODO(rusty-bends-overhaul): total_bytes == packed_code_bytes + packed_scale_bytes +
+    // TODO(proof #1217): total_bytes == packed_code_bytes + packed_scale_bytes +
     // unpacked_scratch_bytes with no overflow; packed_code_bytes + packed_scale_bytes equals
     // `experts * out_rows * in_cols * 17 / 32`.
     pub fn plan(

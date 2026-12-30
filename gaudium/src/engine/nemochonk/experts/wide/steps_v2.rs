@@ -33,7 +33,7 @@ pub(super) struct V2Steps<'a> {
 
 /// The two weight banks of a program. They are written in turn, each only after the products that
 /// read it last.
-// TODO(rusty-bends-overhaul): a bank is written again only after every product that read it, and
+// TODO(proof #1217): a bank is written again only after every product that read it, and
 // first only after the plan that says what belongs in it.
 pub(super) struct BankTurns<'r> {
     banks: [Span; 2],
@@ -159,7 +159,7 @@ impl<'a> V2Steps<'a> {
     }
 
     /// A product between the model's width and the experts', in the format of its weights.
-    // TODO(rusty-bends-overhaul): FP8 weights are never multiplied without their scales.
+    // TODO(proof #1217): FP8 weights are never multiplied without their scales.
     pub(super) fn latent_product(
         &self,
         [k, n]: [u32; 2],

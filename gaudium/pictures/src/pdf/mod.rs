@@ -12,9 +12,9 @@
 //! rendered (that would need a font rasteriser and a vector renderer).
 //!
 //! A PDF is client data. Every offset, length, count, depth and byte budget taken from the file
-//! is checked through the verified core (`verified/pdf_bounds.bend`) before it is used, and
+//! is checked through the decision crate (`gaudium/decisions/src/pdf_bounds.rs`) before it is used, and
 //! every limit is refused with its numbers. What one document may make the server spend is
-//! capped by budgets charged through the verified core: the bytes its streams decode to (every
+//! capped by budgets charged through the decision crate: the bytes its streams decode to (every
 //! read of a stream, filtered or not, and the work of a PNG predictor), the bytes its object
 //! parses read and the memory their objects take (objects may overlap), the text it yields, and
 //! the form XObjects it draws. So a zip bomb, a stream listed many times, overlapping objects
@@ -57,7 +57,7 @@ mod tests;
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gaudium_base::verified as v;
+use gaudium_base::decisions as v;
 use doc::Doc;
 pub use image::{ImageLimits, PageImage};
 use lex::{Dict, Obj};
@@ -235,7 +235,7 @@ fn request_heap_over(cap: u64) -> Fail {
 
 /// A budget of one document: the bytes its streams may still decode to, the memory its parsed
 /// objects may still take, the text it may still yield, the form XObjects it may still draw, or
-/// the steps of work it may still cost. Every charge goes through the verified core
+/// the steps of work it may still cost. Every charge goes through the decision crate
 /// (`pdf_budget_charge`: counted when it fits, refused with the spend unchanged when not).
 #[derive(Debug, Clone, Copy)]
 pub struct Budget {
@@ -483,7 +483,7 @@ pub fn extract(
         let text = page.out;
         if let Some(lim) = images.filter(|_| text.trim().is_empty()) {
             for s in &drawn {
-                // TODO(rusty-bends-overhaul): a PDF hands on at most the media path's count of
+                // TODO(proof #1217): a PDF hands on at most the media path's count of
                 // images; an image past it is not read, and its page says so.
                 if !v::pdf_below(found.len() as u64, lim.max_items) {
                     over = true;

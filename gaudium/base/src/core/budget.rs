@@ -1,9 +1,9 @@
-//! Rust Shell wrappers for token/context budget arithmetic & sampler compatibility lattice.
+//! Wrappers for token/context budget arithmetic & sampler compatibility lattice.
 //!
 //! All prompt admission, context clamping, remaining-budget monotonicity, KV high-water
-//! capping, and mixed-batch sampler lattice decisions delegate to `verified/token_budget.bend`.
+//! capping, and mixed-batch sampler lattice decisions delegate to `gaudium/decisions/src/token_budget.rs`.
 
-use crate::verified::{
+use crate::decisions::{
     clamp_top_k, ctx_for_prompt as v_ctx_for_prompt, ctx_reserve, effective_max_new,
     prompt_admitted, prompt_room, remaining_budget, served_ctx,
 };
@@ -110,7 +110,7 @@ mod tests {
 
     #[test]
     fn a_load_sized_for_its_longest_prompt_admits_it() {
-        use crate::verified::align_up;
+        use crate::decisions::align_up;
         // a 4000-token prompt: 4001 rows rounded to one chunk would leave 3968 served positions
         for p in [1u64, 3967, 3968, 4000, 4095, 4096, 32_000] {
             let lmax = align_up(ctx_for_prompt(p), 4096);

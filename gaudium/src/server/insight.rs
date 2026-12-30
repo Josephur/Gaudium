@@ -130,7 +130,7 @@ fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily) -> Str
 /// when the engine of `family` does not apply the projection and the
 /// resolved control enables steering (`ctl.enabled == true`). Explicitly turning steering off
 /// (`{"enabled": false}`) stays accepted on every engine with `--steer`.
-// TODO(rusty-bends-overhaul): any per-request gaudium_steer enabling steering on an engine where
+// TODO(proof #1217): any per-request gaudium_steer enabling steering on an engine where
 // `apply_status_for` is `wired: false` is rejected with a clear error, while disabling steering
 // (`ctl.enabled == false`) is accepted on every steered engine.
 fn steer_ask_with(
@@ -152,7 +152,7 @@ fn steer_ask_with(
     if !apply.wired && ctl.enabled {
         return Err(format!("{STEER_FIELD}: steering is not applied on this engine ({})", apply.why));
     }
-    // TODO(rusty-bends-overhaul): any per-request gaudium_steer pins all three resolved fields
+    // TODO(proof #1217): any per-request gaudium_steer pins all three resolved fields
     // (enabled, mode, alpha) once so resumed runs (e.g. thinking-budget cut) keep the same values.
     Ok(Some(Ask {
         enabled: Some(ctl.enabled),

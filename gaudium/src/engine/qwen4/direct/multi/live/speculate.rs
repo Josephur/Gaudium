@@ -23,7 +23,7 @@ pub(super) struct DraftTail {
     cursor: Span,
 }
 
-// TODO(rusty-bends-overhaul): the last slice of a part holds whole rows of exactly
+// TODO(proof #1217): the last slice of a part holds whole rows of exactly
 // the same size as the drafter's residuals.
 fn draft_suffix(src: Span, dst: Span, rows: u64) -> Result<Span> {
     if rows < SLICE || !rows.is_multiple_of(SLICE) || dst.bytes().checked_mul(rows / SLICE) != Some(src.bytes()) {
@@ -33,7 +33,7 @@ fn draft_suffix(src: Span, dst: Span, rows: u64) -> Result<Span> {
 }
 
 impl DraftTail {
-    // TODO(rusty-bends-overhaul): the draft step ends exactly at the prompt boundary,
+    // TODO(proof #1217): the draft step ends exactly at the prompt boundary,
     // and its last token is the chosen anchor even when the target picked it greedily.
     pub(super) fn restore(self, s: &mut Session<'_, '_>, lane: &Lane, r: &mut Reply) -> Result<Lane> {
         let mut last = lane.clone();
@@ -96,7 +96,7 @@ struct Waits {
 
 impl Waits {
     /// The lane kept the row at position `at`: where that waits, among the lane's places.
-    // TODO(rusty-bends-overhaul): the rows that wait are of positions that follow each other, and no more
+    // TODO(proof #1217): the rows that wait are of positions that follow each other, and no more
     // than one pass of the drafter reads.
     fn keep(&mut self, at: usize) -> Result<usize> {
         if self.rows == 0 {
@@ -131,7 +131,7 @@ pub(super) struct Fed {
 }
 
 /// The words that name the places of the rows of `lanes` lanes, and behind them each lane's places.
-// TODO(rusty-bends-overhaul): the words and the places of the lanes are disjoint.
+// TODO(proof #1217): the words and the places of the lanes are disjoint.
 fn places(all: Span, lanes: u64) -> Result<(Span, Vec<Span>)> {
     let words = (4 * lanes).next_multiple_of(CACHE_LINE);
     let of = (0..lanes).map(|lane| Ok(all.subspan(words + lane * drafter::KEPT_BYTES, drafter::KEPT_BYTES)?));
@@ -146,7 +146,7 @@ pub(super) fn places_bytes(lanes: u64) -> u64 {
 impl Fed {
     /// The lanes `rows` (each with its position) kept the row of the last step, which was one they shared or
     /// that of one alone.
-    // TODO(rusty-bends-overhaul): a row goes to a place of its own lane, and none that waits is written over.
+    // TODO(proof #1217): a row goes to a place of its own lane, and none that waits is written over.
     pub(super) fn keep(&mut self, s: &mut Session<'_, '_>, by: &Device, rows: &[(usize, usize)], shared: bool) -> Result<()> {
         let mut at = vec![-1; if shared { self.words } else { 1 }];
         for &(lane, pos) in rows {
@@ -196,7 +196,7 @@ impl Fed {
 /// The fewest programs that hold `lanes` lanes between them, at most `most` lanes each, and those of each.
 /// `make` makes the one of some lanes (`None`: one program does not hold them), and `undo` takes back those
 /// made in vain.
-// TODO(rusty-bends-overhaul): every lane is in one program, `make` made each of them, and only the programs
+// TODO(proof #1217): every lane is in one program, `make` made each of them, and only the programs
 // of one whole pass over the lanes are returned.
 pub(super) fn shares<C, T>(
     cx: &mut C,
@@ -234,7 +234,7 @@ pub(super) fn shares<C, T>(
 
 /// The lanes `of` as one program drafts for them behind `step`, which has `t` rows of every lane.
 /// `lanes`: the own buffers of each and its memory.
-// TODO(rusty-bends-overhaul): two lanes of a program have different seats, and a lane reads its own rows.
+// TODO(proof #1217): two lanes of a program have different seats, and a lane reads its own rows.
 pub(super) fn seats<'a>(step: &'a RowsBindings<'a>, t: u64, lanes: &'a [(RowsBindings<'a>, Carve)], of: Range<u64>) -> Vec<drafter::Drafting<'a>> {
     let seat = |lane| Seat { lane: lane - of.start, of: of.end - of.start };
     of.clone().map(|lane| {
@@ -274,7 +274,7 @@ const SLICE: u64 = 64;
 /// Validates a Qwen4 Direct DFlash2 drafter checkpoint against `spec` and `lmax` (geometry and
 /// every required Safetensors header without reading payloads) before opening any card or starting
 /// first-load FP8 calibration.
-// TODO(rusty-bends-overhaul): every admitted Qwen4 Direct DFlash2 load opens a valid drafter
+// TODO(proof #1217): every admitted Qwen4 Direct DFlash2 load opens a valid drafter
 // checkpoint matching the target's exact geometry and required BF16 tensor headers before
 // calibration or device acquisition.
 pub(in crate::engine::qwen4::direct) fn admit_drafter(
@@ -423,7 +423,7 @@ impl Plans {
     /// model buffer, the staging's first; `bind`: a target width's bindings of a lane. The programs run
     /// one at a time and share the weights, the activations and the taps. `waiting`: with the places of
     /// [`Self::add_fed`].
-    // TODO(rusty-bends-overhaul): no device writes another's own part, and what they share is
+    // TODO(proof #1217): no device writes another's own part, and what they share is
     // written by a program before that program reads it.
     pub(super) fn prepare_lanes<'p>(
         &self,
@@ -483,7 +483,7 @@ impl Plans {
     /// The whole drafter of every lane behind the step `step` they share (`None`: one of a row a lane has
     /// none). `mems`: the memory of each lane; `bind`: as for [`Self::prepare_lanes`]; `before`: the drafters behind
     /// other steps of the same lanes, whose programs show how many lanes one holds.
-    // TODO(rusty-bends-overhaul): a step whose drafter finds no room leaves no program behind.
+    // TODO(proof #1217): a step whose drafter finds no room leaves no program behind.
     fn joint<'p>(&self, s: &mut Session<'_, '_>, handles: &mut Handles, mems: &[Carve], targets: &'p [RowsPlan], bind: &impl Fn(usize, &'p RowsPlan) -> Result<RowsBindings<'p>>, step: &Pair<'_>, before: &[Joint]) -> Result<Option<Joint>> {
         // (a slot of the step without a lane has no drafter)
         let (lanes, t) = (mems.len() as u64, step.plan.attention_rows());
@@ -525,7 +525,7 @@ impl Plans {
     /// What brings the rows of the lanes' steps of one row to their drafters: `step` is the one they share,
     /// `alone` those of each (none: no lane has one). `staging`, `owns`: as for [`Self::add_shared`]. All of it
     /// or nothing is loaded.
-    // TODO(rusty-bends-overhaul): a drafter reads the places of its own lane, and writes its own rings.
+    // TODO(proof #1217): a drafter reads the places of its own lane, and writes its own rings.
     pub(super) fn add_fed(&self, s: &mut Session<'_, '_>, staging: &mut Device, owns: &[Span], step: &Pair<'_>, alone: &[&Pair<'_>]) -> Result<Fed> {
         let (slots, waiting) = (step.plan.rows, *staging.areas.get(3).ok_or("lanes without places for their rows")?);
         let p = self.networks.iter().find(|p| p.geometry.rows == drafter::KEPT).ok_or("missing 64-row drafter")?;
@@ -564,7 +564,7 @@ impl Plans {
         let mut made = Vec::new();
         for (dev, pair) in lanes {
             let Some(p) = self.networks.iter().find(|p| p.geometry.rows == pair.plan.rows) else { continue };
-            // TODO(rusty-bends-overhaul): a corrected token goes where this program reads it.
+            // TODO(proof #1217): a corrected token goes where this program reads it.
             let same = drafter::buffers(p, &pair.bindings, None, dev.mem).and_then(|io| Ok(io == dev.width(p.geometry.rows as usize)?.io));
             let program = match same {
                 Ok(true) => drafter::prepare(s.s, &self.images, &mut staging.handles, p, &[(&pair.bindings, None, dev.mem)], Mode::Full),
@@ -807,7 +807,7 @@ impl Device {
 
     /// Reads a full prompt tile wider than the drafter's widths as context, slice by slice, or a
     /// block of such tiles one after another.
-    // TODO(rusty-bends-overhaul): slice i reads tile rows 64i..64(i+1) at cursor pos + 64i, and
+    // TODO(proof #1217): slice i reads tile rows 64i..64(i+1) at cursor pos + 64i, and
     // the slices of all tiles cover the rows once, in order.
     fn read_wide(&self, s: &mut Session<'_, '_>, l: &Lane, r: &Reply, leave_last: bool) -> Result<()> {
         let rows = r.tokens.len();
@@ -830,7 +830,7 @@ impl Device {
         Ok(())
     }
     /// Read all but the last slice, saving that slice before the target reuses its workspace.
-    // TODO(rusty-bends-overhaul): the final block's five residuals come from its final part
+    // TODO(proof #1217): the final block's five residuals come from its final part
     // after show(), and each saved suffix is exactly one drafter width.
     pub(super) fn before_readout(&self, s: &mut Session<'_, '_>, l: &Lane, r: &Reply) -> Result<DraftTail> {
         self.read_wide(s, l, r, true)?;
@@ -855,7 +855,7 @@ impl Device {
         }
         s.buf.read(s.s, x)
     }
-    // TODO(rusty-bends-overhaul): padded cache rows and speculative
+    // TODO(proof #1217): padded cache rows and speculative
     // block state are finite even if this request never writes those rows.
     /// What a kept prompt position holds of the drafter: everything a request reset clears.
     pub(super) fn kept(&self) -> [Span; 3] {
@@ -907,7 +907,7 @@ impl Device {
         if r.tokens.len() != t || n == 0 || n > t || l.pos.checked_add(t).is_none_or(|end| end > l.limit) || (!prime && r.count != n) {
             return Err("invalid draft cursor".into());
         }
-        // TODO(rusty-bends-overhaul): both draft kernels must see the last
+        // TODO(proof #1217): both draft kernels must see the last
         // committed choice and its exact acceptance index. The worker has
         // drained the verifier, including its greedy accept, before rebinding.
         if r.repicked {
@@ -960,7 +960,7 @@ impl Device {
 
     /// The drafter reads no context row before position `first` of the lane's request (one that starts
     /// has 0: its state is of zeros but for the rows of its prompt).
-    // TODO(rusty-bends-overhaul): a drafter reads no row of a position that it was not given.
+    // TODO(proof #1217): a drafter reads no row of a position that it was not given.
     pub(super) fn starts_at(&self, s: &mut Session<'_, '_>, first: usize) -> Result<()> {
         let at = self.widths.first().ok_or("a lane without a drafter")?.at("df_nofix")?;
         s.lease.before_program()?;
@@ -969,7 +969,7 @@ impl Device {
 
     /// The lane keeps `n` rows of a step and takes at most `left` more tokens: its drafter may run
     /// ([`propose_all`]), behind one the lanes shared if it is given.
-    // TODO(rusty-bends-overhaul): a corrected token is written where the program that runs reads it.
+    // TODO(proof #1217): a corrected token is written where the program that runs reads it.
     pub(super) fn behind(&self, s: &mut Session<'_, '_>, joint: Option<(&[Joint], usize)>, l: &Lane, r: &Reply, n: usize, left: usize) -> Result<Behind> {
         let rows = r.tokens.len();
         let io = match joint {
@@ -982,7 +982,7 @@ impl Device {
 }
 
 /// The eight tokens of a drafter's output, the first the one it was asked to go on from.
-// TODO(rusty-bends-overhaul): every token is one of the vocabulary.
+// TODO(proof #1217): every token is one of the vocabulary.
 fn block_behind(bytes: &[u8], anchor: i32) -> Result<Vec<i32>> {
     let next = words(bytes)?;
     if next.len() != 8 || next[0] != anchor || next.iter().any(|t| !(0..VOCAB as i32).contains(t)) {
@@ -999,7 +999,7 @@ fn of_rows(joint: &[Joint], rows: usize) -> Result<&Joint> {
 /// their order), its device and what it kept. `joint`: behind one the lanes shared, a program drafts
 /// for all of its lanes, also for one that is not among `lanes`, whose block state and rings no one
 /// reads.
-// TODO(rusty-bends-overhaul): a program's drafts are read before the next one writes the activations.
+// TODO(proof #1217): a program's drafts are read before the next one writes the activations.
 pub(super) fn propose_all(s: &mut Session<'_, '_>, joint: Option<&[Joint]>, lanes: &[(usize, &Device, Behind)]) -> Result<Vec<Drafts>> {
     let [(_, first, Behind { rows, .. }), others @ ..] = lanes else { return Ok(vec![]) };
     if others.iter().any(|(.., b)| b.rows != *rows) || (joint.is_none() && !others.is_empty()) {

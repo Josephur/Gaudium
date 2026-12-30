@@ -1,7 +1,7 @@
 // Draws the observatory with WebGL.
 import * as shader from './shaders.js';
 import { at, buses } from './geometry.js';
-import { bf16, cellBytes, clamp, expertCount, topCells } from './trace.js';
+import { bf16, cellBytes, clamp, expertCount, sheetLevels, topCells } from './trace.js';
 
 function compile(gl, vertex, fragment) {
   const p = gl.createProgram();
@@ -72,6 +72,19 @@ function activeLayerCells(f, layer, bytes) {
     }));
   }
   return null;
+}
+
+// Without experts or cells the layers glow as whole sheets, by their recorded peaks.
+function fillLayerSheets(scene, f, out) {
+  const levels = scene.chip ? null : sheetLevels(f);
+  if (!levels) return 0;
+  scene.faces.forEach((p, n) => {
+    const level = levels[p.id], warn = level == null;
+    out.set(p.c, n * 16); out.set(p.u, n * 16 + 3); out.set(p.v, n * 16 + 6);
+    out.set(warn ? [1, .46, .14] : p.color, n * 16 + 9);
+    out.set([7, +p.selected, warn ? 1 : level, p.t], n * 16 + 12);
+  });
+  return scene.faces.length;
 }
 
 function fillLayerSquares(scene, f, out) {
@@ -147,13 +160,15 @@ function lights(f, layer, array) {
   }
   const row = f.bf16_peaks?.[layer] ?? [];
   const len = Math.min(row.length, 16);
-  for (let i = 0; i < len; i++) {
+  // Like the sheet, the marks leave out the rows that were not committed.
+  const count = Math.min(len, f.committed);
+  for (let i = 0; i < count; i++) {
     const y = bf16(row[i]);
     array[i*3] = -.45 + i%2*.36;
     array[i*3+1] = 1. - (2*i+1)/len;
     array[i*3+2] = y == null ? 0 : Math.min(1, .24 + Math.log2(1+y)/5);
   }
-  return len;
+  return count;
 }
 
 // The scene is one instanced draw, plus cached beams and two downsampled
@@ -197,8 +212,8 @@ export function gpu(canvas) {
   const chipInstances = new Float32Array(64*16);
   const cellInstances = new Float32Array(1024*16);
   const marks = new Float32Array(16*3);
-  let cellCount = 0;
-  let cellKey = '';
+  let cellCount = 0, squares = false;
+  let cellFrame;
   const unitState = new Float32Array(5*4);
   const coreLevel = new Float32Array(24);
   const busA = new Float32Array(buses.length*4);
@@ -382,10 +397,12 @@ export function gpu(canvas) {
       gl.uniform1i(s.kind, 5);
       gl.drawArraysInstanced(gl.POINTS, 0, software ? 6 : 10, buses.length);
     } else {
-      const nextCellKey = `${f?.run}:${f?.step}:${f?.sample}:${scene.index}:${scene.faces.length}:${f?.cells?.data?.length ?? 0}:${f?.routes?.length ?? 0}`;
-      if (dirty || nextCellKey !== cellKey) {
-        cellKey = nextCellKey;
+      // By the record itself: another capture can have the same run and step.
+      if (dirty || f !== cellFrame) {
+        cellFrame = f;
         cellCount = fillLayerSquares(scene, f, cellInstances);
+        squares = cellCount > 0;
+        if (!squares) cellCount = fillLayerSheets(scene, f, cellInstances);
         if (cellCount > 0) {
           gl.bindBuffer(gl.ARRAY_BUFFER, cellBuf);
           gl.bufferData(gl.ARRAY_BUFFER, cellInstances, gl.DYNAMIC_DRAW, 0, cellCount * 16);
@@ -408,7 +425,7 @@ export function gpu(canvas) {
       gl.drawArrays(gl.POINTS,0,scene.lanes);
       gl.uniform1i(s.kind,2);
       gl.drawArrays(gl.POINTS,0,2);
-      if (cellCount === 0) {
+      if (!squares) {
         const length = lights(f,p.id,marks);
         gl.uniform1i(s.kind,3);
         gl.uniform3fv(s.marks,marks);

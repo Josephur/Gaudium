@@ -1,9 +1,9 @@
-//! Rust Shell wrappers for HPU device, Synapse recipe, MoE expert slot, request,
+//! Wrappers for HPU device, Synapse recipe, MoE expert slot, request,
 //! multi-lane gate, and single-resident model router lifecycles.
 //!
-//! Every transition delegates directly to the Lean-checked Bend 2 core in `verified`.
+//! Every transition delegates directly to `gaudium/decisions/src/lifecycle.rs`.
 
-use crate::verified::{
+use crate::decisions::{
     be_is_card_released, dev_can_alloc, dev_can_dma, dev_can_launch, dev_drain, dev_step,
     lane_can_admit, recipe_bind_shared_ws, recipe_bind_ws, recipe_can_launch, recipe_step,
     req_cancel, req_is_terminal, req_step, router_can_switch, slot_begin_fill, slot_begin_retire,

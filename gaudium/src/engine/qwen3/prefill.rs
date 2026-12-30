@@ -8,9 +8,9 @@ pub use crate::engine::shared::kv::TILE_MAX;
 
 /// Sizes of the chunk groups of an `nch`-chunk attention core split into at most `groups`.
 pub fn chunk_groups(nch: u64, groups: u64) -> Vec<u64> {
-    let ng = crate::verified::attn_group_count(nch, groups);
+    let ng = crate::decisions::attn_group_count(nch, groups);
     (0..ng)
-        .map(|g| crate::verified::attn_group_len(nch, groups, g))
+        .map(|g| crate::decisions::attn_group_len(nch, groups, g))
         .collect()
 }
 

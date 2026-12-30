@@ -26,7 +26,7 @@ pub(in crate::engine::nemochonk::cards) fn require_bf16_join<'a>(
 
 /// The waves all expert blocks of a stage share, `None` without such blocks. A bank is written again
 /// only by a write as large as the one before, so blocks of different sizes cannot share one.
-// TODO(rusty-bends-overhaul): every block of a joined stage writes the same bytes of the same two banks.
+// TODO(proof #1217): every block of a joined stage writes the same bytes of the same two banks.
 fn stage_plan<'a>(
     cfgs: impl Iterator<Item = &'a MoeBlockConfig>,
     rows: u32,
@@ -111,7 +111,7 @@ impl<'a> ExactJoin<'a> {
         let tail = sched
             .emit_bf16_into_stage(launcher, cfg, weights, r_block_in, r_post_mixer, r_out, paired, nodes)
             .map_err(|e| format!("joined experts of block {block}: {e}"))?;
-        // TODO(rusty-bends-overhaul): count expanded products before the next block reuses scratch.
+        // TODO(proof #1217): count expanded products before the next block reuses scratch.
         // The final lowering still checks every expanded length.
         self.expansion = launcher.unpack_nodes(nodes);
         let &[a, b] = sched.joined_banks() else { return Err("joined experts without two banks".into()) };
@@ -119,7 +119,7 @@ impl<'a> ExactJoin<'a> {
     }
 
     /// The words the host checks after the step, once every block is planned.
-    // TODO(rusty-bends-overhaul): the host reads one table per expert block, each written in this step.
+    // TODO(proof #1217): the host reads one table per expert block, each written in this step.
     pub(super) fn into_words(self) -> Result<JoinedWords, String> {
         if self.done != self.words.blocks {
             return Err(format!("{} of {} expert blocks joined", self.done, self.words.blocks));

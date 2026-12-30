@@ -154,7 +154,7 @@ impl Mp4VideoTrack {
     /// When `prepend_param_sets` is `true` and the sample is a sync frame (`is_keyframe`),
     /// `VPS` (for HEVC), `SPS`, and `PPS` are prepended with `00 00 00 01` start codes.
     /// Refuses a result above [`MAX_PACKET`] before any memory is taken for it.
-    // TODO(rusty-bends-overhaul): the memory taken is the length of the result, at most `MAX_PACKET`.
+    // TODO(proof #1217): the memory taken is the length of the result, at most `MAX_PACKET`.
     pub fn extract_annex_b_sample(
         &self,
         index: usize,
@@ -224,7 +224,7 @@ impl Mp4VideoTrack {
 
     /// The largest coded picture this track may have: what a request may use was decided with the
     /// track's size.
-    // TODO(rusty-bends-overhaul): no picture memory is larger than the track's size and the slack.
+    // TODO(proof #1217): no picture memory is larger than the track's size and the slack.
     pub fn largest_picture(&self) -> (u32, u32) {
         (self.width.saturating_add(CODED_SLACK), self.height.saturating_add(CODED_SLACK))
     }
@@ -403,7 +403,7 @@ fn parse_trak(trak_payload: &[u8], full_file: &[u8]) -> Result<Option<Mp4VideoTr
             .payload,
     )?;
     let sample_count = sizes.len();
-    // TODO(rusty-bends-overhaul): the samples a track names add up to no more than the file, so that
+    // TODO(proof #1217): the samples a track names add up to no more than the file, so that
     // the work on them is bounded by it. (An empty one counts as a byte.)
     let named = sizes.iter().fold(0usize, |n, &s| n.saturating_add(s.max(1)));
     if named > full_file.len() {

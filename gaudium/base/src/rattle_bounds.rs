@@ -8,7 +8,7 @@ use gaudium_both::both::{self, Part, SameBits};
 
 /// As `both::run`, but behind the close Rust answers at once: a card's worker asks for its spans in every step, and
 /// `both::run` would take a lock there to count the call.
-// TODO(rusty-bends-overhaul): behind the close no bounds check takes a lock, and each gets Rust's answer.
+// TODO(proof #1217): behind the close no bounds check takes a lock, and each gets Rust's answer.
 #[cfg(feature = "rattle")]
 #[track_caller]
 fn ask<T: SameBits>(bytes: usize, rust: impl Fn() -> T, rattle: impl Fn() -> T) -> T {
@@ -27,7 +27,7 @@ pub const HBM_SAFE_LOW: u64 = HBM_BASE + HBM_GUARD_BYTES;
 /// Exclusive upper bound of the 128 GiB HBM aperture.
 pub const HBM_SAFE_HIGH: u64 = HBM_BASE + (128u64 << 30);
 
-// TODO(rusty-bends-overhaul): no accepted span is empty, overflows u64, or touches [HBM_BASE, HBM_SAFE_LOW) or >= HBM_SAFE_HIGH.
+// TODO(proof #1217): no accepted span is empty, overflows u64, or touches [HBM_BASE, HBM_SAFE_LOW) or >= HBM_SAFE_HIGH.
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn checked_hbm(addr: u64, offset: u64, bytes: u64) -> bool {
     #[cfg(feature = "rattle")]
@@ -54,7 +54,7 @@ pub fn checked_hbm_in_rust(addr: u64, offset: u64, bytes: u64) -> bool {
     addr >= HBM_SAFE_LOW && end <= HBM_SAFE_HIGH
 }
 
-// TODO(rusty-bends-overhaul): accepted tile_tx_bytes fits [offset, offset+capacity) ⊆ [0, arena] and [HBM_SAFE_LOW, HBM_SAFE_HIGH].
+// TODO(proof #1217): accepted tile_tx_bytes fits [offset, offset+capacity) ⊆ [0, arena] and [HBM_SAFE_LOW, HBM_SAFE_HIGH].
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn tile_tx_bytes(
     base: u64,
@@ -95,7 +95,7 @@ pub fn tile_tx_bytes_in_rust(
     checked_hbm_in_rust(addr, offset, bytes).then_some(bytes)
 }
 
-// TODO(rusty-bends-overhaul): accepted window is non-empty, align-aligned, and ends at offset+bytes <= limit < 2^64.
+// TODO(proof #1217): accepted window is non-empty, align-aligned, and ends at offset+bytes <= limit < 2^64.
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn checked_aligned_window(offset: u64, bytes: u64, align: u64, limit: u64) -> Option<u64> {
     #[cfg(feature = "rattle")]
@@ -119,7 +119,7 @@ pub fn checked_aligned_window_in_rust(offset: u64, bytes: u64, align: u64, limit
     Some(offset + bytes)
 }
 
-// TODO(rusty-bends-overhaul): accepted step satisfies 0 < rows and cur_pos + rows <= ctx_bucket <= max_ctx < 2^64.
+// TODO(proof #1217): accepted step satisfies 0 < rows and cur_pos + rows <= ctx_bucket <= max_ctx < 2^64.
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn checked_step_bounds(cur_pos: u64, rows: u64, ctx_bucket: u64, max_ctx: u64) -> bool {
     #[cfg(feature = "rattle")]

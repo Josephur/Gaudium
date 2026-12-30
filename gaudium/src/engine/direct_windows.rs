@@ -48,7 +48,7 @@ pub(crate) struct Windows {
 
 impl Windows {
     /// Windows of up to 64 KiB for those of `kernels` that `order` launches close to each other.
-    // TODO(rusty-bends-overhaul): every kernel lies in one window at most, whole and at a place of its own.
+    // TODO(proof #1217): every kernel lies in one window at most, whole and at a place of its own.
     pub(crate) fn pack<'k>(kernels: &BTreeMap<Text, impl Borrow<Authenticated<'k>>>, order: &Order) -> Result<Self> {
         let texts: Vec<Text> = kernels.keys().copied().collect();
         let of = |&(text, workers): &(Text, u32)| -> Result<(usize, u32)> {
@@ -75,7 +75,7 @@ impl Windows {
 
     /// The number of the window that holds `k`, whose text is `text`, and `k` as it lies there: what to stage
     /// and to launch. None: it is by itself.
-    // TODO(rusty-bends-overhaul): an entry keeps its kernel's operands, grid and local memory mode.
+    // TODO(proof #1217): an entry keeps its kernel's operands, grid and local memory mode.
     pub(crate) fn entry<'a>(&'a self, text: &Text, k: &Authenticated<'a>) -> Result<Option<(usize, Authenticated<'a>)>> {
         let Some(&i) = self.of.get(text) else { return Ok(None) };
         let entry = self.windows[i].entry(k)?;

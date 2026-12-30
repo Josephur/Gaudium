@@ -344,7 +344,7 @@ fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
 
 /// Whether a file's video is one that a core takes: no CABAC in any parameter set, no picture that is
 /// too small, and none that is missing or names one that is.
-// TODO(rusty-bends-overhaul): false for every track of which `refuse_cabac` refuses a packet.
+// TODO(proof #1217): false for every track of which `refuse_cabac` refuses a packet.
 pub fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
     let fits = |u: &[u8]| match u.first().map(|b| b & 31) {
         Some(7) => Sps::read(&mut Bits::new(&u[1..], HEADER)).is_ok_and(|(_, s)| s.shape().check("H.264", SMALL, None).is_ok()),
@@ -358,7 +358,7 @@ pub fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
 
 /// Reads the slice headers of a whole file, and refuses it for what [`check`] would refuse later, when
 /// the processor can no longer take the file instead.
-// TODO(rusty-bends-overhaul): a core gets no file of which a slice names a picture that is missing.
+// TODO(proof #1217): a core gets no file of which a slice names a picture that is missing.
 fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
     let (mut sets, mut dpb) = (Sets::new(), Dpb::new());
     let mut started = false;
@@ -381,7 +381,7 @@ fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
 /// Refuses a packet with a picture parameter set for CABAC, whoever would decode it. Damaged CABAC
 /// data can send a core to context memory that nothing has written since the card was reset; the
 /// driver answers that memory error with a reset of the whole card.
-// TODO(rusty-bends-overhaul): no slice of a stream with a CABAC parameter set is given to a core.
+// TODO(proof #1217): no slice of a stream with a CABAC parameter set is given to a core.
 fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
     for u in units(packet) {
         if chooses_cabac(u)? {
@@ -613,7 +613,7 @@ pub(crate) fn rules(s: &Sps, p: &Pps, until: Instant) -> Rules {
 /// Looks at every slice of a picture before a core gets it. The slices must agree on what the core is
 /// told once for the whole picture, and the references that they name must be there. CABAC slices are
 /// also read to their end: see [`h264_reader`].
-// TODO(rusty-bends-overhaul): a core never gets a slice that names a missing reference, or a CABAC
+// TODO(proof #1217): a core never gets a slice that names a missing reference, or a CABAC
 // slice that this did not read to its end.
 fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
     let p = sets.pps[first.pps].as_ref().ok_or("missing PPS")?;
@@ -776,7 +776,7 @@ impl<F: Clone> Dpb<F> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): at most `SLOTS` pictures are held, and each keeps its slot.
+    // TODO(proof #1217): at most `SLOTS` pictures are held, and each keeps its slot.
     fn put(&mut self, r: Ref<F>) {
         if let Some(s) = self.slots.iter_mut().find(|s| s.is_none()) {
             *s = Some(r);
@@ -881,7 +881,7 @@ impl<F: Clone> Dpb<F> {
 
     /// Refuses a slice of which a list is empty or has a place without a picture, or which changes a list
     /// with one that is not there.
-    // TODO(rusty-bends-overhaul): every number that a slice may use names a picture that was sent.
+    // TODO(proof #1217): every number that a slice may use names a picture that was sent.
     fn check_references(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
         let used = [h.start.kind < 2, h.start.kind == 1];
         for (l, (list, _)) in self.named(s, h, order).iter().zip(used).enumerate().filter(|(_, (_, used))| *used) {
@@ -896,7 +896,7 @@ impl<F: Clone> Dpb<F> {
 
     /// Refuses a picture that marks one that is not there, keeps more than the stream may, or has the
     /// place of another one in the order of showing.
-    // TODO(rusty-bends-overhaul): after a picture that passes at most `max_refs` pictures are held.
+    // TODO(proof #1217): after a picture that passes at most `max_refs` pictures are held.
     fn check_marking(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
         if h.idr {
             return Ok(());

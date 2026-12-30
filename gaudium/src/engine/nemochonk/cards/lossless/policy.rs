@@ -8,7 +8,7 @@ pub(crate) struct Selection {
     pub speed: bool,
 }
 
-// TODO(rusty-bends-overhaul): charge all tiles, joins and escape pairs before accepting a strict positive saving. Never change K or a single BF16 word.
+// TODO(proof #1217): charge all tiles, joins and escape pairs before accepting a strict positive saving. Never change K or a single BF16 word.
 pub(super) fn profitable(n: u32, k: u32, reserved: u64, traffic: u64) -> Result<bool, String> {
     let tiles = u128::from(n.div_ceil(width(n, k)?));
     let words = u128::from(n) * u128::from(k);

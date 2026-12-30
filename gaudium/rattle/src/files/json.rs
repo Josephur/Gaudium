@@ -151,7 +151,7 @@ pub fn read<T>(input: Text, read: impl FnOnce(&mut Tape) -> T) -> Result<T, (usi
 
 impl Tape<'_> {
     /// Has the next nodes written. `false`: there are none, or the text is wrong from there on.
-    // TODO(rusty-bends-overhaul): no more nodes and bytes of text are read than the library counted and had room for.
+    // TODO(proof #1217): no more nodes and bytes of text are read than the library counted and had room for.
     #[inline(always)]
     fn part(&mut self) -> bool {
         if self.rest.done != 0 || self.wrong.is_some() {

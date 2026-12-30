@@ -348,7 +348,7 @@ fn works(w: &mut Words) -> Option<Vec<Work>> {
 ///
 /// A wrong edge of `control` goes first: the planner refuses the whole list before it plans, and
 /// names the first of them, however many predecessors there would be.
-// TODO(rusty-bends-overhaul): no call of `predecessors` makes more than EDGES + FRESH predecessors
+// TODO(proof #1217): no call of `predecessors` makes more than EDGES + FRESH predecessors
 // beside the control edges.
 fn listed(w: &mut Words, ops: &[Access], control: &[(usize, usize)]) -> Option<Result<Vec<Vec<usize>>, String>> {
     for &(before, behind) in control {

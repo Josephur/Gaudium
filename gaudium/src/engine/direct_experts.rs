@@ -41,7 +41,7 @@ impl SlotShape {
     pub(crate) const TALL: Self = Self { rows: 64, per_list: 64 };
 
     /// A shape the grouping programs and the list descriptors serve.
-    // TODO(rusty-bends-overhaul): rows is a power of two of at most 64 (the SDK takes up to 128), so firmware
+    // TODO(proof #1217): rows is a power of two of at most 64 (the SDK takes up to 128), so firmware
     // never clips a slot below what the grouping program put in it, and a list has the 64 words
     // that one descriptor list of both expert products reads.
     pub(crate) const fn new(rows: u64, per_list: u64) -> Option<Self> {
@@ -89,7 +89,7 @@ pub(crate) struct Pass {
 impl Pass {
     /// The fewest and the most slots the first `rows` rows of the pass open. The first slot of each expert
     /// in use costs one route, each further one a full slot of them.
-    // TODO(rusty-bends-overhaul): N routes to at least `routes` experts, in slots of c rows, fill between
+    // TODO(proof #1217): N routes to at least `routes` experts, in slots of c rows, fill between
     // max(routes, ceil(N / c)) and D + floor((N - D) / c) slots. That never falls as D grows, so over all
     // route tables its maximum is at D = min(experts, N).
     const fn bounds(self, rows: u64) -> [u64; 2] {
@@ -129,7 +129,7 @@ impl Pass {
 
     /// [`Self::ran`] where the first number of `trimmed` is how many of the passes route only as many
     /// rows as the second says ([`group::t64_route_trim`]); the others route their padding too.
-    // TODO(rusty-bends-overhaul): the bounds of a step are the sums of those of its passes, and a pass
+    // TODO(proof #1217): the bounds of a step are the sums of those of its passes, and a pass
     // counts as trimmed exactly when its grouping program leaves the padding out.
     pub(crate) fn ran_padded(self, passes: u64, trimmed: (u64, usize), patched: u64, skipped: u64) -> bool {
         let (trimmed, [few, many]) = match trimmed {
@@ -157,7 +157,7 @@ impl Pass {
     }
 
     /// The tensors the pass keeps for itself and the bytes of each, for BF16 or FP8 banks.
-    // TODO(rusty-bends-overhaul): these are all the tensors the programs of the pass bind beside
+    // TODO(proof #1217): these are all the tensors the programs of the pass bind beside
     // those of [`Layer`], each with exactly the bytes they bind.
     pub(crate) fn parts(self, fp8: bool) -> Vec<(Part, u64)> {
         // (one list up to eight rows, of slots as high as the step has rows)
@@ -214,7 +214,7 @@ impl Pass {
     /// The places of the two products of list `n` among all products of the pass as it issues them:
     /// the first of a list goes before the second of the list before it, so that the matrix engines
     /// work while the vector cores run that list's activation.
-    // TODO(rusty-bends-overhaul): over all lists these are 0..2 * lists, each once.
+    // TODO(proof #1217): over all lists these are 0..2 * lists, each once.
     pub(crate) const fn products(self, n: u64) -> [u64; 2] {
         [(2 * n).saturating_sub(1), if n + 1 < self.lists() { 2 * n + 2 } else { 2 * n + 1 }]
     }
@@ -223,7 +223,7 @@ impl Pass {
 /// The steps of a pass that each of them follows, by their places in its `labels`
 /// ([`Pass::labels`]); the first follows what is before the pass. `None` for a pass of up to four
 /// rows, whose steps run one after another.
-// TODO(rusty-bends-overhaul): a step follows every step whose result it reads, and a product the
+// TODO(proof #1217): a step follows every step whose result it reads, and a product the
 // publication of its words; the last step follows all others.
 pub(crate) fn waits(labels: &[&str]) -> Option<Vec<Vec<usize>>> {
     if *labels.get(2)? == "0_copy" {
@@ -290,7 +290,7 @@ impl Buffers {
 
     /// Cuts the parts from one span of [`Pass::scratch`] bytes, which a step may use again once the
     /// pass is over.
-    // TODO(rusty-bends-overhaul): the parts are disjoint, inside `scratch` and start at cache lines.
+    // TODO(proof #1217): the parts are disjoint, inside `scratch` and start at cache lines.
     // (for the models whose graphs hold the pass as one node; Qwen4's name every tensor of it)
     pub(crate) fn cut(pass: Pass, fp8: bool, scratch: Span) -> Result<Self> {
         if !scratch.address().is_multiple_of(CACHE_LINE) {
@@ -347,7 +347,7 @@ pub(crate) const ROW_LINE: u32 = 32;
 /// turn, so no live row's experts get a second slot before all have more rows.
 ///
 /// Zero keeps the row's own routes, as in the lines of a step that knows nothing of this.
-// TODO(rusty-bends-overhaul): a live row keeps its own routes, and a dead one takes those of a live
+// TODO(proof #1217): a live row keeps its own routes, and a dead one takes those of a live
 // row while there is one.
 pub(crate) fn routes_from(live: &[bool]) -> Vec<u32> {
     let rows: Vec<u32> = (1..).zip(live).filter(|(_, live)| **live).map(|(row, _)| row).collect();
@@ -424,7 +424,7 @@ pub(crate) fn published(file: &str, width: rows::Rows) -> Result<Option<U32Slice
 }
 
 /// The steps of a pass whose first descriptor takes the route word at byte `offset` of `storage`.
-// TODO(rusty-bends-overhaul): the steps issue exactly `route_words` descriptors, whose words are
+// TODO(proof #1217): the steps issue exactly `route_words` descriptors, whose words are
 // the ones the pass publishes from `offset` on.
 pub(crate) fn lower(pass: Pass, layer: &Layer, storage: Span, offset: u64) -> Result<Vec<Step>> {
     let line_bytes = layer.lines.map_or(0, |l| l.bytes());

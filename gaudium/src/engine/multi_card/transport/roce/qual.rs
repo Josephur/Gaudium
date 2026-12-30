@@ -511,7 +511,7 @@ fn run_transport_smoke(
 /// Executes the full Flash-422B RoCEv2 qualification matrix on an already-opened [`LiveScaleUpHub`]
 /// (live hardware OR deterministic offline `ExchangeGraph::replay`), guaranteeing clean drain and
 /// teardown on both success and error (`AGENTS.md §6.6`).
-// TODO(rusty-bends-overhaul): every border case fits within the 24-slot resident directory without
+// TODO(proof #1217): every border case fits within the 24-slot resident directory without
 // eviction, validates 0 bit diffs against freshly seeded spans, and drains/closes the hub on exit.
 pub fn run_qual_on_hub(
     hub: std::sync::Arc<LiveScaleUpHub>,

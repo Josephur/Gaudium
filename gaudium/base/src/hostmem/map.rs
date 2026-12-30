@@ -33,7 +33,7 @@ impl AnonMap {
     /// Bytes a mapping for `bytes` takes: `bytes` rounded up to whole huge pages (the verified
     /// `align_up`), at least one.
     pub fn mapped_len(bytes: u64) -> u64 {
-        crate::verified::align_up(bytes.max(1), HUGE_PAGE)
+        crate::decisions::align_up(bytes.max(1), HUGE_PAGE)
     }
 
     /// Maps room for `bytes` (see [`Self::mapped_len`]), taken out of `leave`. The pages are

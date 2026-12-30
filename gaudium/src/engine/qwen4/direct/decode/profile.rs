@@ -22,7 +22,7 @@ fn includes(w: &ProfileWindow, step: u64) -> bool {
     (w.first..=w.last).contains(&step)
 }
 
-// TODO(rusty-bends-overhaul): Reserve one of 128 credits. Only the separate
+// TODO(proof #1217): Reserve one of 128 credits. Only the separate
 // cursor reset can contribute an increment beyond the immutable program.
 fn valid_credits(submissions: u32, peak: u32, expected: u32, seen: u32) -> bool {
     (1..=expected).contains(&submissions)
