@@ -1329,10 +1329,8 @@ fn lc2(
     kernels_dir: &std::path::Path,
     s: &Scratch,
 ) -> Result<(), Error> {
-    use g2cf_exec::{
-        kernel::Kernel as Elf,
-        tpc::{Cache, Element::{Bf16, F32, I32}, KernelSpec, Operand::{Input, Output}, Tensor},
-    };
+    use crate::engine::direct_abi::admit_object;
+    use g2cf_exec::tpc::{Cache, Element::{Bf16, F32, I32}, KernelSpec, Operand::{Input, Output}, Tensor};
     let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
     let sram0 = s.sram_slots.first().copied();
     let sram1 = s.sram_slots.get(1).copied();
@@ -1447,26 +1445,24 @@ fn lc2(
         .map_err(|e| format!("read attn_softmax16i_gaudi2.o: {e}"))?;
     let comb_bytes = std::fs::read(kernels_dir.join("attn128_combinex_gaudi2.o"))
         .map_err(|e| format!("read attn128_combinex_gaudi2.o: {e}"))?;
-    let auth_s16i = KernelSpec {
+    let spec_s16i = KernelSpec {
         text_sha384: crate::engine::direct_abi::pin(
             "1c344e13f4e2924fe1fe7696501d83c1dea2d2f3a1d0b1fb7e596803de20cf7d75eb38f9c841bd1482a0d06d25f7dcfa",
         ),
         operands: &[Input(Bf16), Input(I32), Output(Bf16), Output(F32)],
         scalar_words: 4,
         validate: |_, _, _| Ok(()),
-    }
-    .authenticate(Elf::elf(&s16i_bytes, ".text")?)
-    .map_err(|e| format!("auth attn_softmax16i: {e}"))?;
-    let auth_comb = KernelSpec {
+    };
+    let auth_s16i = admit_object("attn_softmax16i_gaudi2.o", spec_s16i, &s16i_bytes, None)?;
+    let spec_comb = KernelSpec {
         text_sha384: crate::engine::direct_abi::pin(
             "2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5",
         ),
         operands: &[Input(F32), Input(F32), Output(F32)],
         scalar_words: 1,
         validate: |_, _, _| Ok(()),
-    }
-    .authenticate(Elf::elf(&comb_bytes, ".text")?)
-    .map_err(|e| format!("auth attn128_combinex: {e}"))?;
+    };
+    let auth_comb = admit_object("attn128_combinex_gaudi2.o", spec_comb, &comb_bytes, None)?;
     let h_s16i = session.stage_kernel(&auth_s16i).map_err(|e| format!("stage s16i: {e}"))?;
     let h_comb = session.stage_kernel(&auth_comb).map_err(|e| format!("stage comb: {e}"))?;
 

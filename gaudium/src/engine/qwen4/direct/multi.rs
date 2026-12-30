@@ -10,6 +10,7 @@ use super::{
     weights::packed,
     Program,
 };
+use crate::engine::direct_abi;
 use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::direct_gdn;
@@ -393,9 +394,7 @@ impl Library {
         let mut out = BTreeMap::new();
         for (&name, Image(p, bytes)) in &self.0 {
             let k = if let Some(words) = direct_experts::published(name, width)? {
-                p.spec
-                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, words)
-                    .map_err(|e| format!("route publisher {name}: {e}"))?
+                direct_abi::admit_object(name, p.spec, bytes, Some(words))?
             } else if let Some(lanes) = super::fp8::cast_lanes(name) {
                 let k = crate::engine::direct_fp8::cast_plan(lanes)
                     .authenticate(Kernel::binary(bytes)?)
