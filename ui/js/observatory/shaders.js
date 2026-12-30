@@ -1,3 +1,5 @@
+// The observatory's WebGL shaders.
+//
 // Premultiplied glass and additive light. Pixel distances use derivatives
 // so the rims stay fine at fractional zoom and during dynamic resolution.
 const prologue = `#version 300 es

@@ -1,3 +1,5 @@
+//! `--probe-park-copy`: checks the network DMA copies on the card before any model uses them.
+
 use crate::synapse::comm_layer;
 
 /// `gaudium --probe-park-copy [GiB]`: validates this transport on the card before any model

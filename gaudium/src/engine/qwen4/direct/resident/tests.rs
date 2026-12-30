@@ -1,3 +1,5 @@
+//! Tests of the resident programs of a one-token step.
+
 use super::*;
 use crate::engine::qwen4::tests::spec_35b;
 use g2cf_exec::arena::Arena;

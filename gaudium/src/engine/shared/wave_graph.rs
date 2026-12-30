@@ -1,4 +1,4 @@
-//! Graph sections of the Synapse (Wave) recipes that more than one family appends.
+//! Dense products in the step graphs of more than one family.
 
 use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
 

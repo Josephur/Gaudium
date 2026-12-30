@@ -1,3 +1,5 @@
+//! Drafting on the served load: the drafter's programs and what each lane's drafter has still to read.
+
 use super::super::super::draft::{
     store::{self, Checkpoint, Options},
     DraftPlan, Layout, Seat,

@@ -1,3 +1,4 @@
+// Asks the processor which wide instructions it has.
 // Linux x86-64 System V ABI. Raw processor registers for `vision::cpu`, which judges them.
 .text
 

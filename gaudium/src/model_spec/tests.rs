@@ -1,3 +1,5 @@
+//! Tests of the checkpoint configurations of every family.
+
 use super::*;
 
 /// NemoChonk's `params.json` has one reader, whichever language asks: both root keys name it, however they are written.

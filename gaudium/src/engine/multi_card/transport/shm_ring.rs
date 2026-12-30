@@ -1,3 +1,5 @@
+//! The ring in shared memory that carries spans from one card's process to the next.
+
 mod async_ops;
 
 use super::{

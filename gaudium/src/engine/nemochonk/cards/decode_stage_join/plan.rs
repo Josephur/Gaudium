@@ -1,3 +1,5 @@
+//! Plans the writing program of a whole stage.
+
 use super::exact::ExactJoin;
 use super::helpers::estimate_block_cost;
 use super::layout::{

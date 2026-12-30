@@ -1,3 +1,4 @@
+// The inner loops of the image resize (AVX2).
 // Linux x86-64 System V ABI. The AVX2 passes of `vision::resize` for a native OpenRattle build:
 // the sums, rounding and clamping of the intrinsics in resize.rs, instruction for instruction.
 // The caller has checked AVX2 and every bound. Only caller-saved registers are used.

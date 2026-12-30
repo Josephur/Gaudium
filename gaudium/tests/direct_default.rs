@@ -1,3 +1,5 @@
+//! Tests that every start command selects the Direct engine and refuses what it cannot run.
+//!
 //! Resolve real modes from a tiny, valid config. There are no weights,
 //! authenticated deployments or device handles in these tests.
 use gaudium::server::{complete_direct_selection, ModelSpecEntry};

@@ -1,3 +1,5 @@
+//! Issue orders for writing steps with compressed weights.
+//!
 //! Issue ready matrix feeders first, breaking ties by the size of the product.
 //! Edges, including every SRAM write-after-read wait, must already be explicit.
 use crate::engine::direct_schedule::reissue;

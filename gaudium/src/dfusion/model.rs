@@ -1,3 +1,5 @@
+//! The kinds of DFusion models and their sizes.
+//!
 //! All backends learn the same residual score over a short candidate list.
 //! For cold start a bounded sparse conditional model supplies that list itself.
 //! Only the target engine decides which proposed tokens are committed.

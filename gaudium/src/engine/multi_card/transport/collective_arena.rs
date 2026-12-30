@@ -1,3 +1,5 @@
+//! The shared memory of an exchange between several cards at once, and the tags of its steps.
+
 #[cfg(target_os = "linux")]
 use super::shm_ring::{linux_ftruncate, linux_memfd_create, linux_mmap, linux_munmap};
 use super::shm_ring::{payload_checksum, CacheLine, MappingKind};

@@ -1,3 +1,5 @@
+//! SRAM banks that experts of different sizes share.
+//!
 //! The graph checker requires each new write to cover all previous views.
 //! Reserve a fixed capacity per bank. Each expert occupies a pitched slot.
 //! The launch grid writes only its K live rows and the GEMM sees only those rows.

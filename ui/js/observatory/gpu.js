@@ -1,3 +1,4 @@
+// Draws the observatory with WebGL.
 import * as shader from './shaders.js';
 import { at, buses } from './geometry.js';
 import { bf16, cellBytes, clamp, expertCount, topCells } from './trace.js';
