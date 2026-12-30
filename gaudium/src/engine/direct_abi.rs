@@ -49,8 +49,9 @@ pub(crate) const fn pin(hex: &str) -> [u8; 48] {
 /// Checks the text of the kernel object `file` against `spec`, with the slot words it writes if it
 /// publishes routes. Every kernel read from the `--kernels` directory is admitted here.
 ///
-/// The SDK alone decides. It answers a text of another digest with the same error as an impossible
-/// job, so only after such a refusal the digest is taken again to say which of the two it was.
+/// The SDK alone decides. It answers a text of another digest with the same error as a contract it
+/// cannot launch, and looks at the slot words before the digest. So after such a refusal the digest is
+/// taken again, and a mismatch is told beside the SDK's reason, never in its place: both can be wrong.
 pub(crate) fn admit<'a>(
     file: &str,
     spec: KernelSpec<'a>,
@@ -70,10 +71,11 @@ pub(crate) fn admit<'a>(
         let hex = |digest: [u8; 48]| digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
         format!(
             "authenticate {file}: the .text of this kernel object does not match the pin compiled into this \
-             engine (.text SHA-384 {}, pinned {}). The engine and its kernels must come from the same source: \
+             engine (.text SHA-384 {}, pinned {}). The SDK refused it with: {e}. The engine and its kernels must come from the same source: \
              run `make -C kernels` with the supported Gaudi SDK in the source tree of this engine and pass its \
              output as --kernels. For a changed kernel, first update its pin in that source, then build both \
-             the engine and the kernels again",
+             the engine and the kernels again. If the SDK still refuses a kernel that matches its pin, the \
+             launch contract in the engine is wrong as well, and no rebuild of the kernels helps",
             hex(found),
             hex(pinned),
         )
@@ -836,7 +838,7 @@ pub(crate) mod fixtures {
 
     /// Whether `why` names `file` as a kernel whose text is not the pinned one.
     pub(crate) fn is_pin_mismatch(why: &str, file: &str) -> bool {
-        why.starts_with(&format!("authenticate {file}: ")) && why.contains("does not match the pin compiled into this engine")
+        why.starts_with(&format!("authenticate {file}: the .text of this kernel object does not match the pin compiled into this engine"))
     }
 }
 
@@ -868,8 +870,21 @@ mod tests {
             for part in ["make -C kernels", "--kernels", "update its pin"] {
                 assert!(why.contains(part), "{part}: {why}");
             }
-            assert!(!why.contains(&PacketError::Job.to_string()), "{why}");
+            assert!(why.contains(&format!("The SDK refused it with: {}.", PacketError::Job)), "{why}");
+            assert!(why.contains("launch contract in the engine is wrong as well"), "{why}");
         }
+    }
+
+    #[test]
+    fn a_wrong_text_does_not_hide_a_wrong_contract() {
+        // The SDK refuses these slot words before it looks at the digest. Both faults are told.
+        let bad = contract(&TEXT, &[Output(F32)]);
+        let why = admit_object("some_kernel.o", bad, &object_of(&[1; 32]), Some(WORDS)).err().unwrap();
+        assert!(is_pin_mismatch(&why, "some_kernel.o"), "{why}");
+        assert!(why.contains(&PacketError::Job.to_string()), "{why}");
+        // The right text alone does not help, and the refusal that is left speaks of no pin.
+        let why = admit_object("some_kernel.o", bad, &object_of(&TEXT), Some(WORDS)).err().unwrap();
+        assert_eq!(why, format!("authenticate some_kernel.o: {}", PacketError::Job));
     }
 
     #[test]

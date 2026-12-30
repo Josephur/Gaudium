@@ -416,17 +416,19 @@ mod tests {
 
     #[test]
     fn a_kernel_of_another_build_is_named_with_its_pin() {
+        const PLAN: &str = super::super::point::PLAN;
         let object = object_of(&[0; 32]);
-        for (name, spec) in [("one.o", SWIGLU), (super::super::point::PLAN, SWIGLU)] {
-            let why = checked(&object, name, spec).err().unwrap();
-            // The contract of a route publisher is refused first, but its text is another one too.
-            assert!(is_pin_mismatch(&why, name), "{why}");
-        }
         let mut own = SWIGLU;
         own.text_sha384 = g2cf_proto::crypto::sha384(&[0; 32]);
+        let why = checked(&object, "one.o", SWIGLU).err().unwrap();
+        assert!(is_pin_mismatch(&why, "one.o"), "{why}");
         assert!(checked(&object, "one.o", own).is_ok());
-        let why = checked(&object, super::super::point::PLAN, own).err().unwrap();
-        assert!(!is_pin_mismatch(&why, super::super::point::PLAN), "{why}");
+        // SWIGLU publishes no routes, so as the publisher its contract is wrong beside its text.
+        let why = checked(&object, PLAN, SWIGLU).err().unwrap();
+        assert!(is_pin_mismatch(&why, PLAN) && why.contains(&PacketError::Job.to_string()), "{why}");
+        // With the right pin the wrong contract is still refused, and only that is told.
+        let why = checked(&object, PLAN, own).err().unwrap();
+        assert_eq!(why, format!("authenticate {PLAN}: {}", PacketError::Job));
     }
 
     #[test]
