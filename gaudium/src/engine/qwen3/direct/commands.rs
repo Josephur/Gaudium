@@ -183,10 +183,10 @@ const TAIL_PAGES: usize = LAYERS * (3 + 5 + 8) + 3;
 const STAGED_PAGES: usize = 12;
 /// Command pages of a load over FP8 K/V with BF16 weights, without and with 512-row tiles, and
 /// with FP8 weights, without its paged attention and the paired 512-row stages: the full view of
-/// every width, both draft heads and the samplers count 4,451, 6,681 and 6,612, and the rest is
-/// for the reset and the probes.
+/// every width, both draft heads and the samplers counted 4,451, 6,681 and 6,612 before the boxes of
+/// every core in short steps (10 pages more with BF16 weights), and the rest is for the reset and the probes.
 // TODO(proof #1217): the bill of FP8 K/V is never below the pages its load prepares.
-const KV8_PAGES: [usize; 3] = [5400, 7600, 7500];
+const KV8_PAGES: [usize; 3] = [5410, 7610, 7500];
 /// Code windows of the same loads (`every_staged_kernel_has_a_billed_window`).
 const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
 /// Code windows of a DFlash2 drafter past those of the DSpine, 1 to 4 by the form of the load
@@ -428,9 +428,9 @@ impl Profile {
                 kernel_windows: bill.windows + encoder.kernel_windows,
             };
         }
-        // Measured with a drafter: 8,809 pages with FP8 weights and 8,102 with BF16. Images move the
+        // Measured with a drafter: 8,695 pages with FP8 weights and 8,112 with BF16. Images move the
         // embedding gather to a program of its own, and another address can take a page more.
-        let commands = if self.fp8 { 8860 } else { 8150 };
+        let commands = if self.fp8 { 8746 } else { 8160 };
         CommandFootprint {
             command_pages: commands
                 + if self.prefix { PREFIX_PAGES[0] + self.park } else { 0 }
@@ -451,9 +451,9 @@ impl Profile {
         use Group::*;
         // (measured; the first program of a width also holds what all of its views share)
         let pages = if self.fp8 {
-            [1434, 4832, 2199, 2199, 1434, 1434, 1434]
+            [1320, 4832, 2199, 2199, 1320, 1320, 1320]
         } else {
-            [1258, 4644, 1873, 1873, 1258, 1260, 1260]
+            [1268, 4644, 1873, 1873, 1268, 1270, 1270]
         };
         let order = [
             Decode, Prompt, Pairs, Paired2K, Decode1K, Decode2K, Decode3K,
@@ -532,8 +532,8 @@ impl Profile {
         match (self.fp8, self.images) {
             (true, false) => [1426, 3906, 2480, 1444, 1452, 1452, 1548],
             (true, true) => [1412, 3904, 2480, 1430, 1440, 1440, 1548],
-            (false, false) => [1258, 4288, 3952, 1286, 1288, 0, 2498],
-            (false, true) => [1256, 4288, 3952, 1284, 1286, 0, 2498],
+            (false, false) => [1268, 4288, 3952, 1296, 1298, 0, 2498],
+            (false, true) => [1266, 4288, 3952, 1294, 1296, 0, 2498],
         }
     }
 
@@ -561,9 +561,10 @@ impl Profile {
             (true, true) => (15314, 34),
             // BF16 windows include the row-parallel prompt prep, the paired page fold and the
             // sum of the reply's heads, which FP8 counts in its 10 below, and the convolution of the
-            // whole steps, which has a build of its own.
-            (false, false) => (16409, 35),
-            (false, true) => (16415, 35),
+            // whole steps, which has a build of its own. 10 of these pages, and of each decode view above, are
+            // for the boxes of every core in short steps, as measured at one page of positions.
+            (false, false) => (16419, 35),
+            (false, true) => (16425, 35),
         };
         if self.tall && !self.fp8 {
             commands += BF16_TILE.0;
@@ -954,12 +955,12 @@ mod tests {
             // The FP8 prompt programs of paired 512-row tiles leave room in
             // the 128 MiB arena for some of the short-context views only.
             let (pages, mask) = match (p.fp8, p.prefix, p.images) {
-                (false, prefix, _) if p.tall => (30529 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x1f),
+                (false, prefix, _) if p.tall => (30569 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x1f),
                 (true, false, false) => (31884, 0x43),
                 (true, true, false) => (31888, 0x0b),
                 (true, false, true) => (31872, 0x43),
                 (true, true, true) => (31862, 0x0b),
-                (false, prefix, _) => (31087 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x5f),
+                (false, prefix, _) => (31127 - if prefix { 0 } else { PREFIX_PAGES[1] }, 0x5f),
             };
             let last = all.last().unwrap();
             assert_eq!((last.plan.footprint().command_pages, last.coverage.mask()), (pages, mask), "{p:?}");
@@ -1005,8 +1006,8 @@ mod tests {
     #[test]
     fn full_inventory_matches_the_measured_command_pages() -> Result<()> {
         for p in profiles() {
-            // What the card took with a drafter and every set, without the 104 of the prefix copies.
-            let taken = if p.fp8 { 23879 - 104 } else { 21632 - 104 };
+            // What a load with a drafter and every set is billed, summed over its groups, without the 104 of the prefix copies.
+            let taken = if p.fp8 { 23309 - 104 } else { 21682 - 104 };
             let max = p.choices()?.pop().unwrap().plan.footprint();
             let billed = max.command_pages - if p.prefix { PREFIX_PAGES[0] } else { 0 };
             assert!((taken..taken + 64).contains(&billed), "{p:?}: {billed} for {taken}");

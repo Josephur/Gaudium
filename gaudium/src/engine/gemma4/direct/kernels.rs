@@ -228,7 +228,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "direct_chscale_gaudi2.o",
-        pin: pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db"),
+        pin: pin("6df7a0fa3f98c4385a6362e36b6ad82c9601c293a6ae22ff65f0cf3ca2513e1f4f076918f841ebf9dcbba4acdae43303"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 1,
         validate: chscale,

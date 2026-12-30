@@ -7,10 +7,14 @@ use g2cf_exec::{
     packets::PacketError,
     tpc::{IndexSpace, KernelSpec, Operand, Tensor, ValidateArgs},
 };
-use crate::engine::{direct_abi::{Sig, HALVES, ONE}, direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8, GDN_ONE_SILU, GDN_ONE_SILU_SIDES}, qwen3::direct::Result};
+use crate::engine::{direct_abi::{Sig, HALVES, ONE}, direct_gdn::graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SCALED, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8, GDN_ONE_SIDES_FP8_SCALED, GDN_ONE_SILU, GDN_ONE_SILU_SIDES}, qwen3::direct::Result};
 use std::{collections::BTreeMap, sync::RwLock};
 
-pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("89158c53068d0e64c3b2ec2f065f568f09faa6d62fcea7f0bf18e2b9ac598de4252d9a2fca4b0a9795617b3a8d11c31d");
+const ADD_NORM_FP8C_PIN: [u8; 48] = pin("5c4cb0a43b1d69ed62d35f6e0c9fb8b77a3fbc9e7a025525f0cbe7d98a94929c04091c44ba40c047a3d01906cb5cb666");
+const GDN_PREPGSC_PIN: [u8; 48] = pin("8af3a6b86a1965a6839aa90a6ca441d2bc24421b3dc1083b65ba5d3a68bd3a6fb4b994b7687a3187adcf6dbf3d6b0710");
+const GDN_POSTD_FP8C_PIN: [u8; 48] = pin("e1d8587e86adb32fd599b3421e98d4eff9c56265b6ade952ec935d8718783c352aa28146aeebbfa18cba85cecc9ae508");
+const ADD_NORM_FP8YC_PIN: [u8; 48] = pin("0b1c916534593ea14c85555ef29239d63fa0fa37edfd4d5d2af8832d3a590bd4807106eac41474509cbbf4b1618c9dc1");
+pub(in super::super) const ADD_NORMP_PIN: [u8; 48] = pin("ef84f394be111a64ade61bc66f9936dacf6e7897037290e63e546a3d35e8b7c760c8c85ae79f32c4ab1378ff6b7a9e6d");
 pub(in super::super) const ATTN128_COMBINEX_PIN: [u8; 48] = pin("2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5");
 // the same fold two rows at a time (-DROW_PAIR)
 const ATTN128_COMBINE_PAIR_PIN: [u8; 48] = pin("b6855ab02ae7b7d164b44b58cbb39f7baacc91bd7810725cc81c89f589308876fdd0c07bad31af9b74d1b4efcfebe089");
@@ -43,7 +47,7 @@ const GDN_BUILDS: [[(&str, [u8; 48]); 5]; 2] = [
     [
         ("gdn_prepg_gaudi2.o", pin("4ac1fff6421a5b11056512d072f37fe963a45ed2ec61ee0bdbd2ddde97be1d841c586961774773a9fb6608367269975a")),
         ("direct_prompt_prepa_gaudi2.o", pin("22b642824d491a7a08c03ee5b0dd2899e589ea829d831108db7a6ea06fdbb9c29e95d4168fa02b618bf671f8befac2f9")),
-        ("gdn_grid_gaudi2.o", pin("8b4407ff93374a534e2d474f78454f5e85845545ee2bef08735a9947e95894dbf9ffa5794f8469e0c44cacb9476f5513")),
+        ("gdn_grid_gaudi2.o", pin("34f627163d59ef424712bf5b3183e7ea01a935ec78a776c2df758c8160f7a8d5a3788ee6bb86940398a531e5e8d6ae2a")),
         ("gdn_grid_tile_gaudi2.o", pin("db7132192b71a06cc5cad6e0f4697225446889755f4c499f5e8ce16709f56438ac00061ab78e8434fff74d7b25733ed7")),
         ("gdn_unitj_gaudi2.o", pin("1eb96783c888ef815cf9cbc7194d43e264b3f2d487e3a7481d295073332916d77b92c0d18079166ac0cd5feaf16be5ed")),
     ],
@@ -53,7 +57,7 @@ const GDN_BUILDS: [[(&str, [u8; 48]); 5]; 2] = [
 /// two and for three value heads.
 const GDN_SIDES: [(&str, [u8; 48]); 2] = [
     ("gdn_prepgs_k16r2_gaudi2.o", pin("02b2635976f0b9f045dfd3321101dadd4a2a41495f03718c4b526f6a54969559c92752942a34f94595f0bf031cd81399")),
-    ("gdn_prepgs_gaudi2.o", pin("e6c2d07bdf66083fbdacd589ccda2635f93b303c7508a35d32a64ebae4e59608e7bcc16a64e613c5323157eef54e0958")),
+    ("gdn_prepgs_gaudi2.o", pin("a4460b58dcadce76b619a9b7c06ed6ccd57781a26fea2dbbad6712c38124f3bf807435e575609ed6c4bb5cd464b680ba")),
 ];
 
 /// The builds for `values` value heads.
@@ -136,6 +140,16 @@ fn line(n: u32) -> Option<IndexSpace> {
     (n > 0).then(|| space([n, 1, 1, 1, 1], [n.div_ceil(24), 1, 1, 1, 1]))
 }
 
+/// The same for a kernel that does nothing at a point past its data: in a step of fewer rows than cores every core gets a
+/// box. A core without one starts the next kernel late, by up to 12 us (measured, #1460).
+// TODO(proof #1217): the first `n` points are those of `line`, and the kernel leaves the others alone.
+fn every_core(n: u32, rows: u32) -> Option<IndexSpace> {
+    if rows >= 24 {
+        return line(n);
+    }
+    (n > 0).then(|| space([24 * n.div_ceil(24), 1, 1, 1, 1], [n.div_ceil(24), 1, 1, 1, 1]))
+}
+
 /// `rows` rows of `heads` heads: a box is a block of rows of every head, or of one row and as few
 /// heads as the TPCs allow where there are fewer rows than TPCs.
 fn grid(rows: u32, heads: u32) -> Option<IndexSpace> {
@@ -215,7 +229,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             shape("direct_silu_gaudi2.o", DIRECT_SILU_PIN, ops![B, OB], &[], line(n / 128))
         }
         ("scale", [], [&[n, t], &[w], &[a, b]]) if whole(n) && w == n && [a, b] == [n, t] => {
-            shape("direct_chscale_gaudi2.o", DIRECT_CHSCALE_PIN, ops![B, B, OB], &[t], line(n / 128))
+            shape("direct_chscale_gaudi2.o", DIRECT_CHSCALE_PIN, ops![B, B, OB], &[t], every_core(n / 128, t))
         }
         ("gather_fwd_bf16", [1], [&[h, v], &[t], &[a, b]]) if whole(h) && v > 0 && [a, b] == [h, t] => {
             shape("direct_df_embed_gaudi2.o", DIRECT_DF_EMBED_PIN, ops![B, I, OB], &[], line(t))
@@ -229,7 +243,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         // the sum, and its norm by one plus the weight, or by the weight itself (a second parameter)
         ("gaudium_fused_add_norm", [t] | [t, 1], [&[h, a], x, &[w], y, z]) if whole(h) && a == *t && w == h && [x, y, z].iter().all(|d| **d == [h, *t]) => {
             let (file, text) = if params.len() == 1 { ("add_norm_gaudi2.o", ADD_NORM_PIN) } else { ("add_normp_gaudi2.o", ADD_NORMP_PIN) };
-            shape(file, text, ops![B, B, B, OB, OB], &[*t], line(*t))
+            shape(file, text, ops![B, B, B, OB, OB], &[*t], every_core(*t, *t))
         }
         // the same sum and norm with the norm in FP8, and in BF16 too where a drafter reads it
         ("gaudium_fused_add_norm_fp8", [t], [&[h, a], x, &[w], &[1], y, z @ ..])
@@ -237,9 +251,9 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
                 && [*x, *y].iter().chain(z).all(|d| **d == [h, *t]) =>
         {
             if z.len() == 1 {
-                shape("add_norm_fp8_gaudi2.o", ADD_NORM_FP8_PIN, ops![B, B, B, F, OB, O8], &[*t], line(*t))
+                shape("add_norm_fp8_gaudi2.o", ADD_NORM_FP8_PIN, ops![B, B, B, F, OB, O8], &[*t], every_core(*t, *t))
             } else {
-                shape("add_norm_fp8y_gaudi2.o", ADD_NORM_FP8Y_PIN, ops![B, B, B, F, OB, OB, O8], &[*t], line(*t))
+                shape("add_norm_fp8y_gaudi2.o", ADD_NORM_FP8Y_PIN, ops![B, B, B, F, OB, OB, O8], &[*t], every_core(*t, *t))
             }
         }
         // per-slot activation steering: y[r, c] = bf16(x[r, c] - dose[slot] * (x[r] . r) * r[c])
@@ -391,7 +405,8 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
                 && [q, k, v].iter().all(|d| **d == [128, hv, t]) && rows.is_multiple_of(2) && t <= rows / 2 =>
         {
             let (file, text) = match hv { 32 => GDN_SIDES[0], 48 => GDN_SIDES[1], _ => return None };
-            shape(file, text, ops![B, F, I, OF, OF, OF, OF], &[t], Some(space([32 + hv, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
+            // (the build of 48 value heads leaves the points past its blocks alone)
+            shape(file, text, ops![B, F, I, OF, OF, OF, OF], &[t], Some(space([if hv == 48 { 96 } else { 32 + hv }, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
         }
         // the same of a tile of whole chunks: q and k by row for the norm below, v by chunk
         ("gaudium_gdn_prep", [0], [&[_, t], &[_, 4], &[c, 3, 1], &[_], &[slot], y, &[128, 64, hv, n], last, none])
@@ -417,7 +432,8 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
                 && **states == [128, 128, hv, 2] && **keys == [64, 256, 16, 2] && **pending == [64, 192, hv, 2] =>
         {
             let (file, text) = gdn_builds(hv)?[if t > 16 { 3 } else { 2 }];
-            shape(file, text, ops![F, F, F, F, F, I, I, OF, OF, OF, OF], &[t], line(16))
+            // (the build of 48 value heads for up to 16 rows leaves the points past its key heads alone)
+            shape(file, text, ops![F, F, F, F, F, I, I, OF, OF, OF, OF], &[t], if hv == 48 { every_core(16, t) } else { line(16) })
         }
         // the whole layer of one row, whose gate lies behind the rest of its projection
         // TODO(proof #1217): the launch loads no element that it stores, but for the keys, of which it
@@ -448,9 +464,45 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
             };
             shape(file, pin(text), ops, &[], line(hv / 2))
         }
-        // the gates of a few rows, of one lane or of several, on one core
+        // The same in a whole step behind the raw FP8 product of the whole projection. The scale of each of its channels lies behind
+        // the scale of the output.
+        // TODO(proof #1217): the table has an element for every channel of the product.
+        (GDN_ONE_SIDES_FP8_SCALED, [], [&[16384, 1], &[10240, 4], &[1], &[128, 1], &[64], &[64], &[16384, 1], &[128], &[1], &[1], &[16384], &[10240, 3, ring], &[128, 128, 48, 2], &[64, 256, 16, 2], &[64, 192, 48, 2], &[6144, 1]])
+            if ring > 0 && ring.is_multiple_of(2) =>
+        {
+            shape(GDN_ONE_SCALED.0, pin(GDN_ONE_SCALED.1), ops![B, F, I, B, F, F, B, F, I, F, B, OF, OF, OF, OF, O8], &[], line(24))
+        }
+        // a few rows' sum and FP8 norm behind the raw FP8 product, with the product's scale per channel in front of the results
+        // TODO(proof #1217): the table has an element for every channel of the product.
+        ("gaudium_fused_add_norm_fp8_scaled", [t @ 1..=16], [&[h, a], x, &[w], &[1], &[c], y, z @ ..])
+            if a == *t && h > 0 && h <= 6144 && h.is_multiple_of(256) && [w, c] == [h; 2] && matches!(z.len(), 1 | 2)
+                && [*x, *y].iter().chain(z).all(|d| **d == [h, *t]) =>
+        {
+            let every = every_core(*t, *t);
+            if z.len() == 1 {
+                shape("add_norm_fp8c_gaudi2.o", ADD_NORM_FP8C_PIN, ops![B, B, B, F, B, OB, O8], &[*t], every)
+            } else {
+                shape("add_norm_fp8yc_gaudi2.o", ADD_NORM_FP8YC_PIN, ops![B, B, B, F, B, OB, OB, O8], &[*t], every)
+            }
+        }
+        // The convolution of a whole step and the output norm of its recurrence behind the raw FP8 product of the whole projection, with
+        // that product's scale per channel in front of the results.
+        // TODO(proof #1217): the table has an element for every channel of the product.
+        ("gaudium_gdn_prep_sides_scaled", [], [&[16384, t @ 2..=16], &[10240, 4], &[1], &[16384], q @ &[128, 48, _], k, v, &[10240, 3, rows]])
+            if [q, k, v].iter().all(|d| **d == [128, 48, t]) && rows.is_multiple_of(2) && t <= rows / 2 =>
+        {
+            shape("gdn_prepgsc_gaudi2.o", GDN_PREPGSC_PIN, ops![B, F, I, B, OF, OF, OF, OF], &[t], Some(space([96, 1, 1, 1, 1], [4, 1, 1, 1, 1])))
+        }
+        ("gaudium_gdn_post_fp8_scaled", [0], [&[128, 48, t @ 2..=16], &[16384, a], &[128], &[1], &[16384], &[6144, b]]) if [a, b] == [t; 2] => {
+            shape("gdn_postd_fp8c_gaudi2.o", GDN_POSTD_FP8C_PIN, ops![F, B, F, F, B, O8], &[t, 0], line(24))
+        }
+        // the gates of a few rows, of one lane or of several: one row on one core, more with a box for every core
         ("gaudium_gdn_gate", [], [&[128, t], &[64], &[64], &[64, a], &[64, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {
-            shape("gdn_gate_gaudi2.o", GDN_GATE_PIN, ops![B, F, F, OF, OF], &[t], Some(ONE))
+            if t == 1 {
+                return shape("gdn_gate_gaudi2.o", GDN_GATE_PIN, ops![B, F, F, OF, OF], &[t], Some(ONE));
+            }
+            // (a point is one row)
+            shape("gdn_gate_rows_gaudi2.o", GDN_GATE_ROWS_PIN, ops![B, F, F, OF, OF], &[t, 1], every_core(t, t))
         }
         // the output norm and gate of as few for 48 value heads, behind the whole projection
         ("gaudium_gdn_post", [0], [&[128, 48, t], &[16384, a], &[128], &[6144, b]]) if [a, b] == [t; 2] && (1..=32).contains(&t) => {

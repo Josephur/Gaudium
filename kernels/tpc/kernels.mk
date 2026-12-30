@@ -627,12 +627,19 @@ $(KDIR)/add_norm_fp8_gaudi2.o: $(TPC_SRC)/add_norm_fp8_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/add_norm_fp8y_gaudi2.o: $(TPC_SRC)/add_norm_fp8_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DWRITE_Y -x c++ -c $(notdir $<) -o $@
+# The same behind the raw FP8 product, with its scale per channel.
+$(KDIR)/add_norm_fp8c_gaudi2.o: $(TPC_SRC)/add_norm_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DSCALED -x c++ -c $(notdir $<) -o $@
+$(KDIR)/add_norm_fp8yc_gaudi2.o: $(TPC_SRC)/add_norm_fp8_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DWRITE_Y -DSCALED -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_post_f32_fp8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o: $(TPC_SRC)/attn_post_f32_gaudi2.c $(TPC_SRC)/attn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_OUT -DATT_NKV=2 -DATT_GQ=8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_postd_fp8_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -x c++ -c $(notdir $<) -o $@
+$(KDIR)/gdn_postd_fp8c_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DSCALED -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DDECODE -DFP8_OUT -DGDN_HK=16 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o: $(TPC_SRC)/gdn_post_gaudi2.c $(TPC_SRC)/gdn_shape.h | $(KDIR)
@@ -645,9 +652,9 @@ $(KDIR)/hc_comb_normp_fp8_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -DWIDE_ROWS -x c++ -c $(notdir $<) -o $@
 $(KDIR)/hc_comb_norm_fp8_gaudi2.o: $(TPC_SRC)/hc_comb_norm_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFP8_SCALE -x c++ -c $(notdir $<) -o $@
-KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o \
+KERNEL_OBJS += $(KDIR)/add_norm_fp8_gaudi2.o $(KDIR)/add_norm_fp8y_gaudi2.o $(KDIR)/add_norm_fp8c_gaudi2.o $(KDIR)/add_norm_fp8yc_gaudi2.o \
   $(KDIR)/attn_post_f32_fp8_gaudi2.o $(KDIR)/attn_post_f32_fp8_g2q8_gaudi2.o \
-  $(KDIR)/gdn_postd_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
+  $(KDIR)/gdn_postd_fp8_gaudi2.o $(KDIR)/gdn_postd_fp8c_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2_gaudi2.o $(KDIR)/gdn_postd_fp8_k16r2s_gaudi2.o \
   $(KDIR)/moe_act_fp8_gaudi2.o $(KDIR)/hc_combine_fp8_gaudi2.o $(KDIR)/hc_comb_norm_fp8_gaudi2.o
 # ---- DFlash2 16Q/2KV (g2q8) drafter head-geometry builds (Qwen4-35B-A3B-Dflash2)
 $(KDIR)/df_attn_prep_g2q8_gaudi2.o: $(TPC_SRC)/df_attn_prep_gaudi2.c $(TPC_SRC)/draft_rms4.h | $(KDIR)
@@ -966,7 +973,7 @@ KERNEL_OBJS += $(KDIR)/mg_embed_gaudi2.o $(KDIR)/mg_rmsnorm_gaudi2.o $(KDIR)/mg_
 # and prompt tiles (-DTILE), for 48 and 32 value heads.
 GDN_GRID_SRC := $(TPC_SRC)/gdn_grid_gaudi2.c $(TPC_SRC)/gdn_grid.h $(TPC_SRC)/gdn_shape.h
 $(KDIR)/gdn_grid_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
-	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_EVERY_CORE -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_grid_k16r2_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DGDN_REP=2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/gdn_grid_tile_gaudi2.o: $(GDN_GRID_SRC) | $(KDIR)
@@ -1001,7 +1008,8 @@ GDN_CHUNKS_OBJS += $(KDIR)/gdn_prep$(1)_gaudi2.o
 endef
 $(eval $(call GDN_OPERANDS_RULE,g,-DGDN_GRID))
 $(eval $(call GDN_OPERANDS_RULE,g_k16r2,-DGDN_GRID -DGDN_REP=2))
-$(eval $(call GDN_OPERANDS_RULE,gs,-DGDN_GRID -DGDN_SIDES))
+$(eval $(call GDN_OPERANDS_RULE,gs,-DGDN_GRID -DGDN_SIDES -DGDN_EVERY_CORE))
+$(eval $(call GDN_OPERANDS_RULE,gsc,-DGDN_GRID -DGDN_SIDES -DGDN_EVERY_CORE -DSCALED))
 $(eval $(call GDN_OPERANDS_RULE,gs_k16r2,-DGDN_GRID -DGDN_SIDES -DGDN_REP=2))
 $(eval $(call GDN_OPERANDS_RULE,j_k16r2,-DGDN_JOINT -DGDN_REP=2))
 # gdn_one: prep, gate, recurrence and output norm of a step of one row in one launch, for 48 value heads and for 32 with a SiLU or a sigmoid gate (gdn_ones: with both sides of the conv state).
@@ -1016,6 +1024,7 @@ $(eval $(call GDN_ONE_RULE,_k16r2,-DGDN_REP=2))
 $(eval $(call GDN_ONE_RULE,_fp8_k16r2,-DGDN_REP=2 -DFP8_OUT))
 $(eval $(call GDN_ONE_RULE,s,-DGDN_SIDES))
 $(eval $(call GDN_ONE_RULE,s_fp8,-DGDN_SIDES -DFP8_OUT))
+$(eval $(call GDN_ONE_RULE,s_fp8c,-DGDN_SIDES -DFP8_OUT -DSCALED))
 $(eval $(call GDN_ONE_RULE,s_k16r2,-DGDN_SIDES -DGDN_REP=2))
 $(eval $(call GDN_ONE_RULE,s_fp8_k16r2,-DGDN_SIDES -DGDN_REP=2 -DFP8_OUT))
 $(eval $(call GDN_ONE_RULE,_k16r2s,-DGDN_REP=2 -DGATE_SIGMOID))
