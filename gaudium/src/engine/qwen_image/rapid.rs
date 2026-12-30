@@ -45,10 +45,9 @@ pub(super) struct Counts {
 impl Counts {
     // TODO(proof #1217): each joined tile completes both shared products and each requested path actually runs.
     fn verify(self, variant: Variant) -> Result<()> {
-        if self.qkv != self.mlp
-            || (self.qkv > 0) != variant.flow()
-            || (self.patch_rows > 0) != variant.vae()
-        {
+        // BF16 VAE packing is the served path since #679, so every arm,
+        // Control included, must report packed patch rows.
+        if self.qkv != self.mlp || (self.qkv > 0) != variant.flow() || self.patch_rows == 0 {
             return Err("image Rapid execution does not match selected variant".into());
         }
         Ok(())
@@ -238,9 +237,9 @@ pub(super) fn screen(
     let steps = model.validate(request)?;
     let replay = |session: &mut ResidentSession<'_>| {
         eprintln!(
-            "image Rapid precision={} native_fp8={} size={}x{} steps={steps} seed={} references={} resident_load_us={}",
+            "image Rapid precision={} native_fp8={} size={}x{} steps={steps} seed={} references={} resident_load_us={} vae_requested={} (packing is always on since #679)",
             model.precision(), model.native_fp8(), request.width, request.height, request.seed,
-            request.images.len(), load.elapsed().as_micros()
+            request.images.len(), load.elapsed().as_micros(), candidate.vae()
         );
         compare(candidate, |variant| {
             session.screen = Some(Sample::new(variant));
@@ -332,11 +331,13 @@ fn screen_rejects_missing_or_unexpected_work() {
         let mut counts = Counts {
             qkv: variant.flow() as usize,
             mlp: variant.flow() as usize,
-            patch_rows: variant.vae() as usize,
+            patch_rows: 1,
             ..Default::default()
         };
         for arm in [Control, Flow, Vae, Both] {
-            assert_eq!(counts.verify(arm).is_ok(), arm == variant);
+            // Packing is always on (#679); only the flow pairing still
+            // distinguishes arms.
+            assert_eq!(counts.verify(arm).is_ok(), arm.flow() == variant.flow());
         }
         counts.mlp += 1;
         assert!(counts.verify(variant).is_err());

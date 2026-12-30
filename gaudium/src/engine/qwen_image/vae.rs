@@ -182,7 +182,18 @@ impl Map {
         for start in (0..w * h).step_by(direct::TILE) {
             let count = direct::TILE.min(w * h - start);
             let width = self.x.len() / (self.w * self.h) * k * k;
-            let mut out = if dev.variant.vae() {
+            // VAE matrices are always BF16 (weights.rs never marks them FP8),
+            // so pack patches straight to BF16 bytes on parallel rows. The
+            // staged F32 patch path remains only for a hypothetical FP8 VAE
+            // matrix. Card screen #679: packing took VAE decode at 512x512
+            // from 33.1 s to 10.5 s with identical latent and PNG bytes.
+            let packed = dev
+                .model
+                .weights
+                .matrices
+                .get(&format!("{p}.weight"))
+                .is_some_and(|m| !m.fp8);
+            let mut out = if packed {
                 let out = dev.convolution(p, count, width, |first, rows, pitch| {
                     self.packed(k, step, start + first, rows, pitch)
                 })?;
