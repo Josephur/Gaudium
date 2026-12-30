@@ -433,7 +433,7 @@ pub(super) fn render_body(model_dir: &Path, body: &JsonValue) -> Result<String, 
         return Err(format!("{} has no chat template", model_dir.display()));
     };
     if let Some(note) = note {
-        eprintln!("[template] {note}");
+        crate::log_behind!("[template] {note}");
     }
     chat::render_chat(&template, body).map(|p| p.text)
 }

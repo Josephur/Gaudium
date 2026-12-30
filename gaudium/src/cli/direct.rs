@@ -44,9 +44,16 @@ pub const RETIRED_PREFILL: &str =
     "--prefill has been retired: a Direct engine chooses its prompt tiles by itself, and tools/rapid times other programs for them (docs/rapid.md). Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
-/// (the detector is there, its watch on a request went with the graph engines)
-pub const UNWATCHED: &str =
-    "--circuit-breaker is not available: no Direct engine lets it watch a request yet. Omit it and its settings. A server ends a reply that repeats itself without it (--loop-guard)";
+/// `flag`: `--circuit-breaker` or the one of its settings that was given.
+pub fn retired_breaker(flag: &str, mode: &str) -> String {
+    let loops = match mode {
+        "--serve" => " A server also ends a reply that repeats itself: --loop-guard is on by default, and --loop-guard 8,128 is as strict as the breaker was.",
+        "--generate" => " A reply that repeats itself ends at --max-new.",
+        _ => "",
+    };
+    format!("{flag} has been retired: the logits of every request are checked for NaN and infinity without it.{loops} Omit --circuit-breaker and its settings")
+}
+
 pub const DIRECT_NIC_FIRMWARE: &str =
     "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
 pub const DIRECT_MME_FIRMWARE: &str =
@@ -346,15 +353,13 @@ fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
     !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
 }
 
-/// One shared lookup for global front options refused by Direct engines, used by both one-model
-/// and multi-model starts as well as early mode checks. `serve`: whether the command is `--serve`
-/// or `serve` (which accepts prefix parking).
+/// One shared lookup for non-retired global front options refused by Direct engines, used by both
+/// one-model and multi-model starts as well as early mode checks. `serve`: whether the command is
+/// `--serve` or `serve` (which accepts prefix parking). Retired global options (including
+/// mode-specific `--circuit-breaker` retirement) are checked before this by [`refuse_front_for`].
 // TODO(rusty-bends-overhaul): one-model and multi-model Direct starts refuse the same front
 // options with the same message before reading checkpoints or opening a card.
 pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static str> {
-    if let Some(e) = front.retired() {
-        return Some(e);
-    }
     if front.has_nic_firmware() {
         return Some(DIRECT_NIC_FIRMWARE);
     }
@@ -367,16 +372,18 @@ pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static
     None
 }
 
-/// Refuses any front option in [`front_refusal`] before mode setup or checkpoint reads.
-pub(super) fn refuse_front_for(front: &DirectFront, serve: bool) {
-    if let Some(e) = front_refusal(front, serve) {
+/// Refuses retired global options and any front option in [`front_refusal`] before mode setup or
+/// checkpoint reads.
+pub(super) fn refuse_front_for(front: &DirectFront, mode: &str) {
+    front.refuse_retired(mode);
+    if let Some(e) = front_refusal(front, mode == "--serve") {
         eprintln!("FAIL: {e}");
         std::process::exit(2);
     }
 }
 
 fn refuse_front(front: &DirectFront) -> ! {
-    refuse_front_for(front, front.is_serve_first());
+    refuse_front_for(front, if front.is_serve_first() { "--serve" } else { "--generate" });
     eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store, --prefix-park-gb on --serve, and --load-threads)");
     std::process::exit(2);
 }

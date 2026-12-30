@@ -938,7 +938,7 @@ pub(super) fn run_generate_with(
     // A task checks its checkpoint and settings before anything is set up. The older commands
     // set up first and read their input before the model, as scripts expect of them.
     let read_first = if task {
-        super::direct::refuse_front_for(turn.front(), false);
+        super::direct::refuse_front_for(turn.front(), "--generate");
         None
     } else {
         direct.check_inferred_front(turn.front());

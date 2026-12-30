@@ -30,7 +30,7 @@ pub enum Part {
     Gguf,
     ModelSpec,
     Bounds,
-    /// The decisions of `prefix_park`, `circuit_breaker` and `snapshot_hooks`.
+    /// The decisions of `prefix_park` and `snapshot_hooks`.
     SafetyCore,
     /// Character classes, normal form, merges and the vocabulary files of a tokenizer.
     Tokenizer,

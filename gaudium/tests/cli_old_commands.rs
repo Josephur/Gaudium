@@ -557,7 +557,7 @@ fn help_text_does_not_claim_kv_scales_txt_is_auto_loaded() {
 /// Setup-level regression for Rows 1–3 on `--serve` and `serve`: a registry-only server needs no
 /// H6 table, so it reaches `turn.begin_as(true)` and prints the actual no-op notices for
 /// `--no-comm-layer` and `--busy-wait` plus the real `[gaudium] prefix parking on` log line before
-/// failing on an invalid bind host (never opening a card).
+/// exiting on the empty registry (never opening a card).
 #[test]
 fn server_setup_prints_notices_and_configures_prefix_parking() {
     let f = Scratch::new("serve-setup");

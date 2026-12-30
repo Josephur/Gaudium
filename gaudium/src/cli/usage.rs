@@ -515,13 +515,13 @@ pub(super) fn print_operator_reference() {
          \x20                       prompt_logits writes <dir>/logits-<n>.bf16 for each request\n\
          \x20                       with logprobs: the BF16 logits row of its first token.\n\
          \x20                       tools/steer/dimmer.py reads both\n\
-         \x20 --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it\n\
-         \x20                       watch a request for NaNs and repetition loops yet\n\
-         \x20                       (docs/circuit-breaker.md). A server ends a reply that repeats\n\
-         \x20                       itself without it (--loop-guard)\n\
+         \x20 --circuit-breaker     Retired, a start with it is refused. The logits of every request\n\
+         \x20                       are checked for NaN and infinity without it. A server ends a\n\
+         \x20                       reply that repeats itself with --loop-guard (default on;\n\
+         \x20                       --loop-guard 8,128 is as strict as the breaker was)\n\
          \x20 --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,\n\
          \x20 --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>\n\
-         \x20                       Its settings, refused with it\n\
+         \x20                       Its settings, retired with it\n\
          \x20 --prefix-park-gb <GiB|id=GiB>\n\
          \x20                       Prefix parking, opt-in (default: off). An engine with one lane,\n\
          \x20                       and several lanes of a Direct engine, keep up to <GiB> of\n\
@@ -1068,8 +1068,8 @@ pub(super) fn print_operator_reference() {
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
-         \x20                       position), or bf16-fp8 (BF16 keys and FP8 values; default with\n\
-         \x20                       FP8 weights). k8v4 is not supported on Direct engines yet (#447).\n\
+         \x20                       position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20                       supported on Direct engines yet (#447).\n\
          \x20                       Direct engines compute FP8 K/V scales analytically and\n\
          \x20                       read no K/V scale table. A Direct\n\
          \x20                       Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,\n\

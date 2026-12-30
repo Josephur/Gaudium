@@ -739,13 +739,13 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         prompt_logits writes <dir>/logits-<n>.bf16 for each request
                         with logprobs: the BF16 logits row of its first token.
                         tools/steer/dimmer.py reads both
-  --circuit-breaker     Not available, a start with it is refused: no Direct engine lets it
-                        watch a request for NaNs and repetition loops yet
-                        (docs/circuit-breaker.md). A server ends a reply that repeats
-                        itself without it (--loop-guard)
+  --circuit-breaker     Retired, a start with it is refused. The logits of every request
+                        are checked for NaN and infinity without it. A server ends a
+                        reply that repeats itself with --loop-guard (default on;
+                        --loop-guard 8,128 is as strict as the breaker was)
   --circuit-breaker-nic, --circuit-breaker-repeat <N>, --circuit-breaker-span <N>,
   --circuit-breaker-nudges <N>, --circuit-breaker-snapshot <file>
-                        Its settings, refused with it
+                        Its settings, retired with it
   --prefix-park-gb <GiB|id=GiB>
                         Prefix parking, opt-in (default: off). An engine with one lane,
                         and several lanes of a Direct engine, keep up to <GiB> of
@@ -1292,8 +1292,8 @@ Serve options:
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
-                        position), or bf16-fp8 (BF16 keys and FP8 values; default with
-                        FP8 weights). k8v4 is not supported on Direct engines yet (#447).
+                        position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
+                        supported on Direct engines yet (#447).
                         Direct engines compute FP8 K/V scales analytically and
                         read no K/V scale table. A Direct
                         Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,
@@ -1554,8 +1554,8 @@ Engine environment variables:
                         figures, again at every further deadline (default: 60). Report
                         only: the engine goes on waiting. A pinned region of 1 GiB or
                         more, or with a slow piece, gets one [pin] line with its times
-  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that
-                        is refused
+  GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says
+                        so and goes on
   GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use
                         --tap-capture <dir> --tap-capture-tensors prompt_logits
   GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a
@@ -2887,8 +2887,8 @@ Generate options:
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
   --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V
-                        bytes), or bf16-fp8 (BF16 keys and FP8 values; default with FP8
-                        weights). k8v4 is not supported on Direct engines yet (#447).
+                        bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
+                        supported on Direct engines yet (#447).
                         A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,
                         without a table, and keeps its 512-row prompt tiles. With
                         FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.

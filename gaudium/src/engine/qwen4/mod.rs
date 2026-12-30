@@ -119,13 +119,13 @@ pub(in crate::engine) fn record_pick(
             .iter()
             .map(|&i| format!("{i}:{}", logits[i]))
             .collect();
-        eprintln!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
+        crate::log_behind!("[gaudium] qwen4 top20 @{gen_pos}: {}", top.join(" "));
         // A forced ID or a matching top-20 can hide differences elsewhere
         // in the vocabulary. Hash only on an explicit, untimed sample check.
         if params.sample_check {
             let bytes: Vec<_> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
             let digest = crate::synapse::recipe_cache::sha256_hex(&bytes);
-            eprintln!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
+            crate::log_behind!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
         }
     }
     if let (Some(f), Some(r)) = (forced, row) {
@@ -477,7 +477,7 @@ impl HostPle {
             if d.ram_rows == 0 && d.disk_rows == 0 {
                 continue;
             }
-            eprintln!(
+            crate::log_behind!(
                 "[gaudium] PLE L{layer} req: ram_rows={} disk_rows={} disk_wait={:.2}ms (ram={:.2}/{:.2} GiB chunks={}/{})",
                 d.ram_rows,
                 d.disk_rows,

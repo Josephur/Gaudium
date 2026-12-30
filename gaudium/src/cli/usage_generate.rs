@@ -52,8 +52,8 @@ pub(super) fn print_tail() {
          \x20                       figures, again at every further deadline (default: 60). Report\n\
          \x20                       only: the engine goes on waiting. A pinned region of 1 GiB or\n\
          \x20                       more, or with a slow piece, gets one [pin] line with its times\n\
-         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Test hook of --circuit-breaker: no effect while that\n\
-         \x20                       is refused\n\
+         \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says\n\
+         \x20                       so and goes on\n\
          \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
          \x20                       --tap-capture <dir> --tap-capture-tensors prompt_logits\n\
          \x20 GAUDIUM_RADAR_DUMP    1 = --generate prints every readout of the NIC-core features of a\n\
@@ -1385,8 +1385,8 @@ pub(super) fn print_tail() {
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V\n\
-         \x20                       bytes), or bf16-fp8 (BF16 keys and FP8 values; default with FP8\n\
-         \x20                       weights). k8v4 is not supported on Direct engines yet (#447).\n\
+         \x20                       bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20                       supported on Direct engines yet (#447).\n\
          \x20                       A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,\n\
          \x20                       without a table, and keeps its 512-row prompt tiles. With\n\
          \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.\n\

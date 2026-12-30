@@ -1019,10 +1019,11 @@ pub(super) fn run_prompt(
     };
     // From here the engine has the request: everything before was the wait for the card (the
     // model load, or another request).
-    let queued_ms = t_arrival.elapsed().as_secs_f64() * 1e3;
+    let taken = Instant::now();
+    let queued_ms = taken.duration_since(t_arrival).as_secs_f64() * 1e3;
     waited.ends(Stage::Engine);
     if let Some(line) = waited.line() {
-        eprintln!("[server] request {req_num} ({req_id}): {line}");
+        crate::log_behind!("[server] request {req_num} ({req_id}): {line}");
     }
     state.publish_request(req_num, format!("{{{}}}", req_base("prefill", queued_ms)));
 
@@ -1664,7 +1665,7 @@ pub(super) fn run_prompt(
     }
     for r in 0..runs {
         if let Some(cut) = loop_cut(r) {
-            eprintln!(
+            crate::log_behind!(
                 "[server] request {req_num} ({req_id}): the repetition guard cut generation {r} at reply token {}: its last {} tokens repeated a {}-token passage ({}; {})",
                 cut.at,
                 cut.run + cut.period,
@@ -1682,10 +1683,10 @@ pub(super) fn run_prompt(
             "request thread (lane)"
         };
         if let Some(line) = callback_clock.line("token callback", thread) {
-            eprintln!("[server] request {req_num} ({req_id}): {line}");
+            crate::log_behind!("[server] request {req_num} ({req_id}): {line}");
         }
         if let Some(line) = feed_clock.lock().unwrap().line("launch feed", thread) {
-            eprintln!("[server] request {req_num} ({req_id}): {line}");
+            crate::log_behind!("[server] request {req_num} ({req_id}): {line}");
         }
     }
     if let Some(h) = &live {
@@ -1754,9 +1755,9 @@ pub(super) fn run_prompt(
             outs[c].lock().unwrap().add(tail_delta.clone());
         }
     }
-    let (builder, mut resp_builder, first_token_ms) = {
+    let (builder, mut resp_builder, first_token_ms, (first_token, last_token)) = {
         let mut o = outs[0].lock().unwrap();
-        (o.anth.take(), o.resp.take(), o.first_token_ms())
+        (o.anth.take(), o.resp.take(), o.first_token_ms(), o.token_times())
     };
 
     // How the request ends: a generation that failed fails the request (`ch_end`).
@@ -2329,6 +2330,13 @@ pub(super) fn run_prompt(
             choices_json.join(","),
         );
         write_json(stream, 200, &resp);
+    }
+    // (several generations run beside or behind each other: their times do not add up to the reply's)
+    if runs == 1 {
+        let reply = ReplyTimes { taken, first_token, last_token, read_ms: rep.ttft_ms, written_ms: rep.decode_ms };
+        if let Some(line) = reply.line(Instant::now()) {
+            crate::log_behind!("[server] request {req_num} ({req_id}): {line}");
+        }
     }
     if turn_offer {
         // a reply cut by its token limit still goes back in the next turn; a cancelled one may not

@@ -41,7 +41,7 @@ and one at 262,144 positions slots of 100,000 rows:
 
 ```
 gaudium --prefix-park-gb 2.7 --prefix-park-rows 2048 \
-        --prefix-park-gb long=15 --prefix-park-rows long=100000 serve ...
+        --prefix-park-gb long=15 --prefix-park-rows long=100000 --serve ...
 ```
 
 A `--prefix-park-rows` for a model needs a `--prefix-park-gb` that applies to it (its own or the
@@ -187,6 +187,10 @@ Every saved block has a checksum (a 64-bit sum of each MiB of its pieces), taken
 come from the card and checked on the bytes that go back to it, so a bit that changed in host memory in
 between is found: the saved copy is dropped, the log says so in one line, and the prompt is read from
 its start.
+
+While the model is loaded, it keeps the buffers that its copies pass through, at most 90 MiB on each of
+its cards, beside the budget of `--cache-ram`. They are counted when the budget is checked, and go when
+the model does.
 
 As long as there is room, all kept positions of a prompt are saved, so a turn that was edited far back
 also resumes. When room is needed, positions leave first, of the conversation used least recently

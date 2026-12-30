@@ -10,10 +10,9 @@
 // the twins `_in_rust` are functions of the snapshot: a build that generates `verified` has none
 #![cfg(all(feature = "rattle", not(feature = "rusty-bends")))]
 use gaudium_base::both::{self, race};
-use gaudium_base::circuit_breaker::replay;
 use gaudium_base::prefix_park::{self, plan, plan::SlotAsk};
 use gaudium_base::verified as v;
-use gaudium_rattle::safety::{circuit_breaker as cb, prefix_park as park, snapshot_mem as mem, snapshot_slots as slots};
+use gaudium_rattle::safety::{prefix_park as park, snapshot_mem as mem, snapshot_slots as slots};
 use std::hint::black_box as bb;
 use std::time::Instant;
 
@@ -56,13 +55,6 @@ fn how_long_the_safety_decisions_take() {
     let a = ask();
     race("slot_plan", 72, || eat(bb(plan::slot_plan_in_rust(bb(&a)))), || eat(bb(plan::slot_plan_in_rattle(bb(&a)))));
     race("life of a slot, all 28", 28, || eat(bb(plan::life_table_in_rust())), || eat(bb(park::life_table())));
-    race("guard, all states at 16 nudges", 152, || eat(bb(replay::guard_table_in_rust(bb(16)))), || eat(bb(cb::guard_table(bb(16)))));
-    // a reply that loops at 5 tokens through 2 nudges to the end, and one of 4096 tokens that never loops
-    for (name, reply, nudges) in [("reply that loops, 390 tokens", vec![5u64; 390], 2), ("reply of 4096 tokens", (0..4096).map(|i| 300 + i % 7).collect(), 0)] {
-        race(name, reply.len() * 8, || eat(bb(replay::replay_in_rust(bb(&reply), 8, 128, nudges))), || eat(bb(replay::replay_in_rattle(bb(&reply), 8, 128, nudges))));
-    }
-    let row: Vec<u16> = (0..32_000u32).map(|i| (i.wrapping_mul(40_503) as u16) & 0x7f7f).collect();
-    race("first_bad, row of 32,000", row.len() * 2, || eat(bb(gaudium_base::circuit_breaker::first_bad(bb(&row)))), || eat(bb(cb::first_bad(bb(&row)))));
 
     let side = format!("{:?}", both::side()).to_lowercase();
     println!("\n| What the engine calls | GAUDIUM_RATTLE={side} |\n|---|---|");
@@ -92,7 +84,5 @@ fn how_long_the_safety_decisions_take() {
         eat(bb(front.finish()));
     };
     row("the parking options of a start", best(options));
-    row("check at a start: breaker (8 periods, 128 tokens, 0 nudges)", best(|| replay::proved(bb(8), bb(128), bb(0)).unwrap()));
-    row("check at a start: breaker with 16 nudges", best(|| replay::proved(bb(8), bb(128), bb(16)).unwrap()));
     row("check at a start: life of a parking slot", best(|| plan::proved().unwrap()));
 }

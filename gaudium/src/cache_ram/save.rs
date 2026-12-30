@@ -240,7 +240,7 @@ impl HostCache {
             self.stats.refused += 1;
             if self.verbose {
                 let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-                eprintln!(
+                crate::log_behind!(
                     "[cache-ram] not saved: a prefix of {} rows needs {:.2} GiB more; the budget is {:.2} GiB with {:.2} GiB in entries that cannot leave now{}",
                     pc_boundary(upto_tiles, tile),
                     gib(need),

@@ -1745,6 +1745,19 @@ pub(super) mod inner {
             self.tier.lock().unwrap().hold_after = Some(n);
         }
 
+        /// [`Harness::hold_after`] until the answer is dropped. Made inside a scope of threads, it lets the held
+        /// one go also where the test fails, before the scope waits for it.
+        pub fn hold_until_dropped(&self, n: usize) -> impl Drop + '_ {
+            struct Held<'a>(&'a Harness);
+            impl Drop for Held<'_> {
+                fn drop(&mut self) {
+                    self.0.release();
+                }
+            }
+            self.hold_after(n);
+            Held(self)
+        }
+
         /// Waits until the generation is held, and returns the id of the request it serves.
         pub fn held_request(&self) -> String {
             let t0 = std::time::Instant::now();

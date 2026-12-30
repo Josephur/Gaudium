@@ -32,15 +32,23 @@ SynapseAI's private global configuration flag `GCFG_INIT_HCCL_ON_ACQUIRE` defaul
 
 ## End-to-End Workflow
 
+The example uses **Qwen3-8B** throughout: 36 layers, so the last one is 35, and a vocabulary of 151,936. For another
+checkpoint change the layers, `--vocab-size` and `--intermediate-size` together. The Direct engine takes a DSpine drafter
+with 7 or 15 drafts a step (`--draft-k`), so `--block-size` is 8 or 16, and it needs five tapped layers. It has no
+DSpine for Qwen3.6-35B-A3B.
+
+`$MODEL` is the checkpoint, `$KERNELS` the kernel folder and `$H6` the
+[coefficient table](../../docs/upgrading.md#what-a-machine-needs). Both `gaudium` commands were checked up to the point
+where the program opens the card, with an empty drafter of this shape. This drafter has not been trained or run on a card.
+
 ### 1. Generate prompts and capture target taps on Gaudi 2
 
 ```bash
 python3 tools/draft_distill/prompts.py /tmp/distill_prompts --split both
 
-gaudium --no-comm-layer \
-  --tap-capture /tmp/tap_cap \
-  --tap-capture-tensors L3_out,L19_out,L35_out,L39_out \
-  --generate --model <target_model_dir> --kernels <kernels_dir> \
+gaudium --tap-capture /tmp/tap_cap \
+  --tap-capture-tensors L1_out,L9_out,L17_out,L25_out,L33_out,L35_out \
+  --generate --model "$MODEL" --kernels "$KERNELS" --h6 "$H6" \
   --max-ctx 4096 --max-new 256 --chat --no-think \
   --prompt-file /tmp/distill_prompts/train/train_000.txt \
   --also-prompt-file /tmp/distill_prompts/train/train_001.txt ...
@@ -50,7 +58,7 @@ gaudium --no-comm-layer \
 
 ```bash
 python3 tools/draft_distill/data.py /tmp/tap_cap \
-  --tap-layers 3,19,35 --last-layer 39 --vocab-size 248320 \
+  --tap-layers 1,9,17,25,33 --last-layer 35 --vocab-size 151936 \
   --out /tmp/distill_data/prepared.npz
 ```
 
@@ -58,27 +66,27 @@ python3 tools/draft_distill/data.py /tmp/tap_cap \
 
 ```bash
 python3 tools/draft_distill/distill.py \
-  --model <target_model_dir> \
+  --model "$MODEL" \
   --dataset /tmp/distill_data/prepared.npz \
   --out /tmp/distilled_dspine \
   --save-untrained /tmp/untrained_dspine \
   --arch dspine --device hpu --no-comm-layer \
-  --num-layers 1 --block-size 6 --intermediate-size 4096 \
-  --code-size 128 --rank 128 --top-k 64 --epochs 12 --batch-size 32 \
+  --num-layers 5 --block-size 16 --intermediate-size 12288 \
+  --code-size 1024 --rank 512 --top-k 64 --epochs 12 --batch-size 32 \
   --export-fp8 --fp8-head
 ```
 
 ### 4. Load in Gaudium and verify `K=0` token identity
 
 ```bash
-gaudium --no-comm-layer --generate \
-  --model <target_model_dir> --kernels <kernels_dir> \
-  --spec dspine --draft-model /tmp/distilled_dspine --draft-k 5 \
+gaudium --generate \
+  --model "$MODEL" --kernels "$KERNELS" --h6 "$H6" \
+  --spec dspine --draft-model /tmp/distilled_dspine --draft-k 15 \
   --max-ctx 4096 --max-new 192 --chat --no-think --compare-k0 \
   --prompt-file /tmp/distill_prompts/eval/eval_000.txt
 ```
 
-Pass `--draft-fp8 1` to use the exported `fp8_143` cache (`<draft_dir>-gaudium-pc/act_scales_ds.txt` + `.w8`/`.scale`).
+With FP8 weights in the model (`--precision fp8`), pass `--draft-fp8 1` to use the exported `fp8_143` cache (`<draft_dir>-gaudium-pc/act_scales_ds.txt` + `.w8`/`.scale`).
 
 ## Unit Tests (CPU, no HPU required)
 

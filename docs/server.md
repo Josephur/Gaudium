@@ -491,8 +491,6 @@ Qwen4 DFlash2 uses `df-ap` for adaptive greedy decoding. The
 A sampled request on the greedy-only path uses `0`. Constraints and penalties
 and log probabilities keep the Direct DFlash2 label (section 7.3); forced
 tokens on the Direct DFlash2 worker select `0`.
-(The legacy `--mme-buckets-v2` Wave MME bucket control is retired on Direct;
-see [g2cfirm.md](g2cfirm.md#wave-mme-and-nic) for the historical Wave row budget.)
 
 Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
 when serving only MTP, DFlash2 or assistant models. Server startup rejects
@@ -599,9 +597,14 @@ context ends it. The server watches every reply for this and cuts it. The guard 
   `tokens`, `max_period`).
 
 The rules are verified (`gaudium/verified/loop_guard.bend`: when a run of repeats counts and trips, and
-that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends). The thresholds use
-the same rule as the circuit breaker's loop detector (`cb_loop_need`, `circuit-breaker.md`), which is a
-separate engine feature, not available on the Direct engines yet.
+that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends; `cb_loop_need` in
+`circuit_breaker.bend`: the threshold of each period).
+
+**In place of `--circuit-breaker`**, which is retired: `--loop-guard 8,128` ends a loop at the breaker's thresholds.
+The logits of every request are checked for NaN and infinity without an option, and a request with such a value ends
+with an error. Three things have no successor: the nudges (a higher temperature before a loop was ended), the file
+with a line per trip, and a loop that ends as an error. The guard is part of the server. A reply of `--generate` that
+repeats itself ends at `--max-new`.
 
 ## 8. Models and the engine
 

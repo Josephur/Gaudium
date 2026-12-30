@@ -56,7 +56,6 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
         query_order: tapl::QueryOrder::HeadGroupRows,
         kv_dtype: spec.kv_dtype,
         kv_chunk: 128,
-        watchdog_unit: units.saturating_sub(1),
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_qb"),
         kcache_name: |l| format!("L{l}_kcache"),
