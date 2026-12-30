@@ -80,7 +80,6 @@ const NO_REQUEST_WAITS: &[(&str, &[(&str, usize)])] = &[
     ("src/engine/muse_glimmer/direct/joint.rs", &[("all", 1)]),
     ("src/engine/muse_glimmer/direct/runtime.rs", &[("fill_in_place", 1), ("profile_decode", 1), ("profile_prefill", 2), ("profile_programs", 6), ("upload_layer", 1), ("upload_lbf16_weights", 1)]),
     ("src/engine/nemochonk/cards/dag_sched.rs", &[("automatic", 1)]),
-    ("src/engine/nemochonk/cards/stage_loader/formats.rs", &[("place_with_draft", 1)]),
     ("src/engine/nemochonk/cards/stage_loader/live/stage.rs", &[("upload_stage_weights_with_v2", 1)]),
     ("src/engine/nemochonk/runtime/engine.rs", &[("with_admitted_tiles", 1)]),
     ("src/engine/nemochonk/runtime/engine/commands.rs", &[("plan_commands", 1)]),
