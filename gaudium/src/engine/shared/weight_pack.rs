@@ -15,7 +15,7 @@ impl Bank {
     }
 
     /// Fills `out`, whole K rows of the bank from byte `at` on.
-    // TODO(rusty-bends-overhaul): value (n, k) of matrix e moves to (k, n) of the same matrix, once
+    // TODO(proof #1217): value (n, k) of matrix e moves to (k, n) of the same matrix, once
     // over all pieces.
     pub(crate) fn rows(self, src: &[u8], at: usize, mut out: &mut [u8]) {
         let (row, size) = (self.n * self.code, self.n * self.code * self.k);

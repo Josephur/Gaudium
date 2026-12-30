@@ -134,7 +134,7 @@ pub(super) fn run_prompt(
     // the ids a request may name and emit: the logits row's, but never a padding id past the
     // tokenizer's tokens
     let emit_vocab =
-        crate::verified::pen_emit_vocab(m.spec.vocab, m.tokenizer.vocab_size() as u64);
+        crate::decisions::pen_emit_vocab(m.spec.vocab, m.tokenizer.vocab_size() as u64);
     let penalties = penalty_fields::parse(val, emit_vocab).and_then(|mut p| p.ban(state.host_bans(idx)).map(|()| p));
     let penalties = match penalties {
         Ok(p) => p,
@@ -178,7 +178,7 @@ pub(super) fn run_prompt(
     // Resolve once, before admission. All choices, lanes and thinking continuations
     // inherit the same worker settings. A grammar needs its end token to finish,
     // and continuing a tool turn could generate a second call or a tool result.
-    // TODO(rusty-bends-overhaul): only an explicit true on unconstrained text disables model stops.
+    // TODO(proof #1217): only an explicit true on unconstrained text disables model stops.
     let stop_on_eos = match val.get("ignore_eos") {
         None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => true,
         Some(JsonValue::Bool(true)) => {
@@ -203,8 +203,8 @@ pub(super) fn run_prompt(
     // A benchmark may contain several turns. Keep the active drafter but
     // never teach it any part of this request, including a resumed answer.
     let fusion_request = fusion_request.for_turn(stop_on_eos);
-    let penalised = crate::verified::gram_host_pick(penalties.active(), structured_req.is_some());
-    if !crate::verified::pen_path_allowed(
+    let penalised = crate::decisions::gram_host_pick(penalties.active(), structured_req.is_some());
+    if !crate::decisions::pen_path_allowed(
         penalised,
         state.host_readout(idx) && crate::engine::applies_penalties(m.spec.family, m.card_lanes()),
     ) {
@@ -422,11 +422,11 @@ pub(super) fn run_prompt(
     // to it (it counts the kept reasoning and the marker as its own), but a grammar's reasoning
     // phase would not: a constrained reply is picked on the host as a penalised one is, and is
     // refused with a budget.
-    let carried_refused = !crate::verified::think_penalties_ok(
+    let carried_refused = !crate::decisions::think_penalties_ok(
         think_budget.is_some(),
         penalties.active(),
         THINK_RESUME_CARRIES_PENALTIES,
-    ) || !crate::verified::think_penalties_ok(
+    ) || !crate::decisions::think_penalties_ok(
         think_budget.is_some(),
         structured_req.is_some(),
         THINK_RESUME_CARRIES_GRAMMAR,
@@ -462,7 +462,7 @@ pub(super) fn run_prompt(
     }
     // A budgeted reply is cut and resumed as one second generation: with more than one choice,
     // each would need a think gate and a resume of its own.
-    if !crate::verified::ch_think_ok(n_choices, think_budget.is_some(), THINK_RESUME_PER_CHOICE) {
+    if !crate::decisions::ch_think_ok(n_choices, think_budget.is_some(), THINK_RESUME_PER_CHOICE) {
         api.error(
             stream,
             400,
@@ -475,7 +475,7 @@ pub(super) fn run_prompt(
     }
     // The request's generations (`ch_runs`: one per sampled choice, one for all the choices of a
     // greedy request), each with a stop flag of its own; a cancel of the request stops them all.
-    let runs = crate::verified::ch_runs(n_choices, is_greedy) as usize;
+    let runs = crate::decisions::ch_runs(n_choices, is_greedy) as usize;
     let group = Arc::new(choices::ChoiceGroup::new(runs));
     // The request can be cancelled from now on (`/v1/chat/completions/control`, a DELETE or a
     // cancel of a response), while it waits for the card too: a cancelled request leaves the
@@ -876,7 +876,7 @@ pub(super) fn run_prompt(
     // Ghost drafts (`ghost.rs`): on a server that offers them, for a request that asks, when the
     // reply is one streamed chat choice the engine reports its launches for.
     let shows_ghosts = |reported: bool| {
-        crate::verified::ghost_on(
+        crate::decisions::ghost_on(
             state.offers_ghosts(idx),
             ghost::asked(val),
             stream_mode && matches!(api, Api::Chat) && n_choices == 1 && reported,
@@ -1329,7 +1329,7 @@ pub(super) fn run_prompt(
                 }
             }
             for &tok_id in toks {
-                // TODO(rusty-bends-overhaul): keep through the token completing a stop or
+                // TODO(proof #1217): keep through the token completing a stop or
                 // tool call, then discard the rest of this launch, including forced pieces.
                 // The logprobs tap above still consumes one entry per engine token.
                 if g.parser.stopped() {
@@ -1766,7 +1766,7 @@ pub(super) fn run_prompt(
 
     // How the request ends: a generation that failed fails the request (`ch_end`).
     let failed: Vec<&String> = reports.iter().filter_map(|r| r.as_ref().err()).collect();
-    if !crate::verified::ch_end_ok(crate::verified::ch_end(failed.len() as u64)) {
+    if !crate::decisions::ch_end_ok(crate::decisions::ch_end(failed.len() as u64)) {
         use crate::engine::direct_close;
         let e = direct_close::telling(&failed).cloned().unwrap_or_default();
         if direct_close::tells_broken_scores(&e) && !direct_close::tells_of_another(&e) {
@@ -2348,7 +2348,7 @@ pub(super) fn run_prompt(
     }
     if turn_offer {
         // a reply cut by its token limit still goes back in the next turn; a cancelled one may not
-        let ended = !crate::verified::ge_is_cancelled(end);
+        let ended = !crate::decisions::ge_is_cancelled(end);
         let last = given.into_inner().unwrap_or_else(|| prompt_ids.clone());
         turn_prefill::offer(state, idx, val, &gens[0].parser, ended, last, turn_media, params.cache_prompt, turn_steer, turn_ran);
     }

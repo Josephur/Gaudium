@@ -16,7 +16,7 @@ const O_NOFOLLOW: i32 = 0o100000;
 
 /// Extracts the canonical positive decimal PID from a direct temp-dir entry named
 /// `<prefix><pid>-<rest>`. Rejects zero, non-digit, leading-zero, and suffixless names.
-// TODO(rusty-bends-overhaul): only direct children matching `<prefix><pid>-<rest>` with a
+// TODO(proof #1217): only direct children matching `<prefix><pid>-<rest>` with a
 // canonical positive numeric PID are eligible for stale-directory cleanup.
 fn parse_pid(prefix: &str, name: &std::ffi::OsStr) -> Option<u32> {
     let rest = name.to_str()?.strip_prefix(prefix)?;
@@ -35,7 +35,7 @@ fn parse_pid(prefix: &str, name: &std::ffi::OsStr) -> Option<u32> {
 /// Treats `self_pid`, any present `proc_root/<pid>` entry (including zombies), any unreadable or
 /// missing `proc_root/<self_pid>`, and any non-`NotFound` error as alive so a live process's
 /// directory is never deleted.
-// TODO(rusty-bends-overhaul): a PID is treated as dead only when `/proc/<self>` is confirmed
+// TODO(proof #1217): a PID is treated as dead only when `/proc/<self>` is confirmed
 // readable as a directory and `/proc/<pid>` is definitively absent (`NotFound`).
 fn pid_alive_in(proc_root: &Path, self_pid: u32, pid: u32) -> bool {
     if pid == self_pid {
@@ -93,7 +93,7 @@ fn open_lock_nofollow(lock_path: &Path) -> std::io::Result<File> {
 ///   its modification time is at least `legacy_max_age` (7 days) older than `now`.
 /// - Conservatively preserves entries with unexpected `.lock` file types, future/missing mtimes,
 ///   held locks, or metadata/open errors, and ignores per-entry removal errors.
-// TODO(rusty-bends-overhaul): stale-directory cleanup never follows symlinks, never deletes
+// TODO(proof #1217): stale-directory cleanup never follows symlinks, never deletes
 // regular files or live-PID directories, removes a locked-layout directory only when its PID is
 // dead and an exclusive flock on its regular `.lock` file is acquired across removal, removes a
 // lockless legacy directory only when its PID is dead and its mtime is at least 7 days old, and
@@ -159,7 +159,7 @@ fn sweep_stale_at(
 }
 
 /// A new directory (`0o700`) named `<prefix><pid>-<rest>`, held by an exclusive `flock` on its `.lock`.
-// TODO(rusty-bends-overhaul): the directory holds its flock from before anything is written into it until after `Drop`
+// TODO(proof #1217): the directory holds its flock from before anything is written into it until after `Drop`
 // has removed it, and its removal takes links, never what they name.
 pub(crate) struct PrivateDir {
     dir: PathBuf,

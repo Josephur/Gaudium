@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use crate::core::lanes::{LaneSched, LaneTable};
-use crate::verified::LaneTurn;
+use crate::decisions::LaneTurn;
 
 /// How a prefill slice left its lane.
 pub(crate) enum Slice<R> {
@@ -147,7 +147,7 @@ impl SliceDriver {
         decoding: bool,
         ahead: bool,
     ) -> Result<Turn, String> {
-        // TODO(rusty-bends-overhaul): a lane that waits gets no turn, and one that does not is never
+        // TODO(proof #1217): a lane that waits gets no turn, and one that does not is never
         // passed over for it.
         let next = self.sched.next_prefill(reading(eng, pre).map(|(l, p)| (l, E::tiles_left(p))));
         let turn = self.sched.turn(next.is_some(), decoding, ahead);
@@ -222,7 +222,7 @@ impl SliceDriver {
 
 /// Moves lane `lane` out of its prefill state once its prompt is in: decoding with `started`'s
 /// run, drained when that run already ended, or failed and free when its request ended (`None`).
-// TODO(rusty-bends-overhaul): a prefilling lane leaves the prefill state exactly once, to decode,
+// TODO(proof #1217): a prefilling lane leaves the prefill state exactly once, to decode,
 // drain or free, and holds a run exactly when it is not free.
 pub(crate) fn land_started<E: SlicedLanes>(
     eng: &mut E,

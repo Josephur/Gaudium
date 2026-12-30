@@ -28,7 +28,7 @@ pub(in crate::engine) const ALSO: &str = "also failed, ";
 /// The error `cause` of a preparation, behind which what it had made before was given back or not (`undo`).
 /// Only a whole undo keeps the error and its type. Any other is marked by [`ALSO`]: nothing is tried again
 /// behind it, and its load does not count as refused, whatever `cause` says of room.
-// TODO(rusty-bends-overhaul): an undo that failed is never read as a want of room, and both errors are told.
+// TODO(proof #1217): an undo that failed is never read as a want of room, and both errors are told.
 pub(in crate::engine) fn preparation_failed(cause: impl Into<Boxed>, undo: Result<(), impl Into<Boxed>>) -> Boxed {
     let cause = cause.into();
     match undo {
@@ -87,7 +87,7 @@ pub(super) fn left_something(why: &str) -> bool {
 
 /// Whether the SDK could not open the card for want of memory: the host had none for the driver, or
 /// the card less than the session takes. No session came of it, and the SDK took back what it had begun.
-// TODO(rusty-bends-overhaul): an open that failed for any other reason, or was not taken back, is no refusal.
+// TODO(proof #1217): an open that failed for any other reason, or was not taken back, is no refusal.
 fn no_open(why: &str) -> bool {
     let host = why.contains("hlthunk_open failed (-1)") && why.contains("(os error 12)");
     let card = ["insufficient global_hbm free memory: ", "insufficient pool \"hbm_shared\": ", "insufficient free hbm_shared for "].iter().any(|t| why.contains(t));
@@ -95,7 +95,7 @@ fn no_open(why: &str) -> bool {
 }
 
 /// Whether the load that ended with `why`, and whose close reported nothing, was only refused.
-// TODO(rusty-bends-overhaul): true only for a load whose session was settled, or that never had one.
+// TODO(proof #1217): true only for a load whose session was settled, or that never had one.
 pub(super) fn is_refused(why: &str) -> bool {
     [REFUSED, REFUSED_PROGRAM].iter().any(|m| why.ends_with(m)) || no_open(why)
 }
@@ -106,7 +106,7 @@ pub(crate) fn settled(why: impl Into<String>, session: &mut impl Session) -> Str
     told(why.into(), session.settle())
 }
 
-// TODO(rusty-bends-overhaul): the mark is written once, and only where no operation of the session
+// TODO(proof #1217): the mark is written once, and only where no operation of the session
 // failed and nothing is told behind the refusal.
 fn told(why: String, settled: Result<(), String>) -> String {
     match settled {
@@ -120,7 +120,7 @@ fn told(why: String, settled: Result<(), String>) -> String {
 
 /// As [`settled`], for an owner whose worker ends well unless a note says otherwise: a failed operation
 /// of the card leaves one.
-// TODO(rusty-bends-overhaul): a load that ended behind a failed operation of the card is never a clean end.
+// TODO(proof #1217): a load that ended behind a failed operation of the card is never a clean end.
 pub(crate) fn settled_or_noted(why: impl Into<String>, session: &mut impl Session, teardown: &Mutex<Option<String>>) -> String {
     let settled = session.settle();
     let failed = settled.is_err();
@@ -144,7 +144,7 @@ impl Ended {
 
 /// The session of a load until the load is complete. One that is not handed over is closed here, on
 /// whatever way the load ends, and its [`Ended`] tells how that went.
-// TODO(rusty-bends-overhaul): a session is handed over or closed, never both and never neither.
+// TODO(proof #1217): a session is handed over or closed, never both and never neither.
 pub(crate) struct Held<'a, S: Session = DagSession> {
     session: Option<S>,
     ended: &'a Ended,

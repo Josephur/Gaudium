@@ -16,14 +16,14 @@ use std::collections::BTreeMap;
 pub(crate) const ALIGN: u64 = CACHE_LINE;
 
 /// `n` bytes in whole cache lines (a buffer is allocated, counted and cleared by whole lines).
-// TODO(rusty-bends-overhaul): up(n) = Ok(l) => l >= n, l % ALIGN == 0, l - n < ALIGN.
+// TODO(proof #1217): up(n) = Ok(l) => l >= n, l % ALIGN == 0, l - n < ALIGN.
 pub(crate) fn up(n: u64) -> Result<u64, String> {
     n.checked_next_multiple_of(ALIGN).ok_or_else(|| "buffer size overflows".to_string())
 }
 
 /// Offsets of the intermediates of `l` inside one scratch area, and its size, by the programs that touch
 /// each.
-// TODO(rusty-bends-overhaul): two intermediates that live in one program at the same time, or on both sides
+// TODO(proof #1217): two intermediates that live in one program at the same time, or on both sides
 // of one, get disjoint byte ranges, and every range lies inside the returned size.
 fn packed(l: &Lowered, lives: &[Option<Life>]) -> Result<(Vec<Option<u64>>, u64), String> {
     let meet = |a: &Life, b: &Life| a.iter().zip(b).any(|(a, b)| a.0 <= b.1 && b.0 <= a.1);
@@ -65,7 +65,7 @@ pub(crate) fn scratch(l: &Lowered) -> Result<(Vec<Option<u64>>, u64), String> {
 
 /// Refuses a graph that reads bytes of an intermediate no operation before stored: what the host or another
 /// graph writes has to be persistent, or the read finds whatever the scratch held.
-// TODO(rusty-bends-overhaul): every byte an operation reads of an intermediate was written by an earlier one.
+// TODO(proof #1217): every byte an operation reads of an intermediate was written by an earlier one.
 fn stored_first(l: &Lowered) -> Result<(), String> {
     let mut stored: BTreeMap<usize, Vec<(u64, u64)>> = BTreeMap::new();
     for op in &l.ops {
@@ -92,7 +92,7 @@ fn stored_first(l: &Lowered) -> Result<(), String> {
 /// The span of every buffer of `l`: a persistent one from `persistent` by name (at least as large
 /// as the graph's buffer), an intermediate inside `area` at its [`scratch`] offset. An intermediate with
 /// the name of one of `persistent` is refused: whoever reads that buffer would find an older step's.
-// TODO(rusty-bends-overhaul): what a graph writes of a tensor the load has a buffer of lies in that buffer.
+// TODO(proof #1217): what a graph writes of a tensor the load has a buffer of lies in that buffer.
 pub(crate) fn spans(l: &Lowered, persistent: &BTreeMap<String, Span>, area: Span) -> Result<Vec<Span>, String> {
     let (offsets, total) = scratch(l)?;
     if total > area.bytes() {

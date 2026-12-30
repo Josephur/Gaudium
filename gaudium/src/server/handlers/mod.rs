@@ -87,7 +87,7 @@ pub(super) fn api_of(req: &HttpRequest) -> Api {
 }
 
 /// One page of the model list, as the query of `GET /v1/models` asks for it (positions in
-/// `AppState::models`; `verified/model_list.bend` decides which positions are on the page).
+/// `AppState::models`; `gaudium/decisions/src/model_list.rs` decides which positions are on the page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ModelsPage {
     /// The position after the `after_id` model (0: no `after_id`).
@@ -160,10 +160,10 @@ pub(super) fn models_page_json(state: &AppState, page: &ModelsPage) -> String {
     let n = ids.len() as u64;
     let on_page: Vec<usize> = (0..ids.len())
         .filter(|&i| {
-            crate::verified::ml_on_page(i as u64, n, page.lo, page.hi, page.limit, page.back)
+            crate::decisions::ml_on_page(i as u64, n, page.lo, page.hi, page.limit, page.back)
         })
         .collect();
-    let more = crate::verified::ml_more(n, page.lo, page.hi, page.limit);
+    let more = crate::decisions::ml_more(n, page.lo, page.hi, page.limit);
     let id_of = |i: Option<&usize>| i.map_or("null".to_string(), |&i| jq(ids[i]));
     let entries: Vec<String> = on_page.iter().map(|&i| {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

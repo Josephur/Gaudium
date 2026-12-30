@@ -53,7 +53,7 @@ pub fn usage_json(
         "{{\"input_tokens\":{prompt_tokens},\"input_tokens_details\":{{\"cached_tokens\":{}}},\
          \"output_tokens\":{output_tokens},\"output_tokens_details\":{{\"reasoning_tokens\":{}}},\
          \"total_tokens\":{}}}",
-        crate::verified::pc_reused_rows(prompt_tokens, reused),
+        crate::decisions::pc_reused_rows(prompt_tokens, reused),
         reasoning_tokens.min(output_tokens),
         prompt_tokens.saturating_add(output_tokens),
     )

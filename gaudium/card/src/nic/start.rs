@@ -26,7 +26,7 @@ use std::sync::OnceLock;
 use super::layout as fw;
 use crate::json::JsonValue;
 use crate::synapse::scal_fw;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The command-line flag naming the firmware image.
 pub const FLAG: &str = "--nic-firmware";

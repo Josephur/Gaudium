@@ -32,7 +32,7 @@ use crate::core::tool_calls::CallStream;
 #[cfg(all(test, feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 use crate::json::parse_json;
 use crate::json::{escape_json_into, JsonValue};
-use crate::verified::MbState;
+use crate::decisions::MbState;
 
 mod blocks;
 mod calls;

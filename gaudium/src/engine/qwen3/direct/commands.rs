@@ -83,7 +83,7 @@ impl Coverage {
 /// groups in a 512-row tile, is always there. Without a form of its own a width runs the next
 /// always-present one: the same sums in the same order for its own rows, at the
 /// cost of the wider tile.
-// TODO(rusty-bends-overhaul): every width has a program for every group of the layout, its own or
+// TODO(proof #1217): every width has a program for every group of the layout, its own or
 // its host's, whatever the forms.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Forms {
@@ -141,7 +141,7 @@ const PAGED_SPARE: usize = 8;
 /// groups (BF16: 955, 2,205 and 4,205 pages; FP8: 2,244, 5,593 and 10,953 with compact
 /// statistics). Over FP8 K/V (counted without a card at 4, 16 and 62 groups) the 256-row programs
 /// widen their keys, one page more each, and no width has a scale program.
-// TODO(rusty-bends-overhaul): the bill covers the programs of every group of the layout.
+// TODO(proof #1217): the bill covers the programs of every group of the layout.
 fn paged_bill(p: Profile, compact: bool, groups: u64, forms: Forms) -> Result<usize> {
     let Profile { fp8, kv8, tall, .. } = p;
     let g = usize::try_from(groups).ok().filter(|&g| g < 1 << 20).ok_or("too many groups of paged attention")?;
@@ -185,13 +185,13 @@ const STAGED_PAGES: usize = 12;
 /// with FP8 weights, without its paged attention and the paired 512-row stages: the full view of
 /// every width, both draft heads and the samplers count 4,451, 6,681 and 6,612, and the rest is
 /// for the reset and the probes.
-// TODO(rusty-bends-overhaul): the bill of FP8 K/V is never below the pages its load prepares.
+// TODO(proof #1217): the bill of FP8 K/V is never below the pages its load prepares.
 const KV8_PAGES: [usize; 3] = [5400, 7600, 7500];
 /// Code windows of the same loads (`every_staged_kernel_has_a_billed_window`).
 const KV8_WINDOWS: [usize; 3] = [36, 44, 48];
 /// Code windows of a DFlash2 drafter past those of the DSpine, 1 to 4 by the form of the load
 /// (`every_staged_kernel_has_a_billed_window`).
-// TODO(rusty-bends-overhaul): never below the kernels the drafter's programs add.
+// TODO(proof #1217): never below the kernels the drafter's programs add.
 pub(super) const DFLASH2_WINDOWS: usize = 4;
 /// Whether a layout of `groups` groups folds with the compact statistics.
 fn compacts(p: Profile, groups: u64) -> bool {
@@ -212,7 +212,7 @@ pub(super) struct Choice {
 /// `sets`, and the last of them in all the command memory an owner has, for a load whose whole steps
 /// (`step::whole`) take what its other programs leave.
 /// `wide`: the bytes its owner has beyond the common ones ([`Profile::wide`]).
-// TODO(rusty-bends-overhaul): the last set is never larger than its owner's command memory, and has
+// TODO(proof #1217): the last set is never larger than its owner's command memory, and has
 // the programs of the largest one before it.
 pub(super) fn filled(mut sets: Vec<Choice>, routed: bool, wide: u64) -> Result<Vec<Choice>> {
     let most = wide + if routed { MAX_COMPACT_SHARED_BYTES } else { MAX_STOCK_SHARED_BYTES };
@@ -240,7 +240,7 @@ impl Choice {
     /// (`step::whole`), which would take `wanted` command pages. A step over that page is as fast as
     /// one over the first 1,024 to 3,072 positions of it alone (measured on the 8B and the 27B), so
     /// those views stay out, and so do as many of the other short views as leave the steps their room.
-    // TODO(rusty-bends-overhaul): takes optional programs out only, and its plan stays the same.
+    // TODO(proof #1217): takes optional programs out only, and its plan stays the same.
     pub(super) fn beside_steps(self, p: Profile, groups: u64, wanted: usize) -> Self {
         self.room_beside(p, groups, wanted).0
     }
@@ -358,7 +358,7 @@ const STEER_PAGES: usize = 128;
 const STEER_WINDOWS: usize = 1;
 
 /// Whether the pages and windows in this file were measured with a model of these sizes.
-// TODO(rusty-bends-overhaul): a model of any other sizes is billed for a count of its own programs.
+// TODO(proof #1217): a model of any other sizes is billed for a count of its own programs.
 pub(super) fn measured(m: &crate::model_spec::ModelSpec) -> bool {
     (m.hidden, m.intermediate, m.vocab, m.head_dim, m.n_kv_heads) == (5120, 17_408, 248_320, 256, 4)
         && (m.n_layers, m.n_full_attention_layers()) == (64, LAYERS)
@@ -375,7 +375,7 @@ const COUNTED_SPARE: usize = 1024;
 /// copies take (`reuse::pages`, 108 with a drafter). At 4,096 the measured pages of the
 /// earlier copies; one kept position and the end take fewer (104, 64 for a seed), and the larger
 /// bill keeps the command sets that load was measured with.
-// TODO(rusty-bends-overhaul): the bill is never below the pages the prefix copies take.
+// TODO(proof #1217): the bill is never below the pages the prefix copies take.
 pub(super) const PREFIX_PAGES: [usize; 2] = [126, 108];
 
 /// Command pages of the encoder's programs for images of up to 4,096 and up to 8,192 patches, every
@@ -398,7 +398,7 @@ fn no_room(e: &dyn std::fmt::Display, groups: u64, required: CommandFootprint, p
 }
 
 impl Profile {
-    // TODO(rusty-bends-overhaul): the bill of a tower is the measured one of its slots and layers or
+    // TODO(proof #1217): the bill of a tower is the measured one of its slots and layers or
     // of more, never of fewer.
     fn encoder_pages(self) -> CommandFootprint {
         self.encoder.map_or(CommandFootprint { command_pages: 0, kernel_windows: 0 }, |(layers, slots)| CommandFootprint {
@@ -407,7 +407,7 @@ impl Profile {
         })
     }
 
-    // TODO(rusty-bends-overhaul): remeasure both parities if the pinned kernels,
+    // TODO(proof #1217): remeasure both parities if the pinned kernels,
     // section boundaries or packet encoding change. The kernel-backed test
     // `every_staged_kernel_has_a_billed_window` counts the windows of every
     // configuration without a card. Count shared sections
@@ -473,7 +473,7 @@ impl Profile {
 
     /// The command sets of a layout of `groups` groups of paged attention (`Layout::paged_groups`;
     /// none for one page of K/V).
-    // TODO(rusty-bends-overhaul): an owner that routes experts is never offered more than the
+    // TODO(proof #1217): an owner that routes experts is never offered more than the
     // command memory its image takes.
     pub(super) fn for_context(self, groups: u64) -> Result<Vec<Choice>> {
         let mut sets = self.every_set(groups)?;
@@ -504,7 +504,7 @@ impl Profile {
     /// The command sets of a long context whose pages were counted, in the order `long_choices`
     /// gives BF16 weights with 512-row tiles. The short programs of the first groups come before
     /// them, and those of the others, which save a tile a page or two in many, after them.
-    // TODO(rusty-bends-overhaul): every counted page is in the required set or in one item.
+    // TODO(proof #1217): every counted page is in the required set or in one item.
     fn counted_choices(self, bill: super::step::Bill, groups: u64) -> Result<Vec<Choice>> {
         use Group::*;
         let [paged, one, eight, short, tail] = bill.paged;
@@ -537,7 +537,7 @@ impl Profile {
         }
     }
 
-    // TODO(rusty-bends-overhaul): bill paged attention across all 16
+    // TODO(proof #1217): bill paged attention across all 16
     // attention layers and both recurrent banks exactly once. The 512
     // prompt views share the mandatory first-tile programs. Keep them
     // together even when running with a smaller command pool.
@@ -672,7 +672,7 @@ impl Profile {
         self.choices_with_budget(u64::MAX)
     }
 
-    // TODO(rusty-bends-overhaul): offer only complete sets. At a given budget,
+    // TODO(proof #1217): offer only complete sets. At a given budget,
     // take whole groups in priority order. A smaller group can use the gap
     // before a large one fits. The next budget where this decision can change
     // is the cheapest skipped group plus the prefix it saw. At that boundary
@@ -681,7 +681,7 @@ impl Profile {
         self.select(self.required(), Forms::NONE, &self.groups().map(|(g, n)| (Extra::Set(g), n)), budget)
     }
 
-    // TODO(rusty-bends-overhaul): with lanes no program of a one-lane decode step is offered, and
+    // TODO(proof #1217): with lanes no program of a one-lane decode step is offered, and
     // the lanes' own are always in.
     fn select(
         self,
@@ -874,7 +874,7 @@ mod tests {
     // A long FP8 load without kept positions or short views used 13,960 pages beside its paged
     // attention at 32 groups. Where its paired stages land can add 15 and 31, and the staged
     // diagonal pages come on top. (786,432 positions without the FP8 value copies ran out by 9.)
-    // TODO(rusty-bends-overhaul): the bill of a load without any optional set is never below the
+    // TODO(proof #1217): the bill of a load without any optional set is never below the
     // pages its fixed programs take at any address.
     #[test]
     fn the_fixed_programs_of_a_long_fp8_load_are_billed_in_full() -> Result<()> {

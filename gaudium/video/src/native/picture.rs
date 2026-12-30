@@ -22,7 +22,7 @@ pub(crate) struct Shape {
 
 impl Shape {
     /// `codec` needs more than `above` pixels on each side; the file allows `most`.
-    // TODO(rusty-bends-overhaul): no picture is submitted with a side the core stalls on.
+    // TODO(proof #1217): no picture is submitted with a side the core stalls on.
     pub fn check(&self, codec: &str, above: u32, most: Option<(u32, u32)>) -> Result<(), String> {
         let (w, h) = (self.width, self.height);
         if w.min(h) <= above {
@@ -51,7 +51,7 @@ struct Layout {
 }
 
 impl Layout {
-    // TODO(rusty-bends-overhaul): the parts do not overlap, and each is at least as large as what
+    // TODO(proof #1217): the parts do not overlap, and each is at least as large as what
     // the core writes for a picture of this shape.
     fn new(s: &Shape) -> Result<Self, String> {
         if s.width < 16 || s.height < 16 || s.width > MAX_SIDE || s.height > MAX_SIDE || !(8..=10).contains(&s.depth) {
@@ -155,7 +155,7 @@ impl Frames {
         &self.shape
     }
 
-    // TODO(rusty-bends-overhaul): a frame that anything still refers to is never handed out.
+    // TODO(proof #1217): a frame that anything still refers to is never handed out.
     pub fn take(&mut self, m: &Arc<Memory>) -> Result<Arc<Frame>, String> {
         if let Some(f) = self.all.iter().find(|f| Arc::strong_count(f) == 1) {
             return Ok(Arc::clone(f));

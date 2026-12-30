@@ -5,7 +5,7 @@
 //! transposed-B GEMM as it is, and the selector codebooks `[vocab, rank]` are `{rank, vocab}`.
 
 use crate::fp8::bf16_to_f32;
-use crate::verified::lane256;
+use crate::decisions::lane256;
 
 /// Channels one vector of the block kernels covers.
 const BLOCK: usize = 128;
@@ -54,7 +54,7 @@ pub fn rope128_rows(theta: f64, positions: impl Iterator<Item = u64>) -> (Vec<f3
 
 /// The tables of a text request: slot `i` sits at position `i`. Rows are independent and a long
 /// context has a million of them, so several threads fill them.
-// TODO(rusty-bends-overhaul): every row is that of `rope128_rows` at its own position.
+// TODO(proof #1217): every row is that of `rope128_rows` at its own position.
 pub fn rope128_tables(theta: f64, n: usize) -> Result<(Vec<f32>, Vec<f32>), crate::threads::Parked> {
     let threads = std::thread::available_parallelism().map_or(1, |t| t.get()).clamp(1, 32);
     let per = n.div_ceil(threads).max(1024);

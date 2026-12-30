@@ -50,7 +50,7 @@ fn most(drafter: Option<&DrafterFacts>, lookup: u64) -> u64 {
 }
 
 /// Refuses a default that a served model cannot do: a start that takes it would refuse every request.
-// TODO(rusty-bends-overhaul): an accepted default is one that every model it applies to can run.
+// TODO(proof #1217): an accepted default is one that every model it applies to can run.
 pub(super) fn check_start(cfg: &ServerConfig) -> Result<(), String> {
     // (a drafter that is left out of this load may be what the number is for)
     let waits = cfg.dfusion.as_ref().is_some_and(|o| o.off.is_some());

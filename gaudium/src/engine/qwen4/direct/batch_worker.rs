@@ -30,7 +30,7 @@ pub fn start(cfg: &EngineConfig, h6: &Path) -> Reply<Box<dyn GenEngine>> {
 
 /// The lanes a load can have and the context of each. `other`: an option of its alias that no lane takes
 /// (its own MTP, embeddings).
-// TODO(rusty-bends-overhaul): 2 to 64 lanes, each of a context of whole chunks up to 1,048,576 positions.
+// TODO(proof #1217): 2 to 64 lanes, each of a context of whole chunks up to 1,048,576 positions.
 pub(crate) fn shape(lanes: u64, ctx: u64, other: bool) -> Reply<()> {
     use crate::engine::qwen4::KV_CHUNK;
     if !(2..=64).contains(&lanes) || !(KV_CHUNK..=1_048_576).contains(&ctx) || !ctx.is_multiple_of(KV_CHUNK) || other {
@@ -42,7 +42,7 @@ pub(crate) fn shape(lanes: u64, ctx: u64, other: bool) -> Reply<()> {
 }
 
 /// The options the lanes take: they have one form of positions, read images and may draft with DFlash2.
-// TODO(rusty-bends-overhaul): a drafter the lanes do not load is refused, never left out.
+// TODO(proof #1217): a drafter the lanes do not load is refused, never left out.
 pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
     use crate::engine::shared::spec::SpecMethod;
     let drafter = cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
@@ -61,7 +61,7 @@ pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
 /// The lanes verify drafts of the widths of [`lanes::DRAFTS`], each step the widest it has room for. A
 /// start that names other widths is refused: a server's lanes get the widths of its other models, which
 /// [`start_with_grant`] replaces with these.
-// TODO(rusty-bends-overhaul): a start that names draft widths runs exactly those, or does not start.
+// TODO(proof #1217): a start that names draft widths runs exactly those, or does not start.
 fn fixed_widths(cfg: &EngineConfig) -> Reply<()> {
     let Some(asked) = cfg.spec.as_ref().map(|s| &s.draft_k).filter(|ks| !ks.is_empty()) else { return Ok(()) };
     let mut ks = asked.clone();
@@ -107,7 +107,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
 
 /// The HBM a load of several lanes of `cfg` reserves: the total of the plan its worker allocates
 /// ([`lanes::report`]), with the formats the load resolves for its routed experts.
-// TODO(rusty-bends-overhaul): the bytes told before a start are those of the worker's own plan.
+// TODO(proof #1217): the bytes told before a start are those of the worker's own plan.
 pub(crate) fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(lanes::report(cfg, profile)?.2)
 }

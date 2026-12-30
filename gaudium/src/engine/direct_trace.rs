@@ -299,7 +299,7 @@ const NOTES: u64 = 4 << 20;
 
 /// The card memory a load adds to its plan for the engine trace: none unless it is asked for. (A session of
 /// `direct_owner::stock_config` has room beside its plan.) A new load starts with new notes.
-// TODO(rusty-bends-overhaul): the room of the notes belongs to the session that runs the program.
+// TODO(proof #1217): the room of the notes belongs to the session that runs the program.
 pub(crate) fn notes_room() -> u64 {
     ROOM.set(None);
     notes_bytes()
@@ -454,7 +454,7 @@ thread_local! {
 }
 
 /// Adds the reports of programs of which the first `drafts` are the drafter's.
-// TODO(rusty-bends-overhaul): every program counts once, on the thread that ran it.
+// TODO(proof #1217): every program counts once, on the thread that ran it.
 pub(crate) fn count(reports: &[RunReport], drafts: usize) {
     let mut sums = TOOK.get();
     for (i, report) in reports.iter().enumerate() {
@@ -466,7 +466,7 @@ pub(crate) fn count(reports: &[RunReport], drafts: usize) {
 /// Counts what a program took where its reader looks: in `own`, the sums an engine keeps for the reader of
 /// its one request, or else in those of the thread ([`take_reports`]), which the reader of several lanes
 /// takes.
-// TODO(rusty-bends-overhaul): a program counts once, for one of the two.
+// TODO(proof #1217): a program counts once, for one of the two.
 pub(crate) fn tally(own: &mut Option<[Reports; 2]>, report: &RunReport, draft: bool) {
     match own {
         Some(stats) => stats[usize::from(draft)].add(report),
@@ -498,7 +498,7 @@ impl Whole {
     /// A step that ran other descriptors than it has ends its requests, and the model loads again. Missing
     /// signals do not say that the card is at rest, so behind them it stays closed. (A cursor reset adds a
     /// credit. An engine with experts compares their words itself.)
-    // TODO(rusty-bends-overhaul): no result of a step is used unless every part of each of its programs
+    // TODO(proof #1217): no result of a step is used unless every part of each of its programs
     // signalled, and none ran a routed product it does not have.
     fn check(&self, i: usize, r: &RunReport) -> Result<(), Failed> {
         let (signals, others) = r.sobs.split_at(4);
@@ -678,7 +678,7 @@ pub(crate) fn op_prof() -> bool {
 /// What `run` makes of a program the session `built`. The inner error: the session refused to build it, nothing
 /// ran, and another program may be tried. The outer one: it failed while it ran or was released, and the session
 /// is of no use any more.
-// TODO(rusty-bends-overhaul): an error after a program was built is never reported as a refusal.
+// TODO(proof #1217): an error after a program was built is never reported as a refusal.
 fn ran<D, T>(built: Result<D, Error>, run: impl FnOnce(D) -> Result<T, Error>) -> Result<Result<T, Error>, Error> {
     match built {
         Ok(program) => run(program).map(Ok),

@@ -20,7 +20,7 @@ impl SpecStats {
     }
 
     /// One launch verified `k` drafts and accepted the first `accepted`.
-    // TODO(rusty-bends-overhaul): accepted <= k <= the request's width.
+    // TODO(proof #1217): accepted <= k <= the request's width.
     pub fn verified_launch(&mut self, k: usize, accepted: usize) {
         self.launches += 1;
         self.accept_hist[accepted] += 1;

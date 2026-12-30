@@ -44,7 +44,7 @@ pub(super) struct DirectFront {
 impl DirectFront {
     /// Whether every global option is one a standalone Direct owner takes. Only some engines
     /// consume steering (`direct::check_controls`), and a standalone run owns its weight edits.
-    // TODO(rusty-bends-overhaul): a standalone Direct owner opens the card only when it takes
+    // TODO(proof #1217): a standalone Direct owner opens the card only when it takes
     // every global option of the line.
     pub(super) fn standalone(&self) -> bool {
         self.count
@@ -60,7 +60,7 @@ impl DirectFront {
 
     /// Whether every global option is one a routed Direct server takes: those of a standalone
     /// owner, and weight edits, which the routed server checks for each alias.
-    // TODO(rusty-bends-overhaul): a routed Direct server refuses every global option its workers
+    // TODO(proof #1217): a routed Direct server refuses every global option its workers
     // neither take nor check for each alias.
     pub(super) fn routed(&self) -> bool {
         self.count
@@ -78,7 +78,7 @@ impl DirectFront {
 
     /// Whether every global option is one Direct embeddings and FP8 calibration take
     /// (`--load-threads` only).
-    // TODO(rusty-bends-overhaul): Direct embeddings and calibration refuse every global runtime
+    // TODO(proof #1217): Direct embeddings and calibration refuse every global runtime
     // option except the Direct weight-load thread count.
     pub(super) fn load_only(&self) -> bool {
         self.count == self.load
@@ -152,7 +152,7 @@ impl DirectFront {
     }
 
     /// A retired option is refused by its own name before any other rule speaks of the options.
-    // TODO(rusty-bends-overhaul): no command takes effect behind a retired global option.
+    // TODO(proof #1217): no command takes effect behind a retired global option.
     pub(super) fn refuse_retired(&self, mode: &str) {
         if let Some(retired) = self.retired() {
             eprintln!("FAIL: {}", retired.why(mode));
@@ -762,7 +762,7 @@ pub(super) fn teacher_prefix<'a>(forced: &'a [i32], emitted: &[i32]) -> Result<&
     Ok(&forced[..emitted.len().min(forced.len())])
 }
 
-/// TODO(rusty-bends-overhaul): every scored position has the requested ID in both
+/// TODO(proof #1217): every scored position has the requested ID in both
 /// the emitted sequence and the probability readout, in order and without gaps.
 pub(super) fn teacher_nll_from_logprobs(
     tap: &gaudium::logprobs::LogprobTap,
@@ -1072,7 +1072,7 @@ pub(super) enum Forced {
     Ids(Vec<i32>),
 }
 
-// TODO(rusty-bends-overhaul): Every static token of an admitted score request is within the model's vocabulary.
+// TODO(proof #1217): Every static token of an admitted score request is within the model's vocabulary.
 pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(), String> {
     if let Some((pos, &id)) = ids.iter().enumerate().find(|&(_, &id)| id < 0 || id as u64 >= vocab) {
         return Err(format!("--score-rows: {kind} token ID {id} at position {pos} is outside 0..{vocab}"));
@@ -1081,7 +1081,7 @@ pub(super) fn check_score_ids(kind: &str, ids: &[i32], vocab: u64) -> Result<(),
 }
 
 /// `--score-rows` with one reference: `max_new` has to reach its end. (Several each run for their own length.)
-// TODO(rusty-bends-overhaul): an admitted single reference has at most `max_new` tokens.
+// TODO(proof #1217): an admitted single reference has at most `max_new` tokens.
 pub(super) fn check_score_budget(forced: &[i32], max_new: u64) -> Result<(), String> {
     let need = forced.len() as u64;
     if max_new < need {
@@ -1112,7 +1112,7 @@ impl Forced {
     }
 }
 
-// TODO(rusty-bends-overhaul): an accepted list has one entry per request, and `@n` only names a
+// TODO(proof #1217): an accepted list has one entry per request, and `@n` only names a
 // request that has run.
 pub(super) fn check_forced(list: &[Forced], requests: usize, runs: usize) -> Result<(), String> {
     if list.len() != requests || runs != 1 {

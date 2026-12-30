@@ -21,7 +21,7 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    // TODO(rusty-bends-overhaul): every rank consumes its exact old extent and emits its full new extent.
+    // TODO(proof #1217): every rank consumes its exact old extent and emits its full new extent.
     pub fn build(
         link: &mut Link<'_>,
         layout: &Layout,
@@ -99,7 +99,7 @@ impl Plan {
         }
     }
 
-    // TODO(rusty-bends-overhaul): never splice old mutable bytes, even when a file block cuts a field.
+    // TODO(proof #1217): never splice old mutable bytes, even when a file block cuts a field.
     pub fn fill(
         &mut self,
         mut out: &mut [u8],
@@ -164,7 +164,7 @@ impl Pull {
         self.rank == layout.sizes.len()
     }
 
-    // TODO(rusty-bends-overhaul): the received length equals the remaining compact frame, never the full parent length.
+    // TODO(proof #1217): the received length equals the remaining compact frame, never the full parent length.
     pub fn next(
         &mut self,
         link: &mut Link<'_>,

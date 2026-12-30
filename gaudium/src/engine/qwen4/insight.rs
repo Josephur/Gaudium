@@ -10,7 +10,7 @@
 
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::model_spec::ModelSpec;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The description of this engine's step tensors for a model.
 pub fn tap_model(spec: &ModelSpec) -> TapModel {

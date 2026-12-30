@@ -120,7 +120,7 @@ pub(super) enum Route {
     Assistant(Option<Pace>),
 }
 
-// TODO(rusty-bends-overhaul): a request runs the block verifier only on an engine that
+// TODO(proof #1217): a request runs the block verifier only on an engine that
 // prepared it, never with forced tokens or a K=0 opt-out, and a seed only when promoted.
 pub(super) fn route(mode: Mode, non_speculative: bool, forced: bool, pace: Option<Pace>) -> Route {
     if non_speculative || forced {
@@ -203,7 +203,7 @@ pub(super) fn token_ok(id: i32) -> bool {
     id >= 0 && (id as usize) < VOCAB
 }
 
-// TODO(rusty-bends-overhaul): every block that reaches the device has 16 in-vocabulary
+// TODO(proof #1217): every block that reaches the device has 16 in-vocabulary
 // IDs and starts with the last verified token.
 pub(super) fn check_block(ids: &[i32; BLOCK], anchor: i32) -> std::result::Result<(), String> {
     if !token_ok(anchor) {
@@ -223,7 +223,7 @@ pub(super) fn check_block(ids: &[i32; BLOCK], anchor: i32) -> std::result::Resul
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): an answer keeps the anchor, stays in the vocabulary, and a
+// TODO(proof #1217): an answer keeps the anchor, stays in the vocabulary, and a
 // capture-only tap leaves every proposal untouched.
 pub(super) fn check_answer(
     asked: &[i32; BLOCK],
@@ -454,7 +454,7 @@ pub(super) fn decode<T: Target>(
     if plan.max_new == 0 {
         return Ok(out);
     }
-    // TODO(rusty-bends-overhaul): prompt_len + max_new <= target.context() keeps every
+    // TODO(proof #1217): prompt_len + max_new <= target.context() keeps every
     // committed position inside the allocated KV; a block is launched only when its 16
     // rows fit below target.context(), else the tail falls back to T = 1 steps.
     let limit = target.context().min(MAX_CTX);
@@ -522,7 +522,7 @@ pub(super) fn decode<T: Target>(
         } else {
             None
         };
-        // TODO(rusty-bends-overhaul): a plain step writes only the anchor
+        // TODO(proof #1217): a plain step writes only the anchor
         // row at the same cursor as verification and consumes no proposals.
         if !room || (plan.source == Source::Seed && seed.is_none()) {
             part(Phase::Verify);
@@ -608,7 +608,7 @@ pub(super) fn decode<T: Target>(
         out.blocks += 1;
         // (the rows beside the chain only propose for the next block, so they are no drafts that could be accepted)
         out.drafted += block.chain as u64;
-        // TODO(rusty-bends-overhaul): the drafts accepted are the longest prefix of the block's chain that the target draws itself,
+        // TODO(proof #1217): the drafts accepted are the longest prefix of the block's chain that the target draws itself,
         // so the emitted tokens equal the K=0 stream row for row.
         let a = said.accepted;
         if a > block.chain || said.own as usize >= VOCAB {
@@ -654,7 +654,7 @@ pub(super) fn decode<T: Target>(
                 lk.push(tok);
             }
         }
-        // TODO(rusty-bends-overhaul): a pass that reached emission emits at
+        // TODO(proof #1217): a pass that reached emission emits at
         // least one token, and its first `emitted` rows read only the anchor
         // and emitted tokens.
         target.committed(pos, ROWS, emitted).map_err(Fail::device)?;

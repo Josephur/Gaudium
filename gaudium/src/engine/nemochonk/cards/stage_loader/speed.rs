@@ -93,7 +93,7 @@ impl Work {
                 u128::from(d.layers()) + u128::from(d.routed) + u128::from(d.head.unwrap_or(head));
             readout += pass * draft_steps as u128;
         }
-        // TODO(rusty-bends-overhaul): both widths read the target matrix once, and only
+        // TODO(proof #1217): both widths read the target matrix once, and only
         // the stage containing the last block reads the drafter once per draft step.
         *decode.last_mut().unwrap() += readout;
         *verify.last_mut().unwrap() += readout;
@@ -108,7 +108,7 @@ impl Work {
     // K=3 verifies the anchor and all three proposals together. Without a
     // drafter the normal target step writes one row. Prefer the other width
     // only on a tie in the primary deviation.
-    // TODO(rusty-bends-overhaul): both deviations are at most 1e9, so the
+    // TODO(proof #1217): both deviations are at most 1e9, so the
     // secondary key cannot outweigh one primary unit or overflow u64.
     pub(crate) fn decode_score(&self, st: &CardStagePlan, ranks: usize) -> u64 {
         let deviation = |v: &[u128]| {
@@ -133,7 +133,7 @@ impl Work {
         (diff(&self.decode), diff(&self.prefill))
     }
 
-    // TODO(rusty-bends-overhaul): minimizing the largest share bounds all three loads on every nonempty stage.
+    // TODO(proof #1217): minimizing the largest share bounds all three loads on every nonempty stage.
     pub(crate) fn score(&self, st: &CardStagePlan) -> u64 {
         let share = |part: u128, total: u128| (part * 1_000_000_000).div_ceil(total.max(1)) as u64;
         let (decode, prefill) = self.stage(st);
@@ -146,7 +146,7 @@ impl Work {
     }
 }
 
-// TODO(rusty-bends-overhaul): uniform top-k draws without replacement within a row
+// TODO(proof #1217): uniform top-k draws without replacement within a row
 // touch at most the pool. Each independent row adds only previously unseen experts.
 fn routed_reads(pool: u64, k: u32, experts: u32) -> (u128, u128) {
     let pool = u128::from(pool);

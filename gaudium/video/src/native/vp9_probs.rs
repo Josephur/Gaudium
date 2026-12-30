@@ -81,7 +81,7 @@ impl<'a> Bools<'a> {
     }
 
     /// Past the end of the data come zeros, as the specification has it.
-    // TODO(rusty-bends-overhaul): the value stays below the range, and the range in 128..=255.
+    // TODO(proof #1217): the value stays below the range, and the range in 128..=255.
     fn bool(&mut self, p: u8) -> bool {
         let split = 1 + ((self.range - 1) * u32::from(p) >> 8);
         let one = self.value >= split;
@@ -155,7 +155,7 @@ fn distance(step: u32) -> Option<u32> {
 }
 
 /// The probability that `step` turns `p` into (clauses 6.3.5 and 6.3.6).
-// TODO(rusty-bends-overhaul): the result is never zero.
+// TODO(proof #1217): the result is never zero.
 fn moved(step: u32, p: u8) -> Option<u8> {
     let v = distance(step)?;
     let near = |m: u32| match v {
@@ -253,7 +253,7 @@ pub(super) fn read(data: &[u8], k: Kind, p: &mut Probs) -> Result<Modes, String>
 }
 
 /// Moves a probability toward what was counted (clause 8.4.1).
-// TODO(rusty-bends-overhaul): the result lies between the old probability and the counted one, and
+// TODO(proof #1217): the result lies between the old probability and the counted one, and
 // is never zero.
 fn merge(p: &mut u8, [zeros, ones]: [u32; 2], (enough, most): (u32, u32)) {
     let n = u64::from(zeros) + u64::from(ones);

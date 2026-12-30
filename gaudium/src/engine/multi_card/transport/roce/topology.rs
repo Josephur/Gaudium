@@ -54,7 +54,7 @@ pub const NIC_WTD_REQUIRED_CAPS: u64 = NIC_WTD_CAP_LINEAR_RDMA | NIC_WTD_CAP_STR
 ///
 /// Evidence: Tier B `connectivity_autogen_HLS2.cpp` (commit `11f9114b`) + `connectivity_HLS2.csv`
 /// (commit `0297d3d6`) + Grimoire `gaudi2-oam-baseboard-and-port-map.md`.
-// TODO(rusty-bends-overhaul): every returned port lies in `0..24 \ {8, 22, 23}`, forms a valid
+// TODO(proof #1217): every returned port lies in `0..24 \ {8, 22, 23}`, forms a valid
 // `g2cf_proto::network::partition_valid(mask, 0)` scale-up mask, and satisfies symmetry
 // `hls2_scale_up_ports(a, b) == (p, q) <=> hls2_scale_up_ports(b, a) == (q, p)`.
 pub fn hls2_scale_up_ports(src_module: u8, dst_module: u8) -> Result<([u8; 3], [u8; 3]), String> {
@@ -141,7 +141,7 @@ pub struct ScaleUpFirmwareAuth {
 
 impl ScaleUpFirmwareAuth {
     /// Authenticates Stage-5 `nic-up-wtd` firmware before any WTD command may be submitted.
-    // TODO(rusty-bends-overhaul): fails closed on stock firmware, wrong magic, unsupported ABI,
+    // TODO(proof #1217): fails closed on stock firmware, wrong magic, unsupported ABI,
     // missing capabilities, or unverified/zero code-cave readback (`AGENTS.md §6.3`).
     pub fn verify(&self) -> Result<(), String> {
         if self.magic != NIC_WTD_AUTH_MAGIC {
@@ -237,7 +237,7 @@ pub struct RocePreOpenReport {
 ///    every adjacent border hop `r -> r + 1` resolves to 3 valid HLS2 scale-up ports.
 /// 4. `NicRawDb` (or `AutoByPayload`) requires accessible `/dev/infiniband/uverbs*` (`uverbs_accessible > 0`).
 /// 5. `NicWtd` (or `AutoByPayload`) requires authenticated Stage-5 `nic-up-wtd` firmware (`ScaleUpFirmwareAuth::verify`).
-// TODO(rusty-bends-overhaul): pre-open RoCEv2 admission fails closed before any card open whenever
+// TODO(proof #1217): pre-open RoCEv2 admission fails closed before any card open whenever
 // opt-in flag, HLS2 module topology, uverbs access, or Stage-5 firmware auth is missing or invalid.
 pub fn validate_scale_up_roce_admission(
     requested_kind: TransportKind,
@@ -381,7 +381,7 @@ pub struct StripedPortWqe {
 /// - Every local and remote sub-span passes [`CardSpan::checked_hbm`] (which enforces the proved
 ///   `gaudium_base::rattle_bounds::checked_hbm` HBM aperture predicate).
 /// - Every WQE round-trips cleanly through `TxWqe::decode` and `RxWqe::decode`.
-// TODO(rusty-bends-overhaul): striped sub-spans partition `[0, bytes)` contiguously with exact byte
+// TODO(proof #1217): striped sub-spans partition `[0, bytes)` contiguously with exact byte
 // conservation and every sub-span satisfies `gaudium_base::rattle_bounds::checked_hbm`.
 pub fn build_striped_wqes(
     ports: ([u8; 3], [u8; 3]),

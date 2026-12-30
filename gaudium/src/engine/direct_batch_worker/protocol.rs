@@ -89,7 +89,7 @@ pub(super) struct Readouts {
 }
 
 impl Readouts {
-    // TODO(rusty-bends-overhaul): a readout covers reply tokens the parent has, and each step has at
+    // TODO(proof #1217): a readout covers reply tokens the parent has, and each step has at
     // most one of each kind, in order, behind the tokens of the one before.
     pub(super) fn read(&mut self, link: &mut Link, base: u64, generated: usize) -> io::Result<Item> {
         let (step, offset, rows) = (link.recv_u64()?, link.recv_u64()?, link.recv_u64()?);
@@ -108,7 +108,7 @@ impl Readouts {
 }
 
 /// The readouts of a lane step ([`send_lanes`]), each for the request in its lane.
-// TODO(rusty-bends-overhaul): a readout reaches the request whose reply it covers, never the one
+// TODO(proof #1217): a readout reaches the request whose reply it covers, never the one
 // that was in its lane before or comes after.
 pub(super) fn read_lanes(link: &mut Link, active: &[Option<LaneJob>], generated: &[u64], readouts: &mut [Readouts]) -> io::Result<()> {
     let tap_of = |lane: usize| {

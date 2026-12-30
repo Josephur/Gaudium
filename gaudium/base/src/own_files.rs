@@ -23,7 +23,7 @@ pub struct OwnFolder {
 
 impl OwnFolder {
     /// A new folder in `place` whose name starts with `prefix`. An error where files cannot be locked.
-    // TODO(rusty-bends-overhaul): no two live values, of any processes, have one folder.
+    // TODO(proof #1217): no two live values, of any processes, have one folder.
     pub fn new(place: &Path, prefix: &str) -> io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let place = std::path::absolute(place)?;
@@ -60,7 +60,7 @@ impl OwnFolder {
 
     /// Starts `run`, which holds the folder too: if this process is stopped, [`clear_left`] spares the folder
     /// until that program has ended.
-    // TODO(rusty-bends-overhaul): no folder is cleared up while a program started here can still write into it.
+    // TODO(proof #1217): no folder is cleared up while a program started here can still write into it.
     pub fn spawn(&self, mut run: Command) -> io::Result<Child> {
         // SAFETY: the file is open here until the child runs its program.
         unsafe { run.inherit_fd(self.lock.as_raw_fd()) };
@@ -77,7 +77,7 @@ impl Drop for OwnFolder {
 }
 
 /// Removes the folders in `place` whose name starts with `prefix` and whose process ended without doing so.
-// TODO(rusty-bends-overhaul): a folder goes only while this process holds its lock.
+// TODO(proof #1217): a folder goes only while this process holds its lock.
 pub fn clear_left(place: &Path, prefix: &str) {
     clear_left_if(place, prefix, |_| true);
 }
@@ -95,7 +95,7 @@ pub fn clear_left_if(place: &Path, prefix: &str, remove: impl Fn(&Path) -> bool)
 
 /// Verifies that `probe`'s folder supports hard links by linking `src` to `probe` and removing
 /// `probe`. On failure, returns an error that names the folder.
-// TODO(rusty-bends-overhaul): no probe link remains after success, and failure names the folder.
+// TODO(proof #1217): no probe link remains after success, and failure names the folder.
 pub fn check_hard_links(src: &Path, probe: &Path) -> io::Result<()> {
     check_hard_links_with(src, probe, |from, to| fs::hard_link(from, to))
 }

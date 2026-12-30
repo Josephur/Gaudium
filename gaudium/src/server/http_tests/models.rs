@@ -76,18 +76,18 @@ mod cases {
         let cfg_path = dir.0.join("config.json");
         std::fs::write(&cfg_path, cfg_json(8)).unwrap();
         assert_eq!(
-            own_mtp_width(Some(&dir.0), crate::verified::IkMoeForm::IkMoeDense),
+            own_mtp_width(Some(&dir.0), crate::decisions::IkMoeForm::IkMoeDense),
             7
         );
         std::fs::write(&cfg_path, cfg_json(16)).unwrap();
         assert_eq!(
-            own_mtp_width(Some(&dir.0), crate::verified::IkMoeForm::IkMoeDense),
+            own_mtp_width(Some(&dir.0), crate::decisions::IkMoeForm::IkMoeDense),
             15
         );
 
         let mut own = ModelRunOptions::default();
         own.own_mtp = true;
-        own.moe_form = Some(crate::verified::IkMoeForm::IkMoeDense);
+        own.moe_form = Some(crate::decisions::IkMoeForm::IkMoeDense);
         let cfg = ServerConfig {
             dfusion: None,
             host: "127.0.0.1".into(),
@@ -208,9 +208,9 @@ mod cases {
         let spec = crate::model_spec::ModelSpec::from_config_json(cfg_json).unwrap();
 
         // Qwen4-MoE defaults to routed MoE under auto, honors explicit dense/routed.
-        assert!(planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeAuto));
-        assert!(!planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeDense));
-        assert!(planned_moe_routed(&spec, crate::verified::IkMoeForm::IkMoeRouted));
+        assert!(planned_moe_routed(&spec, crate::decisions::IkMoeForm::IkMoeAuto));
+        assert!(!planned_moe_routed(&spec, crate::decisions::IkMoeForm::IkMoeDense));
+        assert!(planned_moe_routed(&spec, crate::decisions::IkMoeForm::IkMoeRouted));
 
         // engine_config_of must not apply Qwen3 chain lookup options to Qwen4-MoE + DFlash2.
         let mut own = ModelRunOptions::default();
@@ -334,7 +334,7 @@ mod cases {
         std::fs::write(dir.join("config.json"), vis_cfg_json).unwrap();
         let mut vis_cfg = cfg;
         vis_cfg.vision = true;
-        let card = crate::verified::VisDevice::VisCard;
+        let card = crate::decisions::VisDevice::VisCard;
         assert_eq!(
             vision_plan_of(&vis_cfg, "q4", &dir, 253_952),
             Some((4096, 16_384, card))
@@ -835,7 +835,7 @@ mod cases {
     #[test]
     fn the_lane_rule_judges_the_method_a_load_runs() {
         use crate::engine::qwen3::spec::SpecMethod;
-        use crate::verified::DraftKind;
+        use crate::decisions::DraftKind;
         let dir = || Some(PathBuf::from("d"));
         let kind = |k: &str, d: Option<PathBuf>| planned_method(k, d).map(|m| m.lane_kind());
         assert_eq!(kind("dspine", dir()), Some(DraftKind::DkDSpine));
@@ -1242,7 +1242,7 @@ mod cases {
     #[test]
     fn moe_parallel_lanes_defaults_vision_and_cache_tiers() {
         use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
-        use crate::verified::IkMoeForm;
+        use crate::decisions::IkMoeForm;
 
         // Both engine and server configs now default `moe_lanes` to enabled (`--moe-lanes off` opts out).
         assert!(ModelRunOptions::default().moe_lanes);

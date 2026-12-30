@@ -302,7 +302,7 @@ pub(super) enum WritingPart<'a> {
 }
 
 impl WritingPart<'_> {
-    // TODO(rusty-bends-overhaul): each program consumes its bound nodes once, with exactly the scratch spans discovered by the probe.
+    // TODO(proof #1217): each program consumes its bound nodes once, with exactly the scratch spans discovered by the probe.
     pub(super) fn take(
         self,
         units: &mut [StageDecodeUnit],

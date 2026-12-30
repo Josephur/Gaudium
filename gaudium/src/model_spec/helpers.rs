@@ -11,7 +11,7 @@ pub const MAX_LAYERS: u64 = 1 << 16;
 
 /// `n`, if a file may claim that many layers under `key`. For every count of layers that is read from a file: memory
 /// for an absurd one can't be had, and Rust then aborts the process instead of returning an error.
-// TODO(rusty-bends-overhaul): no count of layers from a file sizes memory or ends a loop before this accepted it,
+// TODO(proof #1217): no count of layers from a file sizes memory or ends a loop before this accepted it,
 // and an accepted one is at most `MAX_LAYERS`.
 pub(crate) fn checked_layers(key: &str, n: u64) -> Result<u64, String> {
     if n > MAX_LAYERS {

@@ -17,7 +17,7 @@ use super::wire::{self, Piece, ProbeSetup, RadarSetup, WatchdogSetup};
 use crate::fp8::{e4m3_to_f32, f32_to_bf16_rne};
 use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::SynapseApi;
-use crate::verified::{self as v, HbmCat};
+use crate::decisions::{self as v, HbmCat};
 
 /// The command-line mode.
 pub const FLAG: &str = "--nic-selftest";

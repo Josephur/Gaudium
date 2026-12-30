@@ -117,7 +117,7 @@ impl PrefillCtrlLayout {
     }
 
     /// Validates EVERY dynamic per-segment control value before packing ONE contiguous upload.
-    // TODO(rusty-bends-overhaul): prove `cur_pos % 16 == 0`, `cur_pos + valid_rows <= min(ctx_bucket, max_ctx)`,
+    // TODO(proof #1217): prove `cur_pos % 16 == 0`, `cur_pos + valid_rows <= min(ctx_bucket, max_ctx)`,
     // and every token ID on rank 0 lies in `0..vocab_size`.
     pub(crate) fn validate_and_pack(
         &self,
@@ -178,7 +178,7 @@ impl PrefillCtrlLayout {
         buf[self.cur_off..self.cur_off + 4].copy_from_slice(&(cur_pos as u32).to_le_bytes());
         // Pre-populate per-1024-row cursor lines (`cur_pos + ci * 1024`) for on-card eDMA updates
         // in `GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1`.
-        // TODO(rusty-bends-overhaul): every active chunk cursor `cur_pos + ci * 1024` lies in
+        // TODO(proof #1217): every active chunk cursor `cur_pos + ci * 1024` lies in
         // `cur_pos..cur_pos + sub_rows <= ctx_bucket <= max_ctx <= u32::MAX`.
         for (ci, &off) in self.chunk_cur_offs.iter().enumerate() {
             let chunk_pos = cur_pos.saturating_add(u64::from((ci as u32) * 1_024));
@@ -401,7 +401,7 @@ pub(crate) struct CachedPrefillFixed {
     /// `true` iff `dags[i]` is explicitly proven to reference ZERO bytes overlapping `arena.state`
     /// or `bound_lane.lane_span` (eligible for cross-lane sharing under
     /// `GAUDIUM_NEMO_CROSS_LANE_CACHE=1`).
-    // TODO(rusty-bends-overhaul): lane_invariant[i] == true implies no tensor, matrix, eDMA, or
+    // TODO(proof #1217): lane_invariant[i] == true implies no tensor, matrix, eDMA, or
     // reuse span of dags[i] overlaps any lane's KV, indexer, GDP state/conv, or MTP cache.
     pub lane_invariant: Vec<bool>,
     pub template: Vec<FixedStepTemplate>,
@@ -416,7 +416,7 @@ pub(crate) struct CachedPrefillFixed {
 
 /// Releases all `PreparedDag`s owned by `fixed` on `session` if this `Arc` (and each inner
 /// `Arc<PreparedDag>`) is the final owner.
-// TODO(rusty-bends-overhaul): ensures every PreparedDag in a detached donor Arc<CachedPrefillFixed>
+// TODO(proof #1217): ensures every PreparedDag in a detached donor Arc<CachedPrefillFixed>
 // is released on `session` exactly once when its final Arc owner drops without leaking command pages.
 pub(crate) fn release_fixed_if_unique(fixed: Arc<CachedPrefillFixed>, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
     let own = Arc::into_inner(fixed).map_or_else(Vec::new, |inner| inner.dags);
@@ -542,7 +542,7 @@ impl CachedPrefillProgram {
         self.fixed.dags.len() + self.ctx_dags.len()
     }
 
-    // TODO(rusty-bends-overhaul): every ctx_dag is released unconditionally, and every fixed
+    // TODO(proof #1217): every ctx_dag is released unconditionally, and every fixed
     // PreparedDag is released on `session` exactly once when its final Arc owner drops.
     fn release_with(self, mut release_one: impl FnMut(PreparedDag)) {
         for d in self.ctx_dags {
@@ -692,7 +692,7 @@ impl NextReadSpec {
     }
 
     /// Slices the output spans for a contiguous row sub-wave `[row_off .. row_off + rows)`.
-    // TODO(rusty-bends-overhaul): every sliced output subspan stays within its parent prefill handoff span.
+    // TODO(proof #1217): every sliced output subspan stays within its parent prefill handoff span.
     pub(super) fn slice(self, row_off: u32, rows: u32, dim: u32) -> Result<Self, String> {
         let off_bf16 = u64::from(row_off) * u64::from(dim) * 2;
         let len_bf16 = u64::from(rows) * u64::from(dim) * 2;

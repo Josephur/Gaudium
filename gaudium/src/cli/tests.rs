@@ -1012,7 +1012,7 @@ fn score_rows_hold_the_forced_positions_whatever_the_generation_budget() {
 fn q4_direct_dispatch_forwards_kv_and_repeats_the_first_seeded_sampler() {
     use gaudium::engine::{GenParams, GenReport};
     use gaudium::model_spec::ModelSpec;
-    use gaudium::verified::KvDtype::KvBf16;
+    use gaudium::decisions::KvDtype::KvBf16;
     use std::sync::{atomic::AtomicBool, Arc, Mutex};
 
     type Sample = (f32, u64, f32, f32, u64, bool);

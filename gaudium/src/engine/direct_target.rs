@@ -120,7 +120,7 @@ pub const FAMILIES: [DirectTarget; 6] = [
 
 /// Refuses weights no Direct engine reads, from the checkpoint's description alone. The geometry of
 /// such a file is that of its BF16 release, so nothing else notices before the weights are uploaded.
-// TODO(rusty-bends-overhaul): no checkpoint with AutoRound or GPTQ weights, or with a declared format
+// TODO(proof #1217): no checkpoint with AutoRound or GPTQ weights, or with a declared format
 // no engine reads, reaches a device open.
 pub(crate) fn check_weights(spec: &crate::model_spec::ModelSpec) -> Result<(), String> {
     if let Some(format) = &spec.unread_weights {

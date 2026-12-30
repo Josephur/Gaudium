@@ -56,7 +56,7 @@ impl From<bool> for Caches {
 impl From<&crate::model_spec::ModelSpec> for Caches {
     fn from(m: &crate::model_spec::ModelSpec) -> Self {
         match (m.kv_dtype, m.bf16_values) {
-            (crate::verified::KvDtype::KvFp8, _) => Self::Fp8,
+            (crate::decisions::KvDtype::KvFp8, _) => Self::Fp8,
             (_, true) => Self::Bf16,
             _ => Self::Usual,
         }
@@ -141,7 +141,7 @@ fn slot(name: &str, t: u32, odd: bool) -> Option<String> {
 /// The field that holds a recurrent layer's state per chunk (`direct_gdn`), if `name` is one, and
 /// for a wide tile's view of the states the half of `gs` it is in a step from bank `odd`. The other
 /// steps take whole fields: each chunk's slot follows from its position.
-// TODO(rusty-bends-overhaul): a wide tile reads the state one half holds and writes the other, and
+// TODO(proof #1217): a wide tile reads the state one half holds and writes the other, and
 // the next one, of the other parity, reads what it wrote.
 fn chunk_state(name: &str, odd: bool) -> Option<(String, Option<u64>)> {
     layer(name)?;
@@ -216,7 +216,7 @@ pub(super) const PACK_BOUNDS: &str = "#pack.bounds";
 /// The field with the keys or values of a layer in such a tile, a page of BF16 numbers per head, if
 /// `name` is its cache. A tile of several texts keeps nothing, and the caches of the layers hold
 /// their rows in another arrangement, and maybe in other numbers.
-// TODO(rusty-bends-overhaul): no two layers of one drained section share a page: a program never
+// TODO(proof #1217): no two layers of one drained section share a page: a program never
 // writes a page twice.
 fn pack_page(name: &str) -> Option<String> {
     let end = ["kcache", "vcache"].into_iter().find(|end| name.split_once('_').is_some_and(|n| n.1 == *end))?;
@@ -243,7 +243,7 @@ pub(super) fn is_steer_workspace(name: &str) -> bool {
 }
 
 impl Declare {
-    // TODO(rusty-bends-overhaul): resolving a prompt tensor by name alone
+    // TODO(proof #1217): resolving a prompt tensor by name alone
     // must never move a live value into a recycled slot at another width.
     fn place(&mut self, name: &str, slot: Option<&str>) -> Result<()> {
         use std::collections::btree_map::Entry;
@@ -259,7 +259,7 @@ impl Declare {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): only intermediate rows with all users
+    // TODO(proof #1217): only intermediate rows with all users
     // inside the same layer may reuse a drained block's scratch.
     fn work(&mut self, t: u32, name: &str, bytes: u64, outer: bool) -> Result<()> {
         if t >= 64 {
@@ -317,7 +317,7 @@ impl Declare {
                     .map(|a| a.name)
             })
             .collect();
-        // TODO(rusty-bends-overhaul): forward activations can rotate through a
+        // TODO(proof #1217): forward activations can rotate through a
         // distinct pool when all uses are in or adjacent to the named layer.
         // Fused add+norm writes the next layer's input in the preceding layer.
         // Four layers per drained section plus both neighbours fit in eight.
@@ -429,7 +429,7 @@ impl Declare {
     }
 }
 
-// TODO(rusty-bends-overhaul): all physical allocations and each mutually
+// TODO(proof #1217): all physical allocations and each mutually
 // exclusive set of views form aligned partitions without holes or overflow.
 fn reserve(map: &mut BTreeMap<String, Field>, end: &mut u64, name: &str, bytes: u64) -> Result<()> {
     if bytes == 0 || !end.is_multiple_of(CACHE_LINE) || map.contains_key(name) {
@@ -444,24 +444,24 @@ fn reserve(map: &mut BTreeMap<String, Field>, end: &mut u64, name: &str, bytes: 
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): scratch allocations are disjoint across
+// TODO(proof #1217): scratch allocations are disjoint across
 // activations of one graph. Views from other widths are dead until drain.
 // S and convolution rows swap on completed steps, never on token position.
 impl Layout {
-    // TODO(rusty-bends-overhaul): an observer is given the rows of the widest
+    // TODO(proof #1217): an observer is given the rows of the widest
     // step at most, so every row it may ask for is one a step has written.
     /// The rows of a layer's output that steps write and an observer may read.
     pub(super) fn observed_rows(&self) -> u32 {
         self.step_rows.min(crate::nic::layout::OBS_ROWS)
     }
-    // TODO(rusty-bends-overhaul): only those first rows are live during
+    // TODO(proof #1217): only those first rows are live during
     // decode. A tap shared by both graphs can also contain a full prompt
     // tile. Its leading decode plane is disjoint from state and weights.
     pub(super) fn decode_plane(&self, slab: Span, name: &str) -> Result<Span> {
         let f = self.fields.get(name).ok_or("missing Direct output")?;
         let row = self.hidden_row();
         let bytes = u64::from(self.observed_rows()) * row;
-        // TODO(rusty-bends-overhaul): a tapped layer output is a full-width
+        // TODO(proof #1217): a tapped layer output is a full-width
         // field of the widest prompt tile. Any other output is the decode plane.
         let tile = u64::from(self.prompt_rows) * row;
         if bytes == 0 || f.offset < self.state_end || tile < bytes || ![bytes, tile].contains(&f.bytes) {
@@ -470,7 +470,7 @@ impl Layout {
         Ok(slab.subspan(f.offset, f.bytes)?.subspan(0, bytes)?)
     }
     /// Per-layer decode `L{layer}_rid` spans (`4 * top_k` bytes of row 0) for routed models.
-    // TODO(rusty-bends-overhaul): every route span lies inside decode scratch, disjoint from
+    // TODO(proof #1217): every route span lies inside decode scratch, disjoint from
     // weights and recurrent/KV state, and holds at least `top_k` i32 IDs for row 0.
     pub(super) fn route_planes(&self, slab: Span) -> Result<Vec<Span>> {
         if self.geom.experts == 0 || self.geom.top_k == 0 {
@@ -522,7 +522,7 @@ impl Layout {
     /// state as a cold read. `late`: the second tile of a paired launch (`Pair` or `Tall`).
     /// `image_blocked_pair`: images overlapped the 512-row block ending at `end`, forcing serial
     /// 256-row tiles on a layout that otherwise pairs the first page.
-    // TODO(rusty-bends-overhaul): a prompt boundary is marked whole only when it lies in bank 0
+    // TODO(proof #1217): a prompt boundary is marked whole only when it lies in bank 0
     // behind a complete, unpadded, full-width tile at a positive multiple of `kept_rows(self.tall())`
     // within the served context on an execution path compatible with a cold read (paired,
     // long/paged, pairing disabled by this layout, or pairing prevented by images in that block).
@@ -545,7 +545,7 @@ impl Layout {
             && full_width
             && (late || self.long() || !self.pairs() || image_blocked_pair)
     }
-    // TODO(rusty-bends-overhaul): no step runs an attention section that was not prepared.
+    // TODO(proof #1217): no step runs an attention section that was not prepared.
     /// Whether the attention of `w` rows only ever runs on pages, so that a load prepares no
     /// one-page program of it. That of 512 rows needs a row loop, which an owner that routes
     /// experts refuses.
@@ -578,7 +578,7 @@ impl Layout {
 
     /// The depths and the parents of a verify block's rows: a chain, the first row its root. None
     /// where every step is one row.
-    // TODO(rusty-bends-overhaul): every layout with a step of more than one row has them, whichever
+    // TODO(proof #1217): every layout with a step of more than one row has them, whichever
     // form of its programs (by section or whole) the command memory had room for.
     pub(super) fn chain(&self) -> Option<(Vec<u32>, Vec<u32>)> {
         // The drafter context pass of the widest prompt tile reads every depth. A seed has no such
@@ -625,7 +625,7 @@ impl Layout {
 
     /// The numbers of the target's K/V caches and of the attention over them, the same in every
     /// program of the load.
-    // TODO(rusty-bends-overhaul): every program of a load that writes or reads its K/V caches
+    // TODO(proof #1217): every program of a load that writes or reads its K/V caches
     // takes them for the same numbers.
     pub(super) fn numbers(&self) -> Numbers {
         match (self.kv8, self.half_attention()) {
@@ -670,7 +670,7 @@ impl Layout {
         Self::plan_for(graphs, cache, false, Some(ctx), kv.into(), steer_layer)
     }
 
-    // TODO(rusty-bends-overhaul): a seed layout holds no drafter weight,
+    // TODO(proof #1217): a seed layout holds no drafter weight,
     // cache, ring or workspace, and every other field keeps its DSpine rule.
     /// The layout of a DFusion seed verifier's target-only graphs.
     #[cfg(test)]
@@ -687,7 +687,7 @@ impl Layout {
         Self::plan_for(graphs, cache, true, Some(ctx), kv.into(), steer_layer)
     }
 
-    // TODO(rusty-bends-overhaul): a served context is a supported one within the programs'
+    // TODO(proof #1217): a served context is a supported one within the programs'
     // reach, and the long programs serve exactly the contexts above one page.
     fn plan_for(
         graphs: &[(u32, GraphBuilder)],
@@ -709,7 +709,7 @@ impl Layout {
                 d.inspect(*t, &super::sampler::graph(*t, geom.vocab))?;
             }
         }
-        // TODO(rusty-bends-overhaul): two T256 prompt tiles use opposite
+        // TODO(proof #1217): two T256 prompt tiles use opposite
         // halves of the existing local layer pool. Keep separate cross-layer
         // tensors. The depth grid is immutable, and stored once at reset.
         if let Some((_, g)) = graphs.iter().find(|(t, _)| *t == 256) {
@@ -783,7 +783,7 @@ impl Layout {
                 d.constant(&format!("L{i}_{}", crate::engine::qwen3::kv8::KV8_SUFFIX), KV8_TABLE, Feed::Plain)?;
             }
         }
-        // TODO(rusty-bends-overhaul): when steer_layer is None zero bytes are reserved; when
+        // TODO(proof #1217): when steer_layer is None zero bytes are reserved; when
         // Some(sl), sl < geom.layers and all steering scratch spans cover the widest step/tile
         // (with #late copies for paired prompt tiles so concurrent tiles never collide).
         if let Some(sl) = steer_layer {
@@ -840,7 +840,7 @@ impl Layout {
             .filter_map(|(name, slot)| slot.map(|s| (name, s)))
             .collect();
         for group in [Life::Weight, Life::State] {
-            // TODO(rusty-bends-overhaul): every target KV bank is a complete
+            // TODO(proof #1217): every target KV bank is a complete
             // number of pages. Keep these disjoint, contiguous, after weights
             // and before the mutable portion saved by the prefix owner.
             if group == Life::State && long {
@@ -885,7 +885,7 @@ impl Layout {
                 a.state_end = a.bytes;
             }
         }
-        // TODO(rusty-bends-overhaul): a pooled layer temporary always resolves
+        // TODO(proof #1217): a pooled layer temporary always resolves
         // through the prompt map at T>=64. Only those exact decoder buffers
         // can back that map. No live input, KV, state, drafter context or
         // readout crosses the synchronous prefill-to-decode boundary here.
@@ -1033,9 +1033,9 @@ impl Local {
         }
         Ok(Self { area, fp8, rows: 256, all: fp8 || !half, widths: [geom.core(), geom.hidden, geom.inter] })
     }
-    // TODO(rusty-bends-overhaul): one writer and a complete last
+    // TODO(proof #1217): one writer and a complete last
     // read before the same physical slice is assigned to the next layer.
-    // TODO(rusty-bends-overhaul): every site of a tile fits the bank.
+    // TODO(proof #1217): every site of a tile fits the bank.
     pub(super) fn rows(mut self, t: u32) -> Result<Self> {
         if !matches!(t, 256 | 512) {
             return Err(format!("unqualified prompt SRAM tile T{t}").into());
@@ -1111,11 +1111,11 @@ pub(super) fn pair512() -> bool {
 }
 impl Views<'_> {
     /// The keys of a page the scores of the tile are taken against. Packed texts have theirs in the tile.
-    // TODO(rusty-bends-overhaul): a packed tile's rows are among them, and they are whole pieces of 128 keys.
+    // TODO(proof #1217): a packed tile's rows are among them, and they are whole pieces of 128 keys.
     pub(super) fn keys(&self) -> u32 {
         if self.packed { self.t.clamp(128, PACK_ROWS) } else { self.attention.width() }
     }
-    // TODO(rusty-bends-overhaul): a lane's drafter reads and writes the tokens, positions, kept rows
+    // TODO(proof #1217): a lane's drafter reads and writes the tokens, positions, kept rows
     // and target rows of that lane alone.
     pub(super) fn resolve(self, name: &str) -> Result<Span> {
         if let Some(own) = self.own.and_then(|own| own.get(name)) {
@@ -1148,7 +1148,7 @@ impl Views<'_> {
             f
         };
         let whole = self.slab.subspan(f.offset, f.bytes)?;
-        // TODO(rusty-bends-overhaul): Alternate only the 64 named K=0
+        // TODO(proof #1217): Alternate only the 64 named K=0
         // activations. All producers, consumers and taps resolve the same
         // row of the existing T16 scratch. Never move state or weights.
         if self.layout.split_k0
@@ -1182,7 +1182,7 @@ impl Views<'_> {
                 return Ok(local);
             }
         }
-        // TODO(rusty-bends-overhaul): no program of packed texts writes a cache of a layer.
+        // TODO(proof #1217): no program of packed texts writes a cache of a layer.
         let page = pack_page(v.name).filter(|_| self.packed);
         self.part(page.as_deref().unwrap_or(v.name), v.bytes)
     }
@@ -1222,7 +1222,7 @@ pub(super) fn watch_name(layer: u64) -> String {
 }
 impl Layout {
     /// Has the steps of a reply write a row a token for the radar in layer `layer`, behind the rest.
-    // TODO(rusty-bends-overhaul): no other field has a byte of it.
+    // TODO(proof #1217): no other field has a byte of it.
     pub(super) fn watch(&mut self, layer: usize) -> Result<()> {
         // (the plan's fields follow each other without a gap, its end is rounded to a page, and
         // the kept prompt is the last of them: the reset ends in front of it)

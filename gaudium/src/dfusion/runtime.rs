@@ -524,7 +524,7 @@ impl Runtime {
             keys: crate::engine::load_formats::Cache::of(cfg.kv_dtype, false).keys().into(),
             drafter: draft.and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         };
-        // TODO(rusty-bends-overhaul): two formats share a name here only when they compute the same bits.
+        // TODO(proof #1217): two formats share a name here only when they compute the same bits.
         let resolved = match resolved {
             // (the name that seeds of all-weights FP8 have carried from the start)
             WeightPrecision::Fp8All => WeightPrecision::Fp8,
@@ -690,7 +690,7 @@ impl Runtime {
         let start = Instant::now();
         // Enter train even when the queue looks empty. The worker could
         // have popped the final batch and still hold the progress lock.
-        // TODO(rusty-bends-overhaul): consume only permitted examples from
+        // TODO(proof #1217): consume only permitted examples from
         // the current epoch, stopping at the next validation boundary.
         while sh.foreground.load(Ordering::Acquire) == 0
             && sh.ring.enabled.load(Ordering::Acquire)
@@ -929,7 +929,7 @@ impl Runtime {
     }
 }
 
-// TODO(rusty-bends-overhaul): one guard per queued or running request,
+// TODO(proof #1217): one guard per queued or running request,
 // including bypass and other models. Only the final drop can resume idle
 // learning. Nested generation also uses a guard for standalone CLI calls.
 pub(crate) struct Foreground<'a>(&'a Runtime);
@@ -1097,7 +1097,7 @@ impl Runtime {
         }
         let live = (modes.passive || modes.idle) && request.current(version);
         let explicit = label.map(|v| sh.course.group(v));
-        // TODO(rusty-bends-overhaul): no media sentinel or image prompt ID
+        // TODO(proof #1217): no media sentinel or image prompt ID
         // can enter a prompt label, classifier, discovery pass or replay.
         let prompts = !media && o.source.prompts();
         let (task, tasks) = self.request_group(ids, explicit, live && !media);

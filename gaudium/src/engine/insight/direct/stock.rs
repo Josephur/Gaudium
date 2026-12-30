@@ -52,7 +52,7 @@ fn profile(path: &Path, wide: bool) -> Result<(Plan, Release)> {
 
 /// The profile staged at `root`, and whether it is the wide one, which its patch tells. Every other
 /// patch counts as the common one, which the check of the folder then refuses.
-// TODO(rusty-bends-overhaul): a profile is wide exactly if the patch the session opens on is.
+// TODO(proof #1217): a profile is wide exactly if the patch the session opens on is.
 fn staged(root: &Path) -> Result<(Plan, Release, bool)> {
     let image = root.join("images").join(NAME);
     let patch = std::fs::read(root.join("config.json")).unwrap_or_default();
@@ -79,7 +79,7 @@ pub(crate) fn is_wide(root: &Path) -> Result<bool> {
 
 /// The one offer of an owner that sizes no command plan of its own: the largest command arena of a
 /// stock session, on a [`widened`] profile (`wide`) or without one.
-// TODO(rusty-bends-overhaul): the plan's arena equals the untapped session's, and the wide one is
+// TODO(proof #1217): the plan's arena equals the untapped session's, and the wide one is
 // offered only for a session whose patch gives it.
 pub(crate) fn whole_arena(wide: bool) -> Result<StockCommandPlan> {
     let new = if wide { StockCommandPlan::new_wide } else { StockCommandPlan::new };
@@ -101,13 +101,13 @@ fn active<'a>(plan: &'a Plan, root: &Path) -> Result<Deployment<'a>> {
 }
 
 /// Everything [`open`] asks of the profile at `root` before it takes the card, for a load in this process.
-// TODO(rusty-bends-overhaul): a profile that passes here passes every check of [`open`] ahead of the card.
+// TODO(proof #1217): a profile that passes here passes every check of [`open`] ahead of the card.
 pub(crate) fn preflight_active(root: &Path) -> Result<()> {
     active(&staged(root)?.0, root).map(drop)
 }
 
 /// Open the staged profile at `root` with one of `offers`, under `lease`.
-// TODO(rusty-bends-overhaul): no command reaches a NIC core whose image,
+// TODO(proof #1217): no command reaches a NIC core whose image,
 // physical ID and role were not confirmed twice at this open.
 pub(crate) fn open(
     root: &Path,
@@ -148,7 +148,7 @@ pub(crate) fn require_profile(plan: Option<&DirectPlan>, profile: bool, flag: &s
 /// readers' own must be in it beside the one that routes (`nic`). Without it the model is served
 /// without readers beside other models, which the log and `/props` say, and refused alone
 /// ([`options::leave_off`]).
-// TODO(rusty-bends-overhaul): no load plans a reader whose image its worker does not have.
+// TODO(proof #1217): no load plans a reader whose image its worker does not have.
 pub(crate) fn on_routed_images(plan: Option<DirectPlan>, nic: bool) -> std::result::Result<Option<DirectPlan>, String> {
     const ADD: &str = "add --direct-nic <dir> and name a folder with this engine's MME image and the NIC image (a --q4-direct-nic profile) in GAUDIUM_DIRECT_ROUTED_PROFILE";
     let Some(plan) = plan else { return Ok(None) };
@@ -160,7 +160,7 @@ pub(crate) fn on_routed_images(plan: Option<DirectPlan>, nic: bool) -> std::resu
 }
 
 /// `asked`: the options that asked for the readers; `add`: what gives them their profile.
-// TODO(rusty-bends-overhaul): no load that plans a reader starts without a
+// TODO(proof #1217): no load that plans a reader starts without a
 // profile, and the refusal names every option it is for and the one to add.
 fn needs_profile(asked: &[&str], profile: bool, add: &str) -> std::result::Result<(), String> {
     let (options, need, them) = match asked {

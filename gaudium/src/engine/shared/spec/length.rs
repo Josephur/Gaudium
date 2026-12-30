@@ -24,7 +24,7 @@ const LARGEST: u32 = 255;
 
 /// The widths a request that asks for `n` drafts runs, of the `loaded` ones: the narrowest that covers `n`,
 /// and with `below` those narrower than `n` too. `None`: `n` is 0 or more than the widest.
-// TODO(rusty-bends-overhaul): every width returned is a loaded one, one of them covers n, and no other one
+// TODO(proof #1217): every width returned is a loaded one, one of them covers n, and no other one
 // is wider than n.
 fn covering(loaded: &[u64], n: u64, below: bool) -> Option<Vec<u64>> {
     let cover = loaded.iter().copied().filter(|&k| n > 0 && k >= n).min()?;

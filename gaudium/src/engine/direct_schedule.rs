@@ -41,7 +41,7 @@ fn behind<'a>(after: impl Iterator<Item = &'a [usize]>) -> Result<(), String> {
 
 /// The positions of `work` in the order to issue them. `after` holds each one's predecessors, all
 /// at lower positions. Whole numbers only, so every host finds the same order.
-// TODO(rusty-bends-overhaul): the result is a permutation of 0..work.len() in which every operation
+// TODO(proof #1217): the result is a permutation of 0..work.len() in which every operation
 // stands behind all of its predecessors.
 pub(crate) fn time_order(work: &[Work], after: &[Vec<usize>]) -> Result<Vec<usize>, String> {
     let n = work.len();
@@ -144,7 +144,7 @@ impl StepOrder {
     }
 
     /// Critical where card measurements showed it faster, listed everywhere else.
-    // TODO(rusty-bends-overhaul): Critical iff the load is plain, on one card and has a line in this table, and
+    // TODO(proof #1217): Critical iff the load is plain, on one card and has a line in this table, and
     // no lane is longer than that line says.
     fn default_of(load: StepLoad) -> Self {
         let StepLoad { format, plain, cards, lanes, positions } = load;
@@ -188,7 +188,7 @@ mod nodes {
 
     impl StepOrder {
         /// The nodes of one program of a step in this order. Every edge must be written out.
-        // TODO(rusty-bends-overhaul): the result holds each node once, behind the same predecessors, and
+        // TODO(proof #1217): the result holds each node once, behind the same predecessors, and
         // every routed product at its old place behind the same nodes.
         pub(crate) fn issue(self, nodes: Vec<Node>) -> Result<Vec<Node>, String> {
             match self {
@@ -207,7 +207,7 @@ mod nodes {
     /// the places `fixed`, stay behind all that stood before them and ahead of all that stood after:
     /// the firmware counts the matrix descriptors in front of a routed product to find its words. That
     /// binds the scheduler alone, the nodes get no waits from it.
-    // TODO(rusty-bends-overhaul): an order that keeps these edges leaves every such operation at its place.
+    // TODO(proof #1217): an order that keeps these edges leaves every such operation at its place.
     pub(crate) fn seen(nodes: &[Node], fixed: &BTreeSet<usize>) -> Vec<priority::Work> {
         let mut barrier = None;
         let mut work = Vec::with_capacity(nodes.len());
@@ -237,7 +237,7 @@ mod nodes {
     }
 
     /// `nodes` in the order `order` of their places, each waiting for the same nodes as before.
-    // TODO(rusty-bends-overhaul): Ok => order is a permutation that puts every node behind its predecessors.
+    // TODO(proof #1217): Ok => order is a permutation that puts every node behind its predecessors.
     pub(crate) fn reissue(nodes: Vec<Node>, order: &[usize]) -> Result<Vec<Node>, String> {
         if order.len() != nodes.len() || order.iter().any(|&i| i >= nodes.len()) {
             return Err("an order of other operations than the program's".into());
@@ -275,7 +275,7 @@ mod nodes {
     /// `nodes` in time order. Every edge must be written out (`with_tiled_reuse` does that), because
     /// the places of the list no longer say what comes first. A list with other operations than
     /// products and kernels stays as it is.
-    // TODO(rusty-bends-overhaul): the result holds each node once, with the same predecessors.
+    // TODO(proof #1217): the result holds each node once, with the same predecessors.
     pub(crate) fn in_time_order(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
         behind(nodes.iter().map(|n| n.after.as_slice()))?;
         let sram = Arena::sram(SRAM_BYTES).map_err(|e| format!("{e:?}"))?.backing();

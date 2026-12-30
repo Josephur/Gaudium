@@ -98,7 +98,7 @@ const LAST_CALLS: Duration = Duration::from_secs(10);
 struct Inside;
 
 impl Inside {
-    // TODO(rusty-bends-overhaul): no call begins in Rattle once CLOSED is seen, and each that began is on the count
+    // TODO(proof #1217): no call begins in Rattle once CLOSED is seen, and each that began is on the count
     // that `close_for_a_card` waits for.
     fn enter() -> Option<Self> {
         INSIDE.fetch_add(1, SeqCst);
@@ -115,7 +115,7 @@ impl Drop for Inside {
 
 /// Call before this process takes a card. Once it returns, no thread of the process is in Rattle or gets there, so no
 /// panic there can keep the card. An error: the card must not be taken.
-// TODO(rusty-bends-overhaul): Ok means that no call is in Rattle, none will be, and none has panicked.
+// TODO(proof #1217): Ok means that no call is in Rattle, none will be, and none has panicked.
 pub fn close_for_a_card() -> Result<(), String> {
     CLOSED.store(true, SeqCst);
     let start = Instant::now();
@@ -169,7 +169,7 @@ pub fn panic_in(part: Part) {
 }
 
 /// The answer to one call of `part` on `bytes` bytes of input, by the language that is asked for.
-// TODO(rusty-bends-overhaul): in every mode the caller gets the answer of one language alone, and with `both` Rust's.
+// TODO(proof #1217): in every mode the caller gets the answer of one language alone, and with `both` Rust's.
 #[inline]
 #[track_caller]
 pub fn run<T: SameBits>(part: Part, bytes: usize, rust: impl Fn() -> T, rattle: impl Fn() -> T) -> T {
@@ -222,7 +222,7 @@ pub fn compare<T: SameBits>(part: Part, bytes: usize, rust: impl Fn() -> T, ratt
 }
 
 /// What is written of a difference. It is made of these three alone, so that no text of a request gets into a log.
-// TODO(rusty-bends-overhaul): neither the input of a call nor an answer reaches a log.
+// TODO(proof #1217): neither the input of a call nor an answer reaches a log.
 fn difference(part: Part, call: u64, bytes: usize) -> String {
     format!("Rust and Rattle differ in {part:?}, call {call}, {bytes} bytes of input")
 }

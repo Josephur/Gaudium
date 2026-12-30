@@ -67,7 +67,7 @@ use packer::{is_q4_weight_or_table, Qwen4Packer};
 /// Cache rows of a context of `max_ctx` prompt rows (whole KV chunks) with `slack` rows of
 /// drafter positions past it, rounded up to whole KV chunks.
 fn q4_kv_rows(max_ctx: u64, slack: u64) -> u64 {
-    crate::verified::align_up(crate::verified::q4_spec_rows(max_ctx, slack), KV_CHUNK)
+    crate::decisions::align_up(crate::decisions::q4_spec_rows(max_ctx, slack), KV_CHUNK)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -524,10 +524,10 @@ fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
     }
     check_kernels(&spec)?;
     // routed experts by default; `--moe-form dense` runs the dense-masked reference
-    spec.moe_routed = match crate::verified::ikr_decide_moe(true, cfg.moe_form, true) {
-        crate::verified::IkMoeDecision::IkDecRouted => true,
-        crate::verified::IkMoeDecision::IkDecDense => false,
-        crate::verified::IkMoeDecision::IkDecRefused => {
+    spec.moe_routed = match crate::decisions::ikr_decide_moe(true, cfg.moe_form, true) {
+        crate::decisions::IkMoeDecision::IkDecRouted => true,
+        crate::decisions::IkMoeDecision::IkDecDense => false,
+        crate::decisions::IkMoeDecision::IkDecRefused => {
             return Err("Qwen4-MoE: routed MoE refused for this geometry".into())
         }
     };
@@ -643,12 +643,12 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
     cfg: &EngineConfig,
     spec: &mut ModelSpec,
 ) -> Result<BTreeMap<String, crate::fp8::ActScale>, String> {
-    use crate::verified::{
+    use crate::decisions::{
         q4_decide_fp8, q4_is_fp8_refuse, q4_is_fp8_run, Q4Fp8Decision, Q4PrecReq,
     };
     let precision = cfg.precision.form(spec.family);
     if precision == WeightPrecision::HybridMoeFp8 {
-        // TODO(rusty-bends-overhaul): extend Q4PrecReq / q4_decide_fp8 with HybridMoeFp8
+        // TODO(proof #1217): extend Q4PrecReq / q4_decide_fp8 with HybridMoeFp8
         if cfg.fp8_calibrate {
             return Err(
                 "Qwen4-MoE: an FP8 calibration pass measures the BF16 graphs: run it with --precision bf16 or auto"
@@ -789,9 +789,9 @@ fn open_drafters(cfg: &EngineConfig, spec: &ModelSpec) -> Result<Drafters, Strin
 
 /// Why a context of `max_ctx`, planned as `lmax` positions with `slack` rows of a drafter, is past
 /// what the block selection ranks; `None` when it is not.
-// TODO(rusty-bends-overhaul): `None` exactly when `q4_qsa_blocks_fit` holds for `lmax`.
+// TODO(proof #1217): `None` exactly when `q4_qsa_blocks_fit` holds for `lmax`.
 fn context_refusal(max_ctx: u64, lmax: u64, slack: u64) -> Option<String> {
-    if crate::verified::q4_qsa_blocks_fit(lmax, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS) {
+    if crate::decisions::q4_qsa_blocks_fit(lmax, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS) {
         return None;
     }
     // (the message only: --max-ctx is rounded up to whole KV chunks, the drafter's rows
@@ -817,7 +817,7 @@ pub(in crate::engine) fn launch_check(cfg: &EngineConfig) -> Result<crate::engin
     let (mut spec, _) = load_spec(cfg)?;
     validated_ple_layers(&spec)?;
     let (_, _, slack) = open_drafters(cfg, &spec)?;
-    let max_ctx = crate::verified::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
+    let max_ctx = crate::decisions::align_up(cfg.max_ctx.max(KV_CHUNK), KV_CHUNK);
     let lmax = q4_kv_rows(max_ctx, slack);
     if let Some(why) = context_refusal(max_ctx, lmax, slack) {
         return Ok(LaunchCheck::Refused(why));
@@ -937,14 +937,14 @@ pub(in crate::engine) mod tests {
     #[test]
     fn spec_positions_cover_the_last_step() {
         for m in [KV_CHUNK, 4 * KV_CHUNK, 131_072] {
-            let lmax = crate::verified::align_up(crate::verified::q4_spec_rows(m, 8), KV_CHUNK);
+            let lmax = crate::decisions::align_up(crate::decisions::q4_spec_rows(m, 8), KV_CHUNK);
             assert!(lmax >= m - 1 + 8 && lmax.is_multiple_of(KV_CHUNK));
-            assert_eq!(crate::verified::q4_spec_rows(m, 0), m);
+            assert_eq!(crate::decisions::q4_spec_rows(m, 0), m);
         }
-        assert!(crate::verified::q4_spec_path(true, true, false, false));
-        assert!(!crate::verified::q4_spec_path(true, false, false, false));
-        assert!(!crate::verified::q4_spec_path(false, true, false, false));
-        assert!(crate::verified::q4_slot_ok(7, 8) && !crate::verified::q4_slot_ok(8, 8));
+        assert!(crate::decisions::q4_spec_path(true, true, false, false));
+        assert!(!crate::decisions::q4_spec_path(true, false, false, false));
+        assert!(!crate::decisions::q4_spec_path(false, true, false, false));
+        assert!(crate::decisions::q4_slot_ok(7, 8) && !crate::decisions::q4_slot_ok(8, 8));
     }
 
     /// The block selection ranks the index blocks its tie bitmap has a bit for: the model's
@@ -952,13 +952,13 @@ pub(in crate::engine) mod tests {
     /// exact, and a partial last block counts.
     #[test]
     fn qsa_block_limit_covers_the_native_context() {
-        let fit = |p| crate::verified::q4_qsa_blocks_fit(p, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS);
+        let fit = |p| crate::decisions::q4_qsa_blocks_fit(p, QSA_KERNEL_GROUP, QSA_SELECT_MAX_BLOCKS);
         assert!(fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP));
         assert!(!fit(QSA_SELECT_MAX_BLOCKS * QSA_KERNEL_GROUP + 1));
         // the load's order: --max-ctx rounded up to chunks, the drafter's rows added, rounded up
         let positions = |max_ctx: u64, block: u64| {
-            let m = crate::verified::align_up(max_ctx, KV_CHUNK);
-            crate::verified::align_up(crate::verified::q4_spec_rows(m, block), KV_CHUNK)
+            let m = crate::decisions::align_up(max_ctx, KV_CHUNK);
+            crate::decisions::align_up(crate::decisions::q4_spec_rows(m, block), KV_CHUNK)
         };
         for ctx in [262_144, 524_288, 1_048_576] {
             assert!(fit(positions(ctx, 0)) && fit(positions(ctx, 8)));

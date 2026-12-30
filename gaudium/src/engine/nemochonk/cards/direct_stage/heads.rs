@@ -25,7 +25,7 @@ impl DirectStageBackend {
     /// Runs ONLY the final wide-residual readout + RMSNorm (`WresReadNorm`, ~15 µs TPC kernel,
     /// zero LM-head GEMM) leaving normalized BF16 `h_final [rows, dim]` resident in HBM at the
     /// front of `work_base` and returning `(s_hfinal, remaining_work)` with zero D2H traffic.
-    // TODO(rusty-bends-overhaul): `s_hfinal` and `remaining_work` are strictly disjoint subspans
+    // TODO(proof #1217): `s_hfinal` and `remaining_work` are strictly disjoint subspans
     // of `work_base` so subsequent online MTP priming in `remaining_work` never aliases `s_hfinal`.
     pub(super) fn run_final_norm_only_in_hbm(
         &mut self,

@@ -8,7 +8,7 @@
 //! A client that declares nothing gets the conversation exactly as it sent it.
 //!
 //! The decisions (does the request get the instructions, is it refused, where do the
-//! instructions go, how many catalog identifiers are compared) come from the verified core
+//! instructions go, how many catalog identifiers are compared) come from the decision crate
 //! (`core::a2ui`). This module reads the declaration and edits the message list.
 
 use crate::core::a2ui::{
@@ -39,7 +39,7 @@ pub const MAX_PROMPT_BYTES: u64 = 256 * 1024;
 // ------------------------------------------------------------------------------------------------
 // The instructions file (`--a2ui-prompt`): read at start and again whenever it changes on disk.
 // Every request looks at the file's stamp (one `stat`); a changed file is read and checked, and
-// whether it is served comes from the verified core (`PromptPick`): text that fails a check is
+// whether it is served comes from the decision crate (`PromptPick`): text that fails a check is
 // never served, the text served before stays, and the reason is logged once per change of the
 // file (not per request). An editor that saves by truncating and rewriting, or by renaming a new
 // file over the old one, may be caught half-way: the half-written text either fails a check or

@@ -43,12 +43,12 @@ impl Rows {
 
     /// Leaves `most` drafts in the chain. The one behind the last of them sees what its parent sees and
     /// itself, as a row beside the chain does, so from there on they are such rows.
-    // TODO(rusty-bends-overhaul): the chain never grows, and no row changes what it reads.
+    // TODO(proof #1217): the chain never grows, and no row changes what it reads.
     pub(crate) fn limit(&mut self, most: usize) {
         self.chain = self.chain.min(most);
     }
 
-    // TODO(rusty-bends-overhaul): rows 0..=chain are the plain block's rows: row r has depth r and
+    // TODO(proof #1217): rows 0..=chain are the plain block's rows: row r has depth r and
     // sees rows 0..=r alone. A row beside the chain sees its parent's rows and itself, and its parent
     // stands before it one place nearer to the anchor.
     fn new(anchor: u32, sure: &[u32], picked: &[Node]) -> Self {
@@ -120,7 +120,7 @@ impl Rows {
     /// `hints`, those of the rows beside the chain that held that one. `pick` reads the token after a row; it is given the row and
     /// its place behind the anchor. `lost`: whether its error says no more than that this row has no token. Beside the chain that
     /// costs the hints from there on, and not the reply.
-    // TODO(rusty-bends-overhaul): `accepted` counts rows of the chain alone, each the target's own token after the row before it, and
+    // TODO(proof #1217): `accepted` counts rows of the chain alone, each the target's own token after the row before it, and
     // `own` is its token after the last of them, so the emitted tokens are those of the plain steps. The rows of the chain are read
     // in turn, none behind the first wrong draft. Every error of a row of the chain, and every other one of the card, is passed on.
     pub(crate) fn read<E>(&self, hints: bool, lost: impl Fn(&E) -> bool, mut pick: impl FnMut(usize, usize) -> Result<u32, E>) -> Result<Verdict, E> {
@@ -194,7 +194,7 @@ pub(crate) struct Lattice<'a> {
 
 impl<'a> Lattice<'a> {
     /// From the card's tables: candidates (I32 `[places][16]`) and pair scores (F32 `[steps][16][16]`), little endian.
-    // TODO(rusty-bends-overhaul): steps * 16 * 16 scores and (steps + 1) * 16 candidates, so every
+    // TODO(proof #1217): steps * 16 * 16 scores and (steps + 1) * 16 candidates, so every
     // index below stays inside both tables; and every draft is a token of the vocabulary.
     pub(crate) fn new(cand: &[u8], scores: &[u8], vocab: usize, draws: Option<(&'a DevSampleParams, u32)>) -> Result<Self, String> {
         let steps = (cand.len() / (4 * TOPK)).saturating_sub(1);

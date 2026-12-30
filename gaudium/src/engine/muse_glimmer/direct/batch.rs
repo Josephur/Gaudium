@@ -100,14 +100,14 @@ const LANES_PER_CHUNK_PROGRAM: u32 = 4;
 /// single-shot programs (`short_lanes_paged`); otherwise the paged programs hold
 /// `ceil(ctx / KV_CHUNK)` chunks per lane, and all lanes together at most `MAX_CHUNKS` chunk
 /// programs per layer (the chunks of one 1M lane), so the command programs stay within what one lane prepares. HBM fit is the plan's (`plan_report_batch`).
-// TODO(rusty-bends-overhaul): a lane context is a positive multiple of 512; Single holds at most
+// TODO(proof #1217): a lane context is a positive multiple of 512; Single holds at most
 // MAX_BF16_K keys; Paged holds ctx <= chunks * KV_CHUNK <= MAX_CTX keys with lanes * chunks <= MAX_CHUNKS.
 pub(crate) fn lane_context(lanes: u32, ctx: u64) -> std::result::Result<LaneAttn, String> {
     lane_context_with(lanes, ctx, short_lanes_paged(lanes))
 }
 
 /// [`lane_context`] with the choice for short lanes given (`pages`: they are paged as well).
-// TODO(rusty-bends-overhaul): `pages` changes only the attention of a context <= MAX_BF16_K, never
+// TODO(proof #1217): `pages` changes only the attention of a context <= MAX_BF16_K, never
 // whether a context is accepted.
 pub(crate) fn lane_context_with(lanes: u32, ctx: u64, pages: bool) -> std::result::Result<LaneAttn, String> {
     let chunks = ctx.div_ceil(u64::from(KV_CHUNK));
@@ -152,7 +152,7 @@ pub(crate) struct LaneLoad {
 
 const LBF16_BATCH_REFUSAL: &str = "Direct Muse Glimmer --precision lbf16 supports 1 lane only";
 
-// TODO(rusty-bends-overhaul): batched Muse Glimmer entry points reject `--precision lbf16`
+// TODO(proof #1217): batched Muse Glimmer entry points reject `--precision lbf16`
 // before acquiring a card, even when `--lanes 1` is passed.
 fn reject_lbf16_batch(precision: WeightPrecision) -> std::result::Result<(), String> {
     if precision == WeightPrecision::Lbf16 {
@@ -195,7 +195,7 @@ impl LaneLoad {
     }
 
     /// The rows of a run of keys of one KV head in a lane's full-attention caches.
-    // TODO(rusty-bends-overhaul): a lane's keys are whole runs of so many rows, head after head.
+    // TODO(proof #1217): a lane's keys are whole runs of so many rows, head after head.
     fn key_rows(&self) -> std::result::Result<u64, String> {
         Ok(match self.attn()? {
             LaneAttn::Single => self.max_ctx.into(),
@@ -210,7 +210,7 @@ impl LaneLoad {
 
     /// How the lanes attend. Images come in with the prompt tiles, which paged lanes alone have, and so do
     /// the prompt's rows for a drafter.
-    // TODO(rusty-bends-overhaul): lanes that take images or draft read their prompts in tiles.
+    // TODO(proof #1217): lanes that take images or draft read their prompts in tiles.
     pub(crate) fn attn(&self) -> std::result::Result<LaneAttn, String> {
         if self.drafter.present() && self.lanes > MAX_JOINT_LANES {
             return Err(format!("at most {MAX_JOINT_LANES} Muse Glimmer lanes draft together, got {}: serve fewer lanes, or no drafter", self.lanes));
@@ -251,7 +251,7 @@ impl LaneLoad {
     }
 
     /// That HBM by part.
-    // TODO(rusty-bends-overhaul): the parts add up to the total, and the encoder adds what it takes
+    // TODO(proof #1217): the parts add up to the total, and the encoder adds what it takes
     // and changes no other part.
     pub(crate) fn report(&self) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
         report_of(&self.planned().map_err(|e| e.to_string())?, self.formats.fp8(), self.encoder().map_err(|e| e.to_string())?, self.read_bytes())
@@ -574,7 +574,7 @@ impl PagedScratch {
         Ok(self.lane_lines.subspan(u64::from(lane) * CACHE_LINE, 4)?)
     }
 
-    // TODO(rusty-bends-overhaul): units of distinct (page, lane, head) are disjoint and lie inside
+    // TODO(proof #1217): units of distinct (page, lane, head) are disjoint and lie inside
     // their chunk program's group views, which lie inside `part` / `stats`.
     fn unit(&self, l0: u32, n: u32, page: u32, lane: u32, head: u32) -> Result<(Span, Span)> {
         if lane < l0 || lane >= l0 + n || page >= PF_PAGES as u32 || head >= N_KV_HEADS {
@@ -603,7 +603,7 @@ impl PagedScratch {
 
     /// `[part, stats, out]` views of a sliding-window program over lanes `l0..l0 + n`: unit
     /// `2 (lane - l0) + head` of page 0, and the lanes' outputs, for `combine_vp`.
-    // TODO(rusty-bends-overhaul): ring groups of distinct lanes are disjoint and lie in their scratch.
+    // TODO(proof #1217): ring groups of distinct lanes are disjoint and lie in their scratch.
     fn ring_group(&self, l0: u32, n: u32) -> Result<[Span; 3]> {
         let (u0, un) = (LANE_UNITS * u64::from(l0), u64::from(N_KV_HEADS * n));
         let (g0, gn) = (u64::from(N_KV_HEADS * l0), u64::from(N_KV_HEADS * n));
@@ -623,7 +623,7 @@ impl PagedScratch {
 
 /// The span of one-lane ring `ring` (a part of `m`'s ring block) inside `block`, a ring block
 /// laid out as `m`'s.
-// TODO(rusty-bends-overhaul): a ring keeps its offset and size from the one-lane block to `block`,
+// TODO(proof #1217): a ring keeps its offset and size from the one-lane block to `block`,
 // and lies inside `block`.
 fn ring_in(m: &ModelLayout, block: Span, ring: Span) -> Result<Span> {
     let rings = m.rings[0];
@@ -651,7 +651,7 @@ fn groups_of(lanes: u32, per: u32) -> impl Iterator<Item = (u32, u32)> {
 /// not decode (`-1`) is parked at `parked[b]`: the row it writes there is one no later read
 /// sees (the next row of its prompt, which its next tile writes first, or row 0 of a free lane),
 /// and its own rows stay finite.
-// TODO(rusty-bends-overhaul): line b holds cursors[b] when >= 0, else parked[b]; no other word is set.
+// TODO(proof #1217): line b holds cursors[b] when >= 0, else parked[b]; no other word is set.
 fn lane_lines(cursors: &[i32], parked: &[u32]) -> Vec<u8> {
     let mut out = vec![0u8; cursors.len() * CACHE_LINE as usize];
     for (b, &c) in cursors.iter().enumerate() {
@@ -663,7 +663,7 @@ fn lane_lines(cursors: &[i32], parked: &[u32]) -> Vec<u8> {
 }
 
 /// Chunks a paged step runs: those holding key 0..=cursor of the farthest active lane.
-// TODO(rusty-bends-overhaul): 1 <= result <= chunks, and every active lane's keys lie in the chunks run.
+// TODO(proof #1217): 1 <= result <= chunks, and every active lane's keys lie in the chunks run.
 fn step_chunks(cursors: &[i32], max_ctx: u32, chunks: u32) -> Result<u32> {
     if cursors.iter().any(|&c| c >= max_ctx as i32 || c < -1) {
         return Err(format!("batched cursor outside 0..{max_ctx}").into());
@@ -774,7 +774,7 @@ impl BatchLayout {
     /// what a prompt goes on from is the rows of a lane's paged caches, which later rows never write
     /// over, and a copy of its rings, which they do. A shelf has both for one prompt. A single-shot
     /// layout reads no tiles and keeps none.
-    // TODO(rusty-bends-overhaul): the places are disjoint, past every other span of the layout, and
+    // TODO(proof #1217): the places are disjoint, past every other span of the layout, and
     // each holds a lane's ring block or whole chunks of its paged caches.
     fn keeping(mut self, keep: LaneKeep) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|_| keep.slots > 0) else { return Ok(self) };
@@ -816,7 +816,7 @@ impl BatchLayout {
 
     /// The layout with the planes `retain` names behind it, which its steps then write instead of the
     /// ones every layer shares. (Called before [`Self::keeping`].)
-    // TODO(rusty-bends-overhaul): every other span of the layout stays where it is without them.
+    // TODO(proof #1217): every other span of the layout stays where it is without them.
     fn tapped(mut self, retain: Retain) -> Result<Self> {
         let (b, dh) = (u64::from(self.lanes), u64::from(HEAD_DIM));
         let mut arena = Arena::hbm(self.base + self.total_bytes, 64 << 30)?;
@@ -836,7 +836,7 @@ impl BatchLayout {
     /// The layout with the drafter's rings and the drafted steps of every lane behind it, where its one-lane
     /// layout has a drafter. `retain`: the planes such a step leaves whole too. (Called behind
     /// [`Self::tapped`] and before [`Self::keeping`].)
-    // TODO(rusty-bends-overhaul): every other span of the layout stays where it is without them.
+    // TODO(proof #1217): every other span of the layout stays where it is without them.
     fn drafting(mut self, retain: Option<Retain>) -> Result<Self> {
         let Some(m) = self.model.as_ref().filter(|m| m.draft.present) else { return Ok(self) };
         let (first, each) = (self.base + self.total_bytes, m.rings[1].bytes());
@@ -900,7 +900,7 @@ impl BatchLayout {
     }
 
     /// Each lane's query block of layer `unit`, if a step of `each` rows a lane leaves them.
-    // TODO(rusty-bends-overhaul): block `b` is the one lane `b`'s attention reads.
+    // TODO(proof #1217): block `b` is the one lane `b`'s attention reads.
     pub(super) fn kept_queries(&self, unit: usize, each: u32) -> Result<Option<Vec<Span>>> {
         let Some(all) = self.planes_of(each).and_then(|p| p.query(unit)) else { return Ok(None) };
         let each = all.bytes() / u64::from(self.lanes);
@@ -1004,7 +1004,7 @@ impl BatchLayout {
         let formats = formats.into();
         let fp8 = formats.fp8();
         let mut al = Alloc { ar: Arena::hbm(base, capacity)?, base, used: 0 };
-        // TODO(rusty-bends-overhaul): a paged layout's one-lane layout is built at `base` and the
+        // TODO(proof #1217): a paged layout's one-lane layout is built at `base` and the
         // batched spans follow it, so the two never overlap.
         let model = match attn {
             LaneAttn::Paged { .. } => {
@@ -1029,7 +1029,7 @@ impl BatchLayout {
             LaneAttn::Paged { chunks } => u64::from(chunks) * u64::from(KV_CHUNK),
         };
         let ring = u64::from(SWA_RING);
-        // TODO(rusty-bends-overhaul): dense weight span bytes = elems * (1 if fp8 else 2);
+        // TODO(proof #1217): dense weight span bytes = elems * (1 if fp8 else 2);
         // FP8 span matches Fp8Matrix(pitch = K bytes) for [N, K] projections.
         let dense = |elems: u64| if fp8 { elems } else { elems * 2 };
 
@@ -1083,7 +1083,7 @@ impl BatchLayout {
         };
         let mut layers = Vec::with_capacity(N_LAYERS);
         for (l, w) in lw.into_iter().enumerate() {
-            // TODO(rusty-bends-overhaul): a paged lane's K [128, 16384, 2, chunks] and paired V
+            // TODO(proof #1217): a paged lane's K [128, 16384, 2, chunks] and paired V
             // [256, 4096, 4 chunks] have the bytes of b * 2 * full_keys * 128 elements each: BF16 K, and V
             // in the format of the one-lane layout, whose programs write and copy it.
             let (k_cache, v_cache) = match (&model, lane_rings) {
@@ -1168,7 +1168,7 @@ impl BatchLayout {
         let scratch_bytes = al.used - sc0;
         // 4. Optional activation steering (`--steer`), laid out after everything else so
         //    unsteered layouts are byte-for-byte identical.
-        // TODO(rusty-bends-overhaul): steered spans are disjoint from every other span, cache-line
+        // TODO(proof #1217): steered spans are disjoint from every other span, cache-line
         // aligned, and `steer_weight_bytes + steer_scratch_bytes` equals the exact delta over an
         // unsteered layout (up to 4 KiB page rounding).
         let (steer, steer_weight_bytes, steer_scratch_bytes) = match steer_layer {
@@ -1331,7 +1331,7 @@ impl BatchLayout {
 
     /// Views of lane `lane`'s one-row prep in layer `l` of a paged layout: its Q and KV columns,
     /// its line, its grouped query rows and its K and V caches.
-    // TODO(rusty-bends-overhaul): a lane's prep views are its own column, line, query rows and
+    // TODO(proof #1217): a lane's prep views are its own column, line, query rows and
     // caches, disjoint from every other lane's.
     fn prep_views(&self, l: usize, lane: u32) -> Result<[Span; 6]> {
         let pg = self.paged().ok_or("paged program on a single-shot layout")?;
@@ -1376,7 +1376,7 @@ impl BatchLayout {
     /// and lane `lane` (a shelf behind the lanes has the chunks only): the block of every sliding-window ring, whole (`chunk = None`), or the
     /// 16,384-key chunk `chunk` of every full-attention layer. A copy of `rows` prompt rows takes the rings and the
     /// chunks `0..ceil(rows / 16384)`.
-    // TODO(rusty-bends-overhaul): each pair has equal sizes, its staging side lies in the one-lane
+    // TODO(proof #1217): each pair has equal sizes, its staging side lies in the one-lane
     // layout's caches and its lane side in lane `lane`'s, and the pairs of the rings and of chunks
     // 0..n cover rows 0..n * 16384 of every cache.
     fn stage_pairs(&self, lane: u32, chunk: Option<u32>) -> Result<Vec<(Span, Span)>> {
@@ -1815,7 +1815,7 @@ struct RowSlots {
 }
 
 impl RowSlots {
-    // TODO(rusty-bends-overhaul): the four slots are disjoint and inside the SRAM buffer.
+    // TODO(proof #1217): the four slots are disjoint and inside the SRAM buffer.
     fn carve(sram: Span) -> Result<Self> {
         let slot = u64::from(PF_PAGE) * u64::from(ROWS_Q) * 2;
         let at = |i: u64| sram.subspan(i * slot, slot);
@@ -2578,7 +2578,7 @@ fn plan_report_batch_steer(
 fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers: u64) -> std::result::Result<(crate::engine::mem_report::MemReport, u64), String> {
     let mut mem_report = crate::engine::mem_report::MemReport::new();
     mem_report.add(
-        crate::verified::HbmCat::CatWeights,
+        crate::decisions::HbmCat::CatWeights,
         "target-weights",
         match (fp8, layout.model.is_some()) {
             (true, false) => "fp8 dense projections, bf16 embeddings / lm_head / norms",
@@ -2600,17 +2600,17 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
             "batched activations and paged attention partials",
         ),
     };
-    mem_report.add(crate::verified::HbmCat::CatKv, "kv-batch", kv_what, layout.kv_bytes);
-    mem_report.add(crate::verified::HbmCat::CatScratch, "direct-batch-scratch", scratch_what, layout.scratch_bytes);
+    mem_report.add(crate::decisions::HbmCat::CatKv, "kv-batch", kv_what, layout.kv_bytes);
+    mem_report.add(crate::decisions::HbmCat::CatScratch, "direct-batch-scratch", scratch_what, layout.scratch_bytes);
     if layout.model.is_some() {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             "kv-prompt-staging",
             "one lane's caches, which the 512-row prompt tiles read and write",
             layout.staging_bytes,
         );
         mem_report.add(
-            crate::verified::HbmCat::CatScratch,
+            crate::decisions::HbmCat::CatScratch,
             "prompt-scratch",
             "the one-lane prompt and step scratch the prompt tiles run on",
             layout.prefill_bytes,
@@ -2618,12 +2618,12 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     }
     if let Some(m) = layout.model.as_ref().filter(|m| m.draft_bytes > 0) {
         super::engine::add_drafter(&mut mem_report, m);
-        mem_report.add(crate::verified::HbmCat::CatKv, "kv-drafter", "the drafter's rings of each lane", layout.draft_ring_bytes());
-        mem_report.add(crate::verified::HbmCat::CatScratch, "drafted-steps", "the rows of a drafted step of all lanes", layout.draft_scratch_bytes);
+        mem_report.add(crate::decisions::HbmCat::CatKv, "kv-drafter", "the drafter's rings of each lane", layout.draft_ring_bytes());
+        mem_report.add(crate::decisions::HbmCat::CatScratch, "drafted-steps", "the rows of a drafted step of all lanes", layout.draft_scratch_bytes);
     }
     if !layout.kept.is_empty() {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             super::engine::PREFIX_PART,
             "sliding-window caches at kept prompt positions",
             slot_bytes(&layout.kept) - slot_bytes(&layout.kept[layout.slots() * layout.lanes as usize..]),
@@ -2631,7 +2631,7 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     }
     if !layout.shelves.is_empty() {
         mem_report.add(
-            crate::verified::HbmCat::CatKv,
+            crate::decisions::HbmCat::CatKv,
             "kv-park",
             "prompts parked beside the lanes (--prefix-park-gb)",
             layout.shelf_bytes(),
@@ -2639,7 +2639,7 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     }
     if layout.steer_weight_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatWeights,
+            crate::decisions::HbmCat::CatWeights,
             "steer-direction",
             "activation steering direction vector (--steer)",
             layout.steer_weight_bytes,
@@ -2647,7 +2647,7 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     }
     if layout.steer_scratch_bytes > 0 {
         mem_report.add(
-            crate::verified::HbmCat::CatScratch,
+            crate::decisions::HbmCat::CatScratch,
             "steer-workspace",
             "activation steering dose cells and residual buffers (--steer)",
             layout.steer_scratch_bytes,
@@ -2656,7 +2656,7 @@ fn report_of(layout: &BatchLayout, fp8: bool, encoder: Option<[u64; 2]>, readers
     add_taps(&mut mem_report, layout.plane_bytes, readers);
     let accounted = mem_report.total_bytes() - readers;
     if layout.total_bytes > accounted {
-        mem_report.add(crate::verified::HbmCat::CatOther, "layout", "alignment pad", layout.total_bytes - accounted);
+        mem_report.add(crate::decisions::HbmCat::CatOther, "layout", "alignment pad", layout.total_bytes - accounted);
     }
     if let Some(split) = encoder {
         add_vision(&mut mem_report, split);
@@ -2696,7 +2696,7 @@ pub use crate::engine::direct_batch_worker::{
 /// Rows of a lane's prompt the tiled prompt programs read: all but the last, which the batched
 /// step reads (so its pick is an ordinary one). The tiles start at row 0, every 512 rows: they
 /// depend on the prompt's length only, never on the other lanes.
-// TODO(rusty-bends-overhaul): tiled_rows(len) < len, and a tile at base b < tiled_rows(len) is a
+// TODO(proof #1217): tiled_rows(len) < len, and a tile at base b < tiled_rows(len) is a
 // multiple of 512 with b + 512 <= the lane's context whenever len < that context (a multiple of 512).
 fn tiled_rows(prompt_len: usize) -> usize {
     prompt_len.saturating_sub(1)
@@ -2774,7 +2774,7 @@ impl LaneEngine for BatchEngine {
     fn tiled_rows(&self, len: usize) -> usize {
         tiled_rows(len)
     }
-    // TODO(rusty-bends-overhaul): pictures are validated before taking the steering dose so a
+    // TODO(proof #1217): pictures are validated before taking the steering dose so a
     // refused request leaves neither dose, mark nor queued next dose behind.
     fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
         self.check_steer_fault()?;
@@ -2979,7 +2979,7 @@ impl Pictures {
 
     /// The request of lane `lane` with this `prompt` begins, with the images the lane was brought. A
     /// step reads the last row of a prompt by its token, so that is none of an image.
-    // TODO(rusty-bends-overhaul): every row of an image is read by a prompt tile, and a request without
+    // TODO(proof #1217): every row of an image is read by a prompt tile, and a request without
     // images leaves none of an earlier one in place.
     fn begin(&mut self, lane: usize, prompt: &[u32]) -> std::result::Result<(), String> {
         let (pads, marks) = (self.images.spec.pads(), &mut self.marks[lane]);
@@ -3040,7 +3040,7 @@ impl BatchLaneServer {
             .transpose()
             .map_err(|e| e.to_string())?;
         // (an encoder on the host is loaded by then and no longer in what the host has left)
-        // TODO(rusty-bends-overhaul): whatever a load of several lanes takes of the host is weighed at once.
+        // TODO(proof #1217): whatever a load of several lanes takes of the host is weighed at once.
         crate::engine::direct_load::host::check(
             &super::runtime::host_steps(fp8.as_ref(), spec.fp8_quantized, load.drafter, load_threads()),
             vision.as_ref().map(|(vs, _)| LaneImages::stage(&check_cfg, vs)),
@@ -3154,7 +3154,7 @@ impl BatchLaneServer {
 }
 
 impl BatchPrompt {
-    // TODO(rusty-bends-overhaul): every admitted ID names a real embedding,
+    // TODO(proof #1217): every admitted ID names a real embedding,
     // and the prompt leaves room for the first generated token.
     fn validate(&self, max_ctx: usize) -> Result<()> {
         if self.max_new == 0

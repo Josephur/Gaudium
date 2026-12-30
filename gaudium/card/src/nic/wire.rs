@@ -10,7 +10,7 @@ use std::time::Duration;
 use super::cores::{Ack, CoreLink};
 use super::layout as fw;
 use super::twin::RadarShape;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// How long a core gets for one request before it counts as gone.
 pub const TIMEOUT: Duration = Duration::from_millis(1500);
@@ -66,7 +66,7 @@ pub fn pieces(addr: u64, bytes: u64, head: u64, dh: u64, elem: u64) -> Option<Ve
 /// The same for `rows` packed rows of kv head `head` (`dh` codes each at `codes`, a BF16 step each
 /// at `steps`): the codes of a piece lie inside one window, and so do the steps of the rows it
 /// touches. `None`: a window would end inside a step.
-// TODO(rusty-bends-overhaul): the pieces hold every code of the run once and in order, none is
+// TODO(proof #1217): the pieces hold every code of the run once and in order, none is
 // empty, and the steps a piece names are those of its own rows.
 pub fn packed_pieces(codes: u64, steps: u64, rows: u64, head: u64, dh: u64) -> Option<Vec<Piece>> {
     if dh == 0 || steps % 2 != 0 {

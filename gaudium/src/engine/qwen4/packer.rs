@@ -27,7 +27,7 @@
 //! The `1 / S` folded into the mixer and injection matrices is the division the model applies
 //! to their outputs (`silu(W_dn x / S)`, `2 sigmoid(W_inj x / S)`); with `S` a power of two the
 //! scaled BF16 values are exact ([`bf16_scale_pow2`]). Every other tensor is the shared
-//! packer's. Lane positions come from the verified `lane256` (`verified/tensor_bounds.bend`),
+//! packer's. Lane positions come from the verified `lane256` (`gaudium/decisions/src/tensor_bounds.rs`),
 //! the order of the BF16 -> F32 conversion the kernels read with.
 
 use std::borrow::Cow;
@@ -36,7 +36,7 @@ use crate::engine::packer::WeightPacker;
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::model_spec::{ModelSpec, Qwen4Spec};
 use crate::safetensors::{SafetensorsStore, TensorMeta};
-use crate::verified::lane256;
+use crate::decisions::lane256;
 
 /// Per-layer Qwen4 device tensors (`L<l>_<suffix>`) this packer builds.
 const Q4_LAYER_SUFFIXES: [&str; 17] = [
@@ -143,7 +143,7 @@ impl<'a> Qwen4Packer<'a> {
     fn hc_dims(&self) -> Result<(u64, u64, u64), String> {
         let q4 = self.q4()?;
         let h = self.spec.hidden;
-        let rw = crate::verified::q4_hc_stream_dim(q4.hc_count, h)
+        let rw = crate::decisions::q4_hc_stream_dim(q4.hc_count, h)
             .ok_or_else(|| format!("hyper-connection width overflow: {} * {h}", q4.hc_count))?;
         Ok((h, q4.hc_count, rw))
     }
@@ -153,7 +153,7 @@ impl<'a> Qwen4Packer<'a> {
     /// refused, because the reference divides after the projection.
     fn inv_streams(&self) -> Result<f32, String> {
         let s = self.q4()?.hc_count;
-        if !crate::verified::q4_hc_fold_exact(s) {
+        if !crate::decisions::q4_hc_fold_exact(s) {
             return Err(format!(
                 "Qwen4 hc_count {s}: 1/{s} is not an exact power of two, so it cannot be folded into BF16 weights"
             ));

@@ -29,7 +29,7 @@ impl QueueWaiter for Command {
 
 /// An ignored disposition and a blocked signal both outlive exec, and would keep the waiter in the queue for good.
 /// Every other blocked signal stays as the starting thread has it.
-// TODO(rusty-bends-overhaul): no waiter starts that SIGTERM does not end, or whose owner is already gone.
+// TODO(proof #1217): no waiter starts that SIGTERM does not end, or whose owner is already gone.
 fn arm(owner: i32) -> Result<(), Error> {
     const SIG_DFL: usize = 0;
     const SIG_ERR: usize = usize::MAX;

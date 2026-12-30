@@ -187,7 +187,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
     command
 }
 
-// TODO(rusty-bends-overhaul): Verify all immutable profile inputs and
+// TODO(proof #1217): Verify all immutable profile inputs and
 // the same H6 object that the child will inherit, before a card open.
 pub(super) fn coefficients(path: &Path) -> Result<File, String> {
     use g2cf_exec::tpc::{Coefficients, H6_BYTES, H6_VERSION};
@@ -227,7 +227,7 @@ pub(crate) fn preflight(h6: &Path, profile: &Path) -> Result<(), String> {
 
 /// Refuses at the server's start several lanes whose worker would refuse the firmware it inherits
 /// from this process, because no profile was named for it.
-// TODO(rusty-bends-overhaul): lanes without a profile are served only if their worker's own offline
+// TODO(proof #1217): lanes without a profile are served only if their worker's own offline
 // check of the firmware passes.
 pub(crate) fn preflight_lanes() -> Result<(), String> {
     let run = crate::child_program::command()?
@@ -428,7 +428,7 @@ fn spawn(
 /// patch digest. Once a complete `READY` frame is read, the child is in its command loop (`Idle`),
 /// so any digest mismatch closes it cleanly via `CLOSE` in `Drop` rather than leaving it holding
 /// the card.
-// TODO(rusty-bends-overhaul): a complete `READY` frame sets `State::Idle` before digest check so
+// TODO(proof #1217): a complete `READY` frame sets `State::Idle` before digest check so
 // `Drop` always sends `CLOSE` and receives `CLOSED` on mismatch.
 fn finish_ready(worker: &mut Worker) -> io::Result<Result<(), String>> {
     let w = &mut worker.link;
@@ -495,7 +495,7 @@ struct Worker {
 }
 
 impl Drop for Worker {
-    // TODO(rusty-bends-overhaul): A failed exchange, missing close receipt
+    // TODO(proof #1217): A failed exchange, missing close receipt
     // or abnormal process exit quarantines this server's card before reuse.
     // Never return the grant while the process can still touch the device.
     fn drop(&mut self) {

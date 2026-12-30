@@ -16,7 +16,7 @@ pub(crate) struct Commands<T> {
 }
 
 // The engine sees the context per lane after the server has divided the total.
-// TODO(rusty-bends-overhaul): neither overflow nor a total above the measured limit may enable a multi-lane plan.
+// TODO(proof #1217): neither overflow nor a total above the measured limit may enable a multi-lane plan.
 fn measured_total(cfg: &Qwen3Config) -> bool {
     cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= WIDE_TILES_MEASURED_CTX)
 }
@@ -39,12 +39,12 @@ pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
     }
 }
 
-// TODO(rusty-bends-overhaul): an automatic target and full draft head travel together and never override an explicit format.
+// TODO(proof #1217): an automatic target and full draft head travel together and never override an explicit format.
 fn lane_formats(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, original: &Formats, mtp: bool,
     get: impl Fn(&str) -> Option<String>,
 ) -> Option<Formats> {
-    use crate::verified::KvDtype;
+    use crate::decisions::KvDtype;
     if !(2..=4).contains(&cfg.lanes) || !measured_total(cfg) || !mtp || spec.mtp.is_none()
         || (spec.dim, spec.num_blocks, spec.num_moe_blocks()) != (3072, 40, 28)
         || cfg.indexer_kv_dtype == Some(KvDtype::KvBf16)
@@ -72,7 +72,7 @@ fn lane_formats(
 
 /// Admission and launch try the same pair. If either the area or the full head
 /// cannot be placed, start over with the original settings in the common area.
-// TODO(rusty-bends-overhaul): no common-area fallback retains the extra head or the wide command reservation.
+// TODO(proof #1217): no common-area fallback retains the extra head or the wide command reservation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_commands<T>(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, cards: usize, reader: bool, mtp: bool,
@@ -167,7 +167,7 @@ mod tests {
             let explicit = StageFormats::of_load(&nano, WeightPrecision::Auto, settings).unwrap();
             assert!(lane_formats(&cfg, &nano, &explicit, true, |_| None).is_none());
         }
-        cfg.indexer_kv_dtype = Some(crate::verified::KvDtype::KvBf16);
+        cfg.indexer_kv_dtype = Some(crate::decisions::KvDtype::KvBf16);
         assert!(lane_formats(&cfg, &nano, &file, true, |_| None).is_none());
         cfg.indexer_kv_dtype = None;
         cfg.precision = WeightPrecision::Bf16;

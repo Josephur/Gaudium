@@ -18,7 +18,7 @@ pub fn encode(data: &[u8]) -> Vec<u8> {
 }
 
 /// As `gaudium_files::base64::decode`.
-// TODO(rusty-bends-overhaul): the room is never too small: what is decoded has at most three bytes for each
+// TODO(proof #1217): the room is never too small: what is decoded has at most three bytes for each
 // four characters begun.
 pub fn decode(text: &[u8]) -> Option<Vec<u8>> {
     let room = text.len() / 4 * 3 + 3;

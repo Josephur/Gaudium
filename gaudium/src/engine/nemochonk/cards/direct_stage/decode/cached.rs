@@ -2,7 +2,7 @@
 
 use super::*;
 
-// TODO(rusty-bends-overhaul): every bucket keeps lane zero's steady steps, without warming permutations of packed lanes.
+// TODO(proof #1217): every bucket keeps lane zero's steady steps, without warming permutations of packed lanes.
 pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
     let primary = buckets.iter().enumerate().flat_map(move |(i, &bucket)| {
         let widths = if i == 0 { [4, 3, 1, 2, 5] } else { [4, 1, 3, 2, 5] };

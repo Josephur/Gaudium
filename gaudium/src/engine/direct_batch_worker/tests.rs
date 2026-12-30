@@ -1747,7 +1747,7 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
 
 #[test]
 fn batch_worker_process_receives_each_alias_load() {
-    use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+    use crate::{engine::fp8_graph::WeightPrecision, decisions::KvDtype};
 
     const CASE: &str = "GAUDIUM_TEST_WORKER_ALIAS";
     const TEST: &str = "engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load";

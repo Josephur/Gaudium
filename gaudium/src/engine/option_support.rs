@@ -170,7 +170,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
             O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
-        // TODO(rusty-bends-overhaul): an option is honoured here only when the engine reads it.
+        // TODO(proof #1217): an option is honoured here only when the engine reads it.
         D::NemoChonk => match opt {
             O::PrefixCache | O::CacheRam | O::PromptStore => Ok(()),
             O::PrefixPark => Err(NO_NEMO_PARK),
@@ -240,7 +240,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
 
 /// Whether Direct engine `engine` consumes a staged NIC profile directory (`--direct-nic` /
 /// `--q3-direct-nic` / `--q4-direct-nic`). Exhaustive over [`DirectEngine`].
-// TODO(rusty-bends-overhaul): every DirectEngine answers whether it honours a staged NIC profile.
+// TODO(proof #1217): every DirectEngine answers whether it honours a staged NIC profile.
 pub fn direct_honours_nic(engine: DirectEngine) -> Result<(), &'static str> {
     match engine {
         DirectEngine::Gemma4Check => Err(NO_G4_CHECK_NIC),
@@ -255,7 +255,7 @@ pub fn direct_honours_nic(engine: DirectEngine) -> Result<(), &'static str> {
 }
 
 /// Refuses a staged NIC profile directory when `engine` disables NIC sizing and execution.
-// TODO(rusty-bends-overhaul): no Direct preflight accepts a NIC profile that its engine ignores.
+// TODO(proof #1217): no Direct preflight accepts a NIC profile that its engine ignores.
 pub fn check_direct_nic(engine: DirectEngine, has_nic: bool) -> Result<(), String> {
     if !has_nic {
         return Ok(());
@@ -309,7 +309,7 @@ pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
 /// What a Direct load of `engine` does with the options asked of it: `Ok(off)` lists the options
 /// the model is served without (beside other models, `several`), `Err` refuses the load (a process
 /// that serves this model alone).
-// TODO(rusty-bends-overhaul): every LoadOption asked of a Direct load is either honoured by
+// TODO(proof #1217): every LoadOption asked of a Direct load is either honoured by
 // `direct_honours` (or `--kv-scales auto` on Direct Qwen3) or refused before the card is opened.
 fn decide_direct(
     engine: DirectEngine,
@@ -342,7 +342,7 @@ fn decide_direct(
 /// Pre-card load-option check for a standalone Direct engine (`--*-direct` CLI / `DirectLoad`
 /// loads): always refuses unsupported Wave/graph-only options upfront before acquiring the card
 /// (multi-model server routes use [`check_direct_served`]).
-// TODO(rusty-bends-overhaul): standalone Direct loads never open the card with an unsupported
+// TODO(proof #1217): standalone Direct loads never open the card with an unsupported
 // LoadOption silently ignored, regardless of process-global multi-model server state.
 pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(), String> {
     let asked = asked(cfg)?;
@@ -355,7 +355,7 @@ pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(),
 /// engine cannot honour where the server serves this model alone, and otherwise returns what it is
 /// served without, for the start log and `/props`. `server`: options a server holds outside `cfg` (a
 /// `--cache-ram` budget, `--ghost-drafts`).
-// TODO(rusty-bends-overhaul): an option asked of a server's Direct model is honoured, refused or listed.
+// TODO(proof #1217): an option asked of a server's Direct model is honoured, refused or listed.
 pub fn check_direct_served(
     cfg: &EngineConfig,
     engine: DirectEngine,
@@ -405,7 +405,7 @@ pub fn props_member(off: Option<&[crate::nic::options::Unavailable]>) -> String 
 /// policy choose from: `ks`, those for the number of drafts it names (`DraftTokens::widths`), or the
 /// one width it pins (`spec_k` / `force_draft_k`, measurement runs). What the engine was not loaded
 /// with is refused, never served by the policy under the pinned label.
-// TODO(rusty-bends-overhaul): Ok(w) => w is a part of ks, all of it when nothing is named, and [k] for a pin k.
+// TODO(proof #1217): Ok(w) => w is a part of ks, all of it when nothing is named, and [k] for a pin k.
 pub fn pinned_widths(ks: &[u64], params: &GenParams) -> Result<Vec<u64>, String> {
     let pin = match (params.spec_k, params.force_draft_k) {
         (Some(a), Some(b)) if a != b => {
@@ -428,7 +428,7 @@ const PINNED: &str = "a pinned draft width (spec_k / force_draft_k) is only avai
 /// Why a request that pins its draft width cannot run in a lane (`None`: it pins none). Lanes choose
 /// the width of a step they share by the room and the time of all of them, so no pinned width is sure
 /// to run. K=0, which every lane can do, is no such width.
-// TODO(rusty-bends-overhaul): a request a lane takes has no pinned width but 0.
+// TODO(proof #1217): a request a lane takes has no pinned width but 0.
 pub fn lane_pin(params: &GenParams) -> Option<&'static str> {
     let pinned = [params.spec_k, params.force_draft_k].into_iter().flatten().any(|k| k > 0);
     (pinned && !params.non_speculative).then_some(PINNED)

@@ -57,7 +57,7 @@ extern "C" {
 
 /// Normalizes valid UTF-8 `text` to Unicode NFC using the caller's packed tables.
 /// Returns `Cow::Borrowed(text)` whenever every scalar is `< U+0300`.
-// TODO(rusty-bends-overhaul): `gr_nfc` reads only within input/table bounds, writes at most
+// TODO(proof #1217): `gr_nfc` reads only within input/table bounds, writes at most
 // `out.len()` valid UTF-8 bytes when returning `NFC_OK`, and returns exact required capacities
 // on `NFC_NEED_ROOM`.
 pub fn nfc<'a>(

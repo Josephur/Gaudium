@@ -57,7 +57,7 @@ impl Config {
 
 /// Refuses drafter precision options that Direct Qwen4 does not run (its DFlash2 drafter runs in
 /// BF16 only, and a load without a DFlash2 drafter takes no drafter precision setting).
-// TODO(rusty-bends-overhaul): no explicit drafter precision setting is silently dropped on either
+// TODO(proof #1217): no explicit drafter precision setting is silently dropped on either
 // 1-lane or multi-lane Direct Qwen4.
 pub(in crate::engine::qwen4::direct) fn check_drafter_options(cfg: &EngineConfig) -> Reply<()> {
     let has_drafter = cfg
@@ -155,7 +155,7 @@ impl<'a> Planner<'a> {
         Self { options, spec, taps, serving, built: Default::default() }
     }
 
-    // TODO(rusty-bends-overhaul): what is read is the plan of `cfg`, never that of an earlier one.
+    // TODO(proof #1217): what is read is the plan of `cfg`, never that of an earlier one.
     fn read<T>(&self, cfg: &EngineConfig, read: impl FnOnce(&Option<PathBuf>, &Setup) -> Reply<T>) -> Reply<T> {
         let mut built = self.built.borrow_mut();
         let own = &mut built[usize::from(prefix_slots(cfg) > 0)];
@@ -243,12 +243,12 @@ pub(super) fn admit_for(
     let mut base = p.clone();
     base.force_draft_k = None;
     base.spec_k = None;
-    // TODO(rusty-bends-overhaul): the block verifier supports steering when loaded with --steer
+    // TODO(proof #1217): the block verifier supports steering when loaded with --steer
     // (unsteered engines refuse params.steer in request::run_with); step::admit_at stays closed
     // for the 1-row diagnostic engine.
     base.steer = None;
     let budget = step::admit_at(prompt, &base, max_ctx)?;
-    // TODO(rusty-bends-overhaul): a named number of drafts runs in the narrowest step that covers it.
+    // TODO(proof #1217): a named number of drafts runs in the narrowest step that covers it.
     p.draft_tokens.check(k as u64)?;
     let named = matches!(p.draft_tokens, DraftTokens::Fixed(_) | DraftTokens::UpTo(_));
     if named && (p.spec_k.is_some() || p.force_draft_k.is_some()) {
@@ -257,7 +257,7 @@ pub(super) fn admit_for(
     let wide = || p.draft_tokens.widths(&DIRECT_DFLASH2_WIDTHS).map(|w| w.into_iter().max().map_or(0, |w| w.min(k as u64) as usize));
     let adaptive = p.spec_k.is_none() && p.force_draft_k.is_none() && !matches!(p.draft_tokens, DraftTokens::Fixed(_));
     if remote {
-        // TODO(rusty-bends-overhaul): the parent owns the sampling parameters.
+        // TODO(proof #1217): the parent owns the sampling parameters.
         // A worker receives a width and asks for one target pick per committed row.
         if p.force_draft_k.is_some() || p.k0_plain || (p.non_speculative && p.spec_k.is_some()) {
             return Err("incompatible DFlash2 worker controls".into());
@@ -274,7 +274,7 @@ pub(super) fn admit_for(
         }
         return Ok((pin as usize, adaptive, budget));
     }
-    // TODO(rusty-bends-overhaul): a host-picked local request keeps the drafter; its reader picks each verified row in order.
+    // TODO(proof #1217): a host-picked local request keeps the drafter; its reader picks each verified row in order.
     // (a reference stream and the argmax check read one row a step)
     let width = if p.non_speculative || p.k0_plain || p.spec_k == Some(0) || p.force_tokens.is_some() || p.sample_check || p.draft_tokens == DraftTokens::Off {
         0

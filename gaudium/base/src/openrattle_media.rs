@@ -1,7 +1,7 @@
 //! The host modules needed for media decoding, without the device SDK.
 pub use gaudium_both::process;
 pub use gaudium_files::json;
-pub use gaudium_decisions as verified;
+pub use gaudium_decisions as decisions;
 pub mod card_meter;
 pub mod card_node;
 pub mod child_program;

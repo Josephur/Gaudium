@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::SynapseError;
-use crate::verified::{
+use crate::decisions::{
     xf_buf_full, xf_cmd_joins, xf_next_buf, xf_part_full, xf_part_take, xf_take,
 };
 

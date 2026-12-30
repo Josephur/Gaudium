@@ -52,7 +52,7 @@ fn readout(mut bytes: &[u8], tap: Option<&InsightTap>, emitted: usize) -> io::Re
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): every rank drains the matching lane and request before reuse.
+// TODO(proof #1217): every rank drains the matching lane and request before reuse.
 pub(super) fn send(
     stages: &[mpsc::Sender<Microbatch>],
     reader: Option<usize>,

@@ -1,8 +1,8 @@
 //! Model weight packer & RoPE table generator.
 //!
 //! Reads Safetensors shards via zero-copy mmap (`SafetensorsStore`), applies Gaudi 2
-//! deinterleaved lane permutations verified in `gaudium/verified/tensor_bounds.bend`
-//! (`verified::lane128` / `verified::lane256`), and produces device-ready byte slices
+//! deinterleaved lane permutations verified in `gaudium/decisions/src/tensor_bounds.rs`
+//! (`decisions::lane128` / `decisions::lane256`), and produces device-ready byte slices
 //! (`Cow::Borrowed` directly from mmap for un-permuted matrices to avoid multi-GiB host copies).
 
 use std::borrow::Cow;
@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use crate::fp8::bf16_to_f32;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::{SafetensorsStore, TensorMeta};
-use crate::verified::{kv_wv_row, lane128, lane256};
+use crate::decisions::{kv_wv_row, lane128, lane256};
 
 /// Weight packer for Qwen3 & Qwen3.5/3.8 hybrid (Gated DeltaNet + Full Attention) BF16 models.
 pub struct WeightPacker<'a> {
@@ -322,7 +322,7 @@ impl<'a> WeightPacker<'a> {
                     let mut dst = vec![0u8; src.len()];
                     for g in 0..(nkv as usize) {
                         for c in 0..(dh as usize) {
-                            // [kv8] the cache dtype's V row order (`verified/kv_cache.bend`)
+                            // [kv8] the cache dtype's V row order (`gaudium/decisions/src/kv_cache.rs`)
                             let dst_c = kv_wv_row(
                                 c as u64,
                                 dh,

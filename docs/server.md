@@ -19,7 +19,7 @@ models, drafters, media and active NIC services.
 - **The API key** (`--api-key`, or `GAUDIUM_API_KEY`): a request presents it as
   `Authorization: Bearer <key>` or `x-api-key: <key>`. With no key configured every route is open. With
   one, only `GET /health` and the Web UI's files are answered without it; every other route, listed or
-  not, gets `401` (the gate is the verified `route_admit` in `verified/route_auth.bend`; the route table
+  not, gets `401` (the gate is the verified `route_admit` in `gaudium/decisions/src/route_auth.rs`; the route table
   is `server/routes.rs`). A request under `/v1/` or `/gaudium/` that the table does not list also needs
   the key, so a new route is closed by default.
 - **Errors** are JSON. The chat, completion and Responses routes answer in the OpenAI shape
@@ -649,9 +649,9 @@ context ends it. The server watches every reply for this and cuts it. The guard 
   1 to 1048576). `GET /props` reports the server's setting as `loop_guard` (`enabled`, `repeats`,
   `tokens`, `max_period`).
 
-The rules are verified (`gaudium/verified/loop_guard.bend`: when a run of repeats counts and trips, and
-that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends; `cb_loop_need` in
-`circuit_breaker.bend`: the threshold of each period).
+The rules are verified (`gaudium/decisions/src/loop_guard.rs`: when a run of repeats counts and trips, and
+that a cut is final; `gen_end_guarded` in `gaudium/decisions/src/tool_calls.rs`: how a cut reply ends; `cb_loop_need` in
+`gaudium/decisions/src/circuit_breaker.rs`: the threshold of each period).
 
 **In place of `--circuit-breaker`**, which is retired: `--loop-guard 8,128` ends a loop at the breaker's thresholds.
 The logits of every request are checked for NaN and infinity without an option, and a request with such a value ends
