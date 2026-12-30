@@ -503,6 +503,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/shared/spec/`
 
+- `budget.rs`: How many drafts the next step checks, with a plain step as one of the choices and a limit on the time that drafts may lose against plain steps
 - `info.rs`: The speculative runtime of a loaded engine as a readout names it
 - `lookup.rs`: Prompt lookup for every chain drafter: the lookup rows a step appends to the next block's ids (`dspine::append_lookup_tail`), and the host's own search of the …
 - `method.rs`: Which drafter a load runs and how wide it drafts: the choice every family reads from its configuration
