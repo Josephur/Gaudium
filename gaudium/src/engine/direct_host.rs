@@ -900,6 +900,11 @@ impl HostSide {
     }
 }
 
+/// Whether no request came for a moment, so that work for later ones may start (`stop`: one waits).
+pub(super) fn idle_long_enough(stop: &mut dyn FnMut() -> bool) -> bool {
+    host_tier::idle_long_enough(stop)
+}
+
 /// The next request of a card thread (`None`: no more will come). While none waits, `idle` runs;
 /// the test it is given says that one has arrived.
 // TODO(rusty-bends-overhaul): every request received is returned, once and in order.

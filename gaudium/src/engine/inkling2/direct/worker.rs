@@ -279,6 +279,8 @@ pub(crate) struct Server<const CAPTURE: bool = false> {
     counts: Vec<u64>,
     /// The request, and what chooses the drafts of its steps (`None`: it makes none).
     lane: Option<Lane<i32, Option<DraftBudget>>>,
+    /// Where the last request with drafts ended.
+    ended: Option<u64>,
     /// The drafts the last step checked.
     drafted: Vec<i32>,
     /// Steering start queued for the next admission on lane 0.
@@ -399,7 +401,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         self.steer_dirty = false;
         self.steer_auto_probe = probe;
         let marks = self.marks(init_dose);
-        let drafts = DraftBudget::new(&counts);
+        let drafts = DraftBudget::new(&counts).map(DraftBudget::looking);
         self.engine.owner.admit(0, a.prompt.len());
         let started = Instant::now();
         let (session, lease) = self.engine.card();
@@ -458,6 +460,9 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
             }
         }
         self.engine.owner.retire(0);
+        if lane.auxiliary.is_some() {
+            self.ended = Some(lane.pos as u64);
+        }
         let method = METHODS[usize::from(lane.auxiliary.is_some())];
         let mut r = lane.finish(method, eos, cancelled);
         r.park = self.prompts.park_last();
@@ -513,7 +518,14 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         let left = lane.params.max_new.saturating_sub(made as u64);
         let room = if forced || left <= 1 { 0 } else { self.engine.drafts_at(pos) as u64 };
         match self.engine.choose(None, lane.auxiliary.as_ref(), pos, room as usize, left as usize) {
-            0 => Ok((Vec::new(), vec![self.engine.step(last, pos)?], 1)),
+            0 => {
+                let guesses = self.engine.look(lane.auxiliary.as_ref(), pos, room as usize, left as usize);
+                let (pick, drafts) = self.engine.step_beside(last, pos, guesses)?;
+                if let Some(p) = self.lane.as_mut().and_then(|l| l.auxiliary.as_mut()).filter(|_| guesses > 0) {
+                    p.guessed(made, drafts);
+                }
+                Ok((Vec::new(), vec![pick], 1))
+            }
             n => {
                 let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1) as u32;
                 let (drafts, picks) = self.engine.draft_step(last, pos, n)?;
@@ -621,7 +633,8 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
             self.engine.kept(tokens.len());
         }
         if let Some(p) = st.auxiliary.as_mut().filter(|_| !reading && !tokens.is_empty()) {
-            p.saw(drafts.len() as u64, tokens.len() - 1, Some(self.engine.against_plain()));
+            p.saw(drafts.len() as u64, tokens.len() - 1, Some(self.engine.spent()));
+            p.compare(&st.generated);
         }
         self.engine.owner.drafted(drafts.len());
         self.drafted = drafts;
@@ -712,7 +725,11 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
     fn idle(&mut self, stop: &mut dyn FnMut() -> bool) -> Reply<()> {
         let may_save = direct_steer::prompt_may_store(self.steer_dirty);
         let (session, lease) = self.engine.card();
-        self.prompts.idle_saving(session, may_save, stop, &|| lease.verify().map_err(|e| e.to_string()))
+        self.prompts.idle_saving(session, may_save, stop, &|| lease.verify().map_err(|e| e.to_string()))?;
+        match self.ended {
+            Some(pos) => self.engine.prepare_near(pos, stop),
+            None => Ok(()),
+        }
     }
 
     fn prompt_rows(&self) -> Option<[u64; 2]> {
@@ -804,6 +821,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
             pictures,
             counts,
             lane: None,
+            ended: None,
             drafted: Vec::new(),
             steer_next: SteerStart::Fixed(0.0),
             steer_active: 0.0,

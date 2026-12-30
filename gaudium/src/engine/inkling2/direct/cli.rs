@@ -245,7 +245,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 if room == 0 {
                     next = during(Phase::Verify, || e.step(next, pos))?;
                     if let Some(p) = &mut policy {
-                        p.saw(0, 0, Some(e.against_plain()));
+                        p.saw(0, 0, Some(e.spent()));
                         let of = ran.entry(0).or_default();
                         *of = (of.0 + 1, of.1 + e.step_ms);
                     }
@@ -264,7 +264,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 e.kept(row + 1);
                 drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.saw(room as u64, row, Some(e.against_plain()));
+                    p.saw(room as u64, row, Some(e.spent()));
                 }
                 let of = ran.entry(room as u64).or_default();
                 *of = (of.0 + 1, of.1 + e.step_ms);

@@ -45,7 +45,7 @@ use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner
 use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_refusal::{left_something, preparation_failed};
 use crate::engine::shared::lease::Lease;
-use crate::engine::shared::spec::DraftBudget;
+use crate::engine::shared::spec::{DraftBudget, StepTook};
 use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::verified::mtp_ctx_seen;
@@ -444,14 +444,15 @@ fn run(session: &mut DagSession, seq: &[&Ready], what: &str) -> std::result::Res
 enum StepKey {
     /// The step of one row over this many context chunks.
     One(u64),
-    /// The step of this many rows: the last token's and one for every draft it checks.
+    /// The same with the drafter's context of its row, for a request that may draft again.
+    Kept(u64),
+    /// The step of this many rows, the last token's and one for every draft it checks, and the drafter's
+    /// context of them.
     Check(u64, u64),
     /// The drafter's block over this many context chunks, for a step of this many rows.
     Block(u64, u64),
     /// The blocks of the lanes of this set in one, for a step of this many rows of each.
     Blocks(u64, u64, u64),
-    /// The drafter's context of the rows a step of this many left.
-    Context(u64),
     /// The step the lanes of this set share, over this many context chunks and rows of each.
     Lanes(u64, u64, u64),
     /// The context of this many rows a shared step left, from this one of all its rows on.
@@ -480,10 +481,10 @@ impl StepKey {
     /// [`plan::wanted_steps`] names them (`None`: a graph of the drafter).
     fn wanted(self) -> Option<(u64, usize, u64)> {
         match self {
-            Self::One(nch) => Some((nch, 1, 1)),
+            Self::One(nch) | Self::Kept(nch) => Some((nch, 1, 1)),
             Self::Check(nch, rows) => Some((nch, 1, rows)),
             Self::Lanes(nch, rows, set) => Some((nch, set.count_ones() as usize, rows)),
-            Self::Block(..) | Self::Blocks(..) | Self::Context(_) | Self::Taps(..) => None,
+            Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => None,
         }
     }
 }
@@ -872,8 +873,10 @@ pub(crate) struct Engine {
     pub follow: bool,
     /// What the last step took, without preparing its programs.
     pub step_ms: f64,
-    /// The context chunks it read.
-    step_chunks: u64,
+    /// The context chunks it read, and those a step of one row reads there.
+    step_chunks: [u64; 2],
+    /// Whether the drafter guessed beside the last step.
+    guessed: bool,
     /// The same of every step by its shape, for the choice of the next ones.
     pub(super) pace: Pace,
     /// Rows of the last step, of each lane that had a part in it.
@@ -1022,7 +1025,8 @@ impl Engine {
             markov: 0,
             follow: false,
             step_ms: 0.0,
-            step_chunks: 1,
+            step_chunks: [1; 2],
+            guessed: false,
             pace: Pace::default(),
             width: 0,
             readers: OneLane::default(),
@@ -1473,7 +1477,7 @@ impl Engine {
             self.ensure(&[StepKey::One(1)])?;
             if self.model.drafter.is_some() {
                 // (a request times every draft count before it chooses)
-                self.ensure(&[StepKey::Context(1)])?;
+                self.ensure(&[StepKey::Kept(1)])?;
                 draft::COUNTS.iter().try_for_each(|&n| self.ensure(&Self::drafting(1, n + 1)))?;
             }
         }
@@ -1493,8 +1497,13 @@ impl Engine {
 
     /// The graph uses of a drafting step over `nch` context chunks that checks `rows` rows, in the
     /// order they run.
-    fn drafting(nch: u64, rows: u64) -> [StepKey; 3] {
-        [StepKey::Block(nch, rows), StepKey::Check(nch, rows), StepKey::Context(rows)]
+    fn drafting(nch: u64, rows: u64) -> [StepKey; 2] {
+        [StepKey::Block(nch, rows), StepKey::Check(nch, rows)]
+    }
+
+    /// The graph of a step without drafts, of a request that `follow`s with the drafter's context or not.
+    fn plain(follow: bool, nch: u64) -> StepKey {
+        if follow { StepKey::Kept(nch) } else { StepKey::One(nch) }
     }
 
     /// The graph of one use, lowered.
@@ -1503,13 +1512,14 @@ impl Engine {
         let g = || self.model.drafter.as_ref().ok_or("a load without a drafter");
         Ok(match key {
             StepKey::One(nch) => (plan::lane_lower(d, &self.model.plan, nch, 1)?, format!("step ({nch} chunks)")),
-            StepKey::Check(nch, rows) => (plan::lane_lower(d, &self.model.plan, nch, rows)?, format!("step of {rows} rows ({nch} chunks)")),
+            StepKey::Kept(nch) => (draft::step(g()?, d, &self.model.plan, nch, 1)?, format!("step and drafter context ({nch} chunks)")),
+            StepKey::Check(nch, rows) => (draft::step(g()?, d, &self.model.plan, nch, rows)?, format!("step of {rows} rows ({nch} chunks)")),
             StepKey::Block(nch, rows) => (draft::block(g()?, nch, rows, 1)?, format!("drafter block for {rows} rows ({nch} chunks)")),
             StepKey::Blocks(nch, rows, set) => {
                 let n = set.count_ones() as usize;
                 (draft::block(g()?, nch, rows, n)?, format!("drafter block for {rows} rows of each of {n} lanes ({nch} chunks)"))
             }
-            StepKey::Context(rows) | StepKey::Taps(rows, _) => (draft::context(g()?, rows)?, format!("drafter context T={rows}")),
+            StepKey::Taps(rows, _) => (draft::context(g()?, rows)?, format!("drafter context T={rows}")),
             StepKey::Lanes(nch, rows, set) => {
                 let n = set.count_ones() as usize;
                 (
@@ -1538,7 +1548,11 @@ impl Engine {
         }
         match (key, &self.model.drafter) {
             (StepKey::Taps(_, row), Some(g)) => draft::step_names(g, &self.model.d, l, &bufs, row),
-            (StepKey::Block(..) | StepKey::Context(_), Some(g)) => draft::step_names(g, &self.model.d, l, &bufs, 0),
+            (StepKey::Block(..), Some(g)) => draft::step_names(g, &self.model.d, l, &bufs, 0),
+            (StepKey::Kept(_) | StepKey::Check(..), Some(g)) => {
+                let names = draft::step_names(g, &self.model.d, l, &bufs, 0)?;
+                Ok(bufs.into_iter().chain(names).collect())
+            }
             _ => Ok(bufs),
         }
     }
@@ -1601,6 +1615,9 @@ impl Engine {
                 );
             }
             self.steps.insert(at, step);
+            if let Some((nch, 1, rows)) = key.wanted() {
+                self.pace.prepared(nch, rows, t.elapsed().as_secs_f64() * 1e3);
+            }
             self.programs.add(Programs { made: 1, again: u64::from(!self.seen.insert(at)), gone: 0, spent: t.elapsed() });
         }
         Ok(())
@@ -2011,24 +2028,47 @@ impl Engine {
 
     /// One decode step: `tok` at position `pos`; returns the arg-max of the next position.
     pub(crate) fn step(&mut self, tok: i32, pos: u64) -> std::result::Result<i32, Failed> {
+        self.step_beside(tok, pos, 0).map(|t| t.0)
+    }
+
+    /// The same, with `n` drafts the drafter guesses behind `tok` in front of it (0: none). The step checks
+    /// none of them.
+    // TODO(rusty-bends-overhaul): the block writes the step's token where the host does, and the step reads
+    // no other row it writes.
+    pub(super) fn step_beside(&mut self, tok: i32, pos: u64, n: u64) -> std::result::Result<(i32, Vec<i32>), Failed> {
         if pos >= self.model.plan.max_ctx {
             return Err(format!("position {pos} is past the context of {}", self.model.plan.max_ctx).into());
         }
         let nch = self.step_chunks(pos);
-        let one = StepKey::One(nch);
+        // (a request without drafts takes the step that is there: the drafter's context costs it less than a
+        // preparation)
+        let there = |k: StepKey| self.steps.contains_key(&(self.lane, k));
+        let follow = self.follow || !there(StepKey::One(nch)) && there(StepKey::Kept(nch));
+        let one = Self::plain(follow && self.model.drafter.is_some(), nch);
         let mut keys = vec![one];
-        if self.follow && self.model.drafter.is_some() {
-            keys.push(StepKey::Context(1));
-        }
+        let words = if n == 0 {
+            vec![("ids", vec![u64::try_from(tok).map_err(s)?]), ("cursor", vec![pos])]
+        } else {
+            let fits = n <= self.drafts_at(pos) as u64;
+            let g = self.model.drafter.as_ref().filter(|_| fits).ok_or_else(|| format!("no {n} drafts at position {pos}"))?;
+            keys.insert(0, StepKey::Block(self.step_chunks(pos + n), n + 1));
+            Self::drafting_words(g, tok, pos, self.markov)?.into()
+        };
         self.ensure(&keys)?;
         let t = Instant::now();
-        self.upload(&[("ids", &[u64::try_from(tok).map_err(s)?]), ("cursor", &[pos])])?;
+        self.upload(&words.iter().map(|(n, w)| (*n, w.as_slice())).collect::<Vec<_>>())?;
         self.run_steps(&keys, "ik2 step").map_err(|e| e.at(format_args!("step at {pos}")))?;
         let at = (self.lane, one);
         (self.last_logits, self.markov) = (LastRows::of(Held::Step(at), &self.steps[&at]), 0);
-        let tok = self.tokens(1, 0)?.0.first().copied();
-        self.took(1, nch, 1, t);
-        tok.ok_or_else(|| "a step without its token".into())
+        let (picks, ids) = self.tokens(1, if n == 0 { 0 } else { n as usize + 1 })?;
+        if n == 0 {
+            self.took(1, [nch; 2], 1, t);
+        } else {
+            (self.width, self.guessed) = (1, true);
+            (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, [nch; 2]);
+        }
+        let tok = picks.first().copied().ok_or("a step without its token")?;
+        Ok((tok, ids.into_iter().skip(1).collect()))
     }
 
     /// The drafts a step at position `pos` can check: none without a drafter or where the block
@@ -2063,15 +2103,16 @@ impl Engine {
             return Err(format!("drafting step at {pos}: draft {t} outside the vocabulary").into());
         }
         self.markov = 0;
-        self.took(1, nch, rows, t);
+        self.took(1, [nch, self.step_chunks(pos)], rows, t);
         Ok((drafts, picks))
     }
 
-    /// A step of `rows` rows of each of `n` lanes over `nch` context chunks ran since `t`.
-    fn took(&mut self, n: usize, nch: u64, rows: u64, t: Instant) {
-        self.width = rows as u32;
-        (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, nch);
-        self.pace.took(n, nch, rows, self.step_ms);
+    /// A step of `rows` rows of each of `n` lanes ran since `t` over `chunks` context chunks, the second
+    /// what one row reads there.
+    fn took(&mut self, n: usize, chunks: [u64; 2], rows: u64, t: Instant) {
+        (self.width, self.guessed) = (rows as u32, false);
+        (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, chunks);
+        self.pace.took(n, chunks[0], rows, self.step_ms);
     }
 
     /// The drafts of a step at `pos` that the lane (`at`; `None`: the only one) takes alone, `room` at
@@ -2080,9 +2121,17 @@ impl Engine {
         self.pace.drafts(seen, room as u64, left, &|n| self.own_ready(at, pos, n))
     }
 
-    /// What a step like the last one takes, of one lane alone, and a plain one there.
-    pub(super) fn against_plain(&self) -> [f64; 2] {
-        self.pace.against(self.width.into(), self.step_chunks)
+    /// The guesses for the drafter to make beside a plain step at `pos` ([`DraftBudget::look`]).
+    pub(super) fn look(&self, seen: Option<&DraftBudget>, pos: u64, room: usize, left: usize) -> u64 {
+        let ready = || draft::COUNTS.iter().any(|&n| self.own_ready(None, pos, n).0);
+        seen.map_or(0, |b| b.look(room as u64, left, ready()))
+    }
+
+    /// What the last step, of one lane alone, took of its request's time ([`Pace::spent`]); one with guesses
+    /// beside it what it was measured to take, half as long again as a plain one at most.
+    pub(super) fn spent(&self) -> StepTook {
+        let took = self.pace.spent(self.width.into(), self.step_chunks);
+        if self.guessed { StepTook { ms: self.step_ms.clamp(took.plain, 1.5 * took.plain), ..took } } else { took }
     }
 
     /// Of the step at position `pos` that ran last `rows` rows are part of the reply: the readers take
@@ -2141,7 +2190,7 @@ impl Engine {
         let (lanes, most) = (self.model.plan.lanes, self.most_rows());
         for (nch, n, rows) in plan::wanted_steps(lanes, most, self.max_chunks).into_iter().take(count) {
             for set in plan::sets(n, lanes) {
-                let own = (Some(Place::Lane(set.trailing_zeros() as usize)), if rows == 1 { StepKey::One(nch) } else { StepKey::Check(nch, rows) });
+                let own = (Some(Place::Lane(set.trailing_zeros() as usize)), if rows == 1 { Self::plain(self.model.drafter.is_some(), nch) } else { StepKey::Check(nch, rows) });
                 let at = if n == 1 { own } else { (None, StepKey::Lanes(nch, rows, set)) };
                 if self.steps.contains_key(&at) || self.session().free_command_pages() < room {
                     continue;
@@ -2153,6 +2202,34 @@ impl Engine {
                 if n > 1 && rows > 1 {
                     self.ensure_uses(&[(None, StepKey::Blocks(nch, rows, set))])?;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Prepares the steps of a request that goes on at `pos`, plain and with every count of drafts, and those of
+    /// the next longer context, while nothing has to make room for them and until `stop` says that a request
+    /// has come. A reply then prepares none of them (#716).
+    // TODO(rusty-bends-overhaul): no program is released for one that is only likely.
+    pub(super) fn prepare_near(&mut self, pos: u64, stop: &mut dyn FnMut() -> bool) -> Result<()> {
+        if self.model.drafter.is_none() {
+            return Ok(());
+        }
+        let last = self.model.plan.max_ctx.saturating_sub(1);
+        let mut quiet = false;
+        for pos in [pos, pos + self.model.d.chunk] {
+            let nch = self.step_chunks(pos.min(last));
+            let steps = std::iter::once(vec![StepKey::Kept(nch)]).chain(draft::COUNTS.iter().rev().map(|&n| Self::drafting(nch, n + 1).to_vec()));
+            for keys in steps {
+                if keys.iter().all(|&k| self.steps.contains_key(&(self.lane, k))) {
+                    continue;
+                }
+                // (one that sends its next request at once must not wait for this)
+                quiet = quiet || crate::engine::direct_host::idle_long_enough(stop);
+                if !quiet || stop() || self.session().free_command_pages() < LARGEST_STEP {
+                    return Ok(());
+                }
+                self.ensure(&keys)?;
             }
         }
         Ok(())
@@ -2170,8 +2247,8 @@ impl Engine {
     pub(super) fn own_ready(&self, lane: Option<Place>, pos: u64, n: u64) -> (bool, u64) {
         let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1);
         let nch = self.step_chunks(pos + rows - 1);
-        let key = if n == 0 { StepKey::One(nch) } else { StepKey::Check(nch, rows) };
-        (self.steps.contains_key(&(lane, key)), nch)
+        let ready = |k: &StepKey| self.steps.contains_key(&(lane, *k));
+        (if n == 0 { [StepKey::Kept(nch), StepKey::One(nch)].iter().any(ready) } else { Self::drafting(nch, rows).iter().all(ready) }, nch)
     }
 
     /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
@@ -2221,7 +2298,7 @@ impl Engine {
         });
         let out = out.collect::<Result<Vec<_>>>()?;
         if let Some(StepKey::Lanes(nch, ..)) = uses.iter().map(|u| u.1).find(|k| matches!(k, StepKey::Lanes(..))) {
-            self.took(turns.len(), nch, rows, t0);
+            self.took(turns.len(), [nch; 2], rows, t0);
         }
         Ok(out)
     }

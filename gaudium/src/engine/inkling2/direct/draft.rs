@@ -1,7 +1,7 @@
 //! The checkpoint's block drafter (`mtp.safetensors`) on Direct: its graphs, as [`mtp`] builds them,
 //! and where their tensors live.
 //!
-//! A drafting step is one submission of three graphs. The *block* drafts `block - 1` tokens behind
+//! A drafting step is one submission of three graphs, the last two of them one program. The *block* drafts `block - 1` tokens behind
 //! the last one and leaves all of them in the step's `ids`. The *check* is the decode step over those
 //! `block` rows: its picks are the tokens a step of one row makes, for as long as the drafts agree
 //! with them. The *context* turns four hidden states of the checked rows into the drafter's own keys
@@ -12,6 +12,7 @@
 //! every prompt, one that starts from kept rows too.
 
 use super::lower::{self, Lowered};
+use super::plan::Plan;
 use super::prompt::Slot;
 use crate::engine::inkling2::{
     ik_graph_ir, ik_linear,
@@ -82,6 +83,12 @@ pub(super) fn block(g: &MtpGeom, nch: u64, rows: u64, lanes: usize) -> Result<Lo
 /// The context of `rows` rows.
 pub(super) fn context(g: &MtpGeom, rows: u64) -> Result<Lowered> {
     lowered(&mtp::build_ctx_graph_ir(g, rows, &[]))
+}
+
+/// The step of `rows` rows that a lane of load `p` takes alone over `nch` chunks, and the context of its rows
+/// behind it in the same program: as one of its own the context held up every step by a launch (#716).
+pub(super) fn step(g: &MtpGeom, d: &IkDims, p: &Plan, nch: u64, rows: u64) -> Result<Lowered> {
+    super::plan::lane_lower(d, p, nch, rows)?.then(context(g, rows)?)
 }
 
 /// The fold of `rows` rows of the unembedding with the recurrent head's output map.
@@ -226,7 +233,7 @@ pub(super) mod tests {
                     let k = pace.drafts(Some(&b), 7, 1000, &|_| (true, nch));
                     assert!(k == 0 || counts.contains(&k));
                     pace.took(1, nch, k + 1, took(k));
-                    b.saw(k, kept.min(k as usize), Some(pace.against(k + 1, nch)));
+                    b.saw(k, kept.min(k as usize), Some(pace.spent(k + 1, [nch; 2])));
                 }
                 // (a trial may fall on this very step)
                 b.saw(want, kept.min(want as usize), None);

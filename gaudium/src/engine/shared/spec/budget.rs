@@ -1,19 +1,40 @@
 //! How many drafts the next step checks, with a plain step as one of the choices and a limit on the time
 //! that drafts may lose against plain steps.
 
-/// What a step takes: its milliseconds, those its programs still take to prepare for each step that
-/// follows, and whether a step like it was timed.
+/// What a step is expected to take: its milliseconds, those its programs still take to prepare (0: they are
+/// ready), the steps such a preparation counts on, and whether a step like it was timed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepCost {
     pub ms: f64,
     pub prepare: f64,
+    pub steps: f64,
     pub timed: bool,
+}
+
+impl StepCost {
+    /// Milliseconds of each of the steps that share its preparation.
+    pub fn each(&self) -> f64 {
+        self.ms + self.prepare / self.steps
+    }
+}
+
+/// What a step took: its milliseconds, and those of a plain step in its stead.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StepTook {
+    pub ms: f64,
+    pub plain: f64,
 }
 
 /// Chooses the drafts of a request's steps. Of the counts the request may have, and none, it takes the one
 /// that makes the most tokens a millisecond by the drafts kept so far. Text whose drafts fail is not known
 /// beforehand, so what drafts lose is counted: a step may draft only while the balance pays for keeping
-/// none of them. One count alone is a fixed one.
+/// none of them. One count alone is a fixed one, without a limit.
+///
+/// Programs that are not prepared take longer to prepare than a short reply may lose. A request that can look
+/// ([`Self::looking`]) therefore has the drafter guess beside plain steps first, which costs little, and the
+/// guesses are compared with the tokens that come anyway. Only text that kept them has programs prepared.
+///
+/// Requests that share a step pay for it together ([`Self::share`]).
 #[derive(Clone, Debug)]
 pub struct DraftBudget {
     /// The counts, the most first.
@@ -29,6 +50,14 @@ pub struct DraftBudget {
     last: usize,
     /// What drafts may still lose, in plain steps.
     balance: f64,
+    /// Whether the drafter can guess beside plain steps, how often it was asked to, the plain steps since, and
+    /// the guesses whose tokens are still to come: how many tokens the reply had before them.
+    looking: bool,
+    looks: u32,
+    since: u32,
+    open: Vec<(usize, Vec<i32>)>,
+    /// The guesses compared and the steps with drafts so far.
+    seen: u32,
     /// Steps since the last one with drafts, and since the last without.
     plain: u32,
     drafted: u32,
@@ -68,13 +97,56 @@ impl DraftBudget {
     const LOOK: u32 = 64;
     const CLOSE: f64 = 1.25;
 
+    /// Guesses to compare before programs are prepared, and how much more tokens a millisecond the step must
+    /// make for that, its preparation included.
+    const LOOKS: u32 = 3;
+    const GAIN: f64 = 1.15;
+
     /// `None` without a count.
     pub fn new(counts: &[u64]) -> Option<Self> {
         let mut counts: Vec<u64> = counts.iter().copied().filter(|&n| n > 0).collect();
         counts.sort_unstable_by(|a, b| b.cmp(a));
         counts.dedup();
         let most = *counts.first()? as usize;
-        Some(Self { counts, kept: vec![0.0; most], tested: vec![0.0; most], runs: Default::default(), last: 1, balance: Self::START, plain: 0, drafted: 0 })
+        Some(Self { counts, kept: vec![0.0; most], tested: vec![0.0; most], runs: Default::default(), last: 1, balance: Self::START, looking: false, looks: 0, since: 0, open: vec![], seen: 0, plain: 0, drafted: 0 })
+    }
+
+    /// The same for a request whose drafter can guess beside plain steps.
+    pub fn looking(self) -> Self {
+        Self { looking: true, ..self }
+    }
+
+    /// The guesses to make beside the next step, a plain one, where `room` drafts fit, `left` tokens are still
+    /// to be made and `ready` says whether a step with drafts is prepared: 0 or the most of the counts.
+    // TODO(rusty-bends-overhaul): a guess is made only where no step with drafts is prepared, and at most
+    // LOOKS of them without a balance.
+    pub fn look(&self, room: u64, left: usize, ready: bool) -> u64 {
+        let most = self.counts[0];
+        if !self.looking || self.counts.len() == 1 || ready || most > room || left <= Self::REST as usize {
+            return 0;
+        }
+        let more = (self.looks + 1).saturating_sub(Self::LOOKS);
+        let due = more == 0 || self.since >= Self::REST.saturating_mul(more) && self.balance >= 0.25;
+        if due { most } else { 0 }
+    }
+
+    /// The drafter guessed `drafts` behind the first `made` tokens of the reply.
+    pub fn guessed(&mut self, made: usize, drafts: Vec<i32>) {
+        (self.looks, self.since) = (self.looks.saturating_add(1), 0);
+        self.open.push((made, drafts));
+    }
+
+    /// The reply is `tokens` now: the guesses that are decided by them count as drafts that were kept or not.
+    pub fn compare(&mut self, tokens: &[i32]) {
+        for (made, drafts) in std::mem::take(&mut self.open) {
+            let come = tokens.get(made..).unwrap_or_default();
+            let kept = drafts.iter().zip(come).take_while(|(a, b)| a == b).count();
+            if kept < come.len().min(drafts.len()) || kept == drafts.len() {
+                self.tested(drafts.len(), kept);
+            } else {
+                self.open.push((made, drafts));
+            }
+        }
     }
 
     /// Whether `n` is one of the counts.
@@ -101,24 +173,32 @@ impl DraftBudget {
 
     /// The drafts of the next step: `room` at most, where `left` tokens are still to be made and
     /// `cost(n, tokens)` is what a step with `n` drafts that makes `tokens` takes.
-    // TODO(rusty-bends-overhaul): the count is one of the request's and at most room, or 0.
+    // TODO(rusty-bends-overhaul): the count is one of the request's and at most room, or 0; one of several
+    // counts has a loss of at most the balance, and programs are prepared for one only where that pays.
     pub fn choose(&self, room: u64, left: usize, cost: &dyn Fn(u64, f64) -> StepCost) -> u64 {
         if let [only] = self.counts[..] {
             return if only <= room { only } else { 0 };
         }
         let plain = cost(0, 1.0);
-        let least = 1.0 / (plain.ms + plain.prepare);
-        let paid = |ms: f64| ms / plain.ms - 1.0 <= self.balance;
+        let least = 1.0 / plain.each();
+        let known = !self.looking || self.seen >= Self::LOOKS;
         let mut best: Option<(u64, f64)> = None;
         let mut fewest = 0;
         for &n in self.counts.iter().filter(|&&n| n <= room) {
             let tokens = self.tokens(n, left);
             let step = cost(n, tokens);
-            if !paid(step.ms) {
+            if step.ms / plain.ms - 1.0 > self.balance {
                 continue;
             }
-            fewest = n;
-            let rate = tokens / (step.ms + step.prepare);
+            let mut rate = tokens / step.each();
+            if step.prepare > 0.0 {
+                rate /= Self::GAIN;
+                if !known || rate <= least {
+                    continue;
+                }
+            } else {
+                fewest = n;
+            }
             if best.is_none_or(|b| rate > b.1) {
                 best = Some((n, rate));
             }
@@ -134,31 +214,51 @@ impl DraftBudget {
         }
     }
 
-    /// A step checked `n` drafts and kept the first `kept`. `ms`: what such a step takes and a plain one
-    /// there, if the step was this request's alone.
+    /// Who pays for a step that several requests share, which takes `ms` where one without drafts takes
+    /// `plain`: `seen` is each one's budget where it drafts, `None` where it has no part in the drafts. All of
+    /// them wait for the drafts, so what is lost if none is kept is lost for each of them, and those that pay
+    /// have equal parts of the whole. The plain steps each payer gives (`None` for the others: one without a
+    /// balance may draft along, as the step takes no longer for that); no list where nobody can pay.
+    // TODO(rusty-bends-overhaul): the parts add up to seen.len() * (ms / plain - 1), and none is above its
+    // budget's balance unless the count is fixed.
+    pub fn share(seen: &[Option<&Self>], ms: f64, plain: f64) -> Option<Vec<Option<f64>>> {
+        let funds = |b: &Self| if b.counts.len() == 1 { f64::INFINITY } else { b.balance };
+        let mut most: Vec<f64> = seen.iter().flatten().map(|b| funds(b)).collect();
+        most.sort_unstable_by(|a, b| b.total_cmp(a));
+        let lost = (ms / plain - 1.0).max(0.0) * seen.len() as f64;
+        let payers = (1..=most.len()).rev().find(|&n| lost / n as f64 <= most[n - 1])?;
+        let part = lost / payers as f64;
+        Some(seen.iter().map(|b| b.filter(|b| part <= funds(b)).map(|_| part)).collect())
+    }
+
+    /// A step checked `n` drafts and kept the first `kept`. `took`: what it took of this request's time
+    /// (`None`: other requests paid for it).
     // TODO(rusty-bends-overhaul): what the steps of a request took beyond a plain step a token is at most
-    // START plain steps and SHARE of the whole.
-    pub fn saw(&mut self, n: u64, kept: usize, ms: Option<[f64; 2]>) {
+    // START plain steps and SHARE of the whole; preparations are beside that.
+    pub fn saw(&mut self, n: u64, kept: usize, took: Option<StepTook>) {
         let kept = kept.min(n as usize);
         if n == 0 {
-            (self.plain, self.drafted) = (self.plain.saturating_add(1), 0);
+            (self.plain, self.drafted, self.since) = (self.plain.saturating_add(1), 0, self.since.saturating_add(1));
         } else {
             (self.plain, self.drafted) = (0, self.drafted.saturating_add(1));
+            self.tested(n as usize, kept);
         }
-        for i in 0..(n as usize).min(kept + 1).min(self.kept.len()) {
+        let Some(t) = took.filter(|t| [t.ms, t.plain].iter().all(|ms| ms.is_finite() && *ms > 0.0)) else { return };
+        let steps = t.ms / t.plain;
+        self.balance = (self.balance + Self::SHARE * steps + 1.0 + kept as f64 - steps).min(Self::MOST);
+    }
+
+    /// Of `n` drafts the first `kept` were what the card chose.
+    fn tested(&mut self, n: usize, kept: usize) {
+        self.seen = self.seen.saturating_add(1);
+        for i in 0..n.min(kept + 1).min(self.kept.len()) {
             self.kept[i] = self.kept[i] * Self::FADE + f64::from(u8::from(i < kept));
             self.tested[i] = self.tested[i] * Self::FADE + 1.0;
             let run = &mut self.runs[self.last][i.min(1)];
             run.kept = run.kept * Self::RUN_FADE + f64::from(u8::from(i < kept));
             run.tested = run.tested * Self::RUN_FADE + 1.0;
         }
-        if n > 0 {
-            self.last = if kept == 0 { 0 } else if kept == n as usize { 2 } else { 1 };
-        }
-        if let Some([took, plain]) = ms.filter(|ms| ms.iter().all(|t| t.is_finite() && *t > 0.0)) {
-            let took = took / plain;
-            self.balance = (self.balance + Self::SHARE * took + 1.0 + kept as f64 - took).min(Self::MOST);
-        }
+        self.last = if kept == 0 { 0 } else if kept == n { 2 } else { 1 };
     }
 }
 
@@ -176,6 +276,14 @@ mod tests {
         }
     }
 
+    fn cost(n: u64) -> StepCost {
+        StepCost { ms: ms(n), prepare: 0.0, steps: 1.0, timed: true }
+    }
+
+    fn alone(n: u64) -> Option<StepTook> {
+        Some(StepTook { ms: ms(n), plain: ms(0) })
+    }
+
     /// The time of a reply whose drafts are kept as `kept` says of each token, against plain steps alone,
     /// and the count of its last step.
     fn reply(kept: &[usize], counts: &[u64]) -> (f64, u64) {
@@ -184,9 +292,9 @@ mod tests {
         while at < kept.len() {
             let left = kept.len() - at;
             let room = if left > 1 { 7 } else { 0 };
-            last = b.choose(room, left, &|n, _| StepCost { ms: ms(n), prepare: 0.0, timed: true });
+            last = b.choose(room, left, &|n, _| cost(n));
             let of = kept[at].min(last as usize).min(left - 1);
-            b.saw(last, of, Some([ms(last), ms(0)]));
+            b.saw(last, of, alone(last));
             took += ms(last);
             at += of + 1;
         }
@@ -236,21 +344,113 @@ mod tests {
     #[test]
     fn counts_room_and_preparation() {
         assert!(DraftBudget::new(&[]).is_none() && DraftBudget::new(&[0]).is_none());
-        let timed = |n: u64, _: f64| StepCost { ms: ms(n), prepare: 0.0, timed: true };
+        let timed = |n: u64, _: f64| cost(n);
         let mut fixed = DraftBudget::new(&[7]).unwrap();
-        (0..50).for_each(|_| fixed.saw(7, 0, Some([ms(7), ms(0)])));
+        (0..50).for_each(|_| fixed.saw(7, 0, alone(7)));
         assert_eq!([7, 6].map(|room| fixed.choose(room, 100, &timed)), [7, 0]);
         let mut b = DraftBudget::new(&[7, 3, 1]).unwrap();
-        (0..20).for_each(|_| b.saw(7, 7, Some([ms(7), ms(0)])));
+        (0..20).for_each(|_| b.saw(7, 7, alone(7)));
         assert_eq!([7, 6, 2, 0].map(|room| b.choose(room, 100, &timed)), [7, 3, 1, 0]);
         assert_eq!((b.tokens(2, 100), b.has(2), b.tokens(7, 3)), (1.0, false, 3.0));
         assert_eq!(b.choose(7, 100, &|n, _| StepCost { prepare: if n == 0 { 0.0 } else { 90.0 }, ..timed(n, 0.0) }), 0);
         // single drafts of which 0.65 are kept make hardly more than a plain step
         let mut close = DraftBudget::new(&[1, 7]).unwrap();
-        (0..60).for_each(|i| close.saw(1, usize::from(i % 20 < 13), Some([ms(1), ms(0)])));
+        (0..60).for_each(|i| close.saw(1, usize::from(i % 20 < 13), alone(1)));
         close.balance = 1.0;
         close.drafted = 1;
         let seen = |known: bool| close.choose(2, 100, &|n, _| StepCost { timed: n > 0 || known, ..timed(n, 0.0) });
         assert_eq!([seen(true), seen(false)], [1, 0]);
+    }
+
+    /// A request that can look prepares nothing before the drafter guessed right beside plain steps, then the
+    /// count that pays; guesses that fail become rare; one that cannot look goes by what is assumed.
+    #[test]
+    fn programs_are_prepared_for_drafts_that_were_seen_to_be_kept() {
+        let prepare = [(1, 55.0), (3, 65.0), (7, 85.0)];
+        for (right, most_looks) in [(true, 4), (false, 40)] {
+            let mut b = DraftBudget::new(&[7, 3, 1]).unwrap().looking();
+            let (mut ready, mut tokens, mut looks, mut lost) = (vec![], vec![0i32], 0, 0.0);
+            while tokens.len() < 2000 {
+                let needs = |n: u64| prepare.iter().find(|c| c.0 == n && !ready.contains(&n)).map_or(0.0, |c| c.1);
+                let left = 2000 - tokens.len();
+                let n = b.choose(7, left, &|n, tokens| StepCost { prepare: needs(n), steps: (left as f64 / tokens).clamp(1.0, 64.0), ..cost(n) });
+                let look = if n == 0 { b.look(7, left, !ready.is_empty()) } else { 0 };
+                assert!(n == 0 || b.seen >= DraftBudget::LOOKS);
+                if n > 0 && !ready.contains(&n) {
+                    ready.push(n);
+                }
+                let made = tokens.len();
+                if look > 0 {
+                    looks += 1;
+                    b.guessed(made, (0..7).map(|i| if right { made as i32 + i } else { -1 }).collect());
+                }
+                let kept = if right { (n as usize).min(left - 1) } else { 0 };
+                tokens.extend((made..=made + kept).map(|t| t as i32));
+                let took = ms(n) + if look > 0 { 1.5 } else { 0.0 };
+                lost += took / ms(0) - 1.0 - kept as f64;
+                b.saw(n, kept, Some(StepTook { ms: took, plain: ms(0) }));
+                b.compare(&tokens);
+            }
+            assert_eq!(ready.contains(&7), right, "{ready:?}");
+            assert!((3..=most_looks + 3 * usize::from(right)).contains(&looks), "{looks} looks");
+            assert!(right || lost <= DraftBudget::START + DraftBudget::SHARE * 2000.0 * 1.01, "{lost}");
+        }
+        let cold = |n: u64, _: f64| StepCost { prepare: if n == 0 { 0.0 } else { 65.0 }, steps: 64.0, ..cost(n) };
+        assert_eq!(DraftBudget::new(&[7, 3, 1]).unwrap().looking().choose(7, 500, &cold), 0);
+        assert!(DraftBudget::new(&[7, 3, 1]).unwrap().choose(7, 500, &cold) > 0);
+        assert_eq!(DraftBudget::new(&[7]).unwrap().looking().choose(7, 500, &cold), 7);
+        assert_eq!([(6, 100), (7, 8), (7, 100)].map(|(room, left)| DraftBudget::new(&[7, 3]).unwrap().looking().look(room, left, false)), [0, 0, 7]);
+    }
+
+    /// A guess is decided by the first token it missed or by its last one, and waits until then.
+    #[test]
+    fn guesses_are_compared_with_the_tokens_that_come() {
+        let mut b = DraftBudget::new(&[3, 1]).unwrap().looking();
+        b.guessed(1, vec![5, 6, 7]);
+        b.guessed(2, vec![9, 9, 9]);
+        b.compare(&[4, 5]);
+        assert_eq!((b.seen, b.open.len()), (0, 2));
+        b.compare(&[4, 5, 6]);
+        assert_eq!((b.seen, b.open.len(), b.last), (1, 1, 0));
+        b.compare(&[4, 5, 6, 7]);
+        assert_eq!((b.seen, b.open.len(), b.last), (2, 0, 2));
+        assert_eq!(b.tested[..], [1.0 * DraftBudget::FADE + 1.0, 1.0, 1.0]);
+    }
+
+    /// Requests that share a step pay for all that wait for it, out of balances that suffice, and none
+    /// drafts on where nobody can pay.
+    #[test]
+    fn shared_steps_are_paid_for_by_those_that_draft() {
+        let of = |balance: f64| DraftBudget { balance, ..DraftBudget::new(&[7, 3]).unwrap() };
+        let (rich, some, poor) = (of(16.0), of(3.5), of(0.1));
+        let fixed = DraftBudget { balance: -90.0, ..DraftBudget::new(&[7]).unwrap() };
+        // (30 against 10: each of those that wait loses two plain steps)
+        assert_eq!(DraftBudget::share(&[Some(&rich), Some(&some)], 30.0, 10.0), Some(vec![Some(2.0); 2]));
+        assert_eq!(DraftBudget::share(&[Some(&rich), Some(&poor), None], 30.0, 10.0), Some(vec![Some(6.0), None, None]));
+        assert_eq!(DraftBudget::share(&[Some(&some), Some(&poor)], 30.0, 10.0), None);
+        assert_eq!(DraftBudget::share(&[Some(&fixed), Some(&poor)], 30.0, 10.0), Some(vec![Some(4.0), None]));
+        assert_eq!(DraftBudget::share(&[None, None], 30.0, 10.0), None);
+        assert_eq!(DraftBudget::share(&[Some(&poor), None], 9.0, 10.0), Some(vec![Some(0.0), None]));
+        // drafts that always fail: the group stops, and its loss stays within what its members had
+        for lanes in [2usize, 4, 16] {
+            let mut group = vec![DraftBudget::new(&[7, 3]).unwrap(); lanes];
+            let (mut lost, mut whole, mut drafted) = (0.0, 0.0, 0);
+            for _ in 0..3000 {
+                match DraftBudget::share(&group.iter().map(Some).collect::<Vec<_>>(), 30.0, 10.0) {
+                    Some(parts) => {
+                        (lost, whole, drafted) = (lost + 2.0 * lanes as f64, whole + 3.0 * lanes as f64, drafted + 1);
+                        for (b, part) in group.iter_mut().zip(parts) {
+                            b.saw(7, 0, part.map(|p| StepTook { ms: 1.0 + p, plain: 1.0 }));
+                        }
+                    }
+                    None => {
+                        whole += lanes as f64;
+                        group.iter_mut().for_each(|b| b.saw(0, 0, Some(StepTook { ms: 1.0, plain: 1.0 })));
+                    }
+                }
+                assert!(lost <= lanes as f64 * DraftBudget::START + DraftBudget::SHARE * whole + 1e-6, "{lanes} lanes: {lost}");
+            }
+            assert!((1..40).contains(&drafted), "{lanes} lanes: {drafted} steps");
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::shared::spec::{DraftBudget, StepCost};
+use crate::engine::shared::spec::{DraftBudget, StepCost, StepTook};
 
 /// The steps of one shape: how many there were, their milliseconds, and those of the last three.
 #[derive(Clone, Copy, Default)]
@@ -29,9 +29,14 @@ impl Took {
     }
 }
 
-/// What the steps of a load took, by their shape: the lanes, the context chunks and the rows of each.
+/// What the steps of a load took, by their shape: the lanes, the context chunks and the rows of each. And
+/// how much longer than guessed the preparations of its steps took: that is work of the host, which may have
+/// other work.
 #[derive(Default)]
-pub(super) struct Pace(BTreeMap<(usize, u64, u64), Took>);
+pub(super) struct Pace {
+    steps: BTreeMap<(usize, u64, u64), Took>,
+    prepared: Took,
+}
 
 /// Milliseconds a shape takes before it was timed, by its rows (FP8 experts, short contexts, measured): of
 /// one lane, of several, and of the attention of each row of every lane more.
@@ -43,6 +48,8 @@ const CHUNK_MS: [f64; 5] = [0.09, 0.13, 0.15, 0.18, 0.25];
 /// Milliseconds the programs of a step take to prepare: of one lane, and of several by their rows.
 const PREPARE_MS: [f64; 5] = [50.0, 55.0, 65.0, 85.0, 85.0];
 const PREPARE_SHARED_MS: [f64; 5] = [400.0, 600.0, 700.0, 900.0, 1600.0];
+/// The part more that each chunk of the context adds to the first.
+const PREPARE_CHUNK: f64 = 0.0125;
 /// The most steps a preparation counts on.
 const STEPS: f64 = 64.0;
 
@@ -53,7 +60,17 @@ fn by_rows(table: &[f64; 5], rows: u64) -> f64 {
 
 impl Pace {
     pub(super) fn took(&mut self, n: usize, nch: u64, rows: u64, ms: f64) {
-        self.0.entry((n, nch, rows)).or_default().add(ms);
+        self.steps.entry((n, nch, rows)).or_default().add(ms);
+    }
+
+    /// The programs of a step of `rows` rows of one lane over `nch` chunks took `ms` to prepare.
+    pub(super) fn prepared(&mut self, nch: u64, rows: u64, ms: f64) {
+        self.prepared.add(ms / Self::preparation(1, nch, rows));
+    }
+
+    /// Milliseconds it takes to prepare the programs of a step, where nothing else keeps the host.
+    fn preparation(n: usize, nch: u64, rows: u64) -> f64 {
+        if n == 1 { by_rows(&PREPARE_MS, rows) * (1.0 + PREPARE_CHUNK * nch.saturating_sub(1) as f64) } else { by_rows(&PREPARE_SHARED_MS, n as u64 * rows) }
     }
 
     fn guess(n: usize, nch: u64, rows: u64) -> f64 {
@@ -64,13 +81,13 @@ impl Pace {
     /// How much longer than guessed the steps of one lane take, by the shape that fits best: other weight
     /// formats and the readers of a step slow all of them.
     fn slower(&self) -> f64 {
-        let own = self.0.range((1, 0, 0)..(2, 0, 0)).map(|(&(n, nch, rows), t)| t.typical() / Self::guess(n, nch, rows));
+        let own = self.steps.range((1, 0, 0)..(2, 0, 0)).map(|(&(n, nch, rows), t)| t.typical() / Self::guess(n, nch, rows));
         own.min_by(f64::total_cmp).unwrap_or(1.0)
     }
 
     /// What a step of `rows` rows of each of `n` lanes takes, where `steps` more like it follow.
     pub(super) fn cost(&self, n: usize, rows: u64, (ready, nch): (bool, u64), steps: f64) -> StepCost {
-        let timed = self.0.get(&(n, nch, rows));
+        let timed = self.steps.get(&(n, nch, rows));
         let guess = || Self::guess(n, nch, rows) * if n == 1 { self.slower() } else { 1.0 };
         let ms = match timed {
             // (one stalled step would keep its shape from being tried again)
@@ -78,14 +95,20 @@ impl Pace {
             Some(t) => t.typical(),
             None => guess(),
         };
-        let prepare = || if n == 1 { by_rows(&PREPARE_MS, rows) } else { by_rows(&PREPARE_SHARED_MS, n as u64 * rows) };
-        StepCost { ms, prepare: if ready { 0.0 } else { prepare() / steps.clamp(1.0, STEPS) }, timed: timed.is_some() }
+        let prepare = || Self::preparation(n, nch, rows) * if self.prepared.steps > 0 { self.prepared.typical() } else { 1.0 };
+        StepCost { ms, prepare: if ready { 0.0 } else { prepare() }, steps: steps.clamp(1.0, STEPS), timed: timed.is_some() }
     }
 
-    /// Milliseconds of such a step, its preparation included.
+    /// Milliseconds of such a step, its part of the preparation included.
     pub(super) fn ms(&self, n: usize, rows: u64, at: (bool, u64), steps: f64) -> f64 {
-        let c = self.cost(n, rows, at, steps);
-        c.ms + c.prepare
+        self.cost(n, rows, at, steps).each()
+    }
+
+    /// Who pays for the drafts of a step of `rows` rows of each of `n` lanes over `nch` chunks, where one of a
+    /// row each reads `plain` ([`DraftBudget::share`]), whose programs' preparation counts in the choice of the step alone.
+    pub(super) fn share(&self, n: usize, [nch, plain]: [u64; 2], rows: u64, seen: &[Option<&DraftBudget>]) -> Option<Vec<Option<f64>>> {
+        let of = |rows, nch| self.cost(n, rows, (true, nch), 1.0).ms;
+        DraftBudget::share(seen, of(rows, nch), of(1, plain))
     }
 
     /// The drafts of a step that one lane takes alone ([`DraftBudget::choose`]), where `ready` says of a count
@@ -95,15 +118,17 @@ impl Pace {
         seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.cost(1, n + 1, ready(n), left as f64 / tokens)))
     }
 
-    /// What a step of `rows` rows of one lane takes, and a plain one over as many chunks. A step that the
-    /// host stalled counts as the others of its shape: the delay is not the drafts'.
-    pub(super) fn against(&self, rows: u64, nch: u64) -> [f64; 2] {
-        [rows, 1].map(|rows| self.cost(1, rows, (true, nch), 1.0).ms)
+    /// What a step of `rows` rows of one lane over `nch` chunks takes, and a plain one in its stead, over
+    /// `plain` chunks. A step that the host stalled counts as the others of its shape: the delay is not the
+    /// drafts'.
+    pub(super) fn spent(&self, rows: u64, [nch, plain]: [u64; 2]) -> StepTook {
+        let ms = |rows, nch| self.cost(1, rows, (true, nch), 1.0).ms;
+        StepTook { ms: ms(rows, nch), plain: ms(1, plain) }
     }
 
     /// How many steps of each shape there were, and their mean milliseconds.
     pub(super) fn steps(&self) -> impl Iterator<Item = String> + '_ {
-        self.0.iter().map(|((n, nch, rows), t)| format!("steps of {n} lanes, {nch} chunks, {rows} rows: {} at {:.2} ms", t.steps, t.ms / t.steps as f64))
+        self.steps.iter().map(|((n, nch, rows), t)| format!("steps of {n} lanes, {nch} chunks, {rows} rows: {} at {:.2} ms", t.steps, t.ms / t.steps as f64))
     }
 }
 
@@ -137,6 +162,23 @@ mod tests {
             p.took(1, 1, 1, ms);
             assert!(p.ms(1, 1, (true, 1), 1.0) < 8.3);
         }
+    }
+
+    /// A host that has other work prepares for longer: what the last preparations took counts for the next.
+    #[test]
+    fn preparations_are_guessed_by_the_last_ones() {
+        let mut p = Pace::default();
+        let of = |p: &Pace, nch| p.cost(1, 4, (false, nch), 1.0).prepare;
+        assert_eq!(of(&p, 1), PREPARE_MS[2]);
+        // (measured with little else to do: 54 ms over one chunk, 101 over 64)
+        assert!((of(&p, 64) / 101.0 - 1.0).abs() < 0.2, "{}", of(&p, 64));
+        for _ in 0..3 {
+            p.prepared(1, 1, 4.0 * PREPARE_MS[0]);
+        }
+        assert_eq!(of(&p, 1), 4.0 * PREPARE_MS[2]);
+        p.prepared(1, 8, 90.0 * PREPARE_MS[3]);
+        assert_eq!(of(&p, 1), 4.0 * PREPARE_MS[2]);
+        assert_eq!(p.cost(1, 4, (true, 1), 1.0).prepare, 0.0);
     }
 
     /// The guesses are close to what steps were measured to take from 1 to 64 chunks, so no count is ruled

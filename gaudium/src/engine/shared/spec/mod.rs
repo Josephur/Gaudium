@@ -9,7 +9,7 @@ pub mod share;
 pub mod stats;
 pub mod width;
 
-pub use budget::{DraftBudget, StepCost};
+pub use budget::{DraftBudget, StepCost, StepTook};
 pub use info::{DirectDrafting, SpecInfo};
 pub use method::{OracleRequest, SpecConfig, SpecMethod, SPEC_MAX_ROWS};
 pub use share::{LaneShare, SharedWidth};
