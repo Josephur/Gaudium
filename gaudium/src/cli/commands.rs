@@ -993,7 +993,7 @@ pub(super) fn run_embed_with(
 
 
 pub(super) fn run_core_self_check() {
-    // Smoke-check Slice 1 + Slice 2 verified core
+    // Smoke-check the decision functions
     let mut dev = DeviceGuard::new();
     dev.transition(DevEvent::EvSynInit).expect("syn init");
     dev.transition(DevEvent::EvDevAcquire).expect("acquire");
@@ -1031,7 +1031,7 @@ pub(super) fn run_core_self_check() {
     validate_hidden(5120, 248_320).expect("Qwen3.8-27B hidden/vocab");
 
     println!(
-        "Gaudium RustyBends v1 core OK:\n  \
+        "Gaudium decision functions OK:\n  \
          Slice 1: dev={:?}, recipe={:?}, slot={:?}, req={:?}\n  \
          Slice 2: pool={}/{}x{}MiB, hbm_margin={}GiB, served_ctx={}, seq_rem={}",
         dev.state(),

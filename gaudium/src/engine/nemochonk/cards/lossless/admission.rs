@@ -1,3 +1,5 @@
+//! Counts the command pages of a load with compressed weights, before a card opens.
+//!
 //! Offline bindings for command admission. All synthetic addresses and launch records die here.
 use super::super::{
     decode_cache::{DecodeProgramKey, ExpertClass, FINE_SCAN_ENV, JoinedNodeGroup, PinnedLauncher, StageDecodeUnit},

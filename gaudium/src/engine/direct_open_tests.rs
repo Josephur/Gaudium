@@ -1,3 +1,5 @@
+//! Tests of what a Direct load checks and starts before the card opens.
+
 use super::*;
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
@@ -2432,6 +2434,7 @@ fn qwen3_drafter_checkpoint_is_validated_before_calibration() {
             let mut cfg = EngineConfig::new(model.clone(), root.path().join("kernels"));
             cfg.lanes = lanes;
             cfg.precision = WeightPrecision::Fp8;
+            cfg.step.draft_fp8 = matches!(method, SpecMethod::DSpine { .. }).then_some(true);
             cfg.spec = Some(SpecConfig { method, draft_k: vec![] });
             let table = crate::engine::fp8_pack::act_path_of(&cfg);
             let e1 = load.preflight(&cfg).unwrap_err();
@@ -2542,6 +2545,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             let mut cfg = EngineConfig::new(q38.clone(), root.path().join("kernels"));
             cfg.lanes = lanes;
             cfg.precision = precision;
+            cfg.step.draft_fp8 = Some(precision == WeightPrecision::Fp8);
             cfg.spec = Some(SpecConfig {
                 method: SpecMethod::DSpine { draft_model: ds_27b.clone() },
                 draft_k: vec![],
@@ -2631,8 +2635,8 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         }
     }
 
-    // 2. Non-measured Qwen3-8B FP8 with `draft_fp8 = None` and missing `--draft-fp8-act` must
-    // refuse the missing table instead of silently falling back to BF16 drafting.
+    // 2. Qwen3-8B FP8 with an FP8 drafter and a missing `--draft-fp8-act` must refuse the missing
+    // table instead of silently falling back to BF16 drafting; a table alone names no format.
     {
         let mut c = EngineConfig::new(q3_8b.clone(), root.path().join("kernels"));
         c.precision = WeightPrecision::Fp8;
@@ -2641,6 +2645,9 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             draft_k: vec![],
         });
         c.step.draft_fp8_act = Some(missing_act.clone());
+        let err = load.preflight(&c).unwrap_err();
+        assert!(err.contains("--draft-fp8 1"), "{err}");
+        c.step.draft_fp8 = Some(true);
         let err = load.preflight(&c).unwrap_err();
         assert!(err.contains("dspine FP8 table") && err.contains("missing-draft-act.txt"), "{err}");
 
@@ -2675,8 +2682,8 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
     }
 
     // 4. Positive preservation through `EngineConfig` -> `DirectLoad::preflight` ->
-    // `qwen3::direct::descriptor`: valid `--draft-fp8-act` is preserved and selects FP8 DSpine
-    // drafting on both Qwen3.8-27B and Qwen3-8B (avoid mutating process-wide
+    // `qwen3::direct::descriptor`: valid `--draft-fp8-act` is preserved beside an FP8 DSpine
+    // on both Qwen3.8-27B and Qwen3-8B (avoid mutating process-wide
     // `GAUDIUM_DRAFT_FP8_ACT` in the parallel lib test binary; env-var parsing is covered in the
     // isolated `direct_load_entry` integration test).
     for (label, model_dir, draft_dir, target_act, lanes) in [
@@ -2685,6 +2692,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         ("q3-8b 1-lane", &q3_8b, &ds_8b, &q3_8b_target_act, 1u64),
     ] {
         let mut cfg = EngineConfig::new(model_dir.clone(), root.path().join("kernels"));
+        cfg.step.draft_fp8 = Some(true);
         cfg.step.draft_fp8_act = Some(valid_draft_act.clone());
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8;
@@ -2706,10 +2714,11 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
         assert!(model.fp8_weights && block.fp8(), "{label}: expected FP8 target + FP8 DSpine");
     }
 
-    // 5. Weight-derived default (no `--draft-fp8-act`, no default file) still passes Qwen3.8-27B FP8.
+    // 5. Weight-derived scales (no `--draft-fp8-act`, no default file) still pass Qwen3.8-27B FP8.
     {
         let mut cfg = EngineConfig::new(q38.clone(), root.path().join("kernels"));
         cfg.precision = WeightPrecision::Fp8;
+        cfg.step.draft_fp8 = Some(true);
         cfg.fp8_act = Some(q38_target_act);
         cfg.spec = Some(SpecConfig {
             method: SpecMethod::DSpine { draft_model: ds_27b },
@@ -2796,6 +2805,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
         let mut base = EngineConfig::new(q38.clone(), root.path().join("kernels"));
         base.lanes = lanes;
         base.precision = WeightPrecision::Fp8;
+        base.step.draft_fp8 = Some(true);
         base.spec = Some(SpecConfig {
             method: SpecMethod::DSpine { draft_model: ds_27b.clone() },
             draft_k: vec![],

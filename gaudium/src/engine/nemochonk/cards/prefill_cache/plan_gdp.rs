@@ -1,3 +1,5 @@
+//! The GDP recurrence of a prompt tile, wave after wave.
+
 use super::mask::{commit, Control, WAVE};
 use super::compile::{append_dsa_steps, emit_mixer_write_boundary};
 use super::layout::{

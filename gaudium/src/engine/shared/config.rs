@@ -110,7 +110,7 @@ pub struct Qwen3Config {
     /// [kv8] Element type of the trunk's K/V caches (`--kv-cache`).
     pub kv_dtype: crate::verified::KvDtype,
     /// What was asked of the values beside BF16 keys: FP8 (`--kv-cache bf16-fp8`), BF16
-    /// (`--kv-cache bf16`) or nothing (`core::kv_cache::fp8_values_unasked`).
+    /// (`--kv-cache bf16`) or nothing, which is BF16 too.
     pub kv_fp8_values: Option<bool>,
     /// Element type of sparse-attention indexer keys (`--indexer-cache fp8|bf16`; `None`: family default).
     pub indexer_kv_dtype: Option<crate::verified::KvDtype>,

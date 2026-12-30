@@ -1,3 +1,5 @@
+//! Finds room for the command pages of a new program, and says what must go first.
+//!
 //! A single tiled window can ask the owner for a contiguous run before evicting anything.
 //! A split sequence must release partial programs before retrying. Code reservations
 //! are checked before transfer and installed kernels stay in the session bank.

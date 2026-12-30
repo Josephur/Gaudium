@@ -1,3 +1,5 @@
+//! Tests of the stop signals around a load that fails.
+//!
 //! Exercise the SDK callback on a failed loader attempt in its own process.
 //! No vendor installation, card or accelerator descriptors are required.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]

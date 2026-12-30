@@ -2060,7 +2060,7 @@ impl DSpine {
         let want = match opts.draft_fp8 {
             _ if opts.draft_fp8_calibrate.is_some() => false,
             Some(v) => v,
-            None => table.is_file(),
+            None => false,
         };
         if want {
             // (without a measured table the weights give the scales)

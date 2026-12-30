@@ -149,6 +149,7 @@ fn run_with_capture_cancel(
     if let Some(rank) = cancel_rank {
         *seen.prefix_fault.lock().unwrap() = Some(cards::PrefixFault {
             rank, upload: false, cancel: Some(jobs[0].cancel.clone()),
+            short_frame: false,
         });
     }
     let mut persistence = Default::default();

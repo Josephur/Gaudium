@@ -1,3 +1,5 @@
+//! The routes of the Files API that list, read and delete files.
+
 use std::io::{Read, Write};
 
 use super::super::conn::Conn;

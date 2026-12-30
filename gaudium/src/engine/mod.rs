@@ -837,24 +837,11 @@ pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
     }
 }
 
-/// Puts the values of a Direct load into its model's description, where more than the model and its own
-/// formats decides them. `cfg`, the load, is made from the checkpoint's files: the server asks once, when it
-/// registers the model. A choice the admission refuses has no FP8 values.
-pub(crate) fn settle_values(m: &mut ModelSpec, cfg: impl FnOnce() -> EngineConfig) {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if m.family == ModelFamily::MuseGlimmer {
-        m.bf16_values = !muse_glimmer::direct::formats_of(&cfg()).is_ok_and(|f| f.values8);
-    }
-}
-
 /// [`fp8_values`] of a load that has not been admitted yet, `asked` as `--kv-cache` names the values.
-/// `m`: the registered model ([`settle_values`]) with the formats of its load. Reads no file.
+/// `m`: the registered model with the formats of its load. Reads no file.
+// TODO(rusty-bends-overhaul): FP8 values are shown for no load that did not name them.
 pub(crate) fn planned_fp8_values(m: ModelSpec, asked: Option<bool>) -> bool {
-    match m.family {
-        ModelFamily::MuseGlimmer => fp8_values(&m),
-        ModelFamily::Qwen4Moe => asked == Some(true),
-        _ => qwen3::direct::with_values(m, asked).is_ok_and(|m| fp8_values(&m)),
-    }
+    asked == Some(true) && (m.family == ModelFamily::Qwen4Moe || fp8_values(&ModelSpec { bf16_values: false, ..m }))
 }
 
 /// The K/V format of the load that `m` describes, as its worker is told it.

@@ -1,3 +1,5 @@
+//! A private folder of firmware images with the engine's own NIC image in it, checked before use.
+//!
 //! Stock-scheduler Direct-SCAL with Gaudium's scale-up image. Discovery
 //! is read-only. Explicit taps own their mailboxes after discovery finishes.
 use crate::engine::direct_owner::WIDE_PATCH;

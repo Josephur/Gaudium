@@ -1,3 +1,5 @@
+//! Sends the readouts of a step to the readers of its request, up to the accepted token.
+//!
 //! The scheduler owns the commit decision. A worker may retain a proposed step,
 //! but only this request's verified input prefix may reach its readers.
 use super::*;

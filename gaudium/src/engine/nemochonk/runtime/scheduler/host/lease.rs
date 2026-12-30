@@ -1,3 +1,5 @@
+//! Holds a kept prompt in host memory while somebody reads it.
+//!
 //! A host read pin lasts through the last file block or concurrent restore.
 use super::*;
 

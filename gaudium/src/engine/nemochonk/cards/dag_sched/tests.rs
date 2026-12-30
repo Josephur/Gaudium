@@ -1,3 +1,5 @@
+//! Tests of the issue policies of a stage.
+
 use super::*;
 use crate::engine::nemochonk::cards::decode_cache::dummy_launch;
 use std::os::unix::ffi::OsStrExt;

@@ -1,3 +1,5 @@
+//! The card session of the replay tools for captured experts.
+//!
 //! Sole stock-SCAL owner for the Qwen4 expert replay. No general
 //! command upload or foreign device address is accepted. Tier B ABI source
 //! HCL 11f9114 dependencies/scal/scal.h. Stream geometry and ordering follow

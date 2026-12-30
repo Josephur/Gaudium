@@ -1,3 +1,5 @@
+//! DFusion for the standalone batch commands.
+//!
 //! The standalone Direct batch commands own their session until final drain.
 //! Collect the same verified labels as HTTP without opening a second device.
 use super::*;

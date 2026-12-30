@@ -1,3 +1,5 @@
+// The observatory's WebGL shaders.
+//
 // Premultiplied glass and additive light. Pixel distances use derivatives
 // so the rims stay fine at fractional zoom and during dynamic resolution.
 const prologue = `#version 300 es
@@ -407,24 +409,36 @@ void main() {
 export const cellGlow = prologue + `
 in vec2 uv;
 flat in vec3 tone;
-flat in vec4 surface; // material=6, selected, intensity, layer t
+flat in vec4 surface; // material (6 square, 7 whole sheet), selected, intensity, layer t
 out vec4 o;
 uniform float time;
 void main() {
   float picked = surface.y;
   float power = surface.z;
   float t = surface.w;
+  float phaseA = fract(time * .36);
+  float phaseB = fract(phaseA + .5);
+  float dA = min(abs(t - phaseA), 1. - abs(t - phaseA));
+  float dB = min(abs(t - phaseB), 1. - abs(t - phaseB));
+  float crest = max(exp2(-dA * dA * 36.), .72 * exp2(-dB * dB * 36.));
+  if (surface.x == 7.) {
+    // One soft light over the whole sheet: a single value per layer was recorded.
+    vec2 r = max(abs(uv*vec2(.415,1.)) - vec2(.331,.916), 0.);
+    float edge = dot(r,r)*142.; // 1 on the rounded rim of the sheet
+    if (edge > 1.) discard;
+    float lit = (.18+.82*power) * (.1+.9*crest*crest) * (picked > .5 ? .6 : 1.);
+    float body = .27 - .06*dot(uv,uv);
+    float line = edge*edge*edge*edge*.5;
+    o = vec4((mix(tone,vec3(.86,1.,.98),.22)*body + tone*line) * lit,0.);
+    return;
+  }
   vec2 q = abs(uv);
   vec2 b = vec2(.82);
   vec2 d2 = max(q - b, 0.);
   float sd = length(d2) + min(max(q.x - b.x, q.y - b.y), 0.) - .14;
   float fill = 1. - smoothstep(-.06, .08, sd);
   float rim = exp2(-max(0., sd + .04) * 9.5);
-  float phaseA = fract(time * .36);
-  float phaseB = fract(phaseA + .5);
-  float dA = min(abs(t - phaseA), 1. - abs(t - phaseA));
-  float dB = min(abs(t - phaseB), 1. - abs(t - phaseB));
-  float wave = .46 + .54 * max(exp2(-dA * dA * 36.), .72 * exp2(-dB * dB * 36.));
+  float wave = .46 + .54 * crest;
   float amp = power * (picked > .5 ? max(.92, wave) : wave * .88);
   vec3 core = mix(tone, vec3(.86, 1., .98), picked > .5 ? .58 : .32);
   vec3 col = core * fill * (picked > .5 ? 1.35 : 1.02) + tone * rim * (picked > .5 ? .72 : .42);

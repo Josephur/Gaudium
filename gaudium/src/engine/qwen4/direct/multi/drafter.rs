@@ -1,3 +1,5 @@
+//! The DFlash2 drafter beside the block verifier: its memory and its programs.
+//!
 //! DFlash2 sees only the rows of a completed target program. No drafter
 //! temporary or cache aliases a target output.
 use super::super::draft::{self, DraftPlan, Geometry, Layout, Seat};
