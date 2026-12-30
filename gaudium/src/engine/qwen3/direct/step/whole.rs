@@ -216,10 +216,11 @@ mod tests {
             Ok((gs, l))
         };
         const SMALL: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 10, 12];
+        const FAR: &[u32] = &[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64];
         let drafted = |more: &[u32]| [&[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16], more].concat();
         let powers = |most: u32| (0..).map(|b| 1 << b).take_while(|&n| n <= most).collect::<Vec<_>>();
         let loads = [
-            ("27B 262,144", dense(262_144, tests::model(true))?, vec![(1, powers(64)), (8, drafted(&[32, 64])), (16, drafted(&[20, 24, 32, 64]))], 15_035),
+            ("27B 262,144", dense(262_144, tests::model(true))?, vec![(1, vec![2, 4, 16, 32, 64]), (8, FAR.to_vec()), (16, FAR.to_vec())], 15_373),
             ("8B 131,072", dense(131_072, tests::model_8b_in(true))?, vec![(1, powers(32)), (8, drafted(&[20, 32])), (16, drafted(&[20, 32]))], 13_940),
             ("8B 49,152", dense(49_152, tests::model_8b_in(true))?, vec![(1, SMALL.to_vec()), (8, SMALL.to_vec()), (16, SMALL.to_vec())], 8_235),
             ("35B 262,144", tests::load_35b(true, 262_144, true)?, vec![(1, vec![2, 4, 8, 16, 32, 64]), (8, [SMALL, &[14, 16, 32, 64]].concat().into_iter().filter(|n| *n != 7).collect())], 10_906),
@@ -289,9 +290,10 @@ mod tests {
                                 (true, true, false) => "gdn_ones_k16r2_gaudi2.o",
                                 (true, true, true) => "gdn_ones_fp8_k16r2_gaudi2.o",
                                 (true, false, false) => "gdn_ones_gaudi2.o",
-                                (true, false, true) => "gdn_ones_fp8_gaudi2.o",
+                                (true, false, true) => "gdn_ones_fp8c_gaudi2.o",
                                 (false, true, _) => "gdn_prepgs_k16r2_gaudi2.o",
-                                (false, false, _) => "gdn_prepgs_gaudi2.o",
+                                (false, false, false) => "gdn_prepgs_gaudi2.o",
+                                (false, false, true) => "gdn_prepgsc_gaudi2.o",
                             };
                             assert_eq!(uses, [(file, word, kept)], "layer {layer}, {t} rows over {n} pages");
                         }
