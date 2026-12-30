@@ -37,6 +37,14 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_CIRCUIT_BREAKER_TEST_NAN", "it tested --circuit-breaker, which is retired; the logits of every request are checked for NaN and infinity"),
     ("GAUDIUM_SPEC_DEFER", "a Direct engine orders its steps by itself; there is no setting"),
     ("GAUDIUM_VDEC_LIB", "the vendor decoder library is removed; --vdec auto/gaudi2 drives the card's decoder cores directly"),
+    (
+        "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
+    (
+        "GAUDIUM_NEMO_PREFILL_ZERO_EDMA",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
 ];
 
 /// The notice of every retired variable that `set` finds.

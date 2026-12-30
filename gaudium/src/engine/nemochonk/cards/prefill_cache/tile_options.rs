@@ -21,6 +21,8 @@ pub(crate) const LANE_TILES: [(&str, &str); 4] = [
 ];
 
 const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
+const RETIRED_HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
+const RETIRED_ZERO_EDMA_ENV: &str = "GAUDIUM_NEMO_PREFILL_ZERO_EDMA";
 const ADAPTIVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE";
 const SHORT_TILE_ENV: &str = "GAUDIUM_NEMO_PREFILL_SHORT_TILE";
 const SHARE_LANES_ENV: &str = "GAUDIUM_NEMO_CROSS_LANE_CACHE";
@@ -112,6 +114,16 @@ impl TileOptions {
         // unset: mixers in pieces, expert slots of 64 rows and the pin. A name that is set, to 0 as
         // well, keeps its meaning, and so does a load in the common area.
         let chosen = |names: &[&str]| pool_pages > POOL_PAGES && names.iter().all(|name| word(name).is_none());
+        for name in [RETIRED_HOIST_ENV, RETIRED_ZERO_EDMA_ENV] {
+            match word(name).as_deref() {
+                None | Some("0") => {}
+                Some(other) => {
+                    return Err(format!(
+                        "{name}={other:?} is retired: the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use {SPLIT_ENV}=1"
+                    ));
+                }
+            }
+        }
         let pieces = on(SPLIT_ENV)? || chosen(&[SPLIT_ENV]);
         let split = if pieces { MixerSplit::Loop } else { MixerSplit::Off };
         let short = match word(SHORT_TILE_ENV).as_deref() {
@@ -363,6 +375,20 @@ mod tests {
         for name in [SPLIT_ENV, ADAPTIVE_ENV, SHORT_TILE_ENV, SHARE_LANES_ENV, PREFILL_SLOT_H_ENV, PREFILL_POOL_PIN_ENV] {
             assert!(set(&[(name, "2")]).unwrap_err().contains(name), "{name}");
         }
+        // Retired hoisted-mixer env vars must be refused before card open (standalone or with SPLIT_MIXER=1).
+        for vars in [
+            &[(RETIRED_HOIST_ENV, "1")][..],
+            &[(SPLIT_ENV, "1"), (RETIRED_HOIST_ENV, "1")][..],
+            &[(SPLIT_ENV, "1"), (RETIRED_HOIST_ENV, "1"), (RETIRED_ZERO_EDMA_ENV, "auto")][..],
+            &[(RETIRED_ZERO_EDMA_ENV, "auto")][..],
+            &[(RETIRED_ZERO_EDMA_ENV, "1")][..],
+            &[(RETIRED_HOIST_ENV, "bogus")][..],
+        ] {
+            let err = set(vars).unwrap_err();
+            assert!(err.contains("retired"), "expected retired refusal for {vars:?}, got: {err}");
+        }
+        // Explicit "0" remains harmless (disabled).
+        assert_eq!(set(&[(RETIRED_HOIST_ENV, "0"), (RETIRED_ZERO_EDMA_ENV, "0")]).unwrap().split, MixerSplit::Off);
     }
 
     #[test]
