@@ -879,20 +879,9 @@ pub(super) fn print_tail() {
          \x20                       sub-tiles reusing one compiled 1024-row program via eDMA slice staging,\n\
          \x20                       cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096\n\
          \x20                       fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=0|1 for opt-in full-T hoisting of\n\
-         \x20                       row-independent BF16 GEMMs out of the 1024-row split-mixer loop (default\n\
-         \x20                       0; requires GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1; executes Dense FFN directly\n\
-         \x20                       at full T with zero SplitLoop eDMA copies, hoists GDP in_proj/gdp_gate and\n\
-         \x20                       wo/wres_write around the 1024-row recurrence loop, and hoists Sparse MQA\n\
-         \x20                       qkv/indexer projs/idx_prep and wo/wres_write around the 1024-row DSA/KV\n\
-         \x20                       loop, reusing idle block_work with 0 extra stage HBM and bit-exact outputs),\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_ZERO_EDMA=0|1|gdp|auto for opt-in budget-gated\n\
-         \x20                       direct-offset 1024-row hoisted mixer chunks (default 0; requires both\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=1;\n\
-         \x20                       1 = full budget-gated GDP+Sparse across 8K..1M, gdp = GDP-only keeping\n\
-         \x20                       Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta\n\
-         \x20                       capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while\n\
-         \x20                       preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS and GAUDIUM_NEMO_PREFILL_ZERO_EDMA\n\
+         \x20                       are retired (active values refused before card open; unset to use\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1),\n\
          \x20                       GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last\n\
          \x20                       card drafts for one user while another user's step is still on its\n\
          \x20                       way, drafted steps of different users enter one last-card cycle\n\

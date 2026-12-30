@@ -45,6 +45,14 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_GC_ONLY", RUNTIME),
     ("GAUDIUM_GC_TRACE", RUNTIME),
     ("GAUDIUM_VDEC_LIB", "the vendor decoder library is removed; --vdec auto/gaudi2 drives the card's decoder cores directly"),
+    (
+        "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
+    (
+        "GAUDIUM_NEMO_PREFILL_ZERO_EDMA",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
 ];
 
 /// The notice of every retired variable that `set` finds.

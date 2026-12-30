@@ -333,7 +333,6 @@ pub(super) fn describe_prefill(
     }
 
     let split = tiles.split.pieces(opts.tile_rows).map_or(MixerSplit::Off, |_| tiles.split);
-    let hoisted = matches!(split, MixerSplit::Hoisted(_));
     let max_tile = if prefill_slot_h >= 64 { V2_MAX_WIDE_MOE_ROWS } else { MAX_WIDE_MOE_ROWS };
     if opts.tile_rows == 0 || opts.tile_rows > max_tile {
         return Err(format!(
@@ -404,21 +403,19 @@ pub(super) fn describe_prefill(
         page_align(add(legacy.max(wide_need).max(chained), stream_ping_pong(rows)?)?)
     };
     // What mixers and dense layers that run in pieces keep besides the scratch of one piece: the
-    // piece itself in a loop, or the buffers of the whole tile, of `per_row` bytes and one update.
-    // TODO(proof #1217): covers `split::Staging` and the buffers of `split::emit_*_hoisted`.
-    let split_extra = |rows: u64, per_row: u64| -> Result<u64, String> {
+    // staging buffers of a loop.
+    // TODO(proof #1217): covers `split::Staging`.
+    let split_extra = |rows: u64| -> Result<u64, String> {
         match split {
             _ if rows <= 1_024 => Ok(0),
             MixerSplit::Off => Ok(0),
             MixerSplit::Loop => add(mul(1_024, add(mul(2, stream_row_bytes)?, mul(spec.dsa.topk, 4)?)?)?, 4 << 20),
-            MixerSplit::Hoisted(_) => add(mul(rows + 1_024, per_row)?, add(mul(rows, mul(dim, 2)?)?, 4 << 20)?),
         }
     };
     let dense_scratch = |rows: u64| -> Result<u64, String> {
-        // Dense layers run at most 1,024 rows at a time, or the whole tile beside hoisted mixers,
-        // while the streams between blocks stay at full `rows`.
-        let sub = if hoisted { rows } else { rows.min(1_024) };
-        let extra = if hoisted { 0 } else { split_extra(rows, 0)? };
+        // Dense layers run at most 1,024 rows at a time while the streams between blocks stay at full `rows`.
+        let sub = rows.min(1_024);
+        let extra = split_extra(rows)?;
         let body = add(
             mul(sub, mul(spec.hidden_dim, 6)?)?,
             mul(sub, mul(dim, 4)?)?,
@@ -477,13 +474,7 @@ pub(super) fn describe_prefill(
             0
         };
         let core = add(add(tiled_attn, qkv)?.max(add(idx_work, mul(sub, mul(dim, 4)?)?)?), fp8_extra)?;
-        let per_row = add(
-            mul(add(mul(spec.n_heads, 2)?, 2)?, mul(spec.head_dim, 2)?)?,
-            add(mul(spec.dsa.n_heads, 128 * 2)?, add(64 * 4, mul(spec.dsa.topk, 4)?)?)?,
-        )?;
-        // (the products before an index scan read and write whole tiles too)
-        let per_row = add(per_row, add(mul(dim, 2)?, mul(add(spec.dsa.n_heads, 2)?, 128 * 2)?)?)?;
-        let extra = split_extra(rows, per_row)?;
+        let extra = split_extra(rows)?;
         page_align(add(add(add(core, extra)?, 4 << 20)?, stream_ping_pong(rows)?)?)
     };
     let gdp_scratch = |rows: u64| -> Result<u64, String> {
@@ -519,9 +510,7 @@ pub(super) fn describe_prefill(
             )?,
             add(add(mul(conv_dim, 16)?, fp8_extra)?, 4 << 20)?,
         )?;
-        // (projections, gate and output, then the raw rows of the two gates)
-        let per_row = add(add(mul(conv_dim, 2)?, mul(h, 128 * 4)?)?, 64 * 4 + 64 * 3 * 4 + 2 * 2 * 128)?;
-        let extra = split_extra(rows, per_row)?;
+        let extra = split_extra(rows)?;
         page_align(add(add(add(add(tile_work, kq_v)?, io)?, extra)?, stream_ping_pong(rows)?)?)
     };
 
