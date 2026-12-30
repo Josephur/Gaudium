@@ -16,8 +16,8 @@ Rules:
 - **State:** verified
 - **Evidence:** B
 - **Date:** 2026-12-30
-- **Fact:** One HL-225 card contains 4 DCOREs, 25 physical TPC cores (7 on DCORE0 including 1 spare/PCIe TPC, 6 each on DCORE1–3) with 24 active TPC cores (`0xffffff` mask, single thread per core, 2048-bit VLIW4 SIMD), 4 physical MME cores (1 per DCORE) organized into 2 logical master/slave pairs, 8 internal eDMA engines (2 per DCORE) plus 2 PCIe PDMA engines, 10 hardware media decoders, 2 hardware image rotators, 6 Scheduler ARCs, 24 × 100 Gbps RoCEv2 NICs, 96 GiB HBM2e (6 × 16 GiB stacks), and 48 MiB shared software-managed on-die SRAM.
-- **What to do:** Design bandwidth-bound single-stream paths (e.g., decode or thin audio/vision layers) around HBM2e throughput, compute-bound dense/conv layers around MME/TPC overlap and 48 MiB SRAM reuse, and media pre-processing around the dedicated decoders and rotators.
+- **Fact:** One HL-225 card contains 4 DCOREs, 25 physical TPC cores (7 on DCORE0 including 1 spare/PCIe TPC, 6 each on DCORE1–3) with 24 active TPC cores (`0xffffff` mask, single thread per core, 2048-bit VLIW4 SIMD), 4 physical MME cores (1 per DCORE) organized into 2 logical master/slave pairs, 8 internal eDMA engines (2 per DCORE) plus 2 PCIe PDMA engines, up to 10 hardware media decoders (9 active when 1 spare is binned), 2 hardware image rotators, 6 Scheduler ARCs, 24 × 100 Gbps RoCEv2 NICs, 96 GiB HBM2e (6 × 16 GiB stacks), and 48 MiB shared software-managed on-die SRAM.
+- **What to do:** Design bandwidth-bound single-stream paths (e.g., decode or thin audio/vision layers) around HBM2e throughput, compute-bound dense/conv layers around MME/TPC overlap and 48 MiB SRAM reuse, and check active firmware capability gates before targeting fixed-function media or rotator engines.
 - **Numbers:** 432 TFLOPS BF16/FP16 MME; 865 TFLOPS FP8 MME; 11 TFLOPS BF16 TPC vector; 96 GiB HBM2e at 2,450 GB/s spec (~1.6–2.2 TB/s practical); 48 MiB SRAM; 128 B MME cache line; 256 B TPC vector width; 600 W OAM TDP.
 - **Source:** Intel Gaudi 2 Whitepaper; Intel Gaudi 3 Whitepaper (Gaudi 2 comparison table); `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `drivers/accel/habanalabs/gaudi2/gaudi2P.h`; `specs/gaudi2/mme.h` (B).
 
@@ -47,7 +47,7 @@ Rules:
 - **Evidence:** B
 - **Date:** 2026-12-30
 - **Fact:** The Gaudi 2 MME descriptor has four convolution loop slots and supports tensors of up to five dimensions. The convolution parameters use up to three spatial axes for stride, padding and dilation. Forward and input-gradient operations can express convolution and transposed convolution. Batched GEMM can use the remaining dimensions above the two matrix axes for batches.
-- **What to do:** Map 1D audio convolutions (ASR front-ends, neural audio codecs, vocoders), 2D image convolutions (ViT patchify, U-Net/VAE), 3D video convolutions (causal 3D VAEs, spatio-temporal patchify), and multi-head attention `bgemm` directly to MME descriptors with channels/features in dim 0 (FCD).
+- **What to do:** Keep channels/features in dim 0 (FCD) so 1D audio convs, 2D image convs, 3D video convs, and multi-head `bgemm` match MME silicon layout; check which loop-mask modes are wired in `g2cf-arc-mme` before assuming a given conv descriptor mode is live.
 - **Numbers:** `c_mme_max_conv_dims = 4` loop slots, up to 3 spatial axes, `c_mme_max_tensor_dims = 5` tensor dimensions.
 - **Source:** `specs/gaudi2/mme.h`, `genPCLoops` in `mme/src/gaudi2/mme_agu_simulator.cpp`, `MmeBrain::shiftDimensions` in `mme/src/mme_common/mme_brain.cpp` and `mme/mme_reference/mme_reference.h` (B).
 
@@ -61,25 +61,25 @@ Rules:
 - **Numbers:** FP8-143 bias → maximum finite magnitude is 3 → 3840, 7 → 240, 11 → 15, 15 → 0.9375. FP8-152 input bias is 15 and output bias is 1..30. The MME has 256 LFSR seeds.
 - **Source:** `expBiasTableFp8143` in `synapse/src/graph_compiler/passes/quantization_utils.cpp`, `mme/src/gaudi2/mme_descriptor_generator.cpp` (lines 1050–1120); `mme/mme_reference/chip_fma/gaudi2_fma.cpp`; `specs/gaudi2/mme.h` (B).
 
-### [G2-006] Dedicated on-die media decoders (10 engines: JPEG, H.264, HEVC, VP9 + resize/crop)
+### [G2-006] Dedicated on-die media decoders (up to 10 VC8000D/JPEGD cores, driver-managed)
 - **Category:** hardware
 - **State:** verified
 - **Evidence:** B
 - **Date:** 2026-12-30
-- **Fact:** Gaudi 2 integrates 10 independent hardware media decoder engines (`NUM_OF_DEC_PER_DCORE = 2` across 4 DCOREs = 8 DCORE decoders plus `NUM_OF_PCIE_VDEC = 2` PCIe VDECs) based on `VC8000D`/`JPEGD` silicon. They decode JPEG/Progressive JPEG (YUV400/411/420/422/440/444), H.264/AVC (up to H10P), H.265/HEVC, and VP9 in hardware, with an integrated post-processing (`PP`) pipe supporting resize (bilinear, bicubic, Lanczos, box, spline, nearest), crop, and YUV-to-RGB interleaved or planar output directly into HBM concurrently with MME/TPC execution.
-- **What to do:** Offload image and video bitstream decoding, color-space conversion, and initial resize/crop onto the dedicated media decoders rather than host CPUs or TPC kernels; keep hardware scale factors <= 9× and crop dimensions >= 48×48 pixels to stay on the fast hardware path.
-- **Numbers:** 10 media decoders (8 DCORE + 2 PCIe VDEC); 4 codecs (JPEG, H.264, HEVC, VP9); optimal scale factor <= 9×; crop floor 48×48 px.
-- **Source:** `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `coral-sim/header/gaudi2/fs_core/fs_decoder.h`; `habana-docs` v1.24.0 `Media_Pipeline/{Decoder,Video_Decoder}.html`; Intel Gaudi 2 Whitepaper (B).
+- **Fact:** Gaudi 2 integrates 10 fixed-function VeriSilicon Hantro `VC8000D`/`JPEGD` media decoder cores (8 DCORE decoders + 2 PCIe VDECs) with VCMD command-buffer frontends and integrated post-processors (`PP0`/`PP1`). Hardware silicon supports JPEG/Progressive JPEG (YUV400/411/420/422/440/444), H.264/AVC (H10P), H.265/HEVC, VP9, and post-decode crop/resize/YUV-to-RGB. Up to 1 core may be factory-binned (`PCIE_DEC1`, leaving 9 enabled cores with mask `0x1ff`). Unlike compute engines, `DEC` has no Stage-5 ARC slot and is mediated directly by the Linux driver via 4 KiB `VSI_CMD` apertures.
+- **What to do:** Treat `DEC` as a driver-managed fixed-function block separate from ARC compute queues, query the live enabled decoder mask (9 or 10 cores) rather than assuming 10, and check G2CFirm's `CapabilityLevel` gate before targeting live silicon decode (currently `RegisterProbe` only on HL-225; JPEG/PP run in simulation and live video decode is gated pending Tier-A qualification).
+- **Numbers:** 10 physical decoders (8 DCORE + 2 PCIe VDEC), `MAX_FAULTY_DECODERS = 1` (9 active `0x1ff` observed on HL-225); 64 B VCMD buffer alignment; 4 codecs in silicon (JPEG, H.264, HEVC, VP9).
+- **Source:** `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `coral-sim/header/gaudi2/fs_core/fs_decoder.h` (B); G2CFirm `docs/DEC.md` and `docs/STOCK_PARITY.md` (A/B).
 
 ### [G2-007] Dedicated hardware image rotator engines (`ROT0`, `ROT1`)
 - **Category:** hardware
 - **State:** verified
 - **Evidence:** B
 - **Date:** 2026-12-30
-- **Fact:** Gaudi 2 includes 2 independent hardware rotator engines (`NUM_OF_ROT = 2`: `ROT0`, `ROT1`) that run concurrently with MME, TPC, and eDMA. Each rotator executes hardware 2D rotation, affine transforms (scale, shear, flip/reflection), perspective projection, and dense or sparse mesh/distortion warping with bilinear or nearest-neighbor interpolation and programmable background or boundary-repeat padding in fixed-point or FP32 coordinates.
-- **What to do:** Offload 2D geometric image/video warps, affine alignment, and bilinear resampling to `ROT0`/`ROT1` in vision pipelines instead of burning TPC cycles; do not attempt to use ROT engines for general tensor math or LLM compute.
-- **Numbers:** 2 rotator engines (`ROT0`, `ROT1`); 4 transform modes (rotation, affine, projection, mesh); 2 interpolation modes (bilinear, nearest); up to 8192×8192 image dimensions in IRT spec.
-- **Source:** `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `drivers/accel/habanalabs/gaudi2/gaudi2.c`; `func-sim/agents/irt/IRTsim9/src/IRT.h`; `synapse/tests/gc_tests/platform_tests/gaudi_tests/gaudi2_rotate_tests.cpp` (B).
+- **Fact:** Gaudi 2 includes 2 independent hardware rotator engines (`NUM_OF_ROT = 2`: `ROT0`, `ROT1`, ARC CPUs 43 and 44) that run concurrently with MME, TPC, and eDMA. In silicon, each rotator supports 2D rotation, affine transforms (scale, shear, flip/reflection), perspective projection, and dense or sparse mesh/distortion warping with bilinear or nearest-neighbor interpolation and programmable background or boundary-repeat padding.
+- **What to do:** Use `ROT0`/`ROT1` for hardware image orientation turns in vision pipelines (G2CFirm `g2cf-arc-rot` qualifies all 8 discrete 90°/180° orientations through 1080p RGB, with one-pass half turns saving 25.3% vs two-pass), but check firmware capability before targeting interpolation, format conversion, or arbitrary affine/mesh warps; never target ROT for general tensor math or LLM compute.
+- **Numbers:** 2 rotator engines (`ROT0`, `ROT1`); 4 silicon transform modes (rotation, affine, projection, mesh) up to 8192×8192; 8 discrete orientations qualified in G2CFirm `g2cf-arc-rot` (25.30% faster one-pass half turns on HL-225).
+- **Source:** `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `func-sim/agents/irt/IRTsim9/src/IRT.h` (B); G2CFirm `docs/STOCK_PARITY.md` and `docs/STAGE5_ROT_QUEUE.md` (A).
 
 ### [G2-008] Integrated 24 × 100 Gbps RoCEv2 RDMA NICs with tensor-semantic HBM/SRAM access
 - **Category:** hardware
@@ -91,25 +91,25 @@ Rules:
 - **Numbers:** 24 × 100 Gbps RoCEv2 ports (2.4 Tbps uni / 4.8 Tbps bi); 21 internal scale-up ports (300 Gbps per peer in 8-card mesh); 3 external scale-out ports.
 - **Source:** Intel Gaudi 2 Whitepaper (p. 6, 10); `HLS-Gaudi2-Datasheet-2022.pdf.md` (B).
 
-### [G2-009] 48 MiB software-managed on-die SRAM and non-coherent memory hierarchy
+### [G2-009] 48 MiB software-managed on-die SRAM, non-coherent hierarchy, and reuse break-even
 - **Category:** memory
 - **State:** verified
-- **Evidence:** B
+- **Evidence:** A
 - **Date:** 2026-12-30
-- **Fact:** Gaudi 2 provides 48 MiB of shared on-die SRAM accessible by MME, TPC, eDMA, and NICs, but has no hardware-coherent L1/L2 data cache across engines. Each TPC core has only private local memories (SLM/VLM) and a private non-coherent L0 cache, with 256 B global vector access granularity averaging one 2048-bit vector load or store every 4 cycles per TPC.
-- **What to do:** Explicitly stage reused tiles (weights, conv halos, attention blocks, diffusion latents, audio STFT frames) in the 48 MiB SRAM with double-buffered eDMA prefetching to feed MME and TPC at multi-TB/s SRAM bandwidth instead of re-reading HBM.
-- **Numbers:** 48 MiB on-die SRAM; `libSynapse` 1.24.1 HAL cost model: 6,554 GB/s SRAM, 1,945 GB/s HBM, 970 GB/s DMA (spec HBM 2,450 GB/s; whitepaper SRAM >10 TB/s); 256 B TPC global access granularity (1 vector / 4 cycles avg).
-- **Source:** Intel Gaudi 2 Whitepaper; `habana-docs` v1.24.0 `TPC_User_Guide/Processor_Architectural_Overview.html` (B); `libSynapse` 1.24.1 HAL reader (`getSramBwGBps`, `getHbmBwGBps`, `getDmaBwGBps`) (C).
+- **Fact:** Gaudi 2 provides 48 MiB (50,331,648 B) of shared software-managed on-die SRAM accessible by MME, TPC, eDMA, and NICs, with no hardware-coherent L1/L2 data cache across engines. Each TPC core has only private local memories (SLM/VLM) and a private non-coherent L0 cache, with 256 B global vector access granularity (~1 vector every 4 cycles avg per TPC). Placing the TPC barrier kernel in HBM (`full-sram.json`) exposes the entire 48 MiB (instead of losing the top 2 KiB reserved by stock SCAL). On HL-225, single-use HBM→SRAM eDMA staging loses to direct HBM reads, while double-buffered SRAM reuse of repeated tiles wins substantially.
+- **What to do:** Read weights directly from HBM when used once per step; stage weights, conv halos, attention panels, diffusion latents, or audio frames in the 48 MiB SRAM with double-buffered eDMA banks only when each staged tile is reused multiple times across MME/TPC passes.
+- **Numbers:** 48 MiB (50,331,648 B) full usable SRAM; 2,450 GB/s HBM2e spec vs >10 TB/s SRAM whitepaper spec; 256 B TPC global access granularity (1 vector / 4 cycles avg); HL-225 card measurements: single-use eDMA staging loses to direct HBM, while 17–19× reused weights in two-bank SRAM save 10.71–11.75% including copy time.
+- **Source:** Intel Gaudi 2 Whitepaper; `habana-docs` v1.24.0 `Processor_Architectural_Overview.html` (B); G2CFirm `docs/DIRECT_SCAL_SRAM_PLACEMENT.md` and `docs/STOCK_PARITY.md` #76 (A).
 
-### [G2-010] eDMA vs PDMA engines: 5D strided copy, hardware transpose, memset, and D2D routing
+### [G2-010] eDMA (5 compute + 3 network) vs PDMA (2 PCIe): 5D strided copy, transpose, and memset
 - **Category:** memory
 - **State:** verified
 - **Evidence:** B
 - **Date:** 2026-12-30
-- **Fact:** Gaudi 2 has 8 internal eDMA engines (2 per DCORE) and 2 PCIe PDMA engines (`PDMA_0`, `PDMA_1`). Internal eDMA engines execute linear 1D copies, non-contiguous 5D strided tensor copies, hardware transpose (`te_numrows`), zero-read hardware `memset`, and hardware write-reduction (`hb_wr_reduction`) between HBM and SRAM concurrently with MME and TPC. Stock runtime `DRAM_TO_DRAM` copies route to a single `PDMA_0` engine rather than the 8 eDMAs.
-- **What to do:** Target the internal eDMA engines for high-bandwidth HBM↔SRAM staging, zero-fills, and layout transposes (such as NCHW↔NHWC for vision/video or `[B, T, C]`↔`[B, C, T]` for audio) rather than TPC memcpy kernels or single-engine PDMA D2D copies.
-- **Numbers:** 8 eDMA engines (2 per DCORE) + 2 PDMA engines; 5D tensor stride support; hardware transpose, memset, and write-reduction modes; single `PDMA_0` on stock SCAL D2D stream.
-- **Source:** `drivers/accel/habanalabs/gaudi2/gaudi2.c`; `synapse/src/platform/gaudi2/graph_compiler/dma_descriptor_generator.cpp`; `Intel-Gaudi2-AI-Accelerators-whitepaper.pdf.md` (B); `libscal` 1.24.1 D2D stream config (C).
+- **Fact:** Gaudi 2 has 8 internal eDMA engines (2 per DCORE) and 2 PCIe PDMA engines (`PDMA_0` RX, `PDMA_1` TX). In G2CFirm's compute profile, 5 eDMA engines are allocated to compute (`g2cf-arc-edma`, supporting SRAM banks, ticketed streams, hardware write completions, and up to 1,024 gated transfers) and 3 eDMA engines serve network/collective traffic (`EDMA_PM`, `EDMA_SM`, `EDMA_SLAVE`). In silicon, eDMA engines execute linear 1D copies, non-contiguous 5D strided tensor copies, hardware transpose (`te_numrows`), zero-read hardware `memset`, and hardware write-reduction (`hb_wr_reduction`) between HBM and SRAM concurrently with MME and TPC.
+- **What to do:** Size on-card compute DMA parallelism around the 5 compute eDMA engines for HBM↔SRAM staging, zero-fills, and layout transposes (such as NCHW↔NHWC for vision/video or `[B, T, C]`↔`[B, C, T]` for audio) instead of burning TPC cycles on `memcpy`; reserve `PDMA_0`/`PDMA_1` for host↔device transfers.
+- **Numbers:** 8 physical eDMA engines (5 compute + 3 network in G2CFirm compute profile); 2 PCIe PDMA engines (`PDMA_0`, `PDMA_1`); 5D tensor stride support; hardware transpose, memset, and write-reduction modes.
+- **Source:** `drivers/accel/habanalabs/gaudi2/gaudi2.c`; `synapse/src/platform/gaudi2/graph_compiler/dma_descriptor_generator.cpp` (B); G2CFirm `docs/STOCK_PARITY.md` and `docs/STAGE5_PDMA.md` (A/B).
 
 ### [G2-011] `SW_L0CS` 256-byte cache-line streaming rule
 - **Category:** memory
@@ -271,15 +271,15 @@ Rules:
 - **Numbers:** Checking a 1-in-60 `is_last` condition inside a hot inner loop regressed the other 59 tiles (-0.39% overall compute on card).
 - **Source:** HL-225 card measurements (A), [measurement record](https://github.com/Josephur/Gaudium/issues/1378).
 
-### [G2-027] Hardware Sync Manager (8,192 SOBs & 2,048 Monitors per DCORE) and ARC orchestration
+### [G2-027] Hardware Sync Manager (SOBs/Monitors), ARC compute topology, and DCORE2 LBW poll stall
 - **Category:** scheduling
 - **State:** verified
-- **Evidence:** B
+- **Evidence:** A
 - **Date:** 2026-12-30
-- **Fact:** Each of the 4 DCOREs contains a hardware Sync Manager with 8,192 Sync Objects (`DCORE_NUM_OF_SOB = 8192`) and 2,048 Monitors (`DCORE_NUM_OF_MONITORS = 2048`), directly addressable over the LBU bus by all 6 Scheduler ARCs (4 `ARC_FARM` + 2 MME schedulers) and all engine ARCs (TPC, MME, eDMA, ROT, PDMA, NIC). Engines signal completion by incrementing SOBs and arm Monitors to release dependent engines entirely on-device without host CPU round-trips.
-- **What to do:** Pipeline heterogeneous multi-stage inference graphs (e.g., Decoder/ROT → TPC normalize → MME conv/GEMM → TPC activation, or audio STFT → MME → TPC) on-device using SOB/Monitor fences rather than host-synchronized launches.
-- **Numbers:** 8,192 SOBs and 2,048 Monitors per DCORE (32,768 SOBs / 8,192 Monitors total across 4 DCOREs); 6 Scheduler ARCs.
-- **Source:** `drivers/accel/habanalabs/gaudi2/gaudi2P.h`; `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `scal/src/platform/gaudi2/scal_data_gaudi2.h` (B).
+- **Fact:** Each of the 4 DCOREs contains a hardware Sync Manager with 8,192 Sync Objects (`DCORE_NUM_OF_SOB = 8192`) and 2,048 Monitors (`DCORE_NUM_OF_MONITORS = 2048`), directly addressable over LBU by the 6 Scheduler ARCs and engine ARCs. In G2CFirm's compute profile, 1 scheduler ARC (`ARCFARM_0`) orchestrates 2 MME ARCs, 24 TPC ARCs, and 5 compute eDMA ARCs (32 compute ARCs total; all compute ARCs are dual-issue ARCv2 HS4x with 128 B cache lines and no atomic `llock`/`scond`, 64 KiB DCCM on scheduler/MME and 32 KiB on TPC/eDMA). On HL-225 silicon, polling SM2 SOBs via `ld.di` within ~0.5–0.9 us after `push_mme()` stalls MME Q0 launch by ~2.0 us/wave on the shared DCORE2 LBW path.
+- **What to do:** Pipeline heterogeneous multi-stage inference graphs on-device via SOB/Monitor fences rather than host-synchronized launches, check whether short-op workloads are ARC-bound rather than engine-bound, and preserve a ~1.0 us quiet window between `push_mme()` and SM2 SOB polling in scheduler firmware.
+- **Numbers:** 8,192 SOBs & 2,048 Monitors per DCORE (32,768 SOBs / 8,192 Monitors total); 32 compute ARCs (1 sched + 2 MME + 24 TPC + 5 eDMA); ~2.0 us/wave DCORE2 LBW stall eliminated by ~1.0 us quiet window (-16.6% Pipeline Mixed on HL-225).
+- **Source:** `drivers/accel/habanalabs/gaudi2/gaudi2P.h` (B); G2CFirm `AGENTS.md` and `docs/STOCK_PARITY.md` HL-225 Tier-A measurements (A).
 
 ### [G2-028] MME/TPC overlap and exposed work on the critical path
 - **Category:** scheduling
