@@ -39,7 +39,7 @@ impl Layout {
         bytes
     }
 
-    // TODO(rusty-bends-overhaul): every nonempty rank slice fits the checked total and the manifest names exactly this prefix.
+    // TODO(proof #1217): every nonempty rank slice fits the checked total and the manifest names exactly this prefix.
     pub(super) fn decode(
         header: &[u8],
         tokens: &[i32],

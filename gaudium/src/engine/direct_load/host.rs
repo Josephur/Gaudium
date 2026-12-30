@@ -17,7 +17,7 @@ use std::path::Path;
 
 /// Refuses a Direct load whose `steps` plus optional per-request/lane stages (`requests`) exceed
 /// the host or cgroup memory currently available to this process, before opening the card.
-// TODO(rusty-bends-overhaul): every load stage and per-request stage is weighed together by
+// TODO(proof #1217): every load stage and per-request stage is weighed together by
 // `hostmem::check_load` before opening `/dev/accel/accel0`.
 pub(crate) fn check(
     steps: &[Stage],
@@ -37,7 +37,7 @@ pub(crate) fn check(
 
 /// One weight-packing/sending [`Stage`] backed by [`super::packing::in_memory`], adding `beside`
 /// bytes that remain live throughout the pool (such as prebuilt RoPE tables or scale maps).
-// TODO(rusty-bends-overhaul): `scratch` never falls below `in_memory(made, threads) + beside`
+// TODO(proof #1217): `scratch` never falls below `in_memory(made, threads) + beside`
 // (saturating) and keeps zero bytes after upload completes.
 pub(crate) fn packing_stage(
     what: &'static str,
@@ -54,7 +54,7 @@ pub(crate) fn packing_stage(
 
 /// Peak host scratch of streaming items in order through [`super::in_order`], where at most
 /// [`AHEAD`] items exist concurrently.
-// TODO(rusty-bends-overhaul): every contiguous window of up to `AHEAD` items fits within the
+// TODO(proof #1217): every contiguous window of up to `AHEAD` items fits within the
 // returned byte peak.
 pub(crate) fn in_order_peak(costs: impl IntoIterator<Item = u64>) -> u64 {
     let costs: Vec<u64> = costs.into_iter().collect();
@@ -78,14 +78,14 @@ pub(crate) fn in_order_peak(costs: impl IntoIterator<Item = u64>) -> u64 {
 
 /// Cache entry stem used by `ExtPacker::fp8_matrix_as` for dense FP8 matrix `name` of `spec`:
 /// routed MoE shared-only MLPs append `_shared` and FP8-KV V projections append `_kv8`.
-// TODO(rusty-bends-overhaul): matches `ExtPacker::fp8_matrix_as` cache entry naming for routed
+// TODO(proof #1217): matches `ExtPacker::fp8_matrix_as` cache entry naming for routed
 // MoE shared MLPs and FP8-KV V projections.
 pub(crate) fn fp8_entry_name(spec: &ModelSpec, name: &str) -> String {
     let shared_only = spec.moe_routed
         && ["_W_gate", "_W_up", "_W_down"]
             .iter()
             .any(|s| name.ends_with(s));
-    let kv8_rows = crate::verified::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(spec))
+    let kv8_rows = crate::decisions::kv_is_fp8(crate::engine::qwen3::kv8::trunk_dtype(spec))
         && name.ends_with("_W_v");
     if shared_only {
         format!("{name}_shared")
@@ -98,7 +98,7 @@ pub(crate) fn fp8_entry_name(spec: &ModelSpec, name: &str) -> String {
 
 /// Whether `dir` holds a valid warm FP8 cache entry (`entry.w8` + `entry.scale`) of shape
 /// `[rows, cols]` that `ExtPacker` maps without allocating host conversion buffers.
-// TODO(rusty-bends-overhaul): returns true only when `.w8` and `.scale` exist in `dir` with
+// TODO(proof #1217): returns true only when `.w8` and `.scale` exist in `dir` with
 // exact `[rows, cols]` dimensions and valid positive finite scales.
 pub(crate) fn fp8_cached(dir: Option<&Path>, entry: &str, rows: u64, cols: u64) -> bool {
     let (Ok(n), Ok(k)) = (usize::try_from(rows), usize::try_from(cols)) else {
@@ -111,7 +111,7 @@ pub(crate) fn fp8_cached(dir: Option<&Path>, entry: &str, rows: u64, cols: u64) 
 /// covering both [`Site::Host`] (`HostVision::stage`) and [`Site::Card`] (`QwenVision::load`
 /// keeping `HostFront`, merger biases, and DeepStack norms while staging one layer and the
 /// merger adapter transiently).
-// TODO(rusty-bends-overhaul): `keeps` covers every buffer retained on the host by `HostVision` or
+// TODO(proof #1217): `keeps` covers every buffer retained on the host by `HostVision` or
 // `QwenVision`, and `scratch` covers the peak transient host buffers alive during loading.
 pub(crate) fn qwen_vl_vision_stage(vs: &VisionSpec, site: &Site) -> Stage {
     match site {
@@ -182,7 +182,7 @@ mod tests {
     use crate::engine::direct_load::packing::sending;
     use crate::engine::direct_vit::qwen_vl;
     use crate::hostmem::{peak, Group, HostMemory};
-    use crate::verified::KvDtype;
+    use crate::decisions::KvDtype;
 
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;

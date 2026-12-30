@@ -25,7 +25,7 @@ pub(super) enum Schedule {
 }
 
 impl Schedule {
-    // TODO(rusty-bends-overhaul): malformed settings never select a different execution path.
+    // TODO(proof #1217): malformed settings never select a different execution path.
     pub(super) fn parse(value: Option<&OsStr>) -> Result<Self, String> {
         match value {
             None => Ok(Self::Default),
@@ -54,7 +54,7 @@ impl Schedule {
 
     /// Apply the measured cached writing schedule only to stages with the same arithmetic.
     /// Chaining is optional and must fit the arena admitted by placement.
-    // TODO(rusty-bends-overhaul): the default never chains without an admitted workspace or replaces a requested schedule.
+    // TODO(proof #1217): the default never chains without an admitted workspace or replaces a requested schedule.
     pub(super) fn automatic(
         spec: &crate::engine::nemochonk::spec::NemoChonkSpec,
         arena: &super::stage_loader::StageArenaPlan,
@@ -102,7 +102,7 @@ impl Schedule {
         self.check(v2, bypass, chain)
     }
 
-    // TODO(rusty-bends-overhaul): each enabled preset requires the cached V2 writing path.
+    // TODO(proof #1217): each enabled preset requires the cached V2 writing path.
     fn check(self, v2: bool, bypass: bool, chain: bool) -> Result<(), String> {
         if !v2 || bypass {
             return Err(format!("{ENV} requires V2 experts and the decode cache"));
@@ -157,7 +157,7 @@ impl Priority {
     }
 }
 
-// TODO(rusty-bends-overhaul): every source is issued once and every edge still points to its original producer.
+// TODO(proof #1217): every source is issued once and every edge still points to its original producer.
 fn remap(nodes: Vec<Node>, order: &[usize]) -> Result<Vec<Node>, String> {
     if order.len() != nodes.len() {
         return Err(format!("{ENV}: incomplete issue order"));

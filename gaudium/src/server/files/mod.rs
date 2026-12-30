@@ -196,7 +196,7 @@ fn refuse_unread(
 /// Whether an upload that has received `got` bytes `elapsed` after it began is too slow: past
 /// `grace`, it must average `rate` bytes per second over the time since the grace ended
 /// (`rate` 0: no minimum).
-// TODO(rusty-bends-overhaul): an upload is cut off only when, past the grace period, it has received fewer than rate × (elapsed − grace) bytes.
+// TODO(proof #1217): an upload is cut off only when, past the grace period, it has received fewer than rate × (elapsed − grace) bytes.
 fn too_slow(got: u64, elapsed: Duration, grace: Duration, rate: u64) -> bool {
     let over = elapsed.saturating_sub(grace).as_millis();
     u128::from(got) * 1000 < u128::from(rate) * over

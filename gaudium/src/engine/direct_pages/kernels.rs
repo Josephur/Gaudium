@@ -98,7 +98,7 @@ fn ok(pass: bool) -> Result<(), PacketError> {
     if pass { Ok(()) } else { Err(PacketError::Job) }
 }
 
-// TODO(rusty-bends-overhaul): prove that the pinned stage text reads k and org, and writes
+// TODO(proof #1217): prove that the pinned stage text reads k and org, and writes
 // ks and orgs, only inside these dense views for every launch this contract admits.
 fn stage_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [k, org, ks, orgs] = t else { return Err(PacketError::Job) };
@@ -158,7 +158,7 @@ impl ExpArgs {
 
 /// Keys per box of an exp launch over `keys` keys: at most one box per core, and a
 /// multiple of eight keys, so that a box takes every 128-key block eight keys at a time.
-// TODO(rusty-bends-overhaul): exp_box(k) > 0, exp_box(k) % 8 == 0 and sum_rows(k) <= CORES.
+// TODO(proof #1217): exp_box(k) > 0, exp_box(k) % 8 == 0 and sum_rows(k) <= CORES.
 pub(crate) const fn exp_box(keys: u32) -> u32 {
     box_edge(keys, CORES).next_multiple_of(8)
 }
@@ -198,7 +198,7 @@ fn exp_common(rows: u32, live: u32, keys: u32, sum_rows_dim: u32, scalars: &[u32
         && covers(space, [keys, 1, 1, 1, 1]))
 }
 
-// TODO(rusty-bends-overhaul): prove that the pinned exp text reads word 0 of cursor and
+// TODO(proof #1217): prove that the pinned exp text reads word 0 of cursor and
 // origin, rewrites exactly the rows of s inside its index space (whole 128-lane vectors of
 // a row count that is a multiple of 128) and writes sums row `first key / box_keys` of each
 // box, for every launch this contract admits; that the boxes of an admitted launch write
@@ -219,7 +219,7 @@ fn exp_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(),
         && disjoint(s, sums))
 }
 
-// TODO(rusty-bends-overhaul): prove that attn_cols_exp_out reads only rows 0..live <= rows
+// TODO(proof #1217): prove that attn_cols_exp_out reads only rows 0..live <= rows
 // from s and writes dense p ([live, keys]) and sums ([live, boxes]) inside their dense views.
 fn exp_out_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [cursor, origin, s, p, sums] = t else { return Err(PacketError::Job) };
@@ -240,7 +240,7 @@ fn exp_out_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result
         && disjoint(p, sums))
 }
 
-// TODO(rusty-bends-overhaul): prove that the pinned fold text reads part and rewrites acc
+// TODO(proof #1217): prove that the pinned fold text reads part and rewrites acc
 // only inside these dense views (256-row main loop plus 128-row tail) for every admitted launch.
 fn fold_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [part, acc] = t else { return Err(PacketError::Job) };
@@ -255,7 +255,7 @@ fn fold_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<()
         && disjoint(part, acc))
 }
 
-// TODO(rusty-bends-overhaul): prove that the pinned finish text reads acc (D channels, then
+// TODO(proof #1217): prove that the pinned finish text reads acc (D channels, then
 // at least one row of row sums) and writes out only inside these dense views.
 fn finish_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [acc, out] = t else { return Err(PacketError::Job) };

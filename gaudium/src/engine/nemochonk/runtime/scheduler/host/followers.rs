@@ -12,7 +12,7 @@ pub(in super::super) struct Followers {
 }
 
 impl Followers {
-    // TODO(rusty-bends-overhaul): only cacheable text with the identical whole anchor may wait for another lane.
+    // TODO(proof #1217): only cacheable text with the identical whole anchor may wait for another lane.
     pub(in super::super) fn leader(
         prefix: &PrefixTracker,
         lanes: &[Option<ActiveLane>],
@@ -49,7 +49,7 @@ impl Followers {
         self.waiting.push((lane, row, job, start));
     }
 
-    // TODO(rusty-bends-overhaul): waiters count against admission capacity, never against pipeline depth.
+    // TODO(proof #1217): waiters count against admission capacity, never against pipeline depth.
     pub(in super::super) fn full(&self, lanes: &[Option<ActiveLane>]) -> bool {
         self.ready.is_empty()
             && !self.waiting.is_empty()
@@ -67,7 +67,7 @@ impl Followers {
             .chain(self.ready.into_iter().map(|(job, _)| job))
     }
 
-    // TODO(rusty-bends-overhaul): read only a committed checkpoint, before its lane can be reused.
+    // TODO(proof #1217): read only a committed checkpoint, before its lane can be reused.
     pub(in super::super) fn release(
         &mut self,
         lanes: &mut [Option<ActiveLane>],

@@ -16,7 +16,7 @@ use crate::synapse::recipe_cache::{verify_launch_bindings, RecipeCache, Retrieve
 
 use super::GraphBuilder;
 
-/// Compiled SynapseAI recipe with verified Bend 2 `RecipeGuard` and retrieved launch metadata.
+/// Compiled SynapseAI recipe with its `RecipeGuard` and retrieved launch metadata.
 pub struct CompiledRecipe {
     pub(super) api: Arc<SynapseApi>,
     pub(super) handle: SynRecipeHandle,

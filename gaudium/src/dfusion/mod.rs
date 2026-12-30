@@ -79,14 +79,14 @@ impl<'a> Request<'a> {
         report.stopped_by_cancel && self.cut.is_none_or(|f| f.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    // TODO(rusty-bends-overhaul): a request allowed past EOS cannot
+    // TODO(proof #1217): a request allowed past EOS cannot
     // supply labels, observations or replays to either generation path.
     pub(crate) fn for_turn(mut self, stop_on_eos: bool) -> Self {
         self.training &= stop_on_eos;
         self
     }
 
-    // TODO(rusty-bends-overhaul): a later control change may revoke an
+    // TODO(proof #1217): a later control change may revoke an
     // admission but can never enroll an older request in a new session.
     fn current(self, version: u64) -> bool {
         self.training && self.admission.is_none_or(|v| v == version)

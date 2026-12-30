@@ -79,7 +79,7 @@ pub struct SteerLane {
 
 impl SteerLane {
     /// A control request: the lane's mode and dose; `begin` clears the rule's state and the counts.
-    // TODO(rusty-bends-overhaul): whatever the mode and the history, the dose a control request
+    // TODO(proof #1217): whatever the mode and the history, the dose a control request
     // leaves is inside +-ALPHA_LIMIT, it is 0 in mode OFF, and `begin` leaves the rule released.
     pub fn ctl(&mut self, rule: &SteerRule, mode: u32, dose: i32, begin: bool) {
         self.mode = mode;
@@ -103,7 +103,7 @@ impl SteerLane {
 
     /// One row's trigger product through the rule of a lane in mode AUTO. Returns whether the
     /// row fired the rule.
-    // TODO(rusty-bends-overhaul): the dose never leaves the range between 0 and the rule's dose
+    // TODO(proof #1217): the dose never leaves the range between 0 and the rule's dose
     // (so it stays inside +-ALPHA_LIMIT), a released rule only moves it toward 0, and an armed
     // rule is released only after `hold` + 1 rows below THR_OFF (never when HOLD_FOREVER).
     pub fn row(&mut self, rule: &SteerRule, d: i32) -> bool {
@@ -184,7 +184,7 @@ impl SteerTable {
 /// What a reader of the control table takes: the live slot's epoch and the dose of each of the
 /// table's lanes. `None`: not a table (no magic, a slot number that is none, more lanes than a
 /// slot holds, a dose outside the range): such a table is never applied.
-// TODO(rusty-bends-overhaul): a reader never indexes outside the `fw::CT_BYTES` of the table
+// TODO(proof #1217): a reader never indexes outside the `fw::CT_BYTES` of the table
 // whatever its words hold, and never returns a dose outside +-ALPHA_LIMIT.
 pub fn steer_table_read(words: &[u32]) -> Option<(u32, Vec<i32>)> {
     if words.len() < (fw::CT_BYTES / 4) as usize || words[fw::CT_MAGIC] != fw::CT_MAGIC_WORD {

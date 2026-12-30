@@ -60,7 +60,7 @@ arrive together with the tokens they became; the other engines send them while t
 - The drafts shown are rows `1..=n` of the step's block of ids, where `n` is the narrowest of
   the step's verify width, the drafts it may accept (the gate's valid rows, when the gate is on),
   the tokens the request may still generate, and the block's draft rows
-  (`ghost_rows` in `gaudium/verified/ghost.bend`).
+  (`ghost_rows` in `gaudium/decisions/src/ghost.rs`).
 - `solid` is the number of shown drafts the step both accepted and handed over before the reply
   ended; `faded` is the rest (`ghost_solid`, `ghost_faded`).
 

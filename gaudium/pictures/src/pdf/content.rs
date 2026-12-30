@@ -25,7 +25,7 @@ use super::doc::Doc;
 use super::font::{Font, FontParts, MAX_SIMPLE_WIDTHS};
 use super::lex::{is_white, Dict, Lexer, Obj, Stream, Token};
 use super::{Budget, Fail, MAX_FORM_DEPTH, MAX_GSTATE_DEPTH};
-use gaudium_base::verified as v;
+use gaudium_base::decisions as v;
 
 /// Operands kept for one operator (more are dropped from the front).
 const MAX_OPERANDS: usize = 64;

@@ -102,7 +102,7 @@ pub const MIN_WEIGHT_SCALE: f32 = f32::from_bits((127 - 60) << 23);
 /// `amax / 240`, from which the scale of weights with the largest magnitude `amax` is made; `None`
 /// when they are all zero or too small to count (below 240 * 2^-60, 2e-16). Those keep scale 1,
 /// and their codes are zeros.
-// TODO(rusty-bends-overhaul): every scale of a conversion is a normal number >= MIN_WEIGHT_SCALE.
+// TODO(proof #1217): every scale of a conversion is a normal number >= MIN_WEIGHT_SCALE.
 #[inline]
 pub fn weight_scale_quotient(amax: f32) -> Option<f32> {
     let q = amax / FP8_MAX;
@@ -111,7 +111,7 @@ pub fn weight_scale_quotient(amax: f32) -> Option<f32> {
 
 /// Whether `scale` can be what a conversion saved: a file of an earlier version may hold rows with
 /// scale 0, infinity or a tiny number, which no load can use.
-// TODO(rusty-bends-overhaul): an entry with one unusable scale counts as absent for every reader.
+// TODO(proof #1217): an entry with one unusable scale counts as absent for every reader.
 fn usable_scales(scale: &[f32]) -> bool {
     scale.iter().all(|s| s.is_finite() && *s >= MIN_WEIGHT_SCALE)
 }
@@ -127,7 +127,7 @@ pub struct RowStats {
 /// Per-output-channel symmetric power-of-two quantization of a BF16 `[n, k]` weight matrix.
 /// Returns `(w8 [n*k], scale [n], stats)` where `scale[row]` is the power-of-two dequant multiplier.
 /// A weight that is infinite or not a number is an error naming its row.
-// TODO(rusty-bends-overhaul): no code of a returned matrix stands for a NaN or an infinity.
+// TODO(proof #1217): no code of a returned matrix stands for a NaN or an infinity.
 pub fn quantize_rows_bf16(
     weights_bf16: &[u16],
     n: usize,
@@ -212,7 +212,7 @@ pub fn quantize_rows_bf16(
 }
 
 /// The scales [`quantize_rows_bf16`] gives a BF16 `[n, k]` matrix of these bytes, without its codes.
-// TODO(rusty-bends-overhaul): row_scales_bf16(w, k) is the second part of quantize_rows_bf16(w, n, k).
+// TODO(proof #1217): row_scales_bf16(w, k) is the second part of quantize_rows_bf16(w, n, k).
 pub fn row_scales_bf16(weights: &[u8], k: usize) -> Vec<f32> {
     let amax = |row: &[u8]| bf16_to_f32(row.as_chunks::<2>().0.iter().fold(0, |m, &b| m.max(u16::from_le_bytes(b) & 0x7FFF)));
     weights.chunks_exact(2 * k).map(|row| weight_scale_quotient(amax(row)).map_or(1.0, pow2_ceil)).collect()
@@ -280,7 +280,7 @@ const KEPT: &str = "bf16";
 
 /// The scales of a calibration table. A table that keeps a site in BF16 is an error: only
 /// [`load_act_sites`] says which.
-// TODO(rusty-bends-overhaul): no engine runs a site in FP8 that its table keeps in BF16.
+// TODO(proof #1217): no engine runs a site in FP8 that its table keeps in BF16.
 pub fn load_act_scales(path: &Path) -> io::Result<BTreeMap<String, ActScale>> {
     let (scales, kept) = load_act_sites(path)?;
     match kept.first() {
@@ -317,7 +317,7 @@ pub fn read_act_sites(path: &Path, check: impl FnOnce(&str) -> io::Result<()>) -
         let (Ok(amax), Ok(rms)) = (amax.parse::<f32>(), rms.parse::<f32>()) else {
             continue;
         };
-        // TODO(rusty-bends-overhaul): every loaded site's maximum and RMS are finite and nonnegative.
+        // TODO(proof #1217): every loaded site's maximum and RMS are finite and nonnegative.
         if !amax.is_finite() || !rms.is_finite() || amax < 0.0 || rms < 0.0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -358,7 +358,7 @@ pub fn store_act_scales_with_header(
 /// The table `text` with some of its sites kept in BF16, and how many `keep` names. `keep` is a
 /// comma-separated list of kinds (what follows `L<layer>_` in a site's name), each with an optional
 /// range of layers: `core,me:0-3`. Every other line stays as it is.
-// TODO(rusty-bends-overhaul): the result has the lines of `text` in their order, and only the
+// TODO(proof #1217): the result has the lines of `text` in their order, and only the
 // scales of sites that `keep` names differ.
 pub fn keep_sites_in_bf16(text: &str, keep: &str) -> Result<(String, usize), String> {
     let bad = |what: &str| format!("'{what}' is not a kind of matrix with an optional range of layers, like core or me:0-3");
@@ -406,7 +406,7 @@ pub fn keep_sites_in_bf16(text: &str, keep: &str) -> Result<(String, usize), Str
 
 /// Writes `path` whole or not at all, through a new file beside it that no other writer has: two loads may
 /// convert the same matrix at the same time, each its codes and its scales.
-// TODO(rusty-bends-overhaul): a file gets the name `path` only after the writer succeeds.
+// TODO(proof #1217): a file gets the name `path` only after the writer succeeds.
 fn write_atomic(path: &Path, write: impl FnOnce(&mut fs::File) -> io::Result<()>) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?.to_string_lossy();
@@ -463,7 +463,7 @@ pub fn cache_load_fp8(
 }
 
 /// The scales stored under `name`; `None` when a load converts the matrix, as for [`cache_load_fp8`].
-// TODO(rusty-bends-overhaul): scales are returned only beside codes of the shape asked for.
+// TODO(proof #1217): scales are returned only beside codes of the shape asked for.
 pub fn cache_scales(dir: &Path, name: &str, n: usize, k: usize) -> io::Result<Option<Vec<f32>>> {
     let p_sc = dir.join(format!("{name}.scale"));
     let (Ok(m_w8), Ok(m_sc)) = (fs::metadata(dir.join(format!("{name}.w8"))), fs::metadata(&p_sc)) else {

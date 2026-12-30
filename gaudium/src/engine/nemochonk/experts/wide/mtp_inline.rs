@@ -25,7 +25,7 @@ use std::collections::HashMap;
 /// (`mxfp4_deq_sel` into rotating 42 MiB SRAM banks + standard `Gemm::bf16` — ZERO `CompactTrain`,
 /// ZERO `Routes`, ZERO HBM unpack traffic, bit-identical to `WideMtpSchedule`) **inline** into the
 /// caller's `nodes` and `reuse` vectors so all 3 draft steps fuse into ONE single `PreparedDag`!
-// TODO(rusty-bends-overhaul): every scratch slice fits within `scratch`, SRAM banks fit inside
+// TODO(proof #1217): every scratch slice fits within `scratch`, SRAM banks fit inside
 // `sram_arena` without overlap, and every bank overwrite carries explicit WAR edges from all
 // prior MME readers of that bank.
 #[allow(clippy::too_many_arguments)]
@@ -665,7 +665,7 @@ impl WideMtpSchedule {
     /// `V2Comb2Row` with exact FP32 w2 overflow residuals) **inline** into the caller's `nodes`
     /// and `reuse` vectors so all 3 draft depths fuse into ONE single `PreparedDag` with zero
     /// `CompactTrain`, zero `Routes`, and zero extra HBM allocation outside `scratch`.
-    // TODO(rusty-bends-overhaul): every scratch slice fits within `scratch`, alternating FP8
+    // TODO(proof #1217): every scratch slice fits within `scratch`, alternating FP8
     // weight banks fit inside `sram_arena` (or disjoint HBM banks inside `scratch`) without
     // overlap, and every bank overwrite carries explicit WAR edges from all prior MME readers of
     // that bank (including across chained draft depths via `n_comb -> n_out -> next n_plan`).

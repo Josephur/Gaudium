@@ -1,11 +1,11 @@
 //! Every safety decision that exists in Rattle (`gaudium/rattle/rt/src/safety/`) against the Rust it stands for: the
-//! functions of `gaudium_base::verified` and of `prefix_park::plan`. Numbers at the limits of
+//! functions of `gaudium_base::decisions` and of `prefix_park::plan`. Numbers at the limits of
 //! 64 bits and around each other, and whole runs of each state machine, compared step by step in every mode of
 //! `GAUDIUM_RATTLE`. Where Rust ends the process over a number that does not fit, Rattle says that there is none.
 #![cfg(feature = "rattle")]
 use gaudium_base::both::{self, Dice, Part, Same};
 use gaudium_base::prefix_park::plan::{self, SlotAsk};
-use gaudium_base::verified as v;
+use gaudium_base::decisions as v;
 use gaudium_rattle::safety::{circuit_breaker as cb, prefix_park as park, snapshot_mem as mem, snapshot_slots as slots};
 use std::panic::{catch_unwind, UnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

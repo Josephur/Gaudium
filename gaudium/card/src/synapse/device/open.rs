@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::core::hbm::HbmLedgerGuard;
 use crate::core::lifecycle::DeviceGuard;
 use crate::synapse::ffi::{syn_check, SynDeviceId, SynStreamHandle, SynapseApi, SynapseError};
-use crate::verified::DevEvent;
+use crate::decisions::DevEvent;
 
 use super::HpuDevice;
 
@@ -228,7 +228,7 @@ impl Drop for CompileSession {
 /// streams before closing the device: only when every stream drained cleanly, no upper layer
 /// flagged undrained state, and no EDMA transfer may still be active.
 pub fn should_free_device_memory(drained: bool, undrained: bool, edma_active: bool) -> bool {
-    crate::verified::ikl_device_may_free(drained, undrained, edma_active)
+    crate::decisions::ikl_device_may_free(drained, undrained, edma_active)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,7 +242,7 @@ pub fn record_teardown_outcome(
     rel_res: Result<(), SynapseError>,
     dst_res: Result<(), SynapseError>,
 ) -> bool {
-    let handoff_ok = crate::verified::ikl_card_handoff_ok(
+    let handoff_ok = crate::decisions::ikl_card_handoff_ok(
         drained,
         undrained,
         cores_quiet,

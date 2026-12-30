@@ -42,7 +42,7 @@ pub struct StepReads {
 }
 
 impl StepReads {
-    // TODO(rusty-bends-overhaul): every byte counted lies in a weight slice of `arena`, each slice
+    // TODO(proof #1217): every byte counted lies in a weight slice of `arena`, each slice
     // is counted at most once at its active read size, and every FP8 scale slice is counted beside its matrix.
     pub(in crate::engine::nemochonk::cards) fn blocks(blocks: &[super::plan::StageBlockPlan]) -> Self {
         let mut r = Self::default();
@@ -55,7 +55,7 @@ impl StepReads {
     pub fn of(arena: &StageArenaPlan) -> Self {
         let mut r = Self::blocks(&arena.blocks);
         if let Some(p) = arena.packed.as_ref().filter(|_| arena.formats.lbf16_trunk) {
-            // TODO(rusty-bends-overhaul): replace each selected slab exactly once, retaining all raw FFN exceptions.
+            // TODO(proof #1217): replace each selected slab exactly once, retaining all raw FFN exceptions.
             let mut parts = [&mut r.recurrent, &mut r.attention, &mut r.dense_ffn, &mut r.shared_expert, &mut r.expert_frame];
             for e in arena.trunk.iter().filter(|e| !e.raw) { *parts[e.part] -= e.dst.bytes; }
             for (dst, bytes) in parts.iter_mut().zip(p.trunk) { **dst += bytes; }
@@ -71,7 +71,7 @@ impl StepReads {
 
     /// What the FP8 matrices of `arena` save a step against BF16 of the same matrices, by part:
     /// a byte a weight less, and one BF16 scale a row more. Parts in BF16 are zero.
-    // TODO(rusty-bends-overhaul): `of(bf16 arena).part - of(arena).part == saved(arena).part` for
+    // TODO(proof #1217): `of(bf16 arena).part - of(arena).part == saved(arena).part` for
     // every part, when the two arenas differ in formats only.
     pub fn saved(arena: &StageArenaPlan) -> Self {
         let mut r = Self::default();
@@ -158,7 +158,7 @@ impl DraftReads {
         self.input + self.attention + self.expert_frame + self.shared_expert
     }
 
-    // TODO(rusty-bends-overhaul): every byte counted lies in a weight slice of `arena`, each slice
+    // TODO(proof #1217): every byte counted lies in a weight slice of `arena`, each slice
     // is counted at most once, and every FP8 scale slice is counted beside its matrix.
     pub fn of(arena: &StageArenaPlan) -> Option<Self> {
         let (_, mtp) = arena.mtp.as_ref()?;

@@ -101,7 +101,7 @@ pub(super) struct Spot {
 }
 
 /// Scales a vector by the distances of two pairs of pictures (equations 8-179 to 8-183).
-// TODO(rusty-bends-overhaul): no distance of zero is divided by, and every result is in 16 bits.
+// TODO(proof #1217): no distance of zero is divided by, and every result is in 16 bits.
 fn scale(mv: Vector, from: i32, to: i32) -> Vector {
     let (td, tb) = (from.clamp(-128, 127), to.clamp(-128, 127));
     if td == 0 {

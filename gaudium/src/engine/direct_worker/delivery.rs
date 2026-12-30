@@ -28,7 +28,7 @@ impl Remote {
 
 use std::sync::mpsc::{channel, Sender};
 
-// TODO(rusty-bends-overhaul): only the compute owner touches the DAG.
+// TODO(proof #1217): only the compute owner touches the DAG.
 // The reader publishes its pending block first and waits for the parent's
 // acknowledgment before sending a new preview. At most one drained result
 // can be discarded, and no reader outlives the step or its staging buffer.

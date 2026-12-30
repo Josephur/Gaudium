@@ -29,7 +29,7 @@ extern "C" {
 }
 
 /// Formats Mistral v15 segments from a pre-flattened [`TapeBuilder`].
-// TODO(rusty-bends-overhaul): no segment, piece, or byte beyond Rattle's reported lengths is read.
+// TODO(proof #1217): no segment, piece, or byte beyond Rattle's reported lengths is read.
 #[allow(clippy::too_many_arguments)]
 pub fn format_segments(
     tape: &TapeBuilder,

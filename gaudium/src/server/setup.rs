@@ -20,7 +20,7 @@ pub(super) fn available(state: &AppState, idx: usize) -> u8 {
 }
 
 /// What the options give model `id`: `probes` is the hidden width of the probes it has.
-// TODO(rusty-bends-overhaul): a tap is offered only to a model the options name it for.
+// TODO(proof #1217): a tap is offered only to a model the options name it for.
 fn asked(o: &crate::nic::options::Options, id: &str, hidden: u64, probes: Option<u64>) -> u8 {
     // a model without a file makes its probes at its first load
     let own = o.probes_for(Some(id)).is_some_and(|p| crate::nic::options::probes_auto(&p));

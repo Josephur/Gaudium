@@ -232,7 +232,7 @@ fn words((product, copy): &(String, String)) -> bool {
 /// and what a program reads of the scratch, a call before it wrote.
 /// A step for `used` lanes is without the calls of the slots behind them, which leaves no two others
 /// without a wait.
-// TODO(rusty-bends-overhaul): so does every step that takes groups, whatever lanes it serves.
+// TODO(proof #1217): so does every step that takes groups, whatever lanes it serves.
 fn a_grouped_step(spec: &ModelSpec, [lanes, used]: [u64; 2], rows: Option<u64>) -> Result<()> {
     const CTX: u64 = 98_304;
     let one = RowsPlan::build_replay_ctx(spec, 64, CTX)?.layout;

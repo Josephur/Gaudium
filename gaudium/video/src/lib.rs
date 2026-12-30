@@ -321,7 +321,7 @@ impl MediaRuntime {
         self.card_decodes()
     }
 
-    /// Routes `(codec, width, height)` to hardware VDEC or CPU fallback using `verified/vdec.bend`.
+    /// Routes `(codec, width, height)` to hardware VDEC or CPU fallback using `gaudium/decisions/src/vdec.rs`.
     pub fn route_vdec(&self, codec: VdecCodec, width: u64, height: u64) -> VdecRoute {
         let bounds = VdecDimBounds::for_codec(codec);
         route_decode(
@@ -356,7 +356,7 @@ impl MediaRuntime {
         self.with_still_slot(|_| CpuImageDecoder::new(*limits).decode_still(bytes))
     }
 
-    // TODO(rusty-bends-overhaul): Both still decoders return their one slot
+    // TODO(proof #1217): Both still decoders return their one slot
     // on success or failure. An exhausted pool must never start decode.
     fn with_still_slot(
         &mut self,
@@ -394,9 +394,9 @@ impl MediaRuntime {
             };
             if let Some((codec, w, h)) = vdec_info {
                 let route = self.route_vdec(codec, w, h);
-                // Input-bounds refusal stays in the Rust shell (`DecodeLimits`); codec/mode
+                // Input-bounds refusal stays here (`DecodeLimits`); codec/mode
                 // routing (including keeping `VdecModeAuto` JPEG bit-exact via CPU fallback)
-                // lives exclusively in `verified/vdec.bend::vdec_route`.
+                // lives exclusively in `gaudium_decisions::vdec_route`.
                 let within_pixel_limit =
                     w.checked_mul(h).is_some_and(|px| px <= limits.max_pixels as u64);
                 if is_hw_route(route) && within_pixel_limit {
@@ -646,7 +646,7 @@ mod tests {
     #[test]
     fn cpu_still_uses_one_slot() {
         let cfg = VdecConfig {
-            mode: gaudium_base::verified::VdecMode::VdecModeCpu,
+            mode: gaudium_base::decisions::VdecMode::VdecModeCpu,
             ..Default::default()
         };
         let mut rt = MediaRuntime::init(&cfg, Some(0), 2).unwrap();

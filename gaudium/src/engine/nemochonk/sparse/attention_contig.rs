@@ -89,7 +89,7 @@ const fn contig_uses_fp8_mme(geom: DsaGeometry, wave_rows: u32) -> bool {
 ///   `DSA_CONTIG_KV_SUB_Q` (`64`) -> `Nano (H_q=16): 64`, `Flash (H_q=32): 64`.
 /// - `active_keys > 4,096`: single-op `panel_nk` limit is `1,024` head-rows -> `Nano: 64`,
 ///   `Flash: 32` (halving Flash 8K peak scratch from `99.0` to `49.5 MiB` BF16).
-// TODO(rusty-bends-overhaul): prove `geom.q_heads * contig_sub_q_cap(geom, active_keys) <=
+// TODO(proof #1217): prove `geom.q_heads * contig_sub_q_cap(geom, active_keys) <=
 // if active_keys > 4096 { 1024 } else { MAX_M }`, so every full sub-tile writes all of `scores`
 // and `ao_part` in one MME operation and strictly contains any earlier partial sub-tile view.
 const fn contig_sub_q_cap(geom: DsaGeometry, active_keys: u32) -> u32 {
@@ -110,7 +110,7 @@ const fn contig_sub_q_cap(geom: DsaGeometry, active_keys: u32) -> u32 {
 impl DsaContigKvWork {
     /// Exact 128-byte-aligned HBM scratch bytes required for Exact-Mask Contiguous-KV DSA over
     /// `active_keys <= DSA_CONTIG_KV_MAX_KEYS` (`8,192`) and waves of up to `wave_rows` query rows.
-    // TODO(rusty-bends-overhaul): prove `bytes_needed(geom, active_keys, wave_rows) == used_bytes`
+    // TODO(proof #1217): prove `bytes_needed(geom, active_keys, wave_rows) == used_bytes`
     // returned by `bind()`, every carved span is 128B-aligned, pairwise disjoint, inside scratch,
     // and at `active_keys = 8,192, wave_rows = 256`, `bytes_needed` is strictly less than
     // `DsaAttnTiledWork::bytes_needed(geom, 32, 256)` on both Nano (`H_q=16`) and Flash (`H_q=32`).
@@ -260,7 +260,7 @@ impl DsaContigKvWork {
 ///   `256..=1,024`-row panels (column walk `<= 8,192 == ROUTED_COLUMNS`, compatible with routed
 ///   compact-MME reports; `hold = true` for FP8 since `K = 256 <= 5,120`).
 /// - Small/remainder rows: `Fp32Gemm::new` / `fp8_143` (with `with_row_block(512)` when accepted).
-// TODO(rusty-bends-overhaul): prove emitted QK GEMMs partition `[0, m_total)` disjointly and
+// TODO(proof #1217): prove emitted QK GEMMs partition `[0, m_total)` disjointly and
 // completely with zero out-of-bounds reads/writes on `q`, `k_mat`, and `scores` for all
 // `128 <= k_len <= 8,192` (multiple of 128) and `m_total >= 1`.
 fn emit_contig_qk_gemms(
@@ -387,7 +387,7 @@ fn emit_contig_qk_gemms(
 /// - `k_len <= 4,096` and `M >= 1,024`: tries `with_split_loop(keep)` where `keep = k_len * el <= 4,096`.
 /// - Otherwise (including `4,096 < k_len <= 8,192`): chunks up to `MAX_M` (`2,048`) and uses
 ///   `with_split_rows()` (512-row tiles qualified up to `K = 8,192`) with clean fallback.
-// TODO(rusty-bends-overhaul): prove emitted PV GEMMs partition `[0, m_total)` disjointly and
+// TODO(proof #1217): prove emitted PV GEMMs partition `[0, m_total)` disjointly and
 // completely with zero out-of-bounds reads/writes on `p`, `v_mat`, and `ao_part` for all
 // `128 <= k_len <= 8,192` (multiple of 128) and `m_total >= 1`.
 fn emit_contig_pv_gemms(
@@ -478,7 +478,7 @@ fn emit_contig_pv_gemms(
 /// When `wave_rows > work.sub_q`, emits any partial trailing slice (`wave_rows % sub_q`) FIRST
 /// so reused scratch write extents (`scores`/`p`/`stats`/`ao_part`) are monotonically
 /// non-decreasing for `Dag::with_tiled_reuse`.
-// TODO(rusty-bends-overhaul): prove sub-tile order partitions `[wave_q0, wave_q0 + wave_rows)`
+// TODO(proof #1217): prove sub-tile order partitions `[wave_q0, wave_q0 + wave_rows)`
 // exactly once with monotonically non-decreasing write extents on all spans in `work.reuse_spans()`.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_contig_kv_attention_wave(

@@ -52,7 +52,7 @@ pub fn char_class(cp: u32, runs: &[u32]) -> u8 {
 
 /// Splits valid UTF-8 `text` into pre-tokenizer pieces, returning ascending piece end byte offsets
 /// (`ends.last() == Some(&text.len())` when non-empty).
-// TODO(rusty-bends-overhaul): for any UTF-8 text of `n` bytes, `n_chars <= n` and `n_pieces <= n`,
+// TODO(proof #1217): for any UTF-8 text of `n` bytes, `n_chars <= n` and `n_pieces <= n`,
 // so buffers of length `n` (`n + 1` for `offs`) always hold every piece on the first pass.
 pub fn pretok_split(text: &str, runs: &[u32], mode: PretokMode) -> Vec<usize> {
     let b = text.as_bytes();

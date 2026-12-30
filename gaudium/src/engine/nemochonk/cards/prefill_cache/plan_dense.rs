@@ -28,7 +28,7 @@ pub(super) struct DenseInput {
 }
 
 impl DenseInput {
-    // TODO(rusty-bends-overhaul): both formats hold the same rows of their buffers.
+    // TODO(proof #1217): both formats hold the same rows of their buffers.
     pub(super) fn slice(self, d: u32, first: u32, rows: u32) -> Result<Self, String> {
         let cut = |s: Span, row_bytes: u32| {
             s.subspan(u64::from(first) * u64::from(row_bytes), u64::from(rows) * u64::from(row_bytes)).map_err(|e| e.to_string())

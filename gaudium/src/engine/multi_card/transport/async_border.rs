@@ -78,14 +78,14 @@ pub enum BorderBankState {
 /// Enforces strict `border_buffers = 2` ring conservation and read/write hazard freedom
 /// across RX (`rx[0..2]`) and TX (`tx[0..2]`) border banks.
 ///
-/// Invariant (`// TODO(rusty-bends-overhaul):`):
+/// Invariant (`// TODO(proof #1217):`):
 /// - At every transition:
 ///   `free_rx + inflight_rx + active_rx == 2` and `free_tx + inflight_tx + active_tx == 2`.
 /// - No bank in `Receiving`/`Sending` may ever be read or written by compute.
 /// - No bank in `Computing`/`Ready`/`Computed` may ever be overwritten by `begin_recv` or
 ///   re-transmitted before `finish_send`.
 /// - Every clean barrier, lane reset/rollback, or teardown requires `is_drained() == true`.
-// TODO(rusty-bends-overhaul): BorderBankTracker conserves exactly 2 RX and 2 TX bank slots
+// TODO(proof #1217): BorderBankTracker conserves exactly 2 RX and 2 TX bank slots
 // across all transitions and rejects any overlapping compute/DMA/RDMA access to the same bank.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BorderBankTracker {

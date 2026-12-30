@@ -32,7 +32,7 @@ pub(in super::super) struct Ends {
 
 impl Ends {
     /// `g`: the step of [`EACH`] rows.
-    // TODO(rusty-bends-overhaul): whatever the drafter reads that is neither a weight nor its own
+    // TODO(proof #1217): whatever the drafter reads that is neither a weight nor its own
     // scratch is a lane's own.
     pub(in super::super) fn of(g: &GraphBuilder, one: &Layout) -> Result<Self> {
         let nodes = g.node_io_views();
@@ -90,7 +90,7 @@ impl Seats {
     }
 
     /// What the drafter finds under its names for lane `lane` behind a step of `wide`.
-    // TODO(rusty-bends-overhaul): nothing of one lane's is another's.
+    // TODO(proof #1217): nothing of one lane's is another's.
     fn own(&self, wide: &Q3BatchLayout, taps: &[usize], lane: usize) -> Result<Own> {
         let line = |s: Span, i: usize| s.subspan((i * LINE) as u64, LINE as u64);
         let mut own: Own = self.rings[lane].iter().cloned().collect();
@@ -120,7 +120,7 @@ impl Seats {
 }
 
 /// A drafter is lowered twice, to find its kernels and to run, and neither has the route words of the session.
-// TODO(rusty-bends-overhaul): no program of a drafter names a route word.
+// TODO(proof #1217): no program of a drafter names a route word.
 pub(super) fn names_no_routes<'a>(mut programs: impl Iterator<Item = &'a Section>) -> Result<()> {
     if programs.any(|p| p.routed() > 0) {
         return Err("a drafter with routed experts does not run beside several lanes: its route words have no place".into());
@@ -209,7 +209,7 @@ impl Drafts {
     }
 
     /// Runs the drafter of every lane of `going`. Returns the drafts of each, behind its last token.
-    // TODO(rusty-bends-overhaul): a drafter runs on the words of its own lane, and what it returns
+    // TODO(proof #1217): a drafter runs on the words of its own lane, and what it returns
     // begins with that lane's last token.
     pub(super) fn run(&self, s: &mut DagSession, hbm: ResidentBuffer, going: &[Go], vocab: u32) -> Result<Vec<Vec<u32>>> {
         let at = |of: Span| of.address() - hbm.address();

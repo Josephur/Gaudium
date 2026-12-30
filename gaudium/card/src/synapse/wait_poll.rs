@@ -11,7 +11,7 @@
 //! device is reported by the same call, with the same code, as without the option. The mode is
 //! off by default (a budget of zero), and then no wait calls anything it did not call before.
 //!
-//! The decisions are verified (`verified/wait_poll.bend`): the budget ([`wait_spin_budget`]),
+//! The decisions are verified (`gaudium/decisions/src/wait_poll.rs`): the budget ([`wait_spin_budget`]),
 //! whether a wait polls ([`wait_polls`]) and what it does after each poll
 //! ([`wait_after_poll`]). This file holds the option, the clock, the calls and the counters
 //! that are only reported.
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::ffi::{SynStatus, SYN_BUSY, SYN_SUCCESS};
-use crate::verified::{wait_after_poll, wait_polls, wait_spin_budget, WaitNext, WaitPoll};
+use crate::decisions::{wait_after_poll, wait_polls, wait_spin_budget, WaitNext, WaitPoll};
 
 /// The command-line option, taken before the mode: `gaudium --busy-wait 20000 --serve ...`.
 pub const FLAG: &str = "--busy-wait";
@@ -229,7 +229,7 @@ mod tests {
     /// Today's values of what the laws leave open: the cap, and that a budget inside it is kept.
     #[test]
     fn todays_budget() {
-        assert_eq!(crate::verified::wait_spin_cap_us(), 250_000);
+        assert_eq!(crate::decisions::wait_spin_cap_us(), 250_000);
         assert_eq!(wait_spin_budget(0), 0);
         assert_eq!(wait_spin_budget(20_000), 20_000);
         assert_eq!(wait_spin_budget(u64::MAX), 250_000);

@@ -78,7 +78,7 @@ pub(in super::super) fn plan(a: Vec<Section>, b: Vec<Section>) -> Result<Vec<Sta
     plan_for(a, b, false)
 }
 
-// TODO(rusty-bends-overhaul): without drafter contexts every section of both
+// TODO(proof #1217): without drafter contexts every section of both
 // tiles is still placed exactly once, in the same order as with them.
 /// Stages of both tiles. A DFusion seed (`seed`) has no drafter contexts, so
 /// its last stage is the second tile's last target section.
@@ -226,7 +226,7 @@ fn joint_queues(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Res
 
 impl Stage {
     /// What its programs use when it runs in `programs` of them ([`Stage::prepare`]). `caches`: those of a layer.
-    // TODO(rusty-bends-overhaul): a joint program has the uses of both tiles, and two programs each its tile's.
+    // TODO(proof #1217): a joint program has the uses of both tiles, and two programs each its tile's.
     pub(in super::super) fn uses(&self, lib: &Library, programs: usize, caches: impl Fn(usize) -> Result<Vec<std::ops::Range<u64>>>) -> Result<Vec<Uses>> {
         Ok(match (self, programs) {
             (Stage::Pages { layer, .. }, 1) => vec![[caches(*layer)?, vec![]]],

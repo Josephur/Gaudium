@@ -18,7 +18,7 @@ extern "C" {
 
 /// Longest prefix byte length of `bytes` ending on a complete UTF-8 sequence (valid or
 /// invalid-but-terminated), holding back only a trailing incomplete multi-byte prefix.
-// TODO(rusty-bends-overhaul): returned prefix length is at most `bytes.len()` and never splits
+// TODO(proof #1217): returned prefix length is at most `bytes.len()` and never splits
 // a valid multi-byte UTF-8 sequence.
 #[inline]
 pub fn utf8_complete_prefix(bytes: &[u8]) -> usize {
@@ -29,7 +29,7 @@ pub fn utf8_complete_prefix(bytes: &[u8]) -> usize {
 }
 
 /// Exact `String::from_utf8_lossy` equivalent backed by proved Rattle UTF-8 validation.
-// TODO(rusty-bends-overhaul): output buffer receives valid UTF-8 of length `<= 3 * bytes.len()`
+// TODO(proof #1217): output buffer receives valid UTF-8 of length `<= 3 * bytes.len()`
 // with every invalid maximal subpart replaced by U+FFFD.
 pub fn utf8_lossy_decode(bytes: &[u8]) -> String {
     if bytes.is_empty() {

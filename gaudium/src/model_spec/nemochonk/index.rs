@@ -211,7 +211,7 @@ pub(super) fn count_and_validate_index(
     let computed_bytes = spec.total_weight_bytes()?;
 
     // A params.json may claim many layers of many experts, so they are never all listed at once.
-    // TODO(rusty-bends-overhaul): a list is no longer than one block with its experts, and the
+    // TODO(proof #1217): a list is no longer than one block with its experts, and the
     // names that are kept are names of the index.
     let mut count = 0u64;
     let mut expected_names = BTreeSet::new();

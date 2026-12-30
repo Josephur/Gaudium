@@ -25,7 +25,7 @@ pub(crate) const NO_WORDS: &str = "route words for the experts' programs";
 /// The SDK's own setup would end a list of slots early whose last ones are empty, in the programs
 /// where it expects a gain. Qwen4 on one lane and Inkling 2 gained nothing by it on the card, so it
 /// stays off for every model until a measurement on that model shows a gain.
-// TODO(rusty-bends-overhaul): no program of an engine is prepared while a routed session still has
+// TODO(proof #1217): no program of an engine is prepared while a routed session still has
 // the SDK's own setup.
 pub(crate) fn opened(s: DagSession) -> Result<DagSession> {
     let mut s = crate::engine::direct_hbm::on_its_card(s)?;
@@ -37,7 +37,7 @@ pub(crate) fn opened(s: DagSession) -> Result<DagSession> {
 /// at the slot the firmware's counter stands on. Otherwise an empty run sets that counter back before
 /// most programs, which is the only thing [`DagSession::run_sequence`] saves over single runs. So the
 /// owner keeps its checks between two programs.
-// TODO(rusty-bends-overhaul): every option but the start slot stays as it was opened.
+// TODO(proof #1217): every option but the start slot stays as it was opened.
 fn continued(policy: CompactSetupPolicy) -> CompactSetupPolicy {
     CompactSetupPolicy { allow_nonzero_initial_cursor: true, ..policy }
 }
@@ -56,7 +56,7 @@ pub(crate) struct Images {
 impl Images {
     /// The images of `named`, or those this process was started on. They are checked here, before the
     /// load waits for the card.
-    // TODO(rusty-bends-overhaul): an owner that routes experts opens on the images checked here.
+    // TODO(proof #1217): an owner that routes experts opens on the images checked here.
     pub(crate) fn checked(named: Option<PathBuf>) -> Result<Self> {
         let nic = named.or_else(crate::engine::direct_owner::staged_profile).filter(|p| nic_profile::holds_nic(p));
         match &nic {
@@ -68,7 +68,7 @@ impl Images {
     }
 
     /// Checks what [`Self::open`] asks of the environment of this process, without a card.
-    // TODO(rusty-bends-overhaul): images that pass here pass every check of [`Self::open`] ahead of the card.
+    // TODO(proof #1217): images that pass here pass every check of [`Self::open`] ahead of the card.
     pub(crate) fn check_active(&self) -> Result<()> {
         // (without a profile the environment is all that `checked` read)
         self.nic.as_deref().map_or(Ok(()), nic_profile::preflight_worker)
@@ -132,7 +132,7 @@ impl Routes {
     }
 
     /// The first byte of the words of a program with these descriptors, plain and routed in turn.
-    // TODO(rusty-bends-overhaul): two programs share words only if every word is plain in both or
+    // TODO(proof #1217): two programs share words only if every word is plain in both or
     // routed in both, so the word of a plain descriptor is never written.
     pub(crate) fn table(&mut self, shape: Vec<u32>) -> Result<u64> {
         if let Some(t) = self.tables.get_mut(&shape) {
@@ -170,7 +170,7 @@ impl Routes {
     }
 
     /// Takes note that a program with the words at `at` is gone: the bytes no other uses.
-    // TODO(rusty-bends-overhaul): bytes are given back once no program is left that reads them, and
+    // TODO(proof #1217): bytes are given back once no program is left that reads them, and
     // no two tables or free pieces ever meet.
     fn released(&mut self, at: u64) -> Option<Span> {
         let shape = self.tables.iter().find(|t| t.1.0 == at)?.0.clone();
@@ -200,7 +200,7 @@ impl Routes {
     /// As [`Routes::table`], for a program with one run of routed descriptors: every program of the
     /// same user with `routed` of them shares that run's words, however many plain ones are before
     /// and behind.
-    // TODO(rusty-bends-overhaul): the words before and behind the run are plain in every program
+    // TODO(proof #1217): the words before and behind the run are plain in every program
     // that shares it, so none of them is ever written. Two users never share a word.
     pub(crate) fn around(&mut self, before: u32, routed: u32, behind: u32) -> Result<u64> {
         let line = CACHE_LINE / 4;

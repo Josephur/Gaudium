@@ -103,7 +103,7 @@ pub(super) fn estimate(
 
 pub(in super::super) struct Stage(Section, Option<Section>);
 
-// TODO(rusty-bends-overhaul): both input streams retain their section order,
+// TODO(proof #1217): both input streams retain their section order,
 // with exactly one full drain between writers of the same layer's state.
 pub(in super::super) fn paired(
     g: &GraphBuilder,
@@ -174,7 +174,7 @@ fn times(s: &Section) -> Result<Vec<u32>> {
 }
 
 pub(super) use crate::engine::direct_list::{merge_order as order, MergeJob as Job};
-// TODO(rusty-bends-overhaul): move every operation and edge once. If a
+// TODO(proof #1217): move every operation and edge once. If a
 // shared view induces even one new dependency, refuse the entire program.
 fn interleave(b: &DagBinder<'_>, parts: [&Section; 2], lib: &Ready<'_>) -> Result<Vec<Node>> {
     let mut input = vec![];

@@ -93,7 +93,7 @@ pub(super) fn verify_wave_slot_order(
 /// - All `b` slot addresses in the wave are distinct (zero aliasing).
 /// - Consecutive slots advance by exact `+expected_stride` with at most one wrap around the
 ///   48 MiB SRAM ring (`addr < prev`).
-// TODO(rusty-bends-overhaul): prove `verify_wave_w12_sram_ring` rejects any address outside
+// TODO(proof #1217): prove `verify_wave_w12_sram_ring` rejects any address outside
 // `[GAUDI2_SRAM_BASE, GAUDI2_SRAM_END)`, any duplicate slot, or >1 ring wrap.
 pub(super) fn verify_wave_w12_sram_ring(
     operand_a_eng0: &[Option<(OperandASpace, u64)>],

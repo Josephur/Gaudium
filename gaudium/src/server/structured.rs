@@ -94,7 +94,7 @@ pub fn request(val: &JsonValue, prompt: &ChatPrompt) -> Result<Option<Request>, 
 /// [`request`], and where the prompt ends in the bare opening of a call that any offered function may
 /// follow (`tool_choice: "required"`) in a form that writes the name as plain text: a model that always
 /// reasons would write its thoughts there, so the reply is held to one of the names.
-// TODO(rusty-bends-overhaul): a call opened without a name continues with the name of an offered tool.
+// TODO(proof #1217): a call opened without a name continues with the name of an offered tool.
 pub fn request_for(val: &JsonValue, prompt: &ChatPrompt, format: &OutputFormat) -> Result<Option<Request>, String> {
     let asked = request(val, prompt)?;
     let unnamed = format.style == CallStyle::MistralArgs && !prompt.forced_prefix.is_empty() && prompt.forced_prefix == format.tool_open;
@@ -217,7 +217,7 @@ pub fn plan(
 /// The reply may open the model's reasoning itself: reasoning is on, the prompt neither opened
 /// it (the reply then starts inside it) nor closed it (some templates render an empty block when
 /// it is off), and no forced call's opening starts the reply.
-// TODO(rusty-bends-overhaul): a held reply with reasoning off starts with the answer's grammar.
+// TODO(proof #1217): a held reply with reasoning off starts with the answer's grammar.
 fn offers_reasoning(prompt: &ChatPrompt, format: &OutputFormat) -> bool {
     let close = format.think_close.trim();
     // Glimmer's channel headers are outside the JSON answer grammar.

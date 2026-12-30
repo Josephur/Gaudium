@@ -1,9 +1,9 @@
-//! Rust Shell wrappers for tensor alignment, channel permutation, kernel-baked dimension
+//! Wrappers for tensor alignment, channel permutation, kernel-baked dimension
 //! validation, ViT patch grids, draft-tree bounds, and lane state-block relocation.
 //!
-//! All predicates and bounds math delegate directly to `verified/tensor_bounds.bend`.
+//! All predicates and bounds math delegate directly to `gaudium/decisions/src/tensor_bounds.rs`.
 
-use crate::verified::{
+use crate::decisions::{
     align128, gdn_dims_valid, gqa_dims_valid, hidden_dims_valid, kv8_vpos, kv8_vpos128,
     lane128, lane256, moe_dims_valid, tree_node_valid, tree_shape_bounds_valid,
 };
@@ -177,7 +177,7 @@ pub fn validate_draft_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verified::align_up;
+    use crate::decisions::align_up;
 
     #[test]
     fn alignment_bounds() {

@@ -6,7 +6,7 @@
 //! the power of two below them: a step reads at most that share of chunks past its last row, the
 //! softmax masks them (a chunk past the cursor gets weight zero), and a million tokens take 96
 //! counts in place of 256.
-// TODO(rusty-bends-overhaul): recipe_chunks(need, max) >= need for need <= max, and it is one of
+// TODO(proof #1217): recipe_chunks(need, max) >= need for need <= max, and it is one of
 // recipe_chunk_counts(max).
 
 /// Chunk counts up to this one each have their own recipes.

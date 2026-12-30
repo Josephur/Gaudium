@@ -89,7 +89,7 @@ pub(super) struct How {
 /// The positions of the last message of the request `body` in its prompt `ids`, with the one the template
 /// writes behind it: a chat that goes on keeps it, a longer message has another one there. All of them
 /// where the text of that message is not found. `text` decodes positions.
-// TODO(rusty-bends-overhaul): the last message of the request ends within these positions.
+// TODO(proof #1217): the last message of the request ends within these positions.
 pub(super) fn own_rows(ids: &[i32], body: &JsonValue, text: impl Fn(&[i32]) -> String) -> std::ops::Range<usize> {
     let said = ["messages", "input"].iter().find_map(|f| last_text(body.get(f)?)).map_or("", str::trim);
     if said.is_empty() || !text(ids).contains(said) {
@@ -137,7 +137,7 @@ impl RefusedPrompts {
         self.knows_at(known, Instant::now())
     }
 
-    // TODO(rusty-bends-overhaul): a request is refused here only within WINDOW after the card refused a
+    // TODO(proof #1217): a request is refused here only within WINDOW after the card refused a
     // step of the same request, or of the one it goes on from, that no other one shared, or two steps of it.
     fn knows_at(&self, known: &Known<'_>, now: Instant) -> Option<&'static str> {
         let mut list = self.list.lock().unwrap_or_else(|p| p.into_inner());
@@ -156,10 +156,10 @@ impl RefusedPrompts {
         self.note_at(work, known, how, Instant::now());
     }
 
-    // TODO(rusty-bends-overhaul): one refusal in front of the last message keeps back no request that has
+    // TODO(proof #1217): one refusal in front of the last message keeps back no request that has
     // another last message.
     fn note_at(&self, work: &AtWork<'_>, known: &Known<'_>, how: How, now: Instant) {
-        // TODO(rusty-bends-overhaul): a request that an earlier one may have broken runs once more.
+        // TODO(proof #1217): a request that an earlier one may have broken runs once more.
         let alone = !how.doubt && (how.own || how.step.is_some() || self.at_work.lock().unwrap_or_else(|p| p.into_inner()).iter().any(|w| w.0 == work.1 && w.2));
         if how.replied {
             // (a reply is known by the whole request)
@@ -176,7 +176,7 @@ impl RefusedPrompts {
 
     /// Remembers the first `rows` positions of `known`: as the cause where that is `sure`, else as `again`
     /// from the second time on.
-    // TODO(rusty-bends-overhaul): the list never holds more than LIST requests.
+    // TODO(proof #1217): the list never holds more than LIST requests.
     fn enter(&self, known: &Known<'_>, rows: usize, request: Option<u64>, sure: bool, again: Cause, now: Instant) {
         let first = [rows, known.media.len(), known.audio.len()];
         let Some(prompt) = self.prompt(known, first) else { return };

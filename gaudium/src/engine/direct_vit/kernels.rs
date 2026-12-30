@@ -206,7 +206,7 @@ fn check(pass: bool) -> Result<(), PacketError> {
     if pass { Ok(()) } else { Err(PacketError::Job) }
 }
 
-// TODO(rusty-bends-overhaul): vit_heads reads y {128 H, 2 N}, b {128 H}, cs {128, N} and writes every
+// TODO(proof #1217): vit_heads reads y {128 H, 2 N}, b {128 H}, cs {128, N} and writes every
 // row of o once, {384, N, H} for queries (part 0) and keys (1) and {128, N, H} for values (2), whose
 // row map is a permutation of every 128 rows.
 fn heads(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
@@ -214,7 +214,7 @@ fn heads(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     split(t, s[1], |h| LANES * h, sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_normheads touches what vit_heads does, with a weight w {128}.
+// TODO(proof #1217): vit_normheads touches what vit_heads does, with a weight w {128}.
 fn normheads(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     check(s.len() == 3)?;
     split(t, s[2], |_| LANES, sp)
@@ -234,7 +234,7 @@ fn split(t: &[Tensor], part: u32, beside: impl Fn(u32) -> u32, sp: &IndexSpace) 
     )
 }
 
-// TODO(rusty-bends-overhaul): vit_softmax writes every lane of p {K, R}; it reads s {K, R} only
+// TODO(proof #1217): vit_softmax writes every lane of p {K, R}; it reads s {K, R} only
 // inside each row's range, which the host keeps inside 0..K (`Ranges::push`), and holds the
 // exponentials of one row of K <= MAX_KEYS keys in its local memory (128 vectors).
 fn softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
@@ -243,7 +243,7 @@ fn softmax(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> 
     exact(t, &[(F32, &[k, r]), (I32, &[2, r]), (Bf16, &[k, r])], 1, [r, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_softmax_wide writes every lane of p {K, R}; it reads s {K, R}
+// TODO(proof #1217): vit_softmax_wide writes every lane of p {K, R}; it reads s {K, R}
 // only inside each row's range [lo, hi) <= K <= MAX_KEYS_WIDE, holding up to 16,384 exponentials
 // in 64 KiB of the 80 KiB Large VLM (zero SFU LUTs).
 fn softmax_wide(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
@@ -252,14 +252,14 @@ fn softmax_wide(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketEr
     exact(t, &[(F32, &[k, r]), (I32, &[2, r]), (Bf16, &[k, r])], 1, [r, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_rms_residual holds one row of C <= MAX_WIDTH channels in local
+// TODO(proof #1217): vit_rms_residual holds one row of C <= MAX_WIDTH channels in local
 // memory (40 vectors) and touches only its row of x, xo, g2, and its two of h and y (with rows=0
 // one row of y).
 fn rms_residual(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     stream(t, s, 1, sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_adapter_act maps every vector of y {F, N} (or sums of rows n and
+// TODO(proof #1217): vit_adapter_act maps every vector of y {F, N} (or sums of rows n and
 // N+n of y {F, 2N}) with mode 0 (identity cast), 1 (GELU_TANH) or 2 (GELU_ERF) to o.
 fn adapter_act(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [f, all, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -268,7 +268,7 @@ fn adapter_act(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketErr
     exact(t, &[(F32, &[f, all]), (F32, &[f]), (Bf16, &[f, all])], 1, [f / LANES, n], sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_join reads every pair of vectors of a {128, N, H} once and writes
+// TODO(proof #1217): vit_join reads every pair of vectors of a {128, N, H} once and writes
 // one vector of each half of o {128 H, 2 N} for it.
 fn join(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [_, n, h, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -276,14 +276,14 @@ fn join(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     exact(t, &[(F32, &[LANES, n, h]), (Bf16, &[LANES * h, 2 * n])], 1, [n, 1], sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_residual holds one row of C <= MAX_WIDTH channels in its local
+// TODO(proof #1217): vit_residual holds one row of C <= MAX_WIDTH channels in its local
 // memory (40 vectors) and touches only its row of x, xo and the C-wide weights, and its two of h and
 // y (with rows = 0 the only one of y).
 fn residual(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     stream(t, s, 3, sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_sandwich touches what vit_residual does, with two C-wide weights.
+// TODO(proof #1217): vit_sandwich touches what vit_residual does, with two C-wide weights.
 fn sandwich(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     stream(t, s, 2, sp)
 }
@@ -303,7 +303,7 @@ type Contract = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
 
 /// The contract of a kernel's form with bounds: the plain one's without the table at operand `at` and
 /// the last scalar, the first of the `pairs` it reads there.
-// TODO(rusty-bends-overhaul): the kernel reads floats 2 first .. 2 (first + pairs) of the table, all
+// TODO(proof #1217): the kernel reads floats 2 first .. 2 (first + pairs) of the table, all
 // below BOUNDS, and no output overlaps the table.
 fn clipped(plain: Contract, at: usize, pairs: u32, t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let (&first, rest) = s.split_last().ok_or(PacketError::Job)?;
@@ -316,7 +316,7 @@ fn clipped(plain: Contract, at: usize, pairs: u32, t: &[Tensor], s: &[u32], sp: 
     plain(&others, rest, sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_gelu maps every vector of a row of y {F, N} once, or with rows = N the
+// TODO(proof #1217): vit_gelu maps every vector of a row of y {F, N} once, or with rows = N the
 // sum of rows n and N + n of y {F, 2 N} to those two rows of o.
 fn gelu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [f, all, ..] = t.first().ok_or(PacketError::Job)?.size;
@@ -325,7 +325,7 @@ fn gelu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     exact(t, &[(F32, &[f, all]), (F32, &[f]), (Bf16, &[f, all])], 1, [f / LANES, n], sp)
 }
 
-// TODO(rusty-bends-overhaul): vit_gated_gelu maps the sums of rows n and N + n of g and u {F, 2 N} to
+// TODO(proof #1217): vit_gated_gelu maps the sums of rows n and N + n of g and u {F, 2 N} to
 // those two rows of o.
 fn gated_gelu(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [f, all, ..] = t.first().ok_or(PacketError::Job)?.size;

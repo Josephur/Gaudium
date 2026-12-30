@@ -2,7 +2,7 @@
 //! or of literals within the compile budget, the order of an object's properties, and the check that alternatives end.
 
 use super::{Node, NodeId, TrieNode, MAX_ALIVE, NO_LEAF};
-use crate::verified;
+use crate::decisions;
 
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 #[path = "rattle/tries.rs"]
@@ -22,8 +22,8 @@ pub struct Budget {
 
 impl Budget {
     fn charge(&mut self, bytes: u64) -> bool {
-        let ok = verified::gram_budget_ok(self.used, bytes, self.cap);
-        self.used = verified::gram_budget_charge(self.used, bytes, self.cap);
+        let ok = decisions::gram_budget_ok(self.used, bytes, self.cap);
+        self.used = decisions::gram_budget_charge(self.used, bytes, self.cap);
         ok
     }
 }
@@ -203,7 +203,7 @@ pub(super) fn check_alternatives_in_rust(nodes: &[Node]) -> Result<(), Wrong> {
                 .iter()
                 .map(|&b| if branches(b as usize).is_some() { width[b as usize] } else { 1 })
                 .fold(0u64, |a, x| a.saturating_add(x).min(cap));
-            if !verified::gram_alive_ok(all, MAX_ALIVE) {
+            if !decisions::gram_alive_ok(all, MAX_ALIVE) {
                 return Err(Wrong::Wide);
             }
             width[id] = all;

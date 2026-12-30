@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::json::JsonValue;
-use crate::verified::{
+use crate::decisions::{
     ch_cancelled, ch_choice_seed, ch_done, ch_n_ok, ch_new, ch_run_of, ch_seed_top, ch_step,
     ChEvent, ChGroup,
 };

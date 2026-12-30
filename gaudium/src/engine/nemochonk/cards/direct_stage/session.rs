@@ -11,7 +11,7 @@ pub(crate) const ASYNC_BORDERS_ENV: &str = "GAUDIUM_NEMO_ASYNC_BORDERS";
 
 /// The border buffers per direction that `value` of [`ASYNC_BORDERS_ENV`] asks for. One is the
 /// default: two cost every step two on-card copies per hop, and a single user's steps never overlap.
-// TODO(rusty-bends-overhaul): the answer is 1 or 2, and 2 only for the value `1`.
+// TODO(proof #1217): the answer is 1 or 2, and 2 only for the value `1`.
 pub fn border_buffers_wanted(value: Option<&str>) -> Result<u32, String> {
     match value {
         None | Some("0") => Ok(1),
@@ -33,7 +33,7 @@ pub(crate) fn border_buffers_from_env() -> Result<u32, String> {
 /// `arena.border_tx` (`buffer_id = 0`) eliminates ALL compute/DMA/RDMA aliasing on both banks
 /// while leaving all cached programs (`prefill_cache`, `decode_stage_join`, `decode_cache`)
 /// completely unchanged with zero command-page duplication.
-// TODO(rusty-bends-overhaul): all planned border bank slices are pairwise disjoint, 128-byte
+// TODO(proof #1217): all planned border bank slices are pairwise disjoint, 128-byte
 // aligned (`CACHE_LINE`), fit strictly inside `0..total_bytes`, and are validated with `checked_hbm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BorderBanksLayout {
@@ -146,7 +146,7 @@ pub struct LiveCardSession {
 
 impl LiveCardSession {
     /// Resolves `(ResidentBuffer, capacity_bytes)` for a checked `CardSpan::buffer_id`.
-    // TODO(rusty-bends-overhaul): buffer_id 0 maps strictly to arena_buf and buffer_id 1 maps
+    // TODO(proof #1217): buffer_id 0 maps strictly to arena_buf and buffer_id 1 maps
     // strictly to border_banks_buf; every PDMA read/write verifies offset + bytes <= capacity.
     fn resolve_buffer(&self, span: CardSpan) -> Result<ResidentBuffer, String> {
         let (buf, base) = match span.buffer_id {
@@ -547,7 +547,7 @@ pub(super) struct SequenceTiming {
 }
 
 impl SequenceTiming {
-    // TODO(rusty-bends-overhaul): a selected sequence executes once, in order, inside the ordinary SRAM guard. Never replay after a partial capture.
+    // TODO(proof #1217): a selected sequence executes once, in order, inside the ordinary SRAM guard. Never replay after a partial capture.
     fn submit(&mut self, s: &mut DagSession, name: &str, dags: &[&PreparedDag], streamed: bool) -> Result<(), String> {
         use crate::engine::direct_trace::{capture, mark_step, Split};
         let start = Instant::now();

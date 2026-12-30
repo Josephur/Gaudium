@@ -59,7 +59,7 @@ pub(super) fn validate_idx_prep_fp8(t: &[Tensor], s: &[u32], sp: &IndexSpace) ->
             (Fp8_143, &[DSA_IDX_HEAD_DIM, h_idx * rows]),
             (F32, &[64, rows]),
             (Fp8_143, &[DSA_IDX_HEAD_DIM, lmax]),
-            // TODO(rusty-bends-overhaul): prove `(F32, &[1, lmax])` enforces exact `lmax * 4`
+            // TODO(proof #1217): prove `(F32, &[1, lmax])` enforces exact `lmax * 4`
             // footprint and `dim0 == 1` hardware culling so `dsa_idx_prep` needs zero `partialStore`.
             (F32, &[1, lmax]),
         ],
@@ -542,7 +542,7 @@ pub(super) fn validate_out(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `k_len <= DSA_TOPK` (`2048`) and `k_len % 128 == 0` so
+// TODO(proof #1217): prove `k_len <= DSA_TOPK` (`2048`) and `k_len % 128 == 0` so
 // `S_VLM[32]` (`32 * 64 = 2048` floats = 8 KiB VLM) never overflows in `dsa_softmax_linear`.
 pub(super) fn validate_softmax_linear(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_coff, _scale] = *s else {
@@ -567,7 +567,7 @@ pub(super) fn validate_softmax_linear(t: &[Tensor], s: &[u32], sp: &IndexSpace) 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `0 < k_len <= min(lmax, DSA_CONTIG_KV_MAX_KEYS)` and
+// TODO(proof #1217): prove `0 < k_len <= min(lmax, DSA_CONTIG_KV_MAX_KEYS)` and
 // `k_len % 128 == 0` so contiguous FP8->BF16 KV unpack stays inside `[0, lmax)` and zeroes tail
 // slots `j >= cursor + coff + rows` for both dense short (`<= 2,048`) and exact-mask contig-KV (`<= 8,192`).
 pub(super) fn validate_kv_unpack_bf16(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
@@ -603,7 +603,7 @@ pub(super) fn validate_kv_unpack_bf16(t: &[Tensor], s: &[u32], sp: &IndexSpace) 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `0 < k_len <= min(lmax, DSA_CONTIG_KV_MAX_KEYS)` and
+// TODO(proof #1217): prove `0 < k_len <= min(lmax, DSA_CONTIG_KV_MAX_KEYS)` and
 // `k_len % 128 == 0` so in-place BF16 KV tail zeroing stays strictly within `[cursor + coff + rows, k_len)`
 // and eliminates uninitialized-HBM NaNs for both dense short (`<= 2,048`) and contig-KV (`<= 8,192`).
 pub(super) fn validate_kv_zero_tail_bf16(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
@@ -657,7 +657,7 @@ pub(super) fn validate_q_quant_fp8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `topk` is a positive multiple of 128 (`% 64 == 0`) so
+// TODO(proof #1217): prove `topk` is a positive multiple of 128 (`% 64 == 0`) so
 // 64-slot-aligned slices in `dsa_gather_fp8_mme` partition `[0, topk)` disjointly for `ks_g`/`vs_g`.
 pub(super) fn validate_gather_fp8_mme(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [ns] = *s else {
@@ -690,7 +690,7 @@ pub(super) fn validate_gather_fp8_mme(t: &[Tensor], s: &[u32], sp: &IndexSpace) 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `k_len % 128 == 0` and `0 < k_len <= min(lmax, DSA_CONTIG_KV_MAX_KEYS)`
+// TODO(proof #1217): prove `k_len % 128 == 0` and `0 < k_len <= min(lmax, DSA_CONTIG_KV_MAX_KEYS)`
 // so 64-row blocks `blk in 0..k_len/64` write disjoint 256B-aligned `ks_dense`/`vs_dense` vectors.
 pub(super) fn validate_kv_repack_fp8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_coff, rows] = *s else {
@@ -727,7 +727,7 @@ pub(super) fn validate_kv_repack_fp8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `k_len <= DSA_TOPK` (`S_VLM[32]` bound) and `ks_rows` is
+// TODO(proof #1217): prove `k_len <= DSA_TOPK` (`S_VLM[32]` bound) and `ks_rows` is
 // either `rows` (sparse per-token scales) or `1` (dense short shared scales).
 pub(super) fn validate_softmax_fp8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
     let [_coff, _scale] = *s else {
@@ -764,7 +764,7 @@ pub(super) fn validate_softmax_fp8(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `k_len <= DSA_CONTIG_KV_MAX_KEYS` (`8,192`) and `k_len % 128 == 0`
+// TODO(proof #1217): prove `k_len <= DSA_CONTIG_KV_MAX_KEYS` (`8,192`) and `k_len % 128 == 0`
 // so `MASK_BM[256]` (1 KiB SLM) and `S_VLM[128]` (32 KiB VLM) never overflow, and `1 <= hs <= h_q`
 // partitions `[0, h_q)` disjointly per token in `dsa_softmax_masked_bf16`.
 pub(super) fn validate_softmax_masked_bf16(t: &[Tensor], s: &[u32], sp: &IndexSpace) -> Checked {
@@ -803,7 +803,7 @@ pub(super) fn validate_softmax_masked_bf16(t: &[Tensor], s: &[u32], sp: &IndexSp
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `k_len <= DSA_CONTIG_KV_MAX_KEYS` (`8,192`), `k_len % 256 == 0`,
+// TODO(proof #1217): prove `k_len <= DSA_CONTIG_KV_MAX_KEYS` (`8,192`), `k_len % 256 == 0`,
 // and `1 <= hs <= h_q` so every `P_fp8` row is 256B-aligned, every store is a full `v_f8_st_tnsr`
 // (`partialStore == 0`), and every TPC core's head slice is 256B-cacheline disjoint in
 // `dsa_softmax_masked_fp8`.
