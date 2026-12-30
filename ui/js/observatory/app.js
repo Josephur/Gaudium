@@ -117,7 +117,7 @@ function select(run, index, pace = false) {
 function show(batch, mode, newPage = false) {
   const wasLive = live;
   if (dialog.open && $('outliers')) dialog.close();
-  const pace = wasLive && newPage && !paused && !motion.matches;
+  const pace = wasLive && newPage && !paused && !motion.matches && !document.hidden;
   const shown = wasLive ? current()?.run : undefined;
   cancelAnimationFrame(scheduled);
   records = batch;
@@ -199,8 +199,8 @@ dialog.onclose = () => details.replaceChildren();
 $('source').onclick = () => {
   const {stream,cursor,losses,local,watching} = input.info();
   modal('Capture source',`
-    <p>Choose a hardware replay or open a JSON or JSON Lines trace. Local files stay in this tab.</p>
-    <button id="examples">Hardware replays</button><button id="browse">Open trace</button>
+    <p>Choose the bundled demo or open a JSON or JSON Lines trace. Local files stay in this tab.</p>
+    <button id="examples">Demo captures</button><button id="browse">Open trace</button>
     <p id="run-name"></p>
     <form id="connect">
       <h3>Live Direct server</h3><p id="live-note"></p>
@@ -240,6 +240,7 @@ $('renderer').onclick = () => {
 $('help').onclick = () => {
   modal('Reading the observatory',`
     <p><strong>Flow.</strong> One sheet per decoder layer. The fan shows eight router slots or the rows of a dense step. Light travels at an illustrative speed. Select a layer to inspect the recorded values.</p>
+    <p><strong>Squares and sheets.</strong> A square is a recorded expert or one of the strongest channel groups of its layer. A step without that data has no squares: each layer then glows as a whole, by its strongest sampled value. Channel groups are recorded while this page is open, in a hidden tab for up to 15 minutes. That slows replies slightly.</p>
     <p><strong>Timing.</strong> Wall is elapsed time between readouts. Target and Draft measure submission through drain, including waits. Outside is the remainder. NIC readback overlaps inference. Throughput uses committed decode tokens in this window. AL is the average committed tokens per step.</p>
     <p><strong>Gaudi 2.</strong> Lights and flows on each logical unit reflect per-step submission share, descriptors, compute increments, host/outside intervals, active width and NIC readback. They do not establish physical utilization, HBM traffic, overlap or idle time.</p>
     <p><strong>Analyze.</strong> Pause on a step to see host timing and the five slowest steps. Choose one to inspect. Remaining time includes dispatch, delivery and any other work or waits outside the recorded intervals.</p>

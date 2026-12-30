@@ -82,7 +82,7 @@ export function stage(pick, notify) {
   let paused = false, orbit = false, lost = false, visible = true;
   let dirty = true, pending = 0, prevTime = 0, time = 1.5, orbitAngle = 0;
   let lastRatio = 0, missedAt = -Infinity, pressureUntil = 0;
-  let waiting = false;
+  let waiting = false, pace = 1;
   let quality = 'Auto', cap = 1.75, load = 1, fps = 0, clock = 0, frames = 0, good = 0;
   const pointers = new Map();
   const stats = $('renderer');
@@ -117,7 +117,7 @@ export function stage(pick, notify) {
     const ratio = quality === 'Crisp' ? Math.max(native,1.65) :
       quality === 'Economy' ? .85 : Math.min(native,cap);
     if (quality === 'Auto' && backend.software) {
-      const still = !moving && (paused || waiting || motion.matches || !scene.lanes);
+      const still = !moving && (paused || motion.matches || !scene.lanes);
       const budget = still ? 1450000 : (moving ? 430000 : 860000)*load;
       return Math.min(native, moving ? 1 : 1.25, Math.sqrt(budget/(w*h)));
     }
@@ -153,6 +153,10 @@ export function stage(pick, notify) {
   function draw(now) {
     pending = 0;
     if (lost || !visible || document.hidden || !frame) return;
+    const turning = orbit || ['yaw','pitch','zoom'].some(k => goal[k] !== pose[k]);
+    // Without new steps a processor that draws the scene itself gets by with fewer frames.
+    const calm = waiting && backend.software && !turning;
+    if (calm && !dirty && !paused && now-prevTime < 66) { schedule(); return; }
     if (backend.ready && !backend.ready()) {
       // A slow compositor can keep all three buffers occupied. Leave room
       // for the scene before repainting the much less time-sensitive text.
@@ -163,8 +167,10 @@ export function stage(pick, notify) {
     }
     const dt = Math.min(.075,Math.max(0,(now-prevTime)/1000));
     prevTime = now;
-    const animate = (scene.chip || scene.lanes > 0) && !motion.matches && !paused && !waiting && backend.name !== 'Canvas 2D';
-    if (animate) time += dt;
+    const animate = (scene.chip || scene.lanes > 0) && !motion.matches && !paused && backend.name !== 'Canvas 2D';
+    // Behind the last live step the light goes on, but slower.
+    pace += ((waiting ? .45 : 1) - pace) * (1-Math.exp(-2*dt));
+    if (animate) time += dt*pace;
     if (scene.chip && scene.chipGoal) {
       if (!scene.chipDisplay || !animate) {
         scene.chipDisplay = {
@@ -215,7 +221,7 @@ export function stage(pick, notify) {
       if (backend.name === 'Canvas 2D') throw e;
       switchToCanvas(e);
     }
-    monitor(now,animate || orbit);
+    monitor(now,!calm && (animate || orbit));
     if (animate || orbit || moving) schedule();
   }
   function build() {

@@ -1,7 +1,7 @@
 // Draws the observatory with WebGL.
 import * as shader from './shaders.js';
 import { at, buses } from './geometry.js';
-import { bf16, cellBytes, clamp, expertCount, topCells } from './trace.js';
+import { bf16, cellBytes, clamp, expertCount, sheetLevels, topCells } from './trace.js';
 
 function compile(gl, vertex, fragment) {
   const p = gl.createProgram();
@@ -72,6 +72,19 @@ function activeLayerCells(f, layer, bytes) {
     }));
   }
   return null;
+}
+
+// Without experts or cells the layers glow as whole sheets, by their recorded peaks.
+function fillLayerSheets(scene, f, out) {
+  const levels = scene.chip ? null : sheetLevels(f);
+  if (!levels) return 0;
+  scene.faces.forEach((p, n) => {
+    const level = levels[p.id], warn = level == null;
+    out.set(p.c, n * 16); out.set(p.u, n * 16 + 3); out.set(p.v, n * 16 + 6);
+    out.set(warn ? [1, .46, .14] : p.color, n * 16 + 9);
+    out.set([7, +p.selected, warn ? 1 : level, p.t], n * 16 + 12);
+  });
+  return scene.faces.length;
 }
 
 function fillLayerSquares(scene, f, out) {
@@ -197,7 +210,7 @@ export function gpu(canvas) {
   const chipInstances = new Float32Array(64*16);
   const cellInstances = new Float32Array(1024*16);
   const marks = new Float32Array(16*3);
-  let cellCount = 0;
+  let cellCount = 0, squares = false;
   let cellKey = '';
   const unitState = new Float32Array(5*4);
   const coreLevel = new Float32Array(24);
@@ -386,6 +399,8 @@ export function gpu(canvas) {
       if (dirty || nextCellKey !== cellKey) {
         cellKey = nextCellKey;
         cellCount = fillLayerSquares(scene, f, cellInstances);
+        squares = cellCount > 0;
+        if (!squares) cellCount = fillLayerSheets(scene, f, cellInstances);
         if (cellCount > 0) {
           gl.bindBuffer(gl.ARRAY_BUFFER, cellBuf);
           gl.bufferData(gl.ARRAY_BUFFER, cellInstances, gl.DYNAMIC_DRAW, 0, cellCount * 16);
@@ -408,7 +423,7 @@ export function gpu(canvas) {
       gl.drawArrays(gl.POINTS,0,scene.lanes);
       gl.uniform1i(s.kind,2);
       gl.drawArrays(gl.POINTS,0,2);
-      if (cellCount === 0) {
+      if (!squares) {
         const length = lights(f,p.id,marks);
         gl.uniform1i(s.kind,3);
         gl.uniform3fv(s.marks,marks);
