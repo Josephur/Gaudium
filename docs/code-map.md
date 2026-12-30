@@ -71,6 +71,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `context.rs`: The context a registered model runs at, changed from the model screen
 - `ctx_budget.rs`: The context a server is configured with (`--max-ctx`, or a model's `--model-ctx`) is the total budget of that model
 - `direct.rs`: Matched externally leased Direct owners behind the ordinary HTTP server
+- `draft_tokens.rs`: The number of draft tokens as the server offers it: the start option `--draft-tokens`, the request field `gaudium_draft_tokens` and the range a client may …
 - `embeddings.rs`: OpenAI-compatible embeddings endpoint (`POST /v1/embeddings`, `POST /embeddings`) and cross-request dynamic batch coalescing queue (`EmbedHub`)
 - `fault_exit.rs`: `--exit-on-card-fault <dir>`: a server whose card is closed for good ends its process, so that a service manager starts a new one
 - `first_load.rs`: The model that a start loads by itself
@@ -504,6 +505,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/engine/shared/spec/`
 
 - `info.rs`: The speculative runtime of a loaded engine as a readout names it
+- `length.rs`: How many draft tokens a request lets a step use: the user's word on it, and what a step makes of it
 - `lookup.rs`: Prompt lookup for every chain drafter: the lookup rows a step appends to the next block's ids (`dspine::append_lookup_tail`), and the host's own search of the …
 - `method.rs`: Which drafter a load runs and how wide it drafts: the choice every family reads from its configuration
 - `mod.rs`: Speculative decoding as every family configures and counts it
@@ -1848,6 +1850,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `context.js`: Context use: the ring around the send button, the projection that triggers automatic compaction, and the fallback estimates
 - `db.js`: Conversations in the browser (IndexedDB "gaudium-ui"): "convs" holds the list (title, times, search text), "trees" the message tree of each
 - `dfusion.js`: The words and numbers of the DFusion panel (no DOM)
+- `drafts.js`: Draft tokens: how many tokens the model's drafter guesses ahead in a step (the request field gaudium_draft_tokens, docs/server.md 7.4)
 - `formats.js`: What a model is loaded in, as the server describes it (`load_options`)
 - `ghost.js`: Ghost drafts (gaudium --ghost-drafts; docs/ghost-drafts.md): what the server offers, what a request asks for, and the state the reply draws
 - `images.js`: One image request to the server, with its progress
@@ -1894,6 +1897,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `composer.js`: The message box: text, attachments (button, paste, drop), microphone recording (models with audio input), thinking / effort method, send and stop, and the …
 - `dfusion.js`: The DFusion panel of the model screen
 - `dialogs.js`: Dialogs: settings (incl. MCP servers), the engine and model, keyboard shortcuts, confirmation, the API key
+- `drafts.js`: The "draft tokens" control of the message box and of the settings (lib/drafts.js)
 - `follow.js`: Follow the bottom of a scrolling box while it grows (a streaming reply, the live reasoning): stay pinned while the reader is at the bottom, let go as soon as …
 - `formats.js`: The rows of the model screen for what is loaded: weights, cache, drafter and their formats
 - `h.js`: Preact + htm: components are plain functions returning html`...` (no build step, no JSX)
