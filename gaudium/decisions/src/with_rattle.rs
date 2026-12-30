@@ -6,6 +6,9 @@
 //! ([`gaudium_both::both`]). Without the feature its `_in_rust` twin answers alone, as it does from the moment the process
 //! takes a card. Only decisions of a plan are here, each made a few times in a load: none that a decode loop makes
 //! for each token.
+//!
+//! What a loop asks often has its proved twin in the same folder of Rattle and is not sent there: `tests/rattle/` asks
+//! both and compares. So far these are `nic_core`, the words of a mapped block, `radar` and `insight_taps`.
 
 #[cfg(feature = "rattle")]
 mod asked {

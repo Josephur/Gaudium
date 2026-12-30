@@ -1,0 +1,191 @@
+//! Which rows of the K/V cache and which places of its table the context radar's core is given, as
+//! `gaudium_decisions::radar` and `insight_taps` decide it: how the context is cut into chunks, where a chunk's rows
+//! lie, which range of the one table belongs to which slot, and which models the firmware's fixed sizes hold.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+pub(crate) const NO: u8 = 0;
+pub(crate) const YES: u8 = 1;
+/// A number on the way does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+/// `rd_chunks_for`: chunks of `tokens` positions that cover `n` positions.
+pub(crate) fn chunks_for(n: u64, tokens: u64) -> Option<u64>
+    ensures cover { (r : ℕ) → result ≡ Some r → 0 < tokens → n ≤ r * tokens }
+    ensures none_too_many { (r : ℕ) → result ≡ Some r → 0 < tokens → r * tokens < n + tokens }
+    ensures no_chunks { (r : ℕ) → result ≡ Some r → tokens ≡ 0 → r ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < n + tokens }
+{
+    if tokens == 0 {
+        return Some(0);
+    }
+    let Some(up) = sum(n, tokens - 1) else { return None };
+    Some(up / tokens)
+}
+
+/// `rd_ready`, `rd_per` and `rd_lane_cap`: the whole parts of `part` in `all`, none for no part.
+pub(crate) fn whole_parts(all: u64, part: u64) -> u64
+    ensures inside { result * part ≤ all }
+    ensures all_of_them { 0 < part → all < (result + 1) * part }
+    ensures no_part { part ≡ 0 → result ≡ 0 }
+{
+    if part == 0 { 0 } else { all / part }
+}
+
+/// `rd_chunk_ok`: a chunk size for a context of `context` positions, a table of `cap` chunks, a cache chunk of
+/// `kv_chunk` positions, and at most `most` positions in one sum.
+pub(crate) fn chunk_ok(tokens: u64, context: u64, cap: u64, kv_chunk: u64, most: u64) -> u8
+    ensures sums { result ≡ 1 → (0 < tokens) × (tokens ≤ most) }
+    ensures whole { result ≡ 1 → kv_chunk % tokens ≡ 0 }
+    ensures every_position_has_a_place { (p : ℕ) → result ≡ 1 → p < context → p / tokens < cap }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < context + tokens }
+    ensures flag { result ≤ 2 }
+{
+    // (as in Rust, the chunks are counted only where the size itself will do)
+    if tokens == 0 || tokens > most || kv_chunk % tokens != 0 {
+        return NO;
+    }
+    let Some(chunks) = chunks_for(context, tokens) else { return NO_NUMBER };
+    if chunks <= cap { YES } else { NO }
+}
+
+/// `rd_cap`: the chunks that may be summed, of those that are whole.
+pub(crate) fn capped(ready: u64, cap: u64) -> u64
+    ensures whole { result ≤ ready }
+    ensures in_the_table { result ≤ cap }
+    ensures no_less { (result ≡ ready) ⊎ (result ≡ cap) }
+{
+    if ready < cap { ready } else { cap }
+}
+
+/// `rd_kv_chunk`: the cache chunk that holds chunk `c`, at `per` chunks in each.
+pub(crate) fn kv_chunk_of(c: u64, per: u64) -> u64
+    ensures holds_it { 0 < per → (result * per ≤ c) × (c < (result + 1) * per) }
+    ensures no_part { per ≡ 0 → result ≡ 0 }
+{
+    if per == 0 { 0 } else { c / per }
+}
+
+/// `rd_row0`: the first row of chunk `c` in its cache chunk. The chunk's rows end inside the cache chunk.
+pub(crate) fn first_row(c: u64, per: u64, tokens: u64) -> Option<u64>
+    ensures inside { (r : ℕ) → result ≡ Some r → 0 < per → r + tokens ≤ per * tokens }
+    ensures place { (r : ℕ) → result ≡ Some r → 0 < per → (c / per) * (per * tokens) + r ≡ c * tokens }
+{
+    let at = if per == 0 { c } else { c % per };
+    product(at, tokens)
+}
+
+/// `kv_batch_off`: where the rows of K/V head `head` in cache chunk `chunk` begin, for `heads` heads a chunk of `bytes`
+/// bytes each. They end inside a cache of `chunks` chunks.
+pub(crate) fn head_off(chunk: u64, head: u64, heads: u64, bytes: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ (chunk * heads + head) * bytes }
+    ensures inside {
+        (r : ℕ) → (chunks : ℕ) → result ≡ Some r → chunk < chunks → head < heads → r + bytes ≤ (chunks * heads) * bytes
+    }
+{
+    let Some(before) = product(chunk, heads) else { return None };
+    let Some(at) = sum(before, head) else { return None };
+    product(at, bytes)
+}
+
+/// `rd_lane_chunk`: the place in the core's table of chunk `c` of slot `lane`, at `per` places a slot. It is inside the
+/// table, and no other slot has it.
+pub(crate) fn lane_place(lane: u64, per: u64, c: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ lane * per + c }
+    ensures inside {
+        (r : ℕ) → (lanes : ℕ) → (cap : ℕ) → result ≡ Some r → lane < lanes → c < per → lanes * per ≤ cap → r < cap
+    }
+    ensures after_the_slots_before {
+        (r : ℕ) → (other : ℕ) → (d : ℕ) → result ≡ Some r → d < per → other < lane → other * per + d < r
+    }
+    ensures before_the_slots_after {
+        (r : ℕ) → (other : ℕ) → (d : ℕ) → result ≡ Some r → c < per → lane < other → r < other * per + d
+    }
+{
+    let Some(before) = product(lane, per) else { return None };
+    sum(before, c)
+}
+
+/// `rd_take`: whether the firmware takes a model's attention: `kv` heads of `width` channels and `per_kv` query heads
+/// each, in the order and the format that it reads.
+pub(crate) fn takes_attention(ordered: bool, known: bool, kv: u64, width: u64, per_kv: u64, most_kv: u64, most_row: u64, most_per_kv: u64) -> bool
+    ensures heads { result ≡ true → (0 < kv) × (kv ≤ most_kv) }
+    ensures row { result ≡ true → (0 < kv * width) × (kv * width ≤ most_row) }
+    ensures fours { result ≡ true → width % 4 ≡ 0 }
+    ensures queries { result ≡ true → (0 < per_kv) × (per_kv ≤ most_per_kv) }
+    ensures readable { result ≡ true → (ordered ≡ true) × (known ≡ true) }
+    ensures all_that_do {
+        ordered ≡ true → known ≡ true → 0 < kv → kv ≤ most_kv → 0 < width → kv * width ≤ most_row → width % 4 ≡ 0 →
+        0 < per_kv → per_kv ≤ most_per_kv → result ≡ true
+    }
+{
+    ordered && known && kv > 0 && kv <= most_kv && width > 0 && width <= most_row / kv && width % 4 == 0 && per_kv > 0 && per_kv <= most_per_kv
+}
+
+/// `it_probes_take`: whether the mind reader takes a model's hidden rows, of `hidden` BF16 values, `stride` bytes apart.
+pub(crate) fn takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, layers: u64, stride: u64, most: u64) -> u8
+    ensures row_holds_it { result ≡ 1 → (0 < hidden) × (hidden * 2 ≤ stride) × (stride % 2 ≡ 0) }
+    ensures firmware_holds_it { result ≡ 1 → (hidden ≤ most) × (stride ≤ 4 * most) }
+    ensures made_for_it { result ≡ 1 → (bf16 ≡ true) × (file_hidden ≡ hidden) × (file_layer < layers) }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < 4 * most }
+    ensures flag { result ≤ 2 }
+{
+    // (as in Rust, the last limit is counted only where the rest will do)
+    if !bf16 || file_hidden != hidden || file_layer >= layers || stride % 2 != 0 || hidden > stride / 2 {
+        return NO;
+    }
+    let Some(widest) = product(4, most) else { return NO_NUMBER };
+    if stride <= widest && hidden > 0 && hidden <= most { YES } else { NO }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_chunks_for(n: u64, tokens: u64) -> Num {
+    num(chunks_for(n, tokens))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_whole_parts(all: u64, part: u64) -> u64 {
+    whole_parts(all, part)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_chunk_ok(tokens: u64, context: u64, cap: u64, kv_chunk: u64, most: u64) -> u8 {
+    chunk_ok(tokens, context, cap, kv_chunk, most)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_capped(ready: u64, cap: u64) -> u64 {
+    capped(ready, cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_kv_chunk_of(c: u64, per: u64) -> u64 {
+    kv_chunk_of(c, per)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_first_row(c: u64, per: u64, tokens: u64) -> Num {
+    num(first_row(c, per, tokens))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_head_off(chunk: u64, head: u64, heads: u64, bytes: u64) -> Num {
+    num(head_off(chunk, head, heads, bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_lane_place(lane: u64, per: u64, c: u64) -> Num {
+    num(lane_place(lane, per, c))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_takes_attention(ordered: bool, known: bool, kv: u64, width: u64, per_kv: u64, most_kv: u64, most_row: u64, most_per_kv: u64) -> bool {
+    takes_attention(ordered, known, kv, width, per_kv, most_kv, most_row, most_per_kv)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_takes_hidden(bf16: bool, file_hidden: u64, file_layer: u64, hidden: u64, layers: u64, stride: u64, most: u64) -> u8 {
+    takes_hidden(bf16, file_hidden, file_layer, hidden, layers, stride, most)
+}

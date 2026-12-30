@@ -1,0 +1,78 @@
+//! Decisions of this crate that exist in Rattle too (`gaudium/rattle/rt/src/safety/`), each asked of both: numbers at
+//! the limits of 64 bits and around each other, and every state with every event. Where Rust ends the process over a
+//! number that does not fit, Rattle says that there is none. One file for each module of Rattle.
+#![cfg(feature = "rattle")]
+use gaudium_both::both::{self, Dice, Part, Same};
+use std::panic::{catch_unwind, UnwindSafe};
+
+mod nic_core;
+mod radar;
+
+const EDGES: [u64; 22] = [
+    0, 1, 2, 3, 4, 7, 8, 127, 128, 4095, 4096, 1 << 20, (1 << 28) - 1, 1 << 28, (1 << 32) - 1, 1 << 32, 96 << 30, 1 << 62,
+    u64::MAX / 3, u64::MAX / 2, u64::MAX - 1, u64::MAX,
+];
+
+/// A number at a limit, a small one, or any.
+fn num(d: &mut Dice) -> u64 {
+    match d.below(3) {
+        0 => EDGES[d.below(EDGES.len())],
+        1 => d.below(20) as u64,
+        _ => d.next() >> d.below(64),
+    }
+}
+
+/// A number at `x`, beside it, or any.
+fn near(d: &mut Dice, x: u64) -> u64 {
+    match d.below(4) {
+        0 => x,
+        1 => x.wrapping_add(1),
+        2 => x.wrapping_sub(1),
+        _ => num(d),
+    }
+}
+
+/// What Rust answers, or none where it ends the process over a number that does not fit 64 bits. That panic alone is
+/// not written: any other is.
+fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
+    static QUIET: std::sync::Once = std::sync::Once::new();
+    QUIET.call_once(|| {
+        let written = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let text = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
+            if !text.is_some_and(|t| t.contains("a number past 64 bits")) {
+                written(info)
+            }
+        }));
+    });
+    catch_unwind(f).ok()
+}
+
+/// Both answers to one question, and Rust's back: a difference fails the test in `both::compare`.
+fn alike<T: PartialEq>(rust: impl Fn() -> T, rattle: impl Fn() -> T) -> T {
+    both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle())).0 .0
+}
+
+/// How often each answer came up, so that a test of refusals alone does not pass.
+#[derive(Default)]
+struct Reached(std::collections::BTreeMap<&'static str, usize>);
+
+impl Reached {
+    fn note(&mut self, what: &'static str, it: bool) {
+        *self.0.entry(what).or_default() += usize::from(it);
+    }
+
+    /// Yes, no and no number, each on its own.
+    fn answer(&mut self, names: [&'static str; 3], answer: Option<bool>) {
+        self.note(names[0], answer == Some(true));
+        self.note(names[1], answer == Some(false));
+        self.note(names[2], answer.is_none());
+    }
+
+    fn each_at_least(self, times: usize) {
+        for (what, seen) in self.0 {
+            println!("{what}: {seen} times");
+            assert!(seen >= times, "{what}: only {seen} times");
+        }
+    }
+}
