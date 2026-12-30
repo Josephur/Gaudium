@@ -14,6 +14,7 @@
 use super::kernels::{self, Call, K};
 use super::lower::{Lowered, Op, Operand, Work};
 use super::bind;
+use crate::decisions::{pga_bias_elements, pga_merge_elements, pga_reaches, pga_score_elements};
 use crate::engine::direct_dense::f32_tiles;
 use crate::engine::direct_pages::joint::{Places, PAGE};
 use crate::engine::inkling2::{value_rows, IkDims, PAGES_FROM};
@@ -128,8 +129,20 @@ pub(crate) struct Paged {
 
 /// One node of a program.
 pub(super) enum Piece {
-    Product(Operation),
+    Scores(Operation),
     Softmax(Call, Vec<Tensor>),
+    Values(Operation),
+}
+
+impl Piece {
+    /// What a profile calls it.
+    pub(super) fn name(&self) -> &'static str {
+        match self {
+            Self::Scores(_) => "scores",
+            Self::Softmax(..) => "softmax",
+            Self::Values(_) => "values",
+        }
+    }
 }
 
 impl Paged {
@@ -137,12 +150,26 @@ impl Paged {
     /// (0: none).
     pub(super) fn tiles(d: &IkDims, tile: u64, max_ctx: u64) -> u64 {
         let of = Self { rows: tile, kv: d.nkv, queries: d.gq, far: d.boff, pages: super::plan::chunks(d, max_ctx) };
-        if d.pieced && !d.kv_fp8 && d.chunk == PAGE && (PAGES_FROM..=MOST).contains(&of.pages) && of.whole() { tile } else { 0 }
+        if d.pieced && !d.kv_fp8 && d.chunk == PAGE && (PAGES_FROM..=MOST).contains(&of.pages) && of.whole() && of.reached() { tile } else { 0 }
     }
 
     /// Whether its rows are whole units, and its bias rows lie as [`Self::unit`] reads them.
     fn whole(self) -> bool {
         self.rows > 0 && self.rows % RUN == 0 && self.heads() % 8 == 0 && (self.far + 1) % 32 == 0
+    }
+
+    /// Whether every launch reaches its elements with signed 32-bit offsets. A tile that computes all its scores
+    /// at once has one tensor of rows x heads x positions. Here a softmax sees one unit against one page, and
+    /// only the merge sees every page: [`WIDTH`] numbers of output and [`STATS`] of statistics a row of a head.
+    // TODO(proof #1217): no tensor of a unit or of the merge has an element behind i32::MAX.
+    fn reached(self) -> bool {
+        self.elements().into_iter().all(pga_reaches)
+    }
+
+    /// Elements of the largest tensors: a unit's scores and bias rows, the parts and the statistics of a merge.
+    fn elements(self) -> [Option<u64>; 4] {
+        let merge = |each| pga_merge_elements(each, self.rows, self.heads(), self.pages);
+        [pga_score_elements(RUN, PAGE), self.far.checked_add(1).and_then(|w| pga_bias_elements(RUN, 4, w)), merge(WIDTH), merge(STATS)]
     }
 
     /// The attention a graph's node asks for.
@@ -170,7 +197,7 @@ impl Paged {
             &[WIDTH, r, b],
             &[64, 2, r, b],
         ];
-        if !of.whole() || [q, bias, k, v, parts, stats].map(|x| x.dims) != shapes || cursor.bytes != 4 {
+        if !of.whole() || !of.reached() || [q, bias, k, v, parts, stats].map(|x| x.dims) != shapes || cursor.bytes != 4 {
             return Err(bad("the shapes of the pages"));
         }
         Ok(of)
@@ -227,7 +254,7 @@ impl Paged {
         let behind = i32::try_from(first as i64 - (page * PAGE) as i64).map_err(|x| e(&x))?;
         let scalars = vec![m, behind as u32, 0, 0, 1, 1, self.far as u32, 128f32.powf(-0.5).to_bits()];
         let call = Call { kernel: K::Softmax, scalars, space: kernels::split([m, 1, 1, 1, 1])? };
-        Ok([Piece::Product(Operation::Fp32(score)), Piece::Softmax(call, tensors), Piece::Product(value)])
+        Ok([Piece::Scores(Operation::Fp32(score)), Piece::Softmax(call, tensors), Piece::Values(value)])
     }
 
     /// The pieces of the pages from `first` on, and what the SDK does not infer of their order: the units of
@@ -259,5 +286,47 @@ impl Paged {
             }
         }
         Ok((out, edges))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 24 heads with a bias over 1,024 positions, as Inkling 2 Mini has.
+    fn of(rows: u64, pages: u64) -> Paged {
+        Paged { rows, kv: 8, queries: 3, far: 1023, pages }
+    }
+
+    #[test]
+    fn every_launch_reaches_its_elements_at_the_largest_shape() {
+        let most = u64::from(i32::MAX as u32);
+        let widest = of(super::super::plan::MAX_TILE, MOST);
+        // All scores of such a tile at once would not be addressable.
+        assert_eq!(widest.rows * widest.heads() * PAGE * widest.pages, 6_442_450_944);
+        assert_eq!(widest.elements(), [Some(2_097_152), Some(2_094_080), Some(201_326_592), Some(201_326_592)]);
+        assert!(widest.reached() && widest.whole());
+        // The merge is what ends it: at 682 pages, ten times the pages a load takes.
+        assert!(of(1024, 682).reached() && !of(1024, 683).reached());
+        assert!(128 * 1024 * 24 * 682 <= most && 128 * 1024 * 24 * 683 > most);
+        assert!(!of(u64::MAX, 2).reached());
+    }
+
+    /// What a unit's launches are given ends inside those limits: their own tensors, not the caches'.
+    #[test]
+    fn a_unit_sees_its_own_rows_and_page() {
+        let p = of(super::super::plan::MAX_TILE, MOST);
+        let mut a = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 64 << 30).unwrap();
+        let (rows, window) = (p.rows * p.heads(), p.far + 1);
+        let sizes = [rows * WIDTH * 2, 4 * window * (p.heads() / 8) * p.rows * 2 * 4, 4, p.pages * p.kv * PAGE * WIDTH * 2, p.pages * p.kv * PAGE * WIDTH * 2, p.pages * rows * WIDTH * 4, p.pages * rows * STATS * 4];
+        let at = sizes.map(|n| a.persistent(n, 128).unwrap());
+        let places = PLACE.map(|n| a.persistent(n, 128).unwrap());
+        for (page, unit) in [(0, 0), (p.pages - 1, p.units() - 1)] {
+            let [_, Piece::Softmax(_, tensors), _] = p.unit(page, unit, &at, places).unwrap() else { panic!("a unit without its softmax") };
+            for t in tensors {
+                let last: u64 = (0..5).map(|i| u64::from(t.size[i] - 1) * u64::from(t.stride[i])).sum();
+                assert!(last < u64::from(i32::MAX as u32), "{last}");
+            }
+        }
     }
 }

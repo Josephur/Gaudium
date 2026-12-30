@@ -329,12 +329,12 @@ impl Plan {
 
 /// The most K/V chunks a prompt tile of `rows` rows may read at `max_ctx` positions: a kernel
 /// addresses a tensor's elements with a signed 32-bit offset, and the scores of a global
-/// application hold one element per query row and head and position.
-// TODO(proof #1217): n = tile_chunks(..) => n * (gq * rows * nkv * chunk) <= i32::MAX
-// and n <= chunks(d, max_ctx).
+/// application hold one element per query row and head and position. A tile that attends page by page has no
+/// such tensor: [`Paged::tiles`] admits it only where every one of its launches reaches its elements.
+// TODO(proof #1217): n = tile_chunks(..) => n <= chunks(d, max_ctx), and for a tile that computes all its
+// scores at once n * (gq * rows * nkv * chunk) <= i32::MAX.
 pub(crate) fn tile_chunks(d: &IkDims, rows: u64, max_ctx: u64) -> u64 {
     let all = chunks(d, max_ctx);
-    // (what a tile of pages keeps of each is 32 times smaller)
     if d.pages(rows, all) { all } else { (i32::MAX as u64 / (d.gq * rows * d.nkv * d.chunk)).min(all) }
 }
 

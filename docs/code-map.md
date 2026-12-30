@@ -2470,6 +2470,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `moe_slots.rs`: The slot cache of routed experts: which layers give up slots and where a pass finds an expert
 - `net_edma.rs`: Copies on the network DMA engines: when they may open, submit and free, and which ranges are allowed
 - `nic_core.rs`: Work on the network cores: when their firmware starts and which addresses, lengths and rows a core gets
+- `paged_attention.rs`: Attention that goes through the K/V caches page by page: whether every launch reaches its elements with the signed 32-bit offsets a kernel has
 - `pdf_bounds.rs`: Every offset, length, count, depth and byte budget that the PDF reader takes from a document
 - `prefix_park.rs`: Prompts parked in device memory: where a slot lies, which position is kept, and the life of a slot
 - `prefix_reuse.rs`: Reusing the rows of an earlier prompt: how far two prompts agree, which slot is taken and which is dropped

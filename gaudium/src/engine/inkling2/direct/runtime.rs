@@ -779,13 +779,13 @@ fn finish_preparation<T>(built: Result<()>, step: T, undo: impl FnOnce(T) -> Res
 
 /// The program of a group of [`pages`], whose scores and probabilities take turns in `sram`.
 fn prepare_pages(session: &mut DagSession, kernels: &Kernels, pieces: Vec<pages::Piece>, edges: Vec<(usize, usize)>, sram: Span) -> Result<Ready> {
-    let tiles = |p: &pages::Piece| if let pages::Piece::Product(o) = p { lower::tiles(o) } else { 0 };
+    let tiles = |p: &pages::Piece| if let pages::Piece::Scores(o) | pages::Piece::Values(o) = p { lower::tiles(o) } else { 0 };
     let census = program::Census { plain: pieces.iter().map(tiles).sum(), passes: None };
     let dag = session.prepare_tiled_windows_reusing(&[sram], |b| {
         let mut nodes = Vec::with_capacity(pieces.len());
         for piece in pieces {
             let op = match piece {
-                pages::Piece::Product(op) => op,
+                pages::Piece::Scores(op) | pages::Piece::Values(op) => op,
                 pages::Piece::Softmax(call, t) => Operation::Tpc(kernels.table.launch_tensors(b, call.kernel as usize, &t, &call.scalars, call.space)?),
             };
             nodes.push(Node { op, after: vec![] });
@@ -1152,14 +1152,10 @@ impl Engine {
         for key in drafting.into_iter().flatten().chain([StepKey::One(bucket)]) {
             let (l, what) = self.step_graph(key)?;
             let names = self.step_names((None, key), &l)?;
-            parts.push((if key == StepKey::One(bucket) { "step" } else { "draft" }, what, 0..l.ops.len(), l, names, true));
+            parts.push((if key == StepKey::One(bucket) { "step" } else { "draft" }, what, None, l, names, true));
         }
         let typical = [Some(self.model.d.n_apps / 2), self.model.d.apps.iter().rposition(|a| !a.sliding)];
         for key in self.last_keys.clone() {
-            if matches!(key, PromptKey::Part(_, _, Part::Pages(_))) {
-                // (its places in SRAM need another constructor than a trace has)
-                continue;
-            }
             let (d, g) = (&self.model.d, self.model.drafter.as_ref());
             let (l, what) = prompt_graph(d, g, max_ctx, key)?;
             let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
@@ -1168,25 +1164,49 @@ impl Engine {
                 PromptKey::Part(..) => false,
                 _ => true,
             };
-            let of = if let PromptKey::Part(_, _, part) = key { part.ops(&l)? } else { 0..l.ops.len() };
-            parts.push(("prompt", what, of, l, names, timed));
+            let part = if let PromptKey::Part(_, _, part) = key { Some(part) } else { None };
+            parts.push(("prompt", what, part, l, names, timed));
         }
         let mut out: BTreeMap<&str, String> = BTreeMap::new();
-        for (file, what, of, l, names, timed) in parts {
+        for (file, what, part, l, names, timed) in parts {
             let spans = bind::spans(&l, &names, self.scratch)?;
             let edges = bind::edges(&l, &spans)?;
             if timed {
                 *out.entry("chain").or_default() += &self.chain(&what, &l, &spans, &edges)?;
             }
+            if part == Some(Part::Front) {
+                *out.entry("chain").or_default() += &format!("# {what}: attends page by page, its operations are in prompt.tsv\n");
+            }
+            let of = part.map(|part| part.ops(&l)).transpose()?.unwrap_or(0..l.ops.len());
             let programs = program::plain(&l, &spans)?;
             program::own_bytes(&l, &spans, &programs)?;
             for (i, p) in programs.iter().enumerate().filter(|(_, p)| of.contains(&p.ops.start)) {
-                let labels = program::labels(&l, &spans, p)?;
+                let op = &l.ops[p.ops.start];
+                let group = match (part, &op.work) {
+                    (Some(Part::Pages(first)), lower::Work::Pages(pages)) => {
+                        let sram = self.pages_sram.ok_or_else(|| format!("{what}: no SRAM for its pages"))?;
+                        Some((pages, first, sram))
+                    }
+                    _ => None,
+                };
+                let (labels, words) = match group {
+                    Some((pages, first, sram)) => {
+                        let pieces = pages.group(op, &spans, first, sram)?.0;
+                        (pieces.iter().map(|piece| format!("{} {}", op.node, piece.name())).collect(), None)
+                    }
+                    None => (program::labels(&l, &spans, p)?, program::place(&l, &spans, p, &mut self.routes)?.1),
+                };
                 let session = self.session.as_mut().expect("an open engine has a session");
-                let (_, words) = program::place(&l, &spans, p, &mut self.routes)?;
-                let traced = session
-                    .prepare(|b| Ok(program::nodes(&l, &spans, &edges, p, words, &mut launcher(&self.kernels, b))?))
-                    .map_err(s)
+                // The program as a trace takes it, or `served` as a tile runs it. Those of pages have one form.
+                let make = |session: &mut DagSession, served: bool| -> Result<PreparedDag> {
+                    if let Some((pages, first, sram)) = group {
+                        let (pieces, order) = pages.group(op, &spans, first, sram)?;
+                        return Ok(prepare_pages(session, &self.kernels, pieces, order, sram)?.dag);
+                    }
+                    let nodes = |b: &DagBinder<'_>| Ok(program::nodes(&l, &spans, &edges, p, words, &mut launcher(&self.kernels, b))?);
+                    if served { session.prepare_tiled_mixed_pipeline(nodes) } else { session.prepare(nodes) }.map_err(s)
+                };
+                let traced = make(session, false)
                     .and_then(|prog| {
                         let shot = direct_trace::capture(session, &prog).map_err(s);
                         session.release(prog).map_err(s)?;
@@ -1198,9 +1218,7 @@ impl Engine {
                     Err(why) => {
                         // Too many dispatches for a trace: the program's own time, launch and
                         // drain included.
-                        let prog = match session.prepare_tiled_mixed_pipeline(|b| {
-                            Ok(program::nodes(&l, &spans, &edges, p, words, &mut launcher(&self.kernels, b))?)
-                        }) {
+                        let prog = match make(session, true) {
                             Ok(prog) => prog,
                             Err(e) => {
                                 *text += &format!("# {what} program {i}: neither traced ({why}) nor timed ({e})\n");
@@ -1215,9 +1233,9 @@ impl Engine {
                         }
                         session.release(prog).map_err(s)?;
                         us.sort_by(f64::total_cmp);
-                        let mut names = labels;
+                        let (count, mut names) = (labels.len(), labels);
                         names.dedup();
-                        *text += &format!("{what}/{i}\trun\t0.00\t{:.2}\t{}\t{}\n", us[2], p.nodes, names.join(","));
+                        *text += &format!("{what}/{i}\trun\t0.00\t{:.2}\t{}\t{}\n", us[2], count, names.join(","));
                         continue;
                     }
                 };

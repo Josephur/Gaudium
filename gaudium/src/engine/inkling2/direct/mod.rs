@@ -651,6 +651,18 @@ mod tests {
         }
         // A tile that attends page by page: its parts have every operation of the application, the groups every
         // row of every page once, and the merge of some pages is that of a tile that reads no others.
+        // One page more than the programs of a load may take: no tile of it goes by pages, and the chunks it reads
+        // are bound by its scores as they always were.
+        for pages in [64, 65, 256] {
+            let whole = routed(plan::MAX_TILE);
+            let p = plan::fit(&IkDims { paged: u64::MAX, ..whole.clone() }, pages * IK_CHUNK, u64::MAX).unwrap();
+            assert_eq!(p.paged, if pages == 64 { plan::MAX_TILE } else { 0 });
+            let d = IkDims { paged: p.paged, ..whole.clone() };
+            if p.paged == 0 {
+                assert!((1..=pages).all(|nch| !d.pages(p.tile, nch)));
+                assert_eq!(plan::tile_chunks(&d, p.tile, pages * IK_CHUNK), (i32::MAX as u64 / (d.nh * p.tile * d.chunk)).min(pages));
+            }
+        }
         for max_ctx in [64 * IK_CHUNK, 10 * IK_CHUNK] {
             use super::pages::{Paged, Part, Piece};
             let whole = routed(plan::MAX_TILE);
@@ -685,7 +697,7 @@ mod tests {
                         if let (Part::Pages(first), lower::Work::Pages(w)) = (part, &l.ops[prog.ops.start].work) {
                             let (pieces, order) = w.group(&l.ops[prog.ops.start], &spans, first, sram).unwrap();
                             let mut node = |piece| match piece {
-                                Piece::Product(o) => o,
+                                Piece::Scores(o) | Piece::Values(o) => o,
                                 Piece::Softmax(call, t) => {
                                     stats.push((t[4].buffer.address(), t[4].buffer.bytes()));
                                     (kernels::DEFS[call.kernel as usize].validate)(&t, &call.scalars, &call.space).unwrap();
