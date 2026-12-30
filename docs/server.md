@@ -726,6 +726,20 @@ repeats itself ends at `--max-new`.
   loaded (a file is gone) is not swapped silently: the model starts with the options of the command line and its profile in
   `setup` has the reason in `formatsLost`. A later change of only the context drops such a choice, because the
   new context was not checked with it; the screen says so before the restart. Both actions need the rights of `set_context`.
+- `{"action": "undo", "id", "change"}` puts back, in one restart, everything the last change of the registry replaced: context, slots,
+  images, formats and draft. Send the same model `id` and the `change` ID returned by the server for that edit.
+  Only the server assigns IDs. It ignores a `change` sent with a new edit. Undo works once, even after an identical
+  save, and only until the next edit of any model. If a load fails, the page asks for undo only when it received
+  the ID. If the restart lost that reply, the page asks you to check the current settings.
+- Slots and images go beside the context: `set_context`, `set_formats` and `select_head` take `slots` (any number that fits, the
+  parallel slots that share the context) and `images` (`on`: on the card, `host`: on the server's processor, `off`).
+  With one of them `context` must be there too, because all three are planned from the same memory. Left out keeps
+  what was chosen before, `null` goes back to `--parallel` and `--model-vision` of the start. They never change a format:
+  a choice that does not fit is refused with the reason, and images that were asked for are never left out silently.
+  `context_limits` and `load_options` take both and answer for them. `load_options` adds `slots` (`value`: chosen, or null;
+  `start`; `most` that the context can be split into; `fits`, the largest number that passes the checks; `reason` for the next
+  one) and `vision` (null for a model without images, else `value`, `start` and the `options`, each with the reason it is
+  `refused` for, or null). A profile of `setup` has the choices as `slotsSet` and `imagesSet`.
 - The restart of `set_formats`, `set_context`, `select_head` or `register` loads the model of the change by itself, once,
   also when the page that asked is gone. `disabled_taps` and `client` mean what they mean for `load`.
 - With a model registry, every other start loads the model that a person loaded last with the button of the page, with

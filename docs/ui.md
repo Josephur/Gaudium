@@ -73,8 +73,16 @@ The screen also warns if the chosen size leaves too little room for image input.
 
 The field rounds up to a multiple of 4,096 tokens within the entry's limit. Applying a new size needs
 the same access as **Add model**, restarts the supervised server and saves the size for later starts.
-If changing the context or formats of an existing entry passes startup checks but the device load
-fails, the screen reports the error and tries to restore the previous settings.
+**Parallel slots** is how many replies run at once. The slots share the context evenly, and the screen shows
+the tokens each one gets and the largest number that fits. **Images** chooses whether the model reads images, and
+whether the card or the server's processor does it. A choice that does not fit is grey, and a tap on it gives the reason.
+**As started** goes back to the options of the server's command line. None of these changes a format, and nothing
+loads before you press the button.
+
+If changing the context, slots, images or formats of an existing entry passes startup checks but the device load
+fails, the screen reports the error and tries to restore the previous settings. It can undo the change
+only once, and only if nobody has saved settings for any model since. If the restart interrupted the reply
+that identifies the change, the screen asks you to check the current settings instead.
 
 **Add model** registers a text model. Pick a supported checkpoint folder or enter its absolute path
 on the server, inside a configured model store. For Direct text serving the folder needs a model

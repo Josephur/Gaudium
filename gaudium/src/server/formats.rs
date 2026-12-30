@@ -381,7 +381,7 @@ fn plans_at_once() -> usize {
 
 /// The formats model `id` runs with the options of `cfg`, by the checks of a server start on a card of
 /// `capacity` bytes. Without a capacity the size of the plan refuses nothing.
-fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admitted, Refusal> {
+pub(super) fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admitted, Refusal> {
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This server has no Direct engine for this model.".into()))??;

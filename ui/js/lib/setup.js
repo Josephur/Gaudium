@@ -106,6 +106,42 @@ export function slotContext(total, slots) {
   return { total: t, slots: n, perSlot, unused: t - perSlot * n, error: '' };
 }
 
+// The slots and the images of the model screen. `edit`: what was chosen there ({ slots, images }, both optional), `row`: the model
+// in the catalog, `start`: the slots the server was started with. A choice that is the start's own is sent as null, so a later
+// start with other options is not overruled by it.
+export function roomOf(row, edit = {}, start) {
+  // (a server of an earlier version names neither)
+  if (row.slotsSet === undefined) return { can: false, slots: row.slots || 1, changed: false, error: '', room: null };
+  const typed = edit.slots ?? row.slots, slots = Number(typed);
+  const error = String(typed).trim() && Number.isSafeInteger(slots) && slots >= 1 ? '' : 'Enter a whole number of slots, 1 or more.';
+  const room = { slots: error || edit.slots == null || slots === row.slots ? row.slotsSet : slots === start ? null : slots,
+    images: edit.images === undefined ? row.imagesSet : edit.images };
+  return { can: true, slots: error ? row.slots : slots, error, room, changed: room.slots !== row.slotsSet || room.images !== row.imagesSet };
+}
+// What the button's restart is for: "New formats and a new context size restart the server".
+export function restartWords(formats, context, room) {
+  const what = [formats && 'new formats', context && 'a new context size', room && 'other slots or images'].filter(Boolean);
+  const text = what.length > 1 ? `${what.slice(0, -1).join(', ')} and ${what.at(-1)}` : what[0] || '';
+  return text && `${text[0].toUpperCase()}${text.slice(1)} ${what.length === 1 && context ? 'restarts' : 'restart'} the server`;
+}
+// Why the server's answer refuses the slots or the images on the screen ('' when it takes them).
+export function roomRefused(room, view) {
+  if (!room.can || !view) return '';
+  const { slots, vision } = view, no = vision?.options.find((o) => (o.value ?? null) === room.room.images)?.refused;
+  if (slots && room.slots > slots.fits) return slots.fits ? `At most ${slots.fits} slots fit with the current settings.` : 'No number of slots passes the checks with the current settings.';
+  return no ? 'Images: ' + no : '';
+}
+const imageWords = { on: ['On', 'on the card'], host: ['On', 'on the processor'], off: ['Off', ''] };
+// The images as a row of choices like those of the formats.
+export function imagePart(vision, value) {
+  if (!vision) return null;
+  const options = vision.options.map((o) => {
+    const [label, detail] = o.value ? imageWords[o.value] : ['As started', vision.start === 'off' ? 'off' : 'on, ' + imageWords[vision.start][1].split(',')[0]];
+    return { value: o.value || '', label, detail, state: o.refused ? 'refused' : 'ok', why: o.refused || '' };
+  });
+  return { key: 'images', label: 'Images', value: value || '', options };
+}
+
 // The Engine & Model line for a model's context: the per-request limit, and the budget it is a share of.
 export function contextLine(nCtx, budget) {
   const f = n => Number(n).toLocaleString('en-US');
