@@ -478,7 +478,7 @@ impl CardQueue {
     /// The holder record names this process: the grant reached it (a waiter stopped between the
     /// grant and its exit included).
     fn holder_is_this_server(&self) -> bool {
-        QueueView::read(&self.cfg.dir).held_by(&self.cfg.owner, std::process::id())
+        QueueView::read(&self.cfg.dir, self.tool_v2).held_by(&self.cfg.owner, std::process::id())
     }
 
     /// The holder record may name this process: it does, or it cannot be read. What ends the
@@ -495,7 +495,7 @@ impl CardQueue {
         }
     }
 
-    fn spawn_waiter(&self, tool_v2: bool) -> Result<Child, String> {
+    fn spawn_waiter(&self) -> Result<Child, String> {
         let lease = self.cfg.lease_min.to_string();
         let mut c = self.tool();
         c.args([
@@ -511,7 +511,7 @@ impl CardQueue {
         ]);
         // the grant itself is the first heartbeat: a server that dies before it renews is seen
         c.env("GAUDI_CARD_BEAT", "1");
-        match self.lane_with(tool_v2) {
+        match self.effective_lane() {
             CardLane::User => {
                 c.arg("--priority").env("GAUDI_CARD_YIELDS", "1");
             }
@@ -578,14 +578,14 @@ impl CardQueue {
         match g.member.state() {
             CsState::CsOff if wants => {
                 if g.member.apply(CsEvent::CsEvWant).join_queue {
-                    match self.spawn_waiter(g.tool_v2) {
+                    match self.spawn_waiter() {
                         Ok(c) => {
                             g.waiter = Some(c);
                             g.queued_since = Some(Instant::now());
                             g.view_at = None;
                             crate::log_behind!(
                                 "[card] queued for the card ({} lane)",
-                                self.lane_with(g.tool_v2).name()
+                                self.effective_lane().name()
                             );
                         }
                         Err(e) => {

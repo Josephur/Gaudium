@@ -121,15 +121,25 @@ Every call gets `GAUDI_CARDLOCK_DIR`, the state directory the server reads.
 | Leave | `<tool> unlock --owner O` | Releases; called only after P2 holds. A failed `unlock` with the server still listed as the holder keeps the lock, and the release is tried again. |
 | Look | `holder`, `queue/*`, `order`, `acct` | `key=value` lines: owner, pid, lane, note, `since`, `lease_until`, `enqueued`, `lease`, `stuck`, `yields`; `acct` has one line per past hold. Read-only; used for the waiting position and estimate, for "a job is waiting", and to see whether this server is the listed holder. Which ticket files count: below. |
 
-A waiter makes its ticket file before it writes it, and a note may have several lines, some of which can look like
-fields. The server therefore relies on the order in which every version of the tool writes a ticket: `owner`, `note`,
-then `pid`, `lease`, `lane` and `enqueued`, and only then `group` and `wpid`. A file counts as a waiter once its
-`enqueued` line is written whole and has the time in the file's name (`[0.[0.]]<enqueued>.<waiter>.<number>`), with an
-owner and a process number above it. An express ticket parked behind another job is named after that job, with
-`.x<waiter>` at the end: it counts once its `wpid` line has that number. A file with any other name is not a ticket.
-Two limits remain. A note that contains its own ticket's `enqueued` line, to the second, can pass for the end of the
-ticket while the file is being written. A parked express ticket of a tool before version 2 has no `wpid` and is not
-counted until it returns to its own name.
+A waiter makes its ticket file before it writes it, a long ticket in more than one piece, and writes it again in place
+if it was dropped. The note and the group are free text and may have several lines, some of which can look like fields.
+What the server relies on is the same in every version of the tool. A ticket is `owner`, `note`, then `pid`, `lease`,
+`lane` and `enqueued` on lines that follow each other, then `group`. Its file is named `<enqueued>.<waiter>.<number>`,
+with `0.` before that in the express lane and `0.0.` in the user lane, and `0.<enqueued>.<waiter>.r<number>` for an
+express ticket that is back in its line. An express ticket parked behind another has that one's name and `.x<waiter>`.
+A file with any other name is not a ticket.
+
+- **Version 2 or later** writes `wpid`, the waiter's own process number, behind all of these. A ticket counts once that
+  line is written whole with the number in the file's name, and everything is read from above it.
+- **An older tool** has no such line. A ticket counts once its four lines are written with the time in the file's name.
+  A parked one counts as it is, because that tool only renames a ticket it has written.
+
+The text of a file alone cannot prove more. A whole ticket is also the beginning of a longer one whose note goes on with
+the same lines. What excludes that from version 2 on is that the note and the group are given before the waiter has its
+process number. A caller that puts that number into its note on purpose, or with an older tool the time to the second,
+can have its ticket counted while the file is still being written, with the process number and the time from that note.
+Such a file is always another waiter's: this server's own note is fixed, one short line. The tickets of an older tool's
+waiters that still wait under version 2 do not count.
 
 A lock the queue no longer lists as the server's (broken from outside, seen after a failed
 renewal or just before a load) is lost: the engine is released as soon as no request runs, and

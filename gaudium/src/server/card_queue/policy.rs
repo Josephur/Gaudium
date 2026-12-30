@@ -53,54 +53,96 @@ pub struct Ticket {
 impl Ticket {
     /// The ticket in the file `name`, or `None` while its waiter has not written who it is. The queue tool makes the
     /// file first and writes it after, so a reader can find it empty or cut anywhere.
-    pub(super) fn read(name: String, text: &str) -> Option<Self> {
-        let closed = through_its_time(&name, text);
-        let lines = closed.unwrap_or_default();
-        // the owner and the note come first. The rest stands behind the note, whose lines can look like any field: the
-        // last one of a kind is the ticket's
-        let first = |key: &str| lines.lines().find_map(|l| l.strip_prefix(key)).unwrap_or_default().to_string();
+    ///
+    /// The tool writes the owner and the note, then process, lease, lane and time on lines of their own, then the
+    /// group. The note and the group are free text of any number of lines, so none of these lines proves that the
+    /// ticket's own have been written. From version 2 on (`v2`) the waiter's own number follows, which the file's name
+    /// has too: the note and the group were given before that process was there. Everything is read from above that
+    /// line. An older tool has no such line. There the time in the name has to do, and a ticket parked behind another
+    /// is whole: that tool renames a ticket it has written and never writes one again.
+    // TODO(proof #1217): with `v2`, nothing is read before the line with the waiter's number from the name is whole.
+    pub(super) fn read(name: String, text: &str, v2: bool) -> Option<Self> {
+        let known = TicketName::read(&name)?;
+        let closed = through_last(text, &format!("wpid={}\n", known.waiter));
+        let written = closed.or((!v2).then_some(text));
+        let lines = written.unwrap_or_default();
+        let whole: Vec<&str> = lines.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')).collect();
+        // a note or a group can hold the lines of another ticket. That one is older, so the latest time is this one's
+        let own = whole
+            .windows(4)
+            .filter_map(Queued::read)
+            .filter(|q| known.enqueued.is_none_or(|time| q.enqueued == time))
+            .max_by_key(|q| q.enqueued);
+        let first = |key: &str| whole.iter().find_map(|l| l.strip_prefix(key)).unwrap_or_default().to_string();
         let owner = first("owner=");
-        let m = kv(lines);
-        let pid = m.get("pid").and_then(|v| v.trim().parse().ok());
-        if !ticket_known(closed.is_some(), &owner, pid) {
+        if !ticket_known(written.is_some(), &owner, own.as_ref().map(|q| q.pid)) {
             return None;
         }
+        let note = first("note=");
+        let Queued { pid, lease_min, lane, enqueued } = own?;
+        Some(Self { name, owner, note, lane, enqueued, lease_min, pid })
+    }
+}
+
+/// The four lines of a ticket that no free text interrupts.
+struct Queued {
+    pid: u32,
+    lease_min: u64,
+    lane: String,
+    enqueued: u64,
+}
+
+impl Queued {
+    fn read(lines: &[&str]) -> Option<Self> {
+        let [pid, lease, lane, enqueued] = lines else { return None };
         Some(Self {
-            name,
-            owner,
-            note: first("note="),
-            lane: m.get("lane").cloned().unwrap_or_else(|| "normal".into()),
-            enqueued: num(&m, "enqueued")?,
-            lease_min: num(&m, "lease").unwrap_or(30),
-            pid: pid?,
+            pid: pid.strip_prefix("pid=")?.trim().parse().ok()?,
+            lease_min: lease.strip_prefix("lease=")?.trim().parse().unwrap_or(30),
+            lane: lane.strip_prefix("lane=")?.to_string(),
+            enqueued: enqueued.strip_prefix("enqueued=")?.trim().parse().ok()?,
         })
     }
 }
 
-/// The lines of a ticket up to its time, once that line is written; the owner, the note and the process stand above it.
-///
-/// A line of the note can look like the ticket's own, so the time counts only where the file's name confirms it. The
-/// name is `[0.[0.]]<enqueued>.<waiter>.<number>`, made before the file. An express ticket parked behind another has
-/// that one's name and `.x<waiter>`: there the line `wpid=<waiter>` confirms the time above it.
-// TODO(proof #1217): the process number is read only from above a time that the file's name confirms.
-fn through_its_time<'a>(name: &str, text: &'a str) -> Option<&'a str> {
-    let mut parts = name.split('.').skip_while(|p| *p == "0");
-    let enqueued = format!("enqueued={}\n", parts.next()?);
-    match parts.nth(2) {
-        None => through_last(text, |line| line == enqueued),
-        Some(parked) => {
-            let waiter = format!("wpid={}\n", parked.strip_prefix('x')?);
-            through_last(through_last(text, |line| line == waiter)?, |line| line.starts_with("enqueued="))
+/// What the name of a ticket file says. The queue tool makes `<enqueued>.<waiter>.<number>`, with `0.` before it in the
+/// express lane and `0.0.` in the user's, and `0.<enqueued>.<waiter>.r<number>` for an express ticket that is back in
+/// its line. An express ticket parked behind another has that one's name and `.x<waiter>`.
+struct TicketName<'a> {
+    /// When its waiter queued. A parked ticket's name has the time of the other one.
+    enqueued: Option<u64>,
+    /// The waiter's process number as the name has it.
+    waiter: &'a str,
+}
+
+impl<'a> TicketName<'a> {
+    fn read(name: &'a str) -> Option<Self> {
+        let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let (express, own) = match (name.strip_prefix("0.0."), name.strip_prefix("0.")) {
+            (Some(user), _) => (false, user),
+            (_, Some(express)) => (true, express),
+            _ => (false, name),
+        };
+        let mut parts = own.split('.');
+        let (enqueued, waiter, last) = (parts.next()?, parts.next()?, parts.next()?);
+        let last = last.strip_prefix('r').filter(|_| express).unwrap_or(last);
+        if ![enqueued, waiter, last].into_iter().all(number) {
+            return None;
         }
+        let mut read = Self { enqueued: Some(enqueued.parse().ok()?), waiter };
+        for parked in parts {
+            let waiter = parked.strip_prefix('x').filter(|w| number(w))?;
+            read = Self { enqueued: None, waiter };
+        }
+        Some(read)
     }
 }
 
-/// `text` through its last line that is `wanted`. The lines have their newline, so one that is cut is none.
-fn through_last(text: &str, wanted: impl Fn(&str) -> bool) -> Option<&str> {
+/// `text` through its last `line`, which has its newline: one that is cut is none.
+fn through_last<'a>(text: &'a str, line: &str) -> Option<&'a str> {
     let (mut at, mut end) = (0, None);
-    for line in text.split_inclusive('\n') {
-        at += line.len();
-        if wanted(line) {
+    for l in text.split_inclusive('\n') {
+        at += l.len();
+        if l == line {
             end = Some(at);
         }
     }
@@ -115,7 +157,8 @@ pub struct QueueView {
 }
 
 impl QueueView {
-    pub fn read(dir: &Path) -> Self {
+    /// The files in `dir`, as a queue tool of version 2 or later writes them (`v2`), or an older one.
+    pub fn read(dir: &Path, v2: bool) -> Self {
         let holder = fs::read_to_string(dir.join("holder")).ok().map(|t| {
             let m = kv(&t);
             Holder {
@@ -135,7 +178,7 @@ impl QueueView {
                 rd.flatten()
                     .filter_map(|e| {
                         let name = e.file_name().to_str()?.to_string();
-                        Ticket::read(name, &fs::read_to_string(e.path()).ok()?)
+                        Ticket::read(name, &fs::read_to_string(e.path()).ok()?, v2)
                     })
                     .collect()
             })
@@ -377,7 +420,7 @@ impl CardQueue {
         if g.view_at.is_some_and(|t| t.elapsed() < max_age) {
             return;
         }
-        g.view = QueueView::read(&self.cfg.dir);
+        g.view = QueueView::read(&self.cfg.dir, self.tool_v2);
         g.history = History::read(&self.cfg.dir);
         g.view_at = Some(Instant::now());
     }
@@ -398,7 +441,7 @@ impl CardQueue {
             "{{\"enabled\":true,\"member\":{},\"owner\":{},\"lane\":{},\"waiters\":{waiters},\"oldest_wait_s\":{waited}",
             jq(state_name(st)),
             jq(&self.cfg.owner),
-            jq(self.lane_with(g.tool_v2).name()),
+            jq(self.effective_lane().name()),
         );
         out.push_str(&format!(
             ",\"position\":{},\"eta_s\":{},\"eta_basis\":{}",

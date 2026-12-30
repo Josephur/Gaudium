@@ -43,7 +43,7 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
         ticket_text("server/g", "n", me, "priority", 10, 1200, me),
     )
     .unwrap();
-    let v = QueueView::read(&d);
+    let v = QueueView::read(&d, true);
     assert_eq!(
         v.tickets[0].owner, "server/g",
         "bytewise: the user lane sorts first"
@@ -51,7 +51,7 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
     assert_eq!(v.position_of("server/g", me), Some(0));
     assert_eq!(v.others("server/g", me, 1300), (1, 200));
     fs::write(d.join("order"), format!("1100.5.1\n0.0.1200.{me}.7\n")).unwrap();
-    let v = QueueView::read(&d);
+    let v = QueueView::read(&d, true);
     assert_eq!(
         v.position_of("server/g", me),
         Some(1),
@@ -60,14 +60,28 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// What a note may hold: lines that look like the end of a ticket, from another one.
-const LIKE_A_TICKET: &str = "namespace diagnostics\nowner=dev/x\npid=0\nlease=1\nlane=express\nenqueued=1600000000\ngroup=\nwpid=9\nhb=1\nmore";
+/// What a note may hold: lines that look like the ticket's own.
+const LIKE_A_TICKET: &str = "namespace diagnostics\nowner=dev/x\nwhere=host\npidns=\npid=0\nlease=1\nlane=express\nenqueued=1600000000\ngroup=\nwpid=9\nwpid_start=1\nhb=1\nmore";
+
+/// `text` cut everywhere, from the empty file on: a ticket from `counts` on and none before.
+fn cut_everywhere(name: &str, text: &str, v2: bool, counts: usize, want: &Ticket) {
+    for end in 0..=text.len() {
+        let want = (end >= counts).then(|| Ticket { name: name.into(), ..want.clone() });
+        assert_eq!(Ticket::read(name.into(), &text[..end], v2), want, "{name} {:?}", &text[..end]);
+    }
+}
+
+fn behind(text: &str, line: &str) -> usize {
+    text.rfind(line).unwrap() + line.len()
+}
 
 #[test]
-fn a_ticket_counts_once_its_own_time_is_written() {
-    let text = ticket_text("dev/a", LIKE_A_TICKET, 512, "normal", 20, 1_700_000_000, 88);
-    let whole = Ticket {
-        name: "1700000000.88.7".into(),
+fn a_ticket_counts_once_its_waiters_number_is_written() {
+    // the note has the ticket's own time behind another process, as well
+    let note = format!("{LIKE_A_TICKET}\npid=0\nlease=1\nlane=normal\nenqueued=1700000000\ngroup=");
+    let text = ticket_text("dev/a", &note, 512, "normal", 20, 1_700_000_000, 88);
+    let ticket = Ticket {
+        name: String::new(),
         owner: "dev/a".into(),
         note: "namespace diagnostics".into(),
         lane: "normal".into(),
@@ -75,29 +89,74 @@ fn a_ticket_counts_once_its_own_time_is_written() {
         lease_min: 20,
         pid: 512,
     };
-    let v1 = text.replace("pidns=pid:[1]\n", "");
-    let v1 = &v1[..v1.find("group=\nwpid=88").unwrap()];
-    // normal, express, express back in its line, the user's lane, and a ticket of the tool before version 2
-    for (name, text) in [
-        ("1700000000.88.7", text.as_str()),
-        ("0.1700000000.88.0", &text),
-        ("0.1700000000.88.r7", &text),
-        ("0.0.1700000000.88.7", &text),
-        ("1700000000.88.7", v1),
+    // normal, express, express back in its line, the user's lane, parked behind another job and behind a parked one
+    for name in [
+        "1700000000.88.7",
+        "0.1700000000.88.0",
+        "0.1700000000.88.r7",
+        "0.0.1700000000.88.7",
+        "1650000000.44.3.x88",
+        "0.1650000000.44.3.x55.x88",
     ] {
-        // every state a reader can meet, from the empty file on
-        let written = text.find("enqueued=1700000000\n").unwrap() + "enqueued=1700000000\n".len();
-        for end in 0..=text.len() {
-            let want = (end >= written).then(|| Ticket { name: name.into(), ..whole.clone() });
-            assert_eq!(Ticket::read(name.into(), &text[..end]), want, "{name} {:?}", &text[..end]);
-        }
+        cut_everywhere(name, &text, true, behind(&text, "wpid=88\n"), &ticket);
+        // a group of several lines, as well: another ticket's lines
+        let group = text.replace("group=\nwpid=88\n", &format!("group=a\n{LIKE_A_TICKET}\npid=1\nenqueued=2\nwpid=88\n"));
+        assert_ne!(group, text);
+        cut_everywhere(name, &group, true, behind(&group, "wpid=88\n"), &ticket);
+        // the number of a caller outside the waiter's PID namespace
+        let zero = text.replace("pid=512\n", "pid=0\n");
+        cut_everywhere(name, &zero, true, behind(&zero, "wpid=88\n"), &Ticket { pid: 0, ..ticket.clone() });
     }
-    // parked behind another job, under that one's name and time: its waiter's number ends it
-    let parked = "1650000000.44.3.x88";
-    let written = text.find("wpid=88\n").unwrap() + "wpid=88\n".len();
-    for end in 0..=text.len() {
-        let want = (end >= written).then(|| Ticket { name: parked.into(), ..whole.clone() });
-        assert_eq!(Ticket::read(parked.into(), &text[..end]), want, "{:?}", &text[..end]);
+}
+
+#[test]
+fn a_ticket_of_an_older_tool_counts_once_its_time_is_written() {
+    let v2 = ticket_text("dev/a", LIKE_A_TICKET, 512, "express", 20, 1_700_000_000, 88).replace("pidns=pid:[1]\n", "");
+    let ticket = Ticket {
+        name: String::new(),
+        owner: "dev/a".into(),
+        note: "namespace diagnostics".into(),
+        lane: "express".into(),
+        enqueued: 1_700_000_000,
+        lease_min: 20,
+        pid: 512,
+    };
+    // the first tools ended with the time, the later ones with the group
+    let group = &v2[..behind(&v2, "group=\n")];
+    let time = &v2[..behind(&v2, "enqueued=1700000000\n")];
+    for text in [time, group] {
+        for name in ["1700000000.88.7", "0.1700000000.88.r7", "0.0.1700000000.88.7"] {
+            cut_everywhere(name, text, false, time.len(), &ticket);
+        }
+        // parked: renamed when it was whole, and with no line that names its waiter
+        let parked = "1650000000.44.3.x88";
+        let want = Ticket { name: parked.into(), ..ticket.clone() };
+        assert_eq!(Ticket::read(parked.into(), text, false), Some(want));
+        // under the newer tool a file like that is the beginning of a ticket
+        assert_eq!(Ticket::read(parked.into(), text, true), None);
+        assert_eq!(Ticket::read("1700000000.88.7".into(), text, true), None);
+    }
+}
+
+#[test]
+fn only_a_name_the_queue_tool_makes_is_a_ticket() {
+    let text = ticket_text("dev/a", "n", 5, "normal", 20, 1000, 88);
+    for v2 in [false, true] {
+        for name in ["1000.88.7", "0.1000.88.7", "0.0.1000.88.7", "0.1000.88.r7", "999.44.3.x88", "999.44.3.x5.x88"] {
+            assert!(Ticket::read(name.into(), &text, v2).is_some(), "{name}");
+        }
+        for name in [
+            "", "0", "external", "1000", "1000.88", "0.1000.88", "1000.88.", ".1000.88.7", "1000..7", "1000.88.r7",
+            "0.0.1000.88.r7", "0.0.0.1000.88.7", "0.1000.88.r", "0.1000.88.rr7", "1000.88.7.", "1000.88.7.88",
+            "1000.88.7.y88", "999.44.3.x", "999.44.3.x88.extra", "999.44.3.xx88", "999.44.x88", "a.88.7",
+            "+1000.88.7", "1000.88.7~", "99999999999999999999999.88.7",
+        ] {
+            assert_eq!(Ticket::read(name.into(), &text, v2), None, "{name}");
+        }
+        // the name of another waiter's ticket, or of one with another time
+        assert_eq!(Ticket::read("1001.88.7".into(), &text, v2), None);
+        assert_eq!(Ticket::read("1000.89.7".into(), &text, v2).is_some(), !v2);
+        assert_eq!(Ticket::read("999.44.3.x89".into(), &text, v2).is_some(), !v2);
     }
 }
 
@@ -117,18 +176,12 @@ fn what_names_no_waiter_is_no_ticket_and_process_0_is_one() {
     ] {
         assert!(whole.contains(from));
         fs::write(&file, whole.replace(from, to)).unwrap();
-        assert_eq!(QueueView::read(&d).tickets, [], "{to:?}");
+        assert_eq!(QueueView::read(&d, true).tickets, [], "{to:?}");
     }
     // a caller outside the waiter's PID namespace has the number 0: it waits like any other
     fs::write(&file, ticket_text("dev/a", "n", 0, "normal", 20, 1000, 5)).unwrap();
-    let v = QueueView::read(&d);
+    let v = QueueView::read(&d, true);
     assert_eq!((v.tickets[0].pid, v.others("server/g", 7, 1300)), (0, (1, 300)));
-    // names that the queue tool does not make
-    fs::remove_file(&file).unwrap();
-    for name in ["external", "1000.5.1.y5", "0", ".1000.5.1"] {
-        fs::write(d.join("queue").join(name), &whole).unwrap();
-    }
-    assert_eq!(QueueView::read(&d).tickets, []);
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -142,13 +195,20 @@ fn an_unwritten_ticket_takes_the_card_from_nobody_and_a_written_one_does() {
     // the view stays the one last read until the test says so, however slow the host is
     let look_again = || q.lock().view_at = None;
     let keep = || q.lock().view_at = Some(Instant::now() + Duration::from_secs(3600));
-    let long_note = format!("{LIKE_A_TICKET}{}", " and so on".repeat(1000));
     let (now, me) = (now_unix(), std::process::id());
+    // a note with the ticket's own time behind process 0: the first 4096 bytes end right behind that line
+    let long_note = |owner: &str| {
+        let own_time = format!("\npid=0\nlease=1\nlane=normal\nenqueued={now}\n");
+        let start = format!("{LIKE_A_TICKET} ");
+        let fill = 4096 - format!("owner={owner}\nnote={start}{own_time}").len();
+        format!("{start}{}{own_time}{}", "y".repeat(fill), "and so on ".repeat(500))
+    };
 
     // this server's own ticket, seen before it is written or cut inside its note; the grant then removes it, and the
     // view is still used
     let own = d.join(format!("queue/0.0.{now}.6.1"));
-    let own_text = ticket_text("server/test", &long_note, me, "priority", 10, now, 6);
+    let own_text = ticket_text("server/test", &long_note("server/test"), me, "priority", 10, now, 6);
+    assert!(own_text[..4096].ends_with(&format!("pid=0\nlease=1\nlane=normal\nenqueued={now}\n")));
     for seen in [0, 4096] {
         fs::write(&own, &own_text[..seen]).unwrap();
         look_again();
@@ -168,7 +228,7 @@ fn an_unwritten_ticket_takes_the_card_from_nobody_and_a_written_one_does() {
 
     // another's ticket, its caller outside the waiter's PID namespace: nobody before it is written, a waiter from the
     // next look on
-    let text = ticket_text("dev/a", &long_note, 0, "normal", 30, now, 5);
+    let text = ticket_text("dev/a", &long_note("dev/a"), 0, "normal", 30, now, 5);
     let mut file = fs::File::create(d.join(format!("queue/{now}.5.1"))).unwrap();
     for piece in [&text[..0], &text[..4096]] {
         file.write_all(piece.as_bytes()).unwrap();
@@ -239,7 +299,7 @@ fn the_estimate_uses_past_jobs_else_leases() {
         ticket_text("server/g", "n", 6, "normal", 10, 1200, 6),
     )
     .unwrap();
-    let v = QueueView::read(&d);
+    let v = QueueView::read(&d, true);
     let none = History::default();
     // no history: the holder's lease left (1800 - 300) + joe/b's lease 20 min + start 30
     let e = estimate(&v, &none, Some(1), 1300, Some(30.0)).unwrap();
@@ -279,7 +339,7 @@ fn the_estimate_uses_past_jobs_else_leases() {
     )
     .unwrap();
     assert_eq!(
-        estimate(&QueueView::read(&d), &h, Some(1), 1300, Some(30.0)),
+        estimate(&QueueView::read(&d, true), &h, Some(1), 1300, Some(30.0)),
         None
     );
     let _ = fs::remove_dir_all(&d);
