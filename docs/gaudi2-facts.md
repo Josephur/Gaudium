@@ -39,7 +39,7 @@ Rules:
 - **Fact:** Compiling a candidate TPC kernel offline with `tpc-clang -S` (~1 s) immediately exposes VLM register spills (`st_l_v`/`ld_l_v`), `nop` pipeline bubbles, `set_indx` coordinate-rebuild bursts, and `.text` size against the 64 KiB cap before queuing card time.
 - **What to do:** Run `tpc-clang -S` on every kernel edit and inspect spill counts, hot-loop bundles, and `.text` bytes before sending a try to a card.
 - **Numbers:** Eliminating 89 VLM spills in one streaming score draft shrank the hot loop 37% and raised the confirmed card gain from +0.58% to +2.60% (12–14 ms saved per 1,024-row tile).
-- **Source:** Live card session `rapid-261230032551-b55e05` and `tpc-clang` 1.24.2 disassembly (2026-12-30).
+- **Source:** HL-225 Rapid card measurements recorded in `#1378` (A) and `tpc-clang` 1.24.2 disassembly (C), 2026-12-30.
 
 ### [G2-004] `SW_L0CS` 256-byte cache-line streaming rule
 - **Category:** memory
@@ -49,7 +49,7 @@ Rules:
 - **Fact:** The `SW_L0CS` load switch (`0x1 << 5`, emitted as `ld_tnsr l0cs`) bypasses L0 retention. It helps read-once streaming loads touching distinct 256 B cache lines, but hurts sub-line multi-read unpacks (such as `UNPCK_4_TO_8` reading bytes `0..127` then `128..255` of the same 256 B line) by evicting the line before the second half hits.
 - **What to do:** Apply `SW_L0CS` only to true read-once streaming loads across distinct 256 B lines; never place `SW_L0CS` on packed sub-line loads whose second half is read later in the loop.
 - **Numbers:** Adding `SW_L0CS` to packed 4-to-8-bit dequant loads caused a -1.2% to -2.0% compute regression on card, immediately recovered on removal.
-- **Source:** Live card session `rapid-261230032551-b55e05` (A) and `tpc-clang -E` switch definition (B), 2026-12-30.
+- **Source:** HL-225 Rapid card measurements recorded in `#1378` (A) and `tpc-clang -E` switch definition in `tpc-intrinsics.h` (B), 2026-12-30.
 
 ### [G2-005] TPC VRF budget (40 vector registers) vs dual-half VLIW overlap
 - **Category:** tpc-isa
@@ -59,7 +59,7 @@ Rules:
 - **Fact:** Each TPC core exposes 40 VRF, 64 SRF, 32 IRF (`int5`), and 16 VPRF registers. Holding more than ~16–20 live vectors across a hot loop triggers `st_l_v`/`ld_l_v` VLM spill storms; conversely, cutting chunk width too aggressively sacrifices cross-half LD/VPU/ST VLIW overlap.
 - **What to do:** Keep live vector state within VRF headroom, but verify the chunk-size sweet spot in `-S` and on card rather than optimizing spill count in isolation.
 - **Numbers:** 40 VRF registers per TPC; dual-half 512-key chunking beat 256-key 0-spill chunking by ~1.6 ms/tile (522.2 ms vs 524.0 ms at 250K context) due to LD/VPU/ST overlap across halves.
-- **Source:** Vendor TPC documentation (B) and live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+- **Source:** Vendor Gaudi 2 TPC ISA documentation (B) and HL-225 Rapid card measurements recorded in `#1378` (A), 2026-12-30.
 
 ### [G2-006] TPC local memory caps (16 KiB SLM, 80 KiB / 16 KiB VLM) and 64 KiB `.text` limit
 - **Category:** tpc-isa
@@ -79,7 +79,7 @@ Rules:
 - **Fact:** VLM and SLM are separate address spaces with no direct VRF-to-SRF register move, and `bool64`-predicated `st_tnsr` sets `partialStore` in `.tpc_metadata` with a partial-store performance penalty.
 - **What to do:** Keep inner vector loops branchless using `v_*_cmp_*_b` (`bool64` predicate) with vector-predicated `_vb` ops (for example `v_i32_or_vb` / `v_i32_xor_vb`, not `_b`, for `bool64` predicates), and avoid `bool64`-predicated `st_tnsr` in hot loops.
 - **Numbers:** `TPCProgramHeader::partialStore` at `.tpc_metadata` bytes 42–43.
-- **Source:** Vendor `tpc-intrinsics.h` and `tpc_elf_api.hpp` (B); live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+- **Source:** Vendor `tpc-intrinsics.h` and `tpc_elf_api.hpp` (B); HL-225 Rapid card verification recorded in `#1378` (A), 2026-12-30.
 
 ### [G2-008] Hoist `int5` coordinates and use `s_*_ld_g_inc` for sequential global scalar scans
 - **Category:** compiler
@@ -89,15 +89,15 @@ Rules:
 - **Fact:** Rebuilding `(int5){...}` coordinate literals inside inner loops emits `set_indx` bursts (~30 instructions/iter). Repeated scalar global loads via `gen_addr` similarly waste SPU slots compared with incrementing pointer loads.
 - **What to do:** Hoist `int5` coordinate initialization outside the loop and step a single dimension per turn (`c[0] += 128`), and use `s_*_ld_g_inc` for sequential scalar global scans.
 - **Numbers:** ~30 `set_indx` ops/iter removed when hoisting `int5` coordinates out of inner loops.
-- **Source:** `tpc-clang` 1.24.2 disassembly and live card session `rapid-261230032551-b55e05` (C/A), 2026-12-30.
+- **Source:** Vendor `tpc-intrinsics.h` (B), `tpc-clang` 1.24.2 disassembly (C), and HL-225 card measurements recorded in `#1378` (A), 2026-12-30.
 
 ### [G2-009] `tpc-clang` scheduling: 4-bundle scalar latency, cross-space memory order, and `if`-conversion
 - **Category:** compiler
 - **State:** verified
 - **Evidence:** C
 - **Date:** 2026-12-27
-- **Fact:** `tpc-clang` schedules dependent scalar operations 4 VLIW bundles apart, preserves source order between stores and subsequent loads even across separate address spaces, converts pure `if` bodies into predicated straight-line code (all instructions execute) while keeping branches on counted loops, and can shift an unrelated basic block's cycle count by 5–40% after a small local edit.
-- **What to do:** Compute loop bounds early in the outer turn rather than right before the loop, write all loads of a turn before its stores, and check `-S` plus a benchmark after every edit while keeping prior variants.
+- **Fact:** In `tpc-clang` 1.24.2 (`-march=gaudi2 -O2`) disassemblies of inner loops, dependent scalar ops are spaced 4 VLIW bundles apart, the scheduler was observed not to hoist loads ahead of earlier stores even across distinct address spaces (limiting overlap rather than guaranteeing ordering), pure `if` bodies compile to predicated straight-line code (both sides execute) while counted loops retain branches, and small local edits can shift an unrelated basic block's cycle count by 5–40%.
+- **What to do:** Compute loop bounds early in the outer turn rather than right before the loop, write independent loads before stores in source order (do not rely on the compiler for either hoisting or cross-space ordering guarantees), and inspect `-S` plus benchmark after every edit while keeping prior variants.
 - **Numbers:** 4-bundle scalar latency; computing a loop bound immediately before an inner loop cost 22 bundles per turn; local edits observed shifting unrelated blocks 5–40% in `libtpcsim` 1.24.2.
 - **Source:** `tpc-clang` 1.24.2 disassembly and `libtpcsim` analysis of recurrence kernels (C/D), 2026-12-27.
 
@@ -129,17 +129,17 @@ Rules:
 - **Fact:** Guarding a rare boundary event inside a hot inner loop slows down every common iteration through extra scalar/predication overhead and lost VLIW packing.
 - **What to do:** Peel or handle rare boundary iterations outside the hot inner loop (while respecting the 64 KiB `.text` cap).
 - **Numbers:** Checking a 1-in-60 `is_last` condition inside a hot inner loop regressed the other 59 tiles (-0.39% overall compute).
-- **Source:** Live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+- **Source:** HL-225 Rapid card measurements recorded in `#1378` (A), 2026-12-30.
 
 ### [G2-013] Heterogeneous MME/TPC overlap law and runtime branch hotness
 - **Category:** scheduling
 - **State:** verified
 - **Evidence:** A
 - **Date:** 2026-12-30
-- **Fact:** Because MME and TPC run concurrently on Gaudi 2, shortening TPC work inside a DAG region where `mme >= tpc` yields 0 ms end-to-end gain. Likewise, specializing a branch without checking its real runtime hit rate wastes effort on cold paths.
-- **What to do:** Profile `mme`, `tpc`, `both`, and `idle` before editing kernels, target `tpc > mme` overhangs or `idle > 0`, and measure runtime branch frequencies on real inputs before writing fast paths.
+- **Fact:** Because MME and TPC execute concurrently on Gaudi 2, shortening a TPC op that is fully overlapped behind a longer concurrent MME window yields 0 ms end-to-end gain, whereas unoverlapped or data-dependent TPC ops on the critical path (for example, a dependent TPC epilogue after an MME op) still save wall time even when aggregate MME time exceeds aggregate TPC time. Likewise, specializing a branch without measuring its runtime hit rate wastes effort on cold paths.
+- **What to do:** Profile `mme`, `tpc`, `both`, and `idle` alongside DAG dependencies before editing kernels; optimize TPC work exposed on the critical path (`tpc` overhang, dependent epilogues, or `idle > 0`) rather than work hidden behind concurrent MME, and measure runtime branch frequencies on real inputs before adding fast paths.
 - **Numbers:** A positive-only threshold fast path fired on only 2/256 rows (0.8%, +0.58% gain); generalizing to all non-zero thresholds jumped the bit-exact gain to +2.28%–+2.60% (-12 to -14 ms per 1,024-row tile at 250K context).
-- **Source:** Live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+- **Source:** HL-225 Rapid card measurements recorded in `#1378` (A), 2026-12-30.
 
 ### [G2-014] DAG issue order must feed MME early and avoid DFS starvation
 - **Category:** scheduling
@@ -149,7 +149,7 @@ Rules:
 - **Fact:** In heterogeneous MME+TPC DAGs, high DFS `locality`, negative `fanout`, or vector-first priority finishes single narrow chains before launching parallel feeders, starving MME/TPC overlap.
 - **What to do:** Prioritize keeping MME saturated and unlocking parallel branches; verify priority weights and custom `.order` schedules against the engine's default schedule before assuming they win.
 - **Numbers:** On a 1,773-node decode DAG, listed order regressed -10.83%, DFS locality (`locality=256, fanout=-32`) regressed -7.38%, and vector-first regressed -5.58% relative to the MME-fed schedule.
-- **Source:** Live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+- **Source:** HL-225 Rapid card measurements recorded in `#1378` (A), 2026-12-30.
 
 ### [G2-015] Prompt block size must preserve decode token order and math
 - **Category:** correctness

@@ -1,10 +1,10 @@
 """Living Gaudi 2 hardware facts reader and concurrent-safe appender (#1378)."""
 from datetime import date as _date
 import fcntl
-import hashlib
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 CATEGORIES = ("hardware", "tpc-isa", "compiler", "memory", "scheduling", "correctness")
@@ -22,8 +22,8 @@ def default_path(repo_root):
 
 
 def _lock_path(target):
-    digest = hashlib.sha256(str(Path(target).resolve()).encode("utf-8")).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"gaudium-rapid-facts-{digest}.lock"
+    resolved = Path(target).resolve()
+    return resolved.parent / f".{resolved.name}.lock"
 
 
 def _clean_single_line(name, value):
@@ -139,8 +139,10 @@ def append_entry(path, title, fact, guidance, numbers, evidence, source, state,
         if existing.endswith("---\n"):
             sep = "\n"
         updated = existing + sep + block
+        mode = stat.S_IMODE(target.stat().st_mode) if target.is_file() else 0o644
         fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
         try:
+            os.fchmod(fd, mode)
             with os.fdopen(fd, "w", encoding="utf-8") as tmp:
                 tmp.write(updated)
             os.replace(tmp_name, target)

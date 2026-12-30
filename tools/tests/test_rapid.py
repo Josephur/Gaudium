@@ -1708,6 +1708,7 @@ sys.stdin.readline()
         self.assertIn(entries[-1]["id"], banner)
 
         # CLI add validates rules (rejecting verified + evidence D) and appends safely.
+        import stat
         scratch = self.temp / "facts.md"
         err = run("facts", "add", "--path", scratch, "--title", "Guess", "--fact", "Maybe",
                   "--guidance", "Wait", "--numbers", "none", "--evidence", "D", "--source", "guess",
@@ -1717,12 +1718,39 @@ sys.stdin.readline()
                   "--guidance", "Verify first", "--numbers", "none", "--evidence", "D", "--source", "issue",
                   "--state", "suspected", "--category", "tpc-isa", "--date", "2026-12-30")
         self.assertIn("[G2-001]", sus)
+        self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o644)
+        scratch.chmod(0o640)
         suspected = json.loads(run("facts", "--path", scratch, "--state", "suspected", "--json"))
         self.assertEqual([e["id"] for e in suspected], ["G2-001"])
         added = run("facts", "add", "--path", scratch, "--title", "Measured rule", "--fact", "Real fact",
                     "--guidance", "Do X", "--numbers", "+3.2%", "--evidence", "A", "--source", "run-1",
                     "--state", "verified", "--category", "scheduling", "--date", "2026-12-30")
         self.assertIn("[G2-002]", added)
+        self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o640)
+        scratch.chmod(0o644)
+
+        # Concurrent writes from separate processes with distinct TMPDIR values serialize via destination-scoped lock.
+        cross = self.temp / "cross-tmpdir-facts.md"
+        cross.write_text("# Gaudi 2 (HL-225) Living Hardware Facts\n\n---\n", encoding="utf-8")
+        cross.chmod(0o644)
+        procs = []
+        for idx in range(4):
+            td = self.temp / f"tmp-{idx}"
+            td.mkdir()
+            env = {**os.environ, "TMPDIR": str(td)}
+            procs.append(subprocess.Popen(
+                [sys.executable, str(TOOLS / "rapid"), "facts", "add", "--path", str(cross),
+                 "--title", f"Cross proc {idx}", "--fact", f"Fact {idx}", "--guidance", f"Rule {idx}",
+                 "--numbers", f"{idx} ms", "--evidence", "A", "--source", f"issue #{idx + 1}",
+                 "--state", "verified", "--category", "hardware", "--date", "2026-12-30"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            ))
+        outs = [p.communicate() for p in procs]
+        for idx, (p, (out, err_out)) in enumerate(zip(procs, outs)):
+            self.assertEqual(p.returncode, 0, f"proc {idx} failed: {err_out}")
+        cross_entries = facts.load_entries(cross)
+        self.assertEqual([e["num"] for e in cross_entries], [1, 2, 3, 4])
+        self.assertEqual(stat.S_IMODE(cross.stat().st_mode), 0o644)
 
         # Concurrent writes from 8 threads never corrupt or duplicate IDs.
         def write_one(i):
