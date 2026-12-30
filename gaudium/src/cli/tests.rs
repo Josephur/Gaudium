@@ -2180,7 +2180,7 @@ fn direct_decode_capture_is_a_front_option_without_nic_requirements() {
     assert_eq!(args, ["gaudium", "--generate"]);
     assert!(front.captures() && front.captures_decode() && front.standalone() && front.routed());
     assert!(!front.taps() && !front.load_only());
-    for engine in [DirectEngine::Qwen3, DirectEngine::Gemma4, DirectEngine::NemoChonk] {
+    for engine in [DirectEngine::Qwen3, DirectEngine::Gemma4, DirectEngine::MuseGlimmer, DirectEngine::Inkling2, DirectEngine::Qwen4, DirectEngine::NemoChonk] {
         super::direct::check_controls(engine, &front, false, false);
     }
 

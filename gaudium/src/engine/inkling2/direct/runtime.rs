@@ -120,6 +120,8 @@ pub(crate) struct Model {
     pub eos: Vec<i32>,
     /// What the step taps read, where a display was asked for ([`super::taps`]).
     pub taps: Option<DirectPlan>,
+    /// Step rows retained for a requested capture.
+    pub(super) capture: Option<crate::engine::insight::direct::decode_capture::Plan>,
     /// How the programs of the decode steps are launched: one row, a drafter's block and the rows that
     /// check it, and the steps lanes share.
     pub step_order: StepOrder,
@@ -176,6 +178,10 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
         files.drafters.push(draft::file(&o.model_dir)?);
     }
     let (taps, mut readers) = taps::plan(&d, o.max_ctx, o.lanes, o.probes.as_deref(), o.nic)?;
+    let capture = taps::capture_plan(&d, o.lanes)?;
+    if let Some(capture) = &capture {
+        readers.capture.extend(capture.units());
+    }
     readers.every = o.dump;
     let vision = match &o.images {
         Some(i) if i.dims.out != d.hid => return Err(format!("Inkling 2 Direct: the vision tower makes rows of {} values, the model reads {}", i.dims.out, d.hid)),
@@ -193,13 +199,13 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
             (false, true) => StepFormat::Fp8Experts,
             _ => StepFormat::Other,
         },
-        plain: taps.is_none() && o.steer.is_none() && !o.dump,
+        plain: taps.is_none() && capture.is_none() && o.steer.is_none() && !o.dump,
         // (this engine opens one card)
         cards: 1,
         lanes: o.lanes,
         positions: plan.max_ctx,
     })?;
-    Ok(Model { spec, d, plan, drafter, eos, taps, step_order, step_default, files: Some(files) })
+    Ok(Model { spec, d, plan, drafter, eos, taps, capture, step_order, step_default, files: Some(files) })
 }
 
 /// What [`weights`] went through.
@@ -2011,6 +2017,15 @@ impl Engine {
     pub(super) fn read_step(&mut self, pos: usize, rows: usize) -> Result<()> {
         let session = self.session.as_mut().expect("an open engine has a session");
         self.readers.step(session, pos, self.width, rows).map_err(|e| format!("step taps: {e}"))
+    }
+
+    pub(super) fn bind_capture(&mut self) -> Result<Option<crate::engine::insight::direct::decode_capture::Capture>> {
+        self.model.capture.take().map(|plan| taps::bind_capture(plan, &self.model, &self.bufs, self.hbm).map_err(Into::into)).transpose()
+    }
+
+    pub(super) fn capture_step(&mut self, capture: &mut crate::engine::insight::direct::decode_capture::Capture, pos: usize, input: &[i32], output: &[i32]) -> Result<()> {
+        let step = crate::engine::insight::direct::Step { lane: 0, pos, width: self.width, committed: input.len(), odd: false };
+        capture.step(self.session(), step, input, output, &[]).map_err(Into::into)
     }
 
     /// What the lane loop says of the lanes, for their readers. `of`: where the last step left its rows.
