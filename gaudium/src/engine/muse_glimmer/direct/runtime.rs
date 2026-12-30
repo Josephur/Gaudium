@@ -24,7 +24,7 @@ use crate::engine::direct_list::merge_pair as mg_merge_pair;
 use super::rapid::merge_pair as mg_merge_pair;
 use crate::engine::direct_pages::{
     grid::PageGrid,
-    row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
+    row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowRun, RowUnit},
 };
 use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_prefix::{each, preparation_context, short_of_pages};
@@ -1573,6 +1573,12 @@ impl<'a> StepViews<'a> {
 }
 
 impl DecodeView {
+    /// The query rows of each KV head.
+    fn head_queries(&self) -> Result<[Span; N_KV_HEADS as usize]> {
+        let bytes = u64::from(self.q_rows) * u64::from(HEAD_DIM) * 2;
+        Ok([self.q_grouped.subspan(0, bytes)?, self.q_grouped.subspan(bytes, bytes)?])
+    }
+
     fn new(block: bool, slots: Slots, layout: &ModelLayout) -> Self {
         if block {
             let sc = &layout.block;
@@ -2010,28 +2016,25 @@ fn append_decode_swa_nodes(
     idx_in_group: usize,
 ) -> Result<()> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
     let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
     for (v, layout) in &views.lanes {
         let (ls, pg) = (&layout.layers[layer], &layout.pages);
-        for head in 0..N_KV_HEADS as usize {
-            pipe.unit(b, nodes, &RowUnit {
-                queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                keys: ls.k_swa_head(head)?,
-                key_rows: SWA_RING,
-                values_pair: ls.v_cache,
-                partial: pg.decode_swa_part_unit(idx_in_group, v.q_rows, head)?,
-                stats: pg.decode_swa_stats_unit(idx_in_group, v.q_rows, head)?,
-                mask: RowMask::Ring {
-                    cursor: v.cursor,
-                    block_t: v.t,
-                    t0: 0,
-                    window: SLIDING_WINDOW,
-                    ring: SWA_RING,
-                },
-                block: v.table,
-            }, None, None)?;
-        }
+        pipe.run(b, nodes, &RowRun {
+            queries: &v.head_queries()?,
+            keys: &[ls.k_swa_head(0)?, ls.k_swa_head(1)?],
+            values: &[ls.v_cache],
+            key_rows: SWA_RING,
+            partial: pg.decode_swa_part_view(idx_in_group, v.q_rows)?,
+            stats: pg.decode_swa_stats_view(idx_in_group, v.q_rows)?,
+            mask: RowMask::Ring {
+                cursor: v.cursor,
+                block_t: v.t,
+                t0: 0,
+                window: SLIDING_WINDOW,
+                ring: SWA_RING,
+            },
+            block: v.table,
+        }, |_| Ok(()))?;
     }
     pipe.finish(nodes);
     Ok(())
@@ -2212,37 +2215,28 @@ fn decode_chunk_nodes(
     first: bool,
 ) -> Result<Vec<Node>> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
     let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
     let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
-    for page in 0..pages {
-        for (v, layout) in &views.lanes {
-            let pg = &layout.pages;
-            let (cursor, values_pair) = match src {
-                Some((l, c)) => (pg.group_cursor(c)?, layout.layers[l].v_page(c, page)?),
-                None => (pg.stage_cursor_scalar()?, pg.stage_v_page(page)?),
-            };
-            for head in 0..N_KV_HEADS as usize {
-                pipe.unit(b, &mut nodes, &RowUnit {
-                    queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                    keys: match src {
-                        Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
-                        None => pg.stage_k_page(head, page)?,
-                    },
-                    key_rows: PF_PAGE,
-                    values_pair,
-                    partial: pg.decode_part_unit(0, v.q_rows, page, head)?,
-                    stats: pg.decode_stats_unit(0, v.q_rows, page, head)?,
-                    mask: RowMask::Causal {
-                        cursor,
-                        block_t: v.t,
-                        coff: 0,
-                        pbase: page as u32 * PF_PAGE,
-                    },
-                    block: v.table,
-                }, None, None)?;
+    for (v, layout) in &views.lanes {
+        let pg = &layout.pages;
+        let units = (0..pages).flat_map(|page| [(page, 0), (page, 1)]);
+        let (cursor, keys, values) = match src {
+            Some((l, c)) => {
+                let ls = &layout.layers[l];
+                (pg.group_cursor(c)?, units.map(|(p, h)| ls.k_page(c, h, p)).collect::<Result<Vec<_>>>()?, (0..pages).map(|p| ls.v_page(c, p)).collect::<Result<Vec<_>>>()?)
             }
-        }
+            None => (pg.stage_cursor_scalar()?, units.map(|(p, h)| pg.stage_k_page(h, p)).collect::<Result<_>>()?, (0..pages).map(|p| pg.stage_v_page(p)).collect::<Result<_>>()?),
+        };
+        pipe.run(b, &mut nodes, &RowRun {
+            queries: &v.head_queries()?,
+            keys: &keys,
+            values: &values,
+            key_rows: PF_PAGE,
+            partial: pg.decode_part_view(0, v.q_rows, pages)?,
+            stats: pg.decode_stats_view(0, v.q_rows, pages)?,
+            mask: RowMask::Causal { cursor, block_t: v.t, coff: 0, pbase: 0 },
+            block: v.table,
+        }, |_| Ok(()))?;
     }
     pipe.finish(&mut nodes);
     for (v, layout) in &views.lanes {
@@ -2398,7 +2392,7 @@ fn prepare_decode_quad_dag(
         ao_acc,
         st_acc,
     ];
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let queries = v.head_queries()?;
     let what = format!("decode_quad(t={},l={},c0={})", v.t, layer, c0);
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
         let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
@@ -2427,32 +2421,23 @@ fn prepare_decode_quad_dag(
         };
         for i in 0..DECODE_QUAD_CHUNKS {
             let chunk = c0 + i;
-            let cur_span = pg.group_cursor(chunk)?;
-            for page in 0..PF_PAGES {
-                let v_page = ls.v_page(chunk, page)?;
-                for head in 0..N_KV_HEADS as usize {
-                    pipe.unit(b, &mut nodes, &RowUnit {
-                        queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                        keys: ls.k_page(chunk, head, page)?,
-                        key_rows: PF_PAGE,
-                        values_pair: v_page,
-                        partial: pg.decode_part_unit(i, v.q_rows, page, head)?,
-                        stats: pg.decode_stats_unit(i, v.q_rows, page, head)?,
-                        mask: RowMask::Causal {
-                            cursor: cur_span,
-                            block_t: v.t,
-                            coff: 0,
-                            pbase: page as u32 * PF_PAGE,
-                        },
-                        block: v.table,
-                    }, None, None)?;
-                    // Chunk `i`'s first unit releases chunk `i - 1`'s final P V without an MME
-                    // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
-                    if i > 0 && page == 0 && head == 0 {
-                        emit_combine(&mut nodes, &mut prev_combine, i - 1)?;
-                    }
-                }
-            }
+            let keys = (0..PF_PAGES).flat_map(|p| [(p, 0), (p, 1)]).map(|(p, h)| ls.k_page(chunk, h, p)).collect::<Result<Vec<_>>>()?;
+            let values = (0..PF_PAGES).map(|p| ls.v_page(chunk, p)).collect::<Result<Vec<_>>>()?;
+            pipe.run(b, &mut nodes, &RowRun {
+                queries: &queries,
+                keys: &keys,
+                values: &values,
+                key_rows: PF_PAGE,
+                partial: pg.decode_part_view(i, v.q_rows, PF_PAGES)?,
+                stats: pg.decode_stats_view(i, v.q_rows, PF_PAGES)?,
+                mask: RowMask::Causal { cursor: pg.group_cursor(chunk)?, block_t: v.t, coff: 0, pbase: 0 },
+                block: v.table,
+            }, |nodes| {
+                // Chunk `i`'s first launch releases chunk `i - 1`'s last products without an MME
+                // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
+                if i > 0 { emit_combine(nodes, &mut prev_combine, i - 1)?; }
+                Ok(())
+            })?;
         }
         pipe.finish(&mut nodes);
         emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;

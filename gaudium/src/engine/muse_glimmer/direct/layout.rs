@@ -518,24 +518,10 @@ impl PagesScratch {
         Ok(self.stage_v.subspan(page as u64 * page_bytes, page_bytes)?)
     }
 
-    /// Decode PV256 partial `[256, rows]` F32 for `(slot, page, head)`.
-    pub(super) fn decode_part_unit(&self, slot: usize, rows: u32, page: usize, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 256 * 4;
-        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
-        Ok(self.decode_ao_part[slot].subspan(idx * unit_bytes, unit_bytes)?)
-    }
-
     /// Decode PV256 partials `[256, rows, pages * 2]` F32 for `combine_vp_acc`.
     pub(super) fn decode_part_view(&self, slot: usize, rows: u32, pages: usize) -> Result<Span> {
         let bytes = pages as u64 * u64::from(N_KV_HEADS) * u64::from(rows) * 256 * 4;
         Ok(self.decode_ao_part[slot].subspan(0, bytes)?)
-    }
-
-    /// Decode softmax stats `[64, 2, rows]` F32 for `(slot, page, head)`.
-    pub(super) fn decode_stats_unit(&self, slot: usize, rows: u32, page: usize, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 128 * 4;
-        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
-        Ok(self.decode_stats[slot].subspan(idx * unit_bytes, unit_bytes)?)
     }
 
     /// Decode softmax stats `[64, 2, rows, pages * 2]` F32 for `combine_vp_acc`.
@@ -544,21 +530,9 @@ impl PagesScratch {
         Ok(self.decode_stats[slot].subspan(0, bytes)?)
     }
 
-    /// Decode SWA PV256 partial `[256, rows]` F32 for fused layer `idx`, KV head `head`.
-    pub(super) fn decode_swa_part_unit(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 256 * 4;
-        Ok(self.decode_swa_part[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
-    }
-
     /// Decode SWA PV256 partials `[256, rows, 2]` F32 for fused layer `idx`.
     pub(super) fn decode_swa_part_view(&self, idx: usize, rows: u32) -> Result<Span> {
         Ok(self.decode_swa_part[idx].subspan(0, u64::from(N_KV_HEADS) * u64::from(rows) * 256 * 4)?)
-    }
-
-    /// Decode SWA softmax stats `[64, 2, rows]` F32 for fused layer `idx`, KV head `head`.
-    pub(super) fn decode_swa_stats_unit(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 128 * 4;
-        Ok(self.decode_swa_stats[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
     }
 
     /// Decode SWA softmax stats `[64, 2, rows, 2]` F32 for fused layer `idx`.
@@ -1907,10 +1881,9 @@ mod tests {
                 assert_eq!(p_all.address() % 128, 0);
                 assert_eq!(s_all.address() % 128, 0);
                 assert!(!p_all.overlaps(s_all));
-                let last_p = pg.decode_part_unit(slot, rows, PF_PAGES - 1, N_KV_HEADS as usize - 1).unwrap();
-                assert_eq!(last_p.address() + last_p.bytes(), p_all.address() + p_all.bytes());
-                let last_s = pg.decode_stats_unit(slot, rows, PF_PAGES - 1, N_KV_HEADS as usize - 1).unwrap();
-                assert_eq!(last_s.address() + last_s.bytes(), s_all.address() + s_all.bytes());
+                // (every page and head of a chunk: 256 value columns and a pair of 64-lane statistics for each row, F32)
+                let units = PF_PAGES as u64 * u64::from(N_KV_HEADS) * u64::from(rows);
+                assert_eq!((p_all.bytes(), s_all.bytes()), (units * 256 * 4, units * 128 * 4));
             }
             assert!(!pg.decode_ao_part[0].overlaps(pg.decode_ao_part[1]));
             assert!(!pg.decode_stats[0].overlaps(pg.decode_stats[1]));

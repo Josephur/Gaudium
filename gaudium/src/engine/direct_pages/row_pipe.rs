@@ -635,6 +635,17 @@ pub(crate) enum RowMask {
     },
 }
 
+impl RowMask {
+    /// The mask of the page `keys` positions further on. A ring is one page.
+    fn pages_on(self, keys: u32) -> Result<Self, Error> {
+        match self {
+            Self::Causal { cursor, block_t, coff, pbase } => Ok(Self::Causal { cursor, block_t, coff, pbase: pbase + keys }),
+            Self::Ring { .. } if keys == 0 => Ok(self),
+            Self::Ring { .. } => Err("a ring is one page".into()),
+        }
+    }
+}
+
 /// Operands of one queries-as-rows unit (`Q [rows, 128]`, `K [keys, 128]`, `V [keys, 256]`). The values
 /// are BF16 in token order, or FP8 in the order [`RowPageKernels::with_fp8_values`] names.
 #[derive(Clone, Copy, Debug)]
@@ -652,6 +663,35 @@ pub(crate) struct RowUnit {
     pub(crate) block: Option<Span>,
 }
 
+/// A run of positions as whole pages: the units of every page and K/V head, page after page, each page's heads side by side.
+/// `partial` and `stats` hold them in that order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowRun<'u> {
+    /// Of each head.
+    pub(crate) queries: &'u [Span],
+    /// Of each page and head.
+    pub(crate) keys: &'u [Span],
+    /// Of each page, the columns of its heads side by side.
+    pub(crate) values: &'u [Span],
+    pub(crate) key_rows: u32,
+    pub(crate) partial: Span,
+    pub(crate) stats: Span,
+    /// Of the first page; the others follow it.
+    pub(crate) mask: RowMask,
+    /// [`RowUnit::block`].
+    pub(crate) block: Option<Span>,
+}
+
+/// Value columns a product computes: those of two K/V heads.
+const PAIR: usize = 2;
+
+/// How many pages of `heads` units one softmax launch takes when a slot holds `room` units, or 0 where each unit goes alone.
+/// The products of the values join the rows of a page's heads, so both need all of them.
+// TODO(proof #1217): the units of a launch fit into a slot, and a launch never splits a page's heads.
+fn joined_pages(room: u64, heads: usize, pages: usize) -> usize {
+    if heads != PAIR || room < heads as u64 { 0 } else { ((room / heads as u64) as usize).min(pages) }
+}
+
 /// Queries-as-rows pipeline over `N` score slots and `N` probability slots, taken in turns.
 ///
 /// Issue order: `Q K^T[i] -> P V[i - N + 1] -> softmax[i]`. The matrix engine works through its
@@ -665,9 +705,9 @@ pub(crate) struct RowPipeline<'a, 'k, const N: usize = 2> {
     score_slots: [Span; N],
     prob_slots: [Span; N],
     last_sm: [Option<usize>; N],
-    last_pv: [Option<usize>; N],
+    last_pv: [Vec<usize>; N],
     next: usize,
-    held: std::collections::VecDeque<(Operation, usize, usize)>,
+    held: std::collections::VecDeque<(Vec<Operation>, usize, usize)>,
     fp8: bool,
 }
 
@@ -697,7 +737,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
             score_slots,
             prob_slots,
             last_sm: [None; N],
-            last_pv: [None; N],
+            last_pv: [const { Vec::new() }; N],
             next: 0,
             held: Default::default(),
             fp8: kernels.fp8,
@@ -705,14 +745,13 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
     }
 
     fn release(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
-        let (pv, sm_id, slot) = self.held.pop_front()?;
-        let id = nodes.len();
-        self.last_pv[slot] = Some(id);
-        nodes.push(Node {
-            op: pv,
-            after: vec![sm_id],
-        });
-        Some(id)
+        let (products, sm_id, slot) = self.held.pop_front()?;
+        self.last_pv[slot].clear();
+        for op in products {
+            self.last_pv[slot].push(nodes.len());
+            nodes.push(Node { op, after: vec![sm_id] });
+        }
+        self.last_pv[slot].last().copied()
     }
 
     /// Issue any pending `P V` without consuming the pipeline (e.g. before a chunk combine).
@@ -741,41 +780,112 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
         extra_sm_after: Option<usize>,
         extra_pv_after: Option<usize>,
     ) -> Result<usize, Error> {
+        let run = RowRun {
+            queries: &[u.queries],
+            keys: &[u.keys],
+            values: &[u.values_pair],
+            key_rows: u.key_rows,
+            partial: u.partial,
+            stats: u.stats,
+            mask: u.mask,
+            block: u.block,
+        };
+        let id = self.launch(b, nodes, &run)?;
+        // (the softmax precedes the `P V`, so waiting there gates both)
+        for ex in [extra_sm_after, extra_pv_after].into_iter().flatten() {
+            if !nodes[id].after.contains(&ex) {
+                nodes[id].after.push(ex);
+            }
+        }
+        Ok(id)
+    }
+
+    /// Append the units of a run, as many pages to a softmax launch as a slot holds, and one `P V` for the rows of all heads of
+    /// a page. Steps of few rows then start a few full operations instead of many tiny ones. The sums stay those of single
+    /// units: a page of a head is one row of scores, one maximum and one product row whatever is launched beside it.
+    /// `started` is called once, behind the first launch, which has released the last `P V` of what came before.
+    pub(crate) fn run(
+        &mut self,
+        b: &DagBinder<'_>,
+        nodes: &mut Vec<Node>,
+        r: &RowRun<'_>,
+        mut started: impl FnMut(&mut Vec<Node>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        let (heads, pages) = (r.queries.len(), r.values.len());
+        if heads == 0 || pages == 0 || r.keys.len() != heads * pages {
+            return Err(format!("a run of {pages} pages and {heads} heads has {} key pages", r.keys.len()).into());
+        }
+        let unit = matrix_bytes(self.rows, r.key_rows, 2);
+        let slot = self.score_slots.iter().chain(&self.prob_slots).map(|s| s.bytes()).min().unwrap_or(0);
+        let joined = joined_pages(slot / unit, heads, pages);
+        let (part, stat) = (matrix_bytes(self.rows, 256, 4), matrix_bytes(self.rows, 128, 4));
+        // (first unit, heads and pages of each launch)
+        let launches: Vec<(usize, usize, usize)> = if joined == 0 {
+            (0..heads * pages).map(|u| (u, 1, 1)).collect()
+        } else {
+            (0..pages).step_by(joined).map(|p| (p * heads, heads, joined.min(pages - p))).collect()
+        };
+        for (i, (first, h, n)) in launches.into_iter().enumerate() {
+            let (page, head, units) = (first / heads, first % heads, h * n);
+            let one = RowRun {
+                queries: &r.queries[head..head + h],
+                keys: &r.keys[first..first + units],
+                values: &r.values[page..page + n],
+                partial: r.partial.subspan(first as u64 * part, units as u64 * part)?,
+                stats: r.stats.subspan(first as u64 * stat, units as u64 * stat)?,
+                mask: r.mask.pages_on(page as u32 * r.key_rows)?,
+                ..*r
+            };
+            self.launch(b, nodes, &one)?;
+            if i == 0 {
+                started(nodes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The operations of units that share one softmax launch: a `Q K^T` each, the launch, and a `P V` for each page.
+    fn launch(&mut self, b: &DagBinder<'_>, nodes: &mut Vec<Node>, u: &RowRun<'_>) -> Result<usize, Error> {
         let slot = self.next;
         self.next = (slot + 1) % N;
-        let sc_bytes = matrix_bytes(self.rows, u.key_rows, 2);
-        let sc = self.score_slots[slot].subspan(0, sc_bytes)?;
+        let (heads, pages) = (u.queries.len() as u32, u.values.len() as u32);
+        let units = heads * pages;
+        let one_sc = matrix_bytes(self.rows, u.key_rows, 2);
         let el: u64 = if self.fp8 { 1 } else { 2 };
-        let pr = self.prob_slots[slot].subspan(0, matrix_bytes(self.rows, u.key_rows, el))?;
-        let q = u.queries.subspan(0, matrix_bytes(self.rows, self.dim, 2))?;
-        let k = u.keys.subspan(0, matrix_bytes(u.key_rows, self.dim, 2))?;
-        let v = u.values_pair.subspan(0, matrix_bytes(u.key_rows, 256, el))?;
-        let part_out = u.partial.subspan(0, matrix_bytes(self.rows, 256, 4))?;
-        let stats_out = u.stats.subspan(0, 64 * 2 * u64::from(self.rows) * 4)?;
+        let one_pr = matrix_bytes(self.rows, u.key_rows, el);
+        let sc = self.score_slots[slot].subspan(0, u64::from(units) * one_sc)?;
+        let pr = self.prob_slots[slot].subspan(0, u64::from(units) * one_pr)?;
+        let stats_out = u.stats.subspan(0, u64::from(units) * 64 * 2 * u64::from(self.rows) * 4)?;
 
-        // 1) S = Q K^T -> score_slots[slot]
-        let qk = Gemm::bf16_nk(
-            self.rows,
-            self.dim,
-            u.key_rows,
-            bf(q, self.dim),
-            bf(k, self.dim),
-            bf(sc, u.key_rows),
-        )
-        .map_err(|e| format!("row QKt {}x{}x{}: {e}", self.rows, self.dim, u.key_rows))?;
-        let qk = match self.rows {
-            1024..=8192 => qk.with_row_block(512).unwrap_or(qk),
-            256 | 512 => qk.with_row_block(256).unwrap_or(qk),
-            128 => qk.with_row_block(128).unwrap_or(qk),
-            _ => qk,
-        };
-        let qk_id = nodes.len();
-        nodes.push(Node {
-            op: Operation::Gemm(qk),
-            after: self.last_sm[slot].into_iter().collect(),
-        });
+        // 1) S = Q K^T -> score_slots[slot], unit after unit
+        let mut sm_after = Vec::with_capacity(units as usize + 2);
+        for (i, &keys) in u.keys.iter().enumerate() {
+            let q = u.queries[i % heads as usize].subspan(0, matrix_bytes(self.rows, self.dim, 2))?;
+            let k = keys.subspan(0, matrix_bytes(u.key_rows, self.dim, 2))?;
+            let to = sc.subspan(i as u64 * one_sc, one_sc)?;
+            let qk = Gemm::bf16_nk(
+                self.rows,
+                self.dim,
+                u.key_rows,
+                bf(q, self.dim),
+                bf(k, self.dim),
+                bf(to, u.key_rows),
+            )
+            .map_err(|e| format!("row QKt {}x{}x{}: {e}", self.rows, self.dim, u.key_rows))?;
+            let qk = match self.rows {
+                1024..=8192 => qk.with_row_block(512).unwrap_or(qk),
+                256 | 512 => qk.with_row_block(256).unwrap_or(qk),
+                128 => qk.with_row_block(128).unwrap_or(qk),
+                _ => qk,
+            };
+            sm_after.push(nodes.len());
+            nodes.push(Node {
+                op: Operation::Gemm(qk),
+                after: self.last_sm[slot].into_iter().collect(),
+            });
+        }
 
-        // 2) Overlap an earlier unit's P V on MME while TPC runs softmax
+        // 2) Overlap an earlier launch's P V on MME while TPC runs softmax
         if self.held.len() + 1 == N {
             self.release(nodes);
         }
@@ -790,7 +900,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
                     (true, true) => RowKernel::SoftmaxTreeF8,
                 },
                 cursor,
-                [block_t, 1, coff, pbase],
+                [block_t, pages, coff, pbase],
             ),
             RowMask::Ring { cursor, block_t, t0, window, ring } => (
                 match (self.fp8, u.block.is_some()) {
@@ -803,52 +913,46 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
                 [block_t, t0, window, ring],
             ),
         };
-        let (scores, sums) = ([u.key_rows, self.rows, 1], [64, 2, self.rows, 1]);
+        let (scores, sums) = ([u.key_rows, self.rows, units], [64, 2, self.rows, units]);
         let mut views: Vec<(Span, &[u32])> = vec![(sc, &scores), (cursor, &[1])];
         views.extend(u.block.map(|table| (table, &[BLOCK_TABLE][..])));
         views.extend([(pr, &scores[..]), (stats_out, &sums[..])]);
-        let sm_op = Operation::Tpc(self.kernels.launch(b, kernel, &views, &scalars, space([self.rows, 1], softmax_box(self.rows, 1)))?);
+        let sm_op = Operation::Tpc(self.kernels.launch(b, kernel, &views, &scalars, space([self.rows, units], softmax_box(self.rows, units)))?);
         let sm_id = nodes.len();
         self.last_sm[slot] = Some(sm_id);
-        let mut sm_after = vec![qk_id];
-        if let Some(prev_pv) = self.last_pv[slot] {
-            sm_after.push(prev_pv);
-        }
-        if let Some(ex) = extra_sm_after {
-            sm_after.push(ex);
-        }
+        sm_after.extend_from_slice(&self.last_pv[slot]);
         nodes.push(Node {
             op: sm_op,
             after: sm_after,
         });
 
-        // 4) Hold P V: prob_slots[slot] @ V_pair[keys, 256] -> partial[rows, 256] F32
-        let out = Fp32Matrix::new(part_out.address(), part_out.bytes(), 256);
-        let pv = if self.fp8 {
-            Fp32Gemm::fp8_143(self.rows, u.key_rows, 256, BLayout::Kn, fp8(pr, u.key_rows), fp8(v, 256), out)
-        } else {
-            Fp32Gemm::new(self.rows, u.key_rows, 256, BLayout::Kn, bf(pr, u.key_rows), bf(v, 256), out)
-        }
-        .map_err(|e| format!("row PV256 {}x{}x256: {e}", self.rows, u.key_rows))?;
-        let pv = if self.fp8 && self.rows >= 1024 {
-            // (a page of FP8 values stays in the matrix engine's input buffers over all rows)
-            pv.with_split_loop(true).ok_or("FP8 value rows")?
-        } else if self.rows >= 1024 {
-            pv.with_split_loop(false).or_else(|| pv.with_split_rows()).unwrap_or(pv)
-        } else if self.rows >= 256 {
-            pv.with_split_rows().unwrap_or(pv)
-        } else {
-            pv
-        };
-        // If `extra_pv_after` is set (reusing partial buffer across chunks), attach it via a
-        // wait on `sm_id` or wait directly when released; simplest is encoding it on `sm_id`
-        // since `sm_id` precedes `pv` and is cheap to gate.
-        if let Some(ex) = extra_pv_after {
-            if !nodes[sm_id].after.contains(&ex) {
-                nodes[sm_id].after.push(ex);
+        // 4) Hold P V: prob_slots[slot] @ V_pair[keys, 256] -> partial[rows of the page's heads, 256] F32
+        let rows = self.rows * heads;
+        let (page_pr, page_part) = (u64::from(heads) * one_pr, matrix_bytes(rows, 256, 4));
+        let mut held = Vec::with_capacity(pages as usize);
+        for (page, values) in u.values.iter().enumerate() {
+            let pr = pr.subspan(page as u64 * page_pr, page_pr)?;
+            let v = values.subspan(0, matrix_bytes(u.key_rows, 256, el))?;
+            let part_out = u.partial.subspan(page as u64 * page_part, page_part)?;
+            let out = Fp32Matrix::new(part_out.address(), part_out.bytes(), 256);
+            let pv = if self.fp8 {
+                Fp32Gemm::fp8_143(rows, u.key_rows, 256, BLayout::Kn, fp8(pr, u.key_rows), fp8(v, 256), out)
+            } else {
+                Fp32Gemm::new(rows, u.key_rows, 256, BLayout::Kn, bf(pr, u.key_rows), bf(v, 256), out)
             }
+            .map_err(|e| format!("row PV256 {rows}x{}x256: {e}", u.key_rows))?;
+            held.push(Operation::Fp32(if self.fp8 && rows >= 1024 {
+                // (a page of FP8 values stays in the matrix engine's input buffers over all rows)
+                pv.with_split_loop(true).ok_or("FP8 value rows")?
+            } else if rows >= 1024 {
+                pv.with_split_loop(false).or_else(|| pv.with_split_rows()).unwrap_or(pv)
+            } else if rows >= 256 {
+                pv.with_split_rows().unwrap_or(pv)
+            } else {
+                pv
+            }));
         }
-        self.held.push_back((Operation::Fp32(pv), sm_id, slot));
+        self.held.push_back((held, sm_id, slot));
         Ok(sm_id)
     }
 }
@@ -870,6 +974,16 @@ mod tests {
             let s = softmax_box(rows, groups);
             assert!(s[0] >= 2 && s[0] % 2 == 0 && s[0] <= rows, "softmax ({rows},{groups}) -> {s:?}");
         }
+    }
+
+    #[test]
+    fn launches_join_whole_pages_that_fit_a_slot() {
+        // (units a slot holds, heads, pages) -> pages of a launch
+        for ((room, heads, pages), joined) in [((16, 2, 4), 4), ((8, 2, 4), 4), ((5, 2, 4), 2), ((2, 2, 4), 1), ((1, 2, 4), 0), ((16, 1, 4), 0), ((16, 2, 1), 1)] {
+            assert_eq!(joined_pages(room, heads, pages), joined, "{room} units, {heads} heads, {pages} pages");
+        }
+        // A launch of a chunk gives every core a box, in rows by twos.
+        assert_eq!((softmax_box(16, 8), softmax_box(16, 2), softmax_box(16, 1)), ([6, 1], [2, 1], [2, 1]));
     }
 
     #[test]

@@ -33,7 +33,7 @@ use super::{
 use crate::engine::fp8_onescale::Fp8Files;
 use crate::{
     dfusion::BatchTeacher,
-    engine::{direct_batch_pick::Lane, direct_close::release_and_close, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
+    engine::{direct_batch_pick::Lane, direct_close::release_and_close, direct_image::{image_ids, image_runs, ImageLimits}, direct_lanes::{pool_note, run_with_params, Ask, LaneEngine, LaneKeep, LaneLoop, LaneProgress, LaneStage, Refused, StagePairs, Stride, Verified}, direct_files::{self, Files}, direct_host::{self, Copies, HostSide}, direct_pages::row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowRun}, direct_load::{check_stop, packing::load_threads, Card, WeightFiles}, direct_owner::load_failed, direct_prefix::slot_bytes, direct_refusal::{settled, Ended, Held}, direct_row_list, direct_select::SelectTexts, direct_state::{FileKey, PromptState}, direct_steer::{self, SteerKernel, SteerPlan, SteerRuntime, SteerSpans, SteerText, DOSE_CELL_BYTES}, direct_trace::{self, run_one}, direct_vit::{DirectVit, Tower}, lane_media::{EncoderThread, Fault, LaneEncoder, LaneImages, LaneInputs}, lane_reuse::{Kept, Shelves}, fp8_graph::WeightPrecision, fp8_onescale::sidx, insight::direct::{lanes::{LaneEvent, LaneTaps, StepPlanes}, stock, DirectPlan, VerifiedArcs}, EngineConfig},
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
     tokenizer::Tokenizer,
@@ -574,18 +574,20 @@ impl PagedScratch {
         Ok(self.lane_lines.subspan(u64::from(lane) * CACHE_LINE, 4)?)
     }
 
-    // TODO(proof #1217): units of distinct (page, lane, head) are disjoint and lie inside
+    /// The units of a lane's KV heads in a page, side by side.
+    // TODO(proof #1217): units of distinct (page, lane) are disjoint and lie inside
     // their chunk program's group views, which lie inside `part` / `stats`.
-    fn unit(&self, l0: u32, n: u32, page: u32, lane: u32, head: u32) -> Result<(Span, Span)> {
-        if lane < l0 || lane >= l0 + n || page >= PF_PAGES as u32 || head >= N_KV_HEADS {
-            return Err("paged unit outside its chunk program".into());
+    fn units(&self, l0: u32, n: u32, page: u32, lane: u32) -> Result<(Span, Span)> {
+        if lane < l0 || lane >= l0 + n || page >= PF_PAGES as u32 {
+            return Err("paged units outside their chunk program".into());
         }
-        let idx = LANE_UNITS * u64::from(l0)
+        let first = LANE_UNITS * u64::from(l0)
             + u64::from(page) * u64::from(N_KV_HEADS * n)
-            + u64::from(N_KV_HEADS * (lane - l0) + head);
+            + u64::from(N_KV_HEADS * (lane - l0));
+        let count = u64::from(N_KV_HEADS);
         Ok((
-            self.part.subspan(idx * PART_UNIT, PART_UNIT)?,
-            self.stats.subspan(idx * STATS_UNIT, STATS_UNIT)?,
+            self.part.subspan(first * PART_UNIT, count * PART_UNIT)?,
+            self.stats.subspan(first * STATS_UNIT, count * STATS_UNIT)?,
         ))
     }
 
@@ -911,6 +913,13 @@ impl BatchLayout {
     /// Where layer `l` writes its grouped queries: a kept block, or the one the other layers share.
     fn queries(&self, l: usize) -> Span {
         self.planes.and_then(|p| p.query(l)).unwrap_or(self.q_grouped)
+    }
+
+    /// The query rows of each KV head of `lane` that layer `l` writes.
+    fn head_queries(&self, l: usize, lane: u32) -> Result<[Span; N_KV_HEADS as usize]> {
+        let bytes = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * 2;
+        let of = |head: u32| self.queries(l).subspan(u64::from(N_KV_HEADS * lane + head) * bytes, bytes);
+        Ok([of(0)?, of(1)?])
     }
 
     /// The layout of the load's one-lane programs, which read every prompt in tiles.
@@ -1707,29 +1716,26 @@ impl Build<'_, '_> {
         }
         let (l0, n) = groups[gi];
         marks.push((nodes.len(), format!("layer {l} ring units of lanes {l0}..{}", l0 + n)));
-        let q_head = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * 2;
         let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
         for lane in l0..l0 + n {
             let (_, v) = layout.lane_cache(l, lane)?;
-            for head in 0..N_KV_HEADS {
-                let (partial, stats) = pg.unit(l0, n, 0, lane, head)?;
-                pipe.unit(b, &mut nodes, &RowUnit {
-                    queries: layout.queries(l).subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
-                    keys: layout.k_ring_head(l, lane, head)?,
-                    key_rows: SWA_RING,
-                    values_pair: v,
-                    partial,
-                    stats,
-                    mask: RowMask::Ring {
-                        cursor: pg.line(lane)?,
-                        block_t: 1,
-                        t0: 0,
-                        window: SLIDING_WINDOW,
-                        ring: SWA_RING,
-                    },
-                    block: None,
-                }, None, None)?;
-            }
+            let (partial, stats) = pg.units(l0, n, 0, lane)?;
+            pipe.run(b, &mut nodes, &RowRun {
+                queries: &layout.head_queries(l, lane)?,
+                keys: &[layout.k_ring_head(l, lane, 0)?, layout.k_ring_head(l, lane, 1)?],
+                values: &[v],
+                key_rows: SWA_RING,
+                partial,
+                stats,
+                mask: RowMask::Ring {
+                    cursor: pg.line(lane)?,
+                    block_t: 1,
+                    t0: 0,
+                    window: SLIDING_WINDOW,
+                    ring: SWA_RING,
+                },
+                block: None,
+            }, |_| Ok(()))?;
         }
         pipe.finish(&mut nodes);
         let [part, stats, out] = pg.ring_group(l0, n)?;
@@ -1756,29 +1762,26 @@ impl Build<'_, '_> {
     ) -> Result<Vec<Node>> {
         let layout = self.layout;
         let pg = layout.paged().ok_or("paged program on a single-shot layout")?;
-        let q_head = u64::from(HEAD_DIM) * u64::from(ROWS_Q) * 2;
         let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
         let mut nodes = Vec::with_capacity(3 * (LANE_UNITS * u64::from(n)) as usize + 1);
         for page in 0..PF_PAGES as u32 {
             for lane in l0..l0 + n {
-                for head in 0..N_KV_HEADS {
-                    let (partial, stats) = pg.unit(l0, n, page, lane, head)?;
-                    pipe.unit(b, &mut nodes, &RowUnit {
-                        queries: layout.queries(l).subspan(u64::from(N_KV_HEADS * lane + head) * q_head, q_head)?,
-                        keys: layout.k_page(l, lane, chunk, head, page)?,
-                        key_rows: PF_PAGE,
-                        values_pair: layout.v_page(l, lane, chunk, page)?,
-                        partial,
-                        stats,
-                        mask: RowMask::Causal {
-                            cursor: pg.line(lane)?,
-                            block_t: 1,
-                            coff: 0,
-                            pbase: chunk * KV_CHUNK + page * PF_PAGE,
-                        },
-                        block: None,
-                    }, None, None)?;
-                }
+                let (partial, stats) = pg.units(l0, n, page, lane)?;
+                pipe.run(b, &mut nodes, &RowRun {
+                    queries: &layout.head_queries(l, lane)?,
+                    keys: &[layout.k_page(l, lane, chunk, 0, page)?, layout.k_page(l, lane, chunk, 1, page)?],
+                    values: &[layout.v_page(l, lane, chunk, page)?],
+                    key_rows: PF_PAGE,
+                    partial,
+                    stats,
+                    mask: RowMask::Causal {
+                        cursor: pg.line(lane)?,
+                        block_t: 1,
+                        coff: 0,
+                        pbase: chunk * KV_CHUNK + page * PF_PAGE,
+                    },
+                    block: None,
+                }, |_| Ok(()))?;
             }
         }
         pipe.finish(&mut nodes);
@@ -1807,8 +1810,8 @@ impl Build<'_, '_> {
     }
 }
 
-/// SRAM ping-pong slots of the shared paged pipeline: two `[4096, 16]` BF16 score and two
-/// weight slots, at the start of the one-lane SRAM pool (no prompt program runs beside a step).
+/// SRAM ping-pong slots of the shared paged pipeline: two `[4096, 16, 2]` BF16 score and two
+/// weight slots, each for both KV heads of a page, at the start of the one-lane SRAM pool (no prompt program runs beside a step).
 struct RowSlots {
     scores: [Span; 2],
     probs: [Span; 2],
@@ -1817,7 +1820,7 @@ struct RowSlots {
 impl RowSlots {
     // TODO(proof #1217): the four slots are disjoint and inside the SRAM buffer.
     fn carve(sram: Span) -> Result<Self> {
-        let slot = u64::from(PF_PAGE) * u64::from(ROWS_Q) * 2;
+        let slot = u64::from(PF_PAGE) * u64::from(ROWS_Q) * u64::from(N_KV_HEADS) * 2;
         let at = |i: u64| sram.subspan(i * slot, slot);
         Ok(Self { scores: [at(0)?, at(1)?], probs: [at(2)?, at(3)?] })
     }
@@ -3763,16 +3766,14 @@ mod tests {
             views.extend([gp, gs, acc, sacc]);
             for page in 0..PF_PAGES as u32 {
                 for lane in l0..l0 + n {
-                    for head in 0..N_KV_HEADS {
-                        let (p, s) = pg.unit(l0, n, page, lane, head).unwrap();
-                        inside(gp, p);
-                        inside(gs, s);
-                        parts.push(p);
-                        stats.push(s);
-                    }
+                    let (p, s) = pg.units(l0, n, page, lane).unwrap();
+                    inside(gp, p);
+                    inside(gs, s);
+                    parts.push(p);
+                    stats.push(s);
                 }
             }
-            assert!(pg.unit(l0, n, 0, l0 + n, 0).is_err());
+            assert!(pg.units(l0, n, 0, l0 + n).is_err());
         }
         disjoint(&parts);
         disjoint(&stats);
@@ -3858,11 +3859,9 @@ mod tests {
                 for &(l0, n) in &groups {
                     let [part, stats, out] = pg.ring_group(l0, n).unwrap();
                     for lane in l0..l0 + n {
-                        for head in 0..N_KV_HEADS {
-                            let (p, s) = pg.unit(l0, n, 0, lane, head).unwrap();
-                            inside(part, p);
-                            inside(stats, s);
-                        }
+                        let (p, s) = pg.units(l0, n, 0, lane).unwrap();
+                        inside(part, p);
+                        inside(stats, s);
                         inside(out, pg.lane_out(lane).unwrap());
                     }
                     views.extend([part, stats, out]);
@@ -3886,7 +3885,7 @@ mod tests {
         let slots = RowSlots::carve(take(ZERO_TILE)).unwrap();
         let r = slots.reuse();
         assert!(r.iter().enumerate().all(|(i, a)| r[..i].iter().all(|b| !a.overlaps(*b))));
-        assert!(r.iter().all(|s| s.bytes() == 16 * 4096 * 2));
+        assert!(r.iter().all(|s| s.bytes() == u64::from(N_KV_HEADS) * 16 * 4096 * 2));
     }
 
     #[test]
