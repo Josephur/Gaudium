@@ -190,15 +190,12 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     }
 
     let exe = crate::child_program::path()?;
-    let sock_dir = std::env::temp_dir().join(format!("nc-ref-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&sock_dir);
-    std::fs::create_dir_all(&sock_dir).map_err(|e| e.to_string())?;
+    let sockets = crate::engine::multi_card::worker_sockets::WorkerSockets::new()?;
 
     let mut listeners = Vec::with_capacity(n);
     let mut children = Vec::with_capacity(n);
     for (rank, info) in resolved.iter().enumerate() {
-        let spath = sock_dir.join(format!("w{rank}.sock"));
-        let listener = UnixListener::bind(&spath).map_err(|e| e.to_string())?;
+        let (listener, spath) = sockets.bind(rank)?;
         let child = spawn_scoped_card_process(
             &exe,
             REF_WORKER_FLAG,
@@ -216,8 +213,8 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
     let mut socks = Vec::with_capacity(n);
     let mut setup_err: Option<String> = None;
     for (rank, listener) in listeners.into_iter().enumerate() {
-        match listener.accept() {
-            Ok((mut sock, _)) => {
+        match sockets.accept(&listener, rank) {
+            Ok(mut sock) => {
                 crate::engine::direct_left::connected(&mut children[rank], std::os::fd::AsFd::as_fd(&sock));
                 let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
                 let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));
@@ -263,6 +260,8 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
             }
         }
     }
+
+    drop(sockets);
 
     // Wait for all N workers to load weights and stage kernels.
     let load_t0 = Instant::now();
@@ -720,7 +719,6 @@ pub fn run_ref_check(args: &[String]) -> Result<(), String> {
             close_errs.push(format!("stage {rank} [{}]: {e}", resolved[rank].pci));
         }
     }
-    let _ = std::fs::remove_dir_all(&sock_dir);
 
     match (run_res, close_errs.is_empty()) {
         (Ok(()), true) => {

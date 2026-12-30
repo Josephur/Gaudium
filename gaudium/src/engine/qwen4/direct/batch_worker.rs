@@ -77,6 +77,9 @@ fn fixed_widths(cfg: &EngineConfig) -> Reply<()> {
 /// lanes and their options, the per-layer table, the weight formats of the routed experts, the readers
 /// and the steering.
 fn admitted(cfg: &EngineConfig, profile: bool) -> Reply<Option<crate::engine::insight::direct::DirectPlan>> {
+    if crate::nic::options::get().capture_dir.is_some() {
+        return Err("--tap-capture for Qwen4 Direct requires a one-lane BF16 generation load".into());
+    }
     shape(cfg.lanes, cfg.max_ctx, false)?;
     options(cfg)?;
     crate::engine::qwen4_ple::plan_direct_ple(cfg)?;

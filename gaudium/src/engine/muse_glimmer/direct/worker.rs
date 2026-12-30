@@ -476,6 +476,7 @@ pub(crate) fn start_with_grant(
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
     let spec = super::descriptor(cfg)?;
+    super::taps::capture_plan(super::layout::Formats::of(&spec), cfg.lanes)?;
     if cfg.lanes > 1 {
         // (the worker keeps the positions it is told, and the resolved HBM cap when placed by PCI)
         let mut cfg = super::engine::kept_config(cfg, nic.is_some())?;
@@ -503,6 +504,7 @@ pub(crate) fn start_with_grant(
     let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
+        .and_then(taps::Ask::with_decode_capture)
         .map_err(|e| e.to_string())?;
     let park = super::engine::park_for(cfg, nic.is_some())?;
     let steer_plan = super::engine::steer_plan_of(cfg)?;
