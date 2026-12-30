@@ -2804,6 +2804,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
         let mut base = EngineConfig::new(q38.clone(), root.path().join("kernels"));
         base.lanes = lanes;
         base.precision = WeightPrecision::Fp8;
+        base.step.draft_fp8 = Some(true);
         base.spec = Some(SpecConfig {
             method: SpecMethod::DSpine { draft_model: ds_27b.clone() },
             draft_k: vec![],
