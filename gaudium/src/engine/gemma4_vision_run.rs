@@ -2,7 +2,7 @@
 
 use super::G4vDims;
 use crate::safetensors::SafetensorsStore;
-use crate::verified::{g4v_image_budget, g4v_recipe_rows, g4v_request_tokens};
+use crate::decisions::{g4v_image_budget, g4v_recipe_rows, g4v_request_tokens};
 use crate::vision::VisionSpec;
 
 /// Sizes the image path is planned for.
@@ -23,7 +23,7 @@ impl G4vGeo {
         if cfg.vision_max_patches == 0 {
             return Ok(None);
         }
-        if cfg.vision_device == crate::verified::VisDevice::VisHost {
+        if cfg.vision_device == crate::decisions::VisDevice::VisHost {
             return Err(
                 "Gemma 4: host-CPU vision (--vision-host / --model-vision <id>=host) is supported on Qwen4-MoE and Qwen3.5/3.8 models only".into(),
             );

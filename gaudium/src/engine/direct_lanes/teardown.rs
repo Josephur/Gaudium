@@ -26,7 +26,7 @@ impl<E> LaneCard<'_, E> {
 }
 
 /// The error whose text the driver gave back.
-// TODO(rusty-bends-overhaul): an error is of the kind of the engine's only if it is that one.
+// TODO(proof #1217): an error is of the kind of the engine's only if it is that one.
 pub(super) fn kind_of(text: String, failed: Option<Failed>) -> Box<dyn std::error::Error> {
     failed.filter(|f| f.to_string() == text).map_or_else(|| text.into(), Into::into)
 }
@@ -34,7 +34,7 @@ pub(super) fn kind_of(text: String, failed: Option<Failed>) -> Box<dyn std::erro
 impl LaneLoop {
     /// Drops what the lanes keep whose rows the last work of the engine left with values that are not finite
     /// ([`LaneEngine::spoiled`]). One without a request gets them cleared, the others when their next starts.
-    // TODO(rusty-bends-overhaul): behind the call that ran such a step or tile no other lane, shelf, host
+    // TODO(proof #1217): behind the call that ran such a step or tile no other lane, shelf, host
     // memory or file takes a row or a state of that lane, and every other lane keeps its own.
     pub(super) fn drop_spoiled(&mut self, engine: &mut impl LaneEngine) -> Result<()> {
         for lane in engine.spoiled() {
@@ -49,7 +49,7 @@ impl LaneLoop {
 
     /// Taints `lane` after a live steering dose change mid-request, or a row that is not finite, so its
     /// rows are dropped from its table and never enter shelves, host RAM, or disk.
-    // TODO(rusty-bends-overhaul): tainting `lane` drops only `lane`'s pending fetch, active run,
+    // TODO(proof #1217): tainting `lane` drops only `lane`'s pending fetch, active run,
     // held table and unsaved host state; every other lane, every shelf and every other host/disk
     // entry stays intact.
     pub(in crate::engine) fn steer_taint(&mut self, lane: usize) {
@@ -93,7 +93,7 @@ impl LaneLoop {
         }
     }
     /// The request of lane `lane` ends without its next token.
-    // TODO(rusty-bends-overhaul): behind scores that are not finite the lane keeps no row, no position and
+    // TODO(proof #1217): behind scores that are not finite the lane keeps no row, no position and
     // no copy of the request, and the other lanes do not notice, or no lane goes on at all: no request ever
     // runs on a card where such a value may lie and nobody clears it.
     pub(super) fn stop_lane(

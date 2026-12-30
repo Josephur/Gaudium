@@ -1,4 +1,4 @@
-//! Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`).
+//! Wrappers around the decision crate (`gaudium/decisions/src/`).
 
 pub use gaudium_base::core::*;
 pub mod inkling2;
@@ -6,7 +6,7 @@ pub mod inkling2;
 pub mod vision {
     pub use gaudium_base::core::vision::*;
     use crate::model_spec::ModelFamily;
-    use crate::verified::{vis_drafter_ok, VisDrafter};
+    use crate::decisions::{vis_drafter_ok, VisDrafter};
 
 /// Whether a model of `family` decoded with the drafter `kind` (`None`: plain decode; else the
 /// server's drafter kinds `dspine`, `dflash2`, `mtp`) may be loaded with its vision tower. The

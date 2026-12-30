@@ -42,7 +42,7 @@ pub(in super::super) fn takes_values8(m: &crate::model_spec::ModelSpec) -> bool 
     m.n_kv_heads > 0 && halved(Heads { kv: m.n_kv_heads.into(), queries: (m.n_heads / m.n_kv_heads).into(), width: m.head_dim.into() })
 }
 /// Whether it takes FP8 keys too, which no model with routed experts has run.
-// TODO(rusty-bends-overhaul): no model is admitted with K/V its prompt tiles have no kernels for.
+// TODO(proof #1217): no model is admitted with K/V its prompt tiles have no kernels for.
 pub(in super::super) fn takes_kv8(m: &crate::model_spec::ModelSpec) -> bool {
     !m.is_moe() && takes_values8(m)
 }
@@ -70,7 +70,7 @@ fn groups_of(l: &Layout) -> u64 {
 }
 // Per group: Q, O, scores, probabilities, partial values, max/sum.
 // Per active group retain only partial values and statistics.
-// TODO(rusty-bends-overhaul): the workspace of `groups` groups holds every group's cursor line and
+// TODO(proof #1217): the workspace of `groups` groups holds every group's cursor line and
 // fold slot once, and the 262,144-position layout keeps its 16-group extent.
 const fn required(t: u64, groups: u64, a: Attend) -> u64 {
     let [query, out, score, prob, stats] = extents(t, a);
@@ -156,7 +156,7 @@ pub(in super::super) fn cstat() -> bool {
 }
 /// Whether the 512-row jobs of `groups` groups use the compact statistics: only while their fold
 /// holds a weight for every page.
-// TODO(rusty-bends-overhaul): no compact fold is built for more pages than its VLM weights hold.
+// TODO(proof #1217): no compact fold is built for more pages than its VLM weights hold.
 fn compact(a: Attend, groups: u64) -> bool {
     cstat() && pairs(a.heads) && a.numbers != Numbers::Bf16 && groups * N <= crate::engine::qwen3::DIRECT_COMPACT_PAGES
 }
@@ -260,7 +260,7 @@ pub(in super::super) fn glue(l: &Layout, v: Views<'_>, lib: &mut Library, dir: &
 }
 /// Bytes of the workspace of a long layout: of its prompt tiles, or of a whole step of its widest
 /// decode width over the whole context if that takes more (`step::whole`).
-// TODO(rusty-bends-overhaul): every whole step a load prepares has room over all pages.
+// TODO(proof #1217): every whole step a load prepares has room over all pages.
 pub(in super::super) fn workspace(rows: u32, steps: u32, kv_rows: u64, geom: &Geometry, a: Attend) -> u64 {
     let tiles = bytes(rows, kv_rows, a);
     let step = (kv_rows / ROWS + 1) * LINE + geom.attention.len() as u64 * reply_bytes(a, steps, kv_rows / PAGE);
@@ -269,7 +269,7 @@ pub(in super::super) fn workspace(rows: u32, steps: u32, kv_rows: u64, geom: &Ge
 
 /// Workspace of a long layout whose widest prompt tile has `rows` rows, with K/V caches of
 /// `kv_rows` rows.
-// TODO(rusty-bends-overhaul): only a layout with a 512-row prompt tile
+// TODO(proof #1217): only a layout with a 512-row prompt tile
 // reserves its workspace. Every narrower layout keeps the 256-row extent.
 const fn bytes(rows: u32, kv_rows: u64, a: Attend) -> u64 {
     required(if rows > 256 { 512 } else { 256 }, kv_rows / ROWS, a)
@@ -279,7 +279,7 @@ const fn bytes(rows: u32, kv_rows: u64, a: Attend) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in super::super) struct Reach(u32);
 impl Reach {
-    // TODO(rusty-bends-overhaul): a reach is some whole pages, and never past u32 keys.
+    // TODO(proof #1217): a reach is some whole pages, and never past u32 keys.
     pub(in super::super) fn pages(n: u32) -> Result<Self> {
         match n.checked_mul(PAGE as u32) {
             Some(keys) if n > 0 => Ok(Self(keys)),
@@ -314,7 +314,7 @@ fn own_bytes(a: Attend, t: u32) -> u64 {
     if a.single { a.products(t) * a.unit_bytes(t, PAGE as u32).iter().sum::<u64>() } else { 0 }
 }
 /// The areas of layer `layer` in a whole step over `reach`, behind the cursor lines.
-// TODO(rusty-bends-overhaul): the areas of a step's layers are disjoint, inside the workspace and
+// TODO(proof #1217): the areas of a step's layers are disjoint, inside the workspace and
 // past its cursors.
 fn reply_area(v: &Views<'_>, layer: usize, reach: Reach) -> Result<Span> {
     let l = v.layout;
@@ -369,7 +369,7 @@ pub(super) fn layer(name: &str) -> Option<usize> {
     name.strip_suffix("_qk").and_then(|_| super::super::layout::layer(name))
 }
 
-// TODO(rusty-bends-overhaul): substitute only the four attention nodes.
+// TODO(proof #1217): substitute only the four attention nodes.
 // The preceding group owns KV writes and the following one consumes AO.
 pub(super) fn check_boundaries(parts: &[Section], geom: &Geometry) -> Result<()> {
     // the score and then the value products of every K/V head, in as many runs of rows for each
@@ -425,7 +425,7 @@ struct Scratch {
     compact: bool,
 }
 impl Scratch {
-    // TODO(rusty-bends-overhaul): all concurrently used spans are disjoint.
+    // TODO(proof #1217): all concurrently used spans are disjoint.
     // Different widths share one slab only across synchronous drains.
     fn new(area: Span, t: u32, sram: Option<Span>, groups: u64, attend: Attend) -> Result<Self> {
         if !WIDTHS.contains(&t)
@@ -538,7 +538,7 @@ impl Scratch {
         // The same query head attends to each chronological KV page.
         for page in 0..pages {
             calls.extend(a.scores(t, self.query, part(self.k, N, page)?, keys, part(self.scores, N, page)?)?.into_iter().map(Call::Project));
-            // TODO(rusty-bends-overhaul): each page reads its completed
+            // TODO(proof #1217): each page reads its completed
             // heads and writes only their disjoint probabilities and stats.
             // The next QK can issue on the MME while the TPCs process these.
             if t >= 64 {
@@ -762,7 +762,7 @@ impl ShortGroups {
 
     /// Publish the folds and every layer's resident programs together. If a group
     /// does not fit, that group and later ones keep using the original four pages.
-    // TODO(rusty-bends-overhaul): a partial group releases its command pages and never enters the bank.
+    // TODO(proof #1217): a partial group releases its command pages and never enters the bank.
     fn fill<S, T>(
         self,
         bank: &mut Bank<T>,
@@ -820,7 +820,7 @@ impl Plan {
     /// each, took 3, and twice the calls cannot take more than twice the pages. Its split programs
     /// (`half`), whose products wait for the last reader of their slot, took 3, 5, 8 and 10 for 48,
     /// 96, 144 and 192.
-    // TODO(rusty-bends-overhaul): never below what the card takes for the same programs.
+    // TODO(proof #1217): never below what the card takes for the same programs.
     pub(super) fn pages(&self) -> usize {
         const SHARE: usize = 25;
         const WAITING: usize = 18;
@@ -831,7 +831,7 @@ impl Plan {
     }
     /// Takes out the programs no tile of the load runs: those of a verify width it does not have,
     /// unless a narrower width runs on them.
-    // TODO(rusty-bends-overhaul): every width the load runs keeps its programs and its host's.
+    // TODO(proof #1217): every width the load runs keeps its programs and its host's.
     pub(in super::super) fn trim(&mut self, verifies: impl Fn(u32) -> bool) {
         for t in [8, 16] {
             let used = [1, 8].iter().any(|&w| w != t && (w == 1 || verifies(w)) && self.0.forms.host(w) == t);
@@ -841,7 +841,7 @@ impl Plan {
         }
     }
     /// Takes out the programs that only tiles of `t` rows run.
-    // TODO(rusty-bends-overhaul): every program is in one of the two plans, and every one a tile of
+    // TODO(proof #1217): every program is in one of the two plans, and every one a tile of
     // another width runs stays.
     pub(in super::super) fn split_off(&mut self, t: u32) -> Self {
         let (own, rest) = std::mem::take(&mut self.0.jobs).into_iter().partition(|(k, _)| k.width() == Some(t));
@@ -927,7 +927,7 @@ impl Plan {
             // Every job of a 512-row tile, its folds included, agrees on
             // the layout of the statistics.
             let partial = shrinks(t) && a.numbers != Numbers::Bf16;
-            // TODO(rusty-bends-overhaul): only the plain BF16 pipeline gains optional forms. No lookahead or compact statistics.
+            // TODO(proof #1217): only the plain BF16 pipeline gains optional forms. No lookahead or compact statistics.
             let mut short = spare.as_deref_mut().filter(|_| shrinks(t) && a.numbers == Numbers::Bf16);
             if let Some(extra) = &mut short {
                 extra.0.resize_with(usize::try_from(groups)?, Vec::new);
@@ -1007,7 +1007,7 @@ impl Plan {
                 if resident {
                     let ahead = partial && qk_ahead();
                     for g in 0..groups {
-                        // TODO(rusty-bends-overhaul): each in-place job reads
+                        // TODO(proof #1217): each in-place job reads
                         // the current layer, group and relative cursor only.
                         // Its writes occupy one disjoint slot of the fold.
                         let group = Scratch {
@@ -1059,7 +1059,7 @@ impl Plan {
     /// A tile of `t` rows on the programs of its host `x`, `host` rows wide: its queries go in,
     /// and its answers out, by one copy each of its rows of every query head. No row of an attention
     /// tile reads another, so the host's rows past the tile keep what they held and are not read.
-    // TODO(rusty-bends-overhaul): a hosted tile fills its own query rows and reads its own answer
+    // TODO(proof #1217): a hosted tile fills its own query rows and reads its own answer
     // rows, the first of its host's in every query head.
     fn hosted(l: &Layout, slab: Span, x: &Scratch, t: u32, host: u32, jobs: &mut BTreeMap<Key, Job>) -> Result<()> {
         let own = u64::from(host / t);
@@ -1114,7 +1114,7 @@ impl Plan {
     }
 }
 
-// TODO(rusty-bends-overhaul): the last group may include future pages.
+// TODO(proof #1217): the last group may include future pages.
 // Its signed relative cursor masks them, including a boundary inside a
 // verify step. No program can read a group beyond the last cache page.
 fn count(grid: PageGrid, pos: u32, t: u32) -> Result<u64> {

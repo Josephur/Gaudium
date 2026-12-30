@@ -47,7 +47,7 @@ impl Link {
         self.wait = Wait::new(on);
     }
     /// Whether the peer has sent something that is not read yet, or has gone.
-    // TODO(rusty-bends-overhaul): no byte is lost, and the socket blocks again afterwards.
+    // TODO(proof #1217): no byte is lost, and the socket blocks again afterwards.
     pub(super) fn waiting(&mut self) -> bool {
         if !self.read.buffer().is_empty() || self.read.get_mut().set_nonblocking(true).is_err() {
             return true;
@@ -298,7 +298,7 @@ impl Link {
     }
 
     /// (a drafter of the model's own kind, whichever the family has, comes as an assistant)
-    // TODO(rusty-bends-overhaul): a block drafter arrives as the kind that was sent, with its format and its table.
+    // TODO(proof #1217): a block drafter arrives as the kind that was sent, with its format and its table.
     pub(super) fn recv_drafter(&mut self) -> io::Result<Option<Drafter>> {
         use super::qwen3::spec::{SpecConfig, SpecMethod};
         let n = self.recv_u64()? as usize;
@@ -347,7 +347,7 @@ impl Link {
         report.accept_per_pos[..rows].iter().try_for_each(|&rate| self.send_f64(rate))
     }
 
-    // TODO(rusty-bends-overhaul): a report never accepts more drafts than were made.
+    // TODO(proof #1217): a report never accepts more drafts than were made.
     pub(super) fn recv_acceptance(&mut self, report: &mut GenReport) -> io::Result<()> {
         report.drafted = self.recv_u64()?;
         report.draft_accepted = self.recv_u64()?;
@@ -463,7 +463,7 @@ mod tests {
         tags.iter().enumerate().find_map(|(i, a)| tags[..i].iter().find(|b| b.1 == a.1).map(|b| (b.0.as_str(), a.0.as_str())))
     }
 
-    // TODO(rusty-bends-overhaul): a tag of a worker's protocol says one thing.
+    // TODO(proof #1217): a tag of a worker's protocol says one thing.
     #[test]
     fn every_tag_of_a_workers_protocol_has_a_number_of_its_own() {
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");

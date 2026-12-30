@@ -78,7 +78,7 @@ pub(crate) fn plan_cached_stage_prefill(
     }
     let pieces = options.tiles.split.pieces(sub_rows);
     let hoisted = pieces.is_some() && matches!(options.tiles.split, MixerSplit::Hoisted(_));
-    // TODO(rusty-bends-overhaul): a tile above 4,096 rows never plans a program per piece, whose
+    // TODO(proof #1217): a tile above 4,096 rows never plans a program per piece, whose
     // pages no card holds, nor the experts without wide programs.
     if sub_rows > MAX_WIDE_MOE_ROWS && (pieces.is_none() || !use_wide_moe) {
         return Err(format!("prompt tiles of {sub_rows} rows need mixers in pieces and the wide experts"));
@@ -110,7 +110,7 @@ pub(crate) fn plan_cached_stage_prefill(
     // (a wider tile runs its mixers in chunks and always has all its rows)
     let mask = key.mask_slab(options);
     // Reserve the same slab in both programs so all wide experts see identical addresses.
-    // TODO(rusty-bends-overhaul): without a mask validate_and_pack rejects every short input.
+    // TODO(proof #1217): without a mask validate_and_pack rejects every short input.
     let mut ctrl = PrefillCtrlLayout::allocate(&mut fixed_sc, sub_rows, mask.then_some(arena.lane_state.slots))?;
     if key.full_only {
         ctrl.mask = None;
@@ -122,7 +122,7 @@ pub(crate) fn plan_cached_stage_prefill(
     // The buffers one residual launch hands to the next: a pair for the mixers (in each format
     // they read), one for the parts after them and a pair for the shortcut reads only where the stage's formats and expert
     // path use them, so the wide experts keep the scratch their placement planned.
-    // TODO(rusty-bends-overhaul): what is taken here stays within `placement::stream_ping_pong(sub_rows)`,
+    // TODO(proof #1217): what is taken here stays within `placement::stream_ping_pong(sub_rows)`,
     // so `block_work` holds the V2 experts' scratch in every format.
     let hands_ffn = |p: DensePrecision| {
         arena.blocks.iter().any(|b| match &b.ffn {

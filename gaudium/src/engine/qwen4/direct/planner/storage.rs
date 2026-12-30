@@ -45,7 +45,7 @@ impl Storage {
         use crate::engine::mem_report::{
             qwen4_ckpt_part, qwen4_kv_part, qwen4_pair_part, qwen4_weight_part, MemReport,
         };
-        use crate::verified::HbmCat::*;
+        use crate::decisions::HbmCat::*;
         let mut report = MemReport::new();
         for (name, r) in &self.fixed {
             let (cat, part) = if r.offset < self.weights {
@@ -78,7 +78,7 @@ impl Storage {
 
     /// Cache all K/V and indexer rows, the chunk states, then the two parities of each
     /// recurrent state. No weights, transient checkpoints or step I/O.
-    // TODO(rusty-bends-overhaul): The complete persistent state is one
+    // TODO(proof #1217): The complete persistent state is one
     // aligned interval from the end of the weights to the last pair.
     pub(in super::super) fn prefix_bytes(&self) -> Result<u64> {
         let mut end = self.pairs_at;
@@ -123,7 +123,7 @@ impl Storage {
             .filter_map(|(name, r)| (r.offset < self.weights).then_some((name.as_str(), r.bytes)))
     }
 
-    // TODO(rusty-bends-overhaul): All model allocations have a unique nonempty, cache-line aligned interval.
+    // TODO(proof #1217): All model allocations have a unique nonempty, cache-line aligned interval.
     fn reserve(&mut self, bytes: u64) -> Result<Region> {
         if bytes == 0 {
             return Err("empty model buffer".into());
@@ -222,7 +222,7 @@ pub struct Bindings<'a> {
 }
 
 impl DecodePlan {
-    // TODO(rusty-bends-overhaul): The whole model fits in the owner's HBM slab, without crossing apertures.
+    // TODO(proof #1217): The whole model fits in the owner's HBM slab, without crossing apertures.
     pub fn bind_storage(&self, hbm: Span) -> Result<Bindings<'_>> {
         Arena::hbm(hbm.address(), hbm.bytes()).map_err(|e| e.to_string())?;
         if !hbm.address().is_multiple_of(CACHE_LINE) {
@@ -238,7 +238,7 @@ impl DecodePlan {
 impl Bindings<'_> {
     /// Resolve physical tensor names, including fused B banks by their first
     /// name. Firmware controls, sentinel aliases and consumed halves are absent.
-    // TODO(rusty-bends-overhaul): Swapping parity exchanges each complete state pair exactly once and leaves KV fixed.
+    // TODO(proof #1217): Swapping parity exchanges each complete state pair exactly once and leaves KV fixed.
     pub fn tensor(&self, name: &str, parity: bool) -> Result<Span> {
         let p = self.plan;
         if let Some(a) = p.activations.get(name) {
@@ -255,7 +255,7 @@ impl Bindings<'_> {
                 .state
                 .get(&pair)
                 .ok_or_else(|| format!("unknown pair {pair}"))?;
-            &slots[usize::from(crate::verified::q4_pair_slot(side == 1, parity))]
+            &slots[usize::from(crate::decisions::q4_pair_slot(side == 1, parity))]
         } else {
             return Err(format!("unknown direct tensor {name}"));
         };
@@ -266,7 +266,7 @@ impl Bindings<'_> {
 
     /// Rehearse all supported MME bindings in plan order using one immutable
     /// route snapshot per layer. The live dispatcher still needs producer waits.
-    // TODO(rusty-bends-overhaul): W12 and W3 consume the same checked layer and slot with their own expert strides.
+    // TODO(proof #1217): W12 and W3 consume the same checked layer and slot with their own expert strides.
     pub fn matrices(&self, routes: &[[u32; 8]; 40]) -> Result<Vec<Product>> {
         self.plan
             .tiles

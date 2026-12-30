@@ -94,7 +94,7 @@ impl Pinned {
         else { None }
     }
 
-    // TODO(rusty-bends-overhaul): the SDK sees two equally long, dense rotary
+    // TODO(proof #1217): the SDK sees two equally long, dense rotary
     // views including the entire depth guard. The graph checks the exact limit.
     fn check(
         &self,
@@ -198,7 +198,7 @@ struct Glue {
     points: u64,
 }
 
-// TODO(rusty-bends-overhaul): Object, scalar words and index space follow the glue's rules for exactly the node's operands and attribute bytes.
+// TODO(proof #1217): Object, scalar words and index space follow the glue's rules for exactly the node's operands and attribute bytes.
 fn glue(k: &Kernel) -> Result<Glue> {
     let (words, rest) = k.params.as_chunks::<4>();
     let params: Vec<u32> = words.iter().map(|w| u32::from_le_bytes(*w)).collect();
@@ -225,7 +225,7 @@ fn element(t: &Slot) -> g2cf_exec::tpc::Element {
     }
 }
 
-// TODO(rusty-bends-overhaul): Each kernel has one pinned launch per verify width, cache form and draft vocabulary; nothing else is selected.
+// TODO(proof #1217): Each kernel has one pinned launch per verify width, cache form and draft vocabulary; nothing else is selected.
 fn select(k: &Kernel, read: &Glue, rows: u64) -> Result<(Pinned, ValidateArgs)> {
     // A variant the node does not match is refused by `agree`.
     Ok(match k.guid.as_str() {
@@ -377,7 +377,7 @@ fn select(k: &Kernel, read: &Glue, rows: u64) -> Result<(Pinned, ValidateArgs)> 
     })
 }
 
-// TODO(rusty-bends-overhaul): A program is returned only when the node, its glue reading and the pinned launch agree in object, scalars, index space and every operand.
+// TODO(proof #1217): A program is returned only when the node, its glue reading and the pinned launch agree in object, scalars, index space and every operand.
 fn agree(k: &Kernel, read: &Glue, pinned: &Pinned, lmax: u64) -> Result<()> {
     let s = pinned.space;
     let whole = s.base == [0; 5]

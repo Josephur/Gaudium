@@ -36,7 +36,7 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
 /// - `e == 0` -> `2^-127` (subnormal `0x0040_0000`),
 /// - `1..=254` -> `2^(e - 127)`,
 /// - `255` -> `f32::NAN`.
-// TODO(rusty-bends-overhaul): prove ue8m0_to_f32 matches OCP MX v1.0 for every u8 in 0..=255.
+// TODO(proof #1217): prove ue8m0_to_f32 matches OCP MX v1.0 for every u8 in 0..=255.
 #[inline(always)]
 pub fn ue8m0_to_f32(e: u8) -> f32 {
     match e {

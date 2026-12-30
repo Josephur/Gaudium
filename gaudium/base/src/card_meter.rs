@@ -112,7 +112,7 @@ pub struct Card {
 }
 
 impl Card {
-    // TODO(rusty-bends-overhaul): the handle is one this process opened on a card, and the only one.
+    // TODO(proof #1217): the handle is one this process opened on a card, and the only one.
     fn open() -> Result<Self, String> {
         let mut found = handles("self").map_err(|e| format!("the card's handle: {e}"))?;
         let (Some((fd, name)), true) = (found.pop(), found.is_empty()) else {
@@ -123,7 +123,7 @@ impl Card {
         Ok(card)
     }
 
-    // TODO(rusty-bends-overhaul): no request reaches a descriptor that is no longer this card: the
+    // TODO(proof #1217): no request reaches a descriptor that is no longer this card: the
     // session that opened it may have closed it, and its number may be another file's by now.
     fn call(&self, mut args: Args) -> Result<(), String> {
         if target("self", self.fd).as_ref() != Some(&self.name) {
@@ -235,7 +235,7 @@ impl<U: Units> Meter<U> {
     }
 
     /// Takes a report, and returns the window it closed.
-    // TODO(rusty-bends-overhaul): a window holds the work of one busy spell of the card between two
+    // TODO(proof #1217): a window holds the work of one busy spell of the card between two
     // reports, is returned once, and never with a count that ran over; one that is not returned
     // leaves a reason.
     pub fn at(&mut self, report: Report) -> Option<Counted> {

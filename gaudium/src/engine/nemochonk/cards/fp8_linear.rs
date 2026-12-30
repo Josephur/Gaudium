@@ -73,7 +73,7 @@ const TRIPLE_SPEC: KernelSpec<'static> = KernelSpec {
     validate: validate_descale_triple,
 };
 
-// TODO(rusty-bends-overhaul): prove `n0, n1 > 0`, `n0 % 128 == 0`, `n1 % 128 == 0`, `rows > 0`,
+// TODO(proof #1217): prove `n0, n1 > 0`, `n0 % 128 == 0`, `n1 % 128 == 0`, `rows > 0`,
 // 0 scalars, disjoint outputs, and 2D grid `[(n0 + n1) / 128, rows]` for `nc_fp8_descale_bf16_pair`.
 fn validate_descale_pair(
     t: &[Tensor],
@@ -106,7 +106,7 @@ fn validate_descale_pair(
     )
 }
 
-// TODO(rusty-bends-overhaul): prove `n0, n1, n2 > 0`, all `% 128 == 0`, `rows > 0`, 0 scalars,
+// TODO(proof #1217): prove `n0, n1, n2 > 0`, all `% 128 == 0`, `rows > 0`, 0 scalars,
 // disjoint outputs, and 2D grid `[(n0 + n1 + n2) / 128, rows]` for `nc_fp8_descale_bf16_triple`.
 fn validate_descale_triple(
     t: &[Tensor],
@@ -155,7 +155,7 @@ fn validate_descale_triple(
 
 /// Returns `true` iff `(k, n)` satisfies both the Gaudi 2 packed FP8-143 MME walk constraints and
 /// the `K::NcBf16ToFp8Row` / `K::NcFp8DescaleBf16` 128-element vector alignment contracts.
-// TODO(rusty-bends-overhaul): fits_fp8_linear(k, n) guarantees k % 256 == 0, n % 128 == 0,
+// TODO(proof #1217): fits_fp8_linear(k, n) guarantees k % 256 == 0, n % 128 == 0,
 // direct_dense::fits(k, n), and valid 1D/2D TPC launch grids for all rows in 1..=1024.
 #[inline]
 pub(crate) const fn fits_fp8_linear(k: u32, n: u32) -> bool {
@@ -169,7 +169,7 @@ const fn cl_up(bytes: u64) -> u64 {
 
 /// Exact cache-line-aligned transient scratch bytes required to quantize BF16 `[k, rows]` into
 /// FP8-143 `[k, rows]` + FP32 `row_scale [64, rows]`.
-// TODO(rusty-bends-overhaul): quant_scratch_bytes(rows, k) >= aligned(rows * k) + aligned(rows * 256).
+// TODO(proof #1217): quant_scratch_bytes(rows, k) >= aligned(rows * k) + aligned(rows * 256).
 #[inline]
 pub(crate) const fn quant_scratch_bytes(rows: u32, k: u32) -> u64 {
     cl_up((rows as u64) * (k as u64)) + cl_up((rows as u64) * 64 * 4)
@@ -177,7 +177,7 @@ pub(crate) const fn quant_scratch_bytes(rows: u32, k: u32) -> u64 {
 
 /// Exact cache-line-aligned transient scratch bytes for one standalone BF16 -> FP8-143 linear
 /// projection `[rows, k] x [n, k]^T -> [rows, n]` (`x_fp8 + row_scale + raw_tmp`).
-// TODO(rusty-bends-overhaul): linear_scratch_bytes covers x_fp8, row_scale, and raw_tmp disjointly.
+// TODO(proof #1217): linear_scratch_bytes covers x_fp8, row_scale, and raw_tmp disjointly.
 #[inline]
 pub(crate) const fn linear_scratch_bytes(rows: u32, k: u32, n: u32) -> u64 {
     quant_scratch_bytes(rows, k) + cl_up((rows as u64) * (n as u64) * 2)
@@ -185,7 +185,7 @@ pub(crate) const fn linear_scratch_bytes(rows: u32, k: u32, n: u32) -> u64 {
 
 /// Exact cache-line-aligned transient scratch bytes for a fanout of projections sharing one
 /// quantized BF16 input `[k, rows]` (`x_fp8 + row_scale + sum(raw_tmp_i)`).
-// TODO(rusty-bends-overhaul): fanout_scratch_bytes covers shared x_fp8/row_scale plus every raw_tmp_i.
+// TODO(proof #1217): fanout_scratch_bytes covers shared x_fp8/row_scale plus every raw_tmp_i.
 pub(crate) fn fanout_scratch_bytes(rows: u32, k: u32, out_dims: &[u32]) -> u64 {
     let mut total = quant_scratch_bytes(rows, k);
     for &n in out_dims {
@@ -196,7 +196,7 @@ pub(crate) fn fanout_scratch_bytes(rows: u32, k: u32, out_dims: &[u32]) -> u64 {
 
 /// Emits `K::NcBf16ToFp8Row`: dynamic per-row BF16 `[k, rows]` -> FP8-143 `[k, rows]` + exact
 /// power-of-two FP32 `row_scale [64, rows]`.
-// TODO(rusty-bends-overhaul): x_bf16, x_fp8, and row_scale are pairwise disjoint, 128B-aligned,
+// TODO(proof #1217): x_bf16, x_fp8, and row_scale are pairwise disjoint, 128B-aligned,
 // and sized for [k, rows] BF16, [k, rows] FP8, and [64, rows] FP32 with k > 0 && k % 128 == 0.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_quant_bf16_row(
@@ -231,7 +231,7 @@ pub(crate) fn emit_quant_bf16_row(
 }
 
 /// Emits `K::NcFp8DescaleBf16`: single-pass `out[n, r] = bf16(f32(raw[n, r]) * f32(w_scale[n]) * row_scale[0, r])`.
-// TODO(rusty-bends-overhaul): out_bf16 is disjoint from raw_bf16, weight_scale, and row_scale,
+// TODO(proof #1217): out_bf16 is disjoint from raw_bf16, weight_scale, and row_scale,
 // 128B-aligned, and n > 0 && n % 128 == 0.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_descale_bf16(
@@ -273,7 +273,7 @@ pub(crate) fn emit_descale_bf16(
 /// Emits one FP8-143 MME GEMM (`x_fp8 * w_fp8^T -> raw_tmp`) followed by 1-launch
 /// `K::NcFp8DescaleBf16` (`raw_tmp * w_scale * row_scale -> out_bf16`) from an already-quantized
 /// `(x_fp8, row_scale)` activation pair.
-// TODO(rusty-bends-overhaul): fits_fp8_linear(k, n), raw_tmp is disjoint from x_fp8/w_fp8/out_bf16,
+// TODO(proof #1217): fits_fp8_linear(k, n), raw_tmp is disjoint from x_fp8/w_fp8/out_bf16,
 // and the descale node depends on every row-block GEMM node.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fp8_linear_from_quant(
@@ -343,7 +343,7 @@ pub(crate) fn emit_fp8_linear_bf16(
 /// `T = 64` writing/verification steps) uses `direct_dense::fp8_nk_by`'s 32,768-column repeated
 /// long walk (`<= 8` MME tiles per sub-block at `V = 262,144` instead of 512 unrepeated tiles),
 /// followed by ONE single-pass [`K::NcFp8DescaleBf16`] launch across all `rows`.
-// TODO(rusty-bends-overhaul): fits_fp8_linear(dim, vocab), all scratch and output spans are
+// TODO(proof #1217): fits_fp8_linear(dim, vocab), all scratch and output spans are
 // pairwise disjoint, sub-blocks partition `0..rows` exactly once, and the single descale node
 // depends on every sub-block GEMM node.
 #[allow(clippy::too_many_arguments)]
@@ -410,7 +410,7 @@ pub(crate) fn emit_fp8_head_projection(
 /// projection whose raw unscaled BF16 output is written directly into `raw_out` (skipping
 /// `K::NcFp8DescaleBf16` and returning `(row_scale, gemm_tails)` so the caller fuses descale into
 /// `emit_wres_wrs_rn*` or `K::NcWresWriteS`).
-// TODO(rusty-bends-overhaul): `raw_out` is disjoint from `x_bf16`, `w_fp8`, `x_fp8`, and
+// TODO(proof #1217): `raw_out` is disjoint from `x_bf16`, `w_fp8`, `x_fp8`, and
 // `row_scale`; `fits_fp8_linear(k, n)` holds; and `gemm_tails` covers every row-block GEMM node.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -497,7 +497,7 @@ pub(in crate::engine::nemochonk::cards) fn emit_fp8_fanout_bf16_bump(
 /// Emits `projs.len()` FP8-143 linear projections from an ALREADY-QUANTIZED `(x_fp8, row_scale)`
 /// activation pair (e.g. emitted by a dual BF16+FP8 fused wide-residual + RMSNorm kernel),
 /// eliminating the standalone `K::NcBf16ToFp8Row` launch and its BF16 HBM read pass.
-// TODO(rusty-bends-overhaul): every projection's `raw_tmp` is disjoint from `x_fp8`, `row_scale`,
+// TODO(proof #1217): every projection's `raw_tmp` is disjoint from `x_fp8`, `row_scale`,
 // and all outputs, and every projection depends on `after` (the dual read+norm producer).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -544,7 +544,7 @@ pub(in crate::engine::nemochonk::cards) type RowProjection = (u32, Span, Option<
 /// Emits the products of one BF16 input in the loaded format of the weights.
 ///
 /// Returns every node that a reader of the outputs must follow.
-// TODO(rusty-bends-overhaul): FP8 weights are read by FP8 products only, together with their scales.
+// TODO(proof #1217): FP8 weights are read by FP8 products only, together with their scales.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine::nemochonk::cards) fn emit_row_projections_bump(
@@ -582,7 +582,7 @@ pub(in crate::engine::nemochonk::cards) fn emit_row_projections_bump(
 /// Emits `nc_fp8_descale_bf16_pair_gaudi2.o`: fuses 2 sibling FP8 GEMM descalers sharing one
 /// `row_scale [64, rows]` into a single 24-TPC balanced Large-VLM launch (`0` bit diffs vs 2×
 /// `K::NcFp8DescaleBf16`).
-// TODO(rusty-bends-overhaul): `out0` and `out1` are pairwise disjoint from each other and from all
+// TODO(proof #1217): `out0` and `out1` are pairwise disjoint from each other and from all
 // 5 input spans, 128B-aligned, with `n0, n1 > 0 && % 128 == 0` and `rows > 0`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -636,7 +636,7 @@ pub(in crate::engine::nemochonk::cards) fn emit_descale_bf16_pair(
 /// Emits `nc_fp8_descale_bf16_triple_gaudi2.o`: fuses 3 sibling FP8 GEMM descalers sharing one
 /// `row_scale [64, rows]` into a single 24-TPC balanced Large-VLM launch (`0` bit diffs vs 3×
 /// `K::NcFp8DescaleBf16`).
-// TODO(rusty-bends-overhaul): `out0`, `out1`, `out2` are pairwise disjoint from each other and
+// TODO(proof #1217): `out0`, `out1`, `out2` are pairwise disjoint from each other and
 // from all 7 input spans, 128B-aligned, with `n0, n1, n2 > 0 && % 128 == 0` and `rows > 0`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]
@@ -714,7 +714,7 @@ pub(in crate::engine::nemochonk::cards) fn emit_descale_bf16_triple(
 /// Use on decode (where sibling projections share a downstream barrier and small widths underutilize
 /// 24 TPCs) and on prefill ONLY for sibling tails where MME||TPC overlap is preserved (e.g. DSA
 /// `[wk, wv]` after `wq`).
-// TODO(rusty-bends-overhaul): every projection's `raw_tmp` is disjoint from `x_fp8`, `row_scale`,
+// TODO(proof #1217): every projection's `raw_tmp` is disjoint from `x_fp8`, `row_scale`,
 // and all outputs, and the fused descale node depends on every projection's MME GEMM node(s).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(clippy::too_many_arguments)]

@@ -1,4 +1,4 @@
-//! The slot decisions of `gaudium_base::verified`: how many prefix slots a plan is granted, the life of a slot
+//! The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot
 //! that is filled, read and retired, and the pool of decoder slots.
 #![dialect(Rust)]
 use super::{num, product, sum, Num};

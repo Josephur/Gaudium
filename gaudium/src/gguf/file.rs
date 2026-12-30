@@ -7,7 +7,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::safetensors::MappedShard;
-use crate::verified as v;
+use crate::decisions as v;
 
 use super::cursor::parse;
 use super::dequant;

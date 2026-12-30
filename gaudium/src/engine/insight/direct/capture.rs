@@ -84,7 +84,7 @@ impl Writer {
 
     /// The committed `rows` of a step's plane, whose rows lie `stride`
     /// bytes apart. Row `i` read reply token `gen_from + i`.
-    // TODO(rusty-bends-overhaul): every row copied lies inside the plane
+    // TODO(proof #1217): every row copied lies inside the plane
     // that was read, and a record is written whole or not at all.
     pub(crate) fn rows(
         &mut self,
@@ -157,7 +157,7 @@ impl Reader {
     }
 
     /// Every whole record written since the last call.
-    // TODO(rusty-bends-overhaul): lengths are capped before any allocation.
+    // TODO(proof #1217): lengths are capped before any allocation.
     pub(crate) fn take(&mut self) -> Result<Vec<Record>, String> {
         let end = self
             .file

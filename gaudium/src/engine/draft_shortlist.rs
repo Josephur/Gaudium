@@ -145,7 +145,7 @@ pub fn draft_shortlist_weight_bytes(dim: u64, vocab: usize) -> Result<u64, Strin
 /// Parses a draft shortlist size specification (`None`, `"0"`/`"off"`/`"full"` = the full BF16 head,
 /// `"fp8"`/`"full-fp8"` = full vocab in FP8, or a multiple of `256` in
 /// `65,536..=131,072` or equal to `full_vocab_size`).
-// TODO(rusty-bends-overhaul): every nonzero returned size satisfies
+// TODO(proof #1217): every nonzero returned size satisfies
 // `MIN_DRAFT_SHORTLIST_VOCAB <= v <= full_vocab_size` and `v % DRAFT_SHORTLIST_ALIGN == 0`.
 pub fn parse_draft_shortlist_vocab(
     raw: Option<&str>,
@@ -279,7 +279,7 @@ pub fn is_identity_prefix(ids: &[i32]) -> bool {
 ///    distribution across Latin, Cyrillic, CJK, code, JSON, and other scripts — no ASCII-only bias).
 ///
 /// The returned IDs are sorted strictly ascending so lowest-ID tie breaking matches full argmax.
-// TODO(rusty-bends-overhaul): returned vector has exact length `shortlist_vocab`, strictly
+// TODO(proof #1217): returned vector has exact length `shortlist_vocab`, strictly
 // ascending unique IDs, and every ID lies in `0..full_vocab_size`.
 pub fn select_draft_shortlist_ids_from_vocab_bytes(
     full_vocab_size: usize,
@@ -428,7 +428,7 @@ pub struct PackedDraftShortlistHead {
 
 /// Quantizes the ordered rows `ordered_ids` of a BF16 LM-head `[full_vocab, dim]` into Gaudi 2
 /// `fp8_143` weights with exact zero-clip upward power-of-two per-row BF16 weight scales.
-// TODO(rusty-bends-overhaul): every row's scale is a finite positive power of two >= MIN_WEIGHT_SCALE
+// TODO(proof #1217): every row's scale is a finite positive power of two >= MIN_WEIGHT_SCALE
 // so no weight clips in e4m3; `vocab_map_interleaved` bijectively encodes `ordered_ids` in 128-blocks.
 #[cfg(test)]
 pub fn pack_shortlist_head_fp8(
@@ -673,7 +673,7 @@ impl DraftShortlistGate {
 
     /// Returns `true` iff this request should draft using the shortlist head; `false` switches
     /// the request to the full head (still exact K=0 on target verify).
-    // TODO(rusty-bends-overhaul): depends solely on the request's committed tokens in `tracker`
+    // TODO(proof #1217): depends solely on the request's committed tokens in `tracker`
     // and static `in_shortlist` / `max_oov_rate` (deterministic across runs and cards).
     pub fn should_use_shortlist(&self, tracker: &ShortlistLaneTracker) -> bool {
         if self.max_oov_rate >= 1.0 {
@@ -773,7 +773,7 @@ fn space_2d(nx: u32, ny: u32) -> Result<IndexSpace, String> {
     })
 }
 
-// TODO(rusty-bends-overhaul): every draft_shortlist kernel validator enforces exact tensor
+// TODO(proof #1217): every draft_shortlist kernel validator enforces exact tensor
 // dimensions, alignment (`C % 256 == 0`, `V % 128 == 0`, `NB = ceil(V / 1024)`), non-overlapping
 // outputs, and exact index-space coverage.
 fn validate_draft_rmsnorm_fp8(

@@ -35,7 +35,7 @@ use std::{
 
 // The target's first RMSNorm rounds the incremented BF16 weight before
 // the product. A later add+norm takes its own unmodified coefficient.
-// TODO(rusty-bends-overhaul): only the single-use L0 target weight folds.
+// TODO(proof #1217): only the single-use L0 target weight folds.
 fn offset_scale(bytes: &[u8], width: u64) -> Result<Vec<u8>> {
     if bytes.len() as u64 != width {
         return Err("invalid input norm width".into());
@@ -117,7 +117,7 @@ fn has_dspine_fp8_cache(dir: Option<&Path>, base: &str, n: u64, k: u64) -> bool 
 /// `[bytes_held_until_sent, extra_scratch_while_making]` for one target weight `name` of `bytes`
 /// bytes that [`Weights::pack`] allocates on the host heap; `None` when the tensor is borrowed
 /// directly from a mapped checkpoint or cache file.
-// TODO(rusty-bends-overhaul): every target weight for which `Weights::pack` produces `Cow::Owned`
+// TODO(proof #1217): every target weight for which `Weights::pack` produces `Cow::Owned`
 // returns `Some([bytes, beside])` with `bytes == layout.fields[name].bytes`.
 fn target_owned_weight(
     name: &str,
@@ -197,7 +197,7 @@ fn target_owned_weight(
 
 /// The host-memory steps of [`Weights::upload`] (`Stage`s), derived from `l`, `spec`, `drafter`,
 /// on-disk caches and `threads` ([`load_threads`](crate::engine::direct_load::packing::load_threads)).
-// TODO(rusty-bends-overhaul): every owned weight, RoPE table, scale copy and drafter buffer
+// TODO(proof #1217): every owned weight, RoPE table, scale copy and drafter buffer
 // allocated during `Weights::pack` is accounted for at or above its concurrent host-RAM peak.
 pub(super) fn weight_steps(
     l: &Layout,
@@ -408,7 +408,7 @@ impl Checkpoints {
     }
 
     /// Asked with the card open, before the first copy.
-    // TODO(rusty-bends-overhaul): no tensor is copied from a file that is not the one whose header was checked.
+    // TODO(proof #1217): no tensor is copied from a file that is not the one whose header was checked.
     pub(super) fn unchanged(&self) -> Result<()> {
         let draft = self.draft.as_ref().map(|d| match d {
             DraftFiles::DSpine(_, _, store) | DraftFiles::DFlash2(_, store) => store,
@@ -417,7 +417,7 @@ impl Checkpoints {
     }
 }
 
-// TODO(rusty-bends-overhaul): upload uses the validated snapshot and the planned BF16 blocks.
+// TODO(proof #1217): upload uses the validated snapshot and the planned BF16 blocks.
 pub(super) fn upload_scales(
     cfg: &crate::engine::EngineConfig, model: &ModelSpec,
 ) -> std::result::Result<BTreeMap<String, crate::fp8::ActScale>, String> {
@@ -498,7 +498,7 @@ impl<'env> Uploader<'_, 'env> {
     }
     /// [`Self::put`] of a matrix that goes up as it is, with the first bytes of its chunks. Waits
     /// until they are taken.
-    // TODO(rusty-bends-overhaul): every head comes from the bytes that went up, each chunk once.
+    // TODO(proof #1217): every head comes from the bytes that went up, each chunk once.
     fn put_sampled(&mut self, name: &str, data: &'env [u8]) -> Result<ChunkHeads> {
         const STEP: usize = dspine::LM_HEADS_STEP;
         const WIDTH: usize = dspine::LM_HEADS_WIDTH;
@@ -514,7 +514,7 @@ impl<'env> Uploader<'_, 'env> {
         let heads = parts.into_iter().flat_map(|p| p.1).collect();
         ChunkHeads::taken(data, STEP, WIDTH, heads).ok_or_else(|| format!("{name} was not read whole").into())
     }
-    // TODO(rusty-bends-overhaul): the two projections occupy one whole
+    // TODO(proof #1217): the two projections occupy one whole
     // checkpoint-backed weight in order, with no transform or padding.
     fn concat(&mut self, name: &str, parts: &[&'env [u8]]) -> Result<()> {
         if !name.ends_with("_W_qkvz") || self.scales.contains(name) || parts.len() != 2 || parts.iter().any(|b| b.is_empty()) {
@@ -603,7 +603,7 @@ impl Weights<'_> {
         // FP8 K/V: the keys and queries take their scales from the layer's norm weights. The
         // values take none (V / 2).
         packer.kv8 = l.kv8();
-        // TODO(rusty-bends-overhaul): the FP8 key and query scales leave room for the gain of
+        // TODO(proof #1217): the FP8 key and query scales leave room for the gain of
         // every form of positions a request of this load can take.
         let (rope, ctx) = self.rope;
         packer.rope_gain = rope.gain(ctx);
@@ -633,7 +633,7 @@ impl Weights<'_> {
             let mut heads = None;
             for name in weights.keys() {
                 if dspine::is_drafter_weight(name) || dflash2::is_drafter_weight(name) {
-                    // TODO(rusty-bends-overhaul): a seed never reads a drafter weight.
+                    // TODO(proof #1217): a seed never reads a drafter weight.
                     if self.draft.is_none() {
                         return Err(format!("drafter weight {name} in a DFusion seed layout").into());
                     }

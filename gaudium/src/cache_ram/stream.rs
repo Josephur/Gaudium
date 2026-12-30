@@ -2,7 +2,7 @@
 //! plus entry inspection helpers.
 
 use crate::engine::qwen3::prefix_cache::{shared_rows, ImageId};
-use crate::verified::{
+use crate::decisions::{
     hc_begin_write, hc_end_write, hc_may_read, hc_readable, hc_room, hc_take_now, hc_tiles,
     pc_boundary, HcEntry, HcRoom,
 };
@@ -13,7 +13,7 @@ use super::{EngineId, HostCache};
 impl HostCache {
     /// Longest complete, single-tile snapshot at or below the requested position.
     /// The engine identity covers non-token inputs such as image digests.
-    // TODO(rusty-bends-overhaul): incoming snapshots and mismatched rows cannot be resumed.
+    // TODO(proof #1217): incoming snapshots and mismatched rows cannot be resumed.
     pub(crate) fn snapshot_for(&self, engine: EngineId, prompt: &[i32], limit: usize) -> Option<(u64, usize)> {
         self.entries.iter().filter(|(_, e)| {
             e.engine == engine && !e.incoming && hc_may_read(e.life, 1)
@@ -25,7 +25,7 @@ impl HostCache {
 
     /// Borrow one whole, immutable snapshot. The store stays borrowed until the
     /// last chunk has been copied, so the mapping cannot leave during a read.
-    // TODO(rusty-bends-overhaul): a snapshot borrow is bounded by both its row mapping and the store lock.
+    // TODO(proof #1217): a snapshot borrow is bounded by both its row mapping and the store lock.
     pub(crate) fn snapshot_body(&mut self, id: u64, len: u64) -> Option<&[u8]> {
         let e = self.entries.get_mut(&id)?;
         if e.incoming || e.rows.len() != 1 || !hc_may_read(e.life, 1) {
@@ -80,7 +80,7 @@ impl HostCache {
     /// state behind `tiles` whole tiles) to `out`. The checksum the block was saved with. An error
     /// says that the entry no longer holds the first `tiles` tiles of a prompt of the tokens `ids`
     /// whose rows hold `images` besides them.
-    // TODO(rusty-bends-overhaul): what is copied belongs to a prompt that starts with `ids` and has the
+    // TODO(proof #1217): what is copied belongs to a prompt that starts with `ids` and has the
     // same images in these tiles: the entry is asked every time, under the lock that covers the copy.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_out(
@@ -123,7 +123,7 @@ impl HostCache {
     /// A prompt from a file starts to come in: an entry of its own, which nothing resumes from before
     /// its state is there. `need`: the bytes of each of its `tiles` tiles, and of its state. An error
     /// says why there is no room for all of it, and nothing was changed.
-    // TODO(rusty-bends-overhaul): it is never an entry some lane has a record of: those equal what the
+    // TODO(proof #1217): it is never an entry some lane has a record of: those equal what the
     // lane saved. No lane saves into it before it is whole.
     pub fn open_incoming(
         &mut self,
@@ -169,7 +169,7 @@ impl HostCache {
     }
 
     /// The file of entry `id` ended early: the entry goes, unless all of it is there.
-    // TODO(rusty-bends-overhaul): no entry that a lane saved into is dropped here.
+    // TODO(proof #1217): no entry that a lane saved into is dropped here.
     pub fn drop_incoming(&mut self, id: u64) {
         if self.entries.get(&id).is_some_and(|e| e.incoming) {
             self.remove(id);
@@ -203,7 +203,7 @@ impl HostCache {
     /// The next tile of entry `id`, which fills, or with `state` the state behind `at` whole tiles of its
     /// prompt, is whole in `block`. A state may come before its rows: nothing resumes from it until they
     /// are there. `false`: the entry is not where it was, and the block is given back.
-    // TODO(rusty-bends-overhaul): tiles are added in order, each once, and a position is one to resume
+    // TODO(proof #1217): tiles are added in order, each once, and a position is one to resume
     // from only behind all of its tiles and its state.
     pub fn put_filled(
         &mut self,
@@ -241,7 +241,7 @@ impl HostCache {
 
     /// Nothing more comes into entry `id`, which filled: it is an entry like any other, with at most
     /// `cap` positions, or goes when nothing can resume from it.
-    // TODO(rusty-bends-overhaul): afterwards no entry has a position past its rows.
+    // TODO(proof #1217): afterwards no entry has a position past its rows.
     pub fn filled(&mut self, id: u64, cap: u64, upto: u64) {
         let Some(e) = self.entries.get_mut(&id).filter(|e| e.incoming) else {
             return;
@@ -277,7 +277,7 @@ impl HostCache {
     /// The rows of tile `at` of entry `id`, or with `state` the state behind its first `at` tiles,
     /// are whole in `block` and have this checksum. `false`: the entry is not where it was, and the
     /// block is given back.
-    // TODO(rusty-bends-overhaul): tiles are added in order, each once, and a state only behind all of
+    // TODO(proof #1217): tiles are added in order, each once, and a state only behind all of
     // the tiles it needs. The entry holds the file's prompt: with its state it stops being incoming,
     // and takes no more blocks.
     pub fn put_block(&mut self, id: u64, at: u64, state: bool, mut block: Block, sum: u64) -> bool {

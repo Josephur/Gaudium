@@ -336,10 +336,10 @@ checkpoint directory, a GGUF file or a shard of a split GGUF checkpoint.
 
 Legacy spelling: --inspect-model <checkpoint>.
 
-Gaudium — Intel Gaudi 2 Inference Engine (RustyBends v1)
+Gaudium — Intel Gaudi 2 Inference Engine
 
 Usage:
-  gaudium                                   Run verified-core self-check
+  gaudium                                   Run a self-check of the decision functions
   gaudium --inspect-model <dir|file.gguf>   Validate config.json & Safetensors, or a GGUF
                                             model (a .gguf file, any shard of a split one,
                                             or a directory of them without config.json):

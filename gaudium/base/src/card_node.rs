@@ -63,7 +63,7 @@ pub fn control_number(file_name: &str) -> Option<u32> {
     file_name.rsplit_once("_controlD")?.1.parse().ok()
 }
 
-// TODO(rusty-bends-overhaul): a node is returned only if it is the open card's, or none is open and it is
+// TODO(proof #1217): a node is returned only if it is the open card's, or none is open and it is
 // the named one, or none is named and it is the only one; an open card that is not the named one is an error.
 pub fn node_of(mut open: Vec<String>, named: Option<&str>, nodes: &Path, by: &Readers) -> Result<Option<PathBuf>, String> {
     let named = named.map(PathBuf::from);

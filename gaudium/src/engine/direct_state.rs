@@ -80,7 +80,7 @@ pub(super) struct FileKey<'a> {
 
 impl FileKey<'_> {
     /// The files of a load with one lane or several, which write the same bytes for a prompt.
-    // TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the same
+    // TODO(proof #1217): two loads of one build with equal keys write the same bytes for the same
     // prompt.
     fn store(&self, cfg: &Config, of: &Contents) -> Result<Store> {
         let mut key = direct_files::identity(self.engine, self.kernels, self.switches, self.target)?;
@@ -96,7 +96,7 @@ impl FileKey<'_> {
 }
 
 /// `pairs` as few copies: those that lie behind one another on both sides are one.
-// TODO(rusty-bends-overhaul): the pairs cover the bytes of the ones given, each once and with the same
+// TODO(proof #1217): the pairs cover the bytes of the ones given, each once and with the same
 // partner.
 fn joined(pairs: impl IntoIterator<Item = (Span, Span)>, within: [Span; 2]) -> Result<Vec<(Span, Span)>> {
     let end = |s: Span| s.address() + s.bytes();
@@ -117,7 +117,7 @@ impl PromptState {
     /// The same state at another place, a lane's or a shelf's: its append-only caches, in the order of
     /// [`Self::caches`], and the parts of the rest, in the order of a file (none for a shelf, whose state is a
     /// kept position's).
-    // TODO(rusty-bends-overhaul): every form has as many caches there, each of whole chunks, and every part
+    // TODO(proof #1217): every form has as many caches there, each of whole chunks, and every part
     // of the state its size.
     pub(super) fn at(&self, caches: &[Span], state: &[Span]) -> Result<Self> {
         let same = state.is_empty() || self.parts().map(|s| s.bytes()).eq(state.iter().map(|s| s.bytes()));
@@ -133,7 +133,7 @@ impl PromptState {
     }
 
     /// Whether every reader of this description can take it.
-    // TODO(rusty-bends-overhaul): no byte is described twice, and the rows of a position end a group of a
+    // TODO(proof #1217): no byte is described twice, and the rows of a position end a group of a
     // file and lie in whole chunks.
     pub(super) fn check(&self) -> std::result::Result<(), String> {
         let no = |why: &str| Err(format!("{} prompt state: {why}", self.what));
@@ -153,7 +153,7 @@ impl PromptState {
     }
 
     /// The rows every cache holds.
-    // TODO(rusty-bends-overhaul): no cache is shorter than this, and none longer.
+    // TODO(proof #1217): no cache is shorter than this, and none longer.
     fn held(&self) -> std::result::Result<u64, String> {
         let mut rows = self.rows.iter().flat_map(|p| p.caches.iter().map(|c| {
             let row = p.heads * p.row_bytes;
@@ -196,7 +196,7 @@ impl PromptState {
     }
 
     /// Where the copy of a position at `place` has each part of the state, in the order of a file.
-    // TODO(rusty-bends-overhaul): the parts tile `place`, each where the copies of a kept position put it.
+    // TODO(proof #1217): the parts tile `place`, each where the copies of a kept position put it.
     pub(super) fn copied(&self, place: Span) -> Result<Vec<Span>> {
         let moves = direct_prefix::moves(&self.live(), place)?;
         self.parts().map(|part| moves.iter().find(|m| m.0 == *part).map(|m| m.1).ok_or_else(|| "a part of the state without its copy".into())).collect()
@@ -220,7 +220,7 @@ impl PromptState {
     }
 
     /// What a file holds of a prompt.
-    // TODO(rusty-bends-overhaul): loads of one checkpoint and one set of formats write the same bytes for a
+    // TODO(proof #1217): loads of one checkpoint and one set of formats write the same bytes for a
     // prompt, whatever their contexts, lanes and prompt tiles.
     pub(super) fn contents(&self) -> Contents {
         Contents { rows: self.rows.clone(), group: self.group, state: self.state.clone(), drafter: self.drafter.clone() }
@@ -285,7 +285,7 @@ impl PromptState {
 
     /// What a load with `count` shelves tells its lanes of them, each with this state (a load without a
     /// shelf has none to describe).
-    // TODO(rusty-bends-overhaul): a prompt of this many rows has a place in every cache of a shelf.
+    // TODO(proof #1217): a prompt of this many rows has a place in every cache of a shelf.
     pub(super) fn shelves(&self, count: usize) -> Shelves {
         match self.held() {
             Ok(rows) if count > 0 => Shelves { count, rows, row_bytes: self.rows.iter().map(|p| p.caches.len() as u64 * p.heads * p.row_bytes).sum() },
@@ -296,7 +296,7 @@ impl PromptState {
     /// What moves between this state, which the prompts are read on, and `to`, that of a lane or a shelf
     /// ([`Self::at`]): the state whole, the caches by chunks. `more`: what else goes with the state; `within`: the
     /// allocations of the two sides.
-    // TODO(rusty-bends-overhaul): the pairs hold every part and every cache of `to` once, and chunk `c`
+    // TODO(proof #1217): the pairs hold every part and every cache of `to` once, and chunk `c`
     // holds the rows of chunk `c` of each cache.
     pub(super) fn stage_pairs(&self, to: &Self, more: Option<(Span, Span)>, within: [Span; 2]) -> Result<StagePairs> {
         let mut state = joined(self.parts().copied().zip(to.parts().copied()), within)?;
@@ -363,7 +363,7 @@ impl Prompts {
 
     /// Where the tile that starts at row `from` ends at the latest: at the prompt's end, or, for one that is
     /// read ahead, at the next row a request may stop it at.
-    // TODO(rusty-bends-overhaul): no tile of a prompt that is read ahead has more than `AHEAD_BLOCK` rows,
+    // TODO(proof #1217): no tile of a prompt that is read ahead has more than `AHEAD_BLOCK` rows,
     // and every other prompt is read in the tiles it always was.
     pub(super) fn tile_end(&self, from: u64, len: u64) -> u64 {
         match &self.reading {
@@ -396,7 +396,7 @@ impl Prompts {
 
     /// The request was cancelled, its tiles drained up to row `rows`: keeps them for the request
     /// that asks again. After its prompt's last row there is nothing left to do.
-    // TODO(rusty-bends-overhaul): the state is kept only at a position a cold read is resumed at.
+    // TODO(proof #1217): the state is kept only at a position a cold read is resumed at.
     pub(super) fn stopped(&mut self, session: &mut DagSession, rows: u64, guard: Guard) -> std::result::Result<(), String> {
         let Some((prompt, marks, _)) = self.reading.take() else { return Ok(()) };
         let whole = rows.is_multiple_of(self.every);
@@ -407,7 +407,7 @@ impl Prompts {
     }
 
     /// The request failed, while its prompt was read or behind it: nothing the lane holds is kept.
-    // TODO(rusty-bends-overhaul): the next request starts at row 0, wherever this one failed.
+    // TODO(proof #1217): the next request starts at row 0, wherever this one failed.
     pub(super) fn failed(&mut self) {
         self.reading = None;
         self.kept.failed();

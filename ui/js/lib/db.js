@@ -48,6 +48,9 @@ export async function listConversations() {
   return (all || []).sort((a, b) => b.updated - a.updated);
 }
 
+// The chats that end with this page, because the browser gives it no database.
+export async function chatsInMemory() { return (await open()) ? [] : [...mem.convs.keys()]; }
+
 export async function loadTree(id) {
   const d = await open();
   if (!d) return mem.trees.get(id) || null;

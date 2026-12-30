@@ -19,7 +19,7 @@ models, drafters, media and active NIC services.
 - **The API key** (`--api-key`, or `GAUDIUM_API_KEY`): a request presents it as
   `Authorization: Bearer <key>` or `x-api-key: <key>`. With no key configured every route is open. With
   one, only `GET /health` and the Web UI's files are answered without it; every other route, listed or
-  not, gets `401` (the gate is the verified `route_admit` in `verified/route_auth.bend`; the route table
+  not, gets `401` (the gate is the verified `route_admit` in `gaudium/decisions/src/route_auth.rs`; the route table
   is `server/routes.rs`). A request under `/v1/` or `/gaudium/` that the table does not list also needs
   the key, so a new route is closed by default.
 - **Errors** are JSON. The chat, completion and Responses routes answer in the OpenAI shape
@@ -618,9 +618,9 @@ context ends it. The server watches every reply for this and cuts it. The guard 
   1 to 1048576). `GET /props` reports the server's setting as `loop_guard` (`enabled`, `repeats`,
   `tokens`, `max_period`).
 
-The rules are verified (`gaudium/verified/loop_guard.bend`: when a run of repeats counts and trips, and
-that a cut is final; `gen_end_guarded` in `tool_calls.bend`: how a cut reply ends; `cb_loop_need` in
-`circuit_breaker.bend`: the threshold of each period).
+The rules are verified (`gaudium/decisions/src/loop_guard.rs`: when a run of repeats counts and trips, and
+that a cut is final; `gen_end_guarded` in `gaudium/decisions/src/tool_calls.rs`: how a cut reply ends; `cb_loop_need` in
+`gaudium/decisions/src/circuit_breaker.rs`: the threshold of each period).
 
 **In place of `--circuit-breaker`**, which is retired: `--loop-guard 8,128` ends a loop at the breaker's thresholds.
 The logits of every request are checked for NaN and infinity without an option, and a request with such a value ends
@@ -813,7 +813,7 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 
 | `type` | When | Content |
 |---|---|---|
-| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui`, and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
+| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui` (`page`: the identity of the chat page's files, null without a Web UI), and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
 | `engine` | connect, and every state change | the same object as `GET /gaudium/engine` |
 | `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
 | `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (time split of a step and HBM traffic: `profiling.md`) |

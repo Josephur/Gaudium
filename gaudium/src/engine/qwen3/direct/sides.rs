@@ -15,7 +15,7 @@ fn row_bytes(l: &Layout) -> u64 {
 }
 
 /// Where both sides of layer `layer` start in the arena, and the rows of a side.
-// TODO(rusty-bends-overhaul): the two sides are equal, hold whole rows and lie directly behind each
+// TODO(proof #1217): the two sides are equal, hold whole rows and lie directly behind each
 // other in the state of the layout.
 pub(super) fn of(l: &Layout, layer: usize) -> Result<(u64, u32)> {
     let side = |i: usize| l.fields.get(&format!("#L{layer}.cs.{i}")).ok_or_else(|| format!("layer {layer} has no side {i}"));
@@ -64,7 +64,7 @@ impl Sides {
     }
 
     /// Whether a step of `t` rows may run with `word`: the kernel computes both addresses from it.
-    // TODO(rusty-bends-overhaul): in every layer the row read and the `t` rows written are aligned, lie
+    // TODO(proof #1217): in every layer the row read and the `t` rows written are aligned, lie
     // within the layer's two sides and never on the same side.
     fn check(&self, word: u32, t: u32) -> Result<()> {
         let (word, t, rows) = (u64::from(word), u64::from(t), u64::from(self.rows));

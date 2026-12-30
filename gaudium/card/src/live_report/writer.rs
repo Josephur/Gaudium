@@ -222,7 +222,7 @@ impl Writer {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a poisoned wake mailbox still lets callers wake or stop the
+    // TODO(proof #1217): a poisoned wake mailbox still lets callers wake or stop the
     // writer and lets the worker publish any pending forced update before retiring its record.
     fn lock_wake(&self) -> std::sync::MutexGuard<'_, Wake> {
         self.wake.lock().unwrap_or_else(|e| e.into_inner())

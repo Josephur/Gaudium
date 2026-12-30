@@ -103,7 +103,7 @@ impl CardLog {
     }
 
     /// After the command that [`Self::before`] described; `rep` takes along what the card counted.
-    // TODO(rusty-bends-overhaul): counts leave the reporter only with an answer that carries them.
+    // TODO(proof #1217): counts leave the reporter only with an answer that carries them.
     pub(crate) fn after(&mut self, live: Option<&LiveReporter>, did: Did, rep: &mut WorkerReply) {
         let Some(live) = live else { return };
         match did {
@@ -184,7 +184,7 @@ impl LaneFeed for ReportedFeed<'_> {
 
 /// `out` of a request of `prompt` tokens, which also tells `live` how it goes. It is called on the
 /// thread that runs the steps, whose time marks become the split of a step.
-// TODO(rusty-bends-overhaul): a request that started ends once, and the last one of the card ends the
+// TODO(proof #1217): a request that started ends once, and the last one of the card ends the
 // report.
 fn reported(
     mut out: Box<dyn FnMut(LaneOut) + Send>,

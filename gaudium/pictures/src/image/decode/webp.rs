@@ -326,7 +326,7 @@ impl<'a> Parser<'a> {
 gaudium_both::same_bits_by_eq!(Layout<'_>);
 
 /// Reads the container: canvas, frames and the EXIF chunk, in the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): every alpha, image and EXIF range of an accepted layout lies inside `data`, and the
+// TODO(proof #1217): every alpha, image and EXIF range of an accepted layout lies inside `data`, and the
 // canvas and each frame have fewer than 2^32 pixels (`gr_webp` in gaudium/rattle/rt/src/media/webp.rt proves that
 // the Rattle text reads nothing outside the file; the ranges it returns are checked again where they are sliced).
 #[cfg_attr(feature = "rattle", track_caller)]

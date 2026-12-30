@@ -65,7 +65,7 @@ pub struct Lbf16Encoded {
 }
 
 // A nibble selects a high byte. Adjacent nibbles in the byte feed columns 256 apart.
-// TODO(rusty-bends-overhaul): for col below 512 the index is below 256 and the result below 16.
+// TODO(proof #1217): for col below 512 the index is below 256 and the result below 16.
 #[inline]
 fn e4_nibble(e4_row: &[u8], col: usize) -> u8 {
     let q = col >> 7;
@@ -112,7 +112,7 @@ impl Lbf16Encoded {
     }
 
     /// Exact HBM byte footprint when placing all 4 sub-tensors back-to-back at 128 B alignment.
-    // TODO(rusty-bends-overhaul): aligned_hbm_bytes equals the exact Arena consumption of
+    // TODO(proof #1217): aligned_hbm_bytes equals the exact Arena consumption of
     // Lbf16TileSpans::reserve and is always >= compressed_bytes.
     pub fn aligned_hbm_bytes(&self) -> u64 {
         let a = |n: u64| {
@@ -140,7 +140,7 @@ impl Lbf16Encoded {
 
     /// Verify all canonical structural, LUT-replication, shape, alignment, and CSR escape
     /// invariants of this block (one CSR pair for each aligned pair containing an escape marker).
-    // TODO(rusty-bends-overhaul): valid blocks satisfy exact tensor dimensions, 16x replicated LUT,
+    // TODO(proof #1217): valid blocks satisfy exact tensor dimensions, 16x replicated LUT,
     // monotonic CSR offsets in 0..=n_esc, increasing canonical escape coordinates per worker, and
     // one patch per aligned pair containing at least one (15, 255) marker.
     pub fn validate(&self) -> Result<(), String> {
@@ -208,7 +208,7 @@ impl EscDataView for EscDataLeBytes<'_> {
 
 /// Verify all canonical structural, LUT-replication, shape, alignment, and CSR escape invariants
 /// over borrowed slices (shared by [`Lbf16Encoded::validate`] and zero-copy mapped cache loads).
-// TODO(rusty-bends-overhaul): valid blocks satisfy exact tensor dimensions, 16x replicated LUT,
+// TODO(proof #1217): valid blocks satisfy exact tensor dimensions, 16x replicated LUT,
 // monotonic CSR offsets in 0..=n_esc, increasing canonical escape coordinates per worker, and
 // one patch per aligned pair containing at least one (15, 255) marker.
 #[allow(clippy::too_many_arguments)]
@@ -288,7 +288,7 @@ pub fn validate_lbf16_slices<E: EscDataView + ?Sized>(
         ));
     }
     let mut counted_raw: u64 = 0;
-    // TODO(rusty-bends-overhaul): every patch belongs to the unique worker that stored its row.
+    // TODO(proof #1217): every patch belongs to the unique worker that stored its row.
     for (owner, range) in esc_meta.windows(2).enumerate() {
         let mut p = range[0] as usize;
         let p_end = range[1] as usize;
@@ -367,7 +367,7 @@ pub struct Lbf16Tile {
 
 impl Lbf16Tile {
     /// Validate this tile's 2D dimensions against its flattened LBF16 row count.
-    // TODO(rusty-bends-overhaul): tile_rows * tile_cols == encoded.rows * ROW_ELEMS with no overflow.
+    // TODO(proof #1217): tile_rows * tile_cols == encoded.rows * ROW_ELEMS with no overflow.
     pub fn validate(&self) -> Result<(), String> {
         let elems = u64::from(self.tile_rows)
             .checked_mul(u64::from(self.tile_cols))
@@ -401,7 +401,7 @@ pub struct Lbf16Tiled {
 
 impl Lbf16Tiled {
     /// Validate tile conservation: tiles partition the full matrix with zero gaps or overlap.
-    // TODO(rusty-bends-overhaul): tiles partition the tiled axis [0, axis_len) exactly once,
+    // TODO(proof #1217): tiles partition the tiled axis [0, axis_len) exactly once,
     // preserving total weight count rows * cols and every tile's CSR/shape invariants.
     pub fn validate(&self) -> Result<(), String> {
         if self.rows == 0 || self.cols == 0 || self.tile_extent == 0 || self.tiles.is_empty() {
@@ -489,7 +489,7 @@ impl Lbf16Tiled {
 /// Encode a contiguous BF16 slice (`len` a positive multiple of `1,024` elements) into `LBF16-4E` v7.
 ///
 /// Bit-exact for all 65,536 BF16 values (`±0.0`, subnormals, normals, `±Inf`, all NaN payloads).
-// TODO(rusty-bends-overhaul): decode_4e_bf16_ref(encode_4e_bf16(w)) == w for every valid BF16 slice w,
+// TODO(proof #1217): decode_4e_bf16_ref(encode_4e_bf16(w)) == w for every valid BF16 slice w,
 // and all output buffers and CSR offsets stay strictly within bounds.
 pub fn encode_4e_bf16(weights: &[u16]) -> Result<Lbf16Encoded, String> {
     encode_4e_bf16_bounded(weights, None)
@@ -498,7 +498,7 @@ pub fn encode_4e_bf16(weights: &[u16]) -> Result<Lbf16Encoded, String> {
 /// Like [`encode_4e_bf16`], aborting with `Err` if the block would exceed `max_esc_pairs` escape
 /// pairs — checking the Pass-1 lower bound before allocating output planes and enforcing the
 /// exact pair cap while populating `esc_data` so adversarial inputs cannot bloat host memory.
-// TODO(rusty-bends-overhaul): when max_esc_pairs == Some(cap), esc_data never exceeds cap * 2 u32s
+// TODO(proof #1217): when max_esc_pairs == Some(cap), esc_data never exceeds cap * 2 u32s
 // and returns Err iff encode_4e_bf16(weights) would yield n_esc > cap.
 pub fn encode_4e_bf16_bounded(
     weights: &[u16],
@@ -564,7 +564,7 @@ pub fn encode_4e_bf16_bounded(
                 let e4_row = &mut e4[r * 256..(r + 1) * 256];
                 let low_row = &mut low[r * ROW_ELEMS..(r + 1) * ROW_ELEMS];
                 let mut codes = [0u8; ROW_ELEMS];
-                // TODO(rusty-bends-overhaul): a dictionary miss or the literal marker is
+                // TODO(proof #1217): a dictionary miss or the literal marker is
                 // repaired exactly once, with the original aligned pair preserved verbatim.
                 for (c, &w) in row.iter().enumerate() {
                     let [lo, hi] = w.to_le_bytes();
@@ -643,7 +643,7 @@ pub fn encode_4e_bf16_bytes(weights_le: &[u8]) -> Result<Lbf16Encoded, String> {
 /// Pass 1 computes the exact 256-bin high-byte histogram and fast-paths whenever
 /// `non_top16 + counts[lut[15]] <= max_esc_pairs`. Otherwise Pass 2 counts the exact
 /// escape-pair total identical to [`encode_4e_bf16`].
-// TODO(rusty-bends-overhaul): returns Err iff encode_4e_bf16 over the concatenated slices would
+// TODO(proof #1217): returns Err iff encode_4e_bf16 over the concatenated slices would
 // produce n_esc > max_esc_pairs.
 pub fn check_tile_escape_budget_slices(
     name: &str,
@@ -760,7 +760,7 @@ pub fn check_nk_escape_budget_le_bytes(
 
 /// Software reference decoder mirroring the exact Gaudi 2 `lbf16_4e_asm_pf` kernel semantics
 /// (low-byte unpack + high-byte shuffle + CSR `st_tnsr_s` escape patching).
-// TODO(rusty-bends-overhaul): every memory read and write in decode_4e_bf16_ref stays within
+// TODO(proof #1217): every memory read and write in decode_4e_bf16_ref stays within
 // [0, rows * ROW_ELEMS) after encoded.validate() succeeds.
 pub fn decode_4e_bf16_ref(encoded: &Lbf16Encoded) -> Result<Vec<u16>, String> {
     encoded.validate()?;
@@ -794,7 +794,7 @@ pub fn decode_4e_bf16_ref(encoded: &Lbf16Encoded) -> Result<Vec<u16>, String> {
 ///
 /// Use the widest aligned tile that fits, allowing a smaller grid-aligned tail. The
 /// stream schedules that tail first so both reused banks grow monotonically.
-// TODO(rusty-bends-overhaul): chosen tile_rows satisfies 1 <= tile_rows <= rows,
+// TODO(proof #1217): chosen tile_rows satisfies 1 <= tile_rows <= rows,
 // tile_rows * cols * 2 <= max_tile_bytes, and every tile (including tail) has a positive
 // multiple of GRID_ELEMS elements and <= LBF16_MAX_ROWS LBF16 rows.
 pub fn choose_tile_rows(
@@ -846,7 +846,7 @@ pub fn choose_tile_rows(
 /// Suitable for checkpoint `[N, K]` matrices (zero transpose on host). Each tile's element
 /// count `cur_rows * cols` must be a positive multiple of `1,024` (`2 * 512`) and at most
 /// `LBF16_MAX_ROWS * 512`.
-// TODO(rusty-bends-overhaul): returned tiles cover every row in 0..rows exactly once with zero overlap.
+// TODO(proof #1217): returned tiles cover every row in 0..rows exactly once with zero overlap.
 pub fn encode_tiled_4e_bf16(
     weights: &[u16],
     rows: usize,
@@ -912,7 +912,7 @@ pub fn encode_tiled_4e_bf16_bounded(
 /// Stream-encode a row-major little-endian BF16 `[rows, cols]` byte slice into `[cur_rows, cols]`
 /// `TileLayout::Nk` tiles using a single reusable tile buffer (`<= tile_rows * cols * 2` B instead
 /// of allocating a full-matrix `Vec<u16>`).
-// TODO(rusty-bends-overhaul): produces a tiled matrix bit-identical to encode_tiled_4e_bf16 while
+// TODO(proof #1217): produces a tiled matrix bit-identical to encode_tiled_4e_bf16 while
 // holding at most one tile of decoded u16 weights in host memory.
 pub fn encode_tiled_4e_bf16_le_bytes(
     weights_le: &[u8],
@@ -993,7 +993,7 @@ pub fn encode_tiled_4e_bf16_le_bytes_with(
 /// Slice a checkpoint row-major `[N, K]` BF16 matrix along `N` into tiles of width `tile_n`,
 /// transpose each tile into contiguous `[K, cur_n]` (`TileLayout::Kn`) for SRAM-native
 /// `Gemm::bf16`, and encode each tile in `LBF16-4E` v7.
-// TODO(rusty-bends-overhaul): every element (n, k) of weights_nk moves once into (k, n - n0)
+// TODO(proof #1217): every element (n, k) of weights_nk moves once into (k, n - n0)
 // of the unique tile owning column n.
 pub fn encode_tiled_kn_from_nk_4e_bf16(
     weights_nk: &[u16],

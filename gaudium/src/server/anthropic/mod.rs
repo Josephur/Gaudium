@@ -138,8 +138,8 @@ pub fn usage_json(input_tokens: u64, output_tokens: u64) -> String {
 /// input.
 pub fn usage_json_cached(prompt_tokens: u64, reused: u64, output_tokens: u64) -> String {
     usage_json_parts(
-        crate::verified::pc_prefill_rows(prompt_tokens, reused),
-        crate::verified::pc_reused_rows(prompt_tokens, reused),
+        crate::decisions::pc_prefill_rows(prompt_tokens, reused),
+        crate::decisions::pc_reused_rows(prompt_tokens, reused),
         output_tokens,
     )
 }

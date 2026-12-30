@@ -1,6 +1,6 @@
 //! [kv8] FP8 K/V caches of the trunk's attention (`--kv-cache fp8`).
 //!
-//! What changes against the BF16 graphs, layer by layer (the rules are `verified/kv_cache.bend`,
+//! What changes against the BF16 graphs, layer by layer (the rules are `gaudium/decisions/src/kv_cache.rs`,
 //! the table's layout and sources `core/kv_cache.rs`):
 //! - the q block, the K / V caches and the softmax's P are `fp8_143`, so the QK and PV GEMMs run
 //!   on FP8 operands with FP32 accumulation (raw sums: the kernels apply the scales);
@@ -19,7 +19,7 @@ use crate::graph::{DataType as SynDataType, GraphBuilder};
 use crate::core::kv_cache::{
     Kv8Layer, KV8_TABLE_LEN,
 };
-use crate::verified::{
+use crate::decisions::{
     kv_is_fp8, kv_is_k8v4, kv_layer_dtype, kv_uses_fp8_qk, KvDtype,
 };
 
@@ -114,7 +114,7 @@ impl AttnKv {
     /// Inner dimension of `vcache`: packed nibbles (`dh / 2`) for `k8v4`, else `dh`.
     pub fn v_dim0(&self, dh: u64) -> u64 {
         if self.is_k8v4() {
-            crate::verified::kv_v_code_row_bytes(1, dh, self.dtype)
+            crate::decisions::kv_v_code_row_bytes(1, dh, self.dtype)
         } else {
             dh
         }
@@ -163,7 +163,7 @@ pub fn table_bytes_rows(spec: &ModelSpec, l: usize, qn_w: &[u8], kn_w: &[u8], ga
 mod tests {
     use super::*;
     use crate::graph::{DataType as SynDataType, GraphBuilder};
-    use crate::verified::{kv_batch_off, kv_tile_rows};
+    use crate::decisions::{kv_batch_off, kv_tile_rows};
 
     fn spec_27b(kv: KvDtype) -> ModelSpec {
         let cfg = r#"{
@@ -275,7 +275,7 @@ mod tests {
     /// followed by the softmax's P byte order.
     #[test]
     fn v_rows_are_a_permutation_inside_each_block() {
-        use crate::verified::{kv8_vpos, kv_wv_row, lane256};
+        use crate::decisions::{kv8_vpos, kv_wv_row, lane256};
         for d in [KvDtype::KvBf16, KvDtype::KvFp8] {
             let mut seen = [false; 256];
             for c in 0..256u64 {
@@ -312,8 +312,8 @@ mod tests {
         assert_eq!(cache_dtype(&f, "M_"), KvDtype::KvBf16);
         assert_eq!(trunk_dtype(&spec_27b(KvDtype::KvBf16)), KvDtype::KvBf16);
         // the V permutation blocks of the kernels (attn_prep VPERM / VPERM8)
-        assert_eq!(crate::verified::kv_vperm_rows(KvDtype::KvBf16), 128);
-        assert_eq!(crate::verified::kv_vperm_rows(KvDtype::KvFp8), 256);
+        assert_eq!(crate::decisions::kv_vperm_rows(KvDtype::KvBf16), 128);
+        assert_eq!(crate::decisions::kv_vperm_rows(KvDtype::KvFp8), 256);
     }
 
     /// The read-back's batch offsets follow the cache layout the attention prep writes
@@ -392,11 +392,11 @@ mod tests {
             }
         }
         // k8v4 shares BF16 W_v lane256 order and 128-row VPERM block
-        assert_eq!(crate::verified::kv_vperm_rows(KvDtype::KvK8v4), 128);
+        assert_eq!(crate::decisions::kv_vperm_rows(KvDtype::KvK8v4), 128);
         for c in 0..256u64 {
             assert_eq!(
-                crate::verified::kv_wv_row(c, 256, KvDtype::KvK8v4),
-                crate::verified::kv_wv_row(c, 256, KvDtype::KvBf16)
+                crate::decisions::kv_wv_row(c, 256, KvDtype::KvK8v4),
+                crate::decisions::kv_wv_row(c, 256, KvDtype::KvBf16)
             );
         }
     }
@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn k8v4_per_lane_kv_bytes() {
         use crate::core::kv_cache::{k_row_bytes, v_scale_row_bytes};
-        use crate::verified::kv_v_code_row_bytes;
+        use crate::decisions::kv_v_code_row_bytes;
 
         const GIB: u64 = 1 << 30;
         let n_attn = 16u64;

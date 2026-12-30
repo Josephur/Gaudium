@@ -141,7 +141,7 @@ pub fn log_mel(samples: &[f32], frames: usize) -> Result<Vec<f32>, gaudium_both:
 }
 
 /// The rows of [`log_mel`] from frame `first` on.
-// TODO(rusty-bends-overhaul): every row depends on its own frame's samples only, so the rows are the
+// TODO(proof #1217): every row depends on its own frame's samples only, so the rows are the
 // same however the frames are shared out.
 fn mel_rows(samples: &[f32], first: usize, out: &mut [f32]) {
     let win = window();

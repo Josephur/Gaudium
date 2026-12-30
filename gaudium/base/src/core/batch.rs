@@ -9,7 +9,7 @@
 //! `Canceling` while a canceled batch still runs one, and `Ended` once none is pending or running;
 //! an ended batch never changes again.
 //!
-//! Not yet a verified Bend core: the laws below are the Rust tests, and each decision carries its
+//! Not in the decision crate: the rules below are held by the Rust tests, and each decision carries its
 //! invariant for the overhaul.
 
 /// One request's state.
@@ -181,7 +181,7 @@ impl Lifecycle {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every step keeps the counts equal to the states they count.
+    // TODO(proof #1217): every step keeps the counts equal to the states they count.
     fn set(&mut self, i: usize, s: ItemState) {
         let old = self.items[i];
         *self.counts.slot(old) -= 1;
@@ -209,7 +209,7 @@ impl Lifecycle {
     }
 
     /// The runner takes request `i`.
-    // TODO(rusty-bends-overhaul): a request starts only from Pending, and only while the batch is open.
+    // TODO(proof #1217): a request starts only from Pending, and only while the batch is open.
     pub fn start(&mut self, i: usize) -> Result<(), Refused> {
         if self.canceled || self.expired {
             return Err(Refused::Closed);
@@ -220,7 +220,7 @@ impl Lifecycle {
     }
 
     /// Running request `i` ended.
-    // TODO(rusty-bends-overhaul): a terminal state is entered only from Running here, and never left.
+    // TODO(proof #1217): a terminal state is entered only from Running here, and never left.
     pub fn finish(&mut self, i: usize, how: Outcome) -> Result<ItemState, Refused> {
         self.need(i, ItemState::Running)?;
         let s = match how {
@@ -251,7 +251,7 @@ impl Lifecycle {
     /// Cancels the batch: every pending request ends canceled (returned, to record); a running
     /// one ends when it ends. Idempotent: a second cancel, or a cancel of an ended batch, changes
     /// nothing.
-    // TODO(rusty-bends-overhaul): cancel is idempotent and ends exactly the pending requests.
+    // TODO(proof #1217): cancel is idempotent and ends exactly the pending requests.
     pub fn cancel(&mut self) -> Vec<usize> {
         if self.phase() == Phase::Ended {
             return Vec::new();

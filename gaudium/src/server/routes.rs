@@ -1,14 +1,14 @@
 //! The route table: every route the router in `handle_request` serves, with its kind, and the API
 //! key gate that answers or refuses a request by that kind.
 //!
-//! The decision is `route_admit` in `verified/route_auth.bend`; this file only maps a request's
+//! The decision is `route_admit` in `gaudium/decisions/src/route_auth.rs`; this file only maps a request's
 //! method and path to the facts that decision takes (string matching). Closed by default: a
 //! request the table does not list needs the key, unless it is a read outside the API's paths (a
 //! Web UI file). A route added to the router without a line here fails `cargo test`
 //! (`every_router_arm_is_in_the_route_table` below reads the router's `match`).
 
-use crate::verified::route_admit;
-pub use crate::verified::RouteKind;
+use crate::decisions::route_admit;
+pub use crate::decisions::RouteKind;
 
 /// How a route's path is matched.
 #[derive(Debug, Clone, Copy)]
@@ -201,7 +201,7 @@ pub fn admits(method: &str, path: &str, key_set: bool, key_ok: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verified::{route_kind_of, route_kind_public};
+    use crate::decisions::{route_kind_of, route_kind_public};
 
     /// The kind a request reaches, as the gate sees it.
     fn kind(method: &str, path: &str) -> RouteKind {

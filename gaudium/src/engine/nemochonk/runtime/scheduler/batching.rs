@@ -14,7 +14,7 @@ pub(super) struct Ready {
 }
 
 impl Ready {
-    // TODO(rusty-bends-overhaul): a ready lane becomes in-flight before the next selection.
+    // TODO(proof #1217): a ready lane becomes in-flight before the next selection.
     // One step owns a contiguous row interval per distinct lane within every stage's row budget.
     pub fn can_add(&self, item: &Microbatch, limit: usize) -> bool {
         let Microbatch::Decode { lane, drafts, .. } = item else {
@@ -81,7 +81,7 @@ impl Ready {
                 }
             } else {
                 // A rotation of the same lanes must name the same prepared draft.
-                // TODO(rusty-bends-overhaul): move the whole request before wire packing and reply demultiplexing.
+                // TODO(proof #1217): move the whole request before wire packing and reply demultiplexing.
                 requests.sort_unstable_by_key(|r| r.lane);
                 Microbatch::DraftBatch { step_seq, requests }
             }
@@ -89,7 +89,7 @@ impl Ready {
     }
 }
 
-// TODO(rusty-bends-overhaul): only the prime and anchor advance MTP state. At the next
+// TODO(proof #1217): only the prime and anchor advance MTP state. At the next
 // anchor q, the prime overwrites [p, q-1) and the anchor overwrites q-1 before any
 // padded KV row becomes causal. Keep the same attention bucket for the retained prefix.
 fn can_pad(r: &DraftRequest, depth: usize, max_ctx: u64) -> bool {
@@ -174,7 +174,7 @@ pub(super) fn step_cmd(steps: &[Microbatch], rank: usize) -> WorkerCmd {
 
 type Answer = Result<(usize, WorkerReply, Microbatch), String>;
 
-// TODO(rusty-bends-overhaul): every reply row belongs to exactly one issued slice. Split only
+// TODO(proof #1217): every reply row belongs to exactly one issued slice. Split only
 // after validating all payload lengths. Attribute the physical hop and counters just once.
 pub(super) fn split_step(
     rank: usize,

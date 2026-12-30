@@ -11,7 +11,7 @@ use std::{path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering}};
 pub const LAUNCH: &str = "GAUDIUM_CARD_LAUNCH";
 
 /// The cards `list` names for a model that runs whole on each: how many copies are served.
-// TODO(rusty-bends-overhaul): 1 <= count <= MAX_CARDS, no card twice, and a named card has a launcher.
+// TODO(proof #1217): 1 <= count <= MAX_CARDS, no card twice, and a named card has a launcher.
 pub fn count(list: Option<&str>, launch: Option<&str>) -> Result<usize, String> {
     let Some(list) = list else { return Ok(1) };
     let cards = pci::parse_pci_list(list)?;
@@ -53,7 +53,7 @@ fn words(launch: &str, pci: &str, module: Option<u8>) -> Result<Vec<String>, Str
 /// Validates that `launch` (when configured) can be instantiated for every resolved card in
 /// `resolved` (in particular, if `launch` uses `{module}`, every selected card must report a
 /// module ID). Reuses [`words`] so preflight and worker startup enforce identical rules.
-// TODO(rusty-bends-overhaul): every card in `resolved` yields a non-empty launcher command
+// TODO(proof #1217): every card in `resolved` yields a non-empty launcher command
 // before any calibration or replica start.
 pub fn check_launch_for(
     launch: Option<&str>,
@@ -74,7 +74,7 @@ pub fn check_launch_for(
 /// Removes parent card-selection environment variables from a PCI-selected worker or calibration
 /// command so the child uses only the card `GAUDIUM_CARD_LAUNCH` exposes, never the parent's
 /// default card (`GAUDIUM_CARD_CONTROL` / `GAUDI_CARD_ACCEL_INDEX`) or multi-card `GAUDIUM_CARDS`.
-// TODO(rusty-bends-overhaul): a PCI-selected child never inherits the parent's default card node
+// TODO(proof #1217): a PCI-selected child never inherits the parent's default card node
 // or multi-card list.
 pub fn clear_parent_card_env(cmd: &mut Command) {
     cmd.env_remove("GAUDIUM_CARDS")

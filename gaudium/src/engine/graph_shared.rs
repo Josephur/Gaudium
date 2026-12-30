@@ -6,7 +6,7 @@ use crate::engine::LaneView;
 
 /// Decode-step bucket (chunks of the global caches a step reads): the smallest rung of the ladder
 /// `1, 2, 3, 4, 6, 8, 12, 16, ...` that holds `need` chunks, capped at `max_chunks`.
-// TODO(rusty-bends-overhaul): need.clamp(1, max) <= step_bucket(need, max) <= max_chunks.
+// TODO(proof #1217): need.clamp(1, max) <= step_bucket(need, max) <= max_chunks.
 pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
     let need = need.clamp(1, max_chunks);
     let mut p = 1u64;
@@ -27,7 +27,7 @@ pub fn step_bucket(need: u64, max_chunks: u64) -> u64 {
 /// makes ties of logits that were apart: those that tie with the top but were below it go one
 /// BF16 step down, so that a pick from the row is the card's (the lowest index of the highest
 /// raw logits).
-// TODO(rusty-bends-overhaul): the first arg-max of the row is the same before and after.
+// TODO(proof #1217): the first arg-max of the row is the same before and after.
 pub(crate) fn softcap_bf16_keeping_top(words: &mut [u16], cap: f32) {
     use crate::fp8::bf16_to_f32;
     if cap <= 0.0 {

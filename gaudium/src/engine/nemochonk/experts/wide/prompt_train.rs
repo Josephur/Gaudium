@@ -30,7 +30,7 @@ impl WidePlan {
         {
             // Keep the shorter tiles on their original scratch budgets. The
             // two extended tiles need 26 and 36 private H destinations.
-            // TODO(rusty-bends-overhaul): reserve a distinct H slice per chained wave and let the SDK bound each completion window.
+            // TODO(proof #1217): reserve a distinct H slice per chained wave and let the SDK bound each completion window.
             let limit = if self.rows == 4096 { 36 } else { (self.rows / 64).min(32) };
             self.n_waves.min(limit)
         } else {
@@ -44,7 +44,7 @@ impl WideMoeSchedule {
         matches!(self.subprogs.as_slice(), [SubProg::Chain { .. }])
     }
 
-    // TODO(rusty-bends-overhaul): only stock descriptors inside the reserved zero margins may surround the contiguous Compact slots.
+    // TODO(proof #1217): only stock descriptors inside the reserved zero margins may surround the contiguous Compact slots.
     pub(crate) fn check_margins(&self, nodes: &[Node]) -> Result<(), String> {
         use g2cf_exec::packets::dag::Operation;
         if !self.whole_chain() { return Ok(()); }
@@ -85,7 +85,7 @@ impl WideMoeSchedule {
             && self.plan.layout_mode == 1
     }
 
-    // TODO(rusty-bends-overhaul): a chain partitions the same interleaved route words into complete waves, leaving writing and V2 untouched.
+    // TODO(proof #1217): a chain partitions the same interleaved route words into complete waves, leaving writing and V2 untouched.
     pub(crate) fn chain_reading(mut self) -> Result<Self, String> {
         let p = self.plan;
         if self.is_v2() || self.exec_class != MoeExecClass::Reading || p.chain_width() == 1 {
@@ -109,7 +109,7 @@ impl WideMoeSchedule {
         Ok(self)
     }
 
-    // TODO(rusty-bends-overhaul): each W1 writes a distinct slice. A weight rewrite follows its last reader and each ReLU follows all preceding W2 readers.
+    // TODO(proof #1217): each W1 writes a distinct slice. A weight rewrite follows its last reader and each ReLU follows all preceding W2 readers.
     pub(super) fn emit_chain(
         &self,
         launcher: &dyn KernelLauncher,

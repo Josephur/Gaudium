@@ -3,7 +3,7 @@
 //! was routed to. Pure host bookkeeping: no device, no threads.
 //!
 //! Every slot carries an [`ExpertSlotGuard`] and changes state only through it, so the verified
-//! slot lifecycle (`verified/lifecycle.bend`, section 3) decides every transition: a slot is
+//! slot lifecycle (`gaudium/decisions/src/lifecycle.rs`) decides every transition: a slot is
 //! taken for a fill only by `slot_take` (a free slot, or a ready one whose expert the waiting
 //! gate does not need, while no launch can read the layer's slots), written only while
 //! `SlotFilling`, and readable by the card only once published (`SlotReady`).
@@ -16,7 +16,7 @@
 //! (`kernels/tpc/moe_w4_plan_gaudi2.c`), kept for the slot-pool form.
 
 use crate::core::lifecycle::ExpertSlotGuard;
-use crate::verified::{slot_take, SlotState};
+use crate::decisions::{slot_take, SlotState};
 
 /// One device slot: its lifecycle and the expert it holds (`-1`: none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

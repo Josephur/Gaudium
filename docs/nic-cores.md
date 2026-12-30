@@ -92,7 +92,7 @@ row.
 
 ## What is verified
 
-`verified/nic_core.bend`: when the firmware is started (`nc_start`: never with the communication layer on,
+`gaudium/decisions/src/nic_core.rs`: when the firmware is started (`nc_start`: never with the communication layer on,
 never an image without the engine's tag), when a feature runs for a model (`nc_feature_use`), a core's session
 (`nc_core_step`, `nc_admits`: a core that failed or missed an answer is sent nothing more, and work goes
 only to a core that accepted its configuration; `nc_quiet`, `nc_settle`: device memory is not freed under a
@@ -103,7 +103,7 @@ how large the buffer is (`nc_row_off`, `nc_rows_bytes`), whether results fit the
 (`nc_count_fits`), and whether a step's buffer is still that step's when a core has read it (`nc_fresh`).
 The words of a core's data memory the engine touches are bounded by `fr_obj_readable`.
 
-`verified/insight_taps.bend` holds what the shared tap layer (`src/engine/insight/`) decides for every engine
+`gaudium/decisions/src/insight_taps.rs` holds what the shared tap layer (`src/engine/insight/`) decides for every engine
 family: whether a feature runs for a model (`it_use`: exactly when its core answers and the model fits, and
 never silently off for a process that serves one model), whether the firmware takes the radar's shape and the
 model's query blocks and key elements (`rd_take`, `rd_kv_known`: whole groups of four key channels, BF16 or FP8

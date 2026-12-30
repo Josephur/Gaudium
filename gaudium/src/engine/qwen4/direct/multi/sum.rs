@@ -24,7 +24,7 @@ const POINT: u32 = 128;
 /// The cores one launch has; each takes one box.
 const CORES: u32 = 24;
 
-// TODO(rusty-bends-overhaul): the boxes cover every point once, one box at most for each core.
+// TODO(proof #1217): the boxes cover every point once, one box at most for each core.
 fn boxes(points: u32) -> IndexSpace {
     IndexSpace { base: [0; 5], grid: [points, 1, 1, 1, 1], box_size: [points.div_ceil(CORES), 1, 1, 1, 1], first_tpc: 0 }
 }
@@ -33,7 +33,7 @@ fn space(values: u32) -> Option<IndexSpace> {
     (values > 0 && values.is_multiple_of(POINT)).then(|| boxes(values / POINT))
 }
 
-// TODO(rusty-bends-overhaul): every value of the input is once in the output, in its half.
+// TODO(proof #1217): every value of the input is once in the output, in its half.
 fn halves_fit(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([x, _], &[half]) = (a, s) else { return Err(PacketError::Job) };
     let rows = x.size[1];
@@ -58,7 +58,7 @@ pub(super) fn split(x: Span, y: Span, rows: u32) -> Result<(Program, Vec<Tensor>
     Ok((program, vec![Tensor::dense(x, &[2 * half, rows])?, Tensor::dense(y, &[half, rows, 2])?]))
 }
 
-// TODO(rusty-bends-overhaul): every value of the output is the sum of its two parts.
+// TODO(proof #1217): every value of the output is the sum of its two parts.
 fn fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([_, y], [2]) = (a, s) else { return Err(PacketError::Job) };
     let values = y.size[0];

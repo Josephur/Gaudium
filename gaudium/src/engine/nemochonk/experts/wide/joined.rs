@@ -22,7 +22,7 @@ use g2cf_mme_desc::{Bf16Matrix, Gemm};
 pub const JOINED_BF16_MAX_ROWS: u32 = 8;
 
 /// The waves of a joined step of `rows` rows.
-// TODO(rusty-bends-overhaul): rows <= slot_rows and s_wave == w_exp, so an expert never needs a second slot.
+// TODO(proof #1217): rows <= slot_rows and s_wave == w_exp, so an expert never needs a second slot.
 pub fn joined_bf16_plan(cfg: &MoeBlockConfig, rows: u32) -> Result<WidePlan, String> {
     let plan = WidePlan::derive(cfg.latent_dim, cfg.expert_hidden_dim, cfg.num_experts, cfg.top_k, rows, true)?;
     if rows > JOINED_BF16_MAX_ROWS
@@ -55,7 +55,7 @@ impl JoinedWords {
     }
 
     /// The table of the stage's expert block `at`.
-    // TODO(rusty-bends-overhaul): the tables of two blocks of a stage never share a byte.
+    // TODO(proof #1217): the tables of two blocks of a stage never share a byte.
     pub fn table(&self, at: u32) -> Result<Span, String> {
         if at >= self.blocks {
             return Err(format!("expert block {at} of {}", self.blocks));
@@ -67,7 +67,7 @@ impl JoinedWords {
 
     /// Refuses a step whose plans did not put every row where the plain products took it from. A
     /// routed product stops the card on a refused plan. A plain one does not look, so this does.
-    // TODO(rusty-bends-overhaul): a table passes only if slot i of every wave holds local expert i
+    // TODO(proof #1217): a table passes only if slot i of every wave holds local expert i
     // or nothing, all pieces agree, and the rows of all slots add up to top_k * rows.
     pub fn check(&self, raw: &[u8]) -> Result<(), String> {
         let p = &self.plan;
@@ -101,7 +101,7 @@ impl JoinedWords {
 }
 
 impl WidePlan {
-    // TODO(rusty-bends-overhaul): each paired product has the original full K and two columns per original column.
+    // TODO(proof #1217): each paired product has the original full K and two columns per original column.
     pub(crate) fn pair_bytes(&self) -> u64 {
         if self.rows == 4 && self.slot_rows == 4 && self.w_exp == 2 && self.s_wave == 2
             && self.p_w1 == 1 && self.p_w2 == 1 && self.bank_in_sram
@@ -166,7 +166,7 @@ impl WideMoeSchedule {
     }
 
     /// Appends the whole block to `nodes` and gives the node that writes `r_out`.
-    // TODO(rusty-bends-overhaul): a bank is written again only after every product that read it.
+    // TODO(proof #1217): a bank is written again only after every product that read it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_bf16_into_stage(
         &self,
@@ -241,7 +241,7 @@ impl WideMoeSchedule {
 
     /// Unpacks the matrices of `op` into `bank` and multiplies each with the rows of its slot. Gives
     /// the products, after which the bank is free again.
-    // TODO(rusty-bends-overhaul): slot i reads exactly the matrix the unpack put at place i of the bank.
+    // TODO(proof #1217): slot i reads exactly the matrix the unpack put at place i of the bank.
     #[allow(clippy::too_many_arguments)]
     fn emit_plain_op(
         &self,
@@ -278,7 +278,7 @@ impl WideMoeSchedule {
         let view = |s: Span, row: u32| Bf16Matrix::new(s.address(), s.bytes(), row);
         // Only the diagonal blocks are consumed. A remains in slot order,
         // B concatenates the two column ranges at each K, C has double pitch.
-        // TODO(rusty-bends-overhaul): row r consumes only columns of slot (r / 4) % 2 before any activation or combine.
+        // TODO(proof #1217): row r consumes only columns of slot (r / 4) % 2 before any activation or combine.
         if let Some(dst) = paired {
             let wave = u64::from(op.wave);
             let a = part(input, wave * 2 * a_bytes, 2 * a_bytes)?;

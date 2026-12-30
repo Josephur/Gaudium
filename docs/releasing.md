@@ -217,8 +217,6 @@ They are the `env` block at the top of `.github/workflows/ci.yml`:
 |---|---|
 | `SDK_VERSION` | The Intel Gaudi SDK packages the workflow compiles the kernels with as a check; `INSTALL.md` and `BUILD-INFO.txt` name it as the release the build was tested with. Change it in a pull request of its own, and test that SDK release on a card before tagging. |
 | `RUST_VERSION` | The Rust toolchain. |
-| `LEAN_VERSION` | The Lean release that `bend --verdict` asks for. It belongs to the Bend release in `gaudium/bend.pin`. |
-| `BEND_SHA256` | The SHA-256 of the Bend archive for the release in `gaudium/bend.pin`; update both together. |
 | `NODE_VERSION` | Node.js for the Web UI tests. |
 | `NFPM_VERSION`, `NFPM_SHA256` | nfpm, which builds the Linux packages, and the SHA-256 of its release tarball; update both together. |
 

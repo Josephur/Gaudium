@@ -26,15 +26,15 @@
 //! method, one stream or lanes) are cut at the same token, and a reply that is not cut is not
 //! changed at all.
 //!
-//! The decisions are verified (`verified/loop_guard.bend`, `cb_loop_need` of
-//! `verified/circuit_breaker.bend`, `gen_end_guarded` of `verified/tool_calls.bend`). The search
+//! The decisions are verified (`gaudium/decisions/src/loop_guard.rs`, `cb_loop_need` of
+//! `gaudium/decisions/src/circuit_breaker.rs`, `gen_end_guarded` of `gaudium/decisions/src/tool_calls.rs`). The search
 //! (the history window and one run per period) is host code, tested here against a plain
 //! reference. This guard needs no engine support.
 
 use std::collections::VecDeque;
 
 use crate::json::JsonValue;
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The command-line option: `off`, or `<repeats>,<tokens>`.
 pub const FLAG: &str = "--loop-guard";

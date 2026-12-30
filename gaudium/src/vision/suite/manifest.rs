@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::json::{parse_json, JsonValue};
-use crate::verified::vs_method_opt_in;
+use crate::decisions::vs_method_opt_in;
 
 /// One accepted-answer check: the answer must hold one word of every group (case-insensitive).
 pub type Expect = Vec<Vec<String>>;
@@ -39,7 +39,7 @@ impl Method {
     /// The method counts as opt-in only when the suite file marks it so AND its own options
     /// select an opt-in form (a draft tree, or the DeltaNet verify on the MME): a default mode
     /// labelled opt-in by mistake is still held to exact identity. The shell reads the form off
-    /// the options; the rule is the verified `vs_method_opt_in` (`verified/vision_suite.bend`).
+    /// the options; the rule is the verified `vs_method_opt_in` (`gaudium/decisions/src/vision_suite.rs`).
     pub fn opt_in(&self) -> bool {
         let tree = self.args.iter().any(|a| a == "--tree");
         let mme = self

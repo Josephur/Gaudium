@@ -1,14 +1,14 @@
 //! Lanes of one loaded engine (`--parallel N`): several requests at once, each in a lane of its
 //! own (its own K/V rows, recurrent state and prefix table), decoded together in batched steps.
 //!
-//! The verified core handles the lane lifecycle, routing and the slot table of a step in
-//! `verified/lanes.bend`, admission in `verified/lifecycle.bend` and turn selection in
-//! `verified/lane_turns.bend`. This module keeps the table and accounts for whole decode steps.
+//! The decision crate handles the lane lifecycle, routing and the slot table of a step in
+//! `gaudium/decisions/src/lanes.rs`, admission in `gaudium/decisions/src/lifecycle.rs` and turn selection in
+//! `gaudium/decisions/src/lane_turns.rs`. This module keeps the table and accounts for whole decode steps.
 
 /// Maximum concurrent lanes admitted by the core lane table.
 pub const MAX_LANES: u64 = 16;
 
-use crate::verified::{
+use crate::decisions::{
     lane_can_admit, ln_admission_blocked, ln_allows, ln_in_batch, ln_is_drain,
     ln_is_free, ln_lanes_fit,
     ln_passes_over, ln_route_better, ln_route_eligible, ln_run_done, ln_session_ends,
@@ -141,7 +141,7 @@ impl LaneTable {
     pub fn admit(&mut self, lane: usize, exclusive: bool) -> Result<(), LaneError> {
         self.apply(lane, LaneEvent::EvLnAdmit)?;
         self.exclusive[lane] = exclusive;
-        self.clock = crate::verified::ln_admit_clock(self.clock);
+        self.clock = crate::decisions::ln_admit_clock(self.clock);
         self.stamps[lane] = self.clock;
         Ok(())
     }
@@ -225,7 +225,7 @@ pub const LANE_OWED_CAP_US: u64 = 4_000_000;
 pub const LANE_PREFILL_PATIENCE: u64 = 16;
 
 /// How the lanes of one engine share the card while a prompt is prefilled tile by tile
-/// (`verified/lane_turns.bend`): whose turn it is, the decode time the decoding lanes are owed
+/// (`gaudium/decisions/src/lane_turns.rs`): whose turn it is, the decode time the decoding lanes are owed
 /// after a prefill slice, which prefilling lane goes first, and whether a tile is in flight.
 /// Times are in microseconds.
 #[derive(Debug, Clone)]
@@ -355,7 +355,7 @@ impl LaneSched {
         // (`None`: the share overflowed, which the cap rules out for any real lane count)
         let share = lt_owed_after_slice(us, decoding, prefilling, LANE_OWED_CAP_US)
             .unwrap_or(LANE_OWED_CAP_US);
-        // TODO(rusty-bends-overhaul): credit excess once per unchanged mix, keeping 1..=LANE_OWED_CAP_US.
+        // TODO(proof #1217): credit excess once per unchanged mix, keeping 1..=LANE_OWED_CAP_US.
         let mix = (decoding, prefilling);
         self.owed = if decoding > 0 && prefilling > 0 && self.last_mix == mix {
             share.saturating_sub(self.overpaid_us).max(1)
@@ -400,8 +400,8 @@ pub fn passes_over(waiter: u64, request: u64) -> bool {
 pub fn next_turn_of(waiting: impl IntoIterator<Item = (bool, bool)>) -> Option<usize> {
     let mut best: Option<(usize, u64)> = None;
     for (i, (due, loaded)) in waiting.into_iter().enumerate() {
-        let r = crate::verified::turn_rank(due, loaded);
-        if best.is_none_or(|(_, b)| crate::verified::turn_better(r, b)) {
+        let r = crate::decisions::turn_rank(due, loaded);
+        if best.is_none_or(|(_, b)| crate::decisions::turn_better(r, b)) {
             best = Some((i, r));
         }
     }
@@ -410,12 +410,12 @@ pub fn next_turn_of(waiting: impl IntoIterator<Item = (bool, bool)>) -> Option<u
 
 /// A waiter's count of times passed over, after a turn that `passed` it over or not.
 pub fn skips_after(skips: u32, passed: bool) -> u32 {
-    u32::try_from(crate::verified::ln_skips_after(u64::from(skips), passed)).unwrap_or(u32::MAX)
+    u32::try_from(crate::decisions::ln_skips_after(u64::from(skips), passed)).unwrap_or(u32::MAX)
 }
 
 /// The active requests a running lane session counts with `busy` lanes busy.
 pub fn session_active(busy: u64) -> u64 {
-    crate::verified::ln_session_active(busy)
+    crate::decisions::ln_session_active(busy)
 }
 
 /// Would admitting a request that arrived at `request` pass over the oldest waiter for the card
@@ -443,7 +443,7 @@ pub fn session_ends(idle: bool, waiting: bool) -> bool {
 /// Byte offset of slot `j`'s cursor in the host staging buffer of a step of `b` slots (after the
 /// `b` token ids).
 pub fn stage_cursor(b: u64, j: u64) -> u64 {
-    crate::verified::ln_stage_cursor(b, j)
+    crate::decisions::ln_stage_cursor(b, j)
 }
 
 /// Whether a lane slot runs a speculative verify step (`true`) or batched `K=0` (`false`).
@@ -455,7 +455,7 @@ pub fn slot_uses_spec(
     want_logprobs: bool,
     spec_logprobs_ok: bool,
 ) -> bool {
-    crate::verified::ln_slot_uses_spec(
+    crate::decisions::ln_slot_uses_spec(
         drafter_loaded,
         host_picked,
         spec_sampled_ok,
@@ -476,7 +476,7 @@ pub fn slot_uses_spec_req(
     want_logprobs: bool,
     spec_logprobs_ok: bool,
 ) -> bool {
-    crate::verified::ln_slot_uses_spec_req(
+    crate::decisions::ln_slot_uses_spec_req(
         spec_off,
         drafter_loaded,
         host_picked,
@@ -611,7 +611,7 @@ mod tests {
 
     #[test]
     fn the_lanes_arena_and_the_plans_shared_part() {
-        use crate::verified::{ln_lane_arena_bytes, ln_plan_shared};
+        use crate::decisions::{ln_lane_arena_bytes, ln_plan_shared};
         assert_eq!(ln_lane_arena_bytes(10, 0, 8), 80, "8 lanes of caches");
         assert_eq!(ln_lane_arena_bytes(10, 3, 4), 49, "and lanes 1..4's step buffers");
         assert_eq!(ln_lane_arena_bytes(10, 3, 1), 10, "one lane: the runtime's own buffers");
@@ -812,7 +812,7 @@ mod tests {
 
     #[test]
     fn the_kept_positions_the_arena_the_host_tier_and_a_sessions_end() {
-        use crate::verified::{
+        use crate::decisions::{
             ln_host_tier_ok, ln_kv_arena_total, ln_lane_pfx_ask, ln_lane_pfx_bytes,
             ln_session_after, SessionAfter,
         };
@@ -834,8 +834,8 @@ mod tests {
 
     #[test]
     fn the_batched_steps_buffers_as_the_arena_allocates_them() {
-        use crate::verified::{ln_lane_buf_bytes, ln_lane_bufs_add, ln_lane_io_bytes};
-        assert_eq!(crate::verified::ln_arena_unit(), 256);
+        use crate::decisions::{ln_lane_buf_bytes, ln_lane_bufs_add, ln_lane_io_bytes};
+        assert_eq!(crate::decisions::ln_arena_unit(), 256);
         assert_eq!(ln_lane_buf_bytes(1), 256);
         assert_eq!(ln_lane_buf_bytes(256), 256);
         assert_eq!(ln_lane_buf_bytes(257), 512);
@@ -854,7 +854,7 @@ mod tests {
 
     #[test]
     fn a_step_advances_a_lanes_cursor_and_parity() {
-        use crate::verified::{ln_lane_cursor_next, ln_lane_parity_next};
+        use crate::decisions::{ln_lane_cursor_next, ln_lane_parity_next};
         assert_eq!(ln_lane_cursor_next(70, 1, 1), 71, "one decode row");
         assert_eq!(ln_lane_cursor_next(70, 3, 8), 73, "three accepted of eight");
         assert_eq!(ln_lane_cursor_next(70, 9, 8), 78, "never past the rows written");
@@ -864,7 +864,7 @@ mod tests {
 
     #[test]
     fn the_command_line_counts() {
-        use crate::verified::{ln_lanes_arg_ok, ln_prefix_arg_ok};
+        use crate::decisions::{ln_lanes_arg_ok, ln_prefix_arg_ok};
         let max = MAX_LANES;
         assert!(!ln_lanes_arg_ok(0, max));
         assert!(ln_lanes_arg_ok(1, max) && ln_lanes_arg_ok(max, max));
@@ -888,14 +888,14 @@ mod tests {
             (1..=9).map(|n| step_chunks(n, 8)).collect::<Vec<_>>(),
             vec![1, 2, 4, 4, 8, 8, 8, 8, 8]
         );
-        assert!(!crate::verified::ln_vision_shares_rope(false, false));
-        assert!(!crate::verified::ln_vision_shares_rope(false, true));
-        assert!(crate::verified::ln_vision_shares_rope(true, false));
-        assert!(!crate::verified::ln_vision_shares_rope(true, true));
+        assert!(!crate::decisions::ln_vision_shares_rope(false, false));
+        assert!(!crate::decisions::ln_vision_shares_rope(false, true));
+        assert!(crate::decisions::ln_vision_shares_rope(true, false));
+        assert!(!crate::decisions::ln_vision_shares_rope(true, true));
         for min_lanes in [2u64, 3, 4] {
             for n in [1u64, 2, 3, 4, 8] {
                 assert_eq!(
-                    crate::verified::ln_use_per_lane_rope(n, min_lanes, true, true),
+                    crate::decisions::ln_use_per_lane_rope(n, min_lanes, true, true),
                     n > 1 && n >= min_lanes
                 );
             }

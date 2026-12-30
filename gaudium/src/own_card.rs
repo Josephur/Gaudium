@@ -56,7 +56,7 @@ fn is_sha256(digest: &str) -> bool {
 }
 
 /// Validates and merges caller-accepted `libhl-thunk.so` SHA-256 digests from CLI values and [`ACCEPT_THUNK_ENV`].
-// TODO(rusty-bends-overhaul): every accepted digest is 64 lowercase hexadecimal characters; malformed input is refused
+// TODO(proof #1217): every accepted digest is 64 lowercase hexadecimal characters; malformed input is refused
 // and sets nothing.
 pub fn parse_thunk_digests(cli: &[String], env: Option<&OsStr>) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
@@ -127,7 +127,7 @@ fn register_accepted_thunks(digests: &[String]) -> Result<(), String> {
 }
 
 /// Refuses a load that names its cards (`--cards`), before anything is taken.
-// TODO(rusty-bends-overhaul): a load never opens a card but the one that is locked.
+// TODO(proof #1217): a load never opens a card but the one that is locked.
 pub fn one_card(named: bool) -> Result<(), String> {
     if named {
         return Err(format!("{FLAG} holds one card, so it does not go together with --cards. Name the card with {}", probe::CARD_CONTROL_ENV));
@@ -136,7 +136,7 @@ pub fn one_card(named: bool) -> Result<(), String> {
 }
 
 /// The first sign that this machine or this job has a card queue.
-// TODO(rusty-bends-overhaul): any variable of a queue that is set, even to nothing, any installed link and any answer
+// TODO(proof #1217): any variable of a queue that is set, even to nothing, any installed link and any answer
 // but "not found" is a sign.
 fn queue_sign(get: impl Fn(&str) -> Option<OsString>, installed: &Path) -> Option<String> {
     if let Some(name) = QUEUE.into_iter().find(|name| get(name).is_some()) {
@@ -163,7 +163,7 @@ fn place(control: &CardControl) -> Result<PathBuf, String> {
     }
 }
 
-// TODO(rusty-bends-overhaul): one process at a time has the lock of a card, and no child of it inherits the lock.
+// TODO(proof #1217): one process at a time has the lock of a card, and no child of it inherits the lock.
 fn lock(place: &Path) -> Result<File, String> {
     let dir = File::open(place).map_err(|e| format!("open {}: {e}", place.display()))?;
     match dir.try_lock() {
@@ -174,7 +174,7 @@ fn lock(place: &Path) -> Result<File, String> {
 }
 
 /// Asks the driver, until nobody has the card open. Only a card that is being given back is waited for.
-// TODO(rusty-bends-overhaul): a card with an active context, and one whose driver does not answer, is never taken.
+// TODO(proof #1217): a card with an active context, and one whose driver does not answer, is never taken.
 fn free(mut ask: impl FnMut() -> Result<CardState, String>, mut pause: impl FnMut(Duration), wait: Duration) -> Result<(), String> {
     const STEP: Duration = Duration::from_millis(250);
     let mut waited = Duration::ZERO;
@@ -246,7 +246,7 @@ fn unknown_library(why: &str) -> Option<String> {
 
 /// Takes the card for this process and all it starts, for the rest of its life. Call it once, while the process has
 /// one thread, before anything asks for a grant.
-// TODO(rusty-bends-overhaul): the grant is written only by the process that has the lock, on a machine without a sign
+// TODO(proof #1217): the grant is written only by the process that has the lock, on a machine without a sign
 // of a queue, after the driver said that nobody has the card open.
 pub fn take() -> Result<(), String> {
     take_at(Path::new(crate::live_report::SITE))
