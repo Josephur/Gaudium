@@ -59,7 +59,7 @@ pub(super) struct Placement {
     window: KernelWindow,
 }
 
-// TODO(rusty-bends-overhaul): every entry retains its original checked
+// TODO(proof #1217): every entry retains its original checked
 // arguments and VLM mode. Only the SDK may elide a fetch within a list.
 pub(super) fn pack(g: &Graph<'_>, kernels: &Kernels<'_>) -> Result<Vec<Placement>> {
     let names = kernels.keys().copied().collect::<Vec<_>>();
@@ -146,7 +146,7 @@ fn packed(g: &Gemm) -> bool {
             .all(|(addr, _)| addr.is_multiple_of(super::CACHE_LINE))
 }
 
-// TODO(rusty-bends-overhaul): an injection may move to its
+// TODO(proof #1217): an injection may move to its
 // sibling only across disjoint writes. Both products consume precisely
 // the same A. The single resulting WD occupies one zero word before the
 // layer's publisher. No operation can move across the publication.
@@ -192,7 +192,7 @@ pub(super) fn companions(ops: &[Work]) -> Vec<ParallelGemm> {
         .collect()
 }
 
-// TODO(rusty-bends-overhaul): move only siblings between the same two
+// TODO(proof #1217): move only siblings between the same two
 // TPC launches. Neither product of the router and the shared expert's gate
 // touches the other projection's output, and that one can overlap the
 // kernel that picks the experts.

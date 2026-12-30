@@ -28,7 +28,7 @@ pub(super) struct PendingAsyncTx {
 /// Manages `border_buffers = 2` double-buffered async `send`/`recv` overlap inside
 /// [`super::serve_card_worker`], enforcing strict [`BorderBankTracker`] ring conservation across
 /// tile borders and writing-step borders.
-// TODO(rusty-bends-overhaul): every in-flight tile/step TX and prefetched tile RX is flushed or
+// TODO(proof #1217): every in-flight tile/step TX and prefetched tile RX is flushed or
 // aborted before any barrier command, idle wait, or worker teardown, conserving 2 RX + 2 TX banks.
 pub(super) struct AsyncBorders {
     pub(super) enabled: bool,

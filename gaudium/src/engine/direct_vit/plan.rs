@@ -93,7 +93,7 @@ impl Tower {
 
     /// The slots a run needs for images of up to `patches` rows ([`Self::lead`] among them). `merge` is
     /// the patches of a row of the adapter, 1 without one.
-    // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS the result holds them and is a multiple of
+    // TODO(proof #1217): for patches <= MAX_SLOTS the result holds them and is a multiple of
     // the encoder's step; loops have at least two steps, their merged rows fill panels, and more keys
     // than a loop takes come in whole score blocks.
     pub(crate) fn slots_for(patches: u64, merge: u32) -> u32 {
@@ -104,7 +104,7 @@ impl Tower {
 
     /// Like [`Self::slots_for`], up to [`MAX_SLOTS_WIDE`] for [`Form::PreRmsSwiGlu`] (e.g.
     /// 1,540 x 1,540 px = 12,100 patches -> 12,288 slots).
-    // TODO(rusty-bends-overhaul): for patches <= MAX_SLOTS_WIDE the result holds them and is a
+    // TODO(proof #1217): for patches <= MAX_SLOTS_WIDE the result holds them and is a
     // multiple of the encoder's step and SCORE_ROWS past LOOP_KEYS.
     pub(crate) fn slots_for_wide(patches: u64, merge: u32) -> u32 {
         let step = LOOP_STEP.max(PANEL_STEP * merge);
@@ -124,7 +124,7 @@ impl Tower {
 
     /// The encoder for every number of slots it has programs for, the smallest first and itself
     /// last. A run takes the first that holds its patches.
-    // TODO(rusty-bends-overhaul): the slots grow, end with the tower's own, and each passes `check`.
+    // TODO(proof #1217): the slots grow, end with the tower's own, and each passes `check`.
     pub(super) fn sizes(&self) -> Vec<Self> {
         let mut list: Vec<u32> = std::iter::successors(Some(2 * LOOP_STEP), |&n| Some(2 * n))
             .take_while(|&n| n < self.slots)
@@ -196,7 +196,7 @@ impl Tower {
         [self.adapter[i], self.adapter[i + 1]]
     }
 
-    // TODO(rusty-bends-overhaul): an admitted tower's products and kernels all pass their own
+    // TODO(proof #1217): an admitted tower's products and kernels all pass their own
     // geometry checks.
     fn check(&self) -> Result<()> {
         let steps = self.adapter.len();
@@ -270,7 +270,7 @@ pub(super) struct AdapterSet {
 }
 
 impl AdapterSet {
-    // TODO(rusty-bends-overhaul): every set has its steps at the same offsets of its block.
+    // TODO(proof #1217): every set has its steps at the same offsets of its block.
     fn take(p: &mut Take, t: &Tower) -> Result<Self> {
         let at = p.used;
         let steps = (0..t.adapter.len().saturating_sub(1)).map(|i| t.adapter_step(i)).map(|[k, n]| dense(p, k, n)).collect::<Result<_>>()?;
@@ -434,7 +434,7 @@ struct Shared {
 impl Shared {
     /// Takes them from `p`, what `hold` lends from `work` (`None`: from what follows in `p`). Returns them
     /// with the bytes beside the weights, and where the scratch goes on.
-    // TODO(rusty-bends-overhaul): only `input` and `live` ever lie in `work`: every run writes the first
+    // TODO(proof #1217): only `input` and `live` ever lie in `work`: every run writes the first
     // whole before a program reads it, and the card writes the second before each layer.
     fn take(mut p: Take, work: Option<Span>, t: &Tower, hold: Hold) -> Result<(Self, u64, Take, u64)> {
         let (c, n, at) = (t.width, t.slots, p.used);
@@ -501,7 +501,7 @@ impl Layout {
 
     /// The scratch of one of [`Tower::sizes`], beside what they share. The three programs of a layer
     /// run one after another, so what only one of them needs lies on what only another does.
-    // TODO(rusty-bends-overhaul): the scratch lies behind every shared byte, the first `slots` rows of
+    // TODO(proof #1217): the scratch lies behind every shared byte, the first `slots` rows of
     // a shared buffer are the size's own rows, and no two buffers one program touches overlap.
     fn loops(p: &mut Take, t: &Tower, held: &Held, shared: &Shared) -> Result<Self> {
         let (c, n, wide, inner) = (t.width, t.slots, t.heads * LANES, t.inner());

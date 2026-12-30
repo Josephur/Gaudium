@@ -1,6 +1,6 @@
 //! Judges the report of one run of the vision suite.
 
-use crate::verified::{vs_identity_ok, vs_row_ok, VsIdentity};
+use crate::decisions::{vs_identity_ok, vs_row_ok, VsIdentity};
 
 use super::manifest::{Method, Suite};
 use super::parse::{answer_ok, classify, ChildReport, IdentityLine};

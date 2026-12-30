@@ -212,7 +212,7 @@ fn wrong<'a>(w: &RawWrong, src: &'a str, text: &str) -> Wrong<'a> {
 }
 
 /// Reads a template and gives its parts to `build`.
-// TODO(rusty-bends-overhaul): a template has at most two parts for each of its bytes, and its strings no more bytes
+// TODO(proof #1217): a template has at most two parts for each of its bytes, and its strings no more bytes
 // than it. No more is read than the library has written.
 pub fn read<T>(src: &str, build: impl FnOnce(&mut dyn Iterator<Item = Part>) -> T) -> Result<T, Wrong<'_>> {
     // memory that nothing is written to costs nothing

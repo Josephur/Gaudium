@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use crate::core::hbm::HbmLedgerGuard;
 use crate::json::quote_json;
-use crate::verified::HbmCat;
+use crate::decisions::HbmCat;
 
 const GB: f64 = 1e9;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -513,7 +513,7 @@ pub(crate) fn say(line: std::fmt::Arguments<'_>) {
     say_to(&mut std::io::stderr(), line);
 }
 
-// TODO(rusty-bends-overhaul): one call writes the whole line and its end, whatever the line's arguments.
+// TODO(proof #1217): one call writes the whole line and its end, whatever the line's arguments.
 fn say_to(out: &mut impl std::io::Write, line: std::fmt::Arguments<'_>) {
     // A log that nobody reads any more must not end the server.
     let _ = out.write_all(format!("{line}\n").as_bytes());

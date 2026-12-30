@@ -58,7 +58,7 @@ impl PinnedLauncher for HostPinnedLauncher<'_> {
 const LIMIT: usize = 32_766;
 const DEPTH: u32 = 128;
 
-// TODO(rusty-bends-overhaul): all steps, including every routed program and conditional wave, fit alongside the setup pages.
+// TODO(proof #1217): all steps, including every routed program and conditional wave, fit alongside the setup pages.
 fn charge(total: &mut usize, pages: usize) -> Result<(), String> {
     *total = total
         .checked_add(pages)
@@ -67,7 +67,7 @@ fn charge(total: &mut usize, pages: usize) -> Result<(), String> {
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): the cached tile and the largest simultaneously pinned expert program must fit even after evicting all idle programs.
+// TODO(proof #1217): the cached tile and the largest simultaneously pinned expert program must fit even after evicting all idle programs.
 fn charge_experts(total: &mut usize, rows: u32, peak: usize, all: usize) -> Result<(), String> {
     if peak > all {
         return Err("invalid expert page count".into());
@@ -157,7 +157,7 @@ pub(in crate::engine::nemochonk::cards) fn check(
         .collect::<Result<Vec<_>, _>>()?;
     // The mixed owner checks every kernel binding. Mirror the two extra
     // kernels staged at open when packed projections surround Compact runs.
-    // TODO(rusty-bends-overhaul): each packed launch uses its own distinct staged window inside the offline code slab.
+    // TODO(proof #1217): each packed launch uses its own distinct staged window inside the offline code slab.
     let packed_auth = [LBF16_4E_SPEC, LBF16_TILE_JOIN_SPEC]
         .map(|spec| host_kernel(spec, None, None).map_err(|e| e.to_string()));
     if p.is_some() {
@@ -361,7 +361,7 @@ pub(in crate::engine::nemochonk::cards) fn check(
                 eprintln!("joined {} {} T={rows} nodes={counts:?}", a.world_size, a.rank);
                 assert!(counts.len() <= 4 && counts.iter().all(|&n| n > 0 && n <= 3950));
             }
-            // TODO(rusty-bends-overhaul): the page census and device must select the same order, including unjoined longer writing steps.
+            // TODO(proof #1217): the page census and device must select the same order, including unjoined longer writing steps.
             let inside = plan.expert_words.is_some() || (join && moe.is_empty());
             let issue = order.of_program(key.expert_class, inside);
             for u in plan.units {

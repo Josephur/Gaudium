@@ -87,7 +87,7 @@ pub(super) fn reserve_head_outputs(
     } else {
         let elem_bytes = hp.logit_elem_bytes();
         let sl = sc.take(hp.vocab_size, rows_n, elem_bytes)?;
-        // TODO(rusty-bends-overhaul): the packed projection and readout agree on one whole score block per SRAM tile.
+        // TODO(proof #1217): the packed projection and readout agree on one whole score block per SRAM tile.
         let col_block = if arena.formats.lbf16_head && hp.logits_in_fp32() {
             super::super::lossless::tile_width(hp.vocab_size, hp.dim, true)?
         } else {

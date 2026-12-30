@@ -26,16 +26,13 @@ firmware/signing-keys/
 # --- Legacy read-only references & bootstrap templates (local only) ---
 oldsrc/
 example-app/
-setup-rusty-bends.sh
 references/
 
-# --- Rust / Cargo / Bend / Lean build artifacts ---
+# --- Rust / Cargo build artifacts ---
 target/
 **/*.rs.bk
 *.rlib
 *.rmeta
-.bend-cache/
-.lake/
 
 # --- Gaudi 2 / SynapseAI / TPC-C native build outputs & recipe caches ---
 build/

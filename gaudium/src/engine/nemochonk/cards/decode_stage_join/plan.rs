@@ -132,7 +132,7 @@ pub(crate) fn plan_unified_stage_writing(
     let stage_v2_banks: Option<[Span; 2]> = if max_v2_bank_bytes > 0 {
         let uniform_bytes = max_v2_bank_bytes.next_multiple_of(256);
         if let Some(sram) = sram_arena {
-            // TODO(rusty-bends-overhaul): `uniform_bytes <= sram.bytes() / 2` and V2Bank0/V2Bank1
+            // TODO(proof #1217): `uniform_bytes <= sram.bytes() / 2` and V2Bank0/V2Bank1
             // occupy disjoint `[0..uniform_bytes)` and `[uniform_bytes..2*uniform_bytes)` spans.
             let mut map = ExpertSramMap::new(sram)?;
             let b0 = map.reserve(ExpertSramUser::V2Bank0, SramPhase::ExpertMoe, 0, uniform_bytes)?;

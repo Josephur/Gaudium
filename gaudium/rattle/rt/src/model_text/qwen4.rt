@@ -564,7 +564,7 @@ fn q4_emit_tool_call(t: &Tree, tc: usize, w: &mut Writer) -> Result<(), ChatErr>
 }
 
 /// Formats Qwen4 chat messages, tools, thinking controls, and tool calls into segment pieces.
-// TODO(rusty-bends-overhaul): prove `gr_qwen4_format` never panics on any message, tool, think, or JSON input.
+// TODO(proof #1217): prove `gr_qwen4_format` never panics on any message, tool, think, or JSON input.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_qwen4_format(
     nodes: &[Node],

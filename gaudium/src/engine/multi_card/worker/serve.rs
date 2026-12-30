@@ -386,7 +386,7 @@ pub(super) struct PrefixCursor {
 }
 
 impl PrefixCursor {
-    // TODO(rusty-bends-overhaul): a continuation belongs to this lane's preceding frame and advances exactly one worker chunk.
+    // TODO(proof #1217): a continuation belongs to this lane's preceding frame and advances exactly one worker chunk.
     pub(super) fn check(previous: Option<Self>, epoch: u64, part: &PrefixPart) -> Result<Option<Self>, String> {
         let mut parent = None;
         let (upload, offset) = match &part.op {
@@ -417,7 +417,7 @@ impl PrefixCursor {
 
 /// Commands that reached a card and did not run yet: prompt tiles, and everything that may
 /// overtake them.
-// TODO(rusty-bends-overhaul): two commands on one lane, and two commands answered by `Ack`, leave
+// TODO(proof #1217): two commands on one lane, and two commands answered by `Ack`, leave
 // the inbox in the order they came in.
 pub(super) struct Inbox {
     pub(super) rx: std::sync::mpsc::Receiver<io::Result<WorkerCmd>>,
@@ -480,7 +480,7 @@ impl Inbox {
                 | WorkerCmd::Close
         ) || self.running_tile.is_some_and(|lane| cmd.is_on_lane(lane))
             || self.tiles.iter().any(|t| {
-                // TODO(rusty-bends-overhaul): residual sends stay FIFO across ranks. A
+                // TODO(proof #1217): residual sends stay FIFO across ranks. A
                 // step behind a tile on one rank can already be a writer on another.
                 cmd.shares_lane(t)
                     || matches!((&cmd, t), (WorkerCmd::RunStep { .. }, WorkerCmd::RunStep { .. }))
@@ -739,7 +739,7 @@ fn run_step_cmd<B: CardStageBackend, T: CardTransport>(
             return Ok((WorkerReply::Prefix { step_seq, epoch, rank: spec.rank, data }, None));
         }
         WorkerCmd::MtpDraftBatch { step_seq, requests } => {
-            // TODO(rusty-bends-overhaul): each lane is owned once, with one bounded reply.
+            // TODO(proof #1217): each lane is owned once, with one bounded reply.
             if spec.rank + 1 != spec.world_size || !spec.has_drafter || requests.len() < 2
                 || requests.iter().enumerate().any(|(i, r)| {
                     r.lane >= spec.lanes || r.depth == 0 || r.depth > spec.max_step_rows as usize
@@ -917,7 +917,7 @@ fn run_tile_cmd<B: CardStageBackend, T: CardTransport>(
 /// On ANY exit — normal `WorkerCmd::Close`, step/transport error, socket EOF, or worker panic —
 /// this function ALWAYS aborts transport waits, drains and closes the card backend, and closes
 /// the transport BEFORE returning.
-// TODO(rusty-bends-overhaul): every exit from `serve_card_worker` calls `backend.drain_and_close()`
+// TODO(proof #1217): every exit from `serve_card_worker` calls `backend.drain_and_close()`
 // and `transport.close()` before returning, leaving zero queues in flight and zero open cards.
 pub fn serve_card_worker<B: CardStageBackend, T: CardTransport>(
     sock: &mut UnixStream,

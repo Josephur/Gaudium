@@ -46,7 +46,7 @@ impl Pace {
     /// what it kept of them) the one that makes the most tokens a millisecond, with what its programs
     /// still take to prepare (`ready`: whether they are, and the context chunks they read). At most
     /// `room`; `left` tokens are.
-    // TODO(rusty-bends-overhaul): the count is one of the request's and at most room, or 0.
+    // TODO(proof #1217): the count is one of the request's and at most room, or 0.
     pub(super) fn drafts(&self, seen: Option<&WidthPolicy>, room: u64, left: usize, ready: &dyn Fn(u64) -> (bool, u64)) -> u64 {
         let rate = |n: u64| {
             let made = tokens(seen, n, left);

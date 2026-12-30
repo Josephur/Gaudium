@@ -172,7 +172,7 @@ impl<'a> Parser<'a> {
         self.read(Next::Level(0))
     }
 
-    // TODO(rusty-bends-overhaul): what is written builds one value, and at the end nothing is open.
+    // TODO(proof #1217): what is written builds one value, and at the end nothing is open.
     fn read(&mut self, first: Next) -> Result<(), Wrong> {
         self.open.clear();
         self.deep = 0;

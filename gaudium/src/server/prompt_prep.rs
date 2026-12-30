@@ -17,7 +17,7 @@ pub(super) const THINK_RESUME_CARRIES_GRAMMAR: bool = false;
 pub(super) fn think_marker_banned(bias: &crate::sampler_penalty::TokenMask, marker: &[i32]) -> bool {
     marker.iter().any(|&t| {
         u32::try_from(t).map_or(true, |t| {
-            matches!(bias.class(t), crate::verified::PenBias::PbBan)
+            matches!(bias.class(t), crate::decisions::PenBias::PbBan)
         })
     })
 }
@@ -64,7 +64,7 @@ impl CancelEntry {
 
     /// The engine has the request from here on. `false`: the stop of the server ended it while it waited, and
     /// it is refused, also where it just got the card.
-    // TODO(rusty-bends-overhaul): a request that the stop ended while it waited never becomes a reply.
+    // TODO(proof #1217): a request that the stop ended while it waited never becomes a reply.
     pub(super) fn begins(&self) -> bool {
         // under the lock, as `end_by_stop`: one of the two comes first
         let _e = self.engine.lock().unwrap_or_else(|e| e.into_inner());
@@ -398,7 +398,7 @@ pub(super) fn tokenize_prompt_with_media(
     } else {
         let visual: Vec<_> = visual.into_iter().cloned().collect();
         let prepared = RequestMedia::prepare_pass(&visual, m.vision.as_ref().ok_or_else(|| no_vision(m))?, with_pixels, media_rt)?;
-        // TODO(rusty-bends-overhaul): a Pixtral request either retains every image or fails before admission.
+        // TODO(proof #1217): a Pixtral request either retains every image or fails before admission.
         if m.spec.family == ModelFamily::NemoChonk {
             if let Some(reason) = prepared.left_out().next() {
                 return Err(reason.to_owned());
@@ -614,7 +614,7 @@ impl LaneEvents {
                 Err(Disconnected) => return None,
                 Err(Timeout) => look(),
             }
-            // TODO(rusty-bends-overhaul): a cancelled job leaves the line within one wait, also
+            // TODO(proof #1217): a cancelled job leaves the line within one wait, also
             // while every lane is busy, and its images with it.
             if self.flags.iter().any(|f| f.load(Ordering::Relaxed)) {
                 self.state.lanes.drop_cancelled(self.idx);

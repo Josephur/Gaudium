@@ -178,7 +178,7 @@ pub(crate) struct MtpProgramKey {
 impl MtpProgramKey {
     /// Three prime lengths, an online prompt prime and the two sampling modes of
     /// a steady draft. Packed chains share a slot across their member lanes.
-    // TODO(rusty-bends-overhaul): entry capacity grants no pages, every DAG still requires owner admission.
+    // TODO(proof #1217): entry capacity grants no pages, every DAG still requires owner admission.
     pub(crate) fn capacity_for_lanes(lanes: usize) -> usize {
         lanes.saturating_mul(MTP_CACHE_MAX_DEPTH as usize + 3).max(32)
     }
@@ -301,7 +301,7 @@ impl MtpCtrlLayout {
     }
 
     /// Validates and packs `prime_tokens` (`1..=3`) + `prime_h` + `base_pos` into ONE host buffer.
-    // TODO(rusty-bends-overhaul): prime upload enforces `base_pos + rows <= ctx_bucket <= max_ctx`
+    // TODO(proof #1217): prime upload enforces `base_pos + rows <= ctx_bucket <= max_ctx`
     // and every token ID in `0..vocab_size`.
     pub(crate) fn pack_prime(
         &self,
@@ -351,7 +351,7 @@ impl MtpCtrlLayout {
 
     /// Validates and packs depth-0 `(anchor_token, anchor_h, anchor_pos - 1..+depth, sample_ctrl)`
     /// into ONE contiguous host buffer uploaded in a single PDMA transfer.
-    // TODO(rusty-bends-overhaul): draft upload enforces `(anchor_pos - 1) + depth <= ctx_bucket <= max_ctx`
+    // TODO(proof #1217): draft upload enforces `(anchor_pos - 1) + depth <= ctx_bucket <= max_ctx`
     // and `anchor_token in 0..vocab_size`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn pack_draft(

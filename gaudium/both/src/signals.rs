@@ -36,7 +36,7 @@ struct SignalState {
 }
 
 #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
-// TODO(rusty-bends-overhaul): SignalState size, alignment and field offsets match panic_park_x86_64.S.
+// TODO(proof #1217): SignalState size, alignment and field offsets match panic_park_x86_64.S.
 const _: () = {
     use std::mem::{align_of, offset_of, size_of};
     assert!(size_of::<SignalState>() == 24);
@@ -131,7 +131,7 @@ unsafe extern "C" {
 /// thread. An ignored SIGCHLD survives exec and makes the kernel discard
 /// exit statuses, releasing the child number before its owner can wait.
 /// Library users that spawn workers must likewise retain exclusive waits.
-/// TODO(rusty-bends-overhaul): a child retains its number until its own wait.
+/// TODO(proof #1217): a child retains its number until its own wait.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 pub fn claim_child_exits() -> std::io::Result<()> {
@@ -161,7 +161,7 @@ pub(crate) fn left_alone() -> [bool; 2] {
 }
 
 /// Puts back what whoever started this process ignored. The others of [`UNLESS_IGNORED`], for a handler.
-// TODO(rusty-bends-overhaul): a SIGHUP or SIGQUIT that was ignored at the start never asks for a stop.
+// TODO(proof #1217): a SIGHUP or SIGQUIT that was ignored at the start never asks for a stop.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 fn ignore_again() -> impl Iterator<Item = i32> {
@@ -203,7 +203,7 @@ fn set_handlers() {
 /// Runs `look` and then puts back what this process did on every signal that the runtime's logger takes. For a
 /// process that loads the runtime library only to look at it, and may not have called [`install`] yet: Ctrl-C and
 /// SIGTERM end it afterwards as they did before.
-// TODO(rusty-bends-overhaul): behind `look` every signal of `TAKEN` has the action it had ahead of it.
+// TODO(proof #1217): behind `look` every signal of `TAKEN` has the action it had ahead of it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[allow(unsafe_code)]
 pub fn kept<T>(look: impl FnOnce() -> T) -> T {
@@ -290,7 +290,7 @@ pub struct LoadStop {
 pub struct LoadStopClaim(Arc<AtomicUsize>);
 
 impl LoadStop {
-    // TODO(rusty-bends-overhaul): a stop is asked iff this load was stopped, a claim is alive or
+    // TODO(proof #1217): a stop is asked iff this load was stopped, a claim is alive or
     // the process is stopping.
     pub fn asked(&self) -> bool {
         self.this.load(Ordering::SeqCst) || self.any.load(Ordering::SeqCst) > 0 || term_requested()
@@ -321,7 +321,7 @@ impl Drop for LoadStopClaim {
 /// that the signal would end it without the clean way out its handler leads to. A status that cannot
 /// be read (for example, when no free descriptor is available) is no word on the handler: nothing is
 /// sent, and the caller asks again or learns from the child itself that it is ready.
-// TODO(rusty-bends-overhaul): only an unreaped child of this process is ever signalled.
+// TODO(proof #1217): only an unreaped child of this process is ever signalled.
 pub fn stop_child(child: &mut crate::process::Child) -> bool {
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap_or_default();
     catches(&status, SIGTERM) && terminate_child(child)
@@ -331,7 +331,7 @@ pub fn stop_child(child: &mut crate::process::Child) -> bool {
 /// has ended, or the signal could not be sent now. An owner that still has the child asks again.
 /// The queue and the vision runner use it, and owners of a worker that said it has its handler.
 /// Use [`stop_child`] for a worker that has not.
-// TODO(rusty-bends-overhaul): the signal reaches the original child or nobody, whoever else collects children.
+// TODO(proof #1217): the signal reaches the original child or nobody, whoever else collects children.
 pub fn terminate_child(child: &mut crate::process::Child) -> bool {
     #[cfg(feature = "openrattle-native")]
     {

@@ -132,7 +132,7 @@ pub(super) struct Slice<'a> {
     pub row: u64,
 }
 impl Slice<'_> {
-    // TODO(rusty-bends-overhaul): the slice is `t` whole rows inside the wide step's tap.
+    // TODO(proof #1217): the slice is `t` whole rows inside the wide step's tap.
     fn rows(self, name: &str, t: u64) -> Result<Span> {
         let tap = self.bindings.tensor(name, false)?;
         if tap != self.bindings.tensor(name, true)? {
@@ -165,7 +165,7 @@ fn fixed(step: &RowsBindings<'_>, name: &str) -> Result<Span> {
     }
     Ok(x)
 }
-// TODO(rusty-bends-overhaul): two verifier parities expose the same read-only
+// TODO(proof #1217): two verifier parities expose the same read-only
 // rows. No part of the drafter's writable slab overlaps the target arenas.
 fn connect<'a>(
     plan: &'a DraftPlan,
@@ -269,7 +269,7 @@ fn kernel_work(k: &draft::Kernel, g: Geometry, b: &draft::Bindings<'_>) -> Resul
     Work::kernel(p, args).map_err(|e| format!("drafter {} {}: {e}", k.guid, k.node).into())
 }
 impl Step {
-    // TODO(rusty-bends-overhaul): every visible level completes after every
+    // TODO(proof #1217): every visible level completes after every
     // predecessor. A shortened prefix must still publish all five K/V planes.
     fn lower(plan: &DraftPlan, lanes: Vec<Connected<'_>>, taps: Span, mode: Mode) -> Result<Self> {
         let (copies, lanes): (Vec<Option<Work>>, Vec<draft::Bindings<'_>>) = lanes.into_iter().map(|c| (c.taps, c.b)).unzip();
@@ -378,7 +378,7 @@ impl Images {
         mode: Mode,
         pins: &Path,
     ) -> Result<()> {
-        // TODO(rusty-bends-overhaul): validate disjoint bindings for the
+        // TODO(proof #1217): validate disjoint bindings for the
         // actual cache and scratch sizes, even beyond the first KV chunk.
         // The virtual proof arena allocates no device memory.
         if v.max_ctx != p.geometry.lmax || v.rows != p.geometry.rows {
@@ -421,14 +421,14 @@ fn step(p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<Step> {
 }
 /// Whether an operation of a program that drafts for `lanes` waits for more than it may. Each waits for all of
 /// the level before it, so with every lane it waits for more.
-// TODO(rusty-bends-overhaul): no operation of a drafter that is prepared waits for more than WAITS.
+// TODO(proof #1217): no operation of a drafter that is prepared waits for more than WAITS.
 fn waits_too_long(step: &Step) -> bool {
     step.ops.iter().any(|(_, after)| after.len() > WAITS)
 }
 /// The program that drafts for `lanes` ([`prepare`]), or `None` if one does not hold them: an operation of it
 /// would wait for too many others, or the SDK counts more completions than it takes at once. (The rows of all
 /// lanes go through the head as one product, and the SDK lists its tiles only while the rows are few.)
-// TODO(rusty-bends-overhaul): a program the SDK refuses for its length takes no command pages.
+// TODO(proof #1217): a program the SDK refuses for its length takes no command pages.
 pub(super) fn prepare_held(s: &mut DagSession, images: &Images, handles: &mut Handles, p: &DraftPlan, lanes: &[Drafting<'_>], mode: Mode) -> Result<Option<ProgramSet>> {
     let step = step(p, lanes, mode)?;
     if waits_too_long(&step) {

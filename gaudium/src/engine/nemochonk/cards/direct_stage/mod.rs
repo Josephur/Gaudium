@@ -224,7 +224,7 @@ fn format_cache_close_line(
 /// Emits one complete newline-terminated diagnostic record in a single `write_all` call so
 /// concurrent multi-card worker processes sharing one open file description (`>"$log" 2>&1`) or
 /// pipe (`<= PIPE_BUF`) never interleave format fragments mid-line.
-// TODO(rusty-bends-overhaul): every stage stderr record ends in `'\n'`, contains no interior
+// TODO(proof #1217): every stage stderr record ends in `'\n'`, contains no interior
 // newline, and is emitted via one `write_all` call (`<= PIPE_BUF` bytes).
 fn write_single_line(dst: &mut impl Write, line: &str) {
     debug_assert!(line.ends_with('\n'));
@@ -246,13 +246,13 @@ const HEAD_F32_COLS_BLOCK: u32 = 16_384;
 /// in ONE single segment across all trunk blocks (`run_gdp_mixer` sub-tiles the recurrence core
 /// internally into `<= 256`-row `GdpTile` / padded `GdpTileEnd` / `< 16`-row `gdp_grid` sub-chunks
 /// with bit-exact state handoff).
-// TODO(rusty-bends-overhaul): segments partition `[start_pos, start_pos + rows)` contiguously with
+// TODO(proof #1217): segments partition `[start_pos, start_pos + rows)` contiguously with
 // `1 <= sub_rows <= max_wide` and `use_wide == (sub_rows >= GDP_CHUNK_TOKENS)`.
 /// Splits `rows` tokens starting at `start_pos` into stage segments `(cur_pos, sub_rows, use_wide)`.
 /// When `snapshot_for_rollback` is true and `rows <= GDP_CHUNK_TOKENS`, keeps the entire verify
 /// block as ONE unsplit `gdp_preps + gdp_grid(SLOTS=2)` segment so a 16-token boundary crossing
 /// never overwrites `S[par]` or `prev_conv_slot` before rollback.
-// TODO(rusty-bends-overhaul): speculative verify (`snapshot_for_rollback && rows <= 16`)
+// TODO(proof #1217): speculative verify (`snapshot_for_rollback && rows <= 16`)
 // always emits exactly one non-wide segment covering `[start_pos, start_pos + rows)`.
 pub(crate) fn plan_stage_segments_for(
     start_pos: u64,
@@ -266,7 +266,7 @@ pub(crate) fn plan_stage_segments_for(
     plan_stage_segments(start_pos, rows, max_wide_sub_rows)
 }
 
-// TODO(rusty-bends-overhaul): the segments cover the rows once, in order, each of `max_wide`, a
+// TODO(proof #1217): the segments cover the rows once, in order, each of `max_wide`, a
 // supported tile width, or at most 1,024 rows.
 pub(crate) fn plan_stage_segments(
     start_pos: u64,
@@ -309,7 +309,7 @@ pub(crate) enum GdpSubChunk {
 }
 
 /// Plans bit-exact GDP recurrence sub-chunks partitioning `[cur_pos, cur_pos + sub_rows)`.
-// TODO(rusty-bends-overhaul): sub-chunks partition `0..sub_rows` contiguously; `WideFull` has
+// TODO(proof #1217): sub-chunks partition `0..sub_rows` contiguously; `WideFull` has
 // `pos % 16 == 0 && rows % 16 == 0 && rows <= 256`; `WidePadded` has `pos % 32 == 0 && can_pad_tile`
 // so `gdp_last`'s local `par = (valid >> 4) & 1` equals global `((pos + valid) >> 4) & 1`.
 pub(crate) fn plan_gdp_subchunks(
@@ -391,7 +391,7 @@ pub(crate) fn hbm_scan_chunk_rows(active_keys: u32, sub_rows: u32, raw_bf16: boo
 
 /// Carves [`DsaIndexerWork`] and appends any reused spans matching [`lower_indexer_scan`]'s exact
 /// single-stage vs two-stage boundary ([`DsaGeometry::uses_two_stage_scan`]).
-// TODO(rusty-bends-overhaul): prove `raw_alt` is allocated only when `geom.decode_idx_fastpath`,
+// TODO(proof #1217): prove `raw_alt` is allocated only when `geom.decode_idx_fastpath`,
 // `n_batches >= 2`, and `scan_sc.remaining_bytes() >= raw_bytes` so tight scratch degrades
 // cleanly to single-bank `raw_alt: None` without OOM, and every allocated `raw_alt` is pushed to
 // `scan_reuse`.
@@ -665,7 +665,7 @@ fn wide_moe_key(
 /// A caller without coverage spares those of its own row count, so an uncached tile can keep a
 /// full pass too.
 /// Page pressure still uses the shared age order. No extra pins survive insertion.
-// TODO(rusty-bends-overhaul): coverage requires the exact block, class, row count and four
+// TODO(proof #1217): coverage requires the exact block, class, row count and four
 // addresses, and can only change the choice among idle, unprotected eviction candidates.
 fn cache_wide_moe<V>(
     wide: &mut PreparedProgramCache<WideMoeCacheKey, V>,
@@ -691,7 +691,7 @@ fn cache_wide_moe<V>(
     let incoming_covered = prefer && covered(&key);
     // The rest of a prompt runs in widths without a prompt program. Two such widths together would
     // push out the experts of full tiles, and the next prompt would build those again.
-    // TODO(rusty-bends-overhaul): without coverage of its own, an incoming expert replaces a covered one only
+    // TODO(proof #1217): without coverage of its own, an incoming expert replaces a covered one only
     // when every idle, unprotected Reading expert is covered or of the incoming row count.
     wide.try_insert_preferring_if_idle(
         flight, key, value, &[],
@@ -715,7 +715,7 @@ pub(super) struct PrefillPoolPinCheck {
 /// Computes required free command pages before compiling a `prefill_cache` entry of size
 /// `need_prefill_pages` while strictly preserving `all_moe_pages` (`wide_moe_cache`) and
 /// `decode_reserve` (`decode_cache` / `mtp_cache`).
-// TODO(rusty-bends-overhaul): target_free >= need_prefill_pages + missing_moe + missing_decode,
+// TODO(proof #1217): target_free >= need_prefill_pages + missing_moe + missing_decode,
 // so whenever free_pages >= target_free, compiling the prefill entry cannot displace wide_moe_cache
 // or decode_cache entries from the 32,766-page SCAL command pool.
 pub(super) fn prefill_pool_pin_target_free(
@@ -739,7 +739,7 @@ pub(super) fn prefill_pool_pin_target_free(
 ///
 /// The `optional` programs go first, whatever their age: a tile runs without them, in the program
 /// they stand beside.
-// TODO(rusty-bends-overhaul): only idle, unpinned, unspared `prefill_cache` entries are released
+// TODO(proof #1217): only idle, unpinned, unspared `prefill_cache` entries are released
 // (exactly once each); `wide_moe_cache` and `decode_cache` eviction counts remain strictly unchanged;
 // no other program is released while an idle, unspared optional one is left.
 #[allow(clippy::too_many_arguments)]
@@ -766,7 +766,7 @@ pub(super) fn reclaim_prefill_only_for_pool_pin<K: Ord + Copy, V, S>(
 }
 
 /// Makes `room` by releasing `optional` prompt programs alone, oldest first.
-// TODO(rusty-bends-overhaul): releases idle, unpinned, unspared optional programs and nothing else.
+// TODO(proof #1217): releases idle, unpinned, unspared optional programs and nothing else.
 pub(super) fn optional_prefill_room<K: Ord + Copy, V, S>(
     prefill_cache: &mut PreparedProgramCache<K, V>,
     flight: &SramFlightGuard,
@@ -784,7 +784,7 @@ pub(super) fn optional_prefill_room<K: Ord + Copy, V, S>(
 /// `prefill_cache`, `mtp_cache`, `decode_cache`) as far as `mode` goes ([`reclaim::idle`]),
 /// failing closed if `live.sram_guard` reports any in-flight program and strictly sparing pinned
 /// and caller-spared entries.
-// TODO(rusty-bends-overhaul): no eviction occurs while `!live.sram_guard.is_idle()`, every
+// TODO(proof #1217): no eviction occurs while `!live.sram_guard.is_idle()`, every
 // evicted PreparedDag is released exactly once on `live.session`, and no pinned or spared key is
 // evicted while actively executing.
 #[allow(clippy::too_many_arguments)]
@@ -867,7 +867,7 @@ fn reclaim_step_pages(
     packed: &mut DecodePackedCache, beside: &[MtpProgramKey], prefill_before_wide: bool,
 ) -> Result<bool, String> {
     let gone = Released::default();
-    // TODO(rusty-bends-overhaul): only idle, unpinned packed programs participate in a refusal retry.
+    // TODO(proof #1217): only idle, unpinned packed programs participate in a refusal retry.
     match mode {
         ReclaimMode::Incremental(target) => {
             if make_all_caches_room(
@@ -894,7 +894,7 @@ fn reclaim_step_pages(
 
 /// Single plain windows use the actual owner allocation. Discovery can decline before staging
 /// anything. Split programs keep their own lowering and release all partial DAGs on failure.
-// TODO(rusty-bends-overhaul): only a pure discovery refusal can enter the conservative path after a probe.
+// TODO(proof #1217): only a pure discovery refusal can enter the conservative path after a probe.
 #[allow(clippy::too_many_arguments)]
 fn prepare_stage_program<T>(
     live: &mut LiveCardSession,
@@ -935,7 +935,7 @@ fn prepare_stage_program<T>(
         }
     }
     // Split compilers stage before preparing DAGs and release partial programs on failure.
-    // TODO(rusty-bends-overhaul): retry a released sequence only on a room refusal, keeping the same pinned and spared keys.
+    // TODO(proof #1217): retry a released sequence only on a room refusal, keeping the same pinned and spared keys.
     try_single_or_flush(
         live,
         |s| &s.sram_guard,

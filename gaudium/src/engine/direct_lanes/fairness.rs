@@ -46,7 +46,7 @@ pub(super) const LONG_TILE: Duration = Duration::from_millis(200);
 pub(super) struct TilePace(pub(super) Option<usize>);
 
 impl TilePace {
-    // TODO(rusty-bends-overhaul): a tile is halved only while lanes write, and only from a row on
+    // TODO(proof #1217): a tile is halved only while lanes write, and only from a row on
     // where a tile was measured to take long.
     pub(super) fn stride(self, base: usize, writing: bool) -> Stride {
         match self.0 {
@@ -99,7 +99,7 @@ impl Tiles {
 
     /// Where each lane's step row goes when it does not decode: behind the rows read of its prompt,
     /// or those it keeps.
-    // TODO(rusty-bends-overhaul): a parked row is none a later request goes on from.
+    // TODO(proof #1217): a parked row is none a later request goes on from.
     pub(super) fn parked(&self) -> Vec<u32> {
         let kept = |lane| self.reuse.as_ref().map_or(0, |r| r.held(lane));
         let at = |(lane, p): (usize, &Option<Prefilling>)| p.as_ref().filter(|p| p.begun).map_or_else(|| kept(lane), |p| p.done) as u32;
@@ -202,7 +202,7 @@ impl LanePace {
     }
 
     /// The time passed in shared steps counts for lanes alone too.
-    // TODO(rusty-bends-overhaul): what both get for a millisecond is no more than the second number of `PURSE`.
+    // TODO(proof #1217): what both get for a millisecond is no more than the second number of `PURSE`.
     pub(in crate::engine) fn share([shared, alone]: &mut [Self; 2]) {
         let given = shared.given.as_mut().map_or(0.0, std::mem::take);
         alone.purse = (alone.purse + given).min(Self::PURSE.0);
@@ -221,7 +221,7 @@ impl LanePace {
 
     /// The tokens a drafted step of `lane` is taken to bring: by its request's own first steps, as far as they
     /// were better than those of the requests before it. (Were they worse, a few of them say little.)
-    // TODO(rusty-bends-overhaul): one at least, and no more than its request can have or those before it had.
+    // TODO(proof #1217): one at least, and no more than its request can have or those before it had.
     pub(super) fn tokens(&self, lane: usize) -> f64 {
         let (known, b) = (self.each[lane][1].unwrap_or(self.usual[1].0), self.begun[lane]);
         if (1..Self::TRIAL).contains(&b.steps) { known.max(b.tokens / f64::from(b.steps)) } else { known }
@@ -236,7 +236,7 @@ impl LanePace {
 
     /// How `lanes` take their next steps, as far as they can (`own`, `round`): each way until it was
     /// timed, then the fastest, and now and then another one.
-    // TODO(rusty-bends-overhaul): the way returned is one the lanes can take.
+    // TODO(proof #1217): the way returned is one the lanes can take.
     pub(crate) fn way(&mut self, lanes: impl ExactSizeIterator<Item = usize>, own: bool, round: bool) -> Way {
         let n = lanes.len();
         // (a lane alone has no reason to share a step, unless only that one drafts)
@@ -289,7 +289,7 @@ impl LanePace {
         let lost = |w: Way| time(w)[0] * (1.0 - time(best)[1] / time(w)[1]);
         // the first steps of a request are the trial of its drafts, where those could pay
         // (one that has begun and still looks good goes on, on credit: half of it would be lost for nothing)
-        // TODO(rusty-bends-overhaul): a request takes FIRST steps at most for what its drafts might bring alone,
+        // TODO(proof #1217): a request takes FIRST steps at most for what its drafts might bring alone,
         // and all of them lose no more than the purse has held and that much credit.
         // (a lane alone: its first drafts from what is kept for them, and less credit for the later ones)
         let begun = lanes.iter().any(|&lane| self.young(lane) && self.begun[lane].steps > 0);
@@ -309,7 +309,7 @@ impl LanePace {
         let ms = |way| time(way)[0] / if way == Way::Own { n as f64 } else { 1.0 };
         // each trial that found the time it began with makes the next wait twice as long; one that did not
         // makes it the first again
-        // TODO(rusty-bends-overhaul): a way the lanes can take is tried again after PATIENCE first waits
+        // TODO(proof #1217): a way the lanes can take is tried again after PATIENCE first waits
         // at most, and after one while no lane drafts (LOOKED where the first steps of requests did) or once a
         // trial has found another time.
         if let Some(way) = self.tried.take() {

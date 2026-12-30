@@ -309,7 +309,7 @@ wide! {
     /// How many of the entries each threshold lets through.
     counts(logits: &[f32], tv: &[f32; NTH]) -> [f32; NTH] {
         // Each threshold gets a contiguous reduction the host compilers can vectorize.
-        // TODO(rusty-bends-overhaul): each count visits every logit once, including ties.
+        // TODO(proof #1217): each count visits every logit once, including ties.
         let mut n = [0i32; NTH];
         for i in 0..HALF {
             let (a, b) = (tv[i], tv[i + HALF]);
@@ -360,7 +360,7 @@ fn with_scratch<T>(f: impl FnOnce(&mut Scratch) -> T) -> T {
     got
 }
 
-// TODO(rusty-bends-overhaul): the sums are those of the kernels, which add every entry of a block:
+// TODO(proof #1217): the sums are those of the kernels, which add every entry of a block:
 // an entry below a threshold adds 0.0 to its lane, and a block without an entry adds 0.0.
 wide! {
     /// The weight each threshold lets through, added in the order of the kernels: per block of
@@ -504,7 +504,7 @@ pub struct RowSupport {
     pub near: Near,
 }
 
-// TODO(rusty-bends-overhaul): the entries left out are below every threshold a later round tests
+// TODO(proof #1217): the entries left out are below every threshold a later round tests
 // and below the final one: a round never lowers `lo`, and min-p only raises the threshold.
 /// The support threshold of one row exactly as the sampler kernels derive it: the largest logit,
 /// the 8 search rounds (when `searched`) and the min-p floor. `role` as in [`sample_row`].
@@ -640,7 +640,7 @@ fn draw_with(near: &Near, dev: &DevSampleParams, seq_pos: u32, noise: bool, st: 
     let mut best2 = NEG;
     let mut bi2 = None;
 
-    // TODO(rusty-bends-overhaul): a part left out has no score above the second best, so none of its
+    // TODO(proof #1217): a part left out has no score above the second best, so none of its
     // entries would change a thing.
     for (ids, scores) in near.ids.chunks(DRAW_PART).zip(scores.chunks(DRAW_PART)) {
         if !any_above(scores, best2) {

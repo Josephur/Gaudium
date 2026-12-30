@@ -15,7 +15,7 @@ pub trait InheritFd {
     ///
     /// # Safety
     /// The descriptor must name the same open file until the start returns.
-    // TODO(rusty-bends-overhaul): no program starts without a descriptor it was to keep.
+    // TODO(proof #1217): no program starts without a descriptor it was to keep.
     unsafe fn inherit_fd(&mut self, fd: i32);
 }
 

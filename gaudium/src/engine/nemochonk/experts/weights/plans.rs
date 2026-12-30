@@ -180,7 +180,7 @@ pub struct MoeLiveWeightsPlan {
 
 impl MoeLiveWeightsPlan {
     /// Plans exact HBM layout for a compacted MoE block from `base` and `scan`.
-    // TODO(rusty-bends-overhaul): every slice is pairwise disjoint, 128-byte aligned, fits in
+    // TODO(proof #1217): every slice is pairwise disjoint, 128-byte aligned, fits in
     // `total_bytes`, and `total_bytes + saved_bytes >= base.total_bytes` when compacted.
     pub fn from_scan(base: &MoeWeightsPlan, scan: &MoeLiveScan) -> Result<Self, String> {
         if scan.total_w1_tiles == 0 || scan.total_w2_pairs == 0 {
@@ -309,7 +309,7 @@ impl MoeWeightsPlan {
 
     /// Plans exact HBM weight bytes for trunk MoE block `block` with selectable shared-expert and
     /// latent (`down_proj`/`up_proj`) precisions.
-    // TODO(rusty-bends-overhaul): when latent_precision == Fp8, dim and latent_dim are divisible by 256
+    // TODO(proof #1217): when latent_precision == Fp8, dim and latent_dim are divisible by 256
     // and down_proj_scale/up_proj_scale are 128B-aligned and disjoint from every other slice.
     pub fn from_block_with_precisions(
         spec: &NemoChonkSpec,

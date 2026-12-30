@@ -150,7 +150,7 @@ impl Digest {
 /// A key that two programs share only if they hold the same steps on the same addresses in the same
 /// order. `launches` are those of its kernels, in order. Zero, which no program shares, stands for a
 /// kernel without one.
-// TODO(rusty-bends-overhaul): it covers every step, address, size, scalar, edge and reuse span.
+// TODO(proof #1217): it covers every step, address, size, scalar, edge and reuse span.
 pub(super) fn fingerprint(nodes: &[Node], reuse: &[Span], launches: &[Recorded]) -> u128 {
     let mut d = Digest(0xcbf2_9ce4_8422_2325, 0x9e37_79b9_7f4a_7c15);
     d.word(nodes.len() as u64);
@@ -182,7 +182,7 @@ pub(super) fn fingerprint(nodes: &[Node], reuse: &[Span], launches: &[Recorded])
 
 /// Whether a program may read or write a byte of `held`, the state of all users. Anything it cannot
 /// look into counts as if it did.
-// TODO(rusty-bends-overhaul): false only when no tensor, matrix, copy or reuse span overlaps `held`.
+// TODO(proof #1217): false only when no tensor, matrix, copy or reuse span overlaps `held`.
 pub(super) fn touches(nodes: &[Node], reuse: &[Span], launches: &[Recorded], held: &[Span]) -> bool {
     let range = |(at, bytes): (u64, u64)| {
         bytes > 0 && held.iter().any(|h| at < h.address() + h.bytes() && h.address() < at.saturating_add(bytes))

@@ -1,7 +1,7 @@
-//! Safe Rust Shell wrappers around the verified Qwen4-MoE, general MoE shared-expert,
-//! host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds (`verified/qwen4.bend`).
+//! Wrappers around the verified Qwen4-MoE, general MoE shared-expert,
+//! host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds (`gaudium/decisions/src/qwen4.rs`).
 
-use crate::verified::{
+use crate::decisions::{
     q4_active_ctx_rows, q4_attn_group, q4_dflash2_heads_valid, q4_dflash2_proj_dim,
     q4_dflash2_tap_in_bounds, q4_drain_poison_next, q4_hc_dims_valid, q4_hc_fold_exact,
     q4_hc_stream_dim, q4_lanes_policy_ok, q4_moe_device_inter, q4_moe_shared_valid,
@@ -91,14 +91,14 @@ pub fn qsa_gather_row_bytes_checked(
 
 /// Row count per serialized gathered-QSA sub-tile for an outer tile of `t` rows whose
 /// intermediates take `row_bytes` bytes per row inside a `ws_budget`-byte workspace budget:
-/// `min(t, cap)`, where `cap` is the largest tile-ladder width (`verified::q4_tile_take`) that
-/// fits the budget (at least one row). It equals `verified::q4_qsa_gather_subtile` for every
+/// `min(t, cap)`, where `cap` is the largest tile-ladder width (`decisions::q4_tile_take`) that
+/// fits the budget (at least one row). It equals `decisions::q4_qsa_gather_subtile` for every
 /// ladder width `t` and never exceeds it, and unlike that function it is monotone in `t` (and
 /// antitone in `row_bytes`): with `fit = 300` rows, `t = 300` takes 256-row sub-tiles like
 /// `t = 2048`, not one 300-row sub-tile that the planned graph's workspace never held. So a
 /// graph of at most the planned width and at least the planned row bytes never takes wider
 /// sub-tiles than the planned graph, whatever its width.
-// TODO(rusty-bends-overhaul): qsa_gather_subtile(t, rb, b) <= qsa_gather_subtile(t', rb', b)
+// TODO(proof #1217): qsa_gather_subtile(t, rb, b) <= qsa_gather_subtile(t', rb', b)
 // whenever t <= t' and rb >= rb'; qsa_gather_subtile(t, rb, b) * rb <= b when it is above 1 row.
 pub fn qsa_gather_subtile(t: u64, row_bytes: u64, ws_budget: u64) -> u64 {
     if t == 0 || row_bytes == 0 {
@@ -283,7 +283,7 @@ pub fn q4_mtp_gate_width_checked(agree: bool, narrow_k: u64, wide_k: u64) -> u64
 }
 
 /// Exclusive upper row of the slot-indexed RoPE tables (`rope_c` / `rope_s`) rewritten for a Qwen4
-/// vision request (`verified::q4_vision_rope_hi`: covers `prompt_len + max_new + margin`, capped
+/// vision request (`decisions::q4_vision_rope_hi`: covers `prompt_len + max_new + margin`, capped
 /// at `lmax`, refusing `u64` overflow).
 pub fn q4_vision_rope_hi_checked(
     prompt_len: u64,
@@ -294,7 +294,7 @@ pub fn q4_vision_rope_hi_checked(
     q4_vision_rope_hi(prompt_len, max_new, margin, lmax)
 }
 
-/// Verified Qwen4-MoE lane admission from the classified drafter (`verified/qwen4_lanes.bend`:
+/// Verified Qwen4-MoE lane admission from the classified drafter (`gaudium/decisions/src/qwen4_lanes.rs`:
 /// `q4_lanes_policy_ok`): `q4_lanes_ok` over the drafter's capabilities, where only drafters
 /// with batched Qwen4 steps (`LdBatched`) may run lanes.
 pub fn lanes_policy_ok(
@@ -308,18 +308,18 @@ pub fn lanes_policy_ok(
 }
 
 /// Byte offset of a slot slice after `prefix_rows` in a packed BF16 `ple_emb` buffer
-/// (`verified/qwen4_lanes.bend`: `q4_ple_slot_off`), returning `None` on `u64` overflow.
+/// (`gaudium/decisions/src/qwen4_lanes.rs`: `q4_ple_slot_off`), returning `None` on `u64` overflow.
 pub fn ple_slot_off(prefix_rows: u64, ple_dim: u64) -> Option<u64> {
     q4_ple_slot_off(prefix_rows, ple_dim)
 }
 
-/// Sticky stream drain poison transition (`verified/qwen4_lanes.bend`: `q4_drain_poison_next`).
+/// Sticky stream drain poison transition (`gaudium/decisions/src/qwen4_lanes.rs`: `q4_drain_poison_next`).
 pub fn drain_poison_next(poisoned: bool, drain_ok: bool) -> bool {
     q4_drain_poison_next(poisoned, drain_ok)
 }
 
 /// Verified active context row extent exposed to QSA step/prefill recipes
-/// (`verified/qwen4_lanes.bend`: `q4_active_ctx_rows`): `max(1, min(nch * chunk, lmax))`
+/// (`gaudium/decisions/src/qwen4_lanes.rs`: `q4_active_ctx_rows`): `max(1, min(nch * chunk, lmax))`
 /// computed without `nch * chunk` overflow.
 pub fn active_ctx_rows(nch: u64, chunk: u64, lmax: u64) -> u64 {
     q4_active_ctx_rows(nch, chunk, lmax)
@@ -336,8 +336,8 @@ mod tests {
         // The case from the review: a 300-row fit. The verified function gives a 300-row
         // tile one 300-row sub-tile but the planned 2048-row tile 256-row sub-tiles.
         let rb300 = budget / 300;
-        assert_eq!(crate::verified::q4_qsa_gather_subtile(300, rb300, budget), 300);
-        assert_eq!(crate::verified::q4_qsa_gather_subtile(2048, rb300, budget), 256);
+        assert_eq!(crate::decisions::q4_qsa_gather_subtile(300, rb300, budget), 300);
+        assert_eq!(crate::decisions::q4_qsa_gather_subtile(2048, rb300, budget), 256);
         assert_eq!(qsa_gather_subtile(300, rb300, budget), 256);
         assert_eq!(qsa_gather_subtile(2048, rb300, budget), 256);
         for fit in (0..=2100u64).chain([4095, 4096, 1 << 20]) {
@@ -348,13 +348,13 @@ mod tests {
                 assert!(sub >= prev, "fit {fit}: sub({t}) = {sub} < {prev}");
                 assert!(sub <= t);
                 assert!(sub <= 1 || sub * rb <= budget, "fit {fit}, t {t}: {sub} rows overflow");
-                assert!(sub <= crate::verified::q4_qsa_gather_subtile(t, rb, budget));
+                assert!(sub <= crate::decisions::q4_qsa_gather_subtile(t, rb, budget));
                 prev = sub;
             }
             for t in LADDER {
                 assert_eq!(
                     qsa_gather_subtile(t, rb, budget),
-                    crate::verified::q4_qsa_gather_subtile(t, rb, budget),
+                    crate::decisions::q4_qsa_gather_subtile(t, rb, budget),
                     "fit {fit}, ladder t {t}"
                 );
             }

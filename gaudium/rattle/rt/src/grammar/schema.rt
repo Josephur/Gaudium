@@ -18,7 +18,7 @@ pub struct Budget {
 
 impl Budget {
     /// `false`: it does not fit, and then nothing fits any more.
-    // TODO(rusty-bends-overhaul): what was charged never passes the cap, and a refused charge refuses all that follow.
+    // TODO(proof #1217): what was charged never passes the cap, and a refused charge refuses all that follow.
     fn charge(&mut self, bytes: u64) -> bool
         ensures fits { result ≡ true → self.new.used ≤ self.new.cap }
         ensures same { self.new.cap ≡ self.old.cap }
@@ -240,7 +240,7 @@ pub struct Offer {
 
 /// Follows alternatives that lead to alternatives. 0: each offers at most `cap` at once; 1: one leads back to itself;
 /// 2: one offers more.
-// TODO(rusty-bends-overhaul): 0 means that no chain of alternatives comes back to where it began, so each ends.
+// TODO(proof #1217): 0 means that no chain of alternatives comes back to where it began, so each ends.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_grammar_alternatives(offers: &[Offer], branches: &[u32], cap: u64) -> u8 {
     // of each node: not seen, on the path, or else one more than what it offers

@@ -32,7 +32,7 @@ fn word<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
 fn get(input: &mut impl Read) -> io::Result<u64> {
     Ok(u64::from_le_bytes(word(input)?))
 }
-// TODO(rusty-bends-overhaul): Cap lengths before conversion or allocation.
+// TODO(proof #1217): Cap lengths before conversion or allocation.
 fn count(input: &mut impl Read, max: usize) -> io::Result<usize> {
     let n = get(input)?;
     if n > max as u64 {
@@ -213,7 +213,7 @@ pub(crate) fn write_record(out: &mut impl Write, tag: u8, record: &str) -> io::R
 
 /// One forwarded observation: a record is published in the parent's stream, a profile block
 /// (empty: the request it was about is over) is returned.
-// TODO(rusty-bends-overhaul): a block is empty or one JSON object, so the server's records that
+// TODO(proof #1217): a block is empty or one JSON object, so the server's records that
 // carry it stay valid.
 pub(crate) fn read_observation(input: &mut impl Read) -> io::Result<Option<String>> {
     let [kind] = word(input)?;
@@ -333,7 +333,7 @@ pub(crate) struct Expect {
     pub grouped: bool,
 }
 
-// TODO(rusty-bends-overhaul): every frame belongs to this drain, starting
+// TODO(proof #1217): every frame belongs to this drain, starting
 // at the committed output offset. No rejected proposal owns a readout.
 pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Result<Item> {
     let (base, step, rows) = (e.base, e.step, e.rows);

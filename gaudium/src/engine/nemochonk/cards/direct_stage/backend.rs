@@ -13,7 +13,7 @@ fn stage_hbm_report(
     arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
 ) -> Result<crate::engine::mem_report::MemReport, String> {
     use crate::engine::mem_report::MemReport;
-    use crate::verified::HbmCat;
+    use crate::decisions::HbmCat;
 
     let mut report = MemReport::new();
     let summary = arena.lane_state.summary;
@@ -35,7 +35,7 @@ fn stage_hbm_report(
     // The earlier arena sections already include their alignment from the layout cursor.
     let line_padding: u64 = [kept_scores, step_scratch, step_rx, step_tx]
         .into_iter().map(|bytes| bytes.next_multiple_of(CACHE_LINE) - bytes).sum();
-    // TODO(rusty-bends-overhaul): no unnamed HBM span counts as arena alignment or SDK headroom.
+    // TODO(proof #1217): no unnamed HBM span counts as arena alignment or SDK headroom.
     if report.total_bytes() + line_padding != arena.layout_hbm_bytes {
         return Err("stage HBM report does not enumerate the arena layout".into());
     }
@@ -340,7 +340,7 @@ impl CardStageBackend for DirectStageBackend {
         // - `world_size == 1` (`is_first && is_last`): non-last tiles with `builtin_mtp_depth > 0`
         //   carry `active_rows + 1` tokens (`[..active_rows]` for trunk, `[1..active_rows+1]` for
         //   MTP online prime); last tiles and legacy callers carry `active_rows` tokens unchanged.
-        // TODO(rusty-bends-overhaul): `mtp_prime_tokens.len() <= tile.active_rows` on every rank,
+        // TODO(proof #1217): `mtp_prime_tokens.len() <= tile.active_rows` on every rank,
         // and `trunk_tokens` covers all `tile.active_rows` rows on rank 0.
         let (trunk_tokens, mtp_prime_tokens): (&[i32], &[i32]) = if !is_first && is_last {
             if self.arena.mtp.is_some() && !input_tokens.is_empty() {
@@ -829,7 +829,7 @@ fn finish_stage_tap_writer(
 /// `closed`, behind the release of the vision tower and the cached programs of stage `rank`.
 /// When `tainted` is already true before the first release, those releases are skipped and logged once
 /// so the session close itself decides whether the stage ended cleanly; otherwise every release error counts.
-// TODO(rusty-bends-overhaul): program releases are skipped only when the session was already tainted
+// TODO(proof #1217): program releases are skipped only when the session was already tainted
 // before the first release; otherwise every release failure is preserved alongside `closed`.
 fn programs_released(
     rank: usize,

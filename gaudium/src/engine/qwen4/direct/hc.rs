@@ -120,7 +120,7 @@ impl Kind {
         }
     }
 
-    // TODO(rusty-bends-overhaul): Only the audited BF16 shapes, scalar widths and complete grid may use each pinned program.
+    // TODO(proof #1217): Only the audited BF16 shapes, scalar widths and complete grid may use each pinned program.
     fn check(
         self,
         args: &[Tensor],
@@ -257,7 +257,7 @@ struct Layout<'a> {
     edges: Vec<Vec<usize>>,
 }
 
-// TODO(rusty-bends-overhaul): Place every produced row exactly once in SRAM. Only external operands may come from the HBM capture.
+// TODO(proof #1217): Place every produced row exactly once in SRAM. Only external operands may come from the HBM capture.
 fn layout(plan: &DecodePlan, scratch: Span, external: Span) -> Live<Layout<'_>> {
     let mut inject = BTreeMap::new();
     for t in plan.tiles.iter().filter(|t| t.weight.ends_with("_W_inj")) {
@@ -401,7 +401,7 @@ pub(super) fn run(
         shared_bytes: 8 << 20,
     })?;
     lease.verify()?;
-    // TODO(rusty-bends-overhaul): The model's relative offsets require one continuous live HBM segment.
+    // TODO(proof #1217): The model's relative offsets require one continuous live HBM segment.
     if session.hbm_max_alloc() < model_bytes {
         return Err("no contiguous HBM segment for model".into());
     }

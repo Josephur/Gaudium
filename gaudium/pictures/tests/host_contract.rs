@@ -9,7 +9,7 @@ use std::hint::black_box;
 #[global_allocator]
 static ALLOCATOR: Meter = Meter;
 
-// TODO(rusty-bends-overhaul): a successful resize keeps the original owner.
+// TODO(proof #1217): a successful resize keeps the original owner.
 // A failed request changes neither the original block nor its charge.
 fn nested_allocations() {
     assert!(reading().is_none());

@@ -30,7 +30,7 @@ pub enum CtxSplit {
 }
 
 /// Splits `total` tokens across `slots` in whole chunks of `chunk`.
-// TODO(rusty-bends-overhaul): slots <= 1 => Single { per_slot: total };
+// TODO(proof #1217): slots <= 1 => Single { per_slot: total };
 // slots > 1 && chunk > 0 && total >= slots * chunk => per_slot > 0, per_slot % chunk == 0,
 // used == per_slot * slots <= total < (per_slot + chunk) * slots, and any suggested above equals
 // used + slots * chunk <= u64::MAX; slots > 1 && chunk > 0 && total < slots * chunk => TooSmall

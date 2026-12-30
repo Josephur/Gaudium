@@ -137,7 +137,7 @@ impl LiveRoceConfig {
     /// against `g2cf_proto::network::topology::hls2_peer_links`, `uverbs` access, supported
     /// waiter (`ComputeEdma(0)` or `Mme0`), 32-bit lease sizing, SCAL override ownership, and
     /// Stage-5 firmware authentication. Never silently downgrades to [`TransportKind::HostMemory`].
-    // TODO(rusty-bends-overhaul): no live ExchangeSession opens unless opt-in flag, HLS2 topology,
+    // TODO(proof #1217): no live ExchangeSession opens unless opt-in flag, HLS2 topology,
     // uverbs access, waiter v1 support, 32-bit HBM lease bounds, SCAL ownership, and Stage-5
     // firmware auth all pass pre-open.
     pub fn validate_pre_open(
@@ -230,7 +230,7 @@ impl LiveRoceConfig {
 /// Validates that `scal_override_json` passes `g2cf-exec` exclusive multi-card NIC/SM2 ownership
 /// AND matches one of the two pinned joined configurations (`compute-net.json` or
 /// `mme-sram-net.json`) accepted by `ExchangeSession::open_for_scale` / `join`.
-// TODO(rusty-bends-overhaul): rejects any SCAL override outside the pinned joined allowlist
+// TODO(proof #1217): rejects any SCAL override outside the pinned joined allowlist
 // (`compute-net.json`, `mme-sram-net.json`) before opening any accelerator.
 pub fn verify_joined_scal_override(card_count: usize, scal_override_json: &[u8]) -> Result<bool, String> {
     validate_session_ownership(
@@ -261,7 +261,7 @@ pub struct BorderTransfer {
 /// `gaudium_base::rattle_bounds::checked_hbm`), `G2CFirm-SDK@07f0138`'s `16 MiB`
 /// [`MAX_LIVE_EXCHANGE_BYTES`] cap, 16-byte NIC WTD alignment (`safe_hbm_pool`), and containment
 /// inside `owner_mem.hbm` (excluding the 1 MiB prefix and dummy spans).
-// TODO(rusty-bends-overhaul): every wire span lies strictly inside the card's 32-bit-leased
+// TODO(proof #1217): every wire span lies strictly inside the card's 32-bit-leased
 // ExchangeMemory::hbm, passes checked_hbm + safe_hbm_pool, is 16-byte aligned, and <= 16 MiB.
 pub fn checked_exchange_span(span: CardSpan, owner_mem: &ExchangeMemory) -> Result<Span, String> {
     let checked = CardSpan::checked_hbm(span.device_addr, span.buffer_id, span.offset, span.bytes)?;
@@ -602,7 +602,7 @@ impl LiveSdkExchangeExecutor {
     /// admission, joined SCAL override validation (`compute-net.json` or `mme-sram-net.json`),
     /// and `gaudium_base::before_a_card()`. `ExchangeSession::open_for_scale` additionally verifies
     /// the pinned Stage-5 image SHA-256s (`03bfe56d` + `dca3b856`) and stock symlinks before open.
-    // TODO(rusty-bends-overhaul): every live ExchangeSession open verifies pre-open admission,
+    // TODO(proof #1217): every live ExchangeSession open verifies pre-open admission,
     // pinned joined SCAL override, and before_a_card() before opening any card descriptor.
     pub fn open(
         cfg: &LiveRoceConfig,
@@ -790,7 +790,7 @@ impl<E: ExchangeSessionExecutor> LiveExchangeDriver<E> {
 
     /// Executes one or more directed border transfers via `ExchangeStepSpec::send_recv`
     /// (`use_matrix == false`) or `ExchangeStepSpec::send_recv_matrix` (`use_matrix == true`).
-    // TODO(rusty-bends-overhaul): every executed slot index is strictly in 0..MAX_LIVE_RESIDENT_SLOTS,
+    // TODO(proof #1217): every executed slot index is strictly in 0..MAX_LIVE_RESIDENT_SLOTS,
     // every transfer span is checked against checked_exchange_span (<= 16 MiB), and aborted/closed
     // sessions fail closed immediately without touching hardware.
     pub fn execute_borders(

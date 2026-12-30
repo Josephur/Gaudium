@@ -1,7 +1,7 @@
 //! Validate the fixed greedy mode and all requests before acquiring the card.
 use super::{SpecCliArgs, SpecRequest, SpecConfig, SpecMethod, LANES, MAX_CTX, VOCAB};
 
-// TODO(rusty-bends-overhaul): Refuse every non-B2, non-4096, sampled, seeded or non-K3
+// TODO(proof #1217): Refuse every non-B2, non-4096, sampled, seeded or non-K3
 // draft invocation before touching files or opening the device.
 pub(super) fn validate_cli(args: &SpecCliArgs) -> std::result::Result<SpecConfig, String> {
     let draft_model = match &args.draft_model {
@@ -167,7 +167,7 @@ pub(super) fn parse_spec_jsonl_line(
     })
 }
 
-// TODO(rusty-bends-overhaul): Require matched B=2 pairs with no lone/odd/padded
+// TODO(proof #1217): Require matched B=2 pairs with no lone/odd/padded
 // short remainder, nonempty in-vocab prompts within 4096, and positive max_new.
 pub(super) fn validate_requests(reqs: &[SpecRequest]) -> std::result::Result<(), String> {
     if reqs.is_empty() {

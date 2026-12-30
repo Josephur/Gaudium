@@ -81,7 +81,7 @@ on audio prompts as on text and image prompts (measured below).
   both sides of each product, from one table a layer. The soft tokens then take the 12B's way into the
   prompt. The encoder needs the image path loaded.
 - Decisions (stage lengths, taps, gather indices, recipe rows, write columns, the feature buffer's
-  size, a request's admission, the 12B's token count) are in `gaudium/verified/gemma4_audio.bend`.
+  size, a request's admission, the 12B's token count) are in `gaudium/decisions/src/gemma4_audio.rs`.
 
 ## Measured (Gaudi 2, BF16, 2026-12-02)
 

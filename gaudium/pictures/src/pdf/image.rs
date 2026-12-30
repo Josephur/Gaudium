@@ -87,7 +87,7 @@ pub fn read(doc: &mut Doc, s: &Stream, lim: &ImageLimits) -> Result<Read, Fail> 
     let (Some(w), Some(h)) = (int(doc, b"Width")?, int(doc, b"Height")?) else {
         return Ok(Read::Skip("an image without its size".into()));
     };
-    // TODO(rusty-bends-overhaul): a page image's width and height are within 1..=2^24 before
+    // TODO(proof #1217): a page image's width and height are within 1..=2^24 before
     // any size is computed from them.
     const MAX_SIDE: i64 = 1 << 24;
     if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
@@ -249,7 +249,7 @@ pub fn reduction(w: usize, h: usize, cap: u64) -> usize {
     let mut f = ((w as f64 * h as f64 / cap as f64).sqrt() as usize)
         .saturating_sub(1)
         .max(1);
-    // TODO(rusty-bends-overhaul): the reduced canvas, ceil(w/f) x ceil(h/f), holds at most
+    // TODO(proof #1217): the reduced canvas, ceil(w/f) x ceil(h/f), holds at most
     // `cap` pixels, and f is the smallest whole factor that gives it.
     while (w.div_ceil(f) as u64) * (h.div_ceil(f) as u64) > cap {
         f += 1;
@@ -289,7 +289,7 @@ impl Bitmap {
         let (w, h, n) = (self.w, self.h, self.n);
         let row_bits = (w as u128) * (n as u128) * (self.bpc as u128);
         let row_bytes = row_bits.div_ceil(8);
-        // TODO(rusty-bends-overhaul): a page image's rows are read only from its decoded data;
+        // TODO(proof #1217): a page image's rows are read only from its decoded data;
         // rows past its end are white, and only when the data hold at least half of them.
         let rows_in = if row_bytes == 0 {
             0

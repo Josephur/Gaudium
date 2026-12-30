@@ -803,7 +803,7 @@ pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVeri
 /// Qwen3.5 / Qwen3.8, Qwen4-MoE, Gemma 4 and Inkling 2 engines both single-stream and with lanes,
 /// via the host-picked `K = 0` path (a lane's batched `K = 0` step keeps its rows), plus Muse
 /// Glimmer one-lane (its request's own picker, drafter kept) and batched. The server gates
-/// requests with `verified::pen_path_allowed` on this. (No family needs the lanes for its answer today.)
+/// requests with `decisions::pen_path_allowed` on this. (No family needs the lanes for its answer today.)
 pub fn applies_penalties(family: ModelFamily, _lanes: usize) -> bool {
     match family {
         ModelFamily::Qwen3
@@ -1245,7 +1245,7 @@ mod lane_drafter_tests {
             LaneDrafter::LdBatched
         ));
 
-        // Qwen3 dense / Qwen3.5-MoE still follow `lanes.bend` unchanged.
+        // Qwen3 dense / Qwen3.5-MoE still follow `gaudium/decisions/src/lanes.rs` unchanged.
         let mut q3 = q35.clone();
         q3.family = ModelFamily::Qwen3;
         q3.n_experts = 0;

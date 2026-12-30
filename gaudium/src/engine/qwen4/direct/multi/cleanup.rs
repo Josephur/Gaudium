@@ -11,7 +11,7 @@ pub(super) fn finish<T>(result: Result<T>, stage: &str, cleanup: Result<()>) -> 
     }
 }
 
-// TODO(rusty-bends-overhaul): a failed release consumes its handle. Each
+// TODO(proof #1217): a failed release consumes its handle. Each
 // remaining program still belongs to this session and is released once.
 pub(super) fn release_all<T>(
     items: impl IntoIterator<Item = T>,

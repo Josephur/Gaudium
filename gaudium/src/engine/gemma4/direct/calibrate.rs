@@ -35,7 +35,7 @@ struct Measure {
 /// Runs under clean standalone child NIC options (matching `gaudium --fp8-calibrate`), so serving
 /// `--observatory` / `--context-radar` / `--mind-reader` / `--steer` flags never leak into
 /// calibration preflight.
-// TODO(rusty-bends-overhaul): matches the standalone BF16 load `calibrate` admits, before opening any card.
+// TODO(proof #1217): matches the standalone BF16 load `calibrate` admits, before opening any card.
 pub(crate) fn calibration_bytes(cfg: &EngineConfig, usable: Option<u64>) -> Reply<u64> {
     let _ = Calibration::of(cfg, false)?.ok_or("a calibration load without --fp8-calibrate")?;
     let mut cfg = cfg.clone();
@@ -118,7 +118,7 @@ impl MeasuresScales for Measure {
 
 /// The error `why` of a `load` that ends before anybody else can read its `teardown`: closes the load, and
 /// tells a close that failed behind it.
-// TODO(rusty-bends-overhaul): the load is closed before this returns, and a failed close never hides `why`.
+// TODO(proof #1217): the load is closed before this returns, and a failed close never hides `why`.
 fn closed_behind(why: String, load: impl Sized, teardown: &Teardown) -> String {
     drop(load);
     let close = teardown.lock().unwrap_or_else(|p| p.into_inner()).take().map_or(Ok(()), Err);
@@ -126,7 +126,7 @@ fn closed_behind(why: String, load: impl Sized, teardown: &Teardown) -> String {
 }
 
 /// Record cleanup failures before attempting to report them during drop.
-// TODO(rusty-bends-overhaul): release every observer and close once. Any failure prevents publication.
+// TODO(proof #1217): release every observer and close once. Any failure prevents publication.
 fn end<R, P>(
     res: R, own: Vec<P>, release: impl FnMut(&mut R, P) -> Result<()>, close: impl FnOnce(R) -> Result<()>,
     teardown: &Teardown, mut diagnostics: impl Write,

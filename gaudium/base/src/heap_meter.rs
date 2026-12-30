@@ -8,12 +8,12 @@
 //! The count is the heap the task itself allocated since it started, less what it released.
 //! Each block allocated while the meter is on is recorded (its address, the bytes it was
 //! charged, and the frame that owns it), and a release lowers a count only for a block that
-//! count owns (`meter_owns` in `verified/heap_meter.bend`): releasing memory allocated before
+//! count owns (`meter_owns` in `gaudium/decisions/src/heap_meter.rs`): releasing memory allocated before
 //! the start (the request body a task rewrites, say) never cancels the task's own allocations.
 //! A reallocation keeps the block's owner and changes its charge as `meter_regrow` decides:
 //! every byte it adds is charged, no more than the bytes it removes is credited, and a block
 //! allocated before the start is charged only for what it grows by. The count itself changes only
-//! through the verified core too (`meter_charge`, `meter_credit`, `meter_rebill`, `meter_fold`):
+//! through the decision crate too (`meter_charge`, `meter_credit`, `meter_rebill`, `meter_fold`):
 //! a count past 64 bits stays at the largest one, which every cap refuses, rather than panic the
 //! allocator, and a count at the largest stays there (`meter_hold`), so no later release brings
 //! an overflowed count back under a cap. The task reads the count at
@@ -30,7 +30,7 @@
 //! The record of the blocks is a table allocated from the backing heap directly; its own
 //! memory is charged to the task on top when it grows (`meter_table_grew`), so a task of many
 //! small blocks pays for the record of them too. Every slot it reads or writes through a raw
-//! pointer and every capacity it takes are decided by the verified core (`meter_slot`,
+//! pointer and every capacity it takes are decided by the decision crate (`meter_slot`,
 //! `meter_next`, `meter_shifts`, `meter_room`, `meter_grow`), and a probe makes at most one pass
 //! over the table. It lives while any meter of the thread is on and is released with
 //! the outermost one. A block allocated under the meter and released on another thread leaves
@@ -42,7 +42,7 @@
 use std::alloc::Layout;
 use std::cell::UnsafeCell;
 
-use crate::verified as v;
+use crate::decisions as v;
 
 #[cfg_attr(feature = "openrattle-native", path = "heap_meter/openrattle.rs")]
 mod backend;
@@ -85,7 +85,7 @@ struct Slot {
 }
 
 /// The recorded blocks: open addressing with linear probing. Every slot index and every
-/// capacity comes from the verified core (`verified/heap_meter.bend`): the slot a probe starts at
+/// capacity comes from the decision crate (`gaudium/decisions/src/heap_meter.rs`): the slot a probe starts at
 /// (`meter_slot`) and the next one (`meter_next`) lie inside the table, a removal moves an entry
 /// back only along its own probe run (`meter_shifts`), the table grows before an insert would
 /// leave no slot empty (`meter_room`), and to a capacity with room for it (`meter_grow`).
@@ -337,7 +337,7 @@ impl Local {
     }
 }
 
-/// The count a frame holds once the verified core takes it from `live` to `next`: past 64 bits
+/// The count a frame holds once the decision crate takes it from `live` to `next`: past 64 bits
 /// (`None`) the largest count, which every cap refuses, and a count at the largest stays there
 /// (`meter_hold`): it may have overflowed, so no later release brings it back under a cap. The
 /// allocator never panics on a count.
@@ -630,7 +630,7 @@ mod tests {
     #[test]
     fn a_count_past_64_bits_stays_at_the_largest() {
         // a hostile document can never panic the allocator: the growth that overflows is `None`
-        // from the verified core, and the count stays at the largest one, which every cap refuses
+        // from the decision crate, and the count stays at the largest one, which every cap refuses
         assert_eq!(v::meter_charge(u64::MAX, 1), None);
         assert_eq!(v::meter_fold(u64::MAX - 1, 2), None);
         assert_eq!(v::meter_rebill(u64::MAX, 0, 1), None);

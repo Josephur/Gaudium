@@ -209,7 +209,7 @@ pub fn cache_path(model_dir: &Path) -> PathBuf {
 /// What a probes file was made for: the checkpoint (its configuration, tokenizer and weight
 /// shards, as a resumable learning file binds them), the precision it runs at with its
 /// activation scales, and this recipe. A file with another value is never used.
-// TODO(rusty-bends-overhaul): two loads share a probes file only when their checkpoint,
+// TODO(proof #1217): two loads share a probes file only when their checkpoint,
 // precision, K/V type and activation scales are the same.
 pub fn fingerprint(cfg: &EngineConfig) -> Result<String, String> {
     let mut h = Sha256::new();
@@ -227,7 +227,7 @@ pub fn fingerprint(cfg: &EngineConfig) -> Result<String, String> {
 /// (the setting, `GAUDIUM_FP8_ACT`, or the default place beside the model). A BF16 load reads
 /// none. A load with FP8 dense matrices cannot run without one. FP8 experts alone run without it,
 /// and `auto` takes FP8 only for a quantised checkpoint, so for both it counts when there is one.
-// TODO(rusty-bends-overhaul): every byte of the table an FP8 load reads is in its fingerprint.
+// TODO(proof #1217): every byte of the table an FP8 load reads is in its fingerprint.
 fn act_table(cfg: &EngineConfig, h: &mut Sha256) -> Result<(), String> {
     use crate::engine::fp8_graph::WeightPrecision;
     let table = crate::engine::fp8_pack::act_path_of(cfg);
@@ -250,7 +250,7 @@ pub fn keyed_path(cache: &Path, key: &str) -> PathBuf {
 }
 
 /// The file among `cache` and its keyed sibling that was made for `key`, if either was.
-// TODO(rusty-bends-overhaul): a probes file is chosen only when the fingerprint it records
+// TODO(proof #1217): a probes file is chosen only when the fingerprint it records
 // equals the load's own.
 fn fresh(cache: &Path, key: &str) -> Option<PathBuf> {
     [cache.to_path_buf(), keyed_path(cache, key)]
@@ -262,7 +262,7 @@ fn fresh(cache: &Path, key: &str) -> Option<PathBuf> {
 /// layers and hidden rows of `hidden` values: they do not fit it, or they were calibrated for
 /// another checkpoint or precision. A file made by hand names no checkpoint and is taken where
 /// it fits.
-// TODO(rusty-bends-overhaul): a file is some model's only if its layer and row width are the
+// TODO(proof #1217): a file is some model's only if its layer and row width are the
 // model's, and its fingerprint, where it records one, is the load's own.
 pub fn foreign(cfg: &EngineConfig, file: &Path, hidden: u64, units: u64) -> Result<Option<String>, String> {
     let (set, made_for) = read(file)?;
@@ -411,7 +411,7 @@ fn write_private(path: &Path, text: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------------------------
 
 /// The base the rows are read with: the first from [`X_BASE`] up at which few inputs saturate.
-// TODO(rusty-bends-overhaul): the base stays inside what a probes file may name (0..=255).
+// TODO(proof #1217): the base stays inside what a probes file may name (0..=255).
 fn choose_x_base(rows: &[u8]) -> (i32, f64) {
     let mut last = (X_BASE, 1.0);
     for base in X_BASE..=X_BASE_MAX {
@@ -504,7 +504,7 @@ fn answer(
     Ok((tokens, lps))
 }
 
-// TODO(rusty-bends-overhaul): no reply that began before a stop request and ended after it
+// TODO(proof #1217): no reply that began before a stop request and ended after it
 // reaches the trainer.
 fn capture_rows(engine: &mut dyn GenEngine, chat: &Chat<'_>, file: &Path, stop: &dyn Fn() -> bool) -> Result<Captured, Miss> {
     if !file.exists() {
@@ -705,7 +705,7 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
     let file = dir.join(probes::CAPTURE_NAME);
     // the unit and row width the load will capture: its own plan decides them, so the file is
     // made for exactly those
-    // TODO(rusty-bends-overhaul): rows are captured on one lane, however many the model serves.
+    // TODO(proof #1217): rows are captured on one lane, however many the model serves.
     let mut capture_cfg = EngineConfig { lanes: 1, ..cfg.clone() };
     capture_cfg.probes_file = Some(file.clone());
     // (probes belong to the checkpoint, so they are not made from edited weights)
@@ -801,7 +801,7 @@ pub fn load(id: Option<&str>, cfg: &EngineConfig, chat: Result<&Chat<'_>, &str>,
 }
 
 /// [`load`] with the stop request given.
-// TODO(rusty-bends-overhaul): a load whose calibration saw a stop request opens no engine
+// TODO(proof #1217): a load whose calibration saw a stop request opens no engine
 // after it.
 fn load_until(id: Option<&str>, cfg: &EngineConfig, chat: Result<&Chat<'_>, &str>, open: Load<'_>, stop: &dyn Fn() -> bool) -> Result<Box<dyn GenEngine>, String> {
     let mut made = false;

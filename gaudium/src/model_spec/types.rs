@@ -403,7 +403,7 @@ pub struct ModelSpec {
 }
 
 /// [moe] Where the routed experts of a MoE trunk live (`engine/moe_slots.rs`): the verified plan
-/// (`verified/moe_slots.bend`; `MsAll` keeps every expert on the card). A spilled trunk layer
+/// (`gaudium/decisions/src/moe_slots.rs`; `MsAll` keeps every expert on the card). A spilled trunk layer
 /// holds only its slots in its stacked expert tensors and the rest in host memory: its decode
 /// passes run a slot gate (`gaudium_moe_slot_gate`) that writes up to `gate_ids` expert ids for
 /// the host, and its prefill reads the experts in no slot from a staging tensor.

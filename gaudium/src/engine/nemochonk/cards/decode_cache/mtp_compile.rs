@@ -45,7 +45,7 @@ use std::collections::BTreeSet;
 pub(super) struct BoundProducts(Option<Vec<MtpDecodeUnit>>);
 
 impl BoundProducts {
-    // TODO(rusty-bends-overhaul): consume a bound group exactly once, with the same count and scratch spans as discovery.
+    // TODO(proof #1217): consume a bound group exactly once, with the same count and scratch spans as discovery.
     pub(super) fn take(
         &mut self,
         count: usize,
@@ -230,7 +230,7 @@ pub(crate) fn plan_cached_mtp_program_with_v2<L: PinnedLauncher>(
             let mut commits = Vec::new();
             let mut staged;
             let bound_lane = if prime_ctrl.masked {
-                // TODO(rusty-bends-overhaul): the masked prime writes only scratch until the
+                // TODO(proof #1217): the masked prime writes only scratch until the
                 // two producers finish. A commit covers exactly the shifted prompt tokens.
                 let control = prime_ctrl.upload_slab.subspan(prime_ctrl.cur_off as u64, 12).map_err(|e| e.to_string())?;
                 staged = bound_lane.clone();
@@ -415,7 +415,7 @@ pub(crate) fn plan_cached_mtp_program_with_v2<L: PinnedLauncher>(
 }
 
 /// Binds the FP8 experts of every drafter layer to the stage's memory. Empty without such experts.
-// TODO(rusty-bends-overhaul): one plan per drafter layer, each inside its layer's expert slice.
+// TODO(proof #1217): one plan per drafter layer, each inside its layer's expert slice.
 pub(super) fn bind_mtp_v2(
     arena: &StageArenaPlan,
     arena_base: Span,
