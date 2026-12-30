@@ -839,6 +839,10 @@ impl AppState {
             let effort = m.chat.as_ref().map_or(EffortLevels::NONE, |t| t.effort);
             (effort.supported(), effort.advertised())
         };
+        // whether `enable_thinking: false` is taken: every chat template is (one without a switch for it goes to its
+        // lowest level and has the answer opened), a segment protocol only with a level for it
+        let direct = m.tekken_meta.is_none()
+            || crate::model_text::mistral_chat::MistralChatOptions::from_meta(m.tekken_meta.as_ref()).takes_none();
         let effort_levels = format!(
             "[{}]",
             effort_levels.into_iter().map(jq).collect::<Vec<_>>().join(",")
@@ -905,7 +909,7 @@ impl AppState {
              \"chat_template_caps\":{{\"supports_string_content\":true,\"supports_typed_content\":true,\
              \"supports_tools\":{tools},\"supports_tool_calls\":{tools},\"supports_parallel_tool_calls\":{tools},\
              \"supports_system_role\":true,\"supports_preserve_reasoning\":true,\"supports_reasoning_effort\":{effort_on},\
-             \"supports_object_arguments\":false,\"reasoning_effort_levels\":{effort_levels}}},\
+             \"supports_object_arguments\":false,\"supports_thinking_off\":{direct},\"reasoning_effort_levels\":{effort_levels}}},\
              \"bos_token\":{},\"eos_token\":{},\"build_info\":{},\"is_sleeping\":false,\
              \"cors_proxy_enabled\":{},\"a2ui\":{},\"xray\":{}",
             m.max_ctx,

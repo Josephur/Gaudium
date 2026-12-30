@@ -1,3 +1,5 @@
+//! The list of the compressed matrices of a stage, and where each lies.
+//!
 //! One ordered manifest for admission, cache preparation, resident spans and logical B views.
 use super::super::stage_loader::*;
 use super::*;

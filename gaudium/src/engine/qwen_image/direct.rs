@@ -1,3 +1,5 @@
+//! The card session of an image load, and its matrix products.
+//!
 //! One stock Direct-SCAL owner per load. Projection and flow panels, KV
 //! banks and the optional reference tower are all charged before open.
 use super::super::{

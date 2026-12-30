@@ -1,3 +1,5 @@
+//! Tests of the writing program of a whole stage in its formats and cuts.
+
 use super::layout::cached_moe_schedule;
 use super::tests::{
     check_bf16_batches, check_issue_order, HostPinnedLauncher, STOCK_COMPLETION_DEPTH,

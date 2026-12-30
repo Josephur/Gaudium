@@ -1,3 +1,5 @@
+//! Compresses the matrices of a load on the host's threads.
+//!
 //! CPU-only matrix work before any worker can acquire its device.
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};

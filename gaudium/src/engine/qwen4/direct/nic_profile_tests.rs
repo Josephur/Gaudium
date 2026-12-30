@@ -1,3 +1,5 @@
+//! Tests of the check of a staged firmware profile.
+
 use super::*;
 use g2cf_exec::firmware::{Base, MmeImage, Overrides, Role};
 use std::path::PathBuf;

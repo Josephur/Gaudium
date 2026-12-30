@@ -1,3 +1,5 @@
+//! Records a device trace of the steps that `--profile-steps` names.
+//!
 //! Device boundaries for a single execution of each selected row. Trace
 //! calls replace the usual submission, since replay would advance state twice.
 use super::super::resident::Result;

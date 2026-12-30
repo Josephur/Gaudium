@@ -1,3 +1,4 @@
+// Which parts of the card a recorded step used.
 import { bf16, clamp } from './trace.js';
 
 const n = x => x.toLocaleString('en-US');

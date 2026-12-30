@@ -1,3 +1,5 @@
+//! Tests of the launch timeline and of the byte model of a launch.
+
 use super::*;
 use crate::json;
 use crate::synapse::ffi::SynDataType;

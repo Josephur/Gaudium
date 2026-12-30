@@ -1,3 +1,4 @@
+// The image page: its form, the request and the picture it shows.
 import { getProps, setApiKey } from './lib/api.js';
 import { renderImage } from './lib/images.js';
 

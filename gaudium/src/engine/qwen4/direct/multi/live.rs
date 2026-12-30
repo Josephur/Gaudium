@@ -1,3 +1,5 @@
+//! The served Qwen4 load on its card: the session, its programs, the lanes and the requests.
+
 mod block;
 mod calibrate;
 mod confidence;

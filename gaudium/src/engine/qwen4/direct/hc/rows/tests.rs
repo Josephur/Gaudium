@@ -1,3 +1,5 @@
+//! Tests of the hyper-connection programs of several rows.
+
 use super::{contract, injection_bytes, inventory, reserve, Operand, INJECTION, INJECTION_PITCH};
 use crate::engine::qwen4::{
     direct::{

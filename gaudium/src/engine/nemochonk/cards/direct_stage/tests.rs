@@ -1,3 +1,5 @@
+//! Tests of a card stage: which programs it prepares, and what its tiles leave behind.
+
 use super::*;
 use crate::engine::direct_abi::{host_kernel, host_table};
 use crate::engine::nemochonk::cards::pci::PciAddr;

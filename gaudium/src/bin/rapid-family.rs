@@ -1,3 +1,5 @@
+//! The Rapid runner of the models on one card (`tools/rapid`), with the engine's own allocator.
+
 // A native executable defines its own allocator entry points. Install
 // the same meter the Cargo library supplies to all its executables.
 #[cfg(feature = "openrattle-native")]

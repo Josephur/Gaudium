@@ -97,7 +97,36 @@ class RapidTest(unittest.TestCase):
         self.assertIn("20 decode candidates", run("plan","both"))
         help_next=run("next","--help")
         self.assertIn("--variants",help_next)
+        self.assertIn("--replay",help_next)
         self.assertNotIn("--prefill",help_next)
+        top_help = " ".join(run("--help").split())
+        self.assertNotIn("waiting for the current one to finish", top_help)
+        self.assertIn("returns immediately", top_help)
+        # init --replay matches plan/run default count: 6 on quick-mode models, 2 otherwise.
+        self.assertEqual(len(json.loads(run("init","prefill","--model","nano","--replay"))),6)
+        self.assertEqual(len(json.loads(run("init","prefill","--model","gemma4","--replay"))),2)
+        # Mixed quick + full replay summary keeps whole-context and window verdicts distinct.
+        mixed = dict(rounds=[
+            dict(index=1,phase="replay-prefill",replay=dict(window=2,blocks=10),candidate_blocks=6,
+                 ranking=[dict(id="late",status="ok")]),
+            dict(index=2,phase="replay-prefill",replay=dict(window=0,blocks=10),candidate_blocks=10,
+                 ranking=[dict(id="vector-first",status="ok")]),
+        ])
+        summary = results.replay_summary(mixed)
+        self.assertIn("Exact against the control: prefill round 2: vector-first.", summary)
+        self.assertIn("Exact against the control in the windows: prefill round 1: late.", summary)
+        # Session stopped before any round finished names what happened and what to do next.
+        stopped = "\n".join([
+            "RAPID\tinput\t8192\t" + "a"*96 + "\t3\t1\t8192",
+            "RAPID\tgroup\t1\t3",
+            "RAPID\tbudget\t0\t100\t80\t5\t15\t60\t1\t10\t4\t81",
+            "RAPID\tstage\t0\t500\t0000:00:00.0\t0\t3\t60\t81",
+            "RAPID\tloaded\t123\t60\t1000",
+            "RAPID\tclosing\tstop",
+            "RAPID\tclosed",
+        ])
+        with self.assertRaisesRegex(ValueError, "stopped before any round finished"):
+            results.parse(stopped)
         self.assertNotIn("--decode",help_next)
         for args in (["--count",65],["--count",0],["--prefix",1],["--rows",16],
                      ["--prefix",8192],["--samples",1],["--wait",121],["--reserve-mib",-2]):
@@ -262,6 +291,20 @@ class RapidTest(unittest.TestCase):
         for flag in ("--build", "--sdk", "--target"):
             self.assertIn(flag, build_help)
         self.assertIn("--build", run("run", "--help"))
+        doctor_help = run("doctor", "--help")
+        for flag in ("--target", "--sdk"):
+            self.assertIn(flag, doctor_help)
+
+    def test_doctor_checks_both_runners_by_default_and_names_source(self):
+        out = run("doctor", "--engine", "HEAD")
+        self.assertIn("(--engine): rapid-stage (builder: ", out)
+        self.assertIn("rapid-family (builder: ", out)
+        stage_only = run("doctor", "--engine", "HEAD", "--target", "rapid-stage")
+        self.assertIn("rapid-stage (builder: ", stage_only)
+        self.assertNotIn("rapid-family", stage_only)
+        family_only = run("doctor", "--engine", "HEAD", "--target", "rapid-family")
+        self.assertIn("rapid-family (builder: ", family_only)
+        self.assertNotIn("rapid-stage", family_only)
 
     def test_a_removed_engine_switch_is_not_offered(self):
         with self.assertRaisesRegex(ValueError,"unknown field 'merge'"):
@@ -980,7 +1023,12 @@ sys.stdin.readline()
             self.assertIn(words,run("plan",phase,"--model",model,"--replay","max","--count",1))
         # A replay longer than any that ran on a card for the model says so before a card is taken, with what was tried.
         self.assertNotIn("ON A CARD",text)
-        self.assertIn("  NO REPLAY OF flash HAS RUN ON A CARD. Take the first session",run("plan","prefill","--model","flash","--replay",8192))
+        self.assertIn("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of flash that ran to its end filled 8,192 positions.",
+                      run("plan","prefill","--model","flash","--replay",16384))
+        self.assertIsNone(plans.replay_reach("flash",8192))
+        self.assertIsNone(plans.replay_reach("qwen3.6",8192))
+        with patch.dict(plans.REPLAYED, {"flash": 0}):
+            self.assertIn("NO REPLAY OF flash HAS RUN ON A CARD.", plans.replay_reach("flash", 8192))
         far = run("plan","both","--model","qwen4","--replay","max","--count",1)
         self.assertEqual(far.count("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of qwen4 that ran to its end filled 262,144 positions. "
                                    "At 1,048,576 positions the engine refused the load on the card for want of command pages (issue 748)."),1)
@@ -1035,8 +1083,8 @@ sys.stdin.readline()
         guide = (TOOLS.parent/"docs/rapid.md").read_text()
         begin, end = "<!-- rapid scope: begin -->\n", "<!-- rapid scope: end -->\n"
         self.assertEqual(guide[guide.index(begin)+len(begin):guide.index(end)],said)
-        # It stands before the first command of the guide.
-        self.assertLess(guide.index(end),guide.index("```sh"))
+        # The guide points readers to scope before the first command, and carries the exact scope text.
+        self.assertLess(guide.index("tools/rapid scope"),guide.index("```sh"))
         self.assertIn("rapid scope",run("--help"))
 
     def replay_log(self, bundle, arms, generate=2, window=0, kernel=None, expect=True):
@@ -1046,7 +1094,7 @@ sys.stdin.readline()
         pin = hashlib.sha384((bundle/"round-001/plan").read_bytes()).hexdigest()
         rows = int((bundle/"round-001/plan").read_text().split("\t")[3])
         blocks = rows//4096
-        lines = [f"RAPID\tinput\t{rows}\t{a}\t3\t1\t{rows}","RAPID\tscope\tdirect-logits","RAPID\tgroup\t1\t3","RAPID\tformats\tweights=bf16\tkv=bf16",
+        lines = [f"RAPID\tinput\t{rows}\t{a}\t{plans.SAMPLES['prefill']}\t1\t{rows}","RAPID\tscope\tdirect-logits","RAPID\tgroup\t1\t3","RAPID\tformats\tweights=bf16\tkv=bf16",
                  "RAPID\tbudget\t0\t100\t80\t5\t15\t60\t1\t10\t4\t81","RAPID\tstage\t0\t500\t0000:00:00.0\t0\t3\t60\t81",
                  "RAPID\tloaded\t123\t60\t1000","RAPID\tnote\tcontrol\tserving","RAPID\tnote\ttimer\tserving-step",
                  f"RAPID\tround\t1\tReplayPrefill\t0\t{rows}\t{len((bundle/'round-001/plan').read_text().splitlines())}\t{pin}\t1",
@@ -1260,8 +1308,8 @@ sys.stdin.readline()
     def test_each_round_carries_its_sample_count(self):
         bundle = self.temp/"mixed"
         run("plan","both","--count",1,"--out",bundle)
-        self.assertEqual([(bundle/f"round-00{n}/samples").read_text() for n in (1,2)],["3\n","7\n"])
-        self.assertEqual((bundle/"session").read_text().split()[2],"3")
+        self.assertEqual([(bundle/f"round-00{n}/samples").read_text() for n in (1,2)],["5\n","7\n"])
+        self.assertEqual((bundle/"session").read_text().split()[2],"5")
         fixed = self.temp/"fixed"
         run("plan","decode","--count",1,"--samples",5,"--out",fixed)
         self.assertEqual((fixed/"round-001/samples").read_text(),"5\n")
@@ -1295,7 +1343,7 @@ sys.stdin.readline()
         for args in ([], ["run"], ["next"]):
             help_text = " ".join(run(*args, "--help").split())
             self.assertIn("--minutes 12..25", help_text)
-            self.assertIn("--rows, --prefix and --samples", help_text)
+            self.assertIn("--rows, --prefix, --samples, --replay, --generate, --full and --allow-unbound", help_text)
 
     def test_group_needs_every_worker_and_actual_plan(self):
         for count in (1,2,4,8):

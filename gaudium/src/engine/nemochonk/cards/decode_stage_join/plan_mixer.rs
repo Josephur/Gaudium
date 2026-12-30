@@ -1,3 +1,5 @@
+//! The mixer of one block inside a writing program.
+
 use super::helpers::push_gdp_step;
 use super::layout::UnifiedCtrlLayout;
 use super::residual::MixerUpdate;

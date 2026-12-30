@@ -1,5 +1,5 @@
-"""The public workflow (.github/workflows/ci.yml): what runs for each event and after a failure, and what the check of the
-packed archive accepts. The conditions and the scripts are the workflow's own, read from the file. No card, no network."""
+"""The public workflows (.github/workflows/, ci.yml and quick.yml): what runs for each event and after a failure, and what the check of the
+packed archive accepts. The conditions and the scripts are the workflow's own, read from the files. No card, no network."""
 
 import hashlib
 import os
@@ -17,20 +17,25 @@ except ImportError:
         raise
     yaml = None
 
-WORKFLOW = Path(__file__).resolve().parents[2] / ".github/workflows/ci.yml"
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/ci.yml"
+QUICK = ROOT / ".github/workflows/quick.yml"
 REPO = "owner/engine"
 TRUSTED_ONLY = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 
 
-def pull_request(head):
+def pull_request(head, draft=False, action="synchronize"):
     return {"event_name": "pull_request", "ref_type": "branch", "repository": REPO,
-            "event": {"pull_request": {"head": {"repo": {"full_name": head}}}}}
+            "event": {"action": action, "pull_request": {"draft": draft, "head": {"repo": {"full_name": head}}}}}
 
 
 EVENTS = {
     "pull request": pull_request(REPO),
     "fork pull request": pull_request("someone/engine"),
     "push to main": {"event_name": "push", "ref_type": "branch", "repository": REPO, "event": {}},
+    "draft": pull_request(REPO, draft=True),
+    "fork draft": pull_request("someone/engine", draft=True),
+    "closed pull request": pull_request(REPO, action="closed"),
     "tag": {"event_name": "push", "ref_type": "tag", "repository": REPO, "event": {}},
 }
 STATUS = ("success", "failure", "cancelled", "always")
@@ -68,8 +73,20 @@ def runs(condition, contexts, status):
     return result and (asks_status or status == "success")
 
 
-def load():
-    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+def load(workflow=WORKFLOW):
+    return yaml.safe_load(workflow.read_text(encoding="utf-8"))
+
+
+def starts(paths, changed):
+    """Whether a `paths` filter starts the workflow for these changed files: of the patterns that match, the last decides."""
+    def passes(name):
+        verdict = False
+        for pattern in paths:
+            expression = re.escape(pattern.lstrip("!")).replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+            if re.fullmatch(expression, name):
+                verdict = not pattern.startswith("!")
+        return verdict
+    return any(map(passes, changed))
 
 
 def label(step):
@@ -118,6 +135,7 @@ class WorkflowTests(unittest.TestCase):
     def setUp(self):
         self.workflow = load()
         self.jobs = self.workflow["jobs"]
+        self.quick = load(QUICK)
 
     def step(self, job, name):
         found = [s for s in self.jobs[job]["steps"] if label(s) == name]
@@ -138,11 +156,45 @@ class WorkflowTests(unittest.TestCase):
             runs("contains(github.a, 1)", contexts, "success")
 
     def test_jobs_of_every_event(self):
-        always = {"quick", "warnings", "tests", "build"}
+        full = {"warnings", "tests", "build"}
         for event, github in EVENTS.items():
             with self.subTest(event=event):
                 started = {n for n, r in run_jobs(self.jobs, github).items() if r != "skipped"}
-                self.assertEqual(started, always | ({"verify", "release"} if event == "tag" else set()))
+                # when every job is skipped, GitHub shows the whole run as skipped and not as passed
+                none = "draft" in event or "closed" in event
+                self.assertEqual(started, set() if none else full | ({"verify", "release"} if event == "tag" else set()))
+                self.assertEqual(run_jobs(self.quick["jobs"], github), {"quick": "success"})
+
+    def test_only_documents_that_no_test_of_the_full_set_reads_go_without_it(self):
+        paths = self.workflow[True]["pull_request"]["paths"]
+        for changed, full in [
+            (["docs/server.md", "docs/measurements/eos-queue/pairs.csv", "README.md", "AGENTS.md"], False),
+            (["docs/server.md", "gaudium/src/main.rs"], True), (["docs/reference.md"], True),
+            (["gaudium/src/server/a2ui_prompt.md"], True), (["packaging/linux/PACKAGES.md"], True),
+            (["THIRD_PARTY_NOTICES.md"], True), ([".github/workflows/ci.yml"], True), (["kernels/Makefile"], True),
+        ]:
+            with self.subTest(changed=changed):
+                self.assertEqual(starts(paths, changed), full)
+        # a deleted document must not wait for the full set either: a package without it cannot be built
+        copied = re.search(r"^for f in (.+); do cp -a", (ROOT / "packaging/build-packages.sh").read_text(), re.M)[1].split()
+        from_archive = re.search(r"-- kernels .*? docs (.+?) \\$", (ROOT / "packaging/package-release.sh").read_text(), re.M)[1].split()
+        self.assertLessEqual(set(from_archive), set(copied))
+        self.assertIn("README.md", from_archive)
+        for name in from_archive:
+            self.assertTrue((ROOT / name).is_file(), f"{name} is missing, and the packages need it")
+        # A Rust source names a document it reads by a path upwards, a test of the tools from the root.
+        sources = [(ROOT / "gaudium", "*.rs", r"\.\./((?:docs/[\w./-]+|README|AGENTS)\.\w+)"),
+                   (ROOT / "tools", "test_*.py", r"(?:ROOT|TOOLS\.parent)\s*/\s*\"((?:docs/[\w./-]+|README|AGENTS)\.\w+)\"")]
+        read = {}
+        for folder, files, pattern in sources:
+            for source in folder.rglob(files):
+                for name in re.findall(pattern, source.read_text(encoding="utf-8")):
+                    read.setdefault(name, source.name)
+        self.assertLessEqual({"docs/reference.md", "docs/outstanding-features.md", "docs/rapid.md", "AGENTS.md"}, set(read))
+        in_quick = " ".join(s.get("run", "") for s in self.quick["jobs"]["quick"]["steps"])
+        for name, source in read.items():
+            with self.subTest(name=name, source=source):
+                self.assertTrue(starts(paths, [name]) or source in in_quick)
 
     def test_release_requires_build_tests_and_archive_verification(self):
         self.assertEqual(set(self.jobs["release"]["needs"]), {"build", "tests", "verify"})
@@ -153,13 +205,14 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(run_jobs(self.jobs, EVENTS[event])["release"], "skipped")
 
     def test_a_quick_check_runs_after_another_failed(self):
-        job = self.jobs["quick"]
+        job = self.quick["jobs"]["quick"]
         names = [label(s) for s in job["steps"]]
         commands = [s["run"] for s in job["steps"][1:]]
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
-        self.assertEqual(commands[3:], ["tools/check-native --source-only"])
+        self.assertEqual(commands[3:], ["tools/check-native --source-only", "python3 -B -m unittest "
+                                        "tools/tests/test_project_layout.py tools/tests/test_ci_workflow.py"])
         self.assertFalse([s for s in job["steps"] if "continue-on-error" in s])
         for event, github in EVENTS.items():
             for failed in [None] + names[1:]:
@@ -176,7 +229,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(len(trusted), 5)
         for event, github in EVENTS.items():
             with self.subTest(event=event):
-                skipped = trusted if event == "fork pull request" else [notice]
+                skipped = trusted if event.startswith("fork") else [notice]
                 self.assertEqual(run_steps(job, github), [n for n in names if n not in skipped])
 
     def test_the_release_and_its_warnings_check_take_the_release_features(self):
@@ -229,10 +282,22 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotIn(word, script)
 
     def test_runners_permissions_and_secrets(self):
-        self.assertEqual(self.workflow[True], {  # YAML 1.1 reads the key `on` as true
-            "pull_request": None, "push": {"branches": ["main"], "tags": ["v[0-9]+.[0-9]+.[0-9]+"]}})
-        self.assertEqual(self.workflow["permissions"], {"contents": "read"})
-        for name, job in self.jobs.items():
+        push = {"branches": ["main"], "tags": ["v[0-9]+.[0-9]+.[0-9]+"]}
+        self.assertEqual(self.quick[True], {"pull_request": None, "push": push})  # YAML 1.1 reads the key `on` as true
+        self.assertEqual(self.workflow[True]["push"], push)
+        self.assertEqual(self.workflow[True]["pull_request"]["types"],
+                         ["opened", "synchronize", "reopened", "ready_for_review", "closed"])
+        self.assertEqual(set(self.workflow[True]), {"pull_request", "push"})
+        self.assertNotEqual(self.workflow["name"], self.quick["name"])  # the name is part of the concurrency group
+        # closing a merged pull request must reach the group of its running check, and its ref is another one then
+        self.assertEqual(self.workflow["concurrency"], self.quick["concurrency"])
+        self.assertEqual(self.workflow["concurrency"], {
+            "group": "${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}",
+            "cancel-in-progress": "${{ github.event_name == 'pull_request' }}"})
+        for workflow in (self.workflow, self.quick):
+            self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertFalse(self.jobs.keys() & self.quick["jobs"].keys())
+        for name, job in {**self.jobs, **self.quick["jobs"]}.items():
             self.assertEqual(job["runs-on"], "ubuntu-24.04", name)
             self.assertEqual(job.get("permissions"), {"contents": "write"} if name == "release" else None, name)
             self.assertNotIn("continue-on-error", job)

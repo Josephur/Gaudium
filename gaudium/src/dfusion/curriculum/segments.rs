@@ -1,3 +1,5 @@
+//! Splits a reply into its parts (reasoning, tool calls, code by language) while it is written.
+
 use super::{LANGS, SEGMENT_SUFFIX};
 use crate::tokenizer::Tokenizer;
 

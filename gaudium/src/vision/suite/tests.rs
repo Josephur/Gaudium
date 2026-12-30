@@ -1,3 +1,5 @@
+//! Tests of the vision suite's commands and judging.
+
 use std::path::{Path, PathBuf};
 
 use crate::verified::{vs_method_opt_in, vs_row_verdict, vs_suite_ok, VsIdentity};

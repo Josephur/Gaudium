@@ -1,3 +1,5 @@
+//! Converts 4-bit experts to the compacted FP8 form of the second expert path.
+
 use super::live::{v2_w2_chunks_shift, V2_MAX_RELU2_DIM};
 use super::{extract_mxfp4_nibble, mxfp4_value_f32, NibbleOrder};
 use super::live::{build_interleaved_blk_masks, interleaved_blk_has_nz, v2_row_base_exp, INTERLEAVED_FULL_NZ_MASK};

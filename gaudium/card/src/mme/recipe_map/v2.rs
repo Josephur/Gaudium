@@ -1,3 +1,5 @@
+//! The activation map for the second bucket protocol of the MME firmware, read from a compiled recipe.
+//!
 //! Mode 3 replaces A, B, COUT0, two valid-element bounds and (FP8 only)
 //! the exponent bias. It cannot repair a tiled, strided or transposed A/C.
 //! Reconstruct the static register state independently for both engines.

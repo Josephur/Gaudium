@@ -1,3 +1,5 @@
+//! Requests that arrive and leave while others are being answered.
+//!
 //! A new long prompt arrives during generation. The next request immediately
 //! takes the cancelled stream's slot and extends its cached prompt.
 use super::super::scheduler::{serve_lane_feed_with_prefix, PrefixTracker};

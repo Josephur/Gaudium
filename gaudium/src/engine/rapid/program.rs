@@ -1,3 +1,5 @@
+//! A candidate program in place of the served one, and the record of what ran.
+//!
 //! Per-round executable selection. The normal binder still owns addresses,
 //! reuse edges, launch contracts, H6 verification and command pages.
 use super::group::{self, Kind};

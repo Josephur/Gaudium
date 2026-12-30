@@ -1,3 +1,5 @@
+//! Where the radar, mind reader and observatory find the rows of a verified step.
+//!
 //! Readouts are selected on the drained target. The drafter cannot
 //! invalidate retained activations or publish its speculative suffix here.
 use super::*;

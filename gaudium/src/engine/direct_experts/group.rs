@@ -1,3 +1,5 @@
+//! The grouping of a prompt tile's expert rows into slots, on the card.
+//!
 //! Pack the full prompt pass into expert slots before splitting the physical
 //! descriptor lists. Slot counts and assignment order are shared by both products.
 use super::{rows, Layer, Part, Pass, SlotShape, Step, ROW_LINE, WIDE_BUILDS};

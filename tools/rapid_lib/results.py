@@ -642,6 +642,8 @@ def parse(log, *, expected=None, interim=False, partial=False):
     complete = closed and not cut and (result["rounds"] or skipped) and (len(result["rounds"]) >= result["input"]["initial_rounds"] or skipped)
     if not complete:
         if not partial or not result["rounds"]:
+            if cut and not result["rounds"]:
+                raise ValueError("session stopped before any round finished. Start a new run when ready")
             raise ValueError("incomplete session. Need input, one model load, all controls, all rounds and a clean close")
         # Each kept round ended with its own exact control. The session as a whole did not.
         result["partial"] = True
@@ -830,16 +832,31 @@ def replay_summary(result):
     """What the replays of a session leave an agent with, and what they do not."""
     replays = [b for b in result["rounds"] if "replay" in b]
 
-    def named(pick):
+    def is_quick(b):
+        return bool(b["replay"]["window"] and b["candidate_blocks"] < b["replay"]["blocks"])
+
+    def named(pick, subset=None):
         found = []
-        for b in replays:
+        for b in (replays if subset is None else subset):
             ids = [r["id"] for r in b["ranking"] if pick(r)]
             if ids:
                 found.append(f"{b['phase'].removeprefix('replay-')} round {b['index']}: {', '.join(ids)}")
         return "; ".join(found)
 
-    quick = any(b["replay"]["window"] and b["candidate_blocks"] < b["replay"]["blocks"] for b in replays)
-    text = f"Exact against the control{' in the windows' if quick else ''}: {named(lambda r: r['status'] == 'ok') or 'none'}."
+    quick_rounds = [b for b in replays if is_quick(b)]
+    full_rounds = [b for b in replays if not is_quick(b)]
+    if quick_rounds and full_rounds:
+        parts = []
+        exact_full = named(lambda r: r["status"] == "ok", full_rounds)
+        exact_quick = named(lambda r: r["status"] == "ok", quick_rounds)
+        if exact_full:
+            parts.append(f"Exact against the control: {exact_full}.")
+        if exact_quick:
+            parts.append(f"Exact against the control in the windows: {exact_quick}.")
+        text = " ".join(parts) or "Exact against the control: none."
+    else:
+        quick = bool(quick_rounds)
+        text = f"Exact against the control{' in the windows' if quick else ''}: {named(lambda r: r['status'] == 'ok') or 'none'}."
     changed = named(lambda r: r["status"] in ("same-tokens", "wrong-tokens") and r.get("new_arithmetic"))
     if changed:
         text += f" Not exact, new arithmetic: {changed}. Their figures are a first screen. The quality suite decides (AGENTS.md §5)."

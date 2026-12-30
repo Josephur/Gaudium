@@ -1,3 +1,5 @@
+//! Tests of the card lock of a machine without a queue.
+
 use super::*;
 use crate::engine::test_dir::TestDir;
 use std::process::{Command, Stdio};

@@ -1,3 +1,5 @@
+//! The digest of a TPC kernel object: independent of the folder it was built in, or of its code alone.
+
 use super::sha256::{sha256_hex, Sha256};
 
 // ============================================================================

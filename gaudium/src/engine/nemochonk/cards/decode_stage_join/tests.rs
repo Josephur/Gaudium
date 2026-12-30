@@ -1,3 +1,5 @@
+//! Tests of the writing programs: binding, addresses and the unpacking of scores.
+
 use super::compile::{order_shape, shape_digest};
 use super::helpers::WritingPart;
 use super::layout::cached_moe_schedule;

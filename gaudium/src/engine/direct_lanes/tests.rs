@@ -1,3 +1,5 @@
+//! Tests of the shared lane driver on a scripted card.
+
 use super::*;
 use crate::engine::direct_host::{LaneRows, Port, PortCopier, SavedRows};
 use crate::{engine::{direct_owner::{LaneReportEvent, LaneViews}, direct_steer::LaneSteerState}, live_report::LiveReporter};

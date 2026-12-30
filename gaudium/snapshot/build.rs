@@ -1,3 +1,5 @@
+//! Puts the decision functions where the crate includes them from.
+
 fn main() {
     #[cfg(feature = "rusty-bends")]
     {

@@ -1,3 +1,5 @@
+//! Tests of the adapter: gradients, training steps and damaged checkpoints.
+
 use super::*;
 
 type Probe<'a> = (&'a [u32], usize, &'a [u32], &'a [f32]);
