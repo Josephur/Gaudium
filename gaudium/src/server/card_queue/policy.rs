@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::core::card_share::{idle_releases, max_wait_due, state_name, Closing, IdleFacts};
+use crate::core::card_share::{idle_releases, max_wait_due, state_name, ticket_known, Closing, IdleFacts};
 use crate::decisions::CsState;
 
 use super::{CardQueue, Inner};
@@ -50,6 +50,30 @@ pub struct Ticket {
     pub pid: u32,
 }
 
+impl Ticket {
+    /// The ticket in the file `name`, or `None` while its waiter has not written who it is. The queue tool makes the
+    /// file first and writes it after, so a reader can find it empty or cut anywhere.
+    // TODO(proof #1217): a line without its newline is never read. A number cut short would be a wrong one.
+    fn read(name: String, text: &str) -> Option<Self> {
+        let m = kv(&text[..text.rfind('\n')?]);
+        let owner = m.get("owner").cloned().unwrap_or_default();
+        let pid = m.get("pid").and_then(|v| v.trim().parse().ok());
+        if !ticket_known(&owner, pid) {
+            return None;
+        }
+        Some(Self {
+            name,
+            owner,
+            note: m.get("note").cloned().unwrap_or_default(),
+            lane: m.get("lane").cloned().unwrap_or_else(|| "normal".into()),
+            // (a ticket without its time has just been queued: it shortens no pause)
+            enqueued: num(&m, "enqueued").unwrap_or_else(now_unix),
+            lease_min: num(&m, "lease").unwrap_or(30),
+            pid: pid?,
+        })
+    }
+}
+
 /// The queue as its files say, the tickets in the order they get the card.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueueView {
@@ -78,17 +102,7 @@ impl QueueView {
                 rd.flatten()
                     .filter_map(|e| {
                         let name = e.file_name().to_str()?.to_string();
-                        let m = kv(&fs::read_to_string(e.path()).ok()?);
-                        Some(Ticket {
-                            owner: m.get("owner").cloned().unwrap_or_default(),
-                            note: m.get("note").cloned().unwrap_or_default(),
-                            lane: m.get("lane").cloned().unwrap_or_else(|| "normal".into()),
-                            // (a ticket without its time has just been queued: it shortens no pause)
-                            enqueued: num(&m, "enqueued").unwrap_or_else(now_unix),
-                            lease_min: num(&m, "lease").unwrap_or(30),
-                            pid: num(&m, "pid").unwrap_or(0) as u32,
-                            name,
-                        })
+                        Ticket::read(name, &fs::read_to_string(e.path()).ok()?)
                     })
                     .collect()
             })

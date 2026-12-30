@@ -199,6 +199,14 @@ pub fn cs_granted(exit_ok: bool, listed: bool) -> bool {
     ((exit_ok) || (listed))
 }
 
+/// A ticket file stands for a waiter: it names an owner (`owner_len` bytes of name) and has a process number that
+/// can be read (`has_pid`; 0 is one, a caller outside the waiter's PID namespace). Any other file is a ticket its
+/// waiter has made and not written yet.
+#[inline]
+pub fn cs_ticket_known(owner_len: u64, has_pid: bool) -> bool {
+    owner_len > 0 && has_pid
+}
+
 /// The queue's lock may be given back now: the release is this state's next step, and the device is
 /// free (`free` false also when the device cannot be asked).
 #[inline]

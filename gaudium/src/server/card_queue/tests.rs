@@ -46,6 +46,85 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
 }
 
 #[test]
+fn a_ticket_counts_once_it_names_its_waiter() {
+    let d = dir("incomplete");
+    let text = "owner=dev/a\nnote=n\npid=512\nlease=20\nlane=normal\nenqueued=1700000000\nhb=1\n";
+    let pid_written = text.find("lease=").unwrap();
+    let time_written = text.find("hb=").unwrap();
+    // every state a reader can meet, from the empty file on
+    for end in 0..=text.len() {
+        fs::write(d.join("queue/5.5.5"), &text[..end]).unwrap();
+        let v = QueueView::read(&d);
+        if end < pid_written {
+            assert_eq!(v.tickets, [], "{:?}", &text[..end]);
+            continue;
+        }
+        let t = &v.tickets[0];
+        assert_eq!((t.owner.as_str(), t.pid), ("dev/a", 512));
+        // a time that is cut short would be a wait of many years
+        assert!(t.enqueued >= 1_700_000_000, "{:?}", &text[..end]);
+        assert!(end < time_written || t.enqueued == 1_700_000_000);
+    }
+    for (bad, why) in [
+        ("owner=\npid=5\n", "no owner"),
+        ("pid=5\n", "no owner line"),
+        ("owner=dev/a\npid=\n", "no process"),
+        ("owner=dev/a\npid=x\n", "not a number"),
+        ("owner=dev/a\npid=4294967296\n", "no process number"),
+    ] {
+        fs::write(d.join("queue/5.5.5"), bad).unwrap();
+        assert_eq!(QueueView::read(&d).tickets, [], "{why}");
+    }
+    // a caller outside the waiter's PID namespace has the number 0: it waits like any other
+    fs::write(d.join("queue/5.5.5"), "owner=dev/a\npid=0\nenqueued=1000\n").unwrap();
+    assert_eq!(QueueView::read(&d).others("server/g", 7, 1300), (1, 300));
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// #1226: the waiter makes its ticket file and writes it a moment later.
+#[test]
+fn an_unwritten_ticket_takes_the_card_from_nobody_and_a_written_one_does() {
+    use std::io::Write;
+    let d = dir("unwritten");
+    let q = CardQueue::new(test_config(&d));
+    grant_test_turn(&q);
+    // the view stays the one last read until the test says so, however slow the host is
+    let look_again = || q.lock().view_at = None;
+    let keep = || q.lock().view_at = Some(Instant::now() + Duration::from_secs(3600));
+
+    // this server's own ticket, seen before it is written; the grant then removes it, and the view is still used
+    let own = d.join("queue/0.0.1.5.1");
+    fs::File::create(&own).unwrap();
+    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nobody waits");
+    keep();
+    fs::remove_file(&own).unwrap();
+    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "nor in the view that is kept");
+    assert_eq!(q.status(None).waiters, 0);
+    // written while it is there, it is this server's and no other's
+    fs::write(&own, format!("owner=server/test\npid={}\nenqueued=1\n", std::process::id())).unwrap();
+    look_again();
+    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None);
+    assert_eq!(q.status(None).position, Some(1));
+    fs::remove_file(&own).unwrap();
+
+    // another's ticket: nobody before it is written, a waiter from the next look on
+    let mut file = fs::File::create(d.join("queue/5.5.5")).unwrap();
+    look_again();
+    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None);
+    assert_eq!(q.fusion_facts(), (true, false));
+    keep();
+    write!(file, "owner=dev/a\npid=5\nlane=normal\nlease=30\nenqueued={}\n", now_unix()).unwrap();
+    assert_eq!(q.idle_verdict(0, 0, false, 99_999), None, "the view that is kept");
+    assert_eq!(q.fusion_facts(), (true, true));
+    look_again();
+    assert_eq!(q.idle_verdict(0, 0, false, 59), None);
+    let why = q.idle_verdict(0, 0, false, 60).unwrap();
+    assert!(why.contains("yielded the card to dev/a "), "{why}");
+    assert_eq!(q.status(None).waiters, 1);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn the_state_directory_follows_the_tool() {
     let d = dir("tooldir");
     fs::create_dir_all(d.join("bin")).unwrap();

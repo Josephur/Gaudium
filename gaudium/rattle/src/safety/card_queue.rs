@@ -34,6 +34,7 @@ extern "C" {
     fn gr_queue_may_open(state: u8, again: bool, parked: bool, stopping: bool, lost: bool, active: bool, in_release: bool) -> bool;
     fn gr_queue_may_unlock(state: u8, free: bool, failed: bool) -> bool;
     fn gr_queue_abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, parked: bool, stopping: bool, lost: bool) -> bool;
+    fn gr_queue_ticket_known(owner: u64, has_pid: bool) -> bool;
     fn gr_queue_max_wait_due(state: u8, f: &Facts, l: &Limits) -> bool;
     fn gr_queue_idle_releases(state: u8, f: &Facts, l: &Limits) -> bool;
     fn gr_queue_may_switch(active: u64, backend: u8) -> bool;
@@ -81,6 +82,11 @@ pub fn may_unlock(state: u8, free: bool, failed: bool) -> bool {
 /// As `cs_abandons_open`.
 pub fn abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, parked: bool, stopping: bool, lost: bool) -> bool {
     unsafe { gr_queue_abandons_open(loading, wanted, since, grace, parked, stopping, lost) }
+}
+
+/// As `cs_ticket_known`.
+pub fn ticket_known(owner: u64, has_pid: bool) -> bool {
+    unsafe { gr_queue_ticket_known(owner, has_pid) }
 }
 
 /// As `max_wait_due` of `gaudium_base::core::card_share`.

@@ -12,8 +12,8 @@
 use crate::decisions::{
     cs_abandons_open, cs_device_free, cs_granted, cs_has_ticket, cs_has_turn, cs_holds_lock,
     cs_idle_action, cs_joins_queue, cs_leaves_queue, cs_lock_lost, cs_may_load, cs_may_open,
-    cs_may_reopen, cs_may_unlock, cs_release_done, cs_starts_open, cs_step, cs_unlocks,
-    cs_wants_ticket, CsAction, CsEvent, CsState,
+    cs_may_reopen, cs_may_unlock, cs_release_done, cs_starts_open, cs_step, cs_ticket_known,
+    cs_unlocks, cs_wants_ticket, CsAction, CsEvent, CsState,
 };
 
 /// What one transition asks of the shell.
@@ -144,6 +144,11 @@ pub fn device_free(active: bool, in_release: bool) -> bool {
 /// The waiter ended with the grant: its exit says so, or the queue lists this server as holder.
 pub fn granted(exit_ok: bool, listed: bool) -> bool {
     cs_granted(exit_ok, listed)
+}
+
+/// A ticket file stands for a waiter: it names an owner and has a process number (`None`: none that can be read).
+pub fn ticket_known(owner: &str, pid: Option<u32>) -> bool {
+    cs_ticket_known(owner.len() as u64, pid.is_some())
 }
 
 /// A release is complete: the queue no longer lists this server as holder.

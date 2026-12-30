@@ -153,6 +153,14 @@ pub(crate) fn abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, 
     !loading && (parked || stopping || lost || (wanted == 0 && grace <= since))
 }
 
+/// `cs_ticket_known`: whether a ticket file with an owner's name of `owner` bytes stands for a waiter.
+pub(crate) fn ticket_known(owner: u64, has_pid: bool) -> bool
+    ensures names_its_waiter { result ≡ true → (0 < owner) × (has_pid ≡ true) }
+    ensures each { 0 < owner → has_pid ≡ true → result ≡ true }
+{
+    owner > 0 && has_pid
+}
+
 /// The limits of the idle rules, in seconds, as `IdleLimits` has them.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -319,6 +327,11 @@ pub extern "C" fn gr_queue_may_unlock(state: u8, free: bool, failed: bool) -> bo
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_queue_abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, parked: bool, stopping: bool, lost: bool) -> bool {
     abandons_open(loading, wanted, since, grace, parked, stopping, lost)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_ticket_known(owner: u64, has_pid: bool) -> bool {
+    ticket_known(owner, has_pid)
 }
 
 #[unsafe(no_mangle)]
