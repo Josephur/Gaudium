@@ -806,10 +806,11 @@ impl AppState {
 
     pub(super) fn offers_ghosts(&self, idx: usize) -> bool {
         self.cfg.ghost_drafts
-            // (the mock engine without a route shows what it is given)
-            && self.comparison.as_ref().is_none_or(|c| {
-                c.preview_worker(&self.models[idx].id) && self.run_facts(idx).drafter.is_some()
-            })
+            && self.run_facts(idx).drafter.is_some()
+            && self
+                .comparison
+                .as_ref()
+                .is_some_and(|c| c.preview_worker(&self.models[idx].id))
     }
 
     pub(super) fn props_json(&self, idx: usize, include_router: bool) -> String {

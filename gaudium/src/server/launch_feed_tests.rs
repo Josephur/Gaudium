@@ -572,6 +572,39 @@ fn a_lane_s_stream_shows_the_drafts_of_its_steps_when_it_asks() {
     }
 }
 
+/// With `--ghost-drafts` enabled, a model without a Direct preview route or without a drafter
+/// offers no ghost drafts in `/props` and reports `gaudium_ghost` as not applied.
+#[test]
+fn ghost_drafts_stay_off_without_a_route_or_drafter() {
+    let asks = r#""gaudium_ghost":true,"#;
+    for (has_route, has_drafter) in [(false, false), (false, true), (true, false)] {
+        let mut h = step_harness(ModelFamily::Gemma4, Mode::LanesBatched, 4);
+        let state = Arc::get_mut(&mut h.state).unwrap();
+        let id = state.models[0].id.clone();
+        state.cfg.ghost_drafts = true;
+        if has_drafter {
+            state.cfg.per_model = vec![(
+                id.clone(),
+                ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() },
+            )];
+        }
+        if has_route {
+            let route = direct::Route::Gemma4 { h6: "unused".into(), profile: None, bytes: 1, beside: None };
+            state.comparison = Some(direct::Comparison::Aliases([(id, route)].into()));
+        }
+        assert!(!state.offers_ghosts(0), "route={has_route} drafter={has_drafter}");
+        let props = state.props_json(0, false);
+        assert!(!props.contains("ghost_drafts"), "route={has_route} drafter={has_drafter}: {props}");
+        h.script(REPLY);
+        let (status, body) = h.post("/v1/chat/completions", &CHAT.replacen('{', &format!("{{{asks}"), 1));
+        assert_eq!(status, 200, "route={has_route} drafter={has_drafter}: {body}");
+        assert!(
+            body.contains("gaudium_ghost (not applied") && !body.contains(r#""gaudium_ghost":"#),
+            "route={has_route} drafter={has_drafter}: {body}"
+        );
+    }
+}
+
 /// Two requests in the lanes of an engine with batched steps: each reply's steps are its own.
 #[test]
 fn concurrent_lane_replies_each_report_their_own_steps() {

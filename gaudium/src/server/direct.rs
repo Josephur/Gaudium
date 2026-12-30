@@ -109,14 +109,6 @@ impl Comparison {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn selects(&self, id: &str) -> bool {
-        match self {
-            Self::Aliases(routes) => routes.contains_key(id),
-            Self::Direct(_) | Self::DSpine { .. } => true,
-        }
-    }
-
     pub(super) fn nemo_formats(&self, id: &str) -> Option<crate::engine::nemochonk::cards::stage_loader::StageFormats> {
         let Self::Aliases(routes) = self else { return None };
         let aliases::Route::NemoChonk { formats, .. } = routes.get(id)? else { return None };
