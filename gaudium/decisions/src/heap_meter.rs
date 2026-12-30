@@ -70,7 +70,7 @@ pub fn meter_fold(outer: u64, inner: u64) -> Option<u64> {
 
 /// `meter_hold` once it is known whether `live` is below the top.
 #[inline]
-pub fn meter_hold_at(below: bool, live: u64, next: u64) -> u64 {
+pub(crate) fn meter_hold_at(below: bool, live: u64, next: u64) -> u64 {
     match below {
         true => next,
         false => live,
@@ -93,7 +93,7 @@ pub fn meter_slot(h: u64, cap: u64) -> u64 {
 
 /// `meter_next` once it is known whether the slot after `i` is inside the table.
 #[inline]
-pub fn meter_next_at(more: bool, i: u64) -> u64 {
+pub(crate) fn meter_next_at(more: bool, i: u64) -> u64 {
     match more {
         true => (i).checked_add(1_u64).expect("a number past 64 bits"),
         false => 0_u64,
@@ -109,7 +109,7 @@ pub fn meter_next(i: u64, cap: u64) -> u64 {
 
 /// `meter_gap` once it is known whether `to` lies at or after `from`.
 #[inline]
-pub fn meter_gap_at(fwd: bool, from: u64, to: u64, cap: u64) -> u64 {
+pub(crate) fn meter_gap_at(fwd: bool, from: u64, to: u64, cap: u64) -> u64 {
     match fwd {
         true => (to).saturating_sub(from),
         false => ((cap).saturating_sub(from)).checked_add(to).expect("a number past 64 bits"),
@@ -118,7 +118,7 @@ pub fn meter_gap_at(fwd: bool, from: u64, to: u64, cap: u64) -> u64 {
 
 /// The probe steps from slot `from` to slot `to` of a table of `cap` slots (wrapping past the last).
 #[inline]
-pub fn meter_gap(from: u64, to: u64, cap: u64) -> u64 {
+pub(crate) fn meter_gap(from: u64, to: u64, cap: u64) -> u64 {
     meter_gap_at(((from) <= (to)), from, to, cap)
 }
 

@@ -1,7 +1,7 @@
 //! Alignment, tensor shapes, the lane order of packed rows and the bounds of a draft tree.
 
 #[inline]
-pub fn align_up_rem_if(x: u64, align: u64, rem: u64, rem_is_zero: bool) -> u64 {
+pub(crate) fn align_up_rem_if(x: u64, align: u64, rem: u64, rem_is_zero: bool) -> u64 {
     match rem_is_zero {
         true => x,
         false => (x).checked_add((align).saturating_sub(rem)).expect("a number past 64 bits"),
@@ -17,7 +17,7 @@ fn align_up_rem_if_or_none(x: u64, align: u64, rem: u64, rem_is_zero: bool) -> O
 }
 
 #[inline]
-pub fn align_up_if(x: u64, align: u64, align_is_zero: bool) -> u64 {
+pub(crate) fn align_up_if(x: u64, align: u64, align_is_zero: bool) -> u64 {
     match align_is_zero {
         true => x,
         false => align_up_rem_if(x, align, { let __a = x; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }, (({ let __a = x; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))),
@@ -50,7 +50,7 @@ pub fn align128(x: u64) -> u64 {
 
 /// Deinterleaved 128-lane order: even -> c/2, odd -> 64 + c/2.
 #[inline]
-pub fn lane128_if(half: u64, is_even: bool) -> u64 {
+pub(crate) fn lane128_if(half: u64, is_even: bool) -> u64 {
     match is_even {
         true => half,
         false => (64_u64).checked_add(half).expect("a number past 64 bits"),
@@ -69,7 +69,7 @@ pub fn lane256(c: u64) -> u64 {
 
 /// FP8 KV V-row permutation within each 128-row block.
 #[inline]
-pub fn kv8_vpos128_if(i: u64, j: u64, low_pair: bool) -> u64 {
+pub(crate) fn kv8_vpos128_if(i: u64, j: u64, low_pair: bool) -> u64 {
     match low_pair {
         true => ((2_u64).checked_mul(i).expect("a number past 64 bits")).checked_add(j).expect("a number past 64 bits"),
         false => (64_u64).checked_add(((2_u64).checked_mul(i).expect("a number past 64 bits")).checked_add((j).saturating_sub(2_u64)).expect("a number past 64 bits")).expect("a number past 64 bits"),
@@ -125,7 +125,7 @@ pub fn ds_ring_rows(window: u64, pass_rows: u64, guard: u64) -> u64 {
 }
 
 #[inline]
-pub fn ds_ring_pick_if(rows: u64, use_ring: bool) -> u64 {
+pub(crate) fn ds_ring_pick_if(rows: u64, use_ring: bool) -> u64 {
     match use_ring {
         true => rows,
         false => 0_u64,
@@ -140,7 +140,7 @@ pub fn ds_ring_pick(have_ring: bool, window: u64, lmax: u64, rows: u64) -> u64 {
 }
 
 #[inline]
-pub fn ds_ctx_rows_if(ring: u64, lmax: u64, linear: bool) -> u64 {
+pub(crate) fn ds_ctx_rows_if(ring: u64, lmax: u64, linear: bool) -> u64 {
     match linear {
         true => lmax,
         false => (ring).min(lmax),
@@ -155,7 +155,7 @@ pub fn ds_ctx_rows(ring: u64, lmax: u64) -> u64 {
 }
 
 #[inline]
-pub fn ds_draft_rows_if(asked: u64, vocab: u64, every_row: bool) -> u64 {
+pub(crate) fn ds_draft_rows_if(asked: u64, vocab: u64, every_row: bool) -> u64 {
     match every_row {
         true => vocab,
         false => asked,

@@ -2,7 +2,7 @@
 
 /// Position of channel c inside its 128-channel block: even -> c/2, odd -> 64 + c/2.
 #[inline]
-pub fn g4_lane_if(half: u64, is_even: bool) -> u64 {
+pub(crate) fn g4_lane_if(half: u64, is_even: bool) -> u64 {
     match is_even {
         true => half,
         false => (64_u64).checked_add(half).expect("a number past 64 bits"),
@@ -16,7 +16,7 @@ pub fn g4_lane(c: u64) -> u64 {
 
 /// Inverse mapping: TPC vector half h in {0, 1}, lane j in 0..64 -> natural channel in 0..128.
 #[inline]
-pub fn g4_nat_if(p: u64, low_half: bool) -> u64 {
+pub(crate) fn g4_nat_if(p: u64, low_half: bool) -> u64 {
     match low_half {
         true => (2_u64).checked_mul(p).expect("a number past 64 bits"),
         false => ((2_u64).checked_mul((p).saturating_sub(64_u64)).expect("a number past 64 bits")).checked_add(1_u64).expect("a number past 64 bits"),
@@ -37,7 +37,7 @@ pub fn g4_heads_valid(nh: u64, nkv: u64, dh: u64, pairs: u64) -> bool {
 
 /// Gemma 4 per-layer input embedding (PLE) guard: either disabled (0), or multiple of 128 <= 1024 with matching vocab.
 #[inline]
-pub fn g4_ple_valid_if(ple_dim: u64, ple_vocab: u64, vocab: u64, is_off: bool) -> bool {
+pub(crate) fn g4_ple_valid_if(ple_dim: u64, ple_vocab: u64, vocab: u64, is_off: bool) -> bool {
     match is_off {
         true => true,
         false => ((((ple_dim) <= (1024_u64))) && ((((({ let __a = ple_dim; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && (((ple_vocab) == (vocab)))))),
@@ -94,7 +94,7 @@ pub fn pin_is_usable(s: PinState) -> bool {
 }
 
 #[inline]
-pub fn pin_add_extent_if(m: u64, is_last: bool) -> PinState {
+pub(crate) fn pin_add_extent_if(m: u64, is_last: bool) -> PinState {
     match is_last {
         true => PinState::PinMapped((1_u64).checked_add(m).expect("a number past 64 bits")),
         false => PinState::PinPartial((1_u64).checked_add(m).expect("a number past 64 bits")),

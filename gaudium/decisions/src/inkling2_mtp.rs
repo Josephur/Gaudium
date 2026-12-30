@@ -21,12 +21,6 @@ pub fn mtp_ctx_seen(p: u64, window: u64, windowed: bool) -> u64 {
     }
 }
 
-/// Chunks of the global layer's cache a block anchored at `p` reads: the chunks that hold positions 0 .. p - 1, at least one.
-#[inline]
-pub fn mtp_ctx_chunks(p: u64, chunk: u64) -> u64 {
-    (1_u64).max({ let __a = (p).checked_add((chunk).saturating_sub(1_u64)).expect("a number past 64 bits"); let __b = chunk; if __b == 0_u64 { 0_u64 } else { __a / __b } })
-}
-
 /// Slots of a windowed layer's context ring: a power of two (of at least 128) that holds the window beside the rows a context
 /// pass writes ahead of an anchor (a prefill tile or a verify pass writes up to `ahead` positions at or beyond the next anchor).
 /// 0 when no ring holds them; refused on overflow (the window is read from the drafter's file, so a hostile file may give one
@@ -46,13 +40,6 @@ pub fn mtp_ring_ok(ring: u64, window: u64, ahead: u64) -> bool {
 #[inline]
 pub fn mtp_draft_count(block: u64, k: u64) -> u64 {
     (k).min((block).saturating_sub(1_u64))
-}
-
-/// Row of the last context pass (of `rows` rows) that holds the recurrent head's context of the next block: the row of the last
-/// committed position before the next anchor, `row`, kept inside the pass.
-#[inline]
-pub fn mtp_frnn_row(row: u64, rows: u64) -> u64 {
-    (row).min((rows).saturating_sub(1_u64))
 }
 
 /// The weight matrices of one drafter layer that run as a linear over the block rows. `MtpWkv` is the stacked key / value

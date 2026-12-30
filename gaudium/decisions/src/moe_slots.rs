@@ -43,7 +43,7 @@ pub fn ms_stage_count(p: MsPlan, ne: u64) -> u64 {
 /// Bytes of a layout of the routed experts on the card: `n - ls` layers of all `ne` experts, `ls` layers of
 /// `s` slots, and the staging tensors of `x` experts, every expert `eb` bytes.
 #[inline]
-pub fn ms_layout_bytes(n: u64, ne: u64, eb: u64, ls: u64, s: u64, x: u64) -> Option<u64> {
+pub(crate) fn ms_layout_bytes(n: u64, ne: u64, eb: u64, ls: u64, s: u64, x: u64) -> Option<u64> {
     Some((((((n).saturating_sub(ls)).checked_mul(ne)?).checked_mul(eb)?).checked_add(((ls).checked_mul(s)?).checked_mul(eb)?)?).checked_add((x).checked_mul(eb)?)?)
 }
 
@@ -70,7 +70,7 @@ pub fn ms_host_bytes(ne: u64, eb: u64, p: MsPlan) -> Option<u64> {
 
 /// Slots of trunk layer `l` of `n`: the spilled layers are the last ones.
 #[inline]
-pub fn ms_pick_slots(spilled: bool, s: u64, ne: u64) -> u64 {
+pub(crate) fn ms_pick_slots(spilled: bool, s: u64, ne: u64) -> u64 {
     match spilled {
         true => s,
         false => ne,
@@ -104,31 +104,6 @@ pub fn ms_pass_ok(t: u64, rows: u64) -> bool {
     ((t) <= (rows))
 }
 
-/// Byte offset of part `j` of `each` bytes in a buffer of parts laid end to end (a slot or a staged expert of a
-/// stacked tensor, a layer's experts in the host store, an expert in its layer), and whether part `j` is one of
-/// the buffer's `x` parts.
-#[inline]
-pub fn ms_part_off(j: u64, each: u64) -> Option<u64> {
-    Some((j).checked_mul(each)?)
-}
-
-#[inline]
-pub fn ms_part_room(j: u64, x: u64) -> bool {
-    ((j) < (x))
-}
-
-/// The checks a plan must pass: it fits the HBM cap, a spilled layer holds what one gate can need (else a step
-/// could wait for a slot that never comes) and no more slots than experts, and no more spilled layers than
-/// layers. The host memory needs no check: the candidate spills only as many layers as it holds whole.
-#[inline]
-pub fn ms_shape_ok(n: u64, ne: u64, need: u64, p: MsPlan) -> bool {
-    match p {
-        MsPlan::MsAll => true,
-        MsPlan::MsSpill(ls, s) => (((((((need).min(ne)) <= (s))) && (((s) <= (ne))))) && (((ls) <= (n)))),
-        MsPlan::MsRefused => true,
-    }
-}
-
 #[inline]
 fn ms_shape_ok_or_none(n: u64, ne: u64, need: u64, p: MsPlan) -> Option<bool> {
     Some(match p {
@@ -139,16 +114,8 @@ fn ms_shape_ok_or_none(n: u64, ne: u64, need: u64, p: MsPlan) -> Option<bool> {
 }
 
 #[inline]
-pub fn ms_ok(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64, p: MsPlan) -> Option<bool> {
+pub(crate) fn ms_ok(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64, p: MsPlan) -> Option<bool> {
     Some(((((ms_device_bytes(n, ne, eb, p)?) <= (budget))) && (ms_shape_ok_or_none(n, ne, need, p)?)))
-}
-
-#[inline]
-pub fn ms_keep(p: MsPlan, ok: bool) -> MsPlan {
-    match ok {
-        true => p,
-        false => MsPlan::MsRefused,
-    }
 }
 
 #[inline]
@@ -163,7 +130,7 @@ fn ms_keep_or_none(p: MsPlan, ok: bool) -> Option<MsPlan> {
 /// of slots, the deficit rounded up. A slot given up saves its expert in every spilled layer but one: the
 /// staging tensors hold one layer's missing experts (so one spilled layer saves nothing).
 #[inline]
-pub fn ms_spread(n: u64, ne: u64, eb: u64, budget: u64, ls: u64) -> Option<MsPlan> {
+pub(crate) fn ms_spread(n: u64, ne: u64, eb: u64, budget: u64, ls: u64) -> Option<MsPlan> {
     Some({
         let per = ((ls).saturating_sub(1_u64)).checked_mul(eb)?;
         {
@@ -174,7 +141,7 @@ pub fn ms_spread(n: u64, ne: u64, eb: u64, budget: u64, ls: u64) -> Option<MsPla
 }
 
 #[inline]
-pub fn ms_cand_go(n: u64, ne: u64, eb: u64, budget: u64, host: u64, fits: bool) -> Option<MsPlan> {
+pub(crate) fn ms_cand_go(n: u64, ne: u64, eb: u64, budget: u64, host: u64, fits: bool) -> Option<MsPlan> {
     Some(match fits {
         true => MsPlan::MsAll,
         false => ms_spread(n, ne, eb, budget, (n).min({ let __a = host; let __b = (ne).checked_mul(eb)?; if __b == 0_u64 { 0_u64 } else { __a / __b } }))?,
@@ -182,7 +149,7 @@ pub fn ms_cand_go(n: u64, ne: u64, eb: u64, budget: u64, host: u64, fits: bool) 
 }
 
 #[inline]
-pub fn ms_candidate(n: u64, ne: u64, eb: u64, budget: u64, host: u64) -> Option<MsPlan> {
+pub(crate) fn ms_candidate(n: u64, ne: u64, eb: u64, budget: u64, host: u64) -> Option<MsPlan> {
     Some(ms_cand_go(n, ne, eb, budget, host, ((((n).checked_mul(ne)?).checked_mul(eb)?) <= (budget)))?)
 }
 
@@ -191,95 +158,6 @@ pub fn ms_candidate(n: u64, ne: u64, eb: u64, budget: u64, host: u64) -> Option<
 #[inline]
 pub fn ms_plan(n: u64, ne: u64, eb: u64, budget: u64, host: u64, need: u64) -> Option<MsPlan> {
     Some(ms_keep_or_none(ms_candidate(n, ne, eb, budget, host)?, ms_ok(n, ne, eb, budget, host, need, ms_candidate(n, ne, eb, budget, host)?)?)?)
-}
-
-/// Index the prefill's expert-select node reads the `j`-th staged expert of a spilled layer at: the staged
-/// experts follow the layer's `s` slots.
-#[inline]
-pub fn ms_stage_sid(s: u64, j: u64) -> Option<u64> {
-    Some((s).checked_add(j)?)
-}
-
-/// An expert's entry of a spilled layer's prefill table: the slot it is in, the index past the `s` slots it is
-/// staged at, or nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MsEntry {
-    MsInSlot(u64),
-    MsStaged(u64),
-    MsAbsent,
-}
-
-#[inline]
-pub fn ms_out(sid: u64, needed: bool) -> MsEntry {
-    match needed {
-        true => MsEntry::MsStaged(sid),
-        false => MsEntry::MsAbsent,
-    }
-}
-
-#[inline]
-fn ms_out_or_none(sid: u64, needed: bool) -> Option<MsEntry> {
-    Some(match needed {
-        true => MsEntry::MsStaged(sid),
-        false => MsEntry::MsAbsent,
-    })
-}
-
-/// The entry of an expert that is in slot `slot` (`held`) or in none, for a prefill whose rows route to it
-/// (`needed`) or not; `j` experts are staged before it.
-#[inline]
-pub fn ms_place(held: bool, slot: u64, needed: bool, s: u64, j: u64) -> Option<MsEntry> {
-    Some(match held {
-        true => MsEntry::MsInSlot(slot),
-        false => ms_out_or_none(ms_stage_sid(s, j)?, needed)?,
-    })
-}
-
-/// Index the expert-select node reads the entry's expert at, and whether there is one.
-#[inline]
-pub fn ms_entry_index(e: MsEntry) -> u64 {
-    match e {
-        MsEntry::MsInSlot(slot) => slot,
-        MsEntry::MsStaged(sid) => sid,
-        MsEntry::MsAbsent => 0_u64,
-    }
-}
-
-#[inline]
-pub fn ms_entry_absent(e: MsEntry) -> bool {
-    match e {
-        MsEntry::MsInSlot(_) => false,
-        MsEntry::MsStaged(_) => false,
-        MsEntry::MsAbsent => true,
-    }
-}
-
-/// Whether the entry is one `SlotRt::stage_table` copies from the host store before the prefill's pass.
-#[inline]
-pub fn ms_entry_staged(e: MsEntry) -> bool {
-    match e {
-        MsEntry::MsInSlot(_) => false,
-        MsEntry::MsStaged(_) => true,
-        MsEntry::MsAbsent => false,
-    }
-}
-
-#[inline]
-pub fn ms_is_all(p: MsPlan) -> bool {
-    match p {
-        MsPlan::MsAll => true,
-        MsPlan::MsSpill(ls, s) => false,
-        MsPlan::MsRefused => false,
-    }
-}
-
-#[inline]
-pub fn ms_is_refused(p: MsPlan) -> bool {
-    match p {
-        MsPlan::MsAll => false,
-        MsPlan::MsSpill(ls, s) => false,
-        MsPlan::MsRefused => true,
-    }
 }
 
 /// The load's own totals of a plan's layout (`SlotPlan::new`): `sum` slots over every layer and `short` layers

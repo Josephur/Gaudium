@@ -38,7 +38,7 @@ pub fn mtpf_rank(p: MtpfPrecision) -> u64 {
 /// (`drafter`), its hidden size `hid` is the model's `model_hid` and its vocabulary `vocab` is the
 /// model's `model_vocab`.
 #[inline]
-pub fn mtpf_matches(drafter: bool, hid: u64, model_hid: u64, vocab: u64, model_vocab: u64) -> bool {
+pub(crate) fn mtpf_matches(drafter: bool, hid: u64, model_hid: u64, vocab: u64, model_vocab: u64) -> bool {
     ((drafter) && (((((hid) == (model_hid))) && (((vocab) == (model_vocab))))))
 }
 
@@ -52,7 +52,7 @@ pub fn mtpf_step(drafter: bool, hid: u64, model_hid: u64, vocab: u64, model_voca
 /// the model's hidden size (`same_hid`) and the model's vocabulary (`same_vocab`). The layout is
 /// read first (another file's sizes are not a drafter's), then the hidden size, then the vocabulary.
 #[inline]
-pub fn mtpf_fit_of(drafter: bool, same_hid: bool, same_vocab: bool) -> MtpfFit {
+pub(crate) fn mtpf_fit_of(drafter: bool, same_hid: bool, same_vocab: bool) -> MtpfFit {
     match drafter {
         false => MtpfFit::MtpfNotDrafter,
         true => match same_hid {
@@ -70,41 +70,6 @@ pub fn mtpf_fit_of(drafter: bool, same_hid: bool, same_vocab: bool) -> MtpfFit {
 #[inline]
 pub fn mtpf_fit(drafter: bool, hid: u64, model_hid: u64, vocab: u64, model_vocab: u64) -> MtpfFit {
     mtpf_fit_of(drafter, ((hid) == (model_hid)), ((vocab) == (model_vocab)))
-}
-
-#[inline]
-pub fn mtpf_fit_serves(f: MtpfFit) -> bool {
-    match f {
-        MtpfFit::MtpfServes => true,
-        _ => false,
-    }
-}
-
-/// The fit is a file refused as not a block drafter of the family.
-#[inline]
-pub fn mtpf_fit_not_drafter(f: MtpfFit) -> bool {
-    match f {
-        MtpfFit::MtpfNotDrafter => true,
-        _ => false,
-    }
-}
-
-/// The fit is a file refused for its hidden size.
-#[inline]
-pub fn mtpf_fit_hidden(f: MtpfFit) -> bool {
-    match f {
-        MtpfFit::MtpfHidden => true,
-        _ => false,
-    }
-}
-
-/// The fit is a file refused for its vocabulary.
-#[inline]
-pub fn mtpf_fit_vocab(f: MtpfFit) -> bool {
-    match f {
-        MtpfFit::MtpfVocab => true,
-        _ => false,
-    }
 }
 
 /// Whether a table a drafter file stores with `rows` rows serves a device tensor of `cap` rows

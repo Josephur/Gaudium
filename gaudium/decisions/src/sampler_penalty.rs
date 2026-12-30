@@ -49,7 +49,7 @@ pub fn pen_counts_match(total: u64, seq_index: u64, prompt_len: u64) -> bool {
 
 /// One token's count after an emission: raised when the emitted token is that token.
 #[inline]
-pub fn pen_count_bump(count: u64, hit: bool) -> u64 {
+pub(crate) fn pen_count_bump(count: u64, hit: bool) -> u64 {
     match hit {
         true => (1_u64).checked_add(count).expect("a number past 64 bits"),
         false => count,
