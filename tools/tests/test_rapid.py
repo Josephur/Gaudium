@@ -97,7 +97,36 @@ class RapidTest(unittest.TestCase):
         self.assertIn("20 decode candidates", run("plan","both"))
         help_next=run("next","--help")
         self.assertIn("--variants",help_next)
+        self.assertIn("--replay",help_next)
         self.assertNotIn("--prefill",help_next)
+        top_help = " ".join(run("--help").split())
+        self.assertNotIn("waiting for the current one to finish", top_help)
+        self.assertIn("returns immediately", top_help)
+        # init --replay matches plan/run default count: 6 on quick-mode models, 2 otherwise.
+        self.assertEqual(len(json.loads(run("init","prefill","--model","nano","--replay"))),6)
+        self.assertEqual(len(json.loads(run("init","prefill","--model","gemma4","--replay"))),2)
+        # Mixed quick + full replay summary keeps whole-context and window verdicts distinct.
+        mixed = dict(rounds=[
+            dict(index=1,phase="replay-prefill",replay=dict(window=2,blocks=10),candidate_blocks=6,
+                 ranking=[dict(id="late",status="ok")]),
+            dict(index=2,phase="replay-prefill",replay=dict(window=0,blocks=10),candidate_blocks=10,
+                 ranking=[dict(id="vector-first",status="ok")]),
+        ])
+        summary = results.replay_summary(mixed)
+        self.assertIn("Exact against the control: prefill round 2: vector-first.", summary)
+        self.assertIn("Exact against the control in the windows: prefill round 1: late.", summary)
+        # Session stopped before any round finished names what happened and what to do next.
+        stopped = "\n".join([
+            "RAPID\tinput\t8192\t" + "a"*96 + "\t3\t1\t8192",
+            "RAPID\tgroup\t1\t3",
+            "RAPID\tbudget\t0\t100\t80\t5\t15\t60\t1\t10\t4\t81",
+            "RAPID\tstage\t0\t500\t0000:00:00.0\t0\t3\t60\t81",
+            "RAPID\tloaded\t123\t60\t1000",
+            "RAPID\tclosing\tstop",
+            "RAPID\tclosed",
+        ])
+        with self.assertRaisesRegex(ValueError, "stopped before any round finished"):
+            results.parse(stopped)
         self.assertNotIn("--decode",help_next)
         for args in (["--count",65],["--count",0],["--prefix",1],["--rows",16],
                      ["--prefix",8192],["--samples",1],["--wait",121],["--reserve-mib",-2]):
@@ -1309,7 +1338,7 @@ sys.stdin.readline()
         for args in ([], ["run"], ["next"]):
             help_text = " ".join(run(*args, "--help").split())
             self.assertIn("--minutes 12..25", help_text)
-            self.assertIn("--rows, --prefix and --samples", help_text)
+            self.assertIn("--rows, --prefix, --samples, --replay, --generate, --full and --allow-unbound", help_text)
 
     def test_group_needs_every_worker_and_actual_plan(self):
         for count in (1,2,4,8):

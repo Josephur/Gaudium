@@ -27,8 +27,9 @@ def parser():
 
 A run that lost its terminal keeps going. Use attach ID to follow it again,
 collect ID to fetch and check what the server has, cancel ID to stop it.
-Set --minutes 12..25 (up to 90 with --replay) and --wait on run. For next use only --count or
---variants, plus optional --rows, --prefix and --samples. Other settings stay fixed.
+Set --minutes 12..25 (up to 90 with --replay) and --wait on run. For next use --count or
+--variants, plus optional --rows, --prefix, --samples, --replay, --generate, --full and
+--allow-unbound. Other settings stay fixed.
 Use run only with queue permission. Omit --wait to release automatically.
 Use --variants FILE in place of --count to try your own ideas. See docs/rapid.md.
 Set GAUDIUM_DIRECT_PLANNER to a trusted Direct planner executable to check custom orders offline.""")
@@ -36,14 +37,14 @@ Set GAUDIUM_DIRECT_PLANNER to a trusted Direct planner executable to check custo
     for name, help_text in (
         ("plan", "make and check a sweep without a card"),
         ("run", "queue all candidates on one model load"),
-        ("next", "submit another batch to your session, waiting for the current one to finish"),
+        ("next", "submit another batch to your session (returns immediately; runs after earlier rounds)"),
         ("init", "write editable JSON variants to stdout"),
     ):
         a = cmds.add_parser(name, help=help_text)
         if name in ("run", "next"):
             a.epilog = ("Set --minutes 12..25 (up to 90 with --replay), --wait, --repeat, model, cards, prompt, "
-                        "context, KV and scratch on run. next takes one phase and only --count or "
-                        "--variants, plus optional --rows, --prefix and --samples.")
+                        "context, KV and scratch on run. next takes one phase and --count or --variants, "
+                        "plus optional --rows, --prefix, --samples, --replay, --generate, --full and --allow-unbound.")
         if name == "next":
             a.add_argument("session", help="exact session id printed by run --wait")
         a.add_argument("phase", choices=("prefill", "decode") if name in ("init","next") else ("prefill", "decode", "both"))
@@ -266,7 +267,7 @@ def main():
             if args.cards != 1 or (args.phase == "decode" and rows != 1) or rows > plans.DIRECT[args.model][1]:
                 raise ValueError("use one card, a single decode row and prefill within the model context")
         control = plans.baseline_option(args.baseline).get(args.phase)
-        usual = 6 if args.replay else 20
+        usual = (6 if args.model in plans.WINDOWS else 2) if args.replay else 20
         items = plans.defaults(args.phase, rows, args.count if args.count is not None else usual, args.cards, args.model, control,
                                not args.replay)
         plans.compile_batch(items, args.phase, rows, 0, Path.cwd(), 8192,args.cards,control,args.model in plans.DIRECT)
