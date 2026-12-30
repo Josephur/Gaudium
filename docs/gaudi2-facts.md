@@ -1,0 +1,172 @@
+# Gaudi 2 (HL-225) Living Hardware Facts
+
+Model-agnostic, evidence-tagged reference of Gaudi 2 hardware, TPC ISA, `tpc-clang` compiler, MME/TPC overlap, and DAG scheduling facts. Nothing here is specific to one model.
+
+**Read before starting a Rapid session** (`tools/rapid facts`). **Extend when you verify something new** (`tools/rapid facts add ...`).
+
+Rules:
+- Every entry carries an evidence class (`AGENTS.md` §2): **A** (card measurement), **B** (vendor docs, headers, or compiler source), **C** (disassembly or binary analysis), or **D** (inference or simulator).
+- Every entry has a state: **verified**, **suspected**, or **disproved**. Never enter a guess or inference (`D`) as `verified`.
+- Keep private paths, hostnames, and model-specific trivia out of this file.
+
+---
+
+### [G2-001] Gaudi 2 engine layout, memory hierarchy, and MME numeric rules
+- **Category:** hardware
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-11-23
+- **Fact:** One HL-225 card has 4 DCOREs, 24 active TPC cores (6 per DCORE, single thread per core, 2048-bit VLIW4 SIMD: 64 fp32/i32, 128 bf16/i16, or 256 i8 ops/cycle), 4 physical MME cores in 2 master/slave pairs, 8 eDMA engines, 96 GiB HBM2e, 48 MiB shared on-die SRAM, and a 128 B device cache line (`DEVICE_CACHE_LINE_SIZE`). MME supports FP16, BF16, FP32, TF32, FP8-143, and FP8-152 (no INT8/INT4), always accumulates in FP32, caps FP8-143 finite values at 240 (exponent 15 is NaN), and requires power-of-two cast scales.
+- **What to do:** Design single-row decode for HBM bandwidth and wide prefill for MME/TPC overlap; never target integer MME GEMMs or FP8-143 magnitudes above 240.
+- **Numbers:** 2,450 GB/s HBM2e spec (~1.6–2.0 TB/s practical); 48 MiB SRAM; 128 B MME cache line; 256 B TPC vector width; FP8-143 max finite 240.
+- **Source:** Intel Gaudi 2 whitepaper; vendor headers `specs/gaudi2/mme.h`, `include/gaudi2/gaudi2.h`, `synapse/src/hal_reader/include/hal_reader/gaudi2/hal.h`; card probes (2026-11).
+
+### [G2-002] Host-to-device PCIe Gen4 x16 transfer rate depends on memory mapping
+- **Category:** memory
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-11-23
+- **Fact:** Over PCIe Gen4 x16, untouched anonymous huge-page memory mapped with `synHostMap` sustains roughly twice the throughput of `synHostMalloc` buffers, independent of transfer size from 256 KiB to 64 MiB. When staging through a pinned ring into ordinary host RAM, the host CPU copy is the bottleneck, and 256 KiB pieces benefit from non-temporal stores.
+- **What to do:** Use mapped huge-page buffers for bulk host transfers (weights, prompt cache, border hops) and keep ring copies to ~2 threads with non-temporal stores on 256 KiB chunks.
+- **Numbers:** `synHostMap` untouched huge pages: 24.0 GiB/s D2H, 23.2–23.8 GiB/s H2D; `synHostMalloc`: 12.1–12.3 GiB/s D2H, 10.7–10.9 GiB/s H2D; pinned ring copy: 14.9–16.1 GiB/s (2 threads) vs ~10 GiB/s (6 threads), 20.4 vs 11.2 GiB/s with non-temporal stores on 256 KiB pieces; pinning 4 × 64 MiB took 17 ms.
+- **Source:** Direct host-link probe (`--probe-copy 4`) on HL-225 PCIe Gen4 x16 (2026-11-23).
+
+### [G2-003] Inspect `tpc-clang -S` assembly before spending a card try
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** Compiling a candidate TPC kernel offline with `tpc-clang -S` (~1 s) immediately exposes VLM register spills (`st_l_v`/`ld_l_v`), `nop` pipeline bubbles, `set_indx` coordinate-rebuild bursts, and `.text` size against the 64 KiB cap before queuing card time.
+- **What to do:** Run `tpc-clang -S` on every kernel edit and inspect spill counts, hot-loop bundles, and `.text` bytes before sending a try to a card.
+- **Numbers:** Eliminating 89 VLM spills in one streaming score draft shrank the hot loop 37% and raised the confirmed card gain from +0.58% to +2.60% (12–14 ms saved per 1,024-row tile).
+- **Source:** Live card session `rapid-261230032551-b55e05` and `tpc-clang` 1.24.2 disassembly (2026-12-30).
+
+### [G2-004] `SW_L0CS` 256-byte cache-line streaming rule
+- **Category:** memory
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** The `SW_L0CS` load switch (`0x1 << 5`, emitted as `ld_tnsr l0cs`) bypasses L0 retention. It helps read-once streaming loads touching distinct 256 B cache lines, but hurts sub-line multi-read unpacks (such as `UNPCK_4_TO_8` reading bytes `0..127` then `128..255` of the same 256 B line) by evicting the line before the second half hits.
+- **What to do:** Apply `SW_L0CS` only to true read-once streaming loads across distinct 256 B lines; never place `SW_L0CS` on packed sub-line loads whose second half is read later in the loop.
+- **Numbers:** Adding `SW_L0CS` to packed 4-to-8-bit dequant loads caused a -1.2% to -2.0% compute regression on card, immediately recovered on removal.
+- **Source:** Live card session `rapid-261230032551-b55e05` (A) and `tpc-clang -E` switch definition (B), 2026-12-30.
+
+### [G2-005] TPC VRF budget (40 vector registers) vs dual-half VLIW overlap
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** Each TPC core exposes 40 VRF, 64 SRF, 32 IRF (`int5`), and 16 VPRF registers. Holding more than ~16–20 live vectors across a hot loop triggers `st_l_v`/`ld_l_v` VLM spill storms; conversely, cutting chunk width too aggressively sacrifices cross-half LD/VPU/ST VLIW overlap.
+- **What to do:** Keep live vector state within VRF headroom, but verify the chunk-size sweet spot in `-S` and on card rather than optimizing spill count in isolation.
+- **Numbers:** 40 VRF registers per TPC; dual-half 512-key chunking beat 256-key 0-spill chunking by ~1.6 ms/tile (522.2 ms vs 524.0 ms at 250K context) due to LD/VPU/ST overlap across halves.
+- **Source:** Vendor TPC documentation (B) and live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+
+### [G2-006] TPC local memory caps (16 KiB SLM, 80 KiB / 16 KiB VLM) and 64 KiB `.text` limit
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-27
+- **Fact:** On Gaudi 2, `tpc-clang -march=gaudi2` defines `MAX_SLM = 16384` (16 KiB scalar local memory, not the 1 KiB Gaudi 1 value) and `MAX_VLM = 81920` (80 KiB vector local memory) when zero SFU lookup tables (`lookup` / `calc_fp_special`) are used. Any SFU LUT reduces usable VLM to 16 KiB (`small_vlm`), and silent compiler VLM spills count toward that limit. Kernel `.text` must stay strictly below 65,536 bytes (64 KiB). Using multiple LUTs (e.g., sigmoid and `rsqrt`) triggers a LUT-cache-capacity warning in `TPCLutCacheCounter.cpp` and costs latency when alternated frequently.
+- **What to do:** Read real VLM consumption from the highest constant `ld_l_v`/`st_l_v` address in disassembly, keep `.text < 65,536 B` without duplicating large loops for rare cases, avoid SFU LUTs when relying on >16 KiB VLM, and batch LUT uses rather than alternating tables per short row group.
+- **Numbers:** `MAX_SLM = 16,384 B`; `MAX_VLM = 81,920 B` (0 LUTs) or `16,384 B` (with LUTs); `.text < 65,536 B`; alternating sigmoid and `rsqrt` LUTs every 16 rows cost 386.5 us per 256-row wave.
+- **Source:** `tpc_llvm` `Targets/TPC.cpp`, `ToolChains/TPC.cpp` (`-slm 16`), `TPCLutCacheCounter.cpp` (B); `tpc-clang` 1.24.2 object disassembly (C), 2026-12-27.
+
+### [G2-007] No VRF-to-SRF move and avoid `bool64`-predicated `st_tnsr`
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-30
+- **Fact:** VLM and SLM are separate address spaces with no direct VRF-to-SRF register move, and `bool64`-predicated `st_tnsr` sets `partialStore` in `.tpc_metadata` with a partial-store performance penalty.
+- **What to do:** Keep inner vector loops branchless using `v_*_cmp_*_b` (`bool64` predicate) with vector-predicated `_vb` ops (for example `v_i32_or_vb` / `v_i32_xor_vb`, not `_b`, for `bool64` predicates), and avoid `bool64`-predicated `st_tnsr` in hot loops.
+- **Numbers:** `TPCProgramHeader::partialStore` at `.tpc_metadata` bytes 42–43.
+- **Source:** Vendor `tpc-intrinsics.h` and `tpc_elf_api.hpp` (B); live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+
+### [G2-008] Hoist `int5` coordinates and use `s_*_ld_g_inc` for sequential global scalar scans
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** C
+- **Date:** 2026-12-30
+- **Fact:** Rebuilding `(int5){...}` coordinate literals inside inner loops emits `set_indx` bursts (~30 instructions/iter). Repeated scalar global loads via `gen_addr` similarly waste SPU slots compared with incrementing pointer loads.
+- **What to do:** Hoist `int5` coordinate initialization outside the loop and step a single dimension per turn (`c[0] += 128`), and use `s_*_ld_g_inc` for sequential scalar global scans.
+- **Numbers:** ~30 `set_indx` ops/iter removed when hoisting `int5` coordinates out of inner loops.
+- **Source:** `tpc-clang` 1.24.2 disassembly and live card session `rapid-261230032551-b55e05` (C/A), 2026-12-30.
+
+### [G2-009] `tpc-clang` scheduling: 4-bundle scalar latency, cross-space memory order, and `if`-conversion
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** C
+- **Date:** 2026-12-27
+- **Fact:** `tpc-clang` schedules dependent scalar operations 4 VLIW bundles apart, preserves source order between stores and subsequent loads even across separate address spaces, converts pure `if` bodies into predicated straight-line code (all instructions execute) while keeping branches on counted loops, and can shift an unrelated basic block's cycle count by 5–40% after a small local edit.
+- **What to do:** Compute loop bounds early in the outer turn rather than right before the loop, write all loads of a turn before its stores, and check `-S` plus a benchmark after every edit while keeping prior variants.
+- **Numbers:** 4-bundle scalar latency; computing a loop bound immediately before an inner loop cost 22 bundles per turn; local edits observed shifting unrelated blocks 5–40% in `libtpcsim` 1.24.2.
+- **Source:** `tpc-clang` 1.24.2 disassembly and `libtpcsim` analysis of recurrence kernels (C/D), 2026-12-27.
+
+### [G2-010] `tpc-clang` miscompiles consecutive adds to two different dimensions of one `int5`
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** C
+- **Date:** 2026-12-27
+- **Fact:** `tpc-clang` 1.24.2 (`-march=gaudi2 -O2`) folds consecutive adds with different constants on two dimensions of the same `int5` (e.g. `cc[1] -= 16; cc[2] += 1;`) into one wrong `add.i32 b00110 I, 0x1, I`, dropping the first offset and applying the second constant to both dimensions.
+- **What to do:** Keep multi-dimension indices in separate scalars and assign each dimension explicitly (`cc[1] = 16 * b; cc[2] = ct;`), or step only one dimension per coordinate. Always check outputs on the simulator after coordinate edits.
+- **Numbers:** Millions of differing output bits in `libtpcsim` 1.24.2 when two dimensions were updated consecutively on one `int5`.
+- **Source:** `tpc-clang` 1.24.2 disassembly and simulator bit-comparison on `v2_mxfp4_deq_fp8` (C/D), 2026-12-27.
+
+### [G2-011] Never load global memory that the same TPC launch stored (even with semaphore fence)
+- **Category:** correctness
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-24
+- **Fact:** A TPC kernel that reads back from HBM an address written earlier in the same launch can observe stale bytes even after the documented atomic semaphore fence. The hazard is timing-sensitive and may pass quiet-card checks while failing under concurrent MME traffic. In addition, scalar `st_g` in multi-TPC kernels causes non-coherent 256 B scalar-L1 false sharing.
+- **What to do:** Never read back global memory written by the same launch (in-place read-before-write per address is safe); carry intermediates in registers or VLM/SLM, restrict scalar `st_g` to 1-TPC kernels, and test kernels with concurrent MME traffic.
+- **Numbers:** Up to 182 of 1,000 launches returned wrong bytes under concurrent MME traffic with intra-launch read-back (0 of 1,000 without read-back).
+- **Source:** HL-225 concurrent-MME stress measurement (A), 2026-12-24.
+
+### [G2-012] Never branch on rare events inside a hot inner loop
+- **Category:** compiler
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** Guarding a rare boundary event inside a hot inner loop slows down every common iteration through extra scalar/predication overhead and lost VLIW packing.
+- **What to do:** Peel or handle rare boundary iterations outside the hot inner loop (while respecting the 64 KiB `.text` cap).
+- **Numbers:** Checking a 1-in-60 `is_last` condition inside a hot inner loop regressed the other 59 tiles (-0.39% overall compute).
+- **Source:** Live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+
+### [G2-013] Heterogeneous MME/TPC overlap law and runtime branch hotness
+- **Category:** scheduling
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** Because MME and TPC run concurrently on Gaudi 2, shortening TPC work inside a DAG region where `mme >= tpc` yields 0 ms end-to-end gain. Likewise, specializing a branch without checking its real runtime hit rate wastes effort on cold paths.
+- **What to do:** Profile `mme`, `tpc`, `both`, and `idle` before editing kernels, target `tpc > mme` overhangs or `idle > 0`, and measure runtime branch frequencies on real inputs before writing fast paths.
+- **Numbers:** A positive-only threshold fast path fired on only 2/256 rows (0.8%, +0.58% gain); generalizing to all non-zero thresholds jumped the bit-exact gain to +2.28%–+2.60% (-12 to -14 ms per 1,024-row tile at 250K context).
+- **Source:** Live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+
+### [G2-014] DAG issue order must feed MME early and avoid DFS starvation
+- **Category:** scheduling
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** In heterogeneous MME+TPC DAGs, high DFS `locality`, negative `fanout`, or vector-first priority finishes single narrow chains before launching parallel feeders, starving MME/TPC overlap.
+- **What to do:** Prioritize keeping MME saturated and unlocking parallel branches; verify priority weights and custom `.order` schedules against the engine's default schedule before assuming they win.
+- **Numbers:** On a 1,773-node decode DAG, listed order regressed -10.83%, DFS locality (`locality=256, fanout=-32`) regressed -7.38%, and vector-first regressed -5.58% relative to the MME-fed schedule.
+- **Source:** Live card session `rapid-261230032551-b55e05` (A), 2026-12-30.
+
+### [G2-015] Prompt block size must preserve decode token order and math
+- **Category:** correctness
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-23
+- **Fact:** Wide prompt tiles that reorder reductions or rounding relative to row-by-row decode can drift to different output tokens for the same weights and K/V format.
+- **What to do:** Match decode accumulation order and rounding in wide prompt kernels (group sums by absolute position), or update both prompt and decode kernels together in one change.
+- **Numbers:** 0 differing tokens across tile widths once reduction grouping matches absolute positions.
+- **Source:** Direct-SCAL multi-width token parity verification (A), 2026-12-23.
+
+### [G2-016] 4-deep nested hardware loops and `TPC0_ECC_DERR` (#1321)
+- **Category:** tpc-isa
+- **State:** suspected
+- **Evidence:** D
+- **Date:** 2026-12-30
+- **Fact:** Suspected hardware-loop nesting hazard (4-deep nested loops) investigated after a `TPC0_ECC_DERR` (`DCORE0_TPC0_CFG`, wrapper 15) fault in `#1321`. No confirmed causal proof exists yet; silicon fault and indirect local-memory/predicate bugs remain under audit.
+- **What to do:** Do not treat 4-deep hardware loops as a confirmed root cause of `#1321` yet; avoid unnecessary 4-deep loop nests when flattening is free, and retest any ECC fault on a second card. Update this entry to `verified` or `disproved` once `#1321` is root-caused.
+- **Numbers:** Observed once at 64K `panel_rows=384` on one card; 0 independent causal reproductions confirmed.
+- **Source:** Issue `#1321` (open investigation, 2026-12-30).

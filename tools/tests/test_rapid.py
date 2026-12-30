@@ -19,7 +19,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, live, orders, placement, plans, results, scope
+from rapid_lib import adapter, captures, facts, live, orders, placement, plans, results, scope
 
 
 def run(*args, success=True):
@@ -1675,6 +1675,70 @@ sys.stdin.readline()
         final = top20.read_text()
         self.assertIn("`winner`", final)
         self.assertIn("**Total tries:** 4 (exact=1, duplicates=0, wrong=0, refused=3)", final)
+        self.assertEqual(list(self.temp.glob("*.tmp")), [])
+
+    def test_gaudi2_facts_doc_and_cli_concurrent_append(self):
+        import concurrent.futures
+        # Tracked docs/gaudi2-facts.md parses cleanly with required fields and enforces no verified evidence-D guesses.
+        doc = facts.default_path(TOOLS.parent)
+        self.assertTrue(doc.is_file())
+        entries = facts.load_entries(doc)
+        self.assertGreaterEqual(len(entries), 15)
+        ids = [e["num"] for e in entries]
+        self.assertEqual(ids, list(range(1, len(entries) + 1)))
+        for e in entries:
+            for field in ("category", "state", "evidence", "date", "fact", "what_to_do", "numbers", "source"):
+                self.assertTrue(e.get(field), f"{e['id']} missing {field}")
+            self.assertIn(e["state"], facts.STATES)
+            self.assertIn(e["evidence"], facts.EVIDENCE)
+            self.assertFalse(e["state"] == "verified" and e["evidence"] == "D", f"{e['id']} verified with evidence D")
+        # #1321 4-deep loop entry stays suspected, not verified.
+        loop_entries = [e for e in entries if "#1321" in e["title"] or "#1321" in e["source"]]
+        self.assertTrue(loop_entries and all(e["state"] == "suspected" for e in loop_entries))
+
+        # CLI reads, filters, and formats startup banner cleanly.
+        full = run("facts")
+        self.assertIn("[G2-001]", full)
+        recent = run("facts", "--recent", "3")
+        self.assertEqual(len(recent.strip().splitlines()), 3)
+        suspected = json.loads(run("facts", "--state", "suspected", "--json"))
+        self.assertTrue(suspected and all(e["state"] == "suspected" for e in suspected))
+        banner = facts.startup_banner(doc, recent=3)
+        self.assertIn(str(doc), banner)
+        self.assertIn(entries[-1]["id"], banner)
+
+        # CLI add validates rules (rejecting verified + evidence D) and appends safely.
+        scratch = self.temp / "facts.md"
+        err = run("facts", "add", "--path", scratch, "--title", "Guess", "--fact", "Maybe",
+                  "--guidance", "Wait", "--numbers", "none", "--evidence", "D", "--source", "guess",
+                  "--state", "verified", success=False)
+        self.assertIn("evidence D", err)
+        added = run("facts", "add", "--path", scratch, "--title", "Measured rule", "--fact", "Real fact",
+                    "--guidance", "Do X", "--numbers", "+3.2%", "--evidence", "A", "--source", "run-1",
+                    "--state", "verified", "--category", "scheduling", "--date", "2026-12-30")
+        self.assertIn("[G2-001]", added)
+
+        # Concurrent writes from 8 threads never corrupt or duplicate IDs.
+        def write_one(i):
+            return facts.append_entry(
+                scratch,
+                title=f"Concurrent fact {i}",
+                fact=f"Fact {i}",
+                guidance=f"Rule {i}",
+                numbers=f"{i} ms",
+                evidence="A",
+                source=f"run-{i}",
+                state="verified",
+                category="compiler",
+                when="2026-12-30",
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            written = list(pool.map(write_one, range(24)))
+        self.assertEqual(len(written), 24)
+        parsed = facts.load_entries(scratch)
+        self.assertEqual(len(parsed), 25)
+        self.assertEqual([e["num"] for e in parsed], list(range(1, 26)))
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
 
