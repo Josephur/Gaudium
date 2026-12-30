@@ -16,6 +16,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+# Git tells a hook, and what it starts, which repository to use. The tests make repositories of their own.
+for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+    os.environ.pop(name, None)
 sys.path.insert(0, str(ROOT / "tools/rattle"))
 import identity  # noqa: E402
 import native_features  # noqa: E402
