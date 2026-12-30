@@ -1,3 +1,5 @@
+//! The plain fields those commands are written and read with.
+
 use super::super::pci::PciAddr;
 use super::super::transport::{HopTiming, TransportKind};
 use super::{WorkerOpenSpec, WIRE_MAGIC};

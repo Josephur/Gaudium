@@ -1,3 +1,5 @@
+//! Tests of the live record: its file, its fields and what a stop leaves behind.
+
 use super::*;
 use crate::json;
 

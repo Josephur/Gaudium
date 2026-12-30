@@ -1,3 +1,5 @@
+// Where every part of the card stands in the observatory.
+//
 // World units and projection are shared by the GPU, hit testing and accessible
 // labels. The circuit board is a resource key, not a physical floor plan.
 export const banks = [

@@ -1,3 +1,5 @@
+//! Tests of the bounded critical-path reordering.
+
 use super::super::Priority;
 use super::*;
 

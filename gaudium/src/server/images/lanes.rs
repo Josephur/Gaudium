@@ -1,3 +1,5 @@
+//! The progress of the images that one group of requests makes.
+//!
 //! One turn per fixed group. HTTP writers never run on the device owner.
 use super::*;
 use crate::engine::qwen_image::ImageJob;

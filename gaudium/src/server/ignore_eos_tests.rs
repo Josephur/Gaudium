@@ -1,3 +1,5 @@
+//! Tests of `ignore_eos` on every route.
+//!
 //! The request crosses the real HTTP and lane paths. Only the token source is scripted.
 use super::*;
 

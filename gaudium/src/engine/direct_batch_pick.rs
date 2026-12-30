@@ -1,3 +1,5 @@
+//! The server's side of a pick in a batch, for requests with a grammar, penalties or logprobs.
+//!
 //! The server owns grammar state, token counts and the logprob sink. Only
 //! requests using those features send a row across the worker socket.
 use super::{

@@ -1,3 +1,5 @@
+//! Tests of the Responses API translation and store.
+
 use super::super::outparse::ToolDelta;
 use super::*;
 use crate::json::parse_json;

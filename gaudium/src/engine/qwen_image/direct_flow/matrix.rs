@@ -1,3 +1,5 @@
+//! The attention of the flow transformer by the matrix engines.
+//!
 //! The generated rows attend to every real key. Conditioning has a
 //! different mask and keeps its per-row visibility ends.
 use super::*;

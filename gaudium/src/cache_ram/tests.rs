@@ -1,3 +1,5 @@
+//! Tests of the host-RAM store of kept prompts.
+
 use super::*;
 
 const MIB: u64 = 1 << 20;

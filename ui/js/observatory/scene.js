@@ -1,3 +1,4 @@
+// The observatory's stage: camera, picking and the choice of the drawing code.
 import { at, banks, board, camera, hit, stack } from './geometry.js';
 import { chipActivity } from './chip.js';
 import { gpu } from './gpu.js';
