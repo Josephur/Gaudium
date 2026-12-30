@@ -137,6 +137,10 @@ pub(super) fn print_operator_reference() {
          \x20                                           accessibility, NIC pcs_link_toggles, and host\n\
          \x20                                           sysctl/THP summary; respects --no-comm-layer).\n\
          \x20                                           Exit 0 clean, 2 warnings, 1 blocked\n\
+         \x20 gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card\n\
+         \x20                                           with the compiled kernels, checked bit for bit\n\
+         \x20                                           against the host (docs/host-tuning.md). Needs no\n\
+         \x20                                           model. Exit 1 also when it fails\n\
          \x20 gaudium --nic-selftest <image>\n\
          \x20                                           Check the engine's firmware on the card's NIC\n\
          \x20                                           cores against the engine's own model of it, at\n\

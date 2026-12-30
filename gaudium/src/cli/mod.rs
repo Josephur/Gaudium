@@ -39,13 +39,16 @@ const BY_PLACE: [(&str, usize, usize); 12] = [
     ("--detokenize", 2, 2),
     ("--fp8-keep", 3, 3),
     ("--apply-template", 2, 2),
-    ("--doctor", 0, 0),
+    ("--doctor", 0, 2),
     ("--hpu-smoke", 0, 0),
     (gaudium::nic::selftest::FLAG, 0, 1),
     (gaudium::mme::selftest::FLAG, 0, 0),
     ("--probe-copy", 0, 1),
     ("--probe-park-copy", 0, 1),
 ];
+
+/// Behind `--doctor`: also calculate on the card, with the kernels of the folder that follows.
+const ON_CARD: &str = "--on-card";
 
 pub(crate) fn run() {
     let mut args: Vec<String> = env::args().collect();
@@ -157,6 +160,7 @@ pub(crate) fn run() {
     }
     // Check the positional arguments before applying the global options.
     let fits = placed.is_some_and(|(_, least, most)| (*least..=*most).contains(&(args.len() - 2)))
+        && (mode != Some("--doctor") || args.len() == 2 || matches!(&args[2..], [flag, _] if flag == ON_CARD))
         && (mode != Some("--inspect-model") || args.get(2).is_some_and(|path| !path.is_empty()));
     if let Some(word) = mode.filter(|_| !fits) {
         if matches!(task, Some(Task::Inspect)) {
@@ -166,8 +170,8 @@ pub(crate) fn run() {
         }
         process::exit(2);
     }
-    // (with an argument, this one opens the card as the Direct engines do)
-    let direct = mode == Some(gaudium::nic::selftest::FLAG) && args.len() == 3;
+    // (with an argument, these open the card as the Direct engines do)
+    let direct = args.len() > 2 && (mode == Some(gaudium::nic::selftest::FLAG) || mode == Some("--doctor"));
     turn.begin_by_place(if direct { Some(options::DIRECT_CHECK) } else { mode });
     if mode == Some("--inspect-model") {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
@@ -248,11 +252,19 @@ pub(crate) fn run() {
         }
         return;
     }
-    if args.len() == 2 && args[1] == "--doctor" {
+    if args[1] == "--doctor" {
         let (report, tuning) = gaudium::synapse::preflight::run_doctor();
         print!("{}", report.format_doctor(&tuning));
         if report.blocks_open() {
             process::exit(1);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if direct {
+            let check = || gaudium::engine::direct_doctor::run(Path::new(&args[3]));
+            if let Err(e) = gaudium::signals::run_direct_command(check) {
+                println!("  [FAIL] card: {e}");
+                process::exit(1);
+            }
         }
         if !report.is_clean() {
             process::exit(2);

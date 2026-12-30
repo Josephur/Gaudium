@@ -43,7 +43,7 @@ pub(crate) fn refusal(missing: &str) -> String {
 
 /// [`FLAG`] in front of a command that opens no card.
 pub fn no_card_command() -> String {
-    format!("{FLAG} goes in front of a command that opens the card: --serve, --generate, --embed, --fp8-calibrate, --kv-calibrate, --vision-suite or --nic-selftest <image>")
+    format!("{FLAG} goes in front of a command that opens the card: --serve, --generate, --embed, --fp8-calibrate, --kv-calibrate, --vision-suite, --nic-selftest <image> or --doctor --on-card <kernel_dir>")
 }
 
 /// [`ACCEPT_THUNK_FLAG`] in front of a command that opens no card.
