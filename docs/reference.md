@@ -283,7 +283,7 @@ Usage: gaudium run --model <checkpoint> [options]
   --max-new <N>       Reply limit (default: 64 tokens)
   --max-ctx <N>       Context capacity (default: 4096 tokens)
   --temperature <F>   Sampling temperature (default: 0, greedy)
-  --precision <p>     Model-specific weight format (default: auto)
+  --precision <p>     Weight format (default: as the checkpoint stores it)
 
 The checkpoint selects its Direct engine.
 Legacy spelling: --generate. See gaudium --help-all for backend and model options.
@@ -299,7 +299,7 @@ Usage: gaudium serve --model <id>=<checkpoint> [options]
   --max-ctx <N>           Default context capacity (4096 tokens)
   --model-ctx <id>=<N>    Override context for one alias
   --parallel <N|id=N>     Lanes globally or per alias (default: 1)
-  --precision <id>=<p>    Weight format for one alias (default: auto)
+  --precision <id>=<p>    Weight format for one alias (default: as stored)
   --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)
 
 Each checkpoint selects its Direct engine.
@@ -409,7 +409,8 @@ Usage:
                                             model: its tokenizer.chat_template)
   gaudium --generate-image --model <pipeline> --prompt <text> --output <new.png>
                         Experimental Qwen-Image 2.1 / Turbo on stock Direct-SCAL.
-                        --precision auto|bf16|fp8, --size WIDTHxHEIGHT (1024x1024),
+                        --precision bf16|fp8 (default: as stored),
+                        --size WIDTHxHEIGHT (1024x1024),
                         --steps N (base 40, Turbo 8), --seed N (0), --rgba for alpha.
                         FP8 saves memory. In a 512x512 Turbo test it was slower
                         than BF16 and less faithful to the reference image.
@@ -1068,8 +1069,7 @@ Serve options:
                         without raising): levels of minimal, low, medium, high,
                         xhigh, max, or none for no effort setting. /props advertises
                         them; a request's reasoning_effort goes to the nearest one
-  --precision <id=p>    Weight precision of model <id>: auto (default: the format the
-                        checkpoint is stored in), bf16, fp8 (a
+  --precision <id=p>    Weight format of model <id>: bf16, fp8 (a
                         BF16 checkpoint is quantised at load per output channel; give
                         its activation-scale table with --fp8-act). fp8 covers every
                         matrix of the layers; of Qwen4 it covers the routed experts
@@ -1084,7 +1084,13 @@ Serve options:
                         lbf16 (opt-in lossless BF16 compression, 1-lane Direct
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of
-                        raw BF16; refused on other routes)
+                        raw BF16; refused on other routes).
+                        Default: the format the checkpoint is stored in. The engine
+                        never picks one, so auto is refused
+  --experts <id=p> / --dense <id=p> / --recurrent <id=p> / --attention <id=p> /
+  --latent <id=p> / --draft-experts <id=p>
+                        Weight format of one part of model <id>, bf16 or fp8, which
+                        wins over --precision for that part (see under --generate)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
                         fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or
                         Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the
@@ -2024,14 +2030,16 @@ Generate options:
                         file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8
                         (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);
                         attention and the experts' latent projections are BF16 without
-                        GAUDIUM_NEMO_FULL_FP8=1, the target's head without
-                        GAUDIUM_NEMO_TARGET_HEAD=fp8, the drafter's layers without
-                        GAUDIUM_NEMO_DRAFTER_LAYERS=fp8 and the drafter's head without
-                        --draft-head. Cards, slots, context and free memory never
+                        --attention fp8 and --latent fp8 (or GAUDIUM_NEMO_FULL_FP8=1), the
+                        target's head without --lm-head fp8 (GAUDIUM_NEMO_TARGET_HEAD=fp8),
+                        the drafter's layers without --draft-fp8 1
+                        (GAUDIUM_NEMO_DRAFTER_LAYERS=fp8) and the drafter's head without
+                        --draft-head. --experts, --dense, --recurrent, --attention, --latent
+                        and --draft-experts name one part each and win over --precision.
+                        Cards, slots, context and free memory never
                         change a format: what does not fit is refused.
-                        A GAUDIUM_NEMO_* setting
-                        that contradicts the word refuses the load before a card is
-                        opened; auto leaves the formats to those settings. With --serve,
+                        A GAUDIUM_NEMO_* setting that contradicts an option refuses the
+                        load before a card is opened. With --serve,
                         pass --nemochonk-direct-model <id> (repeatable) and
                         --precision <id>=<p>.
                         Host transport supports Context Radar, Mind Reader and
@@ -2085,6 +2093,8 @@ Generate options:
                         routers, decay, beta and index projections, norms, embeddings, the
                         drafter's layers and the target's head stay BF16 or FP32 (the last
                         two have variables of their own), and a part's own variable wins,
+                        GAUDIUM_NEMO_ATTENTION=bf16|fp8 and GAUDIUM_NEMO_LATENT=bf16|fp8 for
+                        one of those two alone (as --attention and --latent),
                         GAUDIUM_NEMO_MIXERS_BF16=<block,...> for blocks whose mixer stays
                         BF16 in a load that has it in FP8,
                         GAUDIUM_NEMO_DRAFTER_LAYERS=bf16|fp8 for the products of the
@@ -2730,8 +2740,7 @@ Generate options:
   --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --build-cache         Retired. Direct engines compile no Synapse recipes.
   --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.
-  --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,
-                        else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
+  --precision <p>       Weight format: bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised
                         at load per output channel, and so is a GGUF model of any tensor
                         type, decoded first. Needs the model's activation scales: a
@@ -2749,6 +2758,19 @@ Generate options:
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw
                         BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).
+                        Default: the format the checkpoint is stored in. The engine never
+                        picks one, so auto is refused: leave the option out or name the format
+  --experts <p>         Format of the routed experts: bf16, fp8 or file (the low-bit codes a
+                        checkpoint such as Inkling 2 or NemoChonk stores)
+  --dense <p>           Format of the dense feed-forward blocks and the shared experts
+  --recurrent <p>       Format of the wide products of the recurrent mixers
+  --attention <p>       Format of the attention's projections
+  --latent <p>          Format of the projections into and out of the experts' latent space
+  --draft-experts <p>   Format of the routed experts of a NemoChonk drafter
+                        bf16 or fp8 each. An option wins over --precision for its part and
+                        changes no other. NemoChonk has a format for each part. The other
+                        families run their layers in one format and the experts in another at
+                        most, and refuse what they cannot run with the reason
   --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
                         split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
                         Qwen4, auto/ram/nvme load in the background after ready with
@@ -2891,8 +2913,8 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)
-  --precision <p>       Weight precision of the measuring load, as the served one: auto
-                        (default), bf16, fp8 or fp8-all (every matrix of Qwen4)
+  --precision <p>       Weight precision of the measuring load, as the served one: bf16,
+                        fp8 or fp8-all (every matrix of Qwen4; default: as stored)
   --fp8-act <file>      FP8 activation-scale table of an fp8 load
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices
   --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)

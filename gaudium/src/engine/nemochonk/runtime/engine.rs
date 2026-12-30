@@ -27,7 +27,7 @@ use crate::engine::nemochonk::cards::placement::{
     BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
 };
 use crate::engine::nemochonk::cards::prefill_cache::{stage_pages, PrefillOptions};
-use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
+use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, NamedParts, StageFormats};
 use crate::engine::nemochonk::cards::transport::{TransportConfig, TransportKind};
 use crate::engine::nemochonk::cards::worker::CardCluster;
 use crate::engine::nemochonk::experts::wide::{
@@ -654,11 +654,14 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     }
     // TODO(proof #1217): no explicit drafter precision or calibration flag is silently
     // dropped on NemoChonk Direct.
-    if cfg.step.draft_fp8.is_some() {
-        return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
-    }
-    if cfg.step.draft_head.is_some() && cfg.spec.is_none() {
-        return Err("--draft-head names the head of a drafter, and this load has none (--draft-model <id>=mtp)".into());
+    for (option, named) in [
+        ("--draft-fp8", cfg.step.draft_fp8.is_some()),
+        ("--draft-head", cfg.step.draft_head.is_some()),
+        ("--draft-experts", cfg.parts.draft_experts.is_some()),
+    ] {
+        if named && cfg.spec.is_none() {
+            return Err(format!("{option} names a part of a drafter, and this load has none (--draft-model <id>=mtp)"));
+        }
     }
     if cfg.step.draft_fp8_act.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-act; it does not consume external drafter activation scale tables".into());
@@ -666,14 +669,25 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.step.draft_fp8_calibrate.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-calibrate; it does not calibrate external drafter activation scales".into());
     }
-    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env().with_draft_head(cfg.step.draft_head, spec.vocab_size)?)
+    StageFormats::of_named(spec, cfg.precision, FormatSettings::from_env(), &named_parts(cfg))
+}
+
+/// The parts whose format an option of this load names. A named BF16 stays apart from a part nobody named.
+fn named_parts(cfg: &Qwen3Config) -> NamedParts {
+    let head = cfg.lm_head.is_fp8();
+    NamedParts {
+        parts: cfg.parts,
+        target_head_fp8: (cfg.lm_head_named || head).then_some(head),
+        draft_fp8: cfg.step.draft_fp8,
+        draft_head: cfg.step.draft_head,
+    }
 }
 
 /// What [`admitted_formats`] refuses without the checkpoint's description, for the server to
 /// refuse an alias while it reads its options.
 pub fn admitted_words(precision: WeightPrecision, lm_head: crate::engine::lm_head::LmHeadPrecision) -> Result<(), String> {
-    if lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
-        return Err("Direct NemoChonk keeps the target's head in BF16 and cannot honor --lm-head".into());
+    if lm_head == crate::engine::lm_head::LmHeadPrecision::Fp8Amax {
+        return Err("Direct NemoChonk takes --lm-head bf16 or fp8, not fp8-amax".into());
     }
     FormatSettings::default().with_precision(precision).map(drop)
 }
@@ -2012,6 +2026,30 @@ mod tests {
         .contains("outside model range"));
     }
 
+    /// `--lm-head bf16` reaches the formats as a named one: beside a variable that names FP8 the load is refused,
+    /// and without the option the variable decides (#1338).
+    #[test]
+    fn a_named_bf16_output_layer_is_not_an_unnamed_one() {
+        use crate::engine::lm_head::LmHeadPrecision as Head;
+        let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let load = |named: Option<Head>, variable: &str| {
+            let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
+            (cfg.lm_head, cfg.lm_head_named) = (named.unwrap_or_default(), named.is_some());
+            let set = FormatSettings { target_head: Some(variable.into()), ..FormatSettings::default() };
+            StageFormats::of_named(&flash, WeightPrecision::Auto, set, &named_parts(&cfg)).map(|(f, _)| f.target_head)
+        };
+        assert!(load(Some(Head::Bf16), "fp8").unwrap_err().contains("--lm-head"));
+        assert!(load(Some(Head::Fp8), "bf16").unwrap_err().contains("--lm-head"));
+        for (named, variable, runs) in [
+            (None, "fp8", DensePrecision::Fp8),
+            (None, "bf16", DensePrecision::Bf16),
+            (Some(Head::Bf16), "bf16", DensePrecision::Bf16),
+            (Some(Head::Fp8), "fp8", DensePrecision::Fp8),
+        ] {
+            assert_eq!(load(named, variable), Ok(runs), "{named:?} beside {variable}");
+        }
+    }
+
     /// The memory of a load is planned in the formats its `--precision` asks for, and what no
     /// Direct NemoChonk load runs is refused before a checkpoint is read.
     #[test]
@@ -2022,9 +2060,8 @@ mod tests {
             assert_eq!(admitted_words(word, Head::Bf16), Ok(()), "{word:?}");
         }
         assert!(admitted_words(P::Lbf16, Head::Bf16).unwrap_err().contains("lbf16"));
-        for head in [Head::Fp8, Head::Fp8Amax] {
-            assert!(admitted_words(P::Fp8, head).unwrap_err().contains("--lm-head"));
-        }
+        assert_eq!(admitted_words(P::Fp8, Head::Fp8), Ok(()));
+        assert!(admitted_words(P::Fp8, Head::Fp8Amax).unwrap_err().contains("--lm-head"));
 
         let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
         let cards = "01:00.0,02:00.0,03:00.0,04:00.0";
