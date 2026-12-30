@@ -236,6 +236,8 @@ const INJECT_WATCH_SAFE: u8 = 2;
 const INJECT_LEAVE_OPEN: u8 = 3;
 #[cfg(any(test, feature = "test-support"))]
 const INJECT_LEAVE_SAFE: u8 = 4;
+#[cfg(any(test, feature = "test-support"))]
+const INJECT_WATCH_LATE: u8 = 5;
 
 /// ABI layout table exported by `gaudium_panic_abi()` in `panic_park_x86_64.S`.
 #[cfg(feature = "openrattle-native")]
@@ -1577,6 +1579,12 @@ pub(crate) fn before_a_card() -> Result<(), String> {
     Ok(())
 }
 
+/// For host tests only: the guard's thread asks for the stop and then gets no processor for a while.
+#[cfg(any(test, feature = "test-support"))]
+pub fn watch_is_late_for_test() {
+    INJECT_HANDLER_PANIC.store(INJECT_WATCH_LATE, SeqCst);
+}
+
 /// For host tests only: forces a second panic inside `watch` right after waking (while a card/child may be open).
 #[cfg(any(test, feature = "test-support"))]
 pub fn panic_in_watch_while_open_for_test() {
@@ -2042,6 +2050,7 @@ pub fn before_the_end(code: i32) -> i32 {
     block_async_signals();
     // SAFETY: `gettid` takes no arguments; marks this thread so a second panic inside teardown is handled safely.
     STATE.leaving_tid.store(unsafe { gettid() }, SeqCst);
+    tell_of_the_panic();
     went_wrong();
     hold_the_process();
     EXIT_NOT_IN_ORDER
@@ -2062,6 +2071,7 @@ extern "C" fn leave(code: i32, _: *mut c_void) {
     if INJECT_HANDLER_PANIC.load(SeqCst) == INJECT_LEAVE_OPEN {
         trigger_injected_handler_panic("panic_guard::leave (card open)");
     }
+    tell_of_the_panic();
     if code != 0 || STATE.guard_failed.load(SeqCst) != 0 {
         went_wrong();
     }
@@ -2147,34 +2157,19 @@ fn tell_by_name() {
     }
 }
 
-/// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.
-// TODO(rusty-bends-overhaul): it ends the process only when no card can be open, and never with EXIT_CODE.
-#[allow(unsafe_code)]
-fn watch(bell: i32) {
-    block_async_signals();
-    // SAFETY: `gettid` takes no arguments; recorded before waiting on `bell` so `install` sees it.
-    STATE.watcher_tid.store(unsafe { gettid() }, SeqCst);
-    let mut byte = [0u8; 1];
-    // SAFETY: one byte into a buffer of one.
-    while unsafe { read(bell, byte.as_mut_ptr().cast(), 1) } != 1 {}
-    #[cfg(any(test, feature = "test-support"))]
-    if INJECT_HANDLER_PANIC.load(SeqCst) == INJECT_WATCH_OPEN {
-        trigger_injected_handler_panic("panic_guard::watch (card open)");
-    }
-    ASKED.store(true, SeqCst);
-    crate::signals::ask_for_stop();
-    // (its number is for a person, and by the time that is needed only a mapping of it may be left)
-    device_is_open();
-    if WORKER.load(SeqCst) {
-        tell_by_name();
-        // the owner of the card may wait for the next request, which no signal ends. As if the server had gone it
-        // drains and closes now; what it still has to say reaches the server.
-        // TODO(rusty-bends-overhaul): behind a panic a worker reads no request any more.
-        const READING: i32 = 0;
-        let fd = WORKER_FD.load(SeqCst);
-        if fd >= 0 {
-            shutdown_of(fd, READING);
+/// Whether the line that names the panic is written: 0 no, 1 somebody writes it, 2 yes.
+static TOLD: AtomicU8 = AtomicU8::new(0);
+
+/// Writes what happened, once. The guard asks for the stop ahead of this, since standard error may hang; so the end of a
+/// program that needs no time may come here first, or while the guard still writes. Then it waits, for a second at most.
+// TODO(rusty-bends-overhaul): no process ends in order behind a panic without the line that names it.
+fn tell_of_the_panic() {
+    if TOLD.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
+        let start = Instant::now();
+        while TOLD.load(SeqCst) != 2 && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
         }
+        return;
     }
     let mut line = Line::default();
     line.text("\ngaudium: a panic (").text(match STATE.hit.load(SeqCst) {
@@ -2195,6 +2190,43 @@ fn watch(bell: i32) {
             " (from outside). The process stops in order.\n"
         },
     ).say();
+    TOLD.store(2, SeqCst);
+}
+
+/// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.
+// TODO(rusty-bends-overhaul): it ends the process only when no card can be open, and never with EXIT_CODE.
+#[allow(unsafe_code)]
+fn watch(bell: i32) {
+    block_async_signals();
+    // SAFETY: `gettid` takes no arguments; recorded before waiting on `bell` so `install` sees it.
+    STATE.watcher_tid.store(unsafe { gettid() }, SeqCst);
+    let mut byte = [0u8; 1];
+    // SAFETY: one byte into a buffer of one.
+    while unsafe { read(bell, byte.as_mut_ptr().cast(), 1) } != 1 {}
+    #[cfg(any(test, feature = "test-support"))]
+    if INJECT_HANDLER_PANIC.load(SeqCst) == INJECT_WATCH_OPEN {
+        trigger_injected_handler_panic("panic_guard::watch (card open)");
+    }
+    ASKED.store(true, SeqCst);
+    crate::signals::ask_for_stop();
+    #[cfg(any(test, feature = "test-support"))]
+    if INJECT_HANDLER_PANIC.load(SeqCst) == INJECT_WATCH_LATE {
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    // (its number is for a person, and by the time that is needed only a mapping of it may be left)
+    device_is_open();
+    if WORKER.load(SeqCst) {
+        tell_by_name();
+        // the owner of the card may wait for the next request, which no signal ends. As if the server had gone it
+        // drains and closes now; what it still has to say reaches the server.
+        // TODO(rusty-bends-overhaul): behind a panic a worker reads no request any more.
+        const READING: i32 = 0;
+        let fd = WORKER_FD.load(SeqCst);
+        if fd >= 0 {
+            shutdown_of(fd, READING);
+        }
+    }
+    tell_of_the_panic();
     let why = no_way_out();
     if why.is_none() {
         sleep_full(limit());

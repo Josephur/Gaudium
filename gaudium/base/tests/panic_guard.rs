@@ -170,6 +170,7 @@ fn child() {
         panic_guard::only_the_guard_may_stop();
     }
     match how {
+        "late-line" | "late-before-end" => panic_guard::watch_is_late_for_test(),
         "second-watch-open" => panic_guard::panic_in_watch_while_open_for_test(),
         "second-watch-safe" => panic_guard::panic_in_watch_when_safe_for_test(),
         "second-leave-open" => panic_guard::panic_in_leave_while_open_for_test(),
@@ -257,7 +258,7 @@ fn child() {
     let raise_sig: Option<i32> = match how {
         "raise-ill" => Some(4),
         "raise-trap" => Some(5),
-        "raise-bus" => Some(7),
+        "raise-bus" | "late-before-end" => Some(7),
         "raise-fpe" => Some(8),
         "raise-segv" => Some(11),
         _ => None,
@@ -312,7 +313,7 @@ fn child() {
             close(wr);
         }
     }
-    if raise_sig.is_some() {
+    if raise_sig.is_some() && how != "late-before-end" {
         let tid = PANICS.load(SeqCst) as i32;
         while !panic_guard::is_parked(tid) {
             assert!(start.elapsed() < Duration::from_secs(10), "{how}: thread never parked");
@@ -384,6 +385,13 @@ fn child() {
     }
     if let Some(card) = card {
         card.closed(how != "failed");
+    }
+    if how == "late-before-end" {
+        extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: exercises the forced-exit path (`server/fault_exit.rs`) with a late watcher (#1158).
+        unsafe { _exit(panic_guard::before_the_end(75)) }
     }
     let _wait = HELD.lock().unwrap();
     while QUEUED.load(SeqCst) > 0 {
@@ -473,6 +481,19 @@ fn every_kind_of_panic_ends_in_order() {
         assert!(err.contains(&format!("gaudium: a panic ({}", signal[k])) && err.contains("went well") && !err.contains("NOT IN ORDER"), "{name}: {err}");
         assert!(took < Duration::from_secs(10), "{name}: {took:?}");
     }
+}
+
+/// The program is through before the guard's thread has written a word: the panic is still named, once.
+#[test]
+fn a_quick_end_still_names_the_panic() {
+    let (code, err, out, _) = Case::new("late-line", 0).end();
+    assert_eq!(code, Some(panic_guard::EXIT_CODE), "{err}{out}");
+    assert_eq!(err.matches("gaudium: a panic (SIGILL").count(), 1, "{err}");
+    assert!(err.find("a panic (SIGILL") < err.find("went well"), "{err}");
+
+    let (code, err, out, _) = Case::new("late-before-end", 0).end();
+    assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{err}{out}");
+    assert_eq!(err.matches("gaudium: a panic (SIGBUS").count(), 1, "{err}");
 }
 
 /// Neither the limit nor the end of the program ends the process while something in it may have a card.
