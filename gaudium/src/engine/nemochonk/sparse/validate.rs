@@ -380,7 +380,7 @@ pub(super) fn validate_idx_stream_pack(t: &[Tensor], s: &[u32], sp: &IndexSpace)
             (I32, &[topk, rows]),
         ],
         3,
-        [rows.min(CORES), 1],
+        [rows, 1],
         sp,
     )
 }

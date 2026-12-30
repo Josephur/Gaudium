@@ -22,7 +22,7 @@
 // Builds:
 //   -DSTREAM_SCORE: dsa_idx_stream_score_gaudi2.o (specialized H_idx=4/8 BF16 ReLU score + pass_bm/cnt)
 //   -DSTREAM_SEL:   dsa_idx_stream_sel_gaudi2.o   (register-QUAD/PAIR/small-pc append + cyclic-pair 2-row NG=4 merge)
-//   -DSTREAM_PACK:  dsa_idx_stream_pack_gaudi2.o  (cyclic-row VLM-buffered QUAD/PAIR pack + pos-only is_last fast path)
+//   -DSTREAM_PACK:  dsa_idx_stream_pack_gaudi2.o  (VLM-buffered 2-chunk lockstep aligned merge pack)
 
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
 #define MOVDG_ALLI(a, s0, s1, s2, s3) v_i32_mov_dual_group_all_b((a), 0xFFFFFFFF, s0, s1, s2, s3, WRA, (a))
@@ -37,7 +37,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) {
 }
 #endif
 
-#if defined(STREAM_SEL) || defined(STREAM_PACK)
+#ifdef STREAM_SEL
 // Compact 64-bit rank select (used only on odd 1-chunk tail drains -> tiny .text).
 static inline int64 selected_lane_compact(int64 rank, unsigned lo, unsigned hi, int nlo) {
     const uchar256 z8 = 0;
@@ -111,35 +111,8 @@ static inline int64 gather_masked(int64 x, int64 index, unsigned lo, unsigned hi
     return out;
 }
 
-// Unrolled quarter-word-guarded GATHER_PAIR for STREAM_PACK (plenty of .text headroom).
-#ifdef STREAM_PACK
-#define GATHER_PAIR_Q(g_, qw_) if (qw_) { \
-    const int64 _dA = MOVDG_ALLI(_xA, g_, g_, g_, g_), _dB = MOVDG_ALLI(_xB, g_, g_, g_, g_); \
-    const int64 _aA = v_i32_shuffle_b(_dA, _ppA, 0, 0), _aB = v_i32_shuffle_b(_dB, _ppB, 0, 0); \
-    const int64 _bA = v_i32_shuffle_b(_dA, _pqA, 0, 0), _bB = v_i32_shuffle_b(_dB, _pqB, 0, 0); \
-    _oA = v_i32_sel_eq_i32_b(_gA, g_, v_i32_sel_eq_i32_b(_b8A, 0, _aA, _bA), _oA); \
-    _oB = v_i32_sel_eq_i32_b(_gB, g_, v_i32_sel_eq_i32_b(_b8B, 0, _aB, _bB), _oB); \
-}
-#define GATHER_PAIR(xA_, idxA_, loA_, hiA_, outA_, xB_, idxB_, loB_, hiB_, outB_) do { \
-    const int64 _xA = (xA_), _xB = (xB_); \
-    int64 _pA = ((idxA_) & 7) | 0x80, _pB = ((idxB_) & 7) | 0x80; \
-    _pA = _pA | v_i32_shl_b(_pA, 8);  _pB = _pB | v_i32_shl_b(_pB, 8); \
-    _pA = _pA | v_i32_shl_b(_pA, 16); _pB = _pB | v_i32_shl_b(_pB, 16); \
-    const uchar256 _ppA = *(const uchar256*)&_pA, _ppB = *(const uchar256*)&_pB; \
-    const int64 _qA = _pA | 0x20202020, _qB = _pB | 0x20202020; \
-    const uchar256 _pqA = *(const uchar256*)&_qA, _pqB = *(const uchar256*)&_qB; \
-    const int64 _gA = (idxA_) >> 4, _gB = (idxB_) >> 4; \
-    const int64 _b8A = (idxA_) & 8, _b8B = (idxB_) & 8; \
-    int64 _oA = 0, _oB = 0; \
-    const unsigned _loU = (loA_) | (loB_), _hiU = (hiA_) | (hiB_); \
-    GATHER_PAIR_Q(0, _loU & 0xFFFFu) \
-    GATHER_PAIR_Q(1, _loU >> 16) \
-    GATHER_PAIR_Q(2, _hiU & 0xFFFFu) \
-    GATHER_PAIR_Q(3, _hiU >> 16) \
-    outA_ = _oA; outB_ = _oB; \
-} while (0)
-#else
-// 2-chunk interleaved rotating-DG quarter-word-guarded gather (compact .text for STREAM_SEL).
+// 2-chunk interleaved rotating-DG quarter-word-guarded gather (uniform p/q group masks,
+// compact .text and zero VLM register spills across both STREAM_SEL and STREAM_PACK).
 #define GATHER_PAIR(xA_, idxA_, loA_, hiA_, outA_, xB_, idxB_, loB_, hiB_, outB_) do { \
     int64 _pA = ((idxA_) & 7) | 0x80, _pB = ((idxB_) & 7) | 0x80; \
     _pA = _pA | v_i32_shl_b(_pA, 8);  _pB = _pB | v_i32_shl_b(_pB, 8); \
@@ -166,7 +139,78 @@ static inline int64 gather_masked(int64 x, int64 index, unsigned lo, unsigned hi
     } \
     outA_ = _oA; outB_ = _oB; \
 } while (0)
+#elif defined(STREAM_PACK)
+// Compact 64-bit rank select (zero ST_TNSR_SQZ, no s=1 popcnt).
+static inline int64 selected_lane_compact(int64 rank, unsigned lo, unsigned hi, int nlo) {
+    const uchar256 z8 = 0;
+    int64 index = v_i32_sel_less_i32_b(rank, nlo, 0, 32);
+    int64 word  = v_i32_sel_less_i32_b(rank, nlo, (int)lo, (int)hi);
+    rank        = v_i32_sel_less_i32_b(rank, nlo, rank, rank - nlo);
+#ifdef STREAM_SEL
+#pragma nounroll
+    for (int s = 16; s >= 2; s >>= 1) {
+        const int m = (1 << s) - 1;
+        const uchar256 pop = v_i32_popcnt_b(word & m, SW_COUNT_ONES, z8);
+        const int64 n = *(const int64*)&pop;
+        index = v_i32_sel_less_i32_b(rank, n, index, index + s);
+        word  = v_i32_sel_less_i32_b(rank, n, word, v_i32_shr_b(word, s));
+        rank  = v_i32_sel_less_i32_b(rank, n, rank, rank - n);
+    }
+#else
+    {
+        const uchar256 pop = v_i32_popcnt_b(word & 0xFFFF, SW_COUNT_ONES, z8);
+        const int64 n = *(const int64*)&pop;
+        index = v_i32_sel_less_i32_b(rank, n, index, index + 16);
+        word  = v_i32_sel_less_i32_b(rank, n, word, v_i32_shr_b(word, 16));
+        rank  = v_i32_sel_less_i32_b(rank, n, rank, rank - n);
+    }
+    {
+        const uchar256 pop = v_i32_popcnt_b(word & 0xFF, SW_COUNT_ONES, z8);
+        const int64 n = *(const int64*)&pop;
+        index = v_i32_sel_less_i32_b(rank, n, index, index + 8);
+        word  = v_i32_sel_less_i32_b(rank, n, word, v_i32_shr_b(word, 8));
+        rank  = v_i32_sel_less_i32_b(rank, n, rank, rank - n);
+    }
+    {
+        const uchar256 pop = v_i32_popcnt_b(word & 0xF, SW_COUNT_ONES, z8);
+        const int64 n = *(const int64*)&pop;
+        index = v_i32_sel_less_i32_b(rank, n, index, index + 4);
+        word  = v_i32_sel_less_i32_b(rank, n, word, v_i32_shr_b(word, 4));
+        rank  = v_i32_sel_less_i32_b(rank, n, rank, rank - n);
+    }
+    {
+        const uchar256 pop = v_i32_popcnt_b(word & 0x3, SW_COUNT_ONES, z8);
+        const int64 n = *(const int64*)&pop;
+        index = v_i32_sel_less_i32_b(rank, n, index, index + 2);
+        word  = v_i32_sel_less_i32_b(rank, n, word, v_i32_shr_b(word, 2));
+        rank  = v_i32_sel_less_i32_b(rank, n, rank, rank - n);
+    }
 #endif
+    return v_i32_sel_less_i32_b(rank, word & 1, index, index + 1);
+}
+
+// Quarter-word-guarded gather: skips empty 16-lane dual-groups with straight-line VPU shuffle.
+static inline int64 gather_masked(int64 x, int64 index, unsigned lo, unsigned hi) {
+    int64 p = (index & 7) | 0x80;
+    p = p | v_i32_shl_b(p, 8);
+    p = p | v_i32_shl_b(p, 16);
+    const int64 q = p | 0x20202020;
+    const int64 group = index >> 4;
+    const int64 b8 = index & 8;
+    int64 out = 0;
+#define PICK(g, qw) if (qw) { \
+    const int64 d = MOVDG_ALLI(x, g, g, g, g); \
+    const int64 a = v_i32_shuffle_b(d, *(const uchar256*)&p, 0, 0); \
+    const int64 b = v_i32_shuffle_b(d, *(const uchar256*)&q, 0, 0); \
+    out = v_i32_sel_eq_i32_b(group, g, v_i32_sel_eq_i32_b(b8, 0, a, b), out); \
+}
+    PICK(0, lo & 0xFFFFu)
+    PICK(1, lo >> 16)
+    PICK(2, hi & 0xFFFFu)
+    PICK(3, hi >> 16)
+#undef PICK
+    return out;
+}
 #endif
 
 #define TSTEP(x_, y_, s_, m_) { const int64 _y = (y_); const int64 _up = v_i32_shl_b(_y & (m_), s_), _dn = v_i32_shr_b(_y, s_) & (m_); \
@@ -204,7 +248,63 @@ __local__ float64 KS_VLM[64];
     a67 = v_f32_mac_x2_b(_f3, (wv_), (wv_), a67); \
 } while (0)
 
-#define EMIT_4_64_HOT(a01_, a23_, joff_, sh_) do { \
+// Direct FP32 threshold comparison for all finite normal tau (positive or negative).
+// Non-passing keys (s < tau_f, including NaN and -inf) store 0 in tile_uk; exact because
+// tau > 0 guarantees n_pool == K with all pool entries >= tau > 0, so no 0 key can enter top-K.
+#define EMIT_4_64_ALLTAU(a01_, a23_, joff_, sh_) do { \
+    const int _jv = ks_base + (((joff_) & 2047) >> 6); \
+    const float128 _s01 = v_f32_mul_x2_b((a01_), KS_VLM[_jv + 0], KS_VLM[_jv + 1]); \
+    const float128 _s23 = v_f32_mul_x2_b((a23_), KS_VLM[_jv + 2], KS_VLM[_jv + 3]); \
+    const bool64 _m0 = v_f32_cmp_geq_b(_s01.v1, tau_f); \
+    const bool64 _m1 = v_f32_cmp_geq_b(_s01.v2, tau_f); \
+    const bool64 _m2 = v_f32_cmp_geq_b(_s23.v1, tau_f); \
+    const bool64 _m3 = v_f32_cmp_geq_b(_s23.v2, tau_f); \
+    const float128 _c01 = v_f32_add_x2_b(_s01, 0.0f, 0.0f); \
+    const float128 _c23 = v_f32_add_x2_b(_s23, 0.0f, 0.0f); \
+    const int64 _b0 = *(const int64*)&_c01.v1, _b1 = *(const int64*)&_c01.v2; \
+    const int64 _b2 = *(const int64*)&_c23.v1, _b3 = *(const int64*)&_c23.v2; \
+    const int64 _z0 = 0; \
+    const int64 _u0 = v_i32_xor_vb(_b0, v_i32_sel_less_i32_b(_b0, 0, -1, sign_s), 0, _z0, _m0, 0); \
+    const int64 _u1 = v_i32_xor_vb(_b1, v_i32_sel_less_i32_b(_b1, 0, -1, sign_s), 0, _z0, _m1, 0); \
+    const int64 _u2 = v_i32_xor_vb(_b2, v_i32_sel_less_i32_b(_b2, 0, -1, sign_s), 0, _z0, _m2, 0); \
+    const int64 _u3 = v_i32_xor_vb(_b3, v_i32_sel_less_i32_b(_b3, 0, -1, sign_s), 0, _z0, _m3, 0); \
+    v_i32_st_tnsr(_oc, tile_uk, _u0); _oc[0] += 64; \
+    v_i32_st_tnsr(_oc, tile_uk, _u1); _oc[0] += 64; \
+    v_i32_st_tnsr(_oc, tile_uk, _u2); _oc[0] += 64; \
+    v_i32_st_tnsr(_oc, tile_uk, _u3); _oc[0] += 64; \
+    p0 = v_i32_or_vb(p0, (int)(1u << (sh_)), 0, p0, _m0, 0); \
+    p1 = v_i32_or_vb(p1, (int)(2u << (sh_)), 0, p1, _m1, 0); \
+    p2 = v_i32_or_vb(p2, (int)(4u << (sh_)), 0, p2, _m2, 0); \
+    p3 = v_i32_or_vb(p3, (int)(8u << (sh_)), 0, p3, _m3, 0); \
+} while (0)
+
+#define LOAD_RELU_INC(c_) ({ \
+    const float128 _r = v_convert_bf16_to_f32_all_b(v_bf16_max_b(v_bf16_ld_tnsr_b((c_), raw, SW_UNPACK | SW_L0CS), zbf)); \
+    (c_)[0] += 128; _r; })
+
+#define MUL_H0_512_INC(c_, wv_) do { \
+    const float128 _f0 = LOAD_RELU_INC(c_); \
+    const float128 _f1 = LOAD_RELU_INC(c_); \
+    const float128 _f2 = LOAD_RELU_INC(c_); \
+    const float128 _f3 = LOAD_RELU_INC(c_); \
+    a01 = v_f32_mul_x2_svv_b((wv_), _f0.v1, _f0.v2); \
+    a23 = v_f32_mul_x2_svv_b((wv_), _f1.v1, _f1.v2); \
+    a45 = v_f32_mul_x2_svv_b((wv_), _f2.v1, _f2.v2); \
+    a67 = v_f32_mul_x2_svv_b((wv_), _f3.v1, _f3.v2); \
+} while (0)
+
+#define ACC_H_512_INC(c_, wv_) do { \
+    const float128 _f0 = LOAD_RELU_INC(c_); \
+    const float128 _f1 = LOAD_RELU_INC(c_); \
+    const float128 _f2 = LOAD_RELU_INC(c_); \
+    const float128 _f3 = LOAD_RELU_INC(c_); \
+    a01 = v_f32_mac_x2_b(_f0, (wv_), (wv_), a01); \
+    a23 = v_f32_mac_x2_b(_f1, (wv_), (wv_), a23); \
+    a45 = v_f32_mac_x2_b(_f2, (wv_), (wv_), a45); \
+    a67 = v_f32_mac_x2_b(_f3, (wv_), (wv_), a67); \
+} while (0)
+
+#define EMIT_4_64_ALLPASS(a01_, a23_, joff_) do { \
     const int _jv = ks_base + (((joff_) & 2047) >> 6); \
     const float128 _s01 = v_f32_mul_x2_b((a01_), KS_VLM[_jv + 0], KS_VLM[_jv + 1]); \
     const float128 _s23 = v_f32_mul_x2_b((a23_), KS_VLM[_jv + 2], KS_VLM[_jv + 3]); \
@@ -226,13 +326,9 @@ __local__ float64 KS_VLM[64];
     v_i32_st_tnsr(_oc, tile_uk, _u1); _oc[0] = (joff_) + 128; \
     v_i32_st_tnsr(_oc, tile_uk, _u2); _oc[0] = (joff_) + 192; \
     v_i32_st_tnsr(_oc, tile_uk, _u3); \
-    p0 |= v_i32_sel_geq_i32_b(_u0 ^ sign_s, tau_s, (int)(1u << (sh_)), 0); \
-    p1 |= v_i32_sel_geq_i32_b(_u1 ^ sign_s, tau_s, (int)(2u << (sh_)), 0); \
-    p2 |= v_i32_sel_geq_i32_b(_u2 ^ sign_s, tau_s, (int)(4u << (sh_)), 0); \
-    p3 |= v_i32_sel_geq_i32_b(_u3 ^ sign_s, tau_s, (int)(8u << (sh_)), 0); \
 } while (0)
 
-#define EMIT_4_64_GEN(a01_, a23_, joff_, sh_) do { \
+#define EMIT_4_64_PARTIAL(a01_, a23_, joff_, sh_) do { \
     const int _jv = ks_base + (((joff_) & 2047) >> 6); \
     const float128 _s01 = v_f32_mul_x2_b((a01_), KS_VLM[_jv + 0], KS_VLM[_jv + 1]); \
     const float128 _s23 = v_f32_mul_x2_b((a23_), KS_VLM[_jv + 2], KS_VLM[_jv + 3]); \
@@ -249,24 +345,20 @@ __local__ float64 KS_VLM[64];
     int64 _u1 = v_i32_sel_eq_f32_b(_c01.v2, _c01.v2, _x1, 1); \
     int64 _u2 = v_i32_sel_eq_f32_b(_c23.v1, _c23.v1, _x2, 1); \
     int64 _u3 = v_i32_sel_eq_f32_b(_c23.v2, _c23.v2, _x3, 1); \
-    if (!full_valid) { \
-        const int64 _jg = lane + (k_base + (joff_)); \
-        _u0 = v_i32_sel_less_i32_b(_jg,       p_lim, _u0, 0); \
-        _u1 = v_i32_sel_less_i32_b(_jg + 64,  p_lim, _u1, 0); \
-        _u2 = v_i32_sel_less_i32_b(_jg + 128, p_lim, _u2, 0); \
-        _u3 = v_i32_sel_less_i32_b(_jg + 192, p_lim, _u3, 0); \
-    } \
+    const int64 _jg = lane + (k_base + (joff_)); \
+    _u0 = v_i32_sel_less_i32_b(_jg,       p_lim, _u0, 0); \
+    _u1 = v_i32_sel_less_i32_b(_jg + 64,  p_lim, _u1, 0); \
+    _u2 = v_i32_sel_less_i32_b(_jg + 128, p_lim, _u2, 0); \
+    _u3 = v_i32_sel_less_i32_b(_jg + 192, p_lim, _u3, 0); \
     int5 _oc = {(joff_), t, 0, 0, 0}; \
     v_i32_st_tnsr(_oc, tile_uk, _u0); _oc[0] = (joff_) + 64; \
     v_i32_st_tnsr(_oc, tile_uk, _u1); _oc[0] = (joff_) + 128; \
     v_i32_st_tnsr(_oc, tile_uk, _u2); _oc[0] = (joff_) + 192; \
     v_i32_st_tnsr(_oc, tile_uk, _u3); \
-    if (!all_pass) { \
-        p0 |= v_i32_sel_geq_i32_b(_u0 ^ sign_s, tau_s, (int)(1u << (sh_)), 0); \
-        p1 |= v_i32_sel_geq_i32_b(_u1 ^ sign_s, tau_s, (int)(2u << (sh_)), 0); \
-        p2 |= v_i32_sel_geq_i32_b(_u2 ^ sign_s, tau_s, (int)(4u << (sh_)), 0); \
-        p3 |= v_i32_sel_geq_i32_b(_u3 ^ sign_s, tau_s, (int)(8u << (sh_)), 0); \
-    } \
+    p0 |= v_i32_sel_geq_i32_b(_u0 ^ sign_s, tau_s, (int)(1u << (sh_)), 0); \
+    p1 |= v_i32_sel_geq_i32_b(_u1 ^ sign_s, tau_s, (int)(2u << (sh_)), 0); \
+    p2 |= v_i32_sel_geq_i32_b(_u2 ^ sign_s, tau_s, (int)(4u << (sh_)), 0); \
+    p3 |= v_i32_sel_geq_i32_b(_u3 ^ sign_s, tau_s, (int)(8u << (sh_)), 0); \
 } while (0)
 
 void main(tensor raw, tensor w_eff, tensor k_scale, tensor cursor, tensor meta,
@@ -342,7 +434,10 @@ void main(tensor raw, tensor w_eff, tensor k_scale, tensor cursor, tensor meta,
         for (int h = 0; h < H_idx; ++h) {
             wh[h] = s_f32_ld_g(gen_addr((int5){h, t, 0, 0, 0}, w_eff));
         }
-        const float w0 = wh[0], w1 = wh[1], w2 = wh[2], w3 = wh[3];
+        const float w0 = wh[0];
+        const float w1 = (H_idx > 1) ? wh[1] : 0.f;
+        const float w2 = (H_idx > 2) ? wh[2] : 0.f;
+        const float w3 = (H_idx > 3) ? wh[3] : 0.f;
         const float w4 = (H_idx > 4) ? wh[4] : 0.f;
         const float w5 = (H_idx > 5) ? wh[5] : 0.f;
         const float w6 = (H_idx > 6) ? wh[6] : 0.f;
@@ -378,27 +473,88 @@ void main(tensor raw, tensor w_eff, tensor k_scale, tensor cursor, tensor meta,
                 const int ks_base = (NG_TILE <= 2) ? (32 * g) : 0;
                 const int full_valid = (k_base + 2048 * g + 2047 <= p);
                 const int all_pass = full_valid && (tau == 0u);
+                const int tau_fast = full_valid
+                    && ((tau >= 0x00800000u && tau <= 0x7F7FFFFFu)
+                        || (tau >= 0x80800000u && tau <= 0xFF7FFFFFu));
+                const unsigned tau_fb = (tau >= 0x80000000u) ? (tau ^ 0x80000000u) : (~tau);
+                const float tau_f = *(const float*)&tau_fb;
                 int64 p0 = 0, p1 = 0, p2 = 0, p3 = 0;
-                if (full_valid && !all_pass && H_idx == 4) {
+                if (tau_fast && H_idx == 4) {
+                    int5 c0 = {2048 * g, 0, t, 0, 0};
+                    int5 c1 = {2048 * g, 1, t, 0, 0};
+                    int5 c2 = {2048 * g, 2, t, 0, 0};
+                    int5 c3 = {2048 * g, 3, t, 0, 0};
+                    int5 _oc = {2048 * g, t, 0, 0, 0};
+#pragma nounroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int j = 2048 * g + 512 * q;
+                        float128 a01, a23, a45, a67;
+                        MUL_H0_512_INC(c0, w0);
+                        ACC_H_512_INC(c1, w1);
+                        ACC_H_512_INC(c2, w2);
+                        ACC_H_512_INC(c3, w3);
+                        const int sh = 8 * q;
+                        EMIT_4_64_ALLTAU(a01, a23, j,       sh);
+                        EMIT_4_64_ALLTAU(a45, a67, j + 256, sh + 4);
+                    }
+                } else if (tau_fast && H_idx == 8) {
+                    int5 c0 = {2048 * g, 0, t, 0, 0};
+                    int5 c1 = {2048 * g, 1, t, 0, 0};
+                    int5 c2 = {2048 * g, 2, t, 0, 0};
+                    int5 c3 = {2048 * g, 3, t, 0, 0};
+                    int5 c4 = {2048 * g, 4, t, 0, 0};
+                    int5 c5 = {2048 * g, 5, t, 0, 0};
+                    int5 c6 = {2048 * g, 6, t, 0, 0};
+                    int5 c7 = {2048 * g, 7, t, 0, 0};
+                    int5 _oc = {2048 * g, t, 0, 0, 0};
+#pragma nounroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int j = 2048 * g + 512 * q;
+                        float128 a01, a23, a45, a67;
+                        MUL_H0_512_INC(c0, w0);
+                        ACC_H_512_INC(c1, w1);
+                        ACC_H_512_INC(c2, w2);
+                        ACC_H_512_INC(c3, w3);
+                        ACC_H_512_INC(c4, w4);
+                        ACC_H_512_INC(c5, w5);
+                        ACC_H_512_INC(c6, w6);
+                        ACC_H_512_INC(c7, w7);
+                        const int sh = 8 * q;
+                        EMIT_4_64_ALLTAU(a01, a23, j,       sh);
+                        EMIT_4_64_ALLTAU(a45, a67, j + 256, sh + 4);
+                    }
+                } else if (all_pass && H_idx == 4) {
 #pragma nounroll
                     for (int q = 0; q < 4; ++q) {
                         const int j = 2048 * g + 512 * q;
                         float128 a01, a23, a45, a67;
                         MUL_H0_512(w0); ACC_H_512(1, w1); ACC_H_512(2, w2); ACC_H_512(3, w3);
-                        const int sh = 8 * q;
-                        EMIT_4_64_HOT(a01, a23, j,       sh);
-                        EMIT_4_64_HOT(a45, a67, j + 256, sh + 4);
+                        EMIT_4_64_ALLPASS(a01, a23, j);
+                        EMIT_4_64_ALLPASS(a45, a67, j + 256);
                     }
-                } else if (full_valid && !all_pass && H_idx == 8) {
+                } else if (all_pass && H_idx == 8) {
 #pragma nounroll
                     for (int q = 0; q < 4; ++q) {
                         const int j = 2048 * g + 512 * q;
                         float128 a01, a23, a45, a67;
                         MUL_H0_512(w0); ACC_H_512(1, w1); ACC_H_512(2, w2); ACC_H_512(3, w3);
                         ACC_H_512(4, w4); ACC_H_512(5, w5); ACC_H_512(6, w6); ACC_H_512(7, w7);
-                        const int sh = 8 * q;
-                        EMIT_4_64_HOT(a01, a23, j,       sh);
-                        EMIT_4_64_HOT(a45, a67, j + 256, sh + 4);
+                        EMIT_4_64_ALLPASS(a01, a23, j);
+                        EMIT_4_64_ALLPASS(a45, a67, j + 256);
+                    }
+                } else if (all_pass) {
+#pragma nounroll
+                    for (int q = 0; q < 4; ++q) {
+                        const int j = 2048 * g + 512 * q;
+                        float128 a01, a23, a45, a67;
+                        MUL_H0_512(w0);
+#pragma nounroll
+                        for (int h = 1; h < H_idx; ++h) {
+                            const float wv = wh[h];
+                            ACC_H_512(h, wv);
+                        }
+                        EMIT_4_64_ALLPASS(a01, a23, j);
+                        EMIT_4_64_ALLPASS(a45, a67, j + 256);
                     }
                 } else {
 #pragma nounroll
@@ -412,8 +568,8 @@ void main(tensor raw, tensor w_eff, tensor k_scale, tensor cursor, tensor meta,
                             ACC_H_512(h, wv);
                         }
                         const int sh = 8 * q;
-                        EMIT_4_64_GEN(a01, a23, j,       sh);
-                        EMIT_4_64_GEN(a45, a67, j + 256, sh + 4);
+                        EMIT_4_64_PARTIAL(a01, a23, j,       sh);
+                        EMIT_4_64_PARTIAL(a45, a67, j + 256, sh + 4);
                     }
                 }
                 if (all_pass) {
@@ -707,76 +863,62 @@ void main(tensor tile_uk, tensor pass_bm, tensor pass_cnt, tensor pool_uk, tenso
                 int64 v_uk = 0, v_pos = 0;
 #pragma nounroll
                 for (int gs = 0; gs < 2; ++gs) {
-#pragma nounroll
-                    for (int ib = 0; ib < 32; ib += 8) {
-                        unsigned w[16];
-#pragma unroll
-                        for (int u = 0; u < 8; ++u) {
-                            w[2 * u]     = s_u32_ld_g(gen_addr((int5){ib + u,      gs, t, 0, 0}, pass_bm));
-                            w[2 * u + 1] = s_u32_ld_g(gen_addr((int5){32 + ib + u, gs, t, 0, 0}, pass_bm));
-                        }
-                        unsigned any = 0u;
-#pragma unroll
-                        for (int u = 0; u < 16; ++u) any |= w[u];
-                        if (any == 0u) continue;
-
-                        int has_q = 0;
-                        unsigned qlo0 = 0, qhi0 = 0;
-                        int qnlo0 = 0, qpc0 = 0, qbs0 = 0;
-                        int64 qu0 = 0;
+                    int has_q = 0;
+                    unsigned qlo0 = 0, qhi0 = 0;
+                    int qnlo0 = 0, qpc0 = 0, qbs0 = 0;
+                    int64 qu0 = 0;
 
 #pragma nounroll
-                        for (int u = 0; u <= 8; ++u) {
-                            const unsigned wlo = (u < 8) ? w[2 * u] : 0u;
-                            const unsigned whi = (u < 8) ? w[2 * u + 1] : 0u;
-                            if (u < 8 && (wlo | whi) == 0u) continue;
-                            const int base = 2048 * gs + 64 * (ib + u);
-                            const int nlo = (u < 8) ? (int)s_u32_popcnt(wlo, SW_COUNT_ONES) : 0;
-                            const int c_pc = (u < 8) ? (nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES)) : 0;
+                    for (int chunk = 0; chunk <= 32; ++chunk) {
+                        const unsigned wlo = (chunk < 32) ? s_u32_ld_g(gen_addr((int5){chunk,      gs, t, 0, 0}, pass_bm)) : 0u;
+                        const unsigned whi = (chunk < 32) ? s_u32_ld_g(gen_addr((int5){32 + chunk, gs, t, 0, 0}, pass_bm)) : 0u;
+                        if (chunk < 32 && (wlo | whi) == 0u) continue;
+                        const int base = 2048 * gs + 64 * chunk;
+                        const int nlo = (chunk < 32) ? (int)s_u32_popcnt(wlo, SW_COUNT_ONES) : 0;
+                        const int c_pc = (chunk < 32) ? (nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES)) : 0;
 
-                            if (u < 8 && c_pc >= 5 && (c_pc < 64 || nbuf_l != 0)) {
-                                const int64 uv = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
-                                if (!has_q) {
-                                    qlo0 = wlo; qhi0 = whi; qnlo0 = nlo; qpc0 = c_pc; qbs0 = base; qu0 = uv; has_q = 1;
-                                } else {
-                                    const int nb0 = nbuf_l;
-                                    const int nb1 = (nb0 + qpc0) & 63;
-                                    int64 s0, s1, ru0, ru1;
-                                    SELECTED_LANE_PAIR(
-                                        (lane - nb0) & 63, qlo0, qhi0, qnlo0,
-                                        (lane - nb1) & 63, wlo,  whi,  nlo, s0, s1);
-                                    GATHER_PAIR(qu0, s0, qlo0, qhi0, ru0, uv, s1, wlo, whi, ru1);
-                                    EMIT_BUF_VEC(ru0, s0 + (k_base + qbs0), qpc0);
-                                    EMIT_BUF_VEC(ru1, s1 + (k_base + base), c_pc);
-                                    has_q = 0;
-                                }
-                                continue;
+                        if (chunk < 32 && c_pc >= 5 && (c_pc < 64 || nbuf_l != 0 || has_q)) {
+                            const int64 uv = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
+                            if (!has_q) {
+                                qlo0 = wlo; qhi0 = whi; qnlo0 = nlo; qpc0 = c_pc; qbs0 = base; qu0 = uv; has_q = 1;
+                            } else {
+                                const int nb0 = nbuf_l;
+                                const int nb1 = (nb0 + qpc0) & 63;
+                                int64 s0, s1, ru0, ru1;
+                                SELECTED_LANE_PAIR(
+                                    (lane - nb0) & 63, qlo0, qhi0, qnlo0,
+                                    (lane - nb1) & 63, wlo,  whi,  nlo, s0, s1);
+                                GATHER_PAIR(qu0, s0, qlo0, qhi0, ru0, uv, s1, wlo, whi, ru1);
+                                EMIT_BUF_VEC(ru0, s0 + (k_base + qbs0), qpc0);
+                                EMIT_BUF_VEC(ru1, s1 + (k_base + base), c_pc);
+                                has_q = 0;
                             }
-
-                            DRAIN_APPEND_1();
-                            if (u == 8) break;
-
-                            if (c_pc <= 4) {
-                                unsigned m = wlo;
-                                for (int hf = 0; hf < 2; ++hf) {
-                                    if (hf == 1) m = whi;
-                                    while (m) {
-                                        const int b = 32 * hf + (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
-                                        m &= m - 1u;
-                                        const int uv = s_i32_ld_g(gen_addr((int5){base + b, t, 0, 0, 0}, tile_uk));
-                                        EMIT_BUF_SCALAR(uv, k_base + base + b);
-                                    }
-                                }
-                                continue;
-                            }
-
-                            // c_pc == 64 && nbuf_l == 0: direct aligned vector copy
-                            const int64 uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
-                            const int5 oc = {out_r, t, 0, 0, 0};
-                            v_i32_st_tnsr(oc, buf_uk, uvec);
-                            v_i32_st_tnsr(oc, buf_pos, lane + (k_base + base));
-                            out_r += 64;
+                            continue;
                         }
+
+                        DRAIN_APPEND_1();
+                        if (chunk == 32) break;
+
+                        if (c_pc <= 4) {
+                            unsigned m = wlo;
+                            for (int hf = 0; hf < 2; ++hf) {
+                                if (hf == 1) m = whi;
+                                while (m) {
+                                    const int b = 32 * hf + (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
+                                    m &= m - 1u;
+                                    const int uv = s_i32_ld_g(gen_addr((int5){base + b, t, 0, 0, 0}, tile_uk));
+                                    EMIT_BUF_SCALAR(uv, k_base + base + b);
+                                }
+                            }
+                            continue;
+                        }
+
+                        // c_pc == 64 && nbuf_l == 0 && !has_q: direct aligned vector copy
+                        const int64 uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
+                        const int5 oc = {out_r, t, 0, 0, 0};
+                        v_i32_st_tnsr(oc, buf_uk, uvec);
+                        v_i32_st_tnsr(oc, buf_pos, lane + (k_base + base));
+                        out_r += 64;
                     }
                 }
                 if (nbuf_l > 0) {
@@ -1147,36 +1289,87 @@ void main(tensor tile_uk, tensor pass_bm, tensor pass_cnt, tensor pool_uk, tenso
 
 #elif defined(STREAM_PACK)
 // =================================================================================================
-// BUILD 3: dsa_idx_stream_pack (cyclic-row VLM-buffered unified PAIR compaction + pos-only
-// is_last fast path; rotating-DG gathers keep .text << 64 KiB; zero ST_TNSR_SQZ/read-back)
+// BUILD 3: dsa_idx_stream_pack (VLM-buffered 2-chunk lockstep aligned merge compaction;
+// zero ST_TNSR_SQZ, zero partialStore, zero intra-kernel read-back)
 // =================================================================================================
 
 __local__ int64 OLD_PUK[32];
 __local__ int64 OLD_PPOS[32];
 
-// Interleaved dual-vector rotating-DG quarter-word-guarded gather (1-copy loop body).
+#define SEL_STEP_PAIR(s_, m_) do { \
+    const uchar256 _pa = v_i32_popcnt_b(wa & (m_), SW_COUNT_ONES, z8); \
+    const uchar256 _pb = v_i32_popcnt_b(wb & (m_), SW_COUNT_ONES, z8); \
+    const int64 _na = *(const int64*)&_pa, _nb = *(const int64*)&_pb; \
+    ia = v_i32_sel_less_i32_b(ra, _na, ia, ia + (s_)); \
+    ib = v_i32_sel_less_i32_b(rb, _nb, ib, ib + (s_)); \
+    wa = v_i32_sel_less_i32_b(ra, _na, wa, v_i32_shr_b(wa, s_)); \
+    wb = v_i32_sel_less_i32_b(rb, _nb, wb, v_i32_shr_b(wb, s_)); \
+    ra = v_i32_sel_less_i32_b(ra, _na, ra, ra - _na); \
+    rb = v_i32_sel_less_i32_b(rb, _nb, rb, rb - _nb); \
+} while (0)
+
+#define SELECTED_LANE_PAIR(ra_in_, loA_, hiA_, nloA_, rb_in_, loB_, hiB_, nloB_, outA_, outB_) do { \
+    const uchar256 z8 = 0; \
+    int64 ra = (ra_in_), rb = (rb_in_); \
+    int64 ia = v_i32_sel_less_i32_b(ra, (nloA_), 0, 32); \
+    int64 ib = v_i32_sel_less_i32_b(rb, (nloB_), 0, 32); \
+    int64 wa = v_i32_sel_less_i32_b(ra, (nloA_), (int)(loA_), (int)(hiA_)); \
+    int64 wb = v_i32_sel_less_i32_b(rb, (nloB_), (int)(loB_), (int)(hiB_)); \
+    ra = v_i32_sel_less_i32_b(ra, (nloA_), ra, ra - (nloA_)); \
+    rb = v_i32_sel_less_i32_b(rb, (nloB_), rb, rb - (nloB_)); \
+    SEL_STEP_PAIR(16, 0xFFFF); \
+    SEL_STEP_PAIR(8,  0xFF); \
+    SEL_STEP_PAIR(4,  0xF); \
+    SEL_STEP_PAIR(2,  0x3); \
+    outA_ = v_i32_sel_less_i32_b(ra, wa & 1, ia, ia + 1); \
+    outB_ = v_i32_sel_less_i32_b(rb, wb & 1, ib, ib + 1); \
+} while (0)
+
+// Interleaved dual-vector quarter-word-guarded gather (straight-line VPU overlap of u & p).
 #define GATHER2_MASKED(xu_, xp_, index_, lo_, hi_, out_u_, out_p_) do { \
     int64 _p = ((index_) & 7) | 0x80; \
     _p = _p | v_i32_shl_b(_p, 8); \
     _p = _p | v_i32_shl_b(_p, 16); \
-    const uchar256 _pp = *(const uchar256*)&_p; \
     const int64 _q = _p | 0x20202020; \
-    const uchar256 _pq = *(const uchar256*)&_q; \
     const int64 _grp = (index_) >> 4; \
     const int64 _b8 = (index_) & 8; \
-    int64 _ou = 0, _op = 0, _ru = (xu_), _rp = (xp_); \
-    _Pragma("nounroll") \
-    for (int _g = 0; _g < 4; ++_g) { \
-        const unsigned _qw = (_g < 2) ? (((lo_) >> (16 * _g)) & 0xFFFFu) : (((hi_) >> (16 * (_g - 2))) & 0xFFFFu); \
-        if (_qw) { \
-            const int64 _du = MOVDG_ALLI(_ru, 0, 0, 0, 0), _dp = MOVDG_ALLI(_rp, 0, 0, 0, 0); \
-            const int64 _au = v_i32_shuffle_b(_du, _pp, 0, 0), _ap = v_i32_shuffle_b(_dp, _pp, 0, 0); \
-            const int64 _bu = v_i32_shuffle_b(_du, _pq, 0, 0), _bp = v_i32_shuffle_b(_dp, _pq, 0, 0); \
-            _ou = v_i32_sel_eq_i32_b(_grp, _g, v_i32_sel_eq_i32_b(_b8, 0, _au, _bu), _ou); \
-            _op = v_i32_sel_eq_i32_b(_grp, _g, v_i32_sel_eq_i32_b(_b8, 0, _ap, _bp), _op); \
-        } \
-        _ru = MOVDG_ALLI(_ru, 1, 2, 3, 0); \
-        _rp = MOVDG_ALLI(_rp, 1, 2, 3, 0); \
+    int64 _ou = 0, _op = 0; \
+    const unsigned _q0 = (lo_) & 0xFFFFu, _q1 = (lo_) >> 16, _q2 = (hi_) & 0xFFFFu, _q3 = (hi_) >> 16; \
+    if (_q0) { \
+        const int64 _du = MOVDG_ALLI((xu_), 0, 0, 0, 0), _dp = MOVDG_ALLI((xp_), 0, 0, 0, 0); \
+        const int64 _au = v_i32_shuffle_b(_du, *(const uchar256*)&_p, 0, 0); \
+        const int64 _ap = v_i32_shuffle_b(_dp, *(const uchar256*)&_p, 0, 0); \
+        const int64 _bu = v_i32_shuffle_b(_du, *(const uchar256*)&_q, 0, 0); \
+        const int64 _bp = v_i32_shuffle_b(_dp, *(const uchar256*)&_q, 0, 0); \
+        _ou = v_i32_sel_eq_i32_b(_grp, 0, v_i32_sel_eq_i32_b(_b8, 0, _au, _bu), _ou); \
+        _op = v_i32_sel_eq_i32_b(_grp, 0, v_i32_sel_eq_i32_b(_b8, 0, _ap, _bp), _op); \
+    } \
+    if (_q1) { \
+        const int64 _du = MOVDG_ALLI((xu_), 1, 1, 1, 1), _dp = MOVDG_ALLI((xp_), 1, 1, 1, 1); \
+        const int64 _au = v_i32_shuffle_b(_du, *(const uchar256*)&_p, 0, 0); \
+        const int64 _ap = v_i32_shuffle_b(_dp, *(const uchar256*)&_p, 0, 0); \
+        const int64 _bu = v_i32_shuffle_b(_du, *(const uchar256*)&_q, 0, 0); \
+        const int64 _bp = v_i32_shuffle_b(_dp, *(const uchar256*)&_q, 0, 0); \
+        _ou = v_i32_sel_eq_i32_b(_grp, 1, v_i32_sel_eq_i32_b(_b8, 0, _au, _bu), _ou); \
+        _op = v_i32_sel_eq_i32_b(_grp, 1, v_i32_sel_eq_i32_b(_b8, 0, _ap, _bp), _op); \
+    } \
+    if (_q2) { \
+        const int64 _du = MOVDG_ALLI((xu_), 2, 2, 2, 2), _dp = MOVDG_ALLI((xp_), 2, 2, 2, 2); \
+        const int64 _au = v_i32_shuffle_b(_du, *(const uchar256*)&_p, 0, 0); \
+        const int64 _ap = v_i32_shuffle_b(_dp, *(const uchar256*)&_p, 0, 0); \
+        const int64 _bu = v_i32_shuffle_b(_du, *(const uchar256*)&_q, 0, 0); \
+        const int64 _bp = v_i32_shuffle_b(_dp, *(const uchar256*)&_q, 0, 0); \
+        _ou = v_i32_sel_eq_i32_b(_grp, 2, v_i32_sel_eq_i32_b(_b8, 0, _au, _bu), _ou); \
+        _op = v_i32_sel_eq_i32_b(_grp, 2, v_i32_sel_eq_i32_b(_b8, 0, _ap, _bp), _op); \
+    } \
+    if (_q3) { \
+        const int64 _du = MOVDG_ALLI((xu_), 3, 3, 3, 3), _dp = MOVDG_ALLI((xp_), 3, 3, 3, 3); \
+        const int64 _au = v_i32_shuffle_b(_du, *(const uchar256*)&_p, 0, 0); \
+        const int64 _ap = v_i32_shuffle_b(_dp, *(const uchar256*)&_p, 0, 0); \
+        const int64 _bu = v_i32_shuffle_b(_du, *(const uchar256*)&_q, 0, 0); \
+        const int64 _bp = v_i32_shuffle_b(_dp, *(const uchar256*)&_q, 0, 0); \
+        _ou = v_i32_sel_eq_i32_b(_grp, 3, v_i32_sel_eq_i32_b(_b8, 0, _au, _bu), _ou); \
+        _op = v_i32_sel_eq_i32_b(_grp, 3, v_i32_sel_eq_i32_b(_b8, 0, _ap, _bp), _op); \
     } \
     out_u_ = _ou; out_p_ = _op; \
 } while (0)
@@ -1189,35 +1382,8 @@ __local__ int64 OLD_PPOS[32];
         const int5 _oc = {out_r, t, 0, 0, 0}; \
         v_i32_st_tnsr(_oc, pool_uk,  v_uk); \
         v_i32_st_tnsr(_oc, pool_pos, v_pos); \
+        if (is_last) v_i32_st_tnsr(_oc, out_pos, v_pos); \
         out_r += 64; nbuf -= 64; v_uk = (ru_); v_pos = (rp_); \
-    } \
-} while (0)
-
-#define EMIT_POOL_SCALAR(uv_, pv_) do { \
-    v_uk  = v_i32_sel_eq_i32_b(lane, nbuf, (uv_), v_uk); \
-    v_pos = v_i32_sel_eq_i32_b(lane, nbuf, (pv_), v_pos); \
-    if (++nbuf == 64) { \
-        const int5 _oc = {out_r, t, 0, 0, 0}; \
-        v_i32_st_tnsr(_oc, pool_uk,  v_uk); \
-        v_i32_st_tnsr(_oc, pool_pos, v_pos); \
-        out_r += 64; nbuf = 0; \
-    } \
-} while (0)
-
-#define EMIT_LAST_POS(rp_, cpc_) do { \
-    v_pos = v_i32_sel_geq_i32_b(lane, nbuf, (rp_), v_pos); \
-    nbuf += (cpc_); \
-    if (nbuf >= 64) { \
-        v_i32_st_tnsr((int5){out_r, t, 0, 0, 0}, out_pos, v_pos); \
-        out_r += 64; nbuf -= 64; v_pos = (rp_); \
-    } \
-} while (0)
-
-#define EMIT_LAST_SCALAR(pv_) do { \
-    v_pos = v_i32_sel_eq_i32_b(lane, nbuf, (pv_), v_pos); \
-    if (++nbuf == 64) { \
-        v_i32_st_tnsr((int5){out_r, t, 0, 0, 0}, out_pos, v_pos); \
-        out_r += 64; nbuf = 0; \
     } \
 } while (0)
 
@@ -1227,221 +1393,206 @@ void main(tensor tile_uk, tensor buf_uk, tensor buf_pos, tensor merge_bm, tensor
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-    const int T = get_dim_size(tile_uk, 1);
-    const int stride = (T < 24) ? T : 24;
     const int is_first = flags & 1;
     const int is_last = (flags >> 1) & 1;
     const int64 lane = (int64)read_lane_id_4b_b();
 
-    for (int ci = idx[0]; ci < idx[0] + isz[0]; ++ci) {
-        for (int t = ci; t < T; t += stride) {
-            const int need_merge = s_i32_ld_g(gen_addr((int5){5, t, 0, 0, 0}, meta));
-            if (need_merge == 0) {
-                if (is_last) {
-                    for (int r = 0; r < K; r += 256) {
-                        int5 c0 = {r, t, 0, 0, 0}, c1 = {r + 64, t, 0, 0, 0}, c2 = {r + 128, t, 0, 0, 0}, c3 = {r + 192, t, 0, 0, 0};
-                        const int64 p0 = v_i32_ld_tnsr_b(c0, pool_pos, SW_L0CS);
-                        const int64 p1 = v_i32_ld_tnsr_b(c1, pool_pos, SW_L0CS);
-                        const int64 p2 = v_i32_ld_tnsr_b(c2, pool_pos, SW_L0CS);
-                        const int64 p3 = v_i32_ld_tnsr_b(c3, pool_pos, SW_L0CS);
-                        v_i32_st_tnsr(c0, out_pos, p0);
-                        v_i32_st_tnsr(c1, out_pos, p1);
-                        v_i32_st_tnsr(c2, out_pos, p2);
-                        v_i32_st_tnsr(c3, out_pos, p3);
-                    }
-                }
-                continue;
-            }
-            if (need_merge == 2) {
-                const int64 z0 = 0, zm1 = -1;
-                for (int r = 0; r < K; r += 64) {
-                    const int5 oc = {r, t, 0, 0, 0};
-                    if (is_last) {
-                        v_i32_st_tnsr(oc, out_pos, zm1);
-                    } else {
-                        v_i32_st_tnsr(oc, pool_uk, z0);
-                        v_i32_st_tnsr(oc, pool_pos, zm1);
-                    }
-                }
-                continue;
-            }
-
-            const int ng_max = is_first ? 2 : 4;
-            for (int gs = 0; gs < ng_max; ++gs) {
-                int5 pc0 = {0, gs, t, 0, 0}; prefetch((__global__ void*)gen_addr(pc0, merge_bm));
-                pc0[0] = 32; prefetch((__global__ void*)gen_addr(pc0, merge_bm));
-            }
-
-            // FINAL-TILE POS-ONLY FAST PATH (unified gs=0..ng_max-1; zero tile_uk/buf_uk/pool_uk traffic!)
+    for (int t = idx[0]; t < idx[0] + isz[0]; ++t) {
+        const int need_merge = s_i32_ld_g(gen_addr((int5){5, t, 0, 0, 0}, meta));
+        if (need_merge == 0) {
             if (is_last) {
-                int out_r = 0, nbuf = 0;
-                int64 v_pos = -1;
+                for (int r = 0; r < K; r += 256) {
+                    int5 c0 = {r, t, 0, 0, 0}, c1 = {r + 64, t, 0, 0, 0}, c2 = {r + 128, t, 0, 0, 0}, c3 = {r + 192, t, 0, 0, 0};
+                    const int64 p0 = v_i32_ld_tnsr_b(c0, pool_pos, SW_L0CS);
+                    const int64 p1 = v_i32_ld_tnsr_b(c1, pool_pos, SW_L0CS);
+                    const int64 p2 = v_i32_ld_tnsr_b(c2, pool_pos, SW_L0CS);
+                    const int64 p3 = v_i32_ld_tnsr_b(c3, pool_pos, SW_L0CS);
+                    v_i32_st_tnsr(c0, out_pos, p0);
+                    v_i32_st_tnsr(c1, out_pos, p1);
+                    v_i32_st_tnsr(c2, out_pos, p2);
+                    v_i32_st_tnsr(c3, out_pos, p3);
+                }
+            }
+            continue;
+        }
+        if (need_merge == 2) {
+            const int64 z0 = 0, zm1 = -1;
+            for (int r = 0; r < K; r += 64) {
+                const int5 oc = {r, t, 0, 0, 0};
+                v_i32_st_tnsr(oc, pool_uk, z0);
+                v_i32_st_tnsr(oc, pool_pos, zm1);
+                if (is_last) v_i32_st_tnsr(oc, out_pos, zm1);
+            }
+            continue;
+        }
+
+        const int ng_max = is_first ? 2 : 4;
+        for (int gs = 0; gs < ng_max; ++gs) {
+            int5 pc0 = {0, gs, t, 0, 0}; prefetch((__global__ void*)gen_addr(pc0, merge_bm));
+            pc0[0] = 32; prefetch((__global__ void*)gen_addr(pc0, merge_bm));
+        }
+
+        // Pre-load ALL 32 vectors of pool_uk & pool_pos into VLM BEFORE any store to pool!
+        if (!is_first) {
+            for (int v = 0; v < 32; v += 4) {
+                int5 pc = {64 * v, t, 0, 0, 0};
+                OLD_PUK[v + 0]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
+                OLD_PPOS[v + 0] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS); pc[0] += 64;
+                OLD_PUK[v + 1]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
+                OLD_PPOS[v + 1] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS); pc[0] += 64;
+                OLD_PUK[v + 2]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
+                OLD_PPOS[v + 2] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS); pc[0] += 64;
+                OLD_PUK[v + 3]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
+                OLD_PPOS[v + 3] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS);
+            }
+        }
+
+        int out_r = 0;
+        int nbuf = 0;
+        int64 v_uk = 0, v_pos = -1;
+
+        // Groups 0..1: tile_uk + computed global pos (2-chunk lockstep)
 #pragma nounroll
-                for (int gs = 0; gs < ng_max && out_r < K; ++gs) {
+        for (int gs = 0; gs < 2 && out_r < K; ++gs) {
 #pragma nounroll
-                    for (int ib = 0; ib < 32 && out_r < K; ib += 8) {
-                        unsigned w[16];
+            for (int ib = 0; ib < 32 && out_r < K; ib += 8) {
+                unsigned w[16];
 #pragma unroll
-                        for (int u = 0; u < 8; ++u) {
-                            w[2 * u]     = s_u32_ld_g(gen_addr((int5){ib + u,      gs, t, 0, 0}, merge_bm));
-                            w[2 * u + 1] = s_u32_ld_g(gen_addr((int5){32 + ib + u, gs, t, 0, 0}, merge_bm));
-                        }
-                        unsigned any = 0u;
+                for (int u = 0; u < 8; ++u) {
+                    int5 wa = {ib + u, gs, t, 0, 0};
+                    int5 wb = {32 + ib + u, gs, t, 0, 0};
+                    w[2 * u]     = s_u32_ld_g(gen_addr(wa, merge_bm));
+                    w[2 * u + 1] = s_u32_ld_g(gen_addr(wb, merge_bm));
+                }
+                unsigned any = 0u;
 #pragma unroll
-                        for (int u = 0; u < 16; ++u) any |= w[u];
-                        if (any == 0u) continue;
+                for (int u = 0; u < 16; ++u) any |= w[u];
+                if (any == 0u) continue;
 
-                        int has_q = 0;
-                        unsigned qlo0 = 0, qhi0 = 0;
-                        int qnlo0 = 0, qpc0 = 0, qbs0 = 0;
-                        int64 qp0 = 0;
+                int have_p = 0;
+                unsigned p_lo = 0u, p_hi = 0u;
+                int p_nlo = 0, p_pc = 0, p_base = 0;
+                int64 p_uvec = 0;
 
-#pragma nounroll
-                        for (int u = 0; u <= 8 && out_r < K; ++u) {
-                            const unsigned wlo = (u < 8) ? w[2 * u] : 0u;
-                            const unsigned whi = (u < 8) ? w[2 * u + 1] : 0u;
-                            if (u < 8 && (wlo | whi) == 0u) continue;
-                            const int chunk = ib + u;
-                            const int base = 2048 * gs + 64 * chunk;
-                            const int nlo = (u < 8) ? (int)s_u32_popcnt(wlo, SW_COUNT_ONES) : 0;
-                            const int pc  = (u < 8) ? (nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES)) : 0;
+                for (int u = 0; u < 8 && out_r < K; ++u) {
+                    const unsigned wlo = w[2 * u], whi = w[2 * u + 1];
+                    if ((wlo | whi) == 0u) continue;
+                    const int base = 2048 * gs + 64 * (ib + u);
+                    const int nlo = (int)s_u32_popcnt(wlo, SW_COUNT_ONES);
+                    const int pc  = nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES);
 
-                            if (u < 8 && pc >= 5 && (pc < 64 || nbuf != 0)) {
-                                int64 pv = 0;
-                                if (gs >= 2) {
-                                    const int5 bc = {64 * chunk, t, 0, 0, 0};
-                                    pv = (gs == 2) ? v_i32_ld_tnsr_b(bc, buf_pos) : v_i32_ld_tnsr_b(bc, pool_pos);
-                                }
-                                if (!has_q) {
-                                    qlo0 = wlo; qhi0 = whi; qnlo0 = nlo; qpc0 = pc; qbs0 = base; qp0 = pv; has_q = 1;
-                                } else {
-                                    const int nb0 = nbuf;
-                                    const int nb1 = (nb0 + qpc0) & 63;
-                                    int64 s0, s1;
-                                    SELECTED_LANE_PAIR(
-                                        (lane - nb0) & 63, qlo0, qhi0, qnlo0,
-                                        (lane - nb1) & 63, wlo,  whi,  nlo, s0, s1);
-                                    int64 rp0, rp1;
-                                    if (gs < 2) {
-                                        rp0 = s0 + (k_base + qbs0);
-                                        rp1 = s1 + (k_base + base);
-                                    } else {
-                                        GATHER_PAIR(qp0, s0, qlo0, qhi0, rp0, pv, s1, wlo, whi, rp1);
-                                    }
-                                    EMIT_LAST_POS(rp0, qpc0);
-                                    if (out_r < K) { EMIT_LAST_POS(rp1, pc); }
-                                    has_q = 0;
-                                }
-                                continue;
-                            }
-
-                            if (has_q && out_r < K) {
-                                const int64 s0 = selected_lane_compact((lane - nbuf) & 63, qlo0, qhi0, qnlo0);
-                                const int64 rp0 = (gs < 2) ? (s0 + (k_base + qbs0)) : gather_masked(qp0, s0, qlo0, qhi0);
-                                EMIT_LAST_POS(rp0, qpc0);
-                                has_q = 0;
-                            }
-                            if (u == 8 || out_r >= K) break;
-
-                            if (pc <= 4) {
-                                unsigned m = wlo;
-                                for (int hf = 0; hf < 2; ++hf) {
-                                    if (hf == 1) m = whi;
-                                    while (m && out_r < K) {
-                                        const int b = 32 * hf + (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
-                                        m &= m - 1u;
-                                        int pv_s;
-                                        if (gs < 2) {
-                                            pv_s = k_base + base + b;
-                                        } else {
-                                            const int5 bc = {64 * chunk + b, t, 0, 0, 0};
-                                            pv_s = (gs == 2) ? s_i32_ld_g(gen_addr(bc, buf_pos)) : s_i32_ld_g(gen_addr(bc, pool_pos));
-                                        }
-                                        EMIT_LAST_SCALAR(pv_s);
-                                    }
-                                }
-                                continue;
-                            }
-                            // pc == 64 && nbuf == 0: direct aligned vector copy
-                            int64 pv;
-                            if (gs < 2) {
-                                pv = lane + (k_base + base);
-                            } else {
-                                const int5 bc = {64 * chunk, t, 0, 0, 0};
-                                pv = (gs == 2) ? v_i32_ld_tnsr_b(bc, buf_pos) : v_i32_ld_tnsr_b(bc, pool_pos);
-                            }
-                            v_i32_st_tnsr((int5){out_r, t, 0, 0, 0}, out_pos, pv);
-                            out_r += 64;
+                    // Pair two interior chunks (2 <= pc <= 63) in lockstep!
+                    if (pc >= 2 && pc < 64) {
+                        if (!have_p) {
+                            have_p = 1; p_lo = wlo; p_hi = whi; p_nlo = nlo; p_pc = pc; p_base = base;
+                            p_uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
+                            continue;
                         }
+                        const int nbufA = nbuf;
+                        const int nbufB = (nbufA + p_pc) & 63;
+                        const int64 rankA = (lane - nbufA) & 63;
+                        const int64 rankB = (lane - nbufB) & 63;
+                        const int64 uvecB = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
+                        int64 srcA, srcB;
+                        SELECTED_LANE_PAIR(rankA, p_lo, p_hi, p_nlo, rankB, wlo, whi, nlo, srcA, srcB);
+                        const int64 ruA = gather_masked(p_uvec, srcA, p_lo, p_hi);
+                        const int64 rpA = srcA + (k_base + p_base);
+                        const int64 ruB = gather_masked(uvecB, srcB, wlo, whi);
+                        const int64 rpB = srcB + (k_base + base);
+                        EMIT_POOL_PAIR(ruA, rpA, p_pc);
+                        EMIT_POOL_PAIR(ruB, rpB, pc);
+                        have_p = 0;
+                        continue;
+                    }
+
+                    // Drain pending chunk A before handling pc == 1 or pc == 64
+                    if (have_p) {
+                        const int64 rankA = (lane - nbuf) & 63;
+                        const int64 srcA  = selected_lane_compact(rankA, p_lo, p_hi, p_nlo);
+                        const int64 ruA   = gather_masked(p_uvec, srcA, p_lo, p_hi);
+                        const int64 rpA   = srcA + (k_base + p_base);
+                        EMIT_POOL_PAIR(ruA, rpA, p_pc);
+                        have_p = 0;
+                    }
+
+                    if (pc == 1) {
+                        const int b = (wlo != 0u)
+                            ? (int)s_u32_find_first(wlo, SW_FIND_ONE | SW_LSB)
+                            : (32 + (int)s_u32_find_first(whi, SW_FIND_ONE | SW_LSB));
+                        const int uv = s_i32_ld_g(gen_addr((int5){base + b, t, 0, 0, 0}, tile_uk));
+                        v_uk  = v_i32_sel_eq_i32_b(lane, nbuf, uv, v_uk);
+                        v_pos = v_i32_sel_eq_i32_b(lane, nbuf, k_base + base + b, v_pos);
+                        if (++nbuf == 64) {
+                            const int5 oc = {out_r, t, 0, 0, 0};
+                            v_i32_st_tnsr(oc, pool_uk, v_uk);
+                            v_i32_st_tnsr(oc, pool_pos, v_pos);
+                            if (is_last) v_i32_st_tnsr(oc, out_pos, v_pos);
+                            out_r += 64; nbuf = 0;
+                        }
+                        continue;
+                    }
+
+                    // pc == 64
+                    const int64 uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
+                    if (nbuf == 0) {
+                        const int5 oc = {out_r, t, 0, 0, 0};
+                        const int64 pv = lane + (k_base + base);
+                        v_i32_st_tnsr(oc, pool_uk, uvec);
+                        v_i32_st_tnsr(oc, pool_pos, pv);
+                        if (is_last) v_i32_st_tnsr(oc, out_pos, pv);
+                        out_r += 64;
+                    } else {
+                        const int64 rank = (lane - nbuf) & 63;
+                        const int64 ru   = gather_masked(uvec, rank, 0xFFFFFFFFu, 0xFFFFFFFFu);
+                        const int64 rp   = rank + (k_base + base);
+                        EMIT_POOL_PAIR(ru, rp, 64);
                     }
                 }
-                if (nbuf > 0 && out_r < K) {
-                    v_i32_st_tnsr((int5){out_r, t, 0, 0, 0}, out_pos, v_i32_sel_less_i32_b(lane, nbuf, v_pos, -1));
-                    out_r += 64;
-                }
-                const int64 zm1 = -1;
-                for (; out_r < K; out_r += 64) {
-                    v_i32_st_tnsr((int5){out_r, t, 0, 0, 0}, out_pos, zm1);
-                }
-                continue;
-            }
-
-            // INTERMEDIATE MERGE PACK (is_last == 0): pre-load ALL 32 pool vectors into VLM BEFORE any store!
-            if (!is_first) {
-                for (int v = 0; v < 32; v += 4) {
-                    int5 pc = {64 * v, t, 0, 0, 0};
-                    OLD_PUK[v + 0]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
-                    OLD_PPOS[v + 0] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS); pc[0] += 64;
-                    OLD_PUK[v + 1]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
-                    OLD_PPOS[v + 1] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS); pc[0] += 64;
-                    OLD_PUK[v + 2]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
-                    OLD_PPOS[v + 2] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS); pc[0] += 64;
-                    OLD_PUK[v + 3]  = v_i32_ld_tnsr_b(pc, pool_uk, SW_L0CS);
-                    OLD_PPOS[v + 3] = v_i32_ld_tnsr_b(pc, pool_pos, SW_L0CS);
+                if (have_p && out_r < K) {
+                    const int64 rankA = (lane - nbuf) & 63;
+                    const int64 srcA  = selected_lane_compact(rankA, p_lo, p_hi, p_nlo);
+                    const int64 ruA   = gather_masked(p_uvec, srcA, p_lo, p_hi);
+                    const int64 rpA   = srcA + (k_base + p_base);
+                    EMIT_POOL_PAIR(ruA, rpA, p_pc);
                 }
             }
+        }
 
-            int out_r = 0;
-            int nbuf = 0;
-            int64 v_uk = 0, v_pos = -1;
-
-            // Unified gs=0..ng_max-1 PAIR compaction (single SELECTED_LANE_PAIR + rotating-DG gathers!)
+        // Groups 2..3: buf_uk/buf_pos and VLM OLD_PUK/OLD_PPOS (2-chunk lockstep + dual-vector gather)
+        if (!is_first) {
 #pragma nounroll
-            for (int gs = 0; gs < ng_max && out_r < K; ++gs) {
-                const int min_vec_pc = (gs == 3) ? 3 : 5;
+            for (int gs = 2; gs < 4 && out_r < K; ++gs) {
 #pragma nounroll
                 for (int ib = 0; ib < 32 && out_r < K; ib += 8) {
                     unsigned w[16];
 #pragma unroll
                     for (int u = 0; u < 8; ++u) {
-                        w[2 * u]     = s_u32_ld_g(gen_addr((int5){ib + u,      gs, t, 0, 0}, merge_bm));
-                        w[2 * u + 1] = s_u32_ld_g(gen_addr((int5){32 + ib + u, gs, t, 0, 0}, merge_bm));
+                        int5 wa = {ib + u, gs, t, 0, 0};
+                        int5 wb = {32 + ib + u, gs, t, 0, 0};
+                        w[2 * u]     = s_u32_ld_g(gen_addr(wa, merge_bm));
+                        w[2 * u + 1] = s_u32_ld_g(gen_addr(wb, merge_bm));
                     }
                     unsigned any = 0u;
 #pragma unroll
                     for (int u = 0; u < 16; ++u) any |= w[u];
                     if (any == 0u) continue;
 
-                    int has_q = 0;
-                    unsigned qlo0 = 0, qhi0 = 0;
-                    int qnlo0 = 0, qpc0 = 0, qbs0 = 0;
-                    int64 qu0 = 0, qp0 = 0;
+                    int have_p = 0;
+                    unsigned p_lo = 0u, p_hi = 0u;
+                    int p_nlo = 0, p_pc = 0;
+                    int64 p_uvec = 0, p_pvec = 0;
 
-#pragma nounroll
-                    for (int u = 0; u <= 8 && out_r < K; ++u) {
-                        const unsigned wlo = (u < 8) ? w[2 * u] : 0u;
-                        const unsigned whi = (u < 8) ? w[2 * u + 1] : 0u;
-                        if (u < 8 && (wlo | whi) == 0u) continue;
+                    for (int u = 0; u < 8 && out_r < K; ++u) {
+                        const unsigned wlo = w[2 * u], whi = w[2 * u + 1];
+                        if ((wlo | whi) == 0u) continue;
                         const int chunk = ib + u;
-                        const int base = 2048 * gs + 64 * chunk;
-                        const int nlo = (u < 8) ? (int)s_u32_popcnt(wlo, SW_COUNT_ONES) : 0;
-                        const int pc  = (u < 8) ? (nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES)) : 0;
+                        const int nlo = (int)s_u32_popcnt(wlo, SW_COUNT_ONES);
+                        const int pc  = nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES);
 
-                        if (u < 8 && pc >= min_vec_pc && (pc < 64 || nbuf != 0)) {
-                            int64 uvec, pvec = 0;
-                            if (gs < 2) {
-                                uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
-                            } else if (gs == 2) {
+                        // Pair two interior chunks (2 <= pc <= 63) in lockstep!
+                        if (pc >= 2 && pc < 64) {
+                            int64 uvec, pvec;
+                            if (gs == 2) {
                                 const int5 bc = {64 * chunk, t, 0, 0, 0};
                                 uvec = v_i32_ld_tnsr_b(bc, buf_uk);
                                 pvec = v_i32_ld_tnsr_b(bc, buf_pos);
@@ -1449,90 +1600,71 @@ void main(tensor tile_uk, tensor buf_uk, tensor buf_pos, tensor merge_bm, tensor
                                 uvec = OLD_PUK[chunk];
                                 pvec = OLD_PPOS[chunk];
                             }
-                            if (!has_q) {
-                                qlo0 = wlo; qhi0 = whi; qnlo0 = nlo; qpc0 = pc; qbs0 = base; qu0 = uvec; qp0 = pvec; has_q = 1;
-                            } else {
-                                const int nb0 = nbuf;
-                                const int nb1 = (nb0 + qpc0) & 63;
-                                int64 s0, s1, ru0, rp0, ru1, rp1;
-                                SELECTED_LANE_PAIR(
-                                    (lane - nb0) & 63, qlo0, qhi0, qnlo0,
-                                    (lane - nb1) & 63, wlo,  whi,  nlo, s0, s1);
-                                if (gs < 2) {
-                                    GATHER_PAIR(qu0, s0, qlo0, qhi0, ru0, uvec, s1, wlo, whi, ru1);
-                                    rp0 = s0 + (k_base + qbs0);
-                                    rp1 = s1 + (k_base + base);
-                                } else {
-                                    GATHER2_MASKED(qu0,  qp0,  s0, qlo0, qhi0, ru0, rp0);
-                                    GATHER2_MASKED(uvec, pvec, s1, wlo,  whi,  ru1, rp1);
-                                }
-                                EMIT_POOL_PAIR(ru0, rp0, qpc0);
-                                if (out_r < K) { EMIT_POOL_PAIR(ru1, rp1, pc); }
-                                has_q = 0;
+                            if (!have_p) {
+                                have_p = 1; p_lo = wlo; p_hi = whi; p_nlo = nlo; p_pc = pc;
+                                p_uvec = uvec; p_pvec = pvec;
+                                continue;
                             }
+                            const int nbufA = nbuf;
+                            const int nbufB = (nbufA + p_pc) & 63;
+                            const int64 rankA = (lane - nbufA) & 63;
+                            const int64 rankB = (lane - nbufB) & 63;
+                            int64 srcA, srcB, ruA, rpA, ruB, rpB;
+                            SELECTED_LANE_PAIR(rankA, p_lo, p_hi, p_nlo, rankB, wlo, whi, nlo, srcA, srcB);
+                            GATHER2_MASKED(p_uvec, p_pvec, srcA, p_lo, p_hi, ruA, rpA);
+                            GATHER2_MASKED(uvec,   pvec,   srcB, wlo,  whi,  ruB, rpB);
+                            EMIT_POOL_PAIR(ruA, rpA, p_pc);
+                            EMIT_POOL_PAIR(ruB, rpB, pc);
+                            have_p = 0;
                             continue;
                         }
 
-                        if (has_q && out_r < K) {
-                            const int64 s0 = selected_lane_compact((lane - nbuf) & 63, qlo0, qhi0, qnlo0);
-                            int64 ru0, rp0;
-                            if (gs < 2) {
-                                ru0 = gather_masked(qu0, s0, qlo0, qhi0);
-                                rp0 = s0 + (k_base + qbs0);
-                            } else {
-                                GATHER2_MASKED(qu0, qp0, s0, qlo0, qhi0, ru0, rp0);
-                            }
-                            EMIT_POOL_PAIR(ru0, rp0, qpc0);
-                            has_q = 0;
+                        // Drain pending chunk A before handling pc == 1 or pc == 64
+                        if (have_p) {
+                            const int64 rankA = (lane - nbuf) & 63;
+                            const int64 srcA  = selected_lane_compact(rankA, p_lo, p_hi, p_nlo);
+                            int64 ruA, rpA;
+                            GATHER2_MASKED(p_uvec, p_pvec, srcA, p_lo, p_hi, ruA, rpA);
+                            EMIT_POOL_PAIR(ruA, rpA, p_pc);
+                            have_p = 0;
                         }
-                        if (u == 8 || out_r >= K) break;
 
-                        if (pc < min_vec_pc) {
-                            if (gs < 3) {
-                                unsigned m = wlo;
-                                for (int hf = 0; hf < 2; ++hf) {
-                                    if (hf == 1) m = whi;
-                                    while (m && out_r < K) {
-                                        const int b = 32 * hf + (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
-                                        m &= m - 1u;
-                                        if (gs < 2) {
-                                            const int uv = s_i32_ld_g(gen_addr((int5){base + b, t, 0, 0, 0}, tile_uk));
-                                            EMIT_POOL_SCALAR(uv, k_base + base + b);
-                                        } else {
-                                            const int5 bc = {64 * chunk + b, t, 0, 0, 0};
-                                            EMIT_POOL_SCALAR(s_i32_ld_g(gen_addr(bc, buf_uk)), s_i32_ld_g(gen_addr(bc, buf_pos)));
-                                        }
-                                    }
-                                }
+                        if (pc == 1) {
+                            const int b = (wlo != 0u)
+                                ? (int)s_u32_find_first(wlo, SW_FIND_ONE | SW_LSB)
+                                : (32 + (int)s_u32_find_first(whi, SW_FIND_ONE | SW_LSB));
+                            if (gs == 2) {
+                                const int5 bc = {64 * chunk + b, t, 0, 0, 0};
+                                const int uv = s_i32_ld_g(gen_addr(bc, buf_uk));
+                                const int pv = s_i32_ld_g(gen_addr(bc, buf_pos));
+                                v_uk  = v_i32_sel_eq_i32_b(lane, nbuf, uv, v_uk);
+                                v_pos = v_i32_sel_eq_i32_b(lane, nbuf, pv, v_pos);
                             } else {
+                                const int dg = b >> 4;
+                                const int bi = b & 15;
                                 const int64 uvec = OLD_PUK[chunk];
                                 const int64 pvec = OLD_PPOS[chunk];
-                                unsigned m = wlo;
-                                for (int hf = 0; hf < 2; ++hf) {
-                                    if (hf == 1) m = whi;
-                                    while (m && out_r < K) {
-                                        const int b = 32 * hf + (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
-                                        m &= m - 1u;
-                                        const int dg = b >> 4;
-                                        const int bi = b & 15;
-                                        int64 dgu, dgp;
-                                        if (dg == 0)      { dgu = MOVDG_ALLI(uvec, 0, 0, 0, 0); dgp = MOVDG_ALLI(pvec, 0, 0, 0, 0); }
-                                        else if (dg == 1) { dgu = MOVDG_ALLI(uvec, 1, 1, 1, 1); dgp = MOVDG_ALLI(pvec, 1, 1, 1, 1); }
-                                        else if (dg == 2) { dgu = MOVDG_ALLI(uvec, 2, 2, 2, 2); dgp = MOVDG_ALLI(pvec, 2, 2, 2, 2); }
-                                        else              { dgu = MOVDG_ALLI(uvec, 3, 3, 3, 3); dgp = MOVDG_ALLI(pvec, 3, 3, 3, 3); }
-                                        EMIT_POOL_SCALAR(SHUF_LANE(dgu, bi), SHUF_LANE(dgp, bi));
-                                    }
-                                }
+                                int64 dgu, dgp;
+                                if (dg == 0)      { dgu = MOVDG_ALLI(uvec, 0, 0, 0, 0); dgp = MOVDG_ALLI(pvec, 0, 0, 0, 0); }
+                                else if (dg == 1) { dgu = MOVDG_ALLI(uvec, 1, 1, 1, 1); dgp = MOVDG_ALLI(pvec, 1, 1, 1, 1); }
+                                else if (dg == 2) { dgu = MOVDG_ALLI(uvec, 2, 2, 2, 2); dgp = MOVDG_ALLI(pvec, 2, 2, 2, 2); }
+                                else              { dgu = MOVDG_ALLI(uvec, 3, 3, 3, 3); dgp = MOVDG_ALLI(pvec, 3, 3, 3, 3); }
+                                v_uk  = v_i32_sel_eq_i32_b(lane, nbuf, SHUF_LANE(dgu, bi), v_uk);
+                                v_pos = v_i32_sel_eq_i32_b(lane, nbuf, SHUF_LANE(dgp, bi), v_pos);
+                            }
+                            if (++nbuf == 64) {
+                                const int5 oc = {out_r, t, 0, 0, 0};
+                                v_i32_st_tnsr(oc, pool_uk, v_uk);
+                                v_i32_st_tnsr(oc, pool_pos, v_pos);
+                                if (is_last) v_i32_st_tnsr(oc, out_pos, v_pos);
+                                out_r += 64; nbuf = 0;
                             }
                             continue;
                         }
 
-                        // pc == 64 && nbuf == 0: direct aligned vector copy
+                        // pc == 64
                         int64 uvec, pvec;
-                        if (gs < 2) {
-                            uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
-                            pvec = lane + (k_base + base);
-                        } else if (gs == 2) {
+                        if (gs == 2) {
                             const int5 bc = {64 * chunk, t, 0, 0, 0};
                             uvec = v_i32_ld_tnsr_b(bc, buf_uk);
                             pvec = v_i32_ld_tnsr_b(bc, buf_pos);
@@ -1540,32 +1672,51 @@ void main(tensor tile_uk, tensor buf_uk, tensor buf_pos, tensor merge_bm, tensor
                             uvec = OLD_PUK[chunk];
                             pvec = OLD_PPOS[chunk];
                         }
-                        const int5 oc = {out_r, t, 0, 0, 0};
-                        v_i32_st_tnsr(oc, pool_uk, uvec);
-                        v_i32_st_tnsr(oc, pool_pos, pvec);
-                        out_r += 64;
+                        if (nbuf == 0) {
+                            const int5 oc = {out_r, t, 0, 0, 0};
+                            v_i32_st_tnsr(oc, pool_uk, uvec);
+                            v_i32_st_tnsr(oc, pool_pos, pvec);
+                            if (is_last) v_i32_st_tnsr(oc, out_pos, pvec);
+                            out_r += 64;
+                        } else {
+                            const int64 rank = (lane - nbuf) & 63;
+                            int64 ru, rp;
+                            GATHER2_MASKED(uvec, pvec, rank, 0xFFFFFFFFu, 0xFFFFFFFFu, ru, rp);
+                            EMIT_POOL_PAIR(ru, rp, 64);
+                        }
+                    }
+                    if (have_p && out_r < K) {
+                        const int64 rankA = (lane - nbuf) & 63;
+                        const int64 srcA  = selected_lane_compact(rankA, p_lo, p_hi, p_nlo);
+                        int64 ruA, rpA;
+                        GATHER2_MASKED(p_uvec, p_pvec, srcA, p_lo, p_hi, ruA, rpA);
+                        EMIT_POOL_PAIR(ruA, rpA, p_pc);
                     }
                 }
             }
+        }
 
-            if (nbuf > 0 && out_r < K) {
-                const int5 oc = {out_r, t, 0, 0, 0};
-                v_i32_st_tnsr(oc, pool_uk,  v_i32_sel_less_i32_b(lane, nbuf, v_uk, 0));
-                v_i32_st_tnsr(oc, pool_pos, v_i32_sel_less_i32_b(lane, nbuf, v_pos, -1));
-                out_r += 64;
-            }
-            const int64 z0 = 0, zm1 = -1;
-            for (; out_r < K; out_r += 64) {
-                const int5 oc = {out_r, t, 0, 0, 0};
-                v_i32_st_tnsr(oc, pool_uk, z0);
-                v_i32_st_tnsr(oc, pool_pos, zm1);
-            }
+        // Tail padding for n_keep < K (early causal rows only)
+        if (nbuf > 0 && out_r < K) {
+            const int5 oc = {out_r, t, 0, 0, 0};
+            const int64 su = v_i32_sel_less_i32_b(lane, nbuf, v_uk, 0);
+            const int64 sp = v_i32_sel_less_i32_b(lane, nbuf, v_pos, -1);
+            v_i32_st_tnsr(oc, pool_uk, su);
+            v_i32_st_tnsr(oc, pool_pos, sp);
+            if (is_last) v_i32_st_tnsr(oc, out_pos, sp);
+            out_r += 64;
+        }
+        const int64 z0 = 0, zm1 = -1;
+        for (; out_r < K; out_r += 64) {
+            const int5 oc = {out_r, t, 0, 0, 0};
+            v_i32_st_tnsr(oc, pool_uk, z0);
+            v_i32_st_tnsr(oc, pool_pos, zm1);
+            if (is_last) v_i32_st_tnsr(oc, out_pos, zm1);
         }
     }
 }
-#undef EMIT_LAST_SCALAR
-#undef EMIT_LAST_POS
-#undef EMIT_POOL_SCALAR
 #undef EMIT_POOL_PAIR
 #undef GATHER2_MASKED
+#undef SELECTED_LANE_PAIR
+#undef SEL_STEP_PAIR
 #endif

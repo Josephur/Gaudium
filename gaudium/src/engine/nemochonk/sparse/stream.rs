@@ -41,8 +41,9 @@ pub struct DsaSramStreamPlan {
 
 impl DsaSramStreamPlan {
     /// Maximum query-row panel width that fits inside [`DSA_SRAM_ARENA_BYTES`] (`46 MiB`) for this
-    /// geometry, aligned to 128 rows (`256` when `idx_heads == 1`) so `idx_heads * panel_rows` is an
-    /// exact Gaudi 2 MME 256-row multiple (`384` for `H_idx = 4`, `256` for `H_idx = 8`).
+    /// geometry, aligned to `256` rows when `idx_heads` is odd and `128` rows when even so
+    /// `idx_heads * panel_rows` is an exact Gaudi 2 MME 256-row multiple (`384` for `H_idx = 4`,
+    /// `256` for `H_idx = 8`).
     // TODO(proof #1217): prove `max_panel_rows(geom) * bytes_per_row(geom) <= DSA_SRAM_ARENA_BYTES`
     // and `(geom.idx_heads * max_panel_rows(geom)) % 256 == 0` for all `geom.idx_heads in 1..=8`.
     pub const fn max_panel_rows(geom: DsaGeometry) -> u32 {
@@ -53,7 +54,7 @@ impl DsaSramStreamPlan {
         let per_row = (DSA_IDX_HEAD_DIM as u64 + 2 * (DSA_STREAM_TILE_K as u64) * 2) * h
             + (DSA_STREAM_TILE_K as u64 + 4 * (DSA_TOPK as u64) + 64 * (2 + 4 + 1 + 1)) * 4;
         let raw = (DSA_SRAM_ARENA_BYTES / per_row) as u32;
-        let step = if h == 1 { 256 } else { 128 };
+        let step = if h & 1 == 1 { 256 } else { 128 };
         let aligned = (raw / step) * step;
         if aligned < DSA_STREAM_MAX_PANEL_ROWS {
             DSA_STREAM_MAX_PANEL_ROWS
@@ -355,7 +356,7 @@ pub fn lower_idx_stream_pack(
             (out_pos, &[topk, rows]),
         ],
         vec![topk, k_base, flags],
-        rows_space(rows.min(CORES)),
+        rows_space(rows),
     )
 }
 

@@ -405,10 +405,10 @@ fn sram_stream_arena_fits_46m_and_passes_dag_reuse_for_8k_128k_1m() {
     let kv_k = t.take(256, 1024, 1).unwrap();
     let kv_v = t.take(256, 1024, 1).unwrap();
     let kv_s = t.take(4, 1024, 4).unwrap();
-    let q_hbm = t.take(128 * 8, 256, 1).unwrap();
-    let w_eff = t.take(64, 256, 4).unwrap();
+    let q_hbm = t.take(128 * 8, 384, 1).unwrap();
+    let w_eff = t.take(64, 384, 4).unwrap();
     let cursor = t.take(1, 1, 4).unwrap();
-    let out_pos = t.take(2048, 256, 4).unwrap();
+    let out_pos = t.take(2048, 384, 4).unwrap();
     let cache = DsaLayerCache {
         max_len: DSA_MAX_CONTEXT,
         k_cache: kv_k,
@@ -527,6 +527,18 @@ fn sram_stream_arena_fits_46m_and_passes_dag_reuse_for_8k_128k_1m() {
     let g_h4 = DsaGeometry { idx_heads: 4, ..g_h8 };
     assert!(DsaSramStreamPlan::bind(sram_arena_span, g_h4, 384).is_ok());
     assert!(DsaSramStreamPlan::bind(sram_arena_span, g_h4, 385).is_err());
+    // #1292: verify max_panel_rows MME 256-row product alignment and 46 MiB fit for all H_idx=1..=8.
+    let expected = [512u32, 512, 256, 384, 256, 256, 256, 256];
+    for (idx, &want) in expected.iter().enumerate() {
+        let h = (idx + 1) as u32;
+        let g = DsaGeometry { idx_heads: h, ..g_h8 };
+        let mp = DsaSramStreamPlan::max_panel_rows(g);
+        assert_eq!(mp, want, "max_panel_rows mismatch for H_idx={h}");
+        assert_eq!((h * mp) % 256, 0, "H_idx={h} * panel={mp} not 256-aligned");
+        assert_eq!(mp % 128, 0, "H_idx={h} panel={mp} not 128-aligned");
+        let plan = DsaSramStreamPlan::bind(sram_arena_span, g, mp).unwrap();
+        assert!(plan.used_bytes <= DSA_SRAM_ARENA_BYTES);
+    }
 }
 
 #[test]
@@ -684,7 +696,7 @@ fn all_19_dsa_kernels_cover_exact_walked_grid_for_widths_1_to_1024() {
                 let s = lower_idx_stream_sel(2048, rows, plan.s_slices, 0, 0, 3, plan.tile_uk, plan.pass_bm, plan.pass_cnt, plan.pool_uk, cur, plan.buf_uk, plan.buf_pos, plan.meta, plan.merge_bm).unwrap();
                 record(&s, &mut seen_files); assert_step_grid(s, rows.min(CORES), 1);
                 let s = lower_idx_stream_pack(2048, rows, 0, 3, plan.tile_uk, plan.buf_uk, plan.buf_pos, plan.merge_bm, plan.meta, plan.pool_uk, plan.pool_pos, opos.subspan(0, 2048 * r * 4).unwrap()).unwrap();
-                record(&s, &mut seen_files); assert_step_grid(s, rows.min(CORES), 1);
+                record(&s, &mut seen_files); assert_step_grid(s, rows, 1);
             }
         }
     }
