@@ -216,17 +216,16 @@ impl Peer {
                 }
                 _ => SLICE_MS,
             };
-            if poll_socket_or_pidfd(socket_fd, pidfd, wait_ms)
-                && crate::signals::wait_readable(socket_fd, 0)
-            {
+            if poll_socket_or_pidfd(socket_fd, pidfd, wait_ms) {
                 return Ok(true);
             }
         }
     }
 }
 
-/// Polls `socket_fd` (and `pidfd` when available) for `timeout_ms`, returning `true` when either
-/// descriptor reported an event.
+/// Polls `socket_fd` (and `pidfd` when available) for `timeout_ms`, returning `true` when
+/// `socket_fd` itself reported an event (`fds[0].revents != 0`, including `POLLIN`, `POLLHUP`,
+/// `POLLERR`, or `POLLNVAL`).
 fn poll_socket_or_pidfd(socket_fd: i32, pidfd: Option<i32>, timeout_ms: i32) -> bool {
     const POLLIN: i16 = 1;
     #[repr(C)]
@@ -244,7 +243,7 @@ fn poll_socket_or_pidfd(socket_fd: i32, pidfd: Option<i32>, timeout_ms: i32) -> 
     ];
     let nfds = if pidfd.is_some() { 2 } else { 1 };
     // SAFETY: `fds` has at least `nfds` initialized `PollFd` entries for the duration of `poll`.
-    unsafe { poll(fds.as_mut_ptr(), nfds, timeout_ms) > 0 }
+    unsafe { poll(fds.as_mut_ptr(), nfds, timeout_ms) > 0 && fds[0].revents != 0 }
 }
 
 /// Owned `UnixStream` reader that optionally watches a live worker [`Peer`] so every blocking read
