@@ -22,6 +22,12 @@ pub struct ClusterMember {
     pub live_tag: String,
 }
 
+impl ClusterMember {
+    pub(crate) fn reader(&self, limit: Option<Duration>) -> crate::engine::direct_left::PeerStream<'_> {
+        self.handle.reader(&self.sock, limit)
+    }
+}
+
 /// Summary of one coordinated pipeline step across all `N` cards.
 #[derive(Clone, Debug)]
 pub struct ClusterStepResult {
@@ -88,8 +94,8 @@ impl CardCluster {
         // its startup handshake cleanly before `close_all()` drains and shuts down sockets).
         if first_err.is_none() {
             for (spec, sock, handle) in launched.drain(..) {
-                let mut sock = sock;
-                match read_reply(&mut sock) {
+                let mut input = handle.reader(&sock, Some(open_timeout));
+                match read_reply(&mut input) {
                     Ok(WorkerReply::Ready { rank, pci, hbm_used_bytes, prewarm_compiled_entries, live_tag }) => {
                         if rank != spec.rank || pci != spec.pci.canonical() {
                             first_err.get_or_insert_with(|| {
@@ -157,6 +163,18 @@ impl CardCluster {
         !self.failed && !self.closed.load(Ordering::Acquire)
     }
 
+    /// Fails immediately if any subprocess worker has already announced a fault/panic or exited.
+    // TODO(rusty-bends-overhaul): a worker that faulted or exited while idle never receives a new
+    // command; the cluster transitions to failed/closed before returning an error.
+    pub(crate) fn check_peers(&self) -> Result<(), String> {
+        for m in &self.members {
+            if let Err(e) = m.handle.check_peer() {
+                return Err(format!("card {} [{}] {e}", m.spec.rank, m.spec.pci));
+            }
+        }
+        Ok(())
+    }
+
     /// Aborts every inter-card shared ring so no sibling worker can stay blocked in `send`/`recv`.
     pub fn abort_rings(&self) {
         for r in &self.rings {
@@ -193,6 +211,9 @@ impl CardCluster {
         if !self.is_healthy() {
             return Err("multi-card CardCluster is closed or failed".into());
         }
+        if let Err(err) = self.check_peers() {
+            return self.fail_and_close(err);
+        }
         let n = self.members.len();
         // Dispatch RunStep to ALL N workers so stage 0..N-1 execute in lockstep pipeline.
         for idx in 0..n {
@@ -224,9 +245,11 @@ impl CardCluster {
             for m in &mut self.members {
                 let rank = m.spec.rank;
                 let pci = m.spec.pci.canonical();
-                let sock = &mut m.sock;
+                let peer = m.handle.peer();
+                let sock = &m.sock;
                 joins.push(scope.spawn(move || {
-                    let rep = read_reply(sock).map_err(|e| format!("card {rank} [{pci}] read StepDone: {e}"));
+                    let mut input = crate::engine::direct_left::PeerStream::new(sock, peer, None);
+                    let rep = read_reply(&mut input).map_err(|e| format!("card {rank} [{pci}] read StepDone: {e}"));
                     match &rep {
                         Ok(WorkerReply::StepDone { .. }) => {}
                         _ => {
@@ -313,6 +336,9 @@ impl CardCluster {
         if !self.is_healthy() {
             return Err("multi-card CardCluster is closed or failed".into());
         }
+        if let Err(err) = self.check_peers() {
+            return self.fail_and_close(err);
+        }
         let n = self.members.len();
         for idx in 0..n {
             let cmd = WorkerCmd::RunTile {
@@ -339,9 +365,11 @@ impl CardCluster {
             for m in &mut self.members {
                 let rank = m.spec.rank;
                 let pci = m.spec.pci.canonical();
-                let sock = &mut m.sock;
+                let peer = m.handle.peer();
+                let sock = &m.sock;
                 joins.push(scope.spawn(move || {
-                    let rep = read_reply(sock).map_err(|e| format!("card {rank} [{pci}] read TileDone: {e}"));
+                    let mut input = crate::engine::direct_left::PeerStream::new(sock, peer, None);
+                    let rep = read_reply(&mut input).map_err(|e| format!("card {rank} [{pci}] read TileDone: {e}"));
                     match &rep {
                         Ok(WorkerReply::TileDone { .. }) => {}
                         _ => {
@@ -438,6 +466,9 @@ impl CardCluster {
         if !self.is_healthy() {
             return Err("multi-card CardCluster is closed or failed".into());
         }
+        if let Err(err) = self.check_peers() {
+            return self.fail_and_close(err);
+        }
         let cmd = WorkerCmd::StageSoftEmbeddings {
             lane,
             positions: positions.to_vec(),
@@ -446,7 +477,8 @@ impl CardCluster {
         if let Err(e) = write_cmd(&mut self.members[0].sock, &cmd) {
             return self.fail_and_close(format!("card 0 send StageSoftEmbeddings: {e}"));
         }
-        match read_reply(&mut self.members[0].sock) {
+        let mut input = self.members[0].reader(None);
+        match read_reply(&mut input) {
             Ok(WorkerReply::Ack) => Ok(()),
             Ok(WorkerReply::Error(msg)) => {
                 self.fail_and_close(format!("card 0 StageSoftEmbeddings failed: {msg}"))
@@ -483,6 +515,9 @@ impl CardCluster {
         if !self.is_healthy() {
             return Err("multi-card CardCluster is closed or failed".into());
         }
+        if let Err(err) = self.check_peers() {
+            return self.fail_and_close(err);
+        }
         let t0 = Instant::now();
         let w = self.members.len();
         if w == 1 || images.len() == 1 {
@@ -490,7 +525,8 @@ impl CardCluster {
             if let Err(e) = write_cmd(&mut self.members[0].sock, &cmd) {
                 return self.fail_and_close(format!("card 0 send EncodeImages: {e}"));
             }
-            return match read_reply(&mut self.members[0].sock) {
+            let mut input = self.members[0].reader(None);
+            return match read_reply(&mut input) {
                 Ok(WorkerReply::ImagesEncoded { embeddings_bf16, compute_us }) => {
                     Ok((embeddings_bf16, compute_us))
                 }
@@ -524,7 +560,8 @@ impl CardCluster {
             if buckets[rank].is_empty() {
                 continue;
             }
-            match read_reply(&mut self.members[rank].sock) {
+            let mut input = self.members[rank].reader(None);
+            match read_reply(&mut input) {
                 Ok(WorkerReply::ImagesEncoded { embeddings_bf16, .. }) => {
                     if embeddings_bf16.len() != buckets[rank].len() {
                         return self.fail_and_close(format!(
@@ -561,6 +598,9 @@ impl CardCluster {
         if !self.is_healthy() {
             return Err("multi-card CardCluster is closed or failed".into());
         }
+        if let Err(err) = self.check_peers() {
+            return self.fail_and_close(err);
+        }
         let n = self.members.len();
         for idx in 0..n {
             if let Err(e) = write_cmd(&mut self.members[idx].sock, &cmd) {
@@ -568,7 +608,8 @@ impl CardCluster {
             }
         }
         for idx in 0..n {
-            match read_reply(&mut self.members[idx].sock) {
+            let mut input = self.members[idx].reader(None);
+            match read_reply(&mut input) {
                 Ok(WorkerReply::Ack) => {}
                 Ok(WorkerReply::Error(msg)) => {
                     return self.fail_and_close(format!("card {idx} {cmd:?} failed: {msg}"));
@@ -584,7 +625,7 @@ impl CardCluster {
         Ok(())
     }
 
-    fn fail_and_close<T>(&mut self, err: String) -> Result<T, String> {
+    pub(crate) fn fail_and_close<T>(&mut self, err: String) -> Result<T, String> {
         self.failed = true;
         let close_res = self.close_all();
         Err(match close_res {
@@ -610,7 +651,8 @@ impl CardCluster {
         // 3. Read Closed confirmation (best-effort; broken socket still waits for exit).
         for m in &mut self.members {
             let _ = m.sock.set_read_timeout(Some(Duration::from_secs(10)));
-            let _ = read_reply(&mut m.sock);
+            let mut input = m.reader(Some(Duration::from_secs(10)));
+            let _ = read_reply(&mut input);
         }
         // 4. Wait for EVERY worker handle to finish draining and exit cleanly.
         let mut errs = Vec::new();

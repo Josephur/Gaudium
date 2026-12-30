@@ -29,6 +29,8 @@ fn main() {
         eprintln!("Rapid stopped: cannot collect child exits: {error}");
         std::process::exit(1);
     }
+    // Ahead of the first thread, so every worker and guard thread inherits it.
+    gaudium::host_clock::ask();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Err(error) = gaudium::panic_guard::install() {
         eprintln!("Rapid stopped: {error}");

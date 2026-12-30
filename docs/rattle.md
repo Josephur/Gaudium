@@ -1,6 +1,6 @@
 # OpenRattle Host Builds, Link Modes, and Proof Boundaries
 
-Gaudium builds and runs by default with ordinary Cargo and Rust. Optional host components written in OpenRattle (`gaudium/rattle/rt`) are enabled via `tools/rattle/cargo` and proved separately via `tools/rattle/prove`.
+Gaudium releases build by default with the native OpenRattle toolchain (`packaging/engine.py`, `tools/rattle/native`); developer builds and `--builder cargo` releases continue to use ordinary Cargo and Rust. Optional host components written in OpenRattle (`gaudium/rattle/rt`) are enabled in Cargo builds via `tools/rattle/cargo` and proved separately via `tools/rattle/prove`.
 
 This document specifies:
 
@@ -47,7 +47,7 @@ The stamp override takes exactly one value. Without it a candidate compiler's pr
 
 ## 2. Cargo and Native OpenRattle Builds
 
-- **Ordinary Cargo build (default)** uses the Rust build's CPU baseline and runtime dispatch, with no OpenRattle installation required. Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/`.
+- **Cargo build** is the one for development and tests, and the way back from the release. It uses the Rust build's CPU baseline and runtime dispatch, with no OpenRattle installation required. Run `cargo check --locked`, `cargo test --locked`, or `cargo build --release --locked` inside `gaudium/`.
 - **Mixed-host OpenRattle build:** Run `tools/rattle/cargo` with `RATTLE_HOME` set:
 
   ```bash
@@ -56,7 +56,7 @@ The stamp override takes exactly one value. Without it a candidate compiler's pr
   ```
 
   Cargo still compiles the Rust host and keeps its runtime dispatch. The resulting binary also contains OpenRattle-generated code. The reference body used for an `asm fn` can still contain instructions emitted by the pinned OpenRattle compiler.
-- **Native OpenRattle build** uses `tools/rattle/native` and compiles the host program with OpenRattle. See the [native build and runtime prerequisites](reference.md#native-openrattle-prerequisites).
+- **Native OpenRattle build** uses `tools/rattle/native` and compiles the host program with OpenRattle. **The release is this build**, and its link is unproved ([releasing](releasing.md)). See the [native build and runtime prerequisites](reference.md#native-openrattle-prerequisites).
 
 ### Native host check
 

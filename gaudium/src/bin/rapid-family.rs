@@ -27,6 +27,7 @@ fn main() {
         eprintln!("Rapid stopped: cannot collect child exits: {error}");
         std::process::exit(2);
     }
+    gaudium::host_clock::ask();
     gaudium::signals::install();
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Err(error) = gaudium::panic_guard::install() {

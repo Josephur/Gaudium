@@ -379,6 +379,7 @@ fn spawn(
     }
     let child = cmd.spawn().map_err(|e| e.to_string())?;
     let child = direct_left::started(child, std::os::fd::AsFd::as_fd(link.socket()));
+    link.watch_peer(&child);
     // Drop the parent's copies of the child descriptors before waiting.
     drop(cmd);
     let mut worker = Worker {
@@ -536,6 +537,14 @@ impl GenEngine for Worker {
         if !self.is_embedding() {
             return Err("model does not support embeddings".into());
         }
+        if self.state == State::Idle {
+            if let Err(e) = self.link.check_peer() {
+                self.state = State::Busy;
+                let msg = format!("Direct worker link: {e}");
+                self.repeats.ended(&msg);
+                return Err(msg);
+            }
+        }
         crate::engine::embed::check_inputs(inputs, opts, self.spec.vocab, self.spec.hidden, self.max_ctx())?;
         if inputs.is_empty() {
             return Ok(EmbedReport::default());
@@ -582,6 +591,17 @@ impl GenEngine for Worker {
         cancel: Option<&AtomicBool>,
         on_token: &mut dyn FnMut(i32),
     ) -> Result<GenReport, String> {
+        if self.state == State::Idle {
+            if let Err(e) = self.link.check_peer() {
+                self.state = State::Busy;
+                let msg = format!("Direct worker link: {e}");
+                self.repeats.ended(&msg);
+                if let Some(t) = &params.insight {
+                    t.no_readout("Direct worker failed");
+                }
+                return Err(msg);
+            }
+        }
         let done = self.ds.generate(
             &mut self.state,
             &mut self.link,

@@ -125,17 +125,29 @@ pub(super) fn sample_from(
         requests[r].pick(&raw[start..start + vocab * 2])
     };
     // This thread draws as well: a draw is over before a thread has started on an idle core.
-    // TODO(rusty-bends-overhaul): a draw that panics, on any thread, is an error of this call alone.
-    #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
+    // TODO(rusty-bends-overhaul): a draw that panics or parks behind a fault signal, on any thread,
+    // is an error of this call alone.
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let drawn: Vec<_> = std::thread::scope(|scope| {
         let others: Vec<_> = (1..requests.len()).map(|r| scope.spawn(move || pick(r))).collect();
         let own = (!requests.is_empty()).then(|| catch_unwind(AssertUnwindSafe(|| pick(0))).map_err(|_| ()));
         // (all are joined before the first error is looked at: one left panicked would end the scope)
         own.into_iter().chain(others.into_iter().map(|h| h.join().map_err(|_| ()))).collect()
     });
-    #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let drawn: Vec<_> = if requests.len() <= 1 {
-        requests.first().map(|_| Ok(pick(0))).into_iter().collect()
+        #[cfg(feature = "openrattle-native")]
+        {
+            requests.first().map(|_| Ok(pick(0))).into_iter().collect()
+        }
+        #[cfg(not(feature = "openrattle-native"))]
+        {
+            requests
+                .first()
+                .map(|_| catch_unwind(AssertUnwindSafe(|| pick(0))).map_err(|_| ()))
+                .into_iter()
+                .collect()
+        }
     } else {
         use std::cell::UnsafeCell;
         struct Slot<T>(UnsafeCell<Option<T>>);
@@ -143,16 +155,29 @@ pub(super) fn sample_from(
         unsafe impl<T: Send> Sync for Slot<T> {}
         let results: Vec<_> = (0..requests.len()).map(|_| Slot(UnsafeCell::new(None))).collect();
         let tracker = crate::panic_guard::ParkTracker::new();
+        // TODO(rusty-bends-overhaul): `WaitAllGuard` waits for every spawned sampling thread to
+        // exit or park before `results` or `pick` leave scope, even on unwind.
+        struct WaitAllGuard<'a>(&'a crate::panic_guard::ParkTracker);
+        impl Drop for WaitAllGuard<'_> {
+            fn drop(&mut self) {
+                self.0.wait_all();
+            }
+        }
+        // Declared after `results` so `wait_all` always runs before `results` or `pick` drop.
+        let _wait_guard = WaitAllGuard(&tracker);
         let mut spawn_ok = true;
         for r in 1..requests.len() {
             let pick_ref = &pick;
             let slot_ref = &results[r];
-            // SAFETY: `tracker.wait_all()` completes before `pick_ref` or `results` leave scope,
+            // SAFETY: `wait_all` completes before `pick_ref` or `results` leave scope,
             // and slot `r` is written exclusively by this thread.
             if unsafe {
                 tracker.spawn(move || {
                     let slot = slot_ref;
-                    let val = pick_ref(r);
+                    #[cfg(feature = "openrattle-native")]
+                    let val = Ok(pick_ref(r));
+                    #[cfg(not(feature = "openrattle-native"))]
+                    let val = catch_unwind(AssertUnwindSafe(|| pick_ref(r))).map_err(|_| ());
                     // SAFETY: exclusive write to slot `r`.
                     *slot.0.get() = Some(val);
                 })
@@ -162,14 +187,19 @@ pub(super) fn sample_from(
                 spawn_ok = false;
             }
         }
+        #[cfg(feature = "openrattle-native")]
+        let own = Ok(pick(0));
+        #[cfg(not(feature = "openrattle-native"))]
+        let own = catch_unwind(AssertUnwindSafe(|| pick(0))).map_err(|_| ());
         // SAFETY: slot 0 is written exclusively by this thread.
-        unsafe { *results[0].0.get() = Some(pick(0)) };
+        unsafe { *results[0].0.get() = Some(own) };
         let any_parked = tracker.wait_all();
+        drop(_wait_guard);
         results
             .into_iter()
             .map(|s| {
                 if spawn_ok && !any_parked {
-                    s.0.into_inner().ok_or(())
+                    s.0.into_inner().unwrap_or(Err(()))
                 } else {
                     Err(())
                 }
@@ -367,5 +397,68 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    /// `#1131` Part 1: in the plain Cargo build, a fault signal parking a `direct_sampling` helper
+    /// thread ends `sample` promptly so the card owner drains and closes its mock card cleanly.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn parked_sampling_worker_lets_owner_drain_mock_card_in_plain_cargo() {
+        const CHILD: &str = "SAMPLE_PARK_CHILD";
+        const DIR: &str = "SAMPLE_PARK_DIR";
+        if let Ok(dir) = std::env::var(DIR) {
+            if std::env::var_os(CHILD).is_some() {
+                let dir = std::path::PathBuf::from(dir);
+                crate::signals::install();
+                crate::panic_guard::install().unwrap();
+                crate::panic_guard::set_limit(std::time::Duration::from_secs(10));
+                crate::panic_guard::only_the_guard_may_stop();
+                let opened = crate::panic_guard::opening().unwrap();
+                let card = std::fs::File::open(dir.join("accel/accel0")).unwrap();
+                struct ParkRow(usize, bool);
+                impl Row for ParkRow {
+                    fn lane(&self) -> usize {
+                        self.0
+                    }
+                    fn pick(&self, _: &[u8]) -> Result<(usize, u32), String> {
+                        if self.1 {
+                            gaudium_base::trial_panic(0);
+                        }
+                        Ok((self.0, 0))
+                    }
+                }
+                let rows = [ParkRow(0, false), ParkRow(1, true), ParkRow(2, false)];
+                let res = sample(&[0u8; 6], 1, 1, &rows);
+                assert!(res.is_err(), "sample must fail when a worker parks: {res:?}");
+                drop(card);
+                opened.closed(true);
+                std::fs::write(dir.join("drained"), "ok").unwrap();
+                std::process::exit(0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("gaudium-sample-park-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("accel")).unwrap();
+        std::fs::write(dir.join("accel/accel0"), "").unwrap();
+        let name = concat!(module_path!(), "::parked_sampling_worker_lets_owner_drain_mock_card_in_plain_cargo")
+            .strip_prefix("gaudium::")
+            .unwrap();
+        let start = std::time::Instant::now();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .env(DIR, &dir)
+            .output()
+            .unwrap();
+        let drained = dir.join("drained").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            out.status.code(),
+            Some(crate::panic_guard::EXIT_CODE),
+            "drained={drained} took={:?}\nstderr={}",
+            start.elapsed(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(drained && start.elapsed() < std::time::Duration::from_secs(10));
     }
 }

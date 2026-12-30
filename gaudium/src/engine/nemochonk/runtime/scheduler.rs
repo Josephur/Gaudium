@@ -39,7 +39,7 @@ use crate::engine::nemochonk::cards::decode_stage_join::packed::{PACKED_MAX_LANE
 use crate::engine::nemochonk::cards::prefill_cache::TileOptions;
 use crate::engine::nemochonk::cards::transport::HopTiming;
 use crate::engine::nemochonk::cards::worker::{
-    pump_card, CardCluster, DraftRequest, DraftSampleSpec, LaneNote, Outcome, Scores, WorkerCmd, WorkerReply,
+    pump_card_peer, CardCluster, DraftRequest, DraftSampleSpec, LaneNote, Outcome, Scores, WorkerCmd, WorkerReply,
 };
 use crate::engine::nemochonk::vision::pixtral_image_positions;
 use crate::engine::shared::prefix_cache::{pixel_digest, PrefixStats};
@@ -1520,6 +1520,9 @@ pub(crate) fn serve_lane_feed_with_vision(
     if !cluster.is_healthy() {
         return Err("NemoChonk scheduler: CardCluster is not healthy".into());
     }
+    if let Err(err) = cluster.check_peers() {
+        return cluster.fail_and_close(err);
+    }
     if cfg.max_lanes == 0 || cfg.tile_rows == 0 || cfg.max_ctx == 0 {
         return Err("NemoChonk scheduler: invalid zero max_lanes/tile_rows/max_ctx".into());
     }
@@ -1579,6 +1582,7 @@ pub(crate) fn serve_lane_feed_with_vision(
         let mut pump_handles = Vec::with_capacity(n_stages);
         for (rank, (m, rx)) in cluster.members.iter_mut().zip(stage_rxs).enumerate() {
             let sock = &m.sock;
+            let peer = m.handle.peer();
             let pci = m.spec.pci.canonical();
             let done_tx = done_tx.clone();
             pump_handles.push(scope.spawn(move || {
@@ -1654,8 +1658,9 @@ pub(crate) fn serve_lane_feed_with_vision(
                         }
                     }
                 };
-                pump_card(
+                pump_card_peer(
                     sock,
+                    peer,
                     (live, rank),
                     rx,
                     to_cmd,

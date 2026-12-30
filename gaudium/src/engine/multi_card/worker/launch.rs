@@ -3,6 +3,7 @@ use super::super::transport::{CardRank, ShmRingMapping};
 use super::wire_cmd::{read_reply, write_cmd};
 use super::{WorkerCmd, WorkerOpenSpec, WorkerReply, CARD_WORKER_FLAG};
 use crate::engine::direct_close::{keep_closed, Teardown};
+use crate::engine::direct_left::{Peer, PeerStream};
 use crate::live_report::LiveReporter;
 use std::collections::{BTreeMap, VecDeque};
 use std::os::unix::net::UnixStream;
@@ -10,7 +11,7 @@ use std::path::Path;
 use gaudium_base::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
 // Coordinator owning N workers (subprocesses on live cards, or threads in tests).
@@ -25,6 +26,24 @@ pub enum WorkerHandle {
 }
 
 impl WorkerHandle {
+    pub(crate) fn peer(&self) -> Option<Peer> {
+        match self {
+            Self::Process(worker) => Some(worker.peer()),
+            Self::Thread(_) => None,
+        }
+    }
+
+    pub(crate) fn check_peer(&self) -> std::io::Result<()> {
+        match self {
+            Self::Process(worker) => worker.peer().check(),
+            Self::Thread(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn reader<'a>(&self, sock: &'a UnixStream, limit: Option<Duration>) -> PeerStream<'a> {
+        PeerStream::new(sock, self.peer(), limit)
+    }
+
     pub(super) fn wait_clean(&mut self, sock: &UnixStream, teardown: &Teardown) -> Result<(), String> {
         let _ = sock.shutdown(std::net::Shutdown::Both);
         match self {
@@ -103,6 +122,20 @@ pub fn pump_card<I: Send>(
     answer: impl Fn(WorkerReply, I) -> bool,
     fail: impl Fn(String),
 ) {
+    pump_card_peer(sock, None, (live, rank), rx, to_cmd, answer, fail);
+}
+
+/// Same as [`pump_card`], additionally watching a subprocess worker [`Peer`] so reads fail
+/// immediately if the worker stops behind a fault signal or exits without closing the socket.
+pub(crate) fn pump_card_peer<I: Send>(
+    sock: &UnixStream,
+    peer: Option<Peer>,
+    (live, rank): (&LiveReporter, usize),
+    rx: std::sync::mpsc::Receiver<I>,
+    to_cmd: impl Fn(&I) -> WorkerCmd + Send,
+    answer: impl Fn(WorkerReply, I) -> bool,
+    fail: impl Fn(String),
+) {
     let (sent_tx, sent_rx) = std::sync::mpsc::channel::<(Option<u64>, I)>();
     let stop = AtomicBool::new(false);
     let write_err = std::sync::Mutex::new(None::<String>);
@@ -134,7 +167,7 @@ pub fn pump_card<I: Send>(
             }
         });
         let mut open: VecDeque<(Option<u64>, I)> = VecDeque::new();
-        let mut input = sock;
+        let mut input = PeerStream::new(sock, peer, None);
         let mut failed = |e: String| {
             reported = true;
             stop.store(true, Ordering::Release);

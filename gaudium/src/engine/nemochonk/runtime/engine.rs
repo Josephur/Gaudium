@@ -1841,8 +1841,13 @@ impl GenEngine for NemoChonkEngine {
                         }
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        #[cfg(feature = "openrattle-native")]
                         if worker.is_finished() {
+                            for (tok, ack) in tok_rx.try_iter() {
+                                on_token(tok);
+                                if let Some(ack) = ack {
+                                    let _ = ack.send(());
+                                }
+                            }
                             break;
                         }
                     }

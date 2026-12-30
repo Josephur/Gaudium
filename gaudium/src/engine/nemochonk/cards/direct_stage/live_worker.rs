@@ -705,11 +705,13 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let load_t0 = Instant::now();
     let ready_replies: Vec<Result<WorkerReply, String>> = crate::threads::scope(|sc| {
         let mut joins = Vec::with_capacity(launched.len());
-        for (wspec, sock, _) in &mut launched {
+        for (wspec, sock, handle) in &mut launched {
             let rank = wspec.rank;
             let pci = wspec.pci.canonical();
+            let peer = handle.peer();
             joins.push(sc.spawn(move || {
-                crate::engine::nemochonk::cards::worker::read_reply(sock)
+                let mut input = crate::engine::direct_left::PeerStream::new(sock, peer, Some(open_timeout));
+                crate::engine::nemochonk::cards::worker::read_reply(&mut input)
                     .map_err(|e| format!("card {rank} [{pci}] read Ready: {e}"))
             }));
         }

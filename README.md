@@ -121,7 +121,9 @@ compiled kernel: install the Intel Gaudi driver and SDK from Intel, then build t
 `make -C kernels` in the unpacked archive. `INSTALL.md` in the archive has the steps, and
 `gaudium --version` prints the version. The same files also come as `.deb`, `.rpm` and Arch
 packages with a systemd unit (not enabled); after installing one, `sudo gaudium-build-kernels`
-builds the kernels. **Most machines cannot run a model with these packages yet**
+builds the kernels. The release is built with OpenRattle for x86-64-v3 processors, and the link of
+its executable is unproved. The files with `cargo` in their names are the same version built with
+Cargo, for any x86-64 processor. **Most machines cannot run a model with these packages yet**
 ([#1132](https://github.com/Josephur/Gaudium/issues/1132)): [Upgrading](docs/upgrading.md#what-a-machine-needs)
 lists what is missing. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
 
@@ -158,7 +160,9 @@ cd ../ui && node --test test/
 The verified core and the Rust tests build and run without a Gaudi card; only running a
 model needs one.
 
-For `tools/rattle/native`, see the [native OpenRattle build and host prerequisites](docs/reference.md#native-openrattle-prerequisites).
+This is the build for development. A release is built with OpenRattle by `packaging/engine.py build`, and
+`--builder cargo` gives the build above ([`docs/releasing.md`](docs/releasing.md)). For the compiler and the
+processor it needs, see the [native OpenRattle build and host prerequisites](docs/reference.md#native-openrattle-prerequisites).
 
 ## Running
 

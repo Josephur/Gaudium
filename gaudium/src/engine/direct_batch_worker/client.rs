@@ -222,7 +222,7 @@ where
     mem_report.log_plan();
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let link = Link::new(parent).map_err(|e| e.to_string())?;
+    let mut link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = super::super::multi_card::seat::program(cfg)?;
     let mut copy = match profile.environment {
         Environment::Inherited => None,
@@ -252,7 +252,8 @@ where
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn {} worker: {e}", profile.long_name))?;
-    let child = super::super::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = super::super::direct_left::started(child, std::os::fd::AsFd::as_fd(&**link.read.get_ref()));
+    link.watch_peer(&child);
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let mut proxy = Proxy {
@@ -481,6 +482,11 @@ impl GenEngine for Proxy {
         if self.audio.is_none() || self.broken {
             return Err(format!("{} holds no audio input", self.profile.long_name));
         }
+        if let Err(e) = self.link.check_peer() {
+            let msg = format!("{} worker link: {e}", self.profile.long_name);
+            self.ended(&msg);
+            return Err(msg);
+        }
         let read = (|| -> io::Result<Vec<u8>> {
             self.link.tag(CLIP_ROWS)?;
             self.link.flush()?;
@@ -526,6 +532,12 @@ impl GenEngine for Proxy {
         self.images.report = None;
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
+        }
+        if let Err(e) = self.link.check_peer() {
+            let msg = format!("{} worker link: {e}", self.profile.long_name);
+            self.ended(&msg);
+            unread(p);
+            return Err(msg);
         }
         if let Some(what) = untransmitted(p, self.tapped, self.drafter.is_some(), self.steer.is_some()) {
             return Err(format!("{} does not support {what}", self.profile.long_name));
@@ -785,6 +797,11 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
+        if let Err(e) = self.link.check_peer() {
+            let msg = format!("{} worker link: {e}", self.profile.long_name);
+            self.ended(&msg);
+            return Err(msg);
+        }
         let short = self.profile.short_name;
         let b = self.lanes;
         let mut active: Vec<Option<LaneJob>> = (0..b).map(|_| None).collect();
@@ -975,6 +992,7 @@ impl GenEngine for Proxy {
                     }
                 }
                 let send_res = (|| -> io::Result<()> {
+                    self.link.check_peer()?;
                     for &(idx, resolved) in &admit_steers {
                         match resolved.start {
                             super::super::direct_steer::SteerStart::Fixed(dose) => {

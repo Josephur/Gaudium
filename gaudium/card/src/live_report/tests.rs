@@ -1283,7 +1283,7 @@ fn a_detached_writer_removes_the_hbm_sidecar_before_releasing_the_owner() {
     ));
     let run = Arc::clone(&w);
     let rep = LiveReporter {
-        worker: Some(thread::spawn(move || run.run())),
+        worker: Some(gaudium_base::threads::spawn(move || run.run())),
         shared: Some(Arc::new(Shared {
             state, writer: Some(Arc::clone(&w)), sink: Mutex::new(None), model: Mutex::new(None), meter: Mutex::new(None),
         })),

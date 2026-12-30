@@ -47,7 +47,9 @@ ENGINE_CRATES = [
     ("gaudium_card", "card/src/lib.rs"),
     (ENGINE_LIB, "src/lib.rs"),
 ]
-# Each leaf is listed under the crate that declares its symbols. The link,
+PROCESSOR_CHECK = "src/cli/processor_x86_64.c"
+# Each leaf is listed under the crate that declares its symbols. The processor
+# check has none and runs before the executable's own code. The link,
 # source digest and manifest all derive their assembly from this table.
 ASSEMBLY = {
     BOTH[0]: (PROCESS_ASM, PANIC_PARK_ASM),
@@ -61,6 +63,9 @@ ASSEMBLY = {
         "src/vision/resize_x86_64.S",
         "src/vision/host_vit/microkernel_x86_64.S",
     ),
+    CLI: (PROCESSOR_CHECK,),
+    RAPID_STAGE: (PROCESSOR_CHECK,),
+    RAPID_FAMILY: (PROCESSOR_CHECK,),
 }
 TABLE_BYTES = 16 << 20
 MEDIA = [
@@ -344,7 +349,16 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
     name = crates[-1][0]
     imports, image = work / "imports.o", work / "host"
     rattle("imports", "--crate-name", name, "--output", imports, *objects)
-    run(cc, "-fPIE", "-pie", imports, *host_objects, "-lm", "-ldl", "-pthread", "-o", image)
+    link_objects = []
+    for item in host_objects:
+        if item.suffix == ".c":
+            compiled = work / f"{item.stem}.o"
+            # The guard runs before any OpenRattle code and must use baseline x86-64 only.
+            run(cc, "-std=c11", "-march=x86-64", "-fPIE", "-O2", "-c", item, "-o", compiled)
+            link_objects.append(compiled)
+        else:
+            link_objects.append(item)
+    run(cc, "-fPIE", "-pie", imports, *link_objects, "-lm", "-ldl", "-pthread", "-o", image)
     # The default 256 MiB table counts against the decoder's data limit
     # before it can allocate its first frame. Keep the sandbox unchanged.
     limits = ["--table-space", str(TABLE_BYTES)] if name in {DECODER_CHECK, *ENGINE_BINS} else []
