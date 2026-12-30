@@ -1538,7 +1538,7 @@ fn dflash_widths_at(
     } else if let Some(k) = pin {
         vec![k]
     } else {
-        p.draft_tokens.widths(&crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS)?
+        p.draft_tokens.widths(&[1, 3, 7])?
     };
     Ok((widths, budget.max_new() as usize))
 }
@@ -1569,6 +1569,13 @@ pub(super) mod tests {
     fn dflash_admission_keeps_the_drafter_for_every_row_the_parent_picks() {
         let mut p = GenParams::default();
         assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
+        for (named, widths) in [(DraftTokens::Fixed(2), &[3][..]), (DraftTokens::UpTo(4), &[1, 3, 7]), (DraftTokens::UpTo(2), &[1, 3]), (DraftTokens::Off, &[])] {
+            p.draft_tokens = named;
+            assert_eq!(dflash_widths(&[3], &p).unwrap().0, widths, "{named}");
+        }
+        p.draft_tokens = DraftTokens::Fixed(8);
+        assert!(dflash_widths(&[3], &p).is_err());
+        p.draft_tokens = DraftTokens::Auto;
         for k in [1, 3, 7] {
             p.spec_k = Some(k);
             assert_eq!(dflash_widths(&[3], &p).unwrap().0, [k]);
@@ -1684,6 +1691,7 @@ pub(super) mod tests {
             assert!(!w.flag().unwrap()); // no taps
             assert_eq!(w.recv().unwrap(), 0);
             assert_eq!(w.recv().unwrap(), u64::MAX);
+            assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
             assert!(!w.flag().unwrap()); // read by this card alone
             if capture {
                 assert_eq!(w.recv().unwrap(), 1);
@@ -1821,6 +1829,7 @@ pub(super) mod tests {
                     w.flag()?; // cache, rows, shortlist, sampler, previews, taps
                 }
                 assert_eq!((w.recv()?, w.recv()?), (0, u64::MAX));
+                assert_eq!(w.recv()?, 0); // draft tokens: auto
                 assert!(!w.flag()?); // read by this card alone
                 assert_eq!(w.recv()?, 0);
                 w.flag()?;
@@ -2184,6 +2193,7 @@ pub(super) mod tests {
             assert!(!w.flag()?);
             assert_eq!(w.recv()?, 0);
             assert_eq!(w.recv()?, if hot { 7 } else { 0 });
+            assert_eq!(w.recv()?, 0); // draft tokens: auto
             assert!(!w.flag()?); // read by this card alone
             if hot {
                 assert_eq!(w.recv()?, 0); // no capture stride
@@ -2493,6 +2503,7 @@ pub(super) mod tests {
             assert!(!w.flag().unwrap()); // insight = false
             assert_eq!(w.recv().unwrap(), 0); // base
             assert_eq!(w.recv().unwrap(), 3); // pin K=3
+            assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
             assert!(!w.flag().unwrap()); // read by this card alone
             assert_eq!(w.recv().unwrap(), 0); // images = 0
             assert!(!w.flag().unwrap()); // cancelled = false
@@ -2674,6 +2685,7 @@ pub(super) mod tests {
         assert!(!w.flag().unwrap()); // insight
         assert_eq!(w.recv().unwrap(), 0); // base
         assert_eq!(w.recv().unwrap(), k as u64); // the drafter keeps its K
+        assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
         assert!(!w.flag().unwrap()); // read by this card alone
         assert_eq!(w.recv().unwrap(), 0); // images
         assert!(!w.flag().unwrap()); // cancelled
@@ -2847,6 +2859,7 @@ pub(super) mod tests {
             let _ = w.flag().unwrap();
             let _ = w.recv().unwrap();
             let _ = w.recv().unwrap();
+            assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
             assert!(!w.flag().unwrap()); // read by this card alone
             let _ = w.recv().unwrap();
             let _ = w.flag().unwrap();
