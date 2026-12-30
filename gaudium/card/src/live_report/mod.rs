@@ -88,6 +88,9 @@
 //! a [`LaunchModel`]: the byte model of the launch that `step` reports, so the `profile` block
 //! still carries the HBM flow and the step split, timed by the token arrivals alone.
 
+/// The link an administrator installs for the live records of a machine with a card queue.
+pub const SITE: &str = "/etc/gaudium-live";
+
 /// Environment variable that asks for a Direct engine trace (excludes card counters).
 pub const DIRECT_ENGINE_TRACE_ENV: &str = "GAUDIUM_DIRECT_ENGINE_TRACE";
 

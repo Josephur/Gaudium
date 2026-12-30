@@ -31,11 +31,8 @@ pub(super) fn serve_open_in(
     run: impl FnOnce(Opening<'_>, Serve<'_>) -> Reply<()>,
 ) -> Reply<()> {
     let opened = (|| -> io::Result<Reply<(EngineConfig, PathBuf, u64)>> {
-        if version != profile.version {
-            return Err(bad(format!(
-                "bad {} Direct batch worker open frame",
-                profile.short_name
-            )));
+        if let Err(why) = check_wire_version(profile, version) {
+            return Ok(Err(why));
         }
         let model_dir = PathBuf::from(link.recv_text()?);
         let kernels_dir = PathBuf::from(link.recv_text()?);
@@ -297,6 +294,7 @@ pub(super) fn serve_session(
                         mask,
                         lists,
                         link: Some(link),
+                        logprobs: None,
                     },
                 )?;
                 let send = (|| -> io::Result<()> {
@@ -414,6 +412,7 @@ pub(super) fn serve_one(
                 mask: u64::from(host),
                 lists,
                 link: Some(link),
+                logprobs: None,
             },
         )?;
         // (a server of several lanes has shown them itself)

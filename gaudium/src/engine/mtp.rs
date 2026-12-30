@@ -233,7 +233,6 @@ fn add_draft_readout(
 }
 
 pub use crate::engine::shared::drafts::draft_vocab::draft_vocab_ids;
-pub(crate) use crate::engine::shared::drafts::draft_vocab::DV_TAIL;
 
 /// Draft-vocabulary indices `li` (`dims`) -> token ids, as the persistent tensor `name`.
 fn dv_map(gb: &mut GraphBuilder, li: TensorId, dims: &[u64], name: &str, nvd: u64) -> TensorId {

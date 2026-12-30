@@ -1641,7 +1641,7 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
     let reports = "on the Reports matrix image";
     // What is wrong, in the words of the one check that this load's open makes, and what to change.
     let [stock, stock_nic] = ["set SCAL_CFG_OVERRIDE_PATH to stock-sram.json", "direct benchmark requires stock engine image paths"];
-    let routed = |why| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {why}");
+    let routed = |why| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md). That image is not in the released packages, so a machine that has only a package cannot run this model: {why}");
     let [routed_none, routed_own, routed_other] = ["no private image directory", "No such file or directory (os error 2)", &format!("wrong image size for {}", short.display())].map(routed);
     // (what the start names: nothing, a folder that no option names, and another one than --direct-nic)
     let dense = [(stock, "stock-sram.json"), (stock_nic, &add_own), ("wrong worker length", &on_other)];

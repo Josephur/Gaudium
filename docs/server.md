@@ -101,7 +101,7 @@ logs its process id and state (`worker <pid> is still there`), never ends it, an
 With `--exit-on-card-fault` it also leaves only once that worker has.
 The log says `worker <pid> has left` once it has, however late.
 
-**Stopping the server.** Asked to stop (SIGTERM or SIGINT), the server ends only once its worker has
+**Stopping the server.** Asked to stop (SIGTERM, SIGINT, SIGHUP or SIGQUIT), the server ends only once its worker has
 closed the card and left, or after `--stop-limit` seconds (default 320). The log and `GET /health` say
 what it waits for. The limit counts from the signal and covers the whole wait, also for a request or a
 load that hangs. At its end the log names the worker process that is still there; the server leaves it
@@ -110,6 +110,8 @@ service manager kills what is left: some as soon as the server itself has ended 
 container whose first process is the server), others after a time of their own (systemd by default,
 `TimeoutStopSec`). A worker killed with work under way can reset the card, or leave it unusable until
 it is reset by hand.
+SIGHUP is what a program gets when its terminal goes, SIGQUIT is Ctrl-\\. A signal of these two that was ignored when the
+server started stays ignored, so `nohup gaudium ...` goes on without its terminal.
 
 Requests for a reply that wait for the card when the stop comes get the same 503 as new ones; embedding
 requests that wait still get their turn. Replies that run have
@@ -132,20 +134,24 @@ a worker that needs longer is then killed. If the log says that the worker still
 end, look at that process before you start the server again: until it has left, a new one cannot open the
 card.
 
-**After a fault signal** (SIGILL, SIGTRAP, SIGABRT: a processor instruction that is not there, `abort()`, a panic of
-Rattle code, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
+**After a fault signal** (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV: a processor instruction that is not there,
+`abort()`, a panic of Rattle code, a mapped file that became shorter, a division by zero or a wrong address in code below
+Rust, a full stack, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
 server stops as above, and requests under way are cut. This holds for every build for Linux on x86-64.
 
 | Code | Meaning | May it be started again by itself? |
 |---|---|---|
 | 70 | the stop went well and the card is closed; this start is counted | yes |
-| 71 | the stop did not go well, or starts are not counted, or there were too many | no: look at the log first |
+| 71 | the stop did not go well, another thread faulted during it, or starts are not counted, or there were too many | no: look at the log first |
 
 Starts behind a panic are counted together with the card faults, in the directory of `--exit-on-card-fault`: at most 2
 within 30 minutes. Without that option nothing counts them, and the code is 71. The packaged unit has
 `RestartPreventExitStatus=71`; other service managers need the same rule. In both cases the process ends only once no
 worker is left, however long that takes, and it never ends a worker. When it cannot ask a worker to close the card any
 more, it ends the connection, and the worker drains and closes the card by itself. Do not kill either of them.
+
+SIGSEGV, SIGBUS and SIGFPE can mean that the memory of the process is damaged. If the process caused one of them itself, a
+prompt that was on its way to `--prompt-store` is not kept.
 
 A worker that gets such a signal closes the card and ends with the same two codes; its server goes on. That card stays
 closed for the server until the server is started again, also behind code 70. From the signal on `GET /health` answers 503
@@ -295,9 +301,7 @@ no decoder library is needed. If the model is loaded, a request's media is
 decoded as soon as the request arrives, while the model writes other
 replies; one request decodes at a time. The decoder keeps up to 2 GiB of pinned
 host memory for the next video until the model closes. Otherwise the request decodes in
-its turn, after the model is loaded. Other models lend their Synapse device
-to the vendor's decoder library, under the lock used for inference and
-release. The server checks that the decoded inputs still have the admitted
+its turn, after the model is loaded. The server checks that the decoded inputs still have the admitted
 prompt IDs and tower dimensions. With `--parallel`, a request that decodes
 in its turn returns the turn before joining the model's lanes.
 
@@ -726,6 +730,29 @@ job, which is never interrupted. While it waits:
 back; `hold` beats every idle rule. An eager start (no `--lazy`) queues for the card once at start-up.
 A server that stops answering the queue (a crash, SIGKILL) loses its place: the kernel stops its
 waiter, and the queue reaps its lock once the device is free.
+
+#### A machine without a card queue
+
+A load is refused unless something hands it the card. On a machine where nothing does that, say so with
+`--own-card-lock` in front of the command:
+
+```bash
+gaudium --own-card-lock --serve --model <model_dir> --kernels <kernel_dir> --h6 auto
+```
+
+The program then takes a lock of its own on the machine's one card and keeps it until it ends, also while the model
+is parked. The system gives the lock back however the program ends, and a second program with the option is refused.
+First it asks the driver whether another program has the card open: then it refuses to start. A card that was just
+given back is waited for, up to 60 seconds. It also compares the driver library with the builds it knows and refuses
+another one with its SHA-256 ([what a machine needs](upgrading.md#what-a-machine-needs)).
+
+The option holds one card. With several cards in the machine, name the one to use in `GAUDIUM_CARD_CONTROL`. A model
+on several cards is refused (`--cards`, `GAUDIUM_CARDS`, `IG_PCI`). It is refused as well on a machine with a card queue:
+with `--card-queue`, where `/etc/gaudium-live` is installed, or where `GAUDI_CARD_OWNER`, `GAUDI_CARDLOCK_DIR`,
+`GAUDI_LIVE_DIR`, `GAUDIUM_LIVE_ROOT` or `GAUDIUM_QUEUE_CONFIG` is set.
+
+A container that has the same card may not see the lock of the host. There the question to the driver is the only guard,
+so do not start two programs at the same moment.
 
 ### 8.2 Card power, temperature and utilization (`--card-telemetry`)
 

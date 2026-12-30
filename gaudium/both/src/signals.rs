@@ -1,5 +1,5 @@
-//! Process-wide signal dispositions: SIGINT / SIGTERM for clean shutdown between synced
-//! launches, and SIGPIPE ignored.
+//! Process-wide signal dispositions: SIGINT, SIGTERM, SIGHUP and SIGQUIT for clean shutdown between
+//! synced launches, and SIGPIPE ignored.
 //!
 //! Loading SCAL directly or through SynapseAI can replace the process signal dispositions:
 //! the runtime's logger installs one crash handler for SIGINT, SIGTERM, SIGPIPE and most other
@@ -10,7 +10,11 @@
 //! closed browser tab could crash or hang the server. [`reassert`] puts the engine's dispositions
 //! back after each such step: SIGPIPE ignored again in every mode (a write to a closed socket then
 //! returns an error, which the server handles, as Rust programs expect), and, once [`install`]
-//! was called, the engine's stop-request handler for SIGINT / SIGTERM.
+//! was called, the engine's stop-request handler for SIGINT, SIGTERM, SIGHUP and SIGQUIT.
+//!
+//! SIGHUP (the terminal is gone) and SIGQUIT (Ctrl-\\) end a process at once by default, with work on
+//! the card still under way. Whoever starts a program with one of them ignored, as `nohup` and shells
+//! do for a program in the background, wants it to go on: such a signal stays ignored.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -102,7 +106,7 @@ pub fn stops_from_outside() -> usize {
     FROM_OUTSIDE.load(Ordering::Relaxed)
 }
 
-/// The SIGINT / SIGTERM signals this process got.
+/// The stop signals this process got.
 pub fn stops_asked() -> usize {
     #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
     return SIGNAL_STATE.stops.load(Ordering::Relaxed);
@@ -110,7 +114,9 @@ pub fn stops_asked() -> usize {
     STOPS.load(Ordering::Relaxed)
 }
 
+const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
 const SIGPIPE: i32 = 13;
 const SIGTERM: i32 = 15;
 /// `SIG_IGN` as `signal` takes it.
@@ -138,16 +144,46 @@ pub fn claim_child_exits() -> std::io::Result<()> {
     Ok(())
 }
 
+/// The signals of [`left_alone`].
+const UNLESS_IGNORED: [i32; 2] = [SIGHUP, SIGQUIT];
+
+/// Which of [`UNLESS_IGNORED`] were ignored when this process began. Asked for the first time ahead of the runtime's
+/// logger, which takes both of them.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+pub(crate) fn left_alone() -> [bool; 2] {
+    static AT_THE_START: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+    *AT_THE_START.get_or_init(|| UNLESS_IGNORED.map(|signal| {
+        let mut action = Action { handler: 0, mask: [0; 16], flags: 0, restorer: 0 };
+        // SAFETY: only reads the action, into room for a whole one.
+        unsafe { sigaction(signal, std::ptr::null(), &mut action) == 0 && action.handler == SIG_IGN }
+    }))
+}
+
+/// Puts back what whoever started this process ignored. The others of [`UNLESS_IGNORED`], for a handler.
+// TODO(rusty-bends-overhaul): a SIGHUP or SIGQUIT that was ignored at the start never asks for a stop.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(unsafe_code)]
+fn ignore_again() -> impl Iterator<Item = i32> {
+    UNLESS_IGNORED.into_iter().zip(left_alone()).filter_map(|(sig, ignored)| {
+        if ignored {
+            // SAFETY: `SIG_IGN` installs no code; it only changes the disposition.
+            unsafe { signal(sig, SIG_IGN) };
+        }
+        (!ignored).then_some(sig)
+    })
+}
+
 #[allow(unsafe_code)]
 fn set_handlers() {
     #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
     {
         // SAFETY: `SIGNAL_STATE` is `'static` with interior-mutable atomics; returns raw asm handler address.
         let handler = unsafe { gaudium_signal_arm((&SIGNAL_STATE as *const SignalState).cast_mut()) };
-        return crate::panic_guard::set_raw_stop_handlers([SIGINT, SIGTERM], handler);
+        [SIGINT, SIGTERM].into_iter().chain(ignore_again()).for_each(|signal| crate::panic_guard::set_raw_stop_handler(signal, handler));
     }
     #[cfg(all(not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
-    return crate::panic_guard::set_stop_handlers([SIGINT, SIGTERM], on_term_from);
+    [SIGINT, SIGTERM].into_iter().chain(ignore_again()).for_each(|signal| crate::panic_guard::set_stop_handler(signal, on_term_from));
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     // SAFETY: the handler only performs async-signal-safe atomic operations.
     unsafe {
@@ -156,6 +192,11 @@ fn set_handlers() {
         let handler = std::mem::transmute::<extern "C" fn(i32), usize>(on_term_signal);
         signal(SIGINT, handler);
         signal(SIGTERM, handler);
+        for sig in UNLESS_IGNORED {
+            if signal(sig, handler) == SIG_IGN {
+                signal(sig, SIG_IGN);
+            }
+        }
     }
 }
 
@@ -189,20 +230,24 @@ fn ignore_broken_pipe() {
     }
 }
 
-/// Installs the stop-request handler for SIGINT / SIGTERM and clears any earlier request.
+/// Installs the stop-request handler for SIGINT and SIGTERM, and for SIGHUP and SIGQUIT unless they were ignored when
+/// the process began. Clears any earlier request.
 pub fn install() {
     term_flag().store(false, Ordering::Relaxed);
     WANTED.store(true, Ordering::Relaxed);
     set_handlers();
 }
 
-/// Puts the engine's dispositions back: SIGPIPE ignored always, and the stop-request handler if
-/// `install` was called earlier. Call after any step that may have changed signal dispositions:
+/// Puts the engine's dispositions back: SIGPIPE ignored always, SIGHUP and SIGQUIT if they were ignored at the start,
+/// and the stop-request handler if `install` was called earlier. Call after any step that may have changed signal dispositions:
 /// loading the runtime library, `synInitialize`, opening or closing SCAL and `synDestroy`.
 pub fn reassert() {
     ignore_broken_pipe();
     if WANTED.load(Ordering::Relaxed) {
         set_handlers();
+    } else {
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        ignore_again().for_each(drop);
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::reassert();
@@ -218,7 +263,7 @@ pub(crate) fn ask_for_stop() {
     }
 }
 
-/// True once SIGINT / SIGTERM has been received since the last `install`.
+/// True once a stop signal has been received since the last `install`.
 pub fn term_requested() -> bool {
     term_flag().load(Ordering::Relaxed)
 }

@@ -38,6 +38,7 @@
 .equ .LNEG_ECHILD,            -10
 .equ .LOFF_SI_CODE,           8
 .equ .LOFF_SI_PID,            16
+.equ .LOFF_SI_ADDR,           16  /* the same bytes, when the kernel found a fault */
 
 /* struct ParkState layout (align 8) */
 .equ .LOFF_TAKEN,             0
@@ -55,7 +56,10 @@
 .equ .LOFF_ACTIVE_PAGES,      48
 .equ .LOFF_PARKED_TIDS,       56
 .equ .LPARKED_TIDS_CAP,       64
-.equ .LSIZE_PARK_STATE,       (.LOFF_PARKED_TIDS + .LPARKED_TIDS_CAP * 4)
+.equ .LOFF_ADDRESS,           (.LOFF_PARKED_TIDS + .LPARKED_TIDS_CAP * 4)
+.equ .LOFF_CODE,              (.LOFF_ADDRESS + 8)
+.equ .LOFF_LATER,             (.LOFF_ADDRESS + 12)
+.equ .LSIZE_PARK_STATE,       (.LOFF_ADDRESS + 16)
 
 /* struct ActiveEntry / ActivePage layout (align 8) */
 .equ .LENTRY_TID,             0
@@ -96,7 +100,7 @@
 
 .p2align 3
 .Labi_layout:
-    .long 33                    /* field_count */
+    .long 36                    /* field_count */
     .long .LOFF_TAKEN
     .long .LOFF_THREAD
     .long .LOFF_OWN
@@ -130,6 +134,9 @@
     .long .LOFF_SIG_OUTSIDE
     .long .LSIZE_SIGNAL_STATE
     .long .LEXIT_NOT_IN_ORDER
+    .long .LOFF_ADDRESS
+    .long .LOFF_CODE
+    .long .LOFF_LATER
 
 .bss
 .p2align 3
@@ -199,7 +206,7 @@ gaudium_panic_park:
      * spawned worker, record the first hit, ring the bell, and return cleanly
      * (with SA_RESTART so blocked reads/ioctls continue). Any signal with
      * `si_code > 0`, NULL info, or sent by our own PID (`raise(SIGILL)`,
-     * `raise(SIGTRAP)`, `abort()` / `raise(SIGABRT)`) is treated as a fault and
+     * `raise(SIGTRAP)`, `abort()` / `raise(SIGABRT)`, ...) is treated as a fault and
      * parks the faulting thread forever. */
     testq %r13, %r13
     jz    .Lsync_fault
@@ -239,7 +246,7 @@ gaudium_panic_park:
     ret
 
 .Lsync_fault:
-    /* Genuine synchronous fault (si_code > 0, info == NULL, or any of the three
+    /* Genuine synchronous fault (si_code > 0, info == NULL, or any of the
      * signals raised by our own PID). Check whether this thread is the guard's
      * watcher or exit thread first. */
     movl  .LOFF_WATCHER_TID(%rbx), %eax
@@ -314,14 +321,22 @@ gaudium_panic_park:
     movl  $1, %eax
     xchgl %eax, .LOFF_TAKEN(%rbx)   /* taken.swap(1, SeqCst) */
     testl %eax, %eax
-    jnz   .Lrecord_parked
+    jz    .Lclaim_first
+    movl  %r12d, %ecx
+    movl  $1, %eax
+    shll  %cl, %eax
+    lock orl %eax, .LOFF_LATER(%rbx) /* later |= 1 << signal */
+    jmp   .Lrecord_parked
 
 .Lclaim_first:
     movl  %r14d, .LOFF_THREAD(%rbx) /* thread = tid */
     xorl  %r15d, %r15d              /* own = 0 */
     testq %r13, %r13
     jz    .Lstore_own
+    movq  .LOFF_SI_ADDR(%r13), %rax
+    movq  %rax, .LOFF_ADDRESS(%rbx)
     movl  .LOFF_SI_CODE(%r13), %eax /* info->si_code */
+    movl  %eax, .LOFF_CODE(%rbx)
     testl %eax, %eax
     jg    .Lset_own                 /* si_code > 0: kernel fault in this thread */
     movl  $.LSYS_getpid, %eax
