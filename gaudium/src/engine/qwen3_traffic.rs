@@ -6,25 +6,14 @@
 
 use crate::engine::qwen3::{
     build_decode_step_graph, build_embed_graph, build_prefill_attn_layer_graph,
-    build_prefill_linear_layer_graph, is_generic_layer_weight, is_weight_or_table, spec, KV_CHUNK,
+    build_prefill_linear_layer_graph, is_generic_layer_weight, is_weight_or_table, KV_CHUNK,
 };
 use crate::live_profile::{Traffic, TrafficRules};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::GraphBuilder;
 
 fn is_weight(name: &str) -> bool {
     is_weight_or_table(name) || is_generic_layer_weight(name)
-}
-
-/// Weights and tables of the trunk and of every device drafter a step recipe may carry.
-fn is_step_weight(name: &str) -> bool {
-    is_weight(name)
-        || spec::dspine::is_drafter_weight(name)
-        || spec::dflash2::is_drafter_weight(name)
-        || name == spec::dflash2::DV_HEAD
-        || name == spec::dflash2::DV_IDS
-        || spec::mtp::is_mtp_weight(name)
 }
 
 fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
@@ -37,24 +26,6 @@ fn rules(spec: &ModelSpec, rows: u64, nch: u64) -> TrafficRules {
             0
         },
     }
-}
-
-/// One launch of a speculative step recipe (`gb` = its graph description: `rows` verify rows
-/// over `nch` cache chunks, plus the drafter section when the recipe carries one), or of a
-/// drafter's own recipe (`rows` = its block).
-pub(crate) fn spec_graph(spec: &ModelSpec, gb: &GraphBuilder, rows: u64, nch: u64) -> Traffic {
-    Traffic::from_graph(gb, rules(spec, rows, nch), &is_step_weight)
-}
-
-/// One launch of a batched lane step (`gb`: its graph description, `K = 0` or speculative)
-/// whose slots run `slot_rows` rows each over `nch` cache chunks of their own lanes: the weights
-/// once for every slot, each slot's caches and states for its lane
-/// ([`Traffic::from_batched_graph`]).
-pub(crate) fn lane_step(spec: &ModelSpec, gb: &GraphBuilder, slot_rows: &[u64], nch: u64) -> Traffic {
-    let r = rules(spec, 1, nch);
-    Traffic::from_batched_graph(gb, slot_rows, r.kv_positions, r.experts_per_row, &|name| {
-        crate::live_profile::kind_of(name, is_step_weight(name))
-    })
 }
 
 /// Device data types and sizes the decode step graph of a model declares, by role: what a
@@ -159,6 +130,7 @@ fn step_shape_is_describable(spec: &ModelSpec) -> bool {
 }
 
 /// One launch of the monolithic decode step recipe reading `nch` cache chunks.
+#[cfg(test)]
 pub(crate) fn decode_step(spec: &ModelSpec, lmax: u64, nch: u64) -> Traffic {
     let gb = build_decode_step_graph(spec, lmax, nch, &[]);
     Traffic::from_graph(&gb, rules(spec, 1, nch), &is_weight)

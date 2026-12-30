@@ -264,7 +264,7 @@ use super::direct_wire::{bad, Link};
 use super::lane_reuse::LaneHomes;
 use super::listed_pick;
 use super::rope::RopeScaling;
-use super::qwen3::spec::readout::SpecInfo;
+use super::shared::spec::SpecInfo;
 use crate::verified::VisDevice;
 
 mod client;

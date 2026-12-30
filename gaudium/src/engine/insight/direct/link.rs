@@ -106,8 +106,9 @@ impl Ask {
     pub(crate) fn with_decode_capture(mut self) -> io::Result<Self> {
         let opts = options::get();
         if let Some(dir) = &opts.capture_dir {
-            std::fs::create_dir_all(dir)?;
-            self.capture = Some((dir.canonicalize()?, opts.capture_tensors.clone()));
+            // Resolve relative to the parent. The writer owns any folder creation
+            // and handles file errors without failing the generation load.
+            self.capture = Some((std::path::absolute(dir)?, opts.capture_tensors.clone()));
         }
         Ok(self)
     }

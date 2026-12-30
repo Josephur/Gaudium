@@ -7,6 +7,7 @@
 use crate::engine::direct_experts::pieces::WIDTHS;
 use crate::engine::inkling2::{insight_rt::tap_model, IkDims};
 use crate::engine::insight::direct::lanes::{LaneTaps, Shape};
+use crate::engine::insight::direct::decode_capture;
 use crate::engine::insight::direct::link::MAX_GROUP;
 use crate::engine::insight::direct::observer::{Model, Source};
 use crate::engine::insight::direct::{stock, workspace_bytes, Blocks, DirectPlan, Lanes, TapSource, Taps, VerifiedArcs, View};
@@ -52,7 +53,7 @@ fn lanes_of(d: &IkDims, lanes: usize) -> Lanes {
 /// The taps a load of `lanes` lanes of `ctx` positions runs with the model's `probes`, and what its steps
 /// and its memory keep for them. `nic`: whether the worker's images hold the readers' own.
 pub(super) fn plan(d: &IkDims, ctx: u64, lanes: usize, probes: Option<&Path>, nic: bool) -> Result<(Option<DirectPlan>, TapRows), String> {
-    let plan = stock::on_routed_images(DirectPlan::for_lanes(model(d), ctx, lanes_of(d, lanes), probes)?, nic)?;
+    let plan = stock::on_routed_images(DirectPlan::select(model(d), ctx, lanes_of(d, lanes), probes, true)?, nic)?;
     if plan.is_some() && block(d) > MAX_GROUP as u64 {
         return Err(format!("Inkling 2 Direct reads its step taps for steps of up to {MAX_GROUP} rows, not {}", block(d)));
     }
@@ -64,7 +65,14 @@ pub(super) fn plan(d: &IkDims, ctx: u64, lanes: usize, probes: Option<&Path>, ni
 fn kept(plan: Option<&DirectPlan>) -> Result<TapRows, String> {
     let Some(p) = plan else { return Ok(TapRows::default()) };
     let app = |unit: Option<u64>| unit.map(usize::try_from).transpose().map_err(|e| e.to_string());
-    Ok(TapRows { bytes: workspace_bytes(plan)?, radar: app(p.radar_unit())?, probed: app(p.probe_unit())?, all: p.observes(), every: false })
+    Ok(TapRows { bytes: workspace_bytes(plan)?, radar: app(p.radar_unit())?, probed: app(p.probe_unit())?, all: p.observes(), ..TapRows::default() })
+}
+
+pub(super) fn capture_plan(d: &IkDims, lanes: usize) -> Result<Option<decode_capture::Plan>, String> {
+    if crate::nic::options::get().capture_dir.is_none() {
+        return Ok(None);
+    }
+    decode_capture::Plan::selected(&model(d), lanes as u64, !d.fp8 && !d.kv_fp8 && !d.fp8_banks)
 }
 
 /// What a step writes of buffer `name`, which has room for the widest one.
@@ -128,6 +136,10 @@ struct Rows<'a> {
     p: &'a Plan,
     bufs: &'a Buffers,
     hbm: ResidentBuffer,
+}
+
+pub(super) fn bind_capture(plan: decode_capture::Plan, m: &runtime::Model, bufs: &Buffers, hbm: ResidentBuffer) -> Result<decode_capture::Capture, String> {
+    plan.bind(&Rows { d: &m.d, p: &m.plan, bufs, hbm })
 }
 
 impl TapSource for Rows<'_> {
@@ -236,6 +248,34 @@ mod tests {
         let end = of.iter().map(|v| v.offset + v.bytes).max().unwrap_or_else(|| panic!("no operation writes {name}"));
         assert_eq!(of.iter().map(|v| v.offset).min(), Some(0), "{name}");
         (end, of.last().unwrap().dims.clone())
+    }
+
+    #[test]
+    fn capture_keeps_only_selected_application_outputs() {
+        let ctx = 4 * IK_CHUNK;
+        let d = draft::tests::drafting(false);
+        let (plain, _) = carved_lanes(&d, ctx, 1, TapRows::default(), None);
+        let selected = TapRows { capture: [2, 4].into(), ..TapRows::default() };
+        let (capture, bufs) = carved_lanes(&d, ctx, 1, selected, None);
+        assert!(capture.acts > plain.acts);
+        assert_eq!(capture.weights, plain.weights);
+        assert_eq!(capture.kv, plain.kv);
+        let retained = |p: &Plan, rows| {
+            plan::lane_lower(&d, p, 2, rows).unwrap().buffers.into_iter()
+                .filter(|b| b.persistent && b.name.starts_with('A') && b.name.ends_with("_out"))
+                .map(|b| b.name).collect::<std::collections::BTreeSet<_>>()
+        };
+        for rows in plan::lane_rows(&d) {
+            let before = retained(&plain, rows);
+            let after = retained(&capture, rows);
+            let requested = ["A2_out".to_owned(), "A4_out".to_owned()].into();
+            assert_eq!(after, &before | &requested);
+            assert!(after.len() > before.len());
+            for unit in [2, 4] {
+                let span = hidden(&d, &capture, &bufs, unit, rows as u32).unwrap();
+                assert_eq!(span.bytes(), rows * d.hid * 2);
+            }
+        }
     }
 
     /// The planning of the test below, in a process of its own: a process sets its options once.
@@ -373,7 +413,7 @@ mod tests {
                         for (n, t) in plan::shared_shapes(lanes, block(&d)).filter(|&(_, t)| lanes > 1 && t == rows) {
                             assert!(no_buffer(&plan::lanes_lower(&d, &p, 2, t, n).unwrap()), "{n} lanes of {t} rows");
                         }
-                        let dump = Plan { taps: TapRows { every: true, ..p.taps }, ..p.clone() };
+                        let dump = Plan { taps: TapRows { every: true, ..p.taps.clone() }, ..p.clone() };
                         assert_eq!(names(&plan::lane_lower(&d, &dump, 2, rows).unwrap()), names(&all));
                     }
                 }
@@ -397,7 +437,7 @@ mod tests {
             let (radar, all) = (taps.radar_unit().unwrap(), kept(Some(&taps)).unwrap());
             let (p, bufs) = carved_lanes(&d, ctx, lanes, all, app);
             let (plain, _) = carved_lanes(&d, ctx, lanes, TapRows::default(), app);
-            assert_eq!(p.serving_bytes().unwrap() - p.acts, plain.serving_bytes().unwrap() - plain.acts + all.bytes + p.scratch - plain.scratch);
+            assert_eq!(p.serving_bytes().unwrap() - p.acts, plain.serving_bytes().unwrap() - plain.acts + p.taps.bytes + p.scratch - plain.scratch);
             assert!(plain.buffers.iter().all(|(n, b)| p.buffers[n] >= *b) && !plain.buffers.keys().any(|n| n.starts_with("tap")));
             eprintln!("{lanes} lanes: {} KiB of rows for the readers", (p.acts - plain.acts) >> 10);
             // every lane has keys of its own, and the prompts are read in another cache

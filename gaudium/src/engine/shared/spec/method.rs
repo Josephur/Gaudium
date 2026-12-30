@@ -42,8 +42,8 @@ pub enum SpecMethod {
     /// A Gemma 4 size's own drafter checkpoint (`-assistant`): a small decoder that attends the
     /// target's K / V state, run on the card inside the step recipe (`engine/gemma4_spec.rs`).
     Assistant { draft_model: PathBuf },
-    /// Training-free layer-skip self-drafting (`engine/layer_skip.rs`, issue #293): skips a
-    /// selected subset of target layers/sub-blocks during drafting using zero extra weight HBM.
+    /// Training-free layer-skip self-drafting (issue #293): skips some target layers while
+    /// drafting. No engine runs it; a load that asks for it is refused.
     LayerSkip { schedule: String },
 }
 

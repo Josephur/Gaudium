@@ -155,6 +155,8 @@ fn invalid_explicit_choices_cannot_override_the_checkpoint() {
         (&["--generate", "--h6", "a", "--spec", "mtp"], "#784"),
         (&["--kv-calibrate"], "#785"),
         (&["--generate", "--q4-step-prefill"], "retired"),
+        (&["--generate", "--request-reset", "full"], "--request-reset has been retired"),
+        (&["--generate", "--prefill-warm", "16"], "--prefill-warm has been retired"),
     ] {
         let msg = c.reject(args, &[]);
         assert!(msg.contains(why), "{args:?} {msg}");
@@ -1809,7 +1811,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--circuit-breaker is not available",
         ),
         (
             &["--busy-wait", "100", "--vision-suite", "missing.json"][..],

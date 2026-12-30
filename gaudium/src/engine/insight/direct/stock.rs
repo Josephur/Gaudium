@@ -10,7 +10,7 @@ use crate::{
     synapse::scal_fw::STOCK_DIR,
 };
 use g2cf_exec::{
-    firmware::{Plan, Role},
+    firmware::{Deployment, Plan, Role},
     runtime::{
         custom,
         dag::{CommandFootprint, DagSession, StockCommandPlan},
@@ -91,6 +91,21 @@ pub(crate) fn whole_arena(wide: bool) -> Result<StockCommandPlan> {
     Ok(plan)
 }
 
+/// The deployment of `plan` at `root`, on which this process was started.
+fn active<'a>(plan: &'a Plan, root: &Path) -> Result<Deployment<'a>> {
+    let active = plan.check_deployment(root, Path::new(STOCK_DIR))?;
+    if custom::dag_preflight(&active)?.is_some() {
+        return Err("expected the stock MME".into());
+    }
+    Ok(active)
+}
+
+/// Everything [`open`] asks of the profile at `root` before it takes the card, for a load in this process.
+// TODO(rusty-bends-overhaul): a profile that passes here passes every check of [`open`] ahead of the card.
+pub(crate) fn preflight_active(root: &Path) -> Result<()> {
+    active(&staged(root)?.0, root).map(drop)
+}
+
 /// Open the staged profile at `root` with one of `offers`, under `lease`.
 // TODO(rusty-bends-overhaul): no command reaches a NIC core whose image,
 // physical ID and role were not confirmed twice at this open.
@@ -102,10 +117,7 @@ pub(crate) fn open(
     verified: &VerifiedArcs,
 ) -> Result<DagSession> {
     let (plan, release, _) = staged(root)?;
-    let active = plan.check_deployment(root, Path::new(STOCK_DIR))?;
-    if custom::dag_preflight(&active)?.is_some() {
-        return Err("expected the stock MME".into());
-    }
+    let active = active(&plan, root)?;
     lease.verify()?;
     // SAFETY: The process owns one leased context. Only our pinned scale-up
     // image differs. It boots idle and keeps the stock status protocol.

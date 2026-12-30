@@ -80,14 +80,6 @@ pub struct Qwen3GenParams {
 }
 
 impl Qwen3GenParams {
-    /// The recipe verifier emits its own accepted tokens. Only the plain loop applies
-    /// each forced ID before the next row and scores the reference continuation.
-    pub(in crate::engine) fn recipe_drafter(&self, available: bool) -> bool {
-        // TODO(rusty-bends-overhaul): every replay row consumes the reference prefix.
-        self.force_tokens.is_none()
-            && crate::verified::spec_request_runs_drafter(available, self.non_speculative)
-    }
-
     /// The request's own steering control (`gaudium_steer`), if it named one.
     pub fn steer_ask(&self) -> Option<crate::steer::Ask> {
         self.steer.as_ref().and_then(|s| s.ask)
