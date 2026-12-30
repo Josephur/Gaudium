@@ -12,6 +12,8 @@
 pub mod calibrate;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub use direct::selftest as nic_selftest;
 pub(crate) mod tap_file;
 
 use std::path::Path as FsPath;

@@ -362,11 +362,13 @@ Usage:
                                             accessibility, NIC pcs_link_toggles, and host
                                             sysctl/THP summary; respects --no-comm-layer).
                                             Exit 0 clean, 2 warnings, 1 blocked
-  gaudium --no-comm-layer --nic-firmware <image> --nic-selftest
+  gaudium --nic-selftest <image>
                                             Check the engine's firmware on the card's NIC
                                             cores against the engine's own model of it, at
                                             the shapes of a real model (opens the card; no
-                                            model is loaded; docs/nic-cores.md)
+                                            model is loaded; docs/nic-cores.md).
+                                            --nic-selftest-worker is its internal second
+                                            process
   gaudium --mme-firmware <image> --mme-selftest
                                             Check external MME Engine ARC firmware
                                             (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:

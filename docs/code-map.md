@@ -1279,6 +1279,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `link.rs`: What crosses a Direct worker's private socket for the taps: the features its parent selected for the model, and the readouts it sends back
 - `observer.rs`: A single read-only ARC follows retained Direct target rows
 - `profile.rs`: Release pins and read-only discovery checks shared by Direct-SCAL owners
+- `selftest.rs`: `--nic-selftest <image>` on a Direct session: the checks of `crate::nic::selftest` without a model
 - `source.rs`: The one interface a Direct engine implements for Radar, Mind Reader and the Observatory
 - `stock.rs`: A guarded NIC image beside stock compute firmware: the profile every Direct owner on the stock MME opens for its taps
 

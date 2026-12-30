@@ -12,6 +12,7 @@ pub(crate) mod lanes;
 pub(crate) mod link;
 pub(crate) mod observer;
 pub(crate) mod profile;
+pub mod selftest;
 pub(crate) mod source;
 pub(crate) use profile::VerifiedArcs;
 pub(crate) use source::{workspace_bytes, Blocks, OneLane, Step, TapSource, Taps};
@@ -22,7 +23,7 @@ use crate::nic::{
     cores::DirectLink,
     insight::{InsightTap, Item, ProbeFrame, RadarFrame},
     radar::RadarGeometry,
-    selftest,
+    selftest::CORE_HZ,
     wire::{self, ProbeSetup, RadarSetup},
 };
 use g2cf_exec::{
@@ -834,7 +835,7 @@ fn core_us(cycles: u32) -> Result<f32, String> {
     if cycles == 0 {
         return Err("Direct NIC returned zero elapsed cycles".into());
     }
-    Ok((f64::from(cycles) / selftest::CORE_HZ * 1e6) as f32)
+    Ok((f64::from(cycles) / CORE_HZ * 1e6) as f32)
 }
 
 // TODO(proof #1217): Only committed rows from this step are read,
