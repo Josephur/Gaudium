@@ -1,3 +1,5 @@
+//! Tests of the order in which programs give up their command pages.
+//!
 //! The production retry and the production order on a pool that only counts pages. The page counts
 //! are those one card logged for Nano in BF16 with tiles of 2,048 rows, rounded.
 

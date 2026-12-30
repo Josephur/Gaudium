@@ -1,3 +1,5 @@
+//! A copy into a pinned buffer that goes past the processor's caches.
+
 /// Copies below this use the plain copy.
 pub(crate) const STREAM_MIN_BYTES: usize = 16 * 1024;
 

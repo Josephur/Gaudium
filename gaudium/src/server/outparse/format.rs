@@ -1,3 +1,5 @@
+//! How each model family writes its reasoning and its tool calls, found from the chat template.
+
 use crate::json::JsonValue;
 
 use super::{blocks, muse_glimmer, FN_OPEN};

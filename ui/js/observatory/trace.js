@@ -1,3 +1,5 @@
+// Reads and checks the observatory's records.
+//
 // Each accepted frame comes from the same versioned stream as the agent CLI.
 // An incomplete sample is a gap. No expert IDs or firing times are inferred.
 export const SCHEMA = 'gaudium.observatory.v1';

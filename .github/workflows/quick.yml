@@ -1,0 +1,51 @@
+name: Short checks
+
+# The checks that take about a minute, on every push to a pull request, draft or not, and on main and tags.
+# They are no substitute for the full set (ci.yml), which a draft does not get.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+
+permissions:
+  contents: read
+
+# As in ci.yml: a new push replaces the running check of a pull request, and every commit on main keeps its own.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Short checks in one job, because a hosted job can wait an hour for a runner to do seconds of work.
+  # Each is a step of its own, and a failure of one does not keep the others from running.
+  quick:
+    name: Repository hygiene, terminal harness and native source check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        id: checkout
+      # What a commit publishes (AGENTS.md section 7): secrets, private addresses and paths, large files, build output.
+      - name: "Repository hygiene: the checks catch what they should"
+        timeout-minutes: 5
+        run: tools/hygiene.sh --self-test
+      - name: "Repository hygiene: tracked files"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        timeout-minutes: 5
+        run: tools/hygiene.sh
+      - name: "Terminal harness: install and test the terminal client"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/gaudium-chat"
+          "$RUNNER_TEMP/gaudium-chat/bin/pip" install ./cli
+          "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
+          "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
+      - name: Native OpenRattle source check
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: tools/check-native --source-only
+      # Documents and workflows alone do not start the full set, so what reads them is tested here.
+      - name: Project layout and workflow tests
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
+        run: python3 -B -m unittest tools/tests/test_project_layout.py tools/tests/test_ci_workflow.py

@@ -175,7 +175,7 @@ impl LaneLoad {
     pub(super) fn shape(cfg: &EngineConfig, formats: Formats) -> std::result::Result<Self, String> {
         let images = if cfg.vision_max_patches > 0 { Some(vision_tower(cfg)?) } else { None };
         let (mode, _) = super::engine::mode_of(cfg)?;
-        let drafter = super::engine::drafter_of(cfg, mode, formats.fp8());
+        let drafter = super::engine::drafter_of(cfg, mode);
         Ok(Self { images, drafter, ..Self::text(cfg.lanes as u32, cfg.max_ctx as u32, formats, LaneKeep::of(cfg, KV_CHUNK.into())) })
     }
 

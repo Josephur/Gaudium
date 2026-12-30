@@ -1,4 +1,4 @@
-//! Shared by the engine CLI and the native OpenRattle checkpoint tool.
+//! Reads lists of token ids. Shared by the engine CLI and the native OpenRattle checkpoint tool.
 use gaudium_text::tokenizer::Tokenizer;
 
 /// Token ids of a `--force-tokens-file` (comma or whitespace separated). A negative id, or one

@@ -1,3 +1,5 @@
+//! Tests of the transports between cards, in host memory.
+
 use super::*;
 use std::sync::Arc;
 

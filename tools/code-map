@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Writes docs/code-map.md, one line for every source file, from the line each file opens with.
+
+  tools/code-map          write the map
+  tools/code-map --check  fail when the map is out of date, a source file has no opening `//!` line, or
+                          AGENTS.md or the map's own text names a path that does not exist
+
+The groups are the rows of the tables in "Project layout" of AGENTS.md. A file belongs to the row with the longest path
+that covers it. Needs only git and Python, and no build.
+"""
+
+import ast
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MAP = "docs/code-map.md"
+BEGIN = "<!-- map:begin (written by tools/code-map; do not edit by hand) -->"
+END = "<!-- map:end -->"
+WIDTH = 160
+TOPS = "gaudium|kernels|firmware|ui|cli|tools|packaging|docs|third_party"
+# Other people's code, and generated or recorded data.
+LEFT_OUT = re.compile(r"^(third_party|ui/vendor|kernels/sim/fixtures|docs/measurements|gaudium/tests/data|tools/quality/data"
+                      r"|tools/rattle/asm_fixture|gaudium/text/tests/data)/")
+# A test file stands beside what it tests, so the map does not list it. The whole-engine tests are listed.
+TEST = re.compile(r"(^|/)(tests?/|[^/]*_tests?\.|tests?\.rs$|test_[^/]*\.py$|[^/]*\.test\.mjs$|\w*_tests/)")
+WHOLE_ENGINE_TESTS = re.compile(r"^gaudium/tests/[^/]*\.rs$")
+# Paused work and the text it generated (AGENTS.md section 3).
+PAUSED = ("rusty-bends-build/", "gaudium/verified/", "gaudium/snapshot/src/verified_snapshot.rs")
+SOURCES = {".rs", ".rt", ".py", ".js", ".mjs", ".c", ".h", ".s", ".S", ".cpp", ".sh"}
+
+
+def files(root=ROOT):
+    """The files of the checkout that git tracks or would add."""
+    listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                            cwd=root, capture_output=True, text=True, check=True).stdout
+    return sorted({f for f in listed.split("\0") if f and (root / f).is_file()})
+
+
+def layout(root=ROOT):
+    """The section "Project layout" of AGENTS.md."""
+    return re.search(r"^## Project layout\n(.*?)^## ", (root / "AGENTS.md").read_text(), re.M | re.S)[1]
+
+
+def alternatives(name):
+    """The paths of a name with one `{a,b}` group, or the name itself."""
+    group = re.search(r"\{([^}]*)\}", name)
+    return [name[:group.start()] + part + name[group.end():] for part in group[1].split(",")] if group else [name]
+
+
+def paths(text):
+    """Every path of the repository that a text names in backticks."""
+    names = re.findall(rf"`((?:{TOPS})/[^`\s]*)`", text)
+    return [path for name in names for path in alternatives(name)]
+
+
+def covers(path, file):
+    """Whether a path of the table covers a file: a file, a folder with all below it, or a pattern with one `*`."""
+    if "*" not in path:
+        return file == path or file.startswith(path.rstrip("/") + "/")
+    head, tail = path.split("*", 1)
+    if tail:
+        return file.startswith(head) and file.endswith(tail) and "/" not in file[len(head):]
+    return file.startswith(head)
+
+
+def rows(section):
+    """The rows of the tables as (title, paths). A row of the crate table is titled by its crate."""
+    out = []
+    for line in section.splitlines():
+        cells = [c.strip() for c in line.strip().strip("|").split("|")] if line.startswith("|") else []
+        if len(cells) != 2 or set(cells[0]) <= {"-", " "}:
+            continue
+        if paths(cells[0]):
+            out.append((f"{cells[1]} ({cells[0]})", paths(cells[0])))
+        elif paths(cells[1]):
+            out.append((cells[0], paths(cells[1])))
+    return out
+
+
+def comment(text, marker):
+    """The first paragraph of the first comment block whose lines start with `marker`."""
+    said = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith(marker) and not (marker == "//" and line[2:3] in "/!"):
+            words = line[len(marker):].strip(" */=-")
+            if words:
+                said.append(words)
+            elif said:
+                break
+        elif said:
+            break
+        elif line and not line.startswith(("//", "#")):
+            break
+    return " ".join(said)
+
+
+def opening(name, text):
+    """What a file says of itself in its opening comment."""
+    kind = Path(name).suffix
+    if kind in (".rs", ".rt"):
+        return comment(text, "//!")
+    if text.startswith("#!") and "python" in text.split("\n", 1)[0] or kind == ".py":
+        try:
+            return (ast.get_docstring(ast.parse(text)) or "").split("\n\n")[0].replace("\n", " ")
+        except SyntaxError:
+            return ""
+    if kind == ".sh" or text.startswith(("#!", "# ")):
+        return comment(re.sub(r"\A#!.*\n", "", text), "#")
+    if kind == ".md":
+        title = re.search(r"^# (.*)", text, re.M)
+        return title[1] if title else ""
+    text = re.sub(r"\A\s*/\*+\s*(.*?)\*/", lambda m: "// " + re.sub(r"\s*\n[\s*]*", " ", m[1]) + "\n", text, flags=re.S)
+    # A kernel's comment goes on with its operands, and many begin with the file's own name.
+    return re.split(r"\s+in0\b", comment(text, "//").removeprefix(Path(name).name + ": "))[0]
+
+
+def sentence(said):
+    """The first sentence, cut at a word when it is long. Links of the documentation become plain names."""
+    said = re.sub(r"\[(`[^`]*`)\](\([^)]*\))?", r"\1", said)
+    end = re.search(r"(?<!\be\.g)(?<!\bi\.e)(?<!\bvs)(?<!\bincl)\.(?=\s+[A-Z`]|\s*$)", said)
+    said = (said[:end.start()] if end else said).rstrip(" :")
+    if len(said) > WIDTH:
+        said = said[:WIDTH].rsplit(" ", 1)[0].rstrip(" ,;:(") + " …"
+        if said.count("`") % 2:
+            said = said.rsplit("`", 1)[0].rstrip(" ,;:(") + " …"
+    return said.replace("<", "&lt;") if "`" not in said else said
+
+
+def listed(name, text):
+    """Whether the map has a line for a file."""
+    if LEFT_OUT.match(name) or TEST.search(name) and not WHOLE_ENGINE_TESTS.match(name):
+        return False
+    path = Path(name)
+    return path.suffix in SOURCES or (not path.suffix and text.startswith("#!")) or (path.suffix == ".md" and str(path.parent) == "docs")
+
+
+def survey(root=ROOT):
+    """The text of the map and what is wrong with the files it is made from."""
+    table = rows(layout(root))
+    problems, homeless, groups = [], {}, {title: {} for title, _ in table}
+    for name in files(root):
+        if name == MAP or name.startswith(PAUSED):
+            continue
+        with open(root / name, errors="replace") as f:
+            text = f.read() if Path(name).suffix in SOURCES | {".md", ""} else ""
+        if Path(name).suffix in (".rs", ".rt") and not name.startswith("third_party/") and not opening(name, text):
+            problems.append(f"{name} has no opening `//!` line that says what it does")
+        if not listed(name, text):
+            continue
+        best = max(((len(p.split("*")[0]) + ("*" not in p), title) for title, ps in table for p in ps if covers(p, name)),
+                   default=None, key=lambda b: b[0])
+        if best is None:
+            homeless.setdefault(name.rsplit("/", 1)[0], name)
+            continue
+        folder, file = name.rsplit("/", 1)
+        groups[best[1]].setdefault(folder, []).append((file, sentence(opening(name, text))))
+    problems += [f"no path of \"Project layout\" in AGENTS.md covers {name}" for name in homeless.values()]
+    out = []
+    for title, folders in groups.items():
+        if folders:
+            out.append(f"## {title}\n")
+        for folder in sorted(folders):
+            out.append(f"### `{folder}/`\n")
+            out += [f"- `{file}`" + (f": {said}" if said else "") for file, said in sorted(folders[folder])]
+            out.append("")
+    return "\n".join(out), problems
+
+
+def missing(text, tracked):
+    """The paths a text names that are not in the checkout."""
+    return [p for p in paths(text) if not any(covers(p, f) for f in tracked)]
+
+
+def main(args):
+    if args not in ([], ["--check"]):
+        print(__doc__.strip())
+        return 0 if args in (["-h"], ["--help"]) else 2
+    body, problems = survey()
+    text = (ROOT / MAP).read_text()
+    if text.count(BEGIN) != 1 or text.count(END) != 1:
+        problems.append(f"{MAP} has lost its map:begin or map:end line")
+        want = text
+    else:
+        head, rest = text.split(BEGIN)
+        want = f"{head}{BEGIN}\n\n{body}\n{END}{rest.split(END)[1]}"
+        tracked = files()
+        for where, said in (("AGENTS.md", layout()), (MAP, head)):
+            problems += [f"{where} names {p}, which does not exist" for p in missing(said, tracked)]
+    if want != text:
+        if args:
+            problems.append(f"{MAP} is out of date: run tools/code-map and commit the file")
+        else:
+            (ROOT / MAP).write_text(want)
+            print(f"wrote {MAP}")
+    for problem in problems:
+        print(f"code map: {problem}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

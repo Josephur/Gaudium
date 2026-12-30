@@ -454,6 +454,7 @@ a { color: var(--link); }
 .seg-ctl button { border: 0; background: var(--panel); padding: 6px 12px; cursor: pointer; font-size: var(--t-s); color: var(--fg2); }
 .seg-ctl button + button { border-left: 1px solid var(--line2); }
 .seg-ctl button.on { background: var(--ink); color: var(--on-ink); }
+.seg-ctl button:disabled { opacity: .45; cursor: not-allowed; }
 .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px 16px; font-size: var(--t-s); }
 .kv dt { color: var(--muted); } .kv dd { margin: 0; font-family: var(--font-mono); overflow-wrap: anywhere; }
 .srv { border: 1px solid var(--line); border-radius: var(--r-m); padding: 10px 12px; display: grid; gap: 8px; }
@@ -569,6 +570,8 @@ a { color: var(--link); }
 }
 
 /* ---- readouts of the NIC-core features (js/ui/insight.js) ---- */
+.old-page { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; flex: none; padding: 8px 16px; background: var(--sunk); border-bottom: 1px solid var(--line); font-size: var(--t-m); }
+.old-page span { flex: 1 1 180px; min-width: 0; }
 .chat-body { display: flex; flex-direction: column; flex: 1; min-height: 0; min-width: 0; }
 .readouts-rail { flex: none; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--line); }
 .insight-open .readouts-rail { width: clamp(320px, 27vw, 440px); }

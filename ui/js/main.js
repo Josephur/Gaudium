@@ -1,3 +1,4 @@
+// Starts the chat page.
 import { html, render } from './ui/h.js';
 import { App, boot } from './app.js';
 

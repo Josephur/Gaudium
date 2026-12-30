@@ -1,3 +1,4 @@
+// Packs one tile of 4-bit expert codes and scales (SSE2).
 // Linux x86-64 System V ABI, baseline SSE2 (mandatory on x86-64; no CPUID dispatch needed).
 // Implements the 16x16 byte transpose and L1-blocked streaming bursts for MXFP4 tile packing
 // in one FFI call per tile with zero external library calls and unaligned src/dst support.

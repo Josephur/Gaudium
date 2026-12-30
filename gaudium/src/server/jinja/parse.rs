@@ -1,3 +1,5 @@
+//! Parses the tokens of a chat template into its tree.
+
 use std::sync::Arc;
 
 use super::lex::{describe, Piece, Tok};

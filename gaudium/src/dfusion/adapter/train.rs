@@ -1,3 +1,5 @@
+//! One training step of the adapter: its loss, its gradients and the optimizer.
+
 use super::features::{
     adam_bias_correction, adamw_update, extract_cal_features, extract_candidate_features,
     extract_context_features, init_u_entry, squash_residual, validate_inputs, validate_rank,

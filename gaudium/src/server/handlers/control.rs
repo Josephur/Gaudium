@@ -1,3 +1,5 @@
+//! Handlers of everything that generates no text: model loads, engine controls, tokenizing and counting.
+
 use super::super::*;
 
 /// `POST /v1/streams/lookup`: the streamed chat replies still being written, newest first, in the

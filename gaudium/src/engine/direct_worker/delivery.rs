@@ -1,3 +1,5 @@
+//! Runs the next block while the results of the last one are delivered.
+//!
 //! A worker can verify the successor while the previous block's readouts
 //! run on staged rows. The parent alone decides when to display proposals.
 use super::{InsightTap, Remote};

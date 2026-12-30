@@ -1,3 +1,5 @@
+//! Tests of the verify steps' graphs.
+
 use super::*;
 
 fn qwen38_27b_spec() -> ModelSpec {

@@ -1,3 +1,5 @@
+//! Tests of the archive of a prompt's state.
+
 use super::*;
 use crate::engine::qwen4::{direct::planner::DecodePlan, tests::spec_35b};
 

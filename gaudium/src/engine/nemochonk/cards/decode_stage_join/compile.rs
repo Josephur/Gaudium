@@ -1,3 +1,5 @@
+//! Orders a planned writing program and compiles it on a live session.
+
 use super::exact::BF16_JOIN_ENV;
 use super::super::stage_loader::StageFormats;
 use super::helpers::WritingPart;
