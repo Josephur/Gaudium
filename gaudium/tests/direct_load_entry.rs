@@ -1775,13 +1775,14 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     );
     assert!(cli_mtp.contains("--spec mtp") && cli_mtp.contains("--draft-model"), "{cli_mtp}");
 
-    // NemoChonk CLI and Rust preflight both refuse explicit MTP drafter precision/calibration flags
-    // with flag-specific errors instead of silently dropping them.
+    // NemoChonk CLI and Rust preflight both refuse the MTP drafter flags they do not take, by the
+    // flag's name, instead of silently dropping them.
     let act_path = s.0.join("nc-draft-act.txt");
     let cal_path = s.0.join("nc-draft-cal.txt");
     for (flag, extra_args) in [
         ("--draft-fp8", vec!["--draft-fp8", "on"]),
-        ("--draft-head", vec!["--draft-head", "fp8"]),
+        // (taken by name since #1203: this checkpoint has no drafter for it)
+        ("no MTP block", vec!["--draft-head", "fp8"]),
         ("--draft-fp8-act", vec!["--draft-fp8-act", act_path.to_str().unwrap()]),
         ("--draft-fp8-calibrate", vec!["--draft-fp8-calibrate", cal_path.to_str().unwrap()]),
     ] {
@@ -1808,7 +1809,7 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     });
     for (flag, mutate) in [
         ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-        ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(gaudium::engine::step_opts::DraftHead::Fp8))),
+        ("no MTP block", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(gaudium::engine::step_opts::DraftHead::Fp8))),
         ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(act_path.clone()))),
         ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_path.clone()))),
     ] {
