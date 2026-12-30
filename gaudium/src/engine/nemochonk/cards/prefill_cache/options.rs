@@ -14,9 +14,10 @@ use std::ffi::OsStr;
 const SPLIT_SCAN_ENV: &str = "GAUDIUM_NEMO_PREFILL_SCAN_SPLIT";
 const HEAD_PINGPONG_ENV: &str = "GAUDIUM_NEMO_GDP_HEAD_PINGPONG";
 const WAVE_ORDER_ENV: &str = "GAUDIUM_NEMO_PREFILL_DSA_ORDER";
+const SRAM_PANELS_ENV: &str = "GAUDIUM_NEMO_PREFILL_SRAM_PANELS";
 
 /// The settings of every prompt program of a stage, fixed when the stage opens.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PrefillOptions {
     /// Leave out the part of a long context bucket that the tile does not reach
     /// ([`StreamSplit`](crate::engine::nemochonk::sparse::StreamSplit)).
@@ -28,7 +29,24 @@ pub(crate) struct PrefillOptions {
     /// Compute the heads of a recurrent layer in two halves, so that the matrix engine works on one
     /// while the vector cores finish the other.
     pub head_pingpong: bool,
+    /// Keep eligible BF16 MME panel-A activations in the 46 MiB transient SRAM arena (`1` default,
+    /// `0` off-switch via `GAUDIUM_NEMO_PREFILL_SRAM_PANELS=0`).
+    pub sram_panels: bool,
     pub tiles: TileOptions,
+}
+
+impl Default for PrefillOptions {
+    fn default() -> Self {
+        Self {
+            split_scan: false,
+            mask_tail: false,
+            wave_order: WaveOrder::Listed,
+            dag_order: PrefillDagOrder::default(),
+            head_pingpong: false,
+            sram_panels: true,
+            tiles: TileOptions::default(),
+        }
+    }
 }
 
 impl PrefillOptions {
@@ -83,6 +101,11 @@ impl PrefillOptions {
         };
         let split_scan = on(SPLIT_SCAN_ENV)?;
         let head_pingpong = on(HEAD_PINGPONG_ENV)?;
+        let sram_panels = match get(SRAM_PANELS_ENV).as_deref() {
+            None | Some("1") => true,
+            Some("0") => false,
+            Some(other) => return Err(format!("{SRAM_PANELS_ENV} is 0 or 1, not {other:?}")),
+        };
         let wave_order = match get(WAVE_ORDER_ENV).as_deref() {
             None | Some("listed") => WaveOrder::Listed,
             Some("time") => WaveOrder::Time,
@@ -91,7 +114,15 @@ impl PrefillOptions {
         let dag_order = PrefillDagOrder::parse(get(DAG_ORDER_ENV).as_deref())?
             .with_schedule(Schedule::parse(get(SCHED_ENV).as_deref().map(OsStr::new))?);
         let mask_tail = parse_mask_tail(get(MASK_TAIL_ENV).as_deref(), automatic)?;
-        Ok(Self { split_scan, mask_tail, wave_order, dag_order, head_pingpong, tiles: TileOptions::parse_in(&get, area)? })
+        Ok(Self {
+            split_scan,
+            mask_tail,
+            wave_order,
+            dag_order,
+            head_pingpong,
+            sram_panels,
+            tiles: TileOptions::parse_in(&get, area)?,
+        })
     }
 
     /// Leave an explicit prefill policy alone when only the writing schedule was automatic.

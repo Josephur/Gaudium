@@ -69,6 +69,11 @@ pub(crate) fn plan_cached_stage_prefill(
 ) -> Result<PlannedStagePrefill, String> {
     let sub_rows = key.sub_rows;
     let on_chip = activation::arena(arena.moe_sram, sram_arena)?;
+    let gdp_sram = if options.sram_panels && !arena.formats.lbf16_trunk && !arena.formats.lbf16_head {
+        sram_arena
+    } else {
+        None
+    };
     if sub_rows < 32 || !sub_rows.is_multiple_of(GDP_CHUNK_TOKENS) {
         return Err(format!(
             "plan_cached_stage_prefill requires sub_rows >= 32 multiple of {GDP_CHUNK_TOKENS}, got {sub_rows}"
@@ -475,7 +480,8 @@ pub(crate) fn plan_cached_stage_prefill(
             (MixerWeightsPlan::Gdp(gp), Some(tile), Some(staging)) => {
                 let state = bound_lane.gdp[state_of(gdp_index_of_block)?];
                 emit_gdp_loop(
-                    launcher, tile, blk_plan, gp, state, gdp_geom, staging, piece_input()?, &mut dags, &mut on_pinned,
+                    launcher, tile, blk_plan, gp, state, gdp_geom, staging, gdp_sram, piece_input()?, &mut dags,
+                    &mut on_pinned,
                 )?;
             }
             (MixerWeightsPlan::SparseMqa(sp), Some(tile), Some(staging)) => {
@@ -491,6 +497,7 @@ pub(crate) fn plan_cached_stage_prefill(
                     blk_plan,
                     gp,
                     arena_base,
+                    gdp_sram,
                     bound_lane,
                     gdp_geom,
                     gdp_index_of_block,

@@ -134,6 +134,7 @@ pub(super) fn emit_gdp_loop(
     state: BoundGdpBlock,
     geom: GdpGeometry,
     staging: &Staging,
+    gdp_sram: Option<Span>,
     input: MixerInput,
     dags: &mut Vec<PlannedPrefillDag>,
     mut on_pinned: OnPinned,
@@ -145,7 +146,7 @@ pub(super) fn emit_gdp_loop(
         let (parity, conv) = emit_gdp_mixer_chunk(
             launcher, gp, &gw, state, geom, tile.ctrl, tile.d, tile.s, geom.heads, geom.conv_channels,
             geom.heads * GDP_DV, PIECE_ROWS, key.state_parity, key.conv_slot_in, tile.norm_eps, tile.max_forget, from,
-            to, work, input, false, NextReadSpec::None, tile.options.head_pingpong, &mut body, &mut on_pinned,
+            to, work, gdp_sram, input, false, NextReadSpec::None, tile.options.head_pingpong, &mut body, &mut on_pinned,
         )?;
         same_state(block, state, key, parity.into(), conv)?;
         Ok(body)

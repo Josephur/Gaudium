@@ -20,10 +20,12 @@ use crate::engine::nemochonk::recurrent::{
 };
 use crate::engine::nemochonk::state::BoundLaneState;
 use g2cf_exec::{
-    arena::Span,
+    arena::{Span, CACHE_LINE, SCAL_BARRIER_BYTES, SRAM_BYTES},
     packets::dag::{EdmaTransfer, Node, Operation},
     tpc::Element,
 };
+use g2cf_proto::mem_map::SRAM_BASE_ADDR;
+use crate::decisions::{gdp_panel_sram_plan, sram_usable_below_barrier};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[allow(clippy::too_many_arguments)]
@@ -32,6 +34,7 @@ pub(super) fn emit_gdp_mixer(
     blk_plan: &StageBlockPlan,
     gp: &GdpWeightsPlan,
     arena_base: Span,
+    sram_arena: Option<Span>,
     bound_lane: &BoundLaneState,
     gdp_geom: GdpGeometry,
     gdp_index_of_block: &BTreeMap<usize, usize>,
@@ -121,6 +124,7 @@ pub(super) fn emit_gdp_mixer(
             bi_sub,
             pm_sub,
             block_work,
+            sram_arena,
             input.slice(d, r0, chunk_rows)?,
             ready,
             next_sub,
@@ -218,6 +222,7 @@ pub(super) fn emit_gdp_mixer_chunk(
     block_in: Span,
     post_mixer: Span,
     block_work: Span,
+    sram_arena: Option<Span>,
     input: MixerInput,
     ready: bool,
     mixer_write_next: NextReadSpec,
@@ -277,6 +282,34 @@ pub(super) fn emit_gdp_mixer_chunk(
     }
     let n_waves = wave_specs.len();
     let all_equal_waves = wave_specs.iter().all(|&(_, r)| r == wave_specs[0].1);
+
+    let sram_usable = sram_arena.map_or(0, |sp| {
+        sram_usable_below_barrier(
+            sp.address(),
+            sp.bytes(),
+            SRAM_BASE_ADDR,
+            SRAM_BYTES - SCAL_BARRIER_BYTES,
+            CACHE_LINE,
+        )
+    });
+    let sram_plan = gdp_panel_sram_plan(
+        sram_usable,
+        CACHE_LINE,
+        sub_rows,
+        d,
+        out_dim,
+        gp.proj_precision == DensePrecision::Bf16,
+        ready,
+        all_equal_waves,
+    );
+    let mut input = input;
+    if let (Some(arena), Some(sl)) = (sram_arena, sram_plan.h_mix) {
+        input.bf16 = Some(arena.subspan(sl.offset, sl.bytes).map_err(|e| e.to_string())?);
+    }
+    let s_core = match (sram_arena, sram_plan.core) {
+        (Some(arena), Some(sl)) => arena.subspan(sl.offset, sl.bytes).map_err(|e| e.to_string())?,
+        _ => s_core,
+    };
 
     // Allocate ONE shared wave scratch (`s_prep_y`, `s_kq`, `s_vj`, plus shared `GdpTileWork`
     // spans) reused across all full waves, and per-wave disjoint `(ab, d)` spans so chunk-wise

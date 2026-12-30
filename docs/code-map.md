@@ -2494,6 +2494,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `sampler_penalty.rs`: Penalties and token bias: which token ids count and whether a request leaves anything to choose
 - `server_names.rs`: Whether the host names in a request are names of this server
 - `server_tools.rs`: Tools that the server runs itself: admission, routing, the call budget and what happens to a result
+- `sram_arena.rs`: Transient SRAM arena bounds and disjoint buffer carving for NemoChonk prefill phases
 - `step_eager.rs`: Which decode steps are prepared at load
 - `tensor_bounds.rs`: Alignment, tensor shapes, the lane order of packed rows and the bounds of a draft tree
 - `think_budget.rs`: How a thinking budget caps the reasoning part of a reply

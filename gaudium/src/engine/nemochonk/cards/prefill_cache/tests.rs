@@ -124,13 +124,15 @@ fn prefill_options_validate_explicit_mask_and_other_settings() {
     let set = |var: &'static str, to: &'static str| {
         PrefillOptions::parse(move |name| (name.ends_with(var)).then(|| to.to_owned()), false)
     };
-    let (split, waves, dags, heads) = ("_SCAN_SPLIT", "_DSA_ORDER", "_DAG_ORDER", "_HEAD_PINGPONG");
+    let (split, waves, dags, heads, panels) =
+        ("_SCAN_SPLIT", "_DSA_ORDER", "_DAG_ORDER", "_HEAD_PINGPONG", "_SRAM_PANELS");
     let defaults = PrefillOptions {
         split_scan: false,
         mask_tail: false,
         wave_order: WaveOrder::Listed,
         dag_order: PrefillDagOrder::Listed,
         head_pingpong: false,
+        sram_panels: true,
         tiles: TileOptions::default(),
     };
     for (to, mask_tail) in [("0", false), ("1", true)] {
@@ -139,9 +141,11 @@ fn prefill_options_validate_explicit_mask_and_other_settings() {
     assert!(set("_MASK_TAIL", "2").is_err());
     assert_eq!(set("_MASK_TAIL", "0"), Ok(PrefillOptions::default()));
     assert_eq!(PrefillOptions::parse(|_| None, false), Ok(defaults));
-    for (var, to) in [(split, "0"), (waves, "listed"), (dags, "listed"), (heads, "0")] {
+    for (var, to) in [(split, "0"), (waves, "listed"), (dags, "listed"), (heads, "0"), (panels, "1")] {
         assert_eq!(set(var, to), Ok(defaults));
     }
+    assert_eq!(set(panels, "0"), Ok(PrefillOptions { sram_panels: false, ..defaults }));
+    assert!(set(panels, "2").is_err());
     assert_eq!(set(split, "1"), Ok(PrefillOptions { split_scan: true, ..defaults }));
     let timed = PrefillOptions { wave_order: WaveOrder::Time, ..defaults };
     assert_eq!(set(waves, "time"), Ok(timed));
@@ -274,6 +278,8 @@ enum Check {
     MaskedScan,
     /// The same stage for tiles of so many rows: [`pieces`] compares the ways to run one.
     Tiles(u32),
+    /// Compare GDP mixer BF16 A panel SRAM placement off vs on at `rows` rows.
+    GdpSramPanels(u32),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -282,6 +288,15 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
     let (slots, max_rows) = if census { (2, 16) } else { (1, 4) };
     let (tile_rows, tiles) = match check {
         Check::Tiles(rows) => (rows, TileOptions { split: MixerSplit::Loop, slot_h: 64, pool_pin: true, ..Default::default() }),
+        Check::GdpSramPanels(rows) => (
+            rows,
+            TileOptions {
+                split: if rows > 1024 { MixerSplit::Loop } else { MixerSplit::Off },
+                slot_h: if rows > 1024 { 64 } else { 32 },
+                pool_pin: rows > 1024,
+                ..Default::default()
+            },
+        ),
         _ => (1024, TileOptions::default()),
     };
     let n2_auth = host_table(&DEFS, None).expect("host_table(DEFS)");
@@ -339,7 +354,7 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
 
     let mut stage = plan.stages[rank].clone();
     // Virtual address space for the 1M page census, even where the longer KV state would not fit a card.
-    let state_opts = if census && !matches!(check, Check::Shares | Check::MaskedScan) {
+    let state_opts = if census && !matches!(check, Check::Shares | Check::MaskedScan | Check::GdpSramPanels(_)) {
         stage.usable_hbm_bytes = 256 << 30;
         spec.default_state_opts(1_048_576, 1)
     } else {
@@ -418,6 +433,13 @@ fn check_stage(name: &str, spec: NemoChonkSpec, n_cards: usize, ctx_cap: u64, ra
             pieces::compare(
                 &spec, &arena, backing, sram_arena.backing(), &mut host, &bound_lane, gdp_geom, dsa_geom, &dense_cfgs,
                 &moe_cfgs, &gdp_idx_map, &sp_idx_map, rows, full_fp8,
+            );
+            return;
+        }
+        if let Check::GdpSramPanels(rows) = check {
+            check_gdp_sram_panels(
+                name, &spec, &mut arena, backing, sram_sp, &host, &bound_lane, gdp_geom, dsa_geom,
+                &dense_cfgs, &moe_cfgs, &gdp_idx_map, &sp_idx_map, rows, tiles,
             );
             return;
         }
@@ -2364,7 +2386,7 @@ fn prefill_cache_dsa_contig_kv_transitions_and_command_page_census() {
     let run_one = |spec: &NemoChonkSpec,
                    arena: &StageArenaPlan,
                    backing: Span,
-                   bound_lane: &BoundLaneState,
+                   bound_lane: &crate::engine::nemochonk::state::BoundLaneState,
                    gdp_geom: GdpGeometry,
                    dsa_geom: DsaGeometry,
                    dense_cfgs: &BTreeMap<usize, DenseFfnConfig>,
@@ -2889,4 +2911,123 @@ fn check_masked_scans(cap: u32, buffers: &[Span], mut plan: impl FnMut(PrefillPr
             }
         }
     }
+}
+
+#[test]
+fn gdp_sram_panels_move_bf16_a_with_identical_topology_and_tiled_reuse() {
+    check_stage("Nano-1024", nano_spec_for_tests(), 1, 262_144, 0, false, true, Check::GdpSramPanels(1024));
+    check_stage("Nano-4096-loop", nano_spec_for_tests(), 1, 262_144, 0, false, true, Check::GdpSramPanels(4096));
+    check_stage("Flash-1024-r0", flash_spec_for_tests(), 4, 1_048_576, 0, false, true, Check::GdpSramPanels(1024));
+    check_stage("Flash-4096-loop-r0", flash_spec_for_tests(), 4, 1_048_576, 0, false, true, Check::GdpSramPanels(4096));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_gdp_sram_panels(
+    name: &str,
+    spec: &NemoChonkSpec,
+    arena: &mut StageArenaPlan,
+    backing: Span,
+    sram_sp: Span,
+    host: &HostPinnedLauncher<'_>,
+    bound_lane: &crate::engine::nemochonk::state::BoundLaneState,
+    gdp_geom: GdpGeometry,
+    dsa_geom: DsaGeometry,
+    dense_cfgs: &BTreeMap<usize, DenseFfnConfig>,
+    moe_cfgs: &BTreeMap<usize, MoeBlockConfig>,
+    gdp_idx_map: &BTreeMap<usize, usize>,
+    sp_idx_map: &BTreeMap<usize, usize>,
+    sub_rows: u32,
+    tiles: TileOptions,
+) {
+    use crate::engine::nemochonk::experts::activation::{on_chip, topology};
+    use crate::engine::nemochonk::recurrent::GDP_DV;
+    use g2cf_exec::packets::dag::Dag;
+
+    let count_sram = |dags: &[PlannedPrefillDag]| -> u64 {
+        dags.iter()
+            .map(|d| match &d.kind {
+                PrefillDagKind::SplitLoop(l) => l.body.iter().map(|b| on_chip(&b.nodes, sram_sp)).sum(),
+                _ => on_chip(&d.nodes, sram_sp),
+            })
+            .sum()
+    };
+    let shape_of = |dags: &[PlannedPrefillDag]| {
+        dags.iter()
+            .map(|d| match &d.kind {
+                PrefillDagKind::SplitLoop(l) => {
+                    let inner: Vec<_> = l.body.iter().map(|b| topology(&b.nodes)).collect();
+                    (std::mem::discriminant(&d.kind), Vec::new(), inner)
+                }
+                _ => (std::mem::discriminant(&d.kind), topology(&d.nodes), Vec::new()),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let key = PrefillProgramKey {
+        full_only: false,
+        lane: 0,
+        sub_rows,
+        border_row_offset: 0,
+        ctx_bucket: 8_192,
+        state_parity: 0,
+        conv_slot_in: 0,
+        want_all_hidden: false,
+        want_last_row_head: arena.rank + 1 == arena.world_size,
+        expert_class: ExpertClass::Reading,
+    };
+    let opts_off = PrefillOptions { sram_panels: false, tiles, ..Default::default() };
+    let opts_on = PrefillOptions { sram_panels: true, ..opts_off };
+
+    let off = plan_cached_stage_prefill(
+        host, spec, arena, backing, Some(sram_sp), bound_lane, gdp_geom, dsa_geom,
+        dense_cfgs, moe_cfgs, gdp_idx_map, sp_idx_map, key, true, opts_off, |_| Ok(()),
+    ).unwrap();
+    let on = plan_cached_stage_prefill(
+        host, spec, arena, backing, Some(sram_sp), bound_lane, gdp_geom, dsa_geom,
+        dense_cfgs, moe_cfgs, gdp_idx_map, sp_idx_map, key, true, opts_on, |_| Ok(()),
+    ).unwrap();
+
+    assert_eq!(shape_of(&off.dags), shape_of(&on.dags), "{name}: topology changed");
+    let delta = count_sram(&on.dags) - count_sram(&off.dags);
+    let d = spec.dim as u64;
+    let out_dim = u64::from(gdp_geom.heads) * u64::from(GDP_DV);
+    let gdp_blocks = arena.blocks.iter().filter(|b| matches!(b.mixer, MixerWeightsPlan::Gdp(_))).count() as u64;
+    assert!(gdp_blocks > 0);
+    let per_core = 1024 * out_dim * 2;
+    let per_hmix = 4 * 1024 * d * 2;
+    if tiles.split == MixerSplit::Loop {
+        assert_eq!(delta, gdp_blocks * (per_hmix + per_core), "{name}: unexpected SRAM bytes");
+    } else {
+        assert!(delta >= gdp_blocks * per_core, "{name}: expected at least s_core on-chip");
+        assert!(delta <= gdp_blocks * (per_hmix + per_core), "{name}: exceeded GDP A upper bound");
+    }
+
+    let bufs = [backing, sram_sp];
+    for (i, dag) in on.dags.iter().enumerate() {
+        match &dag.kind {
+            PrefillDagKind::Compute | PrefillDagKind::AttentionWave => {
+                let wired = Dag::with_tiled_reuse(dag.nodes.clone(), &bufs, &dag.reuse)
+                    .unwrap_or_else(|e| panic!("{name} dag[{i}]: {e:?}"));
+                Dag::tiled_window_pages(&wired, &dag.reuse, 128)
+                    .unwrap_or_else(|e| panic!("{name} dag[{i}] pages: {e:?}"));
+            }
+            PrefillDagKind::SplitLoop(l) => {
+                for (bi, b) in l.body.iter().enumerate() {
+                    let wired = Dag::with_tiled_reuse(b.nodes.clone(), &bufs, &b.reuse)
+                        .unwrap_or_else(|e| panic!("{name} dag[{i}].body[{bi}]: {e:?}"));
+                    Dag::tiled_window_pages(&wired, &b.reuse, 128)
+                        .unwrap_or_else(|e| panic!("{name} dag[{i}].body[{bi}] pages: {e:?}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    arena.formats.lbf16_trunk = true;
+    let lbf16_on = plan_cached_stage_prefill(
+        host, spec, arena, backing, Some(sram_sp), bound_lane, gdp_geom, dsa_geom,
+        dense_cfgs, moe_cfgs, gdp_idx_map, sp_idx_map, key, true, opts_on, |_| Ok(()),
+    ).unwrap();
+    assert_eq!(count_sram(&lbf16_on.dags), count_sram(&off.dags), "{name}: lbf16_trunk touched SRAM");
+    arena.formats.lbf16_trunk = false;
 }
