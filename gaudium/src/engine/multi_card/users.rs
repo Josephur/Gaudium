@@ -135,17 +135,10 @@ impl LaneFeed for CardFeed<'_> {
             if desk.closed {
                 return FeedHead::End;
             }
-            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
-            {
-                desk = self.hall.bell.wait(desk).unwrap_or_else(|e| e.into_inner());
-            }
-            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
-            {
-                let Some(awake) = crate::threads::wait_for_signal(&self.hall.bell, desk) else {
-                    return FeedHead::End;
-                };
-                desk = awake;
-            }
+            let Some(awake) = crate::threads::wait_for_signal(&self.hall.bell, desk) else {
+                return FeedHead::End;
+            };
+            desk = awake;
         }
     }
 
@@ -243,7 +236,7 @@ fn hand_out(hall: &Hall, feed: &mut dyn LaneFeed, together: Option<usize>, numbe
         let mut desk = hall.desk();
         let view: Vec<LaneView> = desk.cards.iter().flat_map(|c| c.view.iter().cloned()).collect();
         let failed = desk.cards.iter().any(|c| c.over.is_some());
-        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let failed = failed || crate::panic_guard::hit().is_some();
         let idle = desk.cards.iter().all(|c| c.there.users.load(Ordering::Acquire) == 0);
         if failed {

@@ -1,7 +1,7 @@
 //! Coordinator for the native per-card workers. Selection, snapshots and
 //! validation are barriers outside the timed pipeline calls.
 use super::*;
-use crate::engine::multi_card::worker::{pump_card, read_reply, write_cmd, WorkerCmd, WorkerReply};
+use crate::engine::multi_card::worker::{pump_card_peer, read_reply, write_cmd, WorkerCmd, WorkerReply};
 use plan::Phase;
 
 pub(super) struct Cluster {
@@ -94,7 +94,8 @@ impl Cluster {
         }
         let mut all = Vec::new();
         for (i, m) in self.cards.members.iter_mut().enumerate() {
-            match read_reply(&mut m.sock).map_err(|e| format!("rank {i} {operation}: {e}"))? {
+            let mut input = m.reader(None);
+            match read_reply(&mut input).map_err(|e| format!("rank {i} {operation}: {e}"))? {
                 WorkerReply::Rapid(data, scores) => {
                     let text = group::receipt(&data, i, self.pids[i], self.operation)?;
                     all.push((text.to_owned(), scores));
@@ -211,11 +212,13 @@ impl Cluster {
                 inputs.push(tx);
                 let report = done.clone();
                 let sock = &member.sock;
+                let peer = member.handle.peer();
                 let live = &*cards.live;
                 let rings = &cards.rings;
                 scope.spawn(move || {
-                    pump_card(
+                    pump_card_peer(
                         sock,
+                        peer,
                         (live, rank),
                         rx,
                         |&i| WorkerCmd::RunTile {

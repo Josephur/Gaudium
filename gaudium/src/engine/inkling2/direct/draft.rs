@@ -173,11 +173,7 @@ fn head_bias(head: &[u8], b: &[u8]) -> Result<Vec<u8>> {
         let parts: Vec<_> = head.chunks(part).map(|p| s.spawn(move || p.chunks_exact(row).flat_map(dot).collect::<Vec<u8>>())).collect();
         let mut bytes = Vec::new();
         for part in parts {
-            let part = crate::threads::wait(part);
-            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
-            let part = part.expect("a sum of products does not panic");
-            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
-            let part = part?;
+            let part = crate::threads::wait_or_unwind(part)?;
             bytes.extend(part);
         }
         Ok(bytes)

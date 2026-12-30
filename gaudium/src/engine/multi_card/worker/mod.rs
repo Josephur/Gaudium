@@ -42,6 +42,7 @@ pub use launch::{
     build_chain_rings, configure_worker_command, configure_worker_command_with_flag, pump_card,
     WorkerHandle,
 };
+pub(crate) use launch::pump_card_peer;
 pub use serve::{serve_card_worker, serve_card_worker_with, CardStageBackend, NoBreak, TileBreak};
 pub use prefix_bytes::PrefixBytes;
 pub use wire_cmd::{read_cmd, read_reply, write_cmd, write_reply};

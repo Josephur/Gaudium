@@ -543,8 +543,8 @@ pub(super) fn await_start(child: &mut Child, socket: &UnixStream, stop: &LoadSto
                 Some(own) => stoppable = own,
                 None => return,
             }
-        } else if super::direct_left::gone(&child.try_wait()) {
-            // (what it said just before it left is still there)
+        } else if super::direct_left::gone(&child.try_wait()) || super::direct_left::faulted(child.id()) {
+            // (what it said just before it left or faulted is still there)
             take_stoppable(socket);
             return;
         }
