@@ -7,7 +7,7 @@
 //! the model called a server-side tool, then its `mcp_tool_result`), streamed in that order, and
 //! its usage sums every round.
 //!
-//! Every decision of the loop is verified (`verified/server_tools.bend`): whether a request with
+//! Every decision of the loop is verified (`gaudium/decisions/src/server_tools.rs`): whether a request with
 //! tool servers runs, where a call goes, whether a round's calls run and whether another round
 //! follows, and the bounds on calls and result sizes. The runner of the tools is a trait
 //! ([`ServerTools`]), so other tools the server runs itself use the same loop.
@@ -25,7 +25,7 @@ use super::stream_out::{KeepAlive, SseSink};
 use super::{run_chat, write_json, Api, AppState, CancelEntry};
 use crate::core::tool_calls::{stop_reason_name, GenEnd};
 use crate::json::{parse_json, JsonValue};
-use crate::verified::{
+use crate::decisions::{
     ge_model_ended, pc_prefill_rows, pc_reused_rows, sv_admit, sv_admit_is_none, sv_admit_runs,
     sv_budget_spent, sv_call_runs, sv_calls_take, sv_goes_on_live, sv_next, sv_route,
     sv_route_clash, sv_route_server, sv_runs, sv_tokens_left, sv_waits_client, SvAdmit,

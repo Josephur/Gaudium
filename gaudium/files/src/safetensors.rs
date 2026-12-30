@@ -19,7 +19,7 @@ use crate::json::{parse_json_bytes, JsonError, JsonValue};
 /// Maximum elements decoded per temporary chunk when [`SafetensorsStore::tensor_data`]
 /// materializes a lazy tensor into an owned byte buffer (`<= 2 MiB` for BF16, `<= 4 MiB` for F32),
 /// avoiding a second full-size allocation alongside the output `Vec<u8>`.
-// TODO(rusty-bends-overhaul): lazy tensor materialization checks element/byte overflow, keeps its
+// TODO(proof #1217): lazy tensor materialization checks element/byte overflow, keeps its
 // temporary decode chunk <= 4 MiB (or one row when `cols > LAZY_DECODE_CHUNK_ELEMS`), and writes
 // every row once into `out`.
 pub const LAZY_DECODE_CHUNK_ELEMS: u64 = 1 << 20;
@@ -121,7 +121,7 @@ impl Pin {
     }
 
     /// An error once `path` names another file, or the same file with other bytes.
-    // TODO(rusty-bends-overhaul): a file that was replaced, cut, or written with a new time is never called the same.
+    // TODO(proof #1217): a file that was replaced, cut, or written with a new time is never called the same.
     pub fn check(&self) -> Result<(), SafetensorsError> {
         match Self::of(&self.path) {
             Ok(now) if now == *self => Ok(()),
@@ -391,7 +391,7 @@ impl SafetensorsStore {
     /// A pipeline component uses the same index and shard format with its own stem.
     #[cfg_attr(feature = "rattle", track_caller)]
     pub fn open_component(dir: &Path, stem: &str) -> Result<Self, SafetensorsError> {
-        // TODO(rusty-bends-overhaul): a component stem names a file in this directory only.
+        // TODO(proof #1217): a component stem names a file in this directory only.
         if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
             return Err(SafetensorsError::Io("invalid component stem".into()));
         }
@@ -521,7 +521,7 @@ impl SafetensorsStore {
 
     /// An error once a file of this store is not what it was when its header was checked. A load asks before it
     /// copies the first tensor: it opens the store ahead of the card, and may have waited for that long.
-    // TODO(rusty-bends-overhaul): what a load copies comes from the files whose headers were checked.
+    // TODO(proof #1217): what a load copies comes from the files whose headers were checked.
     pub fn unchanged(&self) -> Result<(), SafetensorsError> {
         self.others.iter().chain(self.shards.iter().map(MappedShard::pin)).try_for_each(Pin::check)
     }
@@ -540,7 +540,7 @@ impl SafetensorsStore {
     }
 
     /// Sum of declared tensor bytes. File padding and index bytes are excluded.
-    // TODO(rusty-bends-overhaul): the sum is exact or rejected before usize overflow.
+    // TODO(proof #1217): the sum is exact or rejected before usize overflow.
     pub fn total_tensor_bytes(&self) -> Option<usize> {
         self.tensors.values().try_fold(0usize, |n, tensor| n.checked_add(tensor.nbytes))
     }

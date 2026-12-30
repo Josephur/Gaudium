@@ -22,7 +22,7 @@ pub(super) const fn prompt_first(tiles: &TileOptions, border_rows: u32) -> bool 
 ///
 /// With one length resident at a time, only those of a prompt of 8K; with a narrow width for the
 /// prompts up to 8K, only the length after it.
-// TODO(rusty-bends-overhaul): no length twice, none below `rows` unless the context itself is, none above it.
+// TODO(proof #1217): no length twice, none below `rows` unless the context itself is, none above it.
 pub(super) fn prepared_lengths(rows: u32, max_len: u32, pool_pin: bool, two_widths: bool) -> Result<Vec<u32>, String> {
     let targets: &[u32] = match rows {
         _ if two_widths => &[32_768],
@@ -49,7 +49,7 @@ pub(super) fn prepared_lengths(rows: u32, max_len: u32, pool_pin: bool, two_widt
 /// Whether a load prepares only the few decode programs the pin leaves room for in the common
 /// command area: there the rest of the pages belongs to the experts of the prompt. The wide area
 /// holds the whole set beside both tile widths (9,799 pages for one user, with 28,100 free).
-// TODO(rusty-bends-overhaul): the pin shortens the decode programs of the start only where the
+// TODO(proof #1217): the pin shortens the decode programs of the start only where the
 // session has no more than the common pages.
 pub(super) const fn decode_set_short(pool_pin: bool, pool: u64) -> bool {
     pool_pin && pool <= POOL_PAGES
@@ -58,7 +58,7 @@ pub(super) const fn decode_set_short(pool_pin: bool, pool: u64) -> bool {
 /// The free pages without which no further decode program is prepared at the start. With the pin
 /// the first two, for one token and for a draft, may take half of the decode reserve; the others
 /// of a whole set (`short` false) leave what two resident widths were promised.
-// TODO(rusty-bends-overhaul): no decode program of the start takes pages below the floor of its load.
+// TODO(proof #1217): no decode program of the start takes pages below the floor of its load.
 pub(super) const fn decode_floor(pool_pin: bool, short: bool, prepared: usize) -> usize {
     if pool_pin && prepared < 2 {
         POOL_PIN_DECODE_RESERVE_PAGES as usize / 2
@@ -83,7 +83,7 @@ pub(super) enum Keep {
 /// Which expert programs of prompt tiles of `rows` stay when only `full` tiles are common.
 ///
 /// `ready` are the programs of the full width; `fits` tells whether both widths have room.
-// TODO(rusty-bends-overhaul): a width other than `full` never pushes out the experts of `full`.
+// TODO(proof #1217): a width other than `full` never pushes out the experts of `full`.
 pub(super) fn keep_width(rows: u32, full: u32, bucketed: bool, ready: bool, fits: impl FnOnce() -> Result<bool, String>) -> Result<Keep, String> {
     let common = SUPPORTED_PREFILL_TILE_ROWS.contains(&rows) || (bucketed && is_canonical_wide_prefill_rows(rows));
     let own = common && (rows == full || !ready || (bucketed && rows < NEMOCHONK_TILE_ROWS));
@@ -98,7 +98,7 @@ pub(super) fn keep_width(rows: u32, full: u32, bucketed: bool, ready: bool, fits
 
 /// Whether the experts of a second, narrower tile width stay resident beside those of the full one,
 /// with the largest prompt program of any length and [`BESIDE_RESERVE_PAGES`].
-// TODO(rusty-bends-overhaul): both widths of experts fit the cache and, with the prompt programs, the pool.
+// TODO(proof #1217): both widths of experts fit the cache and, with the prompt programs, the pool.
 fn both_widths_fit(full: StagePages, narrow: StagePages, both_prompts: bool, [held, blocks, capacity]: [usize; 3], pool: u64) -> bool {
     let prompts = if both_prompts { full.prefill + narrow.prefill } else { full.prefill.max(narrow.prefill) };
     held + blocks <= capacity && full.all_moe + narrow.all_moe + prompts + BESIDE_RESERVE_PAGES <= pool
@@ -108,7 +108,7 @@ fn both_widths_fit(full: StagePages, narrow: StagePages, both_prompts: bool, [he
 /// settings count on (`wanted`, [`TileOptions::wide_commands`]), which only a session on the Reports
 /// image of the process's own profile has. The plan of the load counted on them too, so a stage
 /// that cannot have them does not open its card.
-// TODO(rusty-bends-overhaul): a session is asked for exactly the pages its page rules count, or not opened.
+// TODO(proof #1217): a session is asked for exactly the pages its page rules count, or not opened.
 pub(super) fn session_wide(wanted: u64, compact_reports: bool, reader_images: bool) -> Result<u64, String> {
     match (wanted, compact_reports, reader_images) {
         (0, ..) => Ok(0),
@@ -172,7 +172,7 @@ impl PoolBudget {
 
     /// An unpriced donor is budgeted as a full build. If that requires eviction, give up the
     /// borrowed references while all their programs still have a cache owner.
-    // TODO(rusty-bends-overhaul): reclaim for a full build holds no donor pages on behalf of the build.
+    // TODO(proof #1217): reclaim for a full build holds no donor pages on behalf of the build.
     pub(super) fn target_for_build<D>(&self, donor: &mut Option<D>, built: Option<usize>, free: usize) -> usize {
         let target = self.target_free(built);
         if built.is_none() && free < target {
@@ -222,7 +222,7 @@ impl DirectStageBackend {
     /// a wider full tile. Short prompts and the rest of long ones run in them. Only a session with
     /// the wide command area does so: in the common one the decode programs need those pages (with
     /// both widths resident, one prompt program left 1,710 pages free).
-    // TODO(rusty-bends-overhaul): a second width is prepared only in the wide command area and only
+    // TODO(proof #1217): a second width is prepared only in the wide command area and only
     // where `both_widths_fit` holds for both prompt programs.
     pub(super) fn narrow_prepared(&self) -> Result<bool, String> {
         Ok(narrow_wanted(self.prefill_options.tiles.pool_pages, self.two_widths()) && self.widths_fit(NEMOCHONK_TILE_ROWS, true)?)
@@ -269,7 +269,7 @@ impl DirectStageBackend {
     /// A resident program to build the one of `key` from, and the pages that then takes if only its
     /// index scans are built. A tile takes from the same tile of its user at another context length;
     /// from other users only a load that shares across them.
-    // TODO(rusty-bends-overhaul): programs of another user are offered only as `CrossLane` or as the
+    // TODO(proof #1217): programs of another user are offered only as `CrossLane` or as the
     // `others` of `SameUser`, and `own` holds programs of the same user, tile and state slots alone.
     pub(super) fn prefill_donor(&self, key: PrefillProgramKey) -> Result<Option<(PrefillDonor, Option<usize>)>, String> {
         let tiles = self.prefill_options.tiles;

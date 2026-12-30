@@ -72,7 +72,7 @@ pub(super) const PAIR_DOWN: u32 = 9;
 
 /// A layer's table: its bounds, and `next`, those of the rows behind it. A layer of `None` stands in
 /// front of the first.
-// TODO(rusty-bends-overhaul): every pair a kernel reads is written once, and holds 0, which the unused
+// TODO(proof #1217): every pair a kernel reads is written once, and holds 0, which the unused
 // lanes and the first norm's zero rows carry.
 pub(super) fn bounds_table(layer: Option<&Bounds>, next: Option<&Bounds>) -> Result<Vec<u8>> {
     let mut pairs = [[0f32; 2]; BOUNDS as usize / 2];
@@ -135,7 +135,7 @@ pub(super) fn lane_bytes(v: &[f32], width: u32) -> Result<Vec<u8>> {
 }
 
 /// The lane of element `e` of a head: the two elements of a rotation pair lie side by side.
-// TODO(rusty-bends-overhaul): distinct elements of a head get distinct lanes below 128.
+// TODO(proof #1217): distinct elements of a head get distinct lanes below 128.
 fn lane(e: usize, t: &Tower) -> usize {
     let part = (t.head_dim / t.turns) as usize;
     let (half, at) = (part / 2, e % part);

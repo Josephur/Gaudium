@@ -26,7 +26,7 @@ pub mod vision;
 use crate::engine::insight::{self as tapl, TapModel, Unit};
 use crate::engine::mem_report::MemReport;
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::verified::HbmCat;
+use crate::decisions::HbmCat;
 
 /// Step-tap geometry for NemoChonk (Mistral 5): every trunk block exposes `L{b}_out` (hidden
 /// width `dim` BF16) and every Sparse MQA block exposes its query/key caches (`L{b}_qb` /
@@ -46,7 +46,7 @@ pub fn tap_model(spec: &ModelSpec) -> Result<TapModel, String> {
         unit: Unit::Layer,
         units,
         hidden: spec.hidden,
-        hidden_stride: crate::verified::nc_bf16_row(spec.hidden),
+        hidden_stride: crate::decisions::nc_bf16_row(spec.hidden),
         hidden_bf16: true,
         default_radar_unit: tapl::default_radar_unit(units, &attention),
         attention_units: attention,

@@ -58,7 +58,7 @@ pub fn step_dtypes(spec: &ModelSpec) -> Option<StepDtypes> {
     })
 }
 
-// TODO(rusty-bends-overhaul): A described step has a final layer, valid attention
+// TODO(proof #1217): A described step has a final layer, valid attention
 // dimensions, and a slot plan that covers each routed layer's one-row pass.
 fn step_shape_is_describable(spec: &ModelSpec) -> bool {
     if spec.n_layers == 0 || spec.validate().is_err() {
@@ -95,14 +95,14 @@ fn step_shape_is_describable(spec: &ModelSpec) -> bool {
             || (0..spec.n_layers).all(|layer| {
                 if let Some(ar) = &spec.autoround_plan {
                     if ar.layer(layer as usize).is_some() {
-                        return ar.hot == 0 || crate::verified::ms_pass_ok(1, ar.hot_rows);
+                        return ar.hot == 0 || crate::decisions::ms_pass_ok(1, ar.hot_rows);
                     }
                 }
                 (slots.layer_slots(layer, spec.n_layers, spec.n_experts) == spec.n_experts
-                    || crate::verified::ms_pass_ok(1, slots.rows))
+                    || crate::decisions::ms_pass_ok(1, slots.rows))
                     && (!crate::engine::moe_pack::is_packed(spec, layer)
                         || slots.hot == 0
-                        || crate::verified::ms_pass_ok(1, slots.hot_rows))
+                        || crate::decisions::ms_pass_ok(1, slots.hot_rows))
             }))
 }
 
@@ -176,7 +176,7 @@ mod tests {
     fn step_dtypes_decline_a_routed_slot_plan_that_cannot_hold_one_row() {
         let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
         spec.moe_routed = true;
-        spec.moe_slots.plan = crate::verified::MsPlan::MsSpill(16, 1);
+        spec.moe_slots.plan = crate::decisions::MsPlan::MsSpill(16, 1);
         assert!(step_dtypes(&spec).is_none());
 
         spec.moe_slots.rows = 1;

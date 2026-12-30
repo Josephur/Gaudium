@@ -17,7 +17,7 @@ use g2cf_exec::arena::CACHE_LINE;
 ///   BF16 `BLayout::Kn` reduction order across all widths.
 /// - `n_waves` strictly bounds every possible routing distribution (including adversarial hot
 ///   experts splitting across consecutive waves).
-// TODO(rusty-bends-overhaul): p_w1, p_w2 are invariant to rows and BankStorage; slot_rows <= 32;
+// TODO(proof #1217): p_w1, p_w2 are invariant to rows and BankStorage; slot_rows <= 32;
 // n_waves >= required waves for every valid routing table of (num_experts, top_k, rows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WidePlan {
@@ -103,7 +103,7 @@ impl WidePlan {
                 let s_wave = w.min(64);
                 (s_wave, u_max.div_ceil(w))
             } else {
-                // TODO(rusty-bends-overhaul): double both wave limits together on extended tiles. Keep the
+                // TODO(proof #1217): double both wave limits together on extended tiles. Keep the
                 // slot height, full reduction and number of pieces unchanged.
                 let s_wave = if rows > 1024 && w == 32 { 64 } else { 32 };
                 // Charge an expert's last slot 1/w and each earlier (full) slot 1/s_wave.
@@ -112,7 +112,7 @@ impl WidePlan {
                 // The final wave costs > 0. With u used experts, at most (kt-u)/slot_rows
                 // full slots precede their last slots. The bound increases with u since
                 // one more last slot displaces at most one cheaper full slot.
-                // TODO(rusty-bends-overhaul): ceil(total charge) covers every pack_waves split.
+                // TODO(proof #1217): ceil(total charge) covers every pack_waves split.
                 let full = (kt - u_max) / slot_rows;
                 let nw = (u_max * s_wave + full * w).div_ceil(w * s_wave);
                 (s_wave, nw)
@@ -311,7 +311,7 @@ pub struct WideMoeScratchLayout {
     pub total_bytes: u64,
 }
 
-// TODO(rusty-bends-overhaul): both shared FP8 kernels produce a full vector of 64 FP32 scales per row.
+// TODO(proof #1217): both shared FP8 kernels produce a full vector of 64 FP32 scales per row.
 pub(super) fn shared_scale_bytes(rows: u32) -> u64 {
     u64::from(rows) * 64 * size_of::<f32>() as u64
 }
@@ -324,7 +324,7 @@ impl WideMoeScratchLayout {
 
     /// Computes exact cache-line-aligned HBM scratch slices for `rows` tokens with an optional
     /// load-time compacted `d_exp_live <= cfg.expert_hidden_dim`.
-    // TODO(rusty-bends-overhaul): every scratch slice is pairwise disjoint, 128-byte aligned,
+    // TODO(proof #1217): every scratch slice is pairwise disjoint, 128-byte aligned,
     // sized identically to the tensor views bound in `WideMoeSchedule`, and fits in `total_bytes`.
     pub fn plan_with_live(
         cfg: &MoeBlockConfig,
@@ -400,7 +400,7 @@ impl WideMoeScratchLayout {
         let h_rows = if plan.layout_mode == 0 { pooled } else { wave_rows };
         let mut h_bufs = [None; 2];
         for q in 0..plan.p_w1 as usize {
-            // TODO(rusty-bends-overhaul): reserve a separate contiguous Compact output for every wave in a chain.
+            // TODO(proof #1217): reserve a separate contiguous Compact output for every wave in a chain.
             let bytes = h_rows * hp1 * 2;
             let reserve = bytes.checked_mul(u64::from(plan.chain_width())).ok_or("wave chain size")?;
             let mut first = take(&mut cur, reserve)?;
@@ -531,7 +531,7 @@ impl WideMoeScratchLayout {
     }
 
     /// [`Self::max_bytes_for_v2_slot_h`] with `overlap` given instead of read from the setting.
-    // TODO(rusty-bends-overhaul): no plan of 1..=max_rows rows takes more, with either bank budget.
+    // TODO(proof #1217): no plan of 1..=max_rows rows takes more, with either bank budget.
     pub(super) fn max_bytes_for_v2_as(
         cfg: &MoeBlockConfig,
         max_rows: u32,

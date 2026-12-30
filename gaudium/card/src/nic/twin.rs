@@ -7,11 +7,11 @@
 //! with, and what the tests run against the scenario files of `firmware/nic-core/check/` (the
 //! files the firmware itself passes under two emulators).
 //!
-//! Index arithmetic (rows of a buffer, rows of the query block) goes through the verified core
-//! (`verified/nic_core.bend`); the sums and products are telemetry.
+//! Index arithmetic (rows of a buffer, rows of the query block) goes through the decision crate
+//! (`gaudium/decisions/src/nic_core.rs`); the sums and products are telemetry.
 
 use super::layout as fw;
-use crate::verified as v;
+use crate::decisions as v;
 
 mod observe;
 mod steer;

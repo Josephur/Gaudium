@@ -30,7 +30,7 @@ impl KvCacheFormat {
     }
 
     /// Exact bytes stored per cached token for one Sparse MQA layer.
-    // TODO(rusty-bends-overhaul): prove kv_bytes_per_token matches SparseMQA cache stride and
+    // TODO(proof #1217): prove kv_bytes_per_token matches SparseMQA cache stride and
     // is divisible by 4 for all valid (n_kv_heads, head_dim) with head_dim % 128 == 0.
     pub fn bytes_per_token(self, n_kv_heads: u64, head_dim: u64) -> Result<u64, SpecError> {
         let kv_width = cmul(2, cmul(n_kv_heads, head_dim, "kv_heads*head_dim")?, "2*kv")?;
@@ -79,7 +79,7 @@ impl IndexerCacheFormat {
     }
 
     /// Exact bytes stored per cached token for one indexer key cache.
-    // TODO(rusty-bends-overhaul): prove indexer_bytes_per_token matches indexer cache stride.
+    // TODO(proof #1217): prove indexer_bytes_per_token matches indexer cache stride.
     pub fn bytes_per_token(self, index_head_dim: u64) -> Result<u64, SpecError> {
         match self {
             Self::Bf16 => cmul(index_head_dim, 2, "bf16 indexer bytes/tok"),
@@ -121,7 +121,7 @@ impl StatePlanOpts {
     /// Applies explicit attention K/V and/or indexer key format overrides consistently to both
     /// trunk Sparse MQA blocks and built-in MTP layers (`None` preserves the checkpoint defaults
     /// from [`NemoChonkSpec::default_state_opts`]: exact BF16 attention K/V + FP8 indexer keys).
-    // TODO(rusty-bends-overhaul): prove trunk and MTP cache formats agree across PlacementRequest,
+    // TODO(proof #1217): prove trunk and MTP cache formats agree across PlacementRequest,
     // StageArenaPlan, LaneStatePlan, and DsaGeometry for every explicit override while keeping
     // None/BF16 defaults untouched.
     pub const fn with_cache_formats(
@@ -242,7 +242,7 @@ impl NemoChonkSpec {
     }
 
     /// Computes exact mutable state byte requirements for one trunk block under `opts`.
-    // TODO(rusty-bends-overhaul): prove block_state_bytes covers every byte touched by GDP
+    // TODO(proof #1217): prove block_state_bytes covers every byte touched by GDP
     // conv/recurrence and SparseMQA KV/indexer caches across `lanes` and `context_len`.
     pub fn block_state_bytes(
         &self,

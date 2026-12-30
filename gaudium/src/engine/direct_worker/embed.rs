@@ -37,7 +37,7 @@ pub(super) fn open(w: &mut Link, embeds: bool, cfg: &EngineConfig) -> io::Result
     }
     Ok(())
 }
-// TODO(rusty-bends-overhaul): the worker embeds exactly when its parent planned an embedding load
+// TODO(proof #1217): the worker embeds exactly when its parent planned an embedding load
 // and preserves the admitted slot count, batch size, and pooling mode.
 pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<()> {
     cfg.embed_mode = w.flag()?;
@@ -98,7 +98,7 @@ fn send_vectors(w: &mut Link, r: &EmbedReport) -> io::Result<()> {
     }
     w.flush()
 }
-// TODO(rusty-bends-overhaul): the parent sizes the reply from its own request, never from the reply.
+// TODO(proof #1217): the parent sizes the reply from its own request, never from the reply.
 fn recv_vectors(w: &mut Link, texts: usize, dims: usize) -> io::Result<(usize, Vec<Vec<f32>>)> {
     let batches = w.count(u32::MAX as usize)?;
     let vectors = (0..texts)
@@ -156,7 +156,7 @@ impl Worker {
 type Vectors = (usize, Vec<Vec<f32>>);
 
 /// One request to the worker: its answer, and the state it leaves the worker in.
-// TODO(rusty-bends-overhaul): the reported rows never fall and never pass the request's own.
+// TODO(proof #1217): the reported rows never fall and never pass the request's own.
 fn exchange(
     w: &mut Link,
     texts: &[Vec<i32>],

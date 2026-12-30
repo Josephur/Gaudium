@@ -21,7 +21,7 @@ impl<T: PartialEq> Kept<T> {
     /// The rows of every input, and how many of them were not encoded now. `encode` gets the
     /// inputs the last request did not hold, each once, and returns the rows of each. The inputs of
     /// this request (bounded by its image-token budget) replace the kept ones.
-    // TODO(rusty-bends-overhaul): rows are reused only for an equal input, and at most one
+    // TODO(proof #1217): rows are reused only for an equal input, and at most one
     // request's inputs are kept.
     pub(crate) fn rows<E: From<String>>(
         &mut self,

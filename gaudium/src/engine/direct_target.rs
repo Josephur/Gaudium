@@ -120,7 +120,7 @@ pub const FAMILIES: [DirectTarget; 6] = [
 
 /// Refuses weights no Direct engine reads, from the checkpoint's description alone. The geometry of
 /// such a file is that of its BF16 release, so nothing else notices before the weights are uploaded.
-// TODO(rusty-bends-overhaul): no checkpoint with AutoRound or GPTQ weights, or with a declared format
+// TODO(proof #1217): no checkpoint with AutoRound or GPTQ weights, or with a declared format
 // no engine reads, reaches a device open.
 pub(crate) fn check_weights(spec: &crate::model_spec::ModelSpec) -> Result<(), String> {
     if let Some(format) = &spec.unread_weights {
@@ -158,7 +158,7 @@ impl DirectTarget {
     /// Single authoritative GGUF admission rule: a GGUF passes only when it carries unambiguous
     /// dense Qwen3 / Qwen3-VL embedding metadata (`gguf::qwen3::is_embedding_gguf`), OR when the
     /// user explicitly requested embedding mode (`explicit_embed`) on a dense Qwen3 / Qwen3-VL GGUF.
-    // TODO(rusty-bends-overhaul): every GGUF checkpoint outside admitted dense Qwen3 embeddings
+    // TODO(proof #1217): every GGUF checkpoint outside admitted dense Qwen3 embeddings
     // fails closed with `#783` before a card is opened.
     pub(crate) fn gguf_admitted(g: &crate::gguf::Gguf, explicit_embed: bool) -> bool {
         crate::gguf::qwen3::is_embedding_gguf(g)

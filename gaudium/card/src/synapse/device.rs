@@ -1,6 +1,6 @@
 //! Verified RAII Intel Gaudi 2 device, stream, HBM allocator (`AllocGuard`) and DMA shell.
 //!
-//! Every lifecycle transition delegates to `core::lifecycle::DeviceGuard` (proven in Bend 2),
+//! Every lifecycle transition delegates to `core::lifecycle::DeviceGuard`,
 //! every HBM allocation is accounted in `core::hbm::HbmLedgerGuard`, and `Drop` ALWAYS drains
 //! all streams before releasing the device (`AGENTS.md` §8).
 
@@ -16,7 +16,7 @@ use crate::core::lifecycle::DeviceGuard;
 use crate::synapse::ffi::{
     syn_check, SynDeviceId, SynDeviceType, SynStreamHandle, SynapseApi, SynapseError, SYN_SUCCESS,
 };
-use crate::verified::{DevEvent, HbmCat};
+use crate::decisions::{DevEvent, HbmCat};
 
 mod launch;
 mod memory;
@@ -55,7 +55,7 @@ pub struct HbmCopyStats {
     pub wall_s: f64,
 }
 
-/// Checked Gaudi 2 device handle enforcing Bend 2 lifecycle & `AllocGuard` invariants.
+/// Checked Gaudi 2 device handle enforcing the lifecycle & `AllocGuard` invariants.
 pub struct HpuDevice {
     pub live: Arc<crate::live_report::LiveReporter>,
     api: Arc<SynapseApi>,
@@ -272,7 +272,7 @@ impl HpuDevice {
             undrained: Arc::new(AtomicBool::new(false)),
             teardown_err: teardown_slot,
         };
-        // TODO(rusty-bends-overhaul): No model may launch on an unverified requested MME pair.
+        // TODO(proof #1217): No model may launch on an unverified requested MME pair.
         // Arm normal drain and teardown before probing, including on models
         // which use the MME entirely in passthrough.
         device.mme = crate::mme::cores::start_for_device()

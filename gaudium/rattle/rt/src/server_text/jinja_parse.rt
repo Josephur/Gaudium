@@ -212,7 +212,7 @@ pub struct Parsed {
 
 /// Reads a template. `items` gets its parts and `text` its strings: two items for each byte of the template are room
 /// enough, and as many bytes of text as it has.
-// TODO(rusty-bends-overhaul): each item finds the values, targets and blocks before it that it is made of, and every
+// TODO(proof #1217): each item finds the values, targets and blocks before it that it is made of, and every
 // place lies in the template or in `text`, between two characters.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_jinja_parse(src: &[u8], items: &mut [Item], text: &mut [u8], out: &mut Parsed) {

@@ -3,7 +3,7 @@
 //!
 //! A file whose cross-reference data is missing or damaged is read by scanning it for
 //! `N G obj` headers instead. Every offset, length, count and depth taken from the file goes
-//! through the verified core before it is used.
+//! through the decision crate before it is used.
 //!
 //! Objects may overlap (an offset may point anywhere, and a stream or a string may hold other
 //! object headers), so every parse is charged to the document's object budget: the bytes it
@@ -39,7 +39,7 @@ use std::rc::Rc;
 
 use super::lex::{Dict, Lexer, Obj, Stream};
 use super::{Budget, Fail, MAX_REF_DEPTH, MAX_XREF_SECTIONS};
-use gaudium_base::verified as v;
+use gaudium_base::decisions as v;
 
 /// Widest field of an xref stream row, in bytes (a field is assembled into a `u64`).
 const MAX_XREF_FIELD: u64 = 8;

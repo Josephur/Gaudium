@@ -33,7 +33,7 @@ pub(super) fn upload(
 
 /// The resident one-token plan has BF16 programs only. FP8 weights run on
 /// the row steps. Fail before any weight is staged.
-// TODO(rusty-bends-overhaul): no FP8 weight request reaches a BF16 Direct program.
+// TODO(proof #1217): no FP8 weight request reaches a BF16 Direct program.
 pub(super) fn fp8_unsupported(spec: &ModelSpec) -> Result<()> {
     if spec.has_fp8_moe() || spec.fp8_values || spec.fp8_quantized || spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
         return Err("the resident Direct Qwen4 step runs BF16 weights and values only; FP8 runs on the block verifier".into());
@@ -43,8 +43,8 @@ pub(super) fn fp8_unsupported(spec: &ModelSpec) -> Result<()> {
 
 // The shared packer checks shapes but some transformations index into the
 // source before returning. Check the actual mapped byte counts first.
-// TODO(rusty-bends-overhaul): Shape products fit and equal the complete, mapped source extents.
-// TODO(rusty-bends-overhaul): a Direct load keeps a BF16 prediction head, takes FP8 tensors
+// TODO(proof #1217): Shape products fit and equal the complete, mapped source extents.
+// TODO(proof #1217): a Direct load keeps a BF16 prediction head, takes FP8 tensors
 // from a checkpoint that declares them only, and its FP8 codes come only from the converter.
 fn check_store(store: &SafetensorsStore, spec: &ModelSpec) -> Result<()> {
     if spec.lm_head != crate::engine::lm_head::LmHeadPrecision::Bf16 {
@@ -88,7 +88,7 @@ fn tensor_bytes(width: u64, shape: &[u64]) -> Option<u64> {
 
 // An expert bank is already [expert, N, K] in the BF16 release: take it as it is mapped, past the
 // shared packer's copy of up to 1 GiB. `None` for the FP8 release, which has a matrix an expert.
-// TODO(rusty-bends-overhaul): Each fused source is a complete bank in increasing expert ID order.
+// TODO(proof #1217): Each fused source is a complete bank in increasing expert ID order.
 fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) -> Result<Option<&'a [u8]>> {
     let (layer, key) = split_layer(name).ok_or("missing expert layer")?;
     let (key, n, k) = match key {
@@ -111,7 +111,7 @@ fn expert_bank<'a>(store: &'a SafetensorsStore, spec: &ModelSpec, name: &str) ->
     Ok(Some(store.tensor_bytes(&full)?.ok_or("unmapped expert bank")?))
 }
 
-// TODO(rusty-bends-overhaul): The ordered B spans exactly partition the bank, with one stride per expert.
+// TODO(proof #1217): The ordered B spans exactly partition the bank, with one stride per expert.
 fn matrices<'env>(
     packer: &Qwen4Packer<'env>,
     pool: &Pool<'_, 'env>,
@@ -175,7 +175,7 @@ fn matrices<'env>(
 }
 
 // Keep the pack/transfer boundary usable without a device for host checks.
-// TODO(rusty-bends-overhaul): Every physical weight is loaded once, entirely within its assigned owner.
+// TODO(proof #1217): Every physical weight is loaded once, entirely within its assigned owner.
 fn stream(plan: &DecodePlan, token: bool, store: &SafetensorsStore, spec: &ModelSpec, [hbm, sram]: [Span; 2], link: &Link) -> Result<()> {
     fp8_unsupported(spec)?;
     let bindings = plan.bind_storage(hbm)?;

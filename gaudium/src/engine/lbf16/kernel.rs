@@ -108,7 +108,7 @@ pub(crate) const LBF16_TILE_JOIN_TABLE_KERNEL: TableKernel = TableKernel {
 };
 
 /// Build the 24-TPC index space for `lbf16_tile_join_gaudi2.o` joining `[M, N]` BF16 outputs.
-// TODO(rusty-bends-overhaul): grid covers every (col_vec, row) in [0..N/128) x [0..M) with <= CORES boxes.
+// TODO(proof #1217): grid covers every (col_vec, row) in [0..N/128) x [0..M) with <= CORES boxes.
 pub fn lbf16_tile_join_index_space(m: u32, n: u32) -> Result<IndexSpace, PacketError> {
     if m == 0 || n == 0 || !n.is_multiple_of(128) {
         return Err(PacketError::Length);
@@ -128,7 +128,7 @@ pub fn lbf16_tile_join_index_space(m: u32, n: u32) -> Result<IndexSpace, PacketE
 }
 
 /// Strict launch validator for `lbf16_tile_join_gaudi2.o`.
-// TODO(rusty-bends-overhaul): src and dst hold exact M*N BF16 elements, are 128-byte aligned,
+// TODO(proof #1217): src and dst hold exact M*N BF16 elements, are 128-byte aligned,
 // disjoint, and main_w partitions N into 128-aligned tile widths with no 32-bit index overflow.
 pub fn validate_lbf16_tile_join(
     args: &[Tensor],
@@ -199,7 +199,7 @@ pub fn load_lbf16_tile_join_elf(kernel_dir: &Path) -> Result<Vec<u8>, Box<dyn st
 }
 
 /// Issue one box for each active cyclic owner, starting on TPC zero.
-// TODO(rusty-bends-overhaul): each two-row group g is visited once by worker g % CORES.
+// TODO(proof #1217): each two-row group g is visited once by worker g % CORES.
 pub fn lbf16_index_space(lbf16_rows: u32) -> Result<IndexSpace, PacketError> {
     let rows = lbf16_rows as usize;
     if rows < ROWS_PER_GRID || rows % ROWS_PER_GRID != 0 || rows > LBF16_MAX_ROWS {
@@ -233,7 +233,7 @@ fn check_dense(tensor: &Tensor, el: Element, dims: &[u32]) -> Result<(), PacketE
 ///
 /// Validate the dense tensors, cyclic distribution and per-worker capacities.
 /// The upload path separately checks every patch coordinate against the E4 plane.
-// TODO(rusty-bends-overhaul): accepted worker ranges partition the active pairs within the tensor.
+// TODO(proof #1217): accepted worker ranges partition the active pairs within the tensor.
 pub fn validate_lbf16_4e(
     args: &[Tensor],
     scalars: &[u32],

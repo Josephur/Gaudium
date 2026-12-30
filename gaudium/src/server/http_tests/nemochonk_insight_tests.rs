@@ -6,7 +6,7 @@ use crate::engine::nemochonk::{
     spec::tests::*,
 };
 use crate::nic::options;
-use crate::verified::KvDtype::{KvBf16, KvFp8};
+use crate::decisions::KvDtype::{KvBf16, KvFp8};
 use std::net::TcpStream;
 
 pub(super) const CHAT: &str = "/v1/chat/completions";

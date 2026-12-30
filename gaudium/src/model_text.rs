@@ -4,7 +4,7 @@
 //! sampling settings. The command line, the server and the engines ask here instead of reading
 //! the checkpoint's files themselves.
 //!
-//! Where each resource comes from (`verified/model_text.bend`, `mt_source`):
+//! Where each resource comes from (`gaudium/decisions/src/model_text.rs`, `mt_source`):
 //! - a checkpoint directory: its own files (`config.json`; `tokenizer.json`, else `tiktoken.model`
 //!   with the special tokens of `tokenizer_config.json`, else `tokenizer-compat/tokenizer.json`;
 //!   `chat_template.jinja` or the `chat_template` of `tokenizer_config.json`, else the same two in
@@ -57,15 +57,15 @@ use crate::gguf::Gguf;
 use crate::json::{parse_json, quote_json, JsonValue};
 use crate::model_spec::ModelSpec;
 use crate::tokenizer::{tokenizer_file_of_dir, Tokenizer};
-use crate::verified as v;
-use crate::verified::MtSource;
+use crate::decisions as v;
+use crate::decisions::MtSource;
 
 /// Refuses a model whose tokenizer names `names` token ids (`0..names`: its vocabulary and its
 /// added and special tokens) when its embedding has fewer than `names` rows. A client can make
 /// the tokenizer produce any of those ids (a special token by writing its text), so an id past
 /// the rows would read past the end of the embedding table. The last id must pass the verified
 /// `prompt_token_ok`, the check a prompt given as ids passes.
-// TODO(rusty-bends-overhaul): a model loads only if every id its tokenizer can produce is below its embedding rows (names == 0 or prompt_token_ok(names - 1, rows, names)).
+// TODO(proof #1217): a model loads only if every id its tokenizer can produce is below its embedding rows (names == 0 or prompt_token_ok(names - 1, rows, names)).
 pub fn check_token_rows(names: u64, rows: u64) -> Result<(), String> {
     if names == 0 || v::prompt_token_ok(names - 1, rows, names) {
         return Ok(());
@@ -371,7 +371,7 @@ impl ModelText {
 
     /// The tokens the generation defaults say the model must never emit (`suppress_tokens`), in
     /// order, each once. A multimodal checkpoint lists its media markers there.
-    // TODO(rusty-bends-overhaul): every listed id is returned or the list is refused.
+    // TODO(proof #1217): every listed id is returned or the list is refused.
     pub fn suppressed_ids(&self) -> Result<Vec<u32>, String> {
         let cfg = self.generation_config().and_then(|t| parse_json(&t).ok());
         let list = match cfg.as_ref().and_then(|c| c.get("suppress_tokens")) {
@@ -423,7 +423,7 @@ impl ModelText {
     /// template. The begin token and the turn markers carry a model's largest activations, so a
     /// calibration has to see them. The second value names the framing for the table the calibration
     /// writes.
-    // TODO(rusty-bends-overhaul): the ids hold the text's own tokens and every marker a request adds.
+    // TODO(proof #1217): the ids hold the text's own tokens and every marker a request adds.
     pub fn request_ids(&self, tok: &Tokenizer, text: &str) -> Result<(Vec<i32>, &'static str), String> {
         if self.uses_tekken_protocol() {
             let meta = self.tekken_meta().transpose()?;
@@ -472,7 +472,7 @@ impl ModelText {
     /// `text` as embedding requests of this model carry it: as it stands, and as a user turn of the
     /// checkpoint's chat template where it has one. Each with the framing's name, as in
     /// [`Self::request_ids`].
-    // TODO(rusty-bends-overhaul): every row of ids ends as an embedding request's does.
+    // TODO(proof #1217): every row of ids ends as an embedding request's does.
     pub fn embedding_ids(&self, tok: &Tokenizer, text: &str) -> Result<Vec<(Vec<i32>, &'static str)>, String> {
         let mut rows = vec![(self.encode_embedding_text(tok, text), "embedding text")];
         if self.chat_template_source().is_some() {
@@ -641,7 +641,7 @@ fn gguf_vocab_len(g: &Gguf) -> u64 {
 }
 
 /// `text` in three parts of about one length, cut before white space (`None`: it has none there).
-// TODO(rusty-bends-overhaul): the parts are the text, in order, and none is blank.
+// TODO(proof #1217): the parts are the text, in order, and none is blank.
 fn thirds(text: &str) -> Option<[&str; 3]> {
     let cut = |from: usize| text.char_indices().find(|&(i, c)| i >= from && c.is_whitespace()).map(|(i, _)| i);
     let (a, b) = (cut(text.len() / 3)?, cut(text.len() * 2 / 3)?);

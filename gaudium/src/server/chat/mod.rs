@@ -3,7 +3,7 @@
 //! is rendered to the prompt text.
 //!
 //! The tool-choice decisions (are the tools offered, is a call forced, may the model reason
-//! first) come from the verified core (`core::tool_calls::ToolPolicy`).
+//! first) come from the decision crate (`core::tool_calls::ToolPolicy`).
 
 use std::path::Path;
 

@@ -6,7 +6,7 @@ use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
 use crate::engine::shared::ple_tier::PleTier;
 use crate::engine::{load_engine, EngineConfig, GenEngine, GenParams, GenReport};
 use crate::model_spec::{ModelFamily, ModelSpec, PoolingType};
-use crate::verified::KvDtype;
+use crate::decisions::KvDtype;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2742,7 +2742,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
 #[test]
 fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
     use crate::engine::{shared::drafts::dspine, step_opts::GdnVerify};
-    use crate::verified::LookupMode;
+    use crate::decisions::LookupMode;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[
         ("GAUDIUM_FP8_ACT", None),

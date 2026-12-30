@@ -22,7 +22,7 @@ const INDEX: &str = "model.safetensors.index.json";
 /// time in nanoseconds count, and its text or, of a shard, the header and three samples.
 ///
 /// Not noticed: bytes changed between the samples by a writer that sets the old file time again.
-// TODO(rusty-bends-overhaul): two folders with equal digests have equal names, lengths, file times,
+// TODO(proof #1217): two folders with equal digests have equal names, lengths, file times,
 // headers and samples of every weight file a load opens.
 pub(crate) fn hash_checkpoint(h: &mut Sha256, dir: &Path) -> Result<()> {
     if crate::gguf::looks_like_gguf(dir) {

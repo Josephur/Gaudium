@@ -24,7 +24,7 @@ use super::dequant::{rows_bf16 as gg_rows_bf16, rows_f32 as gg_rows_f32};
 use super::{err, GgmlType, Gguf, GgufError, TensorInfo, MAX_ELEMS};
 use crate::fp8::f32_to_bf16_rne;
 use crate::safetensors::{LazyRows, SafetensorsStore};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Element type a view is registered as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

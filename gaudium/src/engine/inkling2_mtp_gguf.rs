@@ -20,7 +20,7 @@
 //!
 //! Which file is used: the `.gguf` files beside the model, then those of a `dspark/` directory
 //! beside it (each in name order; the model's own file and projector files are left out),
-//! folded through the verified rule (`verified/inkling2_mtpfile.bend`, `mtpf_step`): a file
+//! folded through the verified rule (`gaudium/decisions/src/inkling2_mtpfile.rs`, `mtpf_step`): a file
 //! matches when it is a block drafter of one of the two layouts and its hidden size and
 //! vocabulary are the model's; among matching files the best precision rank wins, the first in
 //! that order on a tie. Why a file does not serve the model is the same rule's (`mtpf_fit`),
@@ -29,7 +29,7 @@
 use super::*;
 use crate::gguf::dequant::{rows_bf16_par, rows_f32};
 use crate::gguf::{GgmlType, Gguf, TensorInfo};
-use crate::verified::{
+use crate::decisions::{
     ik_bf16_bytes, mtpf_fit, mtpf_rank, mtpf_rows_fit, mtpf_step, MmpPick, MtpfFit, MtpfPrecision,
 };
 use std::path::{Path, PathBuf};

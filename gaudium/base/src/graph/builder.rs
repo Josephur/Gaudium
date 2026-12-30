@@ -59,7 +59,7 @@ impl GraphBuilder {
     /// Pure structural validation of the graph description: no build error, every tensor has a
     /// legal rank (`1..=GRAPH_DIM_MAX`) and in-bounds section reference, every node references
     /// declared tensors, and every control dependency or execution order references declared nodes.
-    // TODO(rusty-bends-overhaul): a validated graph has no recorded build error, every tensor rank
+    // TODO(proof #1217): a validated graph has no recorded build error, every tensor rank
     // is in 1..=GRAPH_DIM_MAX, and every section, tensor, and node index is in bounds.
     pub fn validate(&self) -> Result<(), String> {
         self.validate_build()?;
@@ -176,7 +176,7 @@ impl GraphBuilder {
     }
 
     /// [fp8] Whether this graph runs matrix `name` (`L3_W_o`) as `fp8_143`.
-    // TODO(rusty-bends-overhaul): a matrix is FP8 in the graph iff its packed bytes are.
+    // TODO(proof #1217): a matrix is FP8 in the graph iff its packed bytes are.
     pub fn fp8_matrix(&self, name: &str) -> bool {
         use crate::fp8_names::{is_fp8_matrix, kept_in_bf16};
         self.fp8_weights && is_fp8_matrix(name) && !kept_in_bf16(&self.bf16_sites, name)
@@ -425,11 +425,11 @@ impl GraphBuilder {
     /// Whether this graph compiles with the graph compiler's persistent-output reuse off
     /// (`ENABLE_PERSISTENT_OUTPUT_REUSE=false`). This keeps workspace allocations out of
     /// persistent buffers. A logical operation such as concat can still make its inputs
-    /// views of its output. The verified core decides (`gc_reuse_off`): off when
+    /// views of its output. The decision crate decides (`gc_reuse_off`): off when
     /// the builder asked ([`Self::set_noreuse`]) and always off for a graph with kept tensors.
     /// Part of the fingerprint.
     pub fn persistent_reuse_off(&self) -> bool {
-        crate::verified::gc_reuse_off(self.no_persistent_reuse, self.kept_tensors())
+        crate::decisions::gc_reuse_off(self.no_persistent_reuse, self.kept_tensors())
     }
 
     /// Compiles this graph with the graph-compiler setting `key` = `value` (see `gc_settings`),
@@ -665,7 +665,7 @@ impl GraphBuilder {
     /// Drops every node that leads to nothing `wanted`. `wanted` takes a tensor's name and whether
     /// it is persistent. A node stays when it writes a wanted tensor, or when a node that stays
     /// reads one of its outputs or waits for it.
-    // TODO(rusty-bends-overhaul): every producer and every blocking predecessor of a kept node is
+    // TODO(proof #1217): every producer and every blocking predecessor of a kept node is
     // kept, so a kept node computes what it computed in the full graph.
     pub fn retain_leading_to(&mut self, wanted: impl Fn(&str, bool) -> bool) {
         let mut writers: std::collections::BTreeMap<usize, Vec<usize>> = Default::default();

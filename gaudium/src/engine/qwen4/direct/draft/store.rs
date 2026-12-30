@@ -73,7 +73,7 @@ use crate::engine::step_opts::StepOpts;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
 #[cfg(test)]
-use crate::verified::{align_up, q4_spec_rows};
+use crate::decisions::{align_up, q4_spec_rows};
 use g2cf_exec::arena::{Span, CACHE_LINE};
 use std::borrow::Cow;
 use std::path::Path;
@@ -179,7 +179,7 @@ impl Checkpoint {
 
     /// Its files, which one load owns and closes. What is left are the settings, all that a plan and a
     /// serving engine ask for.
-    // TODO(rusty-bends-overhaul): nothing but the weights of a load is read from the files.
+    // TODO(proof #1217): nothing but the weights of a load is read from the files.
     pub fn take_files(&mut self) -> Result<SafetensorsStore> {
         self.drafter.take_store()
     }
@@ -209,7 +209,7 @@ impl Checkpoint {
 
     /// The bytes of `df_nofix` for a request whose first context row is at
     /// position `first`. Linear caches have no bound, so they take 0 only.
-    // TODO(rusty-bends-overhaul): A block never attends a ring row below the request's first context position.
+    // TODO(proof #1217): A block never attends a ring row below the request's first context position.
     #[cfg(test)]
     pub fn bound(&self, first: u64) -> Result<[u8; 8]> {
         let words = match (self.drafter.cfg.ring, first) {
@@ -239,7 +239,7 @@ impl Checkpoint {
 
     /// Validates every checkpoint tensor required by `plan`'s slab against the drafter's
     /// Safetensors header (BF16 dtype and exact shape) without reading tensor payloads.
-    // TODO(rusty-bends-overhaul): every drafter tensor `Checkpoint::stream` reads from `files`
+    // TODO(proof #1217): every drafter tensor `Checkpoint::stream` reads from `files`
     // is validated against the Safetensors header before calibration or card acquisition.
     pub fn check_weights(&self, plan: &DraftPlan) -> Result<()> {
         let weights = dflash2::Weights::of(&self.drafter.cfg, self.drafter.store()?);
@@ -319,7 +319,7 @@ impl<'a> Sources<'a> {
 
     /// Device bytes of the weight `name` of `plan`'s slab, exactly its
     /// planned size. `readout` as in [`Checkpoint::stream`].
-    // TODO(rusty-bends-overhaul): Every weight of the slab has one source of exactly its planned bytes, and each is finite.
+    // TODO(proof #1217): Every weight of the slab has one source of exactly its planned bytes, and each is finite.
     fn weight(
         &self,
         plan: &DraftPlan,
@@ -392,7 +392,7 @@ impl DraftPlan {
 
     /// The part of `slab` that must be zero before the first step: the
     /// context caches and the block state, everything after the weights.
-    // TODO(rusty-bends-overhaul): The cleared range and the weights partition the slab.
+    // TODO(proof #1217): The cleared range and the weights partition the slab.
     pub fn cleared(&self, slab: Span) -> Result<Span> {
         self.own(slab)?;
         slab.subspan(

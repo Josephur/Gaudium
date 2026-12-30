@@ -17,7 +17,7 @@ pub fn is_family(g: &Gguf) -> bool {
 /// being a causal LM. A tied head (`output.weight` absent) plus `add_eos_token=true` is NOT
 /// sufficient (#1212): require explicit `pooling_type`, or an absent `output.weight` paired with
 /// an explicit embedding tag or embedding model name.
-// TODO(rusty-bends-overhaul): a tied-head causal Qwen3 GGUF without pooling metadata or explicit
+// TODO(proof #1217): a tied-head causal Qwen3 GGUF without pooling metadata or explicit
 // embedding tags/name is never classified as an embedding checkpoint.
 pub fn is_embedding_gguf(g: &Gguf) -> bool {
     if !is_family(g) {
@@ -242,7 +242,7 @@ pub fn open_store_from(main: Arc<Gguf>, verbose: bool) -> Result<SafetensorsStor
 
 /// Validates that `g` holds every required dense Qwen3 / Qwen3-VL tensor for `spec`, with
 /// exact GGUF dimensions and a supported host decoder, before any card is acquired.
-// TODO(rusty-bends-overhaul): every required tensor of a dense Qwen3 GGUF exists with exact
+// TODO(proof #1217): every required tensor of a dense Qwen3 GGUF exists with exact
 // geometry and a decodable ggml type before opening a card.
 pub fn validate_tensors(g: &Gguf, spec: &crate::model_spec::ModelSpec) -> Result<(), String> {
     let check = |name: &str, expected: &[u64]| -> Result<(), String> {
@@ -293,7 +293,7 @@ pub fn validate_tensors(g: &Gguf, spec: &crate::model_spec::ModelSpec) -> Result
 
 /// Validates that a mapped Qwen3 [`SafetensorsStore`] holds every required tensor with exact
 /// row-major shapes for `spec` (used in `Checkpoints::open` ahead of card acquisition).
-// TODO(rusty-bends-overhaul): no mapped GGUF weight store reaches weight upload with a missing
+// TODO(proof #1217): no mapped GGUF weight store reaches weight upload with a missing
 // or mismatched tensor shape.
 pub fn validate_store(store: &SafetensorsStore, spec: &crate::model_spec::ModelSpec) -> Result<(), String> {
     let pfx = &spec.text_prefix;

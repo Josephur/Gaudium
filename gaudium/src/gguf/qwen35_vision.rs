@@ -17,7 +17,7 @@
 //!   nor the image token ids: those come from the model's own vocabulary.
 //!
 //! Which file is used: the `mmproj*.gguf` files beside the model, in name order, folded through
-//! the verified projector rule (`verified/inkling2_mmproj.bend`: `mmp_step`, `mmp_outcome`): a
+//! the verified projector rule (`gaudium/decisions/src/inkling2_mmproj.rs`: `mmp_step`, `mmp_outcome`): a
 //! file matches when its projector type is this family's and its projection width is the
 //! model's hidden size; among matching files the best precision rank wins (BF16, F32, F16, the
 //! others), the first in name order on a tie. No candidate, or none that matches: the model is
@@ -31,7 +31,7 @@ use super::dequant::rows_f32;
 use super::{GgmlType, Gguf, TensorInfo};
 use crate::fp8::f32_to_bf16_rne;
 use crate::safetensors::{LazyRows, SafetensorsStore};
-use crate::verified::{self as v, MmpOutcome, MmpPick, MmpPrecision};
+use crate::decisions::{self as v, MmpOutcome, MmpPick, MmpPrecision};
 
 /// The projector type of this family's tower.
 pub const PROJECTOR_TYPE: &str = "qwen3vl_merger";

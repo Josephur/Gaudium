@@ -31,7 +31,7 @@ pub(crate) struct Ring {
 }
 impl Ring {
     pub fn new(bytes: usize, teacher_only: bool) -> Result<Self, String> {
-        // TODO(rusty-bends-overhaul): all writes evict before adding, never exceeding the pre-reserved capacity.
+        // TODO(proof #1217): all writes evict before adding, never exceeding the pre-reserved capacity.
         let capacity = (bytes / std::mem::size_of::<Example>()).min(1 << 20);
         let items = VecDeque::new();
         if capacity == 0 {
@@ -102,7 +102,7 @@ impl Ring {
                 .fetch_add(samples.len() as u64, Ordering::Relaxed);
             return false;
         };
-        // TODO(rusty-bends-overhaul): a teacher delayed by another writer
+        // TODO(proof #1217): a teacher delayed by another writer
         // cannot publish across a pause, even if learning has resumed.
         if !self.enabled.load(Ordering::Relaxed) || self.epoch.load(Ordering::Acquire) != epoch {
             return false;
@@ -369,7 +369,7 @@ impl Tap {
         run.pending.clear();
         // A K=0 reply can arrive all at once. Waking after the first
         // chunk makes the consumer compete with the remaining try_locks.
-        // TODO(rusty-bends-overhaul): stage at most 64 labels and notify
+        // TODO(proof #1217): stage at most 64 labels and notify
         // on any ready edge within min(capacity, 4096) input tokens.
         for group in ids[run.observed_tokens..].chunks(burst) {
             let mut wake = false;
@@ -395,7 +395,7 @@ impl Tap {
         }
         run.observed_tokens = ids.len();
     }
-    // TODO(rusty-bends-overhaul): a learned proposal may replace only the suffix, never the verified anchor or target decisions.
+    // TODO(proof #1217): a learned proposal may replace only the suffix, never the verified anchor or target decisions.
     pub(crate) fn lattice(
         &self,
         ids: &mut [u32],
@@ -489,7 +489,7 @@ impl Tap {
     /// A block drafter can expose just its chosen tokens. Build the
     /// correction shortlist locally from learned successors and the
     /// original proposal. No logits or hidden states have to leave the card.
-    // TODO(rusty-bends-overhaul): validate the complete block before replacing
+    // TODO(proof #1217): validate the complete block before replacing
     // any token, and always leave its verified anchor unchanged.
     pub(crate) fn block_proposals(
         &self,
@@ -551,7 +551,7 @@ impl Tap {
         Ok(changed)
     }
 
-    // TODO(rusty-bends-overhaul): the last verified correction is a valid teacher label. Further proposals have an unverified predecessor.
+    // TODO(proof #1217): the last verified correction is a valid teacher label. Further proposals have an unverified predecessor.
     pub(crate) fn committed(&self, tokens: &[i32], drafted: usize) {
         self.block_committed(tokens, drafted, tokens.len().saturating_sub(1))
     }

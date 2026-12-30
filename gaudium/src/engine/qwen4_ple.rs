@@ -444,7 +444,7 @@ pub(crate) enum RowDtype {
 
 impl RowDtype {
     /// An FP8 table whose codes are multiplied by `scale`.
-    // TODO(rusty-bends-overhaul): every code but the two NaNs has a finite value.
+    // TODO(proof #1217): every code but the two NaNs has a finite value.
     fn fp8(scale: f32) -> Result<Self, String> {
         if !(scale > 0.0 && f32::from_bits(u32::from(f32_to_bf16(448.0 * scale)) << 16).is_finite()) {
             return Err(format!("an FP8 table cannot have the scale {scale}"));
@@ -796,7 +796,7 @@ impl Qwen4Ple {
     /// The on-disk span of a row: twice as wide for an F32 checkpoint as for the BF16 cache, half
     /// as wide for an FP8 one.
     fn cached_span(&self, row: u32) -> Result<(u64, usize, u64, usize), String> {
-        // TODO(rusty-bends-overhaul): advice and reads use the same complete row of an open shard.
+        // TODO(proof #1217): advice and reads use the same complete row of an open shard.
         let (shard, local) = resolve_q4_ple_shard(row.into(), self.split_parts, self.shard_rows)?;
         let s = self.shards[shard as usize];
         if s.file >= self.files.len() {
@@ -851,7 +851,7 @@ impl Qwen4Ple {
     }
 
     /// What this table holds, as every process that opens the checkpoint finds it.
-    // TODO(rusty-bends-overhaul): two checkpoints, formats or layouts have different marks.
+    // TODO(proof #1217): two checkpoints, formats or layouts have different marks.
     fn mark(&self) -> Result<u64, String> {
         use std::os::unix::fs::MetadataExt;
         let values = if let RowDtype::Fp8(v) = &self.dtype { v.as_slice() } else { &[] };
@@ -1317,7 +1317,7 @@ impl PleAhead {
     }
 
     /// The rows, when they are those of exactly `tokens` behind `ctx`.
-    // TODO(rusty-bends-overhaul): a row depends on nothing but the context and the tokens, so
+    // TODO(proof #1217): a row depends on nothing but the context and the tokens, so
     // rows read ahead for equal ones are the rows a lookup returns now.
     pub(super) fn matching(self, ctx: &PleContext, tokens: &[i32]) -> Option<Vec<u8>> {
         (self.ctx == *ctx && self.tokens == tokens).then_some(self.rows)

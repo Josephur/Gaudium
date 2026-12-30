@@ -148,7 +148,7 @@ pub fn quantise(r: &[f32]) -> (Vec<i8>, f64, f64) {
 }
 
 /// A real dose as the firmware's fixed-point number, limited to what it takes.
-// TODO(rusty-bends-overhaul): for every input, NaN included, the result is inside
+// TODO(proof #1217): for every input, NaN included, the result is inside
 // +-fw::ALPHA_LIMIT (what `twin::steer_dose_ok` and the firmware accept).
 pub fn dose_fixed(alpha: f64) -> i32 {
     if !alpha.is_finite() {
@@ -164,7 +164,7 @@ pub fn dose_real(fixed: i32) -> f32 {
 
 /// The dose a reply runs with under mode auto, from the rule's verdict on the prompt's last
 /// token: the rule's own dose once that reading armed it, else none.
-// TODO(rusty-bends-overhaul): an unarmed verdict is exactly 0.0 (the projection is then the
+// TODO(proof #1217): an unarmed verdict is exactly 0.0 (the projection is then the
 // identity on every row), and the armed dose is the rule's, on the patcher's fixed-point grid.
 pub fn verdict_dose(rule: &RuleSpec, armed: bool) -> f32 {
     if armed {
@@ -338,7 +338,7 @@ impl SteerPatch {
 
     /// The prompt row the verdict of mode auto is taken on, for a prompt of `len` tokens with
     /// reading `reading`.
-    // TODO(rusty-bends-overhaul): for a prompt that ends in the reading's tokens the row is a row
+    // TODO(proof #1217): for a prompt that ends in the reading's tokens the row is a row
     // of the prompt (`back < ends_with.len() <= len`).
     pub fn verdict_row(&self, reading: Option<usize>, len: u64) -> u64 {
         let back = reading.and_then(|i| self.prompt.get(i)).map_or(0, |p| p.back);
@@ -402,7 +402,7 @@ impl SteerPatch {
 
     /// The rule as the firmware takes it: thresholds in units of the trigger layer's product,
     /// doses in fixed point.
-    // TODO(rusty-bends-overhaul): THR_OFF never ends above THR_ON for a file with release <=
+    // TODO(proof #1217): THR_OFF never ends above THR_ON for a file with release <=
     // threshold (rounding and the clamp to i32 keep the order), and the dose is inside
     // +-ALPHA_LIMIT.
     pub fn rule_fixed(&self) -> SteerRule {
@@ -540,7 +540,7 @@ impl Request {
     /// - If `self.ask` is `None`, reads live control each time.
     /// - If `self.ask` is `Some(ask)`, resolves once and pins all three fields (`enabled`,
     ///   `mode`, `alpha`) for every subsequent run of this reply.
-    // TODO(rusty-bends-overhaul): a request with `ask.is_some()` resolves against live control
+    // TODO(proof #1217): a request with `ask.is_some()` resolves against live control
     // at most once and keeps the same `(enabled, mode, alpha)` across every restart of that reply.
     pub fn resolve_control(&self, st: &Steering) -> Result<Control, String> {
         let Some(ask) = self.ask else {
@@ -557,7 +557,7 @@ impl Request {
 
     /// A run of the reply begins: `None` for the first one (it takes the verdict), else what the
     /// earlier run's prompt said (a reply that began without a verdict goes on as not armed).
-    // TODO(rusty-bends-overhaul): of the runs of one reply exactly the first takes a verdict, and
+    // TODO(proof #1217): of the runs of one reply exactly the first takes a verdict, and
     // every later one steers with that verdict.
     pub fn begin_run(&self) -> Option<bool> {
         let mut v = self.verdict.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -584,7 +584,7 @@ impl Control {
 
     /// This control with the fields `ask` names, or why the patch does not take them (a dose
     /// outside its range).
-    // TODO(rusty-bends-overhaul): a control that comes out of here has its dose inside the
+    // TODO(proof #1217): a control that comes out of here has its dose inside the
     // patch's range (so inside +-DOSE_LIMIT); a refused ask changes nothing.
     pub fn with(&self, ask: &Ask, p: &SteerPatch) -> Result<Self, String> {
         let mut c = *self;
@@ -661,7 +661,7 @@ pub fn load(src: &Source) -> Result<Arc<Steering>, String> {
 
 /// The patch of `src` with its model's control, if this process has read the file (for any model:
 /// a server reads every file at its start).
-// TODO(rusty-bends-overhaul): two sources share a control only if they are the same file and the
+// TODO(proof #1217): two sources share a control only if they are the same file and the
 // same model.
 pub fn loaded(src: &Source) -> Option<Arc<Steering>> {
     let mut files = loaded_files();
@@ -686,7 +686,7 @@ pub struct ApplyStatus {
 /// The answer of every engine family. An exhaustive match over [`ModelFamily`], so that a new family
 /// cannot compile without one. Where the projection is not wired, `--steer` changes no token of the
 /// model; `/props`, the Web UI and per-request `gaudium_steer` say so truthfully.
-// TODO(rusty-bends-overhaul): `wired` is true iff the family's engine applies the projection kernel
+// TODO(proof #1217): `wired` is true iff the family's engine applies the projection kernel
 // to residuals in its decode and prefill steps.
 pub fn apply_status_for(family: ModelFamily) -> ApplyStatus {
     const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: the tokens are not changed (#369)";
@@ -704,7 +704,7 @@ pub fn apply_status_for(family: ModelFamily) -> ApplyStatus {
 
 /// Whether a Direct CLI engine applies `--steer`, derived from [`apply_status_for`] (the single
 /// source of truth shared by `/props`, multi-model servers, one-model servers, and `--generate`).
-// TODO(rusty-bends-overhaul): every Direct generation engine returns the same `wired` status here
+// TODO(proof #1217): every Direct generation engine returns the same `wired` status here
 // as `apply_status_for` for its model family.
 pub fn apply_status_for_direct(engine: crate::engine::option_support::DirectEngine) -> ApplyStatus {
     use crate::engine::option_support::DirectEngine::*;

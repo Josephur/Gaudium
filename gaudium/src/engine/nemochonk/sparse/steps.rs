@@ -57,7 +57,7 @@ pub const fn indexer_uses_two_stage(active_keys: u32, rows: u32, raw_bf16: bool)
 
 /// Number of sequential Stage-1 batches emitted by two-stage [`super::lower_indexer_scan`] for
 /// `active_keys` and `batch_cap` (clamped to `1..=8`).
-// TODO(rusty-bends-overhaul): prove `indexer_two_stage_batches(active_keys, batch_cap)` equals
+// TODO(proof #1217): prove `indexer_two_stage_batches(active_keys, batch_cap)` equals
 // the exact Stage-1 batch count emitted by `lower_indexer_scan` for every `active_keys > 0`
 // (including partial trailing chunks `active_keys % 32_768 > 0` and short leading full batches).
 pub const fn indexer_two_stage_batches(active_keys: u32, batch_cap: u32) -> u32 {
@@ -99,7 +99,7 @@ pub const fn default_chunks_batch(rows: u32, n_chunks: u32) -> u32 {
 /// The select and pack launches of Stage 1 have one piece of work per chunk and row. With four
 /// chunks of four rows 16 of the 24 cores work, and a launch lasts as long as with 24 pieces.
 /// Every chunk writes candidates of its own, so the size of a batch changes no result.
-// TODO(rusty-bends-overhaul): rows * even_chunks_batch(rows, n) <= 24 for rows in 3..=6, and the
+// TODO(proof #1217): rows * even_chunks_batch(rows, n) <= 24 for rows in 3..=6, and the
 // result lies in 1..=8 and is at most max(n, 1).
 pub const fn even_chunks_batch(rows: u32, n_chunks: u32) -> u32 {
     if rows != 3 && rows != 4 {
@@ -149,7 +149,7 @@ pub const fn fastpath_chunks_batch(rows: u32, n_chunks: u32) -> u32 {
 /// Keeps exact `24 / work_items` when `work_items` divides 24, and upgrades partial waves
 /// (`work_items in {16, 32}` -> `NS = 3` -> `48 / 96` exact multiples of 24) so 33% of TPCs
 /// never idle on `pack1`/`pack2`.
-// TODO(rusty-bends-overhaul): prove `1 <= balanced_pack_ns(w, topk) <= (topk / 64).min(CORES)`
+// TODO(proof #1217): prove `1 <= balanced_pack_ns(w, topk) <= (topk / 64).min(CORES)`
 // so `dsa_idx_pack{0,1,2}` vector-slice ranges `[r0, r1)` partition `[0, topk)` disjointly.
 pub const fn balanced_pack_ns(work_items: u32, topk: u32) -> u32 {
     let max_ns = if topk >= 64 {
@@ -264,7 +264,7 @@ pub fn lower_idx_prep(
                 (q_out, &[DSA_IDX_HEAD_DIM, geom.idx_heads * rows]),
                 (w_eff_out, &[64, rows]),
                 (k_cache, &[DSA_IDX_HEAD_DIM, max_len]),
-                // TODO(rusty-bends-overhaul): prove `{1, max_len}` has the exact same `max_len * 4`
+                // TODO(proof #1217): prove `{1, max_len}` has the exact same `max_len * 4`
                 // byte footprint and element address `slot * 4` as `{max_len}` while letting
                 // `v_f32_st_tnsr({0, slot})` hardware-cull lanes `1..63` with `partialStore == 0`.
                 (ks, &[1, max_len]),
@@ -412,7 +412,7 @@ pub fn lower_idx_pack0(
     cursor: Span,
     out_pos: Span,
 ) -> Result<DsaStep> {
-    // TODO(rusty-bends-overhaul): topk is a nonzero multiple of 64 so vectorized pack slice bounds [r0, r1) partition [0, topk) in aligned 64-element vectors without overlap or OOB stores.
+    // TODO(proof #1217): topk is a nonzero multiple of 64 so vectorized pack slice bounds [r0, r1) partition [0, topk) in aligned 64-element vectors without overlap or OOB stores.
     if topk == 0 || !topk.is_multiple_of(64) || rows == 0 || ng == 0 || ns == 0 {
         return Err("dsa_idx_pack0 invalid dimensions".into());
     }
@@ -445,7 +445,7 @@ pub fn lower_idx_pack1(
     cand_ukey: Span,
     cand_pos: Span,
 ) -> Result<DsaStep> {
-    // TODO(rusty-bends-overhaul): topk is a nonzero multiple of 64 so vectorized pack1 slice bounds [r0, r1) partition [0, topk) in aligned 64-element vectors without overlap or OOB stores.
+    // TODO(proof #1217): topk is a nonzero multiple of 64 so vectorized pack1 slice bounds [r0, r1) partition [0, topk) in aligned 64-element vectors without overlap or OOB stores.
     if topk == 0
         || !topk.is_multiple_of(64)
         || rows == 0
@@ -486,7 +486,7 @@ pub fn lower_idx_pack2(
     cursor: Span,
     out_pos: Span,
 ) -> Result<DsaStep> {
-    // TODO(rusty-bends-overhaul): topk is a nonzero multiple of 64 so vectorized pack2 slice bounds [r0, r1) partition [0, topk) in aligned 64-element vectors without overlap or OOB stores.
+    // TODO(proof #1217): topk is a nonzero multiple of 64 so vectorized pack2 slice bounds [r0, r1) partition [0, topk) in aligned 64-element vectors without overlap or OOB stores.
     if topk == 0 || !topk.is_multiple_of(64) || rows == 0 || ng == 0 || n_cand == 0 || ns == 0 {
         return Err("dsa_idx_pack2 invalid dimensions".into());
     }
@@ -917,7 +917,7 @@ pub fn lower_softmax_fp8(
 /// Balanced `HS` head-slice count for `dsa_softmax_masked_{bf16,fp8}` across Gaudi 2's 24 TPC cores.
 /// Both BF16 (`k_len % 128 == 0` -> 256B row stride) and FP8 (`k_len % 256 == 0` -> 256B row stride)
 /// start every head on an exact 256B boundary, so every TPC core's head slice is 256B-disjoint.
-// TODO(rusty-bends-overhaul): prove `1 <= balanced_masked_softmax_hs(rows, q_heads, k_len, fp8) <= q_heads`,
+// TODO(proof #1217): prove `1 <= balanced_masked_softmax_hs(rows, q_heads, k_len, fp8) <= q_heads`,
 // `(hs - 1) * q_heads.div_ceil(hs) < q_heads` (no empty head slices), and every head row starts
 // on a 256B boundary (`k_len * elem_bytes % 256 == 0`), guaranteeing 256B cacheline disjointness
 // across TPC cores with `partialStore == 0`.

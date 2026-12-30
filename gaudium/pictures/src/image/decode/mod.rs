@@ -158,7 +158,7 @@ pub fn sniff(bytes: &[u8]) -> Result<ImageFormat, String> {
 
 /// Orientation (1..=8) stored in an EXIF block (a TIFF structure); 1 when there is none or the
 /// block cannot be read.
-// TODO(rusty-bends-overhaul): the orientation is 1 to 8 for every block, and no entry is read outside it
+// TODO(proof #1217): the orientation is 1 to 8 for every block, and no entry is read outside it
 // (`gr_exif_orientation` in gaudium/rattle/rt/src/media.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 pub fn exif_orientation(tiff: &[u8]) -> u8 {
@@ -269,7 +269,7 @@ pub enum AlphaRule {
 
 /// Lays `img` with per-pixel `alpha` onto solid white `(255, 255, 255)`: each channel becomes
 /// `(c * a + 255 * (255 - a) + 127) / 255`.
-// TODO(rusty-bends-overhaul): alpha holds one byte per pixel of img, and every output channel
+// TODO(proof #1217): alpha holds one byte per pixel of img, and every output channel
 // lies between the stored channel and 255 (inclusive).
 pub fn composite_white(img: &mut RgbImage, alpha: &[u8]) -> Result<(), String> {
     if alpha.len() != img.width * img.height {
@@ -296,7 +296,7 @@ const CHECKER: (usize, u8, u8) = (8, 204, 153);
 /// the square's row plus column is even, 153 elsewhere): each channel becomes
 /// `(c * a + bg * (255 - a) + 127) / 255`, as the reference image processor of the Inkling 2
 /// family composites an image that has transparency data.
-// TODO(rusty-bends-overhaul): alpha holds one byte per pixel of img, and every output channel
+// TODO(proof #1217): alpha holds one byte per pixel of img, and every output channel
 // lies between the stored channel and the square's grey (inclusive).
 pub fn checkerboard(img: &mut RgbImage, alpha: &[u8]) -> Result<(), String> {
     if alpha.len() != img.width * img.height {
@@ -320,7 +320,7 @@ pub fn checkerboard(img: &mut RgbImage, alpha: &[u8]) -> Result<(), String> {
 
 /// The EXIF block of a JPEG file: the payload of its first APP1 `Exif` segment before the
 /// first scan.
-// TODO(rusty-bends-overhaul): the EXIF block of a JPEG or a PNG file lies inside the file (`gr_jpeg_exif` and
+// TODO(proof #1217): the EXIF block of a JPEG or a PNG file lies inside the file (`gr_jpeg_exif` and
 // `gr_png_exif` in gaudium/rattle/rt/src/media prove it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn jpeg_exif(bytes: &[u8]) -> Option<&[u8]> {

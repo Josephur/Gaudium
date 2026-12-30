@@ -31,7 +31,7 @@ static uint64_t xgetbv_query(uint32_t xcr) {
 
 #define NEED(have, feature) ((have) ? "" : " " feature)
 
-/* TODO(rusty-bends-overhaul): no OpenRattle instruction runs on a processor below the level the build names. */
+/* TODO(proof #1217): no OpenRattle instruction runs on a processor below the level the build names. */
 __attribute__((constructor)) static void check_processor(void) {
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
     uint32_t max_leaf = 0, max_ext = 0;

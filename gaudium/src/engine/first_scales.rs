@@ -31,7 +31,7 @@ pub fn texts() -> Vec<(String, String)> {
 }
 
 /// The table a load of `cfg` reads and nobody has made yet; `None`: it needs none, or has it, or one was named.
-// TODO(rusty-bends-overhaul): `Some` only for a load that would be refused for want of exactly this file.
+// TODO(proof #1217): `Some` only for a load that would be refused for want of exactly this file.
 fn missing(cfg: &EngineConfig, spec: &ModelSpec) -> Option<PathBuf> {
     let dense = matches!(cfg.precision.of_checkpoint(spec), WeightPrecision::Fp8 | WeightPrecision::Fp8All);
     let path = fp8_pack::act_path_of(cfg);
@@ -96,7 +96,7 @@ fn calibration_ctx(model_dir: &Path) -> u64 {
 /// first load is accepted or a calibration child is started. Runs under standalone child NIC options
 /// (`nic::options::without_options`, `several_models = false`) because the calibration child has none of
 /// the taps of its load.
-// TODO(rusty-bends-overhaul): a first-load FP8 alias whose standalone BF16 calibration load does
+// TODO(proof #1217): a first-load FP8 alias whose standalone BF16 calibration load does
 // not fit `capacity` is refused before calibration starts or a trial is accepted, without leaking
 // serving NIC options into calibration preflight.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -122,7 +122,7 @@ pub(crate) fn check_calibration_plan(engine: &EngineConfig, what: &str, capacity
             cal.spec = None;
             cal.draft_beside = None;
             cal.lanes = 1;
-            cal.kv_dtype = crate::verified::KvDtype::KvBf16;
+            cal.kv_dtype = crate::decisions::KvDtype::KvBf16;
             cal.kv_fp8_values = None;
             // `ensure` spawns one standalone calibration child via `seat::program`,
             // which selects `cards[card_at.map_or(0, |s| s.at)]` (the first card for a multi-replica
@@ -220,7 +220,7 @@ fn clear_calibration_scratch(table: &Path) {
 }
 
 /// The folder for the output of one calibration, on the file system of `table`.
-// TODO(rusty-bends-overhaul): a load never finds what is in this folder.
+// TODO(proof #1217): a load never finds what is in this folder.
 fn beside(table: &Path) -> io::Result<OwnFolder> {
     let dir = table.parent().ok_or(io::ErrorKind::InvalidInput)?;
     std::fs::create_dir_all(dir)?;
@@ -249,7 +249,7 @@ pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &s
         .arg(table);
     // The calibration runs the target in BF16 without a drafter, so the drafter settings of this process
     // stay here.
-    // TODO(rusty-bends-overhaul): the calibration child never inherits parent drafter env vars.
+    // TODO(proof #1217): the calibration child never inherits parent drafter env vars.
     for var in super::step_opts::DRAFTER_ENV_VARS {
         run.env_remove(var);
     }
@@ -260,7 +260,7 @@ pub(crate) fn calibration_command(mut run: Command, cfg: &EngineConfig, flag: &s
 
 /// Checks, without a card, that the process that measures the scales of `cfg` finds the images its load opens:
 /// those of the staged profile its worker gets (`nic`), else those a worker without one is started on.
-// TODO(rusty-bends-overhaul): no calibration is started on images its load refuses.
+// TODO(proof #1217): no calibration is started on images its load refuses.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn check_images(cfg: &EngineConfig, nic: Option<&Path>) -> Result<(), String> {
     let spec = super::model_spec(&cfg.model_dir)?;
@@ -283,7 +283,7 @@ pub(crate) fn check_own_images(routed: bool) -> Result<(), String> {
 
 /// [`check_own_images`] of a load that is given the staged profile `nic`, or none: the checks its open in
 /// this process makes before it takes the card.
-// TODO(rusty-bends-overhaul): passes exactly where the open of such a load accepts the images.
+// TODO(proof #1217): passes exactly where the open of such a load accepts the images.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn check_images_here(routed: bool, nic: Option<&Path>) -> Result<(), String> {
     use super::{direct_experts::routes::Images, insight::direct::stock};
@@ -330,13 +330,13 @@ fn images_refused(cfg: &EngineConfig, spec: &ModelSpec, nic: Option<&Path>, why:
 /// the card when this returns. Nothing in this process may have the card open. `nic`: the staged profile the
 /// load's own worker gets, on which the scales are measured too. `shared`: the card is handed
 /// out by a queue this process has no turn of, so nothing is measured and the error says how to do it.
-// TODO(rusty-bends-overhaul): no card is opened while `shared`, and the table is there only after a run that ended well.
+// TODO(proof #1217): no card is opened while `shared`, and the table is there only after a run that ended well.
 pub fn ensure(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, shared: bool) -> Result<(), String> {
     ensure_for(cfg, h6, nic, shared, || Ok(()))
 }
 
 /// [`ensure`] for a load with a check of its own (`load`) of what would refuse it after the measurement.
-// TODO(rusty-bends-overhaul): no scales are measured for a load that `load` refuses.
+// TODO(proof #1217): no scales are measured for a load that `load` refuses.
 pub(super) fn ensure_for(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>, shared: bool, load: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
     ensure_by(cfg, h6, nic, shared, || {
         load()?;
@@ -429,7 +429,7 @@ fn on_its_card(cfg: &EngineConfig) -> Result<EngineConfig, String> {
 
 /// Runs the calibration `run`, whose `--out` is the [`output`] of `own`, and gives a table that this model's load
 /// takes the name `table`. One that another start put there meanwhile stays, and this load uses that.
-// TODO(rusty-bends-overhaul): `table` appears only after an exit with success and the check of its load, and a
+// TODO(proof #1217): `table` appears only after an exit with success and the check of its load, and a
 // file that has the name is never replaced. Success includes a clean teardown: the calibration writes its table
 // and ends with 0 only once its Direct load has closed without an error.
 fn run_calibration(mut run: Command, own: OwnFolder, table: &Path, model: &Path, spec: &ModelSpec, by_hand: &str) -> Result<Publication, String> {
@@ -484,7 +484,7 @@ impl Publication {
     }
 }
 
-// TODO(rusty-bends-overhaul): the candidate's contents are synced before its final name can appear.
+// TODO(proof #1217): the candidate's contents are synced before its final name can appear.
 fn publish(
     made: &Path,
     table: &Path,

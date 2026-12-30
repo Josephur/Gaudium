@@ -20,7 +20,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn opened(
 
 /// The options this stage runs with, as the engine resolved them. The first ones are always
 /// named, the others only when they are not the engine's default.
-// TODO(rusty-bends-overhaul): every value comes from the options the stage was opened with, read before any candidate changes one.
+// TODO(proof #1217): every value comes from the options the stage was opened with, read before any candidate changes one.
 fn settings(b: &DirectStageBackend) -> Result<String, String> {
     let (f, p, d) = (&b.arena.formats, &b.prefill_options, &b.dsa_geom);
     let tiles = tile_rule(&b.spec, b.arena.world_size, b.arena.max_ctx)?;
@@ -133,7 +133,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn scored(
 
 /// Serving stops when the card names no usable token, for example on scores that are not finite.
 /// Here the step ends without a token, and the scores then show what is wrong with the candidate.
-// TODO(rusty-bends-overhaul): a step without a usable token never passes the exactness check.
+// TODO(proof #1217): a step without a usable token never passes the exactness check.
 pub(in crate::engine::nemochonk::cards::direct_stage) fn picked(
     tokens: Result<Vec<i32>, String>,
     rows: u32,
@@ -213,7 +213,7 @@ struct Start {
     spans: Vec<(Span, Vec<u8>)>,
 }
 
-// TODO(rusty-bends-overhaul): a replay from position zero reads no KV or index row it has not written itself.
+// TODO(proof #1217): a replay from position zero reads no KV or index row it has not written itself.
 fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
     let end = t.positions().ok_or("attempt beyond loaded context")?;
     if end as u64 > b.arena.max_ctx {
@@ -234,7 +234,7 @@ fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
 }
 
 impl Start {
-    // TODO(rusty-bends-overhaul): the saved lane covers every GDP slot and every KV and index row the replay can read or write.
+    // TODO(proof #1217): the saved lane covers every GDP slot and every KV and index row the replay can read or write.
     fn capture(b: &mut DirectStageBackend, t: &Trial) -> Result<Self, String> {
         let spans = rows(b, t)?;
         Self::at(b, t.prefix as u64, spans)
@@ -270,7 +270,7 @@ impl Start {
     }
 }
 
-// TODO(rusty-bends-overhaul): compare committed state and every live KV/index row on every rank, excluding unused scratch.
+// TODO(proof #1217): compare committed state and every live KV/index row on every rank, excluding unused scratch.
 fn state(b: &mut DirectStageBackend, t: &Trial) -> Result<Vec<Vec<u8>>, String> {
     let end = t.positions().ok_or("partial stage replay")? as u64;
     // A token replay is compared where a stretch of whole blocks ends.
@@ -381,7 +381,7 @@ impl Rank {
                 HEAD.set(None);
                 self.before = Some(program::stats(b));
             }
-            // TODO(rusty-bends-overhaul): a window starts only from a position the control of this round kept, with its lane and recurrent state.
+            // TODO(proof #1217): a window starts only from a position the control of this round kept, with its lane and recurrent state.
             ["mark", slot, pos] if self.arm == 0 && self.before.is_some() => {
                 let slot = slot.parse::<usize>().map_err(|_| "invalid slot")?;
                 let pos = pos.parse::<u64>().map_err(|_| "invalid position")?;
@@ -413,7 +413,7 @@ impl Rank {
     }
 
     /// Every score of the step since the last restore, read back once from where the step left it.
-    // TODO(rusty-bends-overhaul): scores are read at most once per restored replay, before any other program runs, so they belong to that replay.
+    // TODO(proof #1217): scores are read at most once per restored replay, before any other program runs, so they belong to that replay.
     fn scores(&self, b: &mut DirectStageBackend) -> Result<Vec<f32>, String> {
         if self.before.is_none() {
             return Err("no replay to read scores from".into());
@@ -431,7 +431,7 @@ impl Rank {
 
     /// Compare the committed state with the control's at the same position, or keep it as the
     /// control's.
-    // TODO(rusty-bends-overhaul): every position a replay or a window ends at has one control state, set by the control before any candidate is compared there.
+    // TODO(proof #1217): every position a replay or a window ends at has one control state, set by the control before any candidate is compared there.
     fn settle(&mut self, b: &mut DirectStageBackend) -> Result<&'static str, String> {
         let t = self.trials.get(self.arm).ok_or("no program")?;
         let observed = state(b, t)?;

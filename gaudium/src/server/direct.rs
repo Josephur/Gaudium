@@ -42,7 +42,7 @@ pub(super) fn makes_probes(cfg: &ServerConfig, id: &str) -> Result<(), &'static 
     probes_of(taps)
 }
 
-// TODO(rusty-bends-overhaul): a load that gives no readouts never waits for a calibration.
+// TODO(proof #1217): a load that gives no readouts never waits for a calibration.
 fn probes_of(taps: bool) -> Result<(), &'static str> {
     if taps { Ok(()) } else { Err("it is served without readouts") }
 }
@@ -97,7 +97,7 @@ impl Comparison {
     // in order: the request's own picker applies its penalties, bias and grammar to each row
     // and records the row's log probabilities. So such a request keeps the drafter.
     // (a route whose lanes have no drafter is not asked)
-    // TODO(rusty-bends-overhaul): a route is listed only when a block stops at the first pick
+    // TODO(proof #1217): a route is listed only when a block stops at the first pick
     // that differs from its draft, so a host-picked stream equals its K=0 stream.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         use aliases::Route;
@@ -265,7 +265,7 @@ fn check_server(
 
 fn text_only(cfg: &mut ServerConfig) {
     cfg.vision = false;
-    cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
+    cfg.vdec.mode = crate::decisions::VdecMode::VdecModeCpu;
     cfg.vdec.hbm_bps = 0;
     cfg.cache_ram_bytes = Some(0);
     cfg.prefix_slots = 0;

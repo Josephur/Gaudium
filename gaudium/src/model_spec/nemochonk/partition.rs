@@ -123,7 +123,7 @@ fn bf16_padded_linear_bytes(w: &LinearWeightSpec, align: u64) -> Result<u64, Spe
 }
 
 /// Exact Full-FP8 weight bytes read by one trunk decoder block during a writing step.
-// TODO(rusty-bends-overhaul): every byte count is overflow-checked against NemoChonkSpec tensor
+// TODO(proof #1217): every byte count is overflow-checked against NemoChonkSpec tensor
 // dimensions and matches Full-FP8 resident projection layouts (`mixers=fp8`, `dense+shared=fp8`,
 // `router=bf16`, `latent=fp8`, `indexer=bf16`).
 pub fn fullfp8_block_decode_reads(
@@ -210,7 +210,7 @@ pub fn fullfp8_block_decode_reads(
 
 /// Expected number of unique routed-expert-equivalents (`routed_per_row` multiples) activated by
 /// `verify_rows` token rows under uniform routing over `moe.num_experts` with `num_experts_per_tok`.
-// TODO(rusty-bends-overhaul): returned factor is finite and strictly within [1.0, max(1, verify_rows)].
+// TODO(proof #1217): returned factor is finite and strictly within [1.0, max(1, verify_rows)].
 pub fn expected_unique_routed_factor(moe: &MoeConfig, verify_rows: u32) -> f64 {
     let rows = verify_rows.max(1);
     if rows == 1 || moe.num_experts == 0 || moe.num_experts_per_tok == 0 {

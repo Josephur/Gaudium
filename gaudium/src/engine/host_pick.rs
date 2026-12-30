@@ -75,7 +75,7 @@ impl Picker {
     /// Shared checked host pick over a full BF16 logits row: rejects non-finite scores, applies
     /// temperature/top-k/top-p/min-p, penalties, logit bias, grammar constraint, teacher forcing
     /// (recording forks), and logprob capture.
-    // TODO(rusty-bends-overhaul): the token returned, scored and committed is the forced one where
+    // TODO(proof #1217): the token returned, scored and committed is the forced one where
     // there is one, and a fork is recorded exactly where the pick differs from it.
     pub(crate) fn pick_checked_row(
         &mut self,
@@ -105,7 +105,7 @@ impl Picker {
         self.pick_checked_row_mode::<true>(p, row, prompt, pos, noise, forks)
     }
 
-    // TODO(rusty-bends-overhaul): API `p.logprobs` still receives the post-mask entry while the
+    // TODO(proof #1217): API `p.logprobs` still receives the post-mask entry while the
     // capture logprob is returned only for unmasked rows (`!p.host_picked()`); `NEED_UNMASKED_LP = false`
     // folds out all capture work on ordinary rows.
     fn pick_checked_row_mode<const NEED_UNMASKED_LP: bool>(
@@ -152,7 +152,7 @@ impl Picker {
     /// penalized/biased/grammar requests round once to BF16 and delegate to
     /// [`Self::pick_checked_row`], preserving existing BF16 sampler, RNG, bias, penalty, and
     /// grammar semantics unchanged.
-    // TODO(rusty-bends-overhaul): non-finite FP32 rows are rejected before selection, plain greedy
+    // TODO(proof #1217): non-finite FP32 rows are rejected before selection, plain greedy
     // picks the first token of the largest FP32 score, and forced tokens / logprobs match the
     // selected row precision.
     pub(crate) fn pick_checked_row_f32(
@@ -217,7 +217,7 @@ impl Picker {
 
     /// The token [`Self::pick_checked_row`] takes from the row, from the list of its best scores, where
     /// [`takes_lists`] holds. `None`: the list does not decide it, and nothing is committed.
-    // TODO(rusty-bends-overhaul): a list and then its row pick one token and commit it once.
+    // TODO(proof #1217): a list and then its row pick one token and commit it once.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn pick_listed(
         &mut self,
@@ -235,7 +235,7 @@ impl Picker {
     }
 
     fn commit(&mut self, params: &GenParams, predicted: i32) -> Result<(), String> {
-        // TODO(rusty-bends-overhaul): each chosen row advances the ledger and grammar exactly
+        // TODO(proof #1217): each chosen row advances the ledger and grammar exactly
         // once, with the emitted ID, including the first token and any teacher-forced fork.
         let actual = params
             .force_tokens

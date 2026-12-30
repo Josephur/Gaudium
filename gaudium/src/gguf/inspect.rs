@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::{Gguf, GgufError, Value};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Tensors, weights and bytes of one ggml type.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]

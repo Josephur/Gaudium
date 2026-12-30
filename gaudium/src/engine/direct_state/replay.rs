@@ -12,7 +12,7 @@ use g2cf_exec::runtime::dag::{DagSession, PreparedDag, ResidentBuffer};
 
 /// The row behind the last of `count` rows read at `pos` in a load of `context` rows, when `read`
 /// rows were read since the request began.
-// TODO(rusty-bends-overhaul): a replay reads its rows in order, each once, and none at or past the context of the load.
+// TODO(proof #1217): a replay reads its rows in order, each once, and none at or past the context of the load.
 pub(crate) fn rows_end(pos: usize, count: usize, read: usize, context: usize) -> std::result::Result<usize, String> {
     match pos.checked_add(count) {
         Some(end) if count > 0 && pos == read && end <= context => Ok(end),
@@ -41,7 +41,7 @@ impl<T> Slots<T> {
         Self((0..MARKS).map(|_| None).collect())
     }
 
-    // TODO(rusty-bends-overhaul): a marked position lies in one of the load's slots, and a slot holds the last position put there.
+    // TODO(proof #1217): a marked position lies in one of the load's slots, and a slot holds the last position put there.
     fn check(slot: usize) -> std::result::Result<(), String> {
         match slot < MARKS {
             true => Ok(()),
@@ -55,7 +55,7 @@ impl<T> Slots<T> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a replay returns only to a position marked since its request began.
+    // TODO(proof #1217): a replay returns only to a position marked since its request began.
     fn get(&self, slot: usize) -> std::result::Result<&Kept<T>, String> {
         Self::check(slot)?;
         self.0[slot].as_ref().ok_or_else(|| format!("no marked position in slot {slot}"))
@@ -82,7 +82,7 @@ pub(crate) struct Mark<T> {
 }
 
 /// HBM a load plans for the place its marked positions are gathered in, beside what it serves with.
-// TODO(rusty-bends-overhaul): the place of a marked position holds every byte later rows overwrite.
+// TODO(proof #1217): the place of a marked position holds every byte later rows overwrite.
 pub(crate) fn bytes(state: &PromptState) -> u64 {
     state.each().next_multiple_of(4096)
 }
@@ -91,7 +91,7 @@ pub(crate) fn bytes(state: &PromptState) -> u64 {
 /// beside it in `usable` bytes. `plan` returns the load, the bytes it reserves and those of the place.
 /// What gives way to a longer context gives way to the place too: narrower prompt tiles in one
 /// family, fewer kept prompts in another.
-// TODO(rusty-bends-overhaul): the load and the place of its marked positions together fit the usable HBM.
+// TODO(proof #1217): the load and the place of its marked positions together fit the usable HBM.
 pub(crate) fn beside<L>(usable: u64, plan: impl Fn(u64) -> std::result::Result<(L, u64, u64), String>) -> std::result::Result<(L, u64), String> {
     let fits = |(load, reserved, mark): (L, u64, u64)| match reserved.checked_add(mark) {
         Some(all) if all <= usable => Ok((load, mark)),

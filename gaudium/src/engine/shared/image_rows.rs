@@ -85,7 +85,7 @@ impl Images {
     }
 
     /// Takes the encoder's rows of image `i`, if it has none yet.
-    // TODO(rusty-bends-overhaul): an image that has rows has all of its span's, and each is finite.
+    // TODO(proof #1217): an image that has rows has all of its span's, and each is finite.
     pub(in crate::engine) fn fill(&mut self, i: usize, rows: &Arc<Vec<u16>>) -> Result<()> {
         let to = self.rows.get_mut(i).ok_or("rows of an image the prompt does not have")?;
         if to.is_none() {
@@ -109,7 +109,7 @@ impl Images {
     }
 
     /// Part `part` of the rows that `r` puts in a tile.
-    // TODO(rusty-bends-overhaul): part `p` of token `t` is values `p * width..` of the encoder's row `t`.
+    // TODO(proof #1217): part `p` of token `t` is values `p * width..` of the encoder's row `t`.
     pub(in crate::engine) fn part(&self, r: &Replacement, part: usize) -> Result<Cow<'_, [u8]>> {
         if part >= self.parts {
             return Err("missing DeepStack rows".into());
@@ -123,7 +123,7 @@ impl Images {
         })
     }
 
-    // TODO(rusty-bends-overhaul): the prompt's complete ordered pad runs
+    // TODO(proof #1217): the prompt's complete ordered pad runs
     // and patch grids account for the exact rows of the projected images, inside the context of
     // `limit` positions. The tower projects to the language model's rows of `row` bytes, and every
     // id is inside its `vocab`. How large an image may be is the load's to say: its link and its
@@ -157,7 +157,7 @@ impl Images {
     pub(in crate::engine) fn within(&self, rows: Range<usize>) -> bool {
         self.layout.spans.iter().any(|s| s.start < rows.end && rows.start < s.end())
     }
-    // TODO(rusty-bends-overhaul): only the intersection with this launch is
+    // TODO(proof #1217): only the intersection with this launch is
     // replaced, and no source or destination range can reach an adjacent row.
     pub(in crate::engine) fn overlap(&self, pos: u32, t: u32, limit: u64) -> Result<Vec<Replacement>> {
         if t == 0
@@ -195,7 +195,7 @@ impl Pictures {
 
     /// The request of lane `lane` with this `prompt` begins, inside `limits` ([`Images::plan`]), with
     /// the images the lane was brought.
-    // TODO(rusty-bends-overhaul): a request without images leaves none of an earlier one in place.
+    // TODO(proof #1217): a request without images leaves none of an earlier one in place.
     pub(in crate::engine) fn begin(&mut self, lane: usize, prompt: &[u32], limits: [u64; 2]) -> Result<()> {
         self.placed[lane] = None;
         let (spec, mut placed) = (&self.images.spec, None);

@@ -67,7 +67,7 @@ pub(super) fn forwarded(headers: &HashMap<String, String>) -> bool {
         .any(|h| headers.contains_key(*h))
 }
 
-// TODO(rusty-bends-overhaul): a forwarded request is never trusted by its peer address.
+// TODO(proof #1217): a forwarded request is never trusted by its peer address.
 pub(super) fn trusted_browser(req: &HttpRequest, conn: &Conn) -> bool {
     if forwarded(&req.headers) {
         return false;
@@ -220,7 +220,7 @@ fn bind(
     // A drafter of the command line, its `mtp`, or a saved Phase 2 `formats` entry replaces the
     // kept one. The kept one is not read then, and may be gone; a new request (`asked`) names one
     // that is there, since it is kept for later starts.
-    // TODO(rusty-bends-overhaul): the drafter a load reads is always checked, a replaced one never
+    // TODO(proof #1217): the drafter a load reads is always checked, a replaced one never
     // refuses a start, and any deferred drafter error is enforced if Phase 2 skips `formats`.
     let draft = field(v, "draft");
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
@@ -304,7 +304,7 @@ fn bind(
     // explicit CLI per-model flags take precedence over base registration fields, while
     // Phase 2 screen overrides (`context`, `formats`) apply on top. Never bake a temporary
     // CLI override into the serialized registration record (`slots`).
-    // TODO(rusty-bends-overhaul): a registered alias merges into its existing per-model options
+    // TODO(proof #1217): a registered alias merges into its existing per-model options
     // with uniform CLI-over-registration precedence, never pushing a shadowed duplicate entry
     // and never persisting a temporary CLI lane override into the registry record.
     if let Some((_, own)) = cfg.per_model.iter_mut().find(|(k, _)| k == id) {
@@ -326,14 +326,14 @@ fn bind(
     }
     // When a saved Phase 2 `context` override exists for this alias, defer per-slot budget
     // checking until Phase 2 evaluates the effective context (and recheck on fallback if skipped).
-    // TODO(rusty-bends-overhaul): no non-embedding alias survives restore with `per_slot()` failing,
+    // TODO(proof #1217): no non-embedding alias survives restore with `per_slot()` failing,
     // while a valid saved context override is never rejected against a smaller superseded base context.
     if !defer.context {
         super::ctx_budget::CtxBudget::of(cfg, id).per_slot()?;
     }
     if let Some(sel) = selection {
         let family = sel.bind_added(cfg, id, &dir)?;
-        // TODO(rusty-bends-overhaul): registration validates effective patches against the new
+        // TODO(proof #1217): registration validates effective patches against the new
         // checkpoint before the request can write pending and restart the server.
         if asked && cfg.mock_engine.is_none() {
             crate::weight_patch::options().validate_alias(id, &dir, family != ModelFamily::NemoChonk)?;
@@ -356,7 +356,7 @@ fn bind(
 
 /// Adds the model of a request to `cfg` as the next start would, with the `formats` chosen for it, and gives
 /// the lines that keep both. The model is admitted once, in those formats: it may fit in no others.
-// TODO(rusty-bends-overhaul): the formats of a request are kept with its model or refuse it, never dropped.
+// TODO(proof #1217): the formats of a request are kept with its model or refuse it, never dropped.
 pub(super) fn register(
     cfg: &ServerConfig,
     base: &Path,
@@ -458,7 +458,7 @@ pub(super) fn restore_with(
     // registers must still fail before calibration or opening a device. Only the command line's
     // names count: the restore notes a saved record of a model that is no longer registered under
     // a name of its own. An accepted model that was skipped takes no other model down with it.
-    // TODO(rusty-bends-overhaul): every alias the command line names is served or was skipped as
+    // TODO(proof #1217): every alias the command line names is served or was skipped as
     // an accepted registration, no saved record alone fails a start, and a start refused here arms
     // no trial for `commit`.
     let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
@@ -471,7 +471,7 @@ pub(super) fn restore_with(
                 require_model_alias(&cfg.models, id)?;
             }
         }
-        // TODO(rusty-bends-overhaul): only aliases that survived restore can receive a patch,
+        // TODO(proof #1217): only aliases that survived restore can receive a patch,
         // and every selected tensor is checked before arming the trial or calibrating a model.
         if let Some(selection) = selection {
             selection.check_restored_targets(|qwen4| {
@@ -515,7 +515,7 @@ impl SkippedRegistration {
 }
 
 /// Applies the registry to `cfg`; `true` when it is a trial that [`commit`] must confirm.
-// TODO(rusty-bends-overhaul): `pending` is tried once (it becomes `trial` before it is read),
+// TODO(proof #1217): `pending` is tried once (it becomes `trial` before it is read),
 // and only a new entry can fail a start: an accepted one that no longer loads is skipped.
 #[cfg(test)]
 pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, String> {
@@ -524,7 +524,7 @@ pub(super) fn restore_from(cfg: &mut ServerConfig, base: &Path) -> Result<bool, 
 
 /// Applies the registry to `cfg`, binding any added text aliases into `selection` before
 /// evaluating saved context and format entries.
-// TODO(rusty-bends-overhaul): Phase 2 context/format entries always observe the Direct owner
+// TODO(proof #1217): Phase 2 context/format entries always observe the Direct owner
 // of every Phase 1 addition, and skipped/refused entries never leak into `cfg` or `selection`.
 #[cfg(test)]
 pub(super) fn restore_from_with(
@@ -547,7 +547,7 @@ pub(super) fn restore_from_with_capacity(
 
 /// Restores with `options`, the checks of the command line's options against the restored aliases. A card
 /// that could not be read (`cap_of`) refuses the start after them: a wrong option is told first.
-// TODO(rusty-bends-overhaul): a refused trial leaves `cfg` and `selection` as they were.
+// TODO(proof #1217): a refused trial leaves `cfg` and `selection` as they were.
 fn restore_checked(
     cfg: &mut ServerConfig,
     base: &Path,
@@ -572,7 +572,7 @@ fn restore_checked(
 /// Whether `why` refuses alias `id` only because its card could not be read (`cap`). That says nothing
 /// about the registry entry: it stays, and the start fails with what the card said. A malformed card
 /// list is a wrong option instead.
-// TODO(rusty-bends-overhaul): no accepted entry is skipped because a card cannot be read.
+// TODO(proof #1217): no accepted entry is skipped because a card cannot be read.
 fn card_unread(cfg: &ServerConfig, id: &str, why: &str, cap: &Result<Option<u64>, String>) -> bool {
     cap.as_ref().is_err_and(|card| why.contains(card.as_str())) && context::cards_well_formed(cfg, id)
 }
@@ -618,7 +618,7 @@ fn restore_lines(
     // When a trial removes an accepted `context` or `formats` line (such as resetting saved
     // formats back to defaults), any refusal of that alias's resulting default load belongs to
     // the trial rather than a stale accepted entry.
-    // TODO(rusty-bends-overhaul): a trial that removes an accepted format or context override
+    // TODO(proof #1217): a trial that removes an accepted format or context override
     // fails and rolls back to `active` if the resulting load is refused, never dropping the alias.
     let mut accepted_loads = std::collections::BTreeMap::<String, (bool, bool)>::new();
     if trial {
@@ -688,7 +688,7 @@ fn restore_lines(
     let mut added = Vec::<AddedEntry>::new();
     // Stage 1A: bind every candidate registry entry before running model-set-dependent
     // Direct admission so entry order cannot change single- vs multi-model policy.
-    // TODO(rusty-bends-overhaul): registry Direct admission is independent of line order
+    // TODO(proof #1217): registry Direct admission is independent of line order
     // across additions because all candidate owners bind before policy checks run.
     for line in entries {
         // a refused entry may have changed the configuration before it was refused
@@ -876,7 +876,7 @@ fn restore_lines(
         if choice.is_some() && (lost || none) {
             formats::lost(cfg, &id, e);
         }
-        // TODO(rusty-bends-overhaul): a deferred Phase 1 alias whose saved loads were all skipped
+        // TODO(proof #1217): a deferred Phase 1 alias whose saved loads were all skipped
         // must pass deferred drafter/budget checks and fallback Direct admission, or fail a trial /
         // be removed transactionally with its Selection owner if accepted.
         if none {
@@ -927,7 +927,7 @@ fn restore_lines(
     if phase2_removed && !serves_several_models(cfg) {
         admit_entries(cfg, &mut selection, &mut added, true)?;
     }
-    // TODO(rusty-bends-overhaul): only an accepted registration in this restore
+    // TODO(proof #1217): only an accepted registration in this restore
     // can account for a missing option target. Its exact alias has no surviving model.
     let skipped = lines.lines().filter(|line| old(line)).filter_map(|line| {
         let v = json::parse_json(line).ok()?;
@@ -1043,7 +1043,7 @@ pub(super) fn check_refusals(refused: &Refusals) -> Result<(), String> {
 }
 
 /// Whether `trial` has the entries of `accepted` for every model of `refused`.
-// TODO(rusty-bends-overhaul): no trial that adds, removes or reorders an entry of a refused model is confirmed.
+// TODO(proof #1217): no trial that adds, removes or reorders an entry of a refused model is confirmed.
 pub(super) fn check_changes(accepted: &str, trial: &str, refused: &Refusals) -> Result<(), String> {
     for (id, why) in refused {
         // (of each kind the last entry counts, so their order does too; an entry may spell the name in its own case)
@@ -1126,7 +1126,7 @@ pub(super) fn heads(state: &AppState, id: &str, asked: Option<&formats::Choice>,
 /// [`heads`] with the options of `cfg`. A file of other formats is listed with the formats it needs, when this
 /// server can load them. One of another model is left out, except the one that is `attached`. `fixed`: the
 /// load of a model whose formats the screen cannot change.
-// TODO(rusty-bends-overhaul): a listed file fits either the formats asked about or the ones listed with it, or
+// TODO(proof #1217): a listed file fits either the formats asked about or the ones listed with it, or
 // it is the attached one and says why it does not.
 pub(super) fn heads_of(
     cfg: &ServerConfig, id: &str, asked: Option<&formats::Choice>, roots: &[PathBuf], attached: bool,
@@ -1296,7 +1296,7 @@ pub(super) fn handle_in(
         if action == "heads" {
             return Ok(Some(heads(state, id, asked(id)?.as_ref(), &roots)?.json()));
         }
-        // TODO(rusty-bends-overhaul): refuse edits during active work, then
+        // TODO(proof #1217): refuse edits during active work, then
         // use the normal shutdown path to drain every owner before reopening.
         let idle = || {
             let slot = state.slot.lock().unwrap();
@@ -1386,7 +1386,7 @@ pub(super) fn handle_in(
             if let Some(why) = fusion::off(&next, id) {
                 notice = Some(notice.take().into_iter().chain([format!("DFusion stays off. {why}.")]).collect::<Vec<_>>().join(" "));
             }
-            // TODO(rusty-bends-overhaul): an edit replaces only this model's lines of the kinds it brings, and
+            // TODO(proof #1217): an edit replaces only this model's lines of the kinds it brings, and
             // formats that no longer load: the new context was not checked with them.
             let replaced = |l: &str| load_entry(l).is_some_and(|(own, load)| own == *id && match load {
                 Load::Context(_) => sized,

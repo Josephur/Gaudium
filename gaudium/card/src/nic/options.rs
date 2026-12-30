@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use crate::verified as v;
+use crate::decisions as v;
 
 pub const OBSERVATORY_FLAG: &str = "--observatory";
 pub const TRACE_FLAG: &str = "--observatory-trace";
@@ -113,7 +113,7 @@ impl Options {
     /// The probes file of model `id` (`None`: a model loaded without a server id, as by
     /// `--generate`): the one named for it, else the one for every model, unless that one was
     /// made for another checkpoint and the model makes its own ([`set_own_probes`]).
-    // TODO(rusty-bends-overhaul): a file named for a model is never replaced, and no model gets
+    // TODO(proof #1217): a file named for a model is never replaced, and no model gets
     // probes on a server that asked for none.
     pub fn probes_for(&self, id: Option<&str>) -> Option<PathBuf> {
         if let Some((_, named)) = id.and_then(|id| self.probes_by_model.iter().find(|(m, _)| m == id)) {
@@ -151,7 +151,7 @@ thread_local! {
 /// a standalone child process (such as `gaudium --fp8-calibrate`) that inherits none of the
 /// serving process's `--observatory`, `--context-radar`, `--mind-reader`, `--steer`, or capture
 /// options.
-// TODO(rusty-bends-overhaul): scoped child planning sees default NIC options without mutating
+// TODO(proof #1217): scoped child planning sees default NIC options without mutating
 // process-wide `OPTIONS` or `DISABLED`, and always restores prior state on return or unwind.
 pub fn without_options<T>(f: impl FnOnce() -> T) -> T {
     struct Back(bool);
@@ -167,7 +167,7 @@ pub fn without_options<T>(f: impl FnOnce() -> T) -> T {
 /// `plan` with what it says about probes, model count, and availability notes kept to itself: a
 /// speculative plan that nobody loads, for the model screen or registration preflight, leaves the
 /// running server's globals untouched.
-// TODO(rusty-bends-overhaul): behind it, also behind a panic, every model has the probes it had
+// TODO(proof #1217): behind it, also behind a panic, every model has the probes it had
 // before, `several_models()` equals its prior value, and global `LOAD_NOTES` is never mutated.
 pub fn planned_apart<T>(plan: impl FnOnce() -> T) -> T {
     struct Back(Option<ApartState>);
@@ -237,7 +237,7 @@ pub struct FrontOptions {
 
 impl FrontOptions {
     /// Whether the capture taken so far is of prompt rows alone, which asks nothing of an engine.
-    // TODO(rusty-bends-overhaul): false as soon as one step tensor is named.
+    // TODO(proof #1217): false as soon as one step tensor is named.
     pub fn captures_prompts_only(&self) -> bool {
         (self.steer_prompt || self.prompt_logits) && self.o.capture_tensors.is_empty()
     }
@@ -359,7 +359,7 @@ impl FrontOptions {
     }
 
     /// The options, or why they do not go together.
-    // TODO(rusty-bends-overhaul): a capture directory is left to the step taps exactly when a step
+    // TODO(proof #1217): a capture directory is left to the step taps exactly when a step
     // tensor is named, and to the prompt rows exactly when one of theirs is.
     pub fn finish(mut self) -> Result<Options, String> {
         if self.layer_given && !self.o.radar {
@@ -491,7 +491,7 @@ pub fn leave_off(model: &str, flags: &[&'static str], why: &str) -> Result<(), S
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): a feature that was asked for runs, is noted as off, or ends the load.
+// TODO(proof #1217): a feature that was asked for runs, is noted as off, or ends the load.
 fn left_off(several: bool, flags: &[&'static str], why: &str) -> Result<Vec<Unavailable>, String> {
     flags.iter().filter_map(|&flag| decide_with(several, flag, v::NcFeature::NfEngine, true, why.into()).transpose()).collect()
 }
@@ -519,7 +519,7 @@ pub fn load_notes() -> Vec<Unavailable> {
     LOAD_NOTES.lock().unwrap().clone()
 }
 
-/// The load's decision for one feature it was asked for (`verified::nc_feature_use`): `Ok(true)`
+/// The load's decision for one feature it was asked for (`decisions::nc_feature_use`): `Ok(true)`
 /// runs it, `Ok(false)` serves the model without it (noted for [`load_notes`]), `Err` fails the
 /// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
 /// reason it cannot run, used when it does not.
@@ -528,7 +528,7 @@ pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String
 }
 
 /// The load's decision for one feature an engine with step taps was asked for
-/// (`verified::it_use`): it runs where its core answers and the model's shape fits; otherwise
+/// (`decisions::it_use`): it runs where its core answers and the model's shape fits; otherwise
 /// [`decide`]'s rule. `cores`: the feature's core answers; `shape_ok`: the model fits it.
 pub fn decide_tapped(flag: &'static str, cores: bool, shape_ok: bool, why: String) -> Result<bool, String> {
     note(decide_tapped_with(several_models(), flag, cores, shape_ok, why))
@@ -610,7 +610,7 @@ pub fn untapped_reason_allowing_steer(engine: &str, why_suffix: &str) -> Result<
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): an engine without step taps leaves a note exactly when the
+// TODO(proof #1217): an engine without step taps leaves a note exactly when the
 // observatory was asked for.
 fn observatory_off(o: &Options, engine: &str, why_suffix: &str) -> Option<Unavailable> {
     o.observatory.then(|| Unavailable {

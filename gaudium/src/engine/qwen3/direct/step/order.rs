@@ -35,7 +35,7 @@ fn permutes(pattern: &[usize]) -> bool {
 }
 
 impl GateOrder {
-    // TODO(rusty-bends-overhaul): disjoint, forward-only permutations
+    // TODO(proof #1217): disjoint, forward-only permutations
     // preserve every inferred tensor and explicit control dependency.
     pub(super) fn inverse(&self, len: usize) -> Result<Vec<usize>> {
         let mut dest = (0..len).collect::<Vec<_>>();

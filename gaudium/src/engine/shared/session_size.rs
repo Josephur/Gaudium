@@ -5,7 +5,7 @@
 //! planners use it without a device.
 
 use crate::engine::mem_report::MemReport;
-use crate::verified::HbmCat;
+use crate::decisions::HbmCat;
 use g2cf_exec::runtime::dag::{DagCandidate, DagConfig, DagProfile, DagReservation};
 
 /// The runner's own headroom in the data of a session. The SDK does not ask for it.
@@ -41,7 +41,7 @@ const _: () = assert!(profile(false, true).limits().commands - commands(false) =
 pub(crate) const STOCK_RESERVE: u64 = HEADROOM + commands(false) + own(false);
 
 /// What the open of `config` takes, by part, or why the SDK refuses it.
-// TODO(rusty-bends-overhaul): an open allocates `bytes` of this and nothing else on the card.
+// TODO(proof #1217): an open allocates `bytes` of this and nothing else on the card.
 pub(crate) fn reserved(config: DagConfig, profile: DagProfile) -> Result<DagReservation, String> {
     DagCandidate::from(config).reservation(profile).map_err(|e| e.to_string())
 }
@@ -63,7 +63,7 @@ pub(crate) fn config(arena: u64, routed: bool, more: u64) -> Result<DagConfig, S
 }
 
 /// What a stock plan charges for an arena of `arena` bytes.
-// TODO(rusty-bends-overhaul): the offline total and the live allocation include exactly the same
+// TODO(proof #1217): the offline total and the live allocation include exactly the same
 // page-rounded layout, data reserve and SDK pools.
 pub(crate) fn stock_total(arena: u64) -> Result<u64, String> {
     config(arena, false, 0)?;
@@ -79,7 +79,7 @@ pub(crate) fn stock_report(mut report: MemReport, arena: u64) -> Result<(MemRepo
 }
 
 /// Completes the itemised report with the open session's arenas and SDK-owned storage.
-/// TODO(rusty-bends-overhaul): this reports each backing allocation once, including unused space
+/// TODO(proof #1217): this reports each backing allocation once, including unused space
 /// reserved by the caller, and excludes the SDK's contiguity allowance, which is never allocated.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn report_open(

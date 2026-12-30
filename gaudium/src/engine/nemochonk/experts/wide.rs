@@ -68,7 +68,7 @@ use g2cf_exec::arena::Span;
 /// Maximum token rows per unified wide MoE pass (`WidePlan` / `V2WidePlan` / `WideMoeSchedule`).
 /// Supports canonical `1,024` as well as opt-in large-tile prefill (`2,048` and `4,096`) while
 /// keeping `slot_rows <= 32` (`m_fp8 <= 64`) for 0-bit-exact arithmetic across every width.
-// TODO(rusty-bends-overhaul): every pooled tensor view and V2 slot_meta index for
+// TODO(proof #1217): every pooled tensor view and V2 slot_meta index for
 // rows <= MAX_WIDE_MOE_ROWS fits within V2_MAX_SLOTS (2048), MAX_COMPACT_TRAINS_TOTAL (480),
 // and signed 32-bit TPC tensor coordinates.
 pub const MAX_WIDE_MOE_ROWS: u32 = 4_096;

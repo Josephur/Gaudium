@@ -167,7 +167,7 @@ pub fn lower_indexer_scan(
     // (3) remaining full `batch_cap`-chunk batches. Because every chunk writes its own disjoint slot
     // in `cand_ukey`/`cand_pos`, order does not change results, while monotonic scratch extents satisfy
     // `Dag::with_tiled_reuse` for both `work.raw` (even batches) and `work.raw_alt` (odd batches).
-    // TODO(rusty-bends-overhaul): prove ping-pong `raw`/`raw_alt` banks receive monotonically
+    // TODO(proof #1217): prove ping-pong `raw`/`raw_alt` banks receive monotonically
     // non-decreasing extents and disjoint MME/score pairs for all `active_keys` and `batch_cap`.
     let mut batch_idx = 0usize;
     let pick_raw = |b_idx: usize| -> Span {

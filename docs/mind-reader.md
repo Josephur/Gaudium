@@ -328,7 +328,7 @@ The last row is the kind of text the probes were not trained on: the story is En
 
 ## What is verified
 
-`verified/nic_core.bend`: which bytes of the weight buffer a probe's row is and that rows do not overlap
+`gaudium/decisions/src/nic_core.rs`: which bytes of the weight buffer a probe's row is and that rows do not overlap
 (`nc_row_off`, `nc_rows_bytes`), whether a step's products fit the core's result area (`nc_count_fits`), the
 cutting of device memory at address-window ends (`nc_piece_len`), and whether a step's buffer was still that
 step's when the core had read it (`nc_fresh`).

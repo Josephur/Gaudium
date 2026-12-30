@@ -46,7 +46,7 @@ struct Task {
 const REST: (u8, u8) = (0x80, 0xBF);
 
 impl Nfa {
-    // TODO(rusty-bends-overhaul): no pattern has more than MAX_NFA_STATES states, and no edge leads out of them.
+    // TODO(proof #1217): no pattern has more than MAX_NFA_STATES states, and no edge leads out of them.
     pub(crate) fn state(&mut self) -> Result<u32, Refused> {
         let id = self.edge.len();
         if id.saturating_sub(self.base) >= MAX_NFA_STATES {

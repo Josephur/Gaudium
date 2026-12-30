@@ -1,8 +1,8 @@
 //! Inkling 2 geometry: the schedule of layer applications, block-state counts, ring sizes and the
-//! shape guard. Every decision delegates to `verified/inkling2.bend`.
+//! shape guard. Every decision delegates to `gaudium/decisions/src/inkling2.rs`.
 
 use crate::model_spec::{Inkling2Spec, ModelSpec};
-use crate::verified::{
+use crate::decisions::{
     ik_app_layer, ik_app_msgs, ik_app_pass, ik_apps, ik_attn_geom_valid, ik_buf_clobbers,
     ik_buf_reusable, ik_counts_valid, ik_dims_valid, ik_eff_loop_end, ik_eff_loop_start,
     ik_hist_rows, ik_layer_looped, ik_loop_index, ik_msg_states, ik_opens_block,
@@ -457,12 +457,12 @@ mod tests {
     }
 }
 
-/// Today's constants and formulas of `verified/inkling2.bend` that its laws leave open on purpose
+/// Today's constants and formulas of `gaudium/decisions/src/inkling2.rs` that its laws leave open on purpose
 /// (they bound these values but do not fix them).
 #[cfg(test)]
 mod pinned_values {
     use super::*;
-    use crate::verified::{
+    use crate::decisions::{
         ik_apps, ik_bias_off, ik_bias_src, ik_bias_width, ik_f8_row_ok, ik_f8_row_scales,
         ik_gate_off, ik_heads_width, ik_is_pow2, ik_kx_width, ik_nib_row_bytes, ik_nib_row_scales,
         ik_pow2_rows, ik_qx_width, ik_rel_off, ik_ring_slots, ik_tile_last_row, ik_tile_rows,

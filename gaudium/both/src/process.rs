@@ -240,7 +240,7 @@ impl Command {
         drop(input);
         drop(writers);
         let [stdout, stderr] = output;
-        // TODO(rusty-bends-overhaul): a launch never signals a target that has started.
+        // TODO(proof #1217): a launch never signals a target that has started.
         let mut child = Child {
             pid,
             state: State::Running(Arc::new(handle)),
@@ -326,7 +326,7 @@ impl Child {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only the handle of the launch ever carries a signal.
+    // TODO(proof #1217): only the handle of the launch ever carries a signal.
     fn signal(&self, signal: i32) -> io::Result<()> {
         match &self.state {
             State::Running(handle) => linux::signal(handle, signal),
@@ -351,7 +351,7 @@ impl Child {
         self.signal(linux::SIGTERM)
     }
 
-    // TODO(rusty-bends-overhaul): an exit or a loss is final, and both release the handle.
+    // TODO(proof #1217): an exit or a loss is final, and both release the handle.
     fn reap(&mut self, block: bool) -> io::Result<Option<ExitStatus>> {
         let found = match &self.state {
             State::Exited(status) => return Ok(Some(*status)),

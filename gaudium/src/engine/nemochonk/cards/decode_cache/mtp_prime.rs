@@ -42,7 +42,7 @@ pub(crate) struct MtpPrimeCtrlLayout {
 impl MtpPrimeCtrlLayout {
     /// Allocates a host-uploaded batch prime layout (`[s_toks | s_cur_4 | s_h_in]`) at the front
     /// of `scratch_base`, returning disjoint `work_base` for intermediate prime tensors.
-    // TODO(rusty-bends-overhaul): `upload_slab` and `work_base` partition `scratch_base` with
+    // TODO(proof #1217): `upload_slab` and `work_base` partition `scratch_base` with
     // 128-byte alignment and zero overlap, and `rows * dim * 2` fits without overflow.
     pub(crate) fn allocate_batch(
         scratch_base: Span,
@@ -97,7 +97,7 @@ impl MtpPrimeCtrlLayout {
     /// Allocates a zero-copy HBM prime layout reading `s_h_in` directly from `h_in_addr` inside
     /// `scratch_base` and carving `[s_toks | s_cur_4]` + transient work strictly inside the
     /// disjoint `[work_base_addr, scratch_end)` tail.
-    // TODO(rusty-bends-overhaul): `s_h_in`, `upload_slab`, and `work_base` all lie within
+    // TODO(proof #1217): `s_h_in`, `upload_slab`, and `work_base` all lie within
     // `scratch_base`, are cache-line aligned, and are pairwise disjoint so priming never aliases
     // or overwrites the live `s_hall` hidden-state buffer.
     pub(crate) fn allocate_from_hbm(
@@ -142,7 +142,7 @@ impl MtpPrimeCtrlLayout {
 
     /// Allocates a zero-copy HBM prime layout from explicit `s_h_in` and disjoint `work_region`
     /// spans (shared by cached `PrimeFromHbm` and one-shot arbitrary prompt-tail priming).
-    // TODO(rusty-bends-overhaul): `s_h_in` covers at least `rows * dim * 2` bytes and is strictly
+    // TODO(proof #1217): `s_h_in` covers at least `rows * dim * 2` bytes and is strictly
     // disjoint from `work_region`, so `upload_slab` and `work_base` cannot alias `s_h_in`.
     pub(crate) fn allocate_from_spans(
         dim: u32,
@@ -207,7 +207,7 @@ impl MtpPrimeCtrlLayout {
     }
 
     /// Validates and packs ONLY `(prime_tokens, base_pos)` for zero-copy `PrimeFromHbm`.
-    // TODO(rusty-bends-overhaul): only a staged writer may accept a shorter non-empty prefix,
+    // TODO(proof #1217): only a staged writer may accept a shorter non-empty prefix,
     // `base_pos + rows <= max_ctx`, `base_pos <= u32::MAX`, and every token in `0..vocab_size`.
     pub(crate) fn pack_tokens_only(
         &self,
@@ -258,7 +258,7 @@ impl MtpPrimeCtrlLayout {
     }
 
     /// Validates and packs `(prime_tokens, base_pos, prime_h_bf16)` for `PrimeBatch`.
-    // TODO(rusty-bends-overhaul): enforces `prime_tokens.len() == self.rows`,
+    // TODO(proof #1217): enforces `prime_tokens.len() == self.rows`,
     // `prime_h_bf16.len() == self.rows * self.dim`, `base_pos + rows <= max_ctx`, and every token
     // in `0..vocab_size`.
     pub(crate) fn pack_batch(
@@ -324,7 +324,7 @@ impl MtpPrimeCtrlLayout {
 /// Exact aligned HBM scratch bytes needed by one single-layer `PrimeOnly` step for `rows` rows,
 /// including `MtpPrimeCtrlLayout::upload_slab` (`include_h_in_slab = true` for `PrimeBatch`,
 /// `false` for zero-copy `PrimeFromHbm`).
-// TODO(rusty-bends-overhaul): sum matches every `ScratchBump::alloc`/`take` executed by
+// TODO(proof #1217): sum matches every `ScratchBump::alloc`/`take` executed by
 // `MtpPrimeCtrlLayout` + `emit_one_mtp_step_into(..., MtpStepOutput::PrimeOnly)` for 1-layer MTP.
 pub(crate) fn mtp_prime_only_bytes_needed(
     dim: u32,

@@ -22,7 +22,7 @@
 //!   one shard, with offsets relative to its own shard's data section.
 //!
 //! Every length, count, size and offset read from a file goes through the verified functions
-//! of `verified/gguf_bounds.bend` before it is used, so a truncated or hostile file gives an
+//! of `gaudium/decisions/src/gguf_bounds.rs` before it is used, so a truncated or hostile file gives an
 //! error naming the file and the key or tensor, never a panic or a read outside the mapping.
 
 pub mod adapter;
@@ -57,7 +57,7 @@ use std::fs;
 #[cfg(test)]
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use crate::verified as v;
+use crate::decisions as v;
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 use values::{Span, Stored};
 

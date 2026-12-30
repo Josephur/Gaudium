@@ -132,7 +132,7 @@ impl DirectLoad {
     /// admission of the owner that would load `cfg`, and asks a named child program for its
     /// contract when the load starts children. Does not trigger scale calibration, create temporary
     /// edited-weight views, or open any card.
-    // TODO(rusty-bends-overhaul): every missing H6, deferred path, option conflict, unsupported
+    // TODO(proof #1217): every missing H6, deferred path, option conflict, unsupported
     // specialization and refusal of the load's owner fails here, before any calibration or device
     // acquisition starts.
     pub fn preflight(&self, cfg: &EngineConfig) -> Result<DirectPlan, String> {
@@ -384,7 +384,7 @@ impl DirectLoad {
 
     /// `cfg` as the owner of the load is given it: with the probes file of `--mind-reader auto`
     /// (an owner never sees the literal `auto`), and with the drafter a specialization names.
-    // TODO(rusty-bends-overhaul): the configuration that is admitted is the one that is planned and opened.
+    // TODO(proof #1217): the configuration that is admitted is the one that is planned and opened.
     fn resolved(&self, cfg: &EngineConfig, engine: DirectEngine) -> Result<EngineConfig, String> {
         let mut cfg = cfg.clone();
         if cfg
@@ -417,7 +417,7 @@ const NO_CALIBRATOR: &str = "Direct FP8 calibration supports Qwen3, Qwen4, Gemma
 /// Validated standalone Direct load plan produced by [`DirectLoad::preflight`] or
 /// [`DirectLoad::preflight_calibrator`]. All fields are immutable so callers cannot mutate
 /// placement, precision, or option settings after admission.
-// TODO(rusty-bends-overhaul): a DirectPlan is constructed only by preflight / preflight_calibrator
+// TODO(proof #1217): a DirectPlan is constructed only by preflight / preflight_calibrator
 // and cannot be mutated before prepare() or open().
 #[derive(Debug, Clone)]
 pub struct DirectPlan {
@@ -476,7 +476,7 @@ impl DirectPlan {
 
 /// Validates embedding mode, pooling, and batch size against the resolved checkpoint before owner
 /// admission or calibration. Returns whether the load embeds texts.
-// TODO(rusty-bends-overhaul): non-embedding loads never accept pooling or non-default embed_batch,
+// TODO(proof #1217): non-embedding loads never accept pooling or non-default embed_batch,
 // and non-dense-Qwen3 checkpoints never enter embedding mode.
 fn check_embedding_settings(cfg: &EngineConfig, spec: &ModelSpec) -> Result<bool, String> {
     let embeddings = spec.is_embedding || cfg.embed_mode;
@@ -561,7 +561,7 @@ impl DirectPlan {
         self.serving_bytes_inner(Some(card_dram_bytes))
     }
 
-    // TODO(rusty-bends-overhaul): the bytes a plan tells are those of the plan its owner allocates:
+    // TODO(proof #1217): the bytes a plan tells are those of the plan its owner allocates:
     // each arm is the owner's own planner, given the configuration and options the open gives it.
     fn serving_bytes_inner(&self, card_dram_bytes: Option<u64>) -> Result<u64, String> {
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -655,7 +655,7 @@ impl DirectPlan {
     /// (`nemochonk::runtime::engine::place_load`). Every other model runs whole on one card: a
     /// worker is shown the one card named (`multi_card::seat::program`), and a load in this process
     /// opens the process's own card. `in_worker`: whether the load runs in a worker of its own.
-    // TODO(rusty-bends-overhaul): a card named for a load is the card it opens, or the load is refused.
+    // TODO(proof #1217): a card named for a load is the card it opens, or the load is refused.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(super) fn check_cards(&self, in_worker: bool) -> Result<(), String> {
         use super::direct_hbm::{check_in_process_placement, check_single_worker_placement};
@@ -675,12 +675,12 @@ impl DirectPlan {
     /// refused here. Then refuses a load that starts children from a program that does not run them.
     /// Reads the checkpoint's description; no card is opened and nothing is started but the question
     /// to a named child program.
-    // TODO(rusty-bends-overhaul): no calibration and no worker starts for a load its owner refuses.
+    // TODO(proof #1217): no calibration and no worker starts for a load its owner refuses.
     pub(crate) fn admit(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             self.check_cards(self.in_worker())?;
-            // TODO(rusty-bends-overhaul): a load is admitted without its table only if `prepare` makes that table first.
+            // TODO(proof #1217): a load is admitted without its table only if `prepare` makes that table first.
             let to_make = (self.ensure_first_scales && self.target.measures_scales())
                 .then(|| super::first_scales::table_to_make(&self.cfg))
                 .flatten();
@@ -695,7 +695,7 @@ impl DirectPlan {
 
     /// Runs the admission of the load that measures activation scales for this plan. Every one of them
     /// opens the card in this process.
-    // TODO(rusty-bends-overhaul): a calibration that is admitted measures the checkpoint, context and card it was asked for.
+    // TODO(proof #1217): a calibration that is admitted measures the checkpoint, context and card it was asked for.
     fn admit_calibrator(&self) -> Result<(), String> {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
@@ -771,7 +771,7 @@ impl DirectPlan {
             }
             DirectEngine::NemoChonk => {
                 use super::nemochonk::runtime::{drafter::DEFAULT_MTP_DEPTH, engine as nc};
-                // TODO(rusty-bends-overhaul): a start that names draft widths runs exactly those, or does not start.
+                // TODO(proof #1217): a start that names draft widths runs exactly those, or does not start.
                 if let Some(asked) = cfg.spec.as_ref().map(|s| &s.draft_k).filter(|ks| !ks.is_empty()) {
                     if asked.as_slice() != [DEFAULT_MTP_DEPTH as u64] {
                         return Err(format!(
@@ -819,7 +819,7 @@ impl DirectPlan {
     /// Refuses the firmware images this process was started on, if the open of this load in this process
     /// would refuse them, by the checks of that open. A worker of its own is started on the images that the
     /// measurement gets, which `first_scales::check_images` checks.
-    // TODO(rusty-bends-overhaul): no scale is measured for a load that its open refuses for the images.
+    // TODO(proof #1217): no scale is measured for a load that its open refuses for the images.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn check_images_here(&self) -> Result<(), String> {
         use super::first_scales;
@@ -838,7 +838,7 @@ impl DirectPlan {
 
     /// Refuses a load that is larger than its card, or whose scales cannot be measured there, by the
     /// checks a server start makes. The kept prompt positions of the plan have given way by then.
-    // TODO(rusty-bends-overhaul): no scale is measured for a load that the card does not hold.
+    // TODO(proof #1217): no scale is measured for a load that the card does not hold.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn check_room_to_measure(&self) -> Result<(), String> {
         use super::{direct_hbm, first_scales, fp8_pack};
@@ -1019,7 +1019,7 @@ fn open_live_engine(plan: &DirectPlan, cfg: &EngineConfig) -> Result<Box<dyn Gen
 /// Keeps a materialized edited-weight [`WeightPatchView`] alive for the entire lifetime of a
 /// standalone [`GenEngine`] (including teardown and any worker restarts), without wrapping
 /// unedited engines or adding any per-token indirection.
-// TODO(rusty-bends-overhaul): `engine` is declared before `_view`, so Rust always drains and drops
+// TODO(proof #1217): `engine` is declared before `_view`, so Rust always drains and drops
 // the engine before removing the temporary edited-weights directory.
 struct EditedEngine {
     engine: Box<dyn GenEngine>,
