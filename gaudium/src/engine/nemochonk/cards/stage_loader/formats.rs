@@ -901,7 +901,7 @@ mod tests {
             assert!(admitted_formats(&cfg, &spec).is_err());
             cfg.precision = P::Bf16;
             let changes: [fn(&mut EngineConfig); 7] = [
-                |c| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8,
+                |c| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8Amax,
                 |c| c.fp8_calibrate = true,
                 |c| c.fp8_act = Some("scales".into()),
                 |c| c.fp8_cache = Some("cache".into()),
