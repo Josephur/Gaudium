@@ -363,3 +363,8 @@ fn flags_and_names_are_told_apart_from_prose() {
             .into()
     );
 }
+
+#[test]
+fn this_test_fails_on_purpose() {
+    panic!("a throwaway branch: this suite must be reported as failed");
+}
