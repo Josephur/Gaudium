@@ -38,6 +38,9 @@ pub struct StepTook {
 /// Programs that are not prepared take longer to prepare than a short reply may lose. A request that can look
 /// ([`Self::looking`]) therefore has the drafter guess beside plain steps first, which costs little, and the
 /// guesses are compared with the tokens that come anyway. Only text that kept them has programs prepared.
+/// These looks can exceed the budget: the first three always run, whatever the balance, and a caller may
+/// charge up to half a plain step for each. So a request is charged at most 3.5 plain steps and 0.7 % of its
+/// time for failing drafts, and 1.5 plain steps more where looks begin with nothing left (#1351).
 ///
 /// Requests that share a step pay for it together ([`Self::share`]).
 #[derive(Clone, Debug)]
@@ -247,8 +250,8 @@ impl DraftBudget {
     /// A step checked `n` drafts and kept the first `kept`. `took`: what it took of this request's time
     /// (`None`: other requests paid for it).
     // TODO(proof #1217): what the steps of a request are charged beyond a plain step a token is at most
-    // START plain steps and SHARE of all that was charged; time by the clock and preparations are not
-    // limited by that.
+    // START plain steps and SHARE of all that was charged, and half a plain step more for each of the first
+    // LOOKS looks; time by the clock and preparations are not limited by that.
     pub fn saw(&mut self, n: u64, kept: usize, took: Option<StepTook>) {
         let kept = kept.min(n as usize);
         if n == 0 {
@@ -313,6 +316,72 @@ mod tests {
             at += of + 1;
         }
         (took / (kept.len() as f64 * ms(0)), last)
+    }
+
+    /// What guesses beside a plain step are charged at most, in plain steps.
+    const LOOK_COST: f64 = 0.5;
+
+    /// Steps that fail use up the balance, then a length without prepared steps begins: the first three looks
+    /// run all the same, and the request is charged more than its budget (#1351).
+    #[test]
+    fn the_first_looks_can_exceed_the_budget() {
+        let mut b = DraftBudget::new(&[1, 3, 7]).unwrap().looking();
+        let mut charged = 0.0;
+        let mut saw = |b: &mut DraftBudget, n, ms| {
+            b.saw(n, 0, Some(StepTook { ms, plain: 1.0 }));
+            charged += ms;
+        };
+        for ms in [3.1, 2.3] {
+            assert_eq!(b.choose(7, 200, &|n, _| StepCost { ms: if n == 7 { ms } else { 1.0 + 9.0 * n.min(1) as f64 }, prepare: 0.0, steps: 1.0, timed: true }), 7);
+            saw(&mut b, 7, ms);
+        }
+        for _ in 0..DraftBudget::LOOKS {
+            assert_eq!(b.look(7, 200, false), 7);
+            b.guessed(0, vec![1; 7]);
+            saw(&mut b, 0, 1.0 + LOOK_COST);
+        }
+        assert_eq!(b.look(7, 200, false), 0);
+        let (lost, budget) = (charged - 5.0, DraftBudget::START + DraftBudget::SHARE * charged);
+        assert!((lost - 4.9).abs() < 1e-9 && lost > budget, "{lost} of {budget}");
+        assert!(lost <= budget + LOOK_COST * f64::from(DraftBudget::LOOKS), "{lost} of {budget}");
+    }
+
+    /// Steps of any price and guesses at their dearest, in any order, over lengths with and without prepared
+    /// steps, charge a reply at most its budget and what the first looks cost.
+    #[test]
+    fn looks_and_steps_together_have_a_limit() {
+        let mut seed = 11u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut looks = 0;
+        for keeps in [1, 2, 5, 40] {
+            for _ in 0..200 {
+                let mut b = DraftBudget::new(&[1, 3, 7]).unwrap().looking();
+                let (mut charged, mut made, mut ready) = (0.0, 0.0, false);
+                for step in 0..300usize {
+                    if random(20) == 0 {
+                        ready = !ready;
+                    }
+                    let dear = 1.0 + random(300) as f64 / 100.0;
+                    let price = |n: u64, _: f64| StepCost { ms: if n == 0 { 1.0 } else { dear }, prepare: if n == 0 || ready { 0.0 } else { 9.0 }, steps: 50.0, timed: true };
+                    let n = b.choose(7, 300 - step, &price);
+                    let kept = if n > 0 && random(keeps) > 0 { random(n + 1) as usize } else { 0 };
+                    let guess = n == 0 && b.look(7, 300 - step, ready) > 0;
+                    let ms = if n > 0 { dear } else if guess { 1.0 + LOOK_COST } else { 1.0 };
+                    if guess {
+                        looks += 1;
+                        b.guessed(step, vec![1; 7]);
+                    }
+                    b.saw(n, kept, Some(StepTook { ms, plain: 1.0 }));
+                    b.compare(&vec![i32::from(random(2) == 0); step + 1]);
+                    (charged, made) = (charged + ms, made + 1.0 + kept as f64);
+                    assert!(charged - made <= DraftBudget::START + LOOK_COST * f64::from(DraftBudget::LOOKS) + DraftBudget::SHARE * charged + 1e-9, "{charged} for {made}");
+                }
+            }
+        }
+        assert!(looks > 1000, "{looks}");
     }
 
     /// Whatever the drafts do, a reply takes at most `START` plain steps and `SHARE` of its time longer
