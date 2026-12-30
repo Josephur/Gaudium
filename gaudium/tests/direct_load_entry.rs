@@ -1437,6 +1437,7 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
                 method: SpecMethod::DSpine { draft_model: q38_ds.clone() },
                 draft_k: vec![],
             });
+            bad.step.draft_fp8 = Some(true);
             mutate(&mut bad);
             let err = DirectLoad::with_h6(&h6)
                 .prepare(&bad)
@@ -1458,6 +1459,7 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         method: SpecMethod::DSpine { draft_model: q38_ds },
         draft_k: vec![],
     });
+    valid_q38_ds.step.draft_fp8 = Some(true);
     valid_q38_ds.step.draft_fp8_act = Some(ds_valid_act);
     DirectLoad::with_h6(&h6)
         .preflight(&valid_q38_ds)
@@ -2095,6 +2097,9 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
         if precision == "fp8" {
             args.extend(["--fp8-act", q38_target_act.to_str().unwrap()]);
         }
+        if precision == "fp8" && spec_name == "dspine" {
+            args.extend(["--draft-fp8", "1"]);
+        }
         args.extend(extra_args);
         let err = cli_stderr(&q38, &args, &extra_env);
         for needle in needles {
@@ -2132,6 +2137,8 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
             "dspine",
             "--draft-model",
             q38_ds.to_str().unwrap(),
+            "--draft-fp8",
+            "1",
             "--prompt-ids",
             "0,1",
             "--h6",

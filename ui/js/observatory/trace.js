@@ -7,6 +7,10 @@ export const MAX_FRAMES = 4096;
 // The depth the reader keeps, the widest step of any engine and the most lanes of a load, with room.
 const MAX_LAYERS = 64, MAX_ROWS = 64, MAX_LANES = 64;
 export const LIVE_PAGE_MS = 350;
+// A page in a hidden tab asks less often, but well within the 10 s for which the server goes on
+// recording cells. Recording costs the model a little each step, so a forgotten tab stops asking.
+export const HIDDEN_PAGE_MS = 4000;
+export const HIDDEN_LIMIT_MS = 15*60000;
 // The steps of another lane a run is waited for before it counts as over.
 const WAITS = 8;
 
@@ -80,6 +84,26 @@ export function topCells(bytes, offset, count, k = 8) {
     }
   }
   return best;
+}
+
+// The strongest committed value of each layer. A nonfinite one is null.
+export const layerPeaks = f => f.bf16_peaks?.map(row => {
+  let best = 0;
+  for (let j = 0; j < Math.min(row.length, f.committed); j++) {
+    const v = bf16(row[j]);
+    if (v == null) return null;
+    if (v > best) best = v;
+  }
+  return best;
+});
+export const logRange = values => Math.log1p(Math.max(0, ...values.filter(v => v != null))) || 1;
+
+// How bright the whole sheet of each layer is, from 0 to 1, on a step that recorded no
+// experts and no cells. It says nothing about single channels.
+export function sheetLevels(f) {
+  if (f?.sample !== 'ok' || f.routes || f.cells || !f.bf16_peaks) return null;
+  const peaks = layerPeaks(f), range = logRange(peaks);
+  return peaks.map(v => v == null ? null : Math.log1p(v) / range);
 }
 
 export const expertCount = f => f?.experts ?? 256;

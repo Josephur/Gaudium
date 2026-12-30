@@ -23,6 +23,11 @@ pub(crate) fn qwen4_spec_info_for_test(
 ) -> Result<Option<crate::engine::shared::spec::SpecInfo>, String> {
     dspine::Client::qwen4(cfg, model, draft, false).map(|c| c.spec_info())
 }
+/// The load that the worker of one lane of the Qwen3 family reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+    dspine::tests::told(cfg)
+}
 mod owner;
 use crate::engine::qwen4::direct::{decode, Options};
 use crate::engine::{direct_left, insight::direct::link::Ask};
@@ -137,7 +142,6 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // Merges of the two tiles' queues scored with dispatch barriers (default on; 0 keeps the plain merge).
         "GAUDIUM_DIRECT_PAIR512_SCORE",
         // FP8 attention values and probabilities of Muse Glimmer's FP8 loads (default on; 0 keeps BF16).
-        "GAUDIUM_DIRECT_FP8_VALUES",
         // Sync counters read after each program: only the signaled ones, all eight every N (default 64; 0 = all).
         "GAUDIUM_DIRECT_SOB_AUDIT",
         // Drafter contexts of prompt tiles whose ring rows the prompt overwrites are skipped (default on; 0 runs all).

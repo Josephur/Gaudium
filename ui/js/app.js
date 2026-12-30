@@ -20,7 +20,7 @@ import { forkPrefixForToken } from './lib/xray.js';
 import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
-import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, expertsSplit, engineStatus } from './lib/model.js';
+import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
 import { loadInfo } from './lib/setup.js';
@@ -29,6 +29,8 @@ import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
 import { newSegment } from './lib/stream.js';
 import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
+import { ownPage, isOld, keepForReload, takeKept, lossText } from './lib/oldpage.js';
+import { OldPageNotice } from './ui/oldpage.js';
 import { blocksOfPath, syncRuntime, wrapMessage, errorMessage, adoptCalls, callIsA2ui, RENDER_TOOL } from './lib/a2ui.js';
 import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed, loadInsightTab, saveInsightTab } from './lib/settings.js';
 
@@ -36,7 +38,8 @@ const settings0 = loadSettings();
 applyTheme(settings0.theme);
 api.setApiKey(settings0.apiKey);
 
-const fresh = newConversation();
+const kept = takeKept();   // what the page held before its own reload button was pressed (lib/oldpage.js)
+const fresh = kept && kept.fresh ? kept.fresh : newConversation();
 export const store = createStore({
   settings: settings0, props: null, propsError: null, needKey: false, keyError: '',
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
@@ -68,6 +71,10 @@ function scheduleSave(id, ms = 400) {
     const x = cache.get(id); if (!x) return;
     try { await db.saveConversation(x.conv, x.messages); refreshList(); } catch (e) { toast(`Could not save the chat: ${e.message}`); }
   }, ms));
+}
+async function saveNow() {   // the chats whose save still waits for its pause
+  const ids = [...saveTimers.keys()].filter((id) => cache.has(id));
+  for (const id of ids) { clearTimeout(saveTimers.get(id)); const x = cache.get(id); await db.saveConversation(x.conv, x.messages); }
 }
 async function refreshList() { set({ convs: await db.listConversations() }); }
 function mutate(convId, fn, opts) {
@@ -203,6 +210,7 @@ function effSettings(s) {
   if (!s) return s;
   const effort = effortFor(s.effort, effortLevels(S().props));   // only a level the model's template has
   if (effort !== s.effort) s = { ...s, effort };
+  if (s.thinking === 'off' && thinkingFixed(S().props)) s = { ...s, thinking: 'on' };   // the kept choice returns with another model
   if (!s.method || s.method === 'default') return s;
   const l = loadedMethods(s);
   return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
@@ -696,6 +704,28 @@ async function loadProps() {
   }
 }
 let events = null;
+
+// ------------------------------------------------------------------------------------------------- an old page
+const PAGE = ownPage();
+let attached = 0;   // files in the message box
+const typed = () => { const box = document.querySelector('#composer-input'); return box ? box.value : ''; };
+// The page is loaded again with the open chat and the text of the message box. What cannot be kept is named first.
+// `agreed`: the loss the user said yes to. The chat or the text may change while the question is open, so what is lost is
+// looked up again right before the reload, and another loss is another question.
+async function reloadPage(agreed = null) {
+  if (S().streaming) return;
+  try { await saveNow(); } catch (e) { toast(`Could not save the chat, the page stays: ${e.message}`); return; }
+  const inMemory = await db.chatsInMemory();
+  // (from here to the reload nothing waits: what is kept is what the page shows)
+  const text = typed(), open = S().conv.id;
+  const textKept = keepForReload(S(), text, { stored: !inMemory.length });
+  const chats = inMemory.filter((id) => !textKept || id !== open);
+  const loss = lossText({ textKept, text, chats: chats.length, files: attached, editing: !!document.querySelector('.msg textarea') });
+  const what = JSON.stringify([loss, chats]);
+  if (!loss || what === agreed) { location.reload(); return; }
+  takeKept();   // (kept again when the reload really comes)
+  set({ confirm: { title: 'Reload the page?', body: loss, confirm: 'Reload', onConfirm: () => reloadPage(what) } });
+}
 // The state of the event stream. A stream that is down for a few seconds means the server is away (a restart, a stop, the network).
 const DOWN_MS = 3500;
 function onStream(state) {
@@ -800,10 +830,11 @@ export async function boot() {
   });
   events = api.connectEvents(onEvent, onStream);
   loadProps();
+  if (kept && kept.listed) commit(fresh.conv, fresh.messages, { now: false });   // back into the list of a browser that stores no chats
   const before = choice;
   const list = await db.listConversations();
   set({ convs: list });
-  let last = null; try { last = localStorage.getItem('gaudium-ui.last'); } catch { last = null; }
+  let last = null; try { last = kept ? kept.open : localStorage.getItem('gaudium-ui.last'); } catch { last = null; }
   // the last chat opens by itself only while nothing else was opened or written
   const untouched = () => !S().saved;
   if (before === choice && untouched() && last && list.find((c) => c.id === last)) openConv(last, untouched);
@@ -960,6 +991,7 @@ export function App() {
         <button class="icon-btn" title=${`Theme: ${s.settings.theme}`} aria-label="Switch theme" onClick=${() => setSetting('theme', s.settings.theme === 'system' ? (effectiveDark() ? 'light' : 'dark') : s.settings.theme === 'dark' ? 'light' : 'dark')}><${Icon} name=${effectiveDark() ? 'sun' : 'moon'} /></button>
         <button class="icon-btn" title="New chat (Ctrl+Shift+O)" aria-label="New chat" onClick=${newChat}><${Icon} name="plus" /></button>
       </header>
+      ${isOld(PAGE, s.hello) && s.pageLater !== s.hello.ui.page ? html`<${OldPageNotice} busy=${busy} onReload=${() => reloadPage()} onLater=${() => set({ pageLater: s.hello.ui.page })} />` : null}
       <div class="chat-body">
       <div class="scroller" ref=${scroller} onScroll=${onScroll}>
         <div class="column">
@@ -974,10 +1006,10 @@ export function App() {
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
-      <${Composer} settings=${effSet} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
+      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
-        toolCount=${toolCount} notify=${toast} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
+        toolCount=${toolCount} notify=${toast} onFiles=${(n) => { attached = n; }} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
       </div>
     </main>
