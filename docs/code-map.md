@@ -1995,6 +1995,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `orders.py`: Compile a locally authored scheduling function into data, with no executable on the card host
 - `placement.py`: One bounded, line-oriented Direct planner session per offline preparation
 - `plans.py`: The JSON editing surface and bounded, non-executable runner input
+- `promote.py`: Promote and export verified Rapid live kernel winners to a Gaudium worktree (#1407)
 - `results.py`: Validate the complete event stream before ranking warm stage measurements
 - `scope.py`: What Rapid can show and what it cannot
 

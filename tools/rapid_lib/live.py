@@ -10,7 +10,7 @@ import socket
 import subprocess
 import tempfile
 
-from . import kernels, orders, plans
+from . import kernels, orders, plans, promote
 
 MIN_RELOAD_WAIT_S = 30
 MAX_CONSECUTIVE_FAILURES = 3
@@ -742,6 +742,7 @@ def _write_top20_locked(ledger, out, session_label="", limit=20):
         "| Rank | Workload | ID | Program Hash | What Changed | Time (ms) | Control (ms) | Gain (%) | Compute Gain (%) | Drift (%) | Signal |",
         "|---:|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
+    above_drift = []
     for rank, r in enumerate(ranked, 1):
         wkey = (r.get("phase") or "", r.get("prefix", 0), r.get("rows", 0))
         wl = f"{wkey[0]} p={wkey[1]} r={wkey[2]}".strip()
@@ -758,7 +759,8 @@ def _write_top20_locked(ledger, out, session_label="", limit=20):
         elif n_ctrl < 2:
             signal = "needs repeat (1 ctrl)"
         else:
-            signal = "above drift — repeat"
+            signal = "above drift — confirm & promote"
+            above_drift.append(r)
         lines.append(
             f"| {rank} | {wl} | `{r.get('id','')}` | `{sig}` | {chg} | "
             f"{float(r.get('med_ms',0)):.3f} | {float(r.get('control_ms',0)):.3f} | "
@@ -767,6 +769,9 @@ def _write_top20_locked(ledger, out, session_label="", limit=20):
         )
     if not ranked:
         lines.append("| — | — | — | — | No exact candidates measured yet | — | — | — | — | — | — |")
+    if above_drift:
+        lines.append("")
+        lines.append(promote.promotion_steps_markdown(above_drift, session_id=session_label))
     body = "\n".join(lines) + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=f".{out.name}.", suffix=".tmp", dir=str(out.parent))
     try:
@@ -777,3 +782,78 @@ def _write_top20_locked(ledger, out, session_label="", limit=20):
         Path(tmp_name).unlink(missing_ok=True)
         raise
     return out
+
+
+def above_drift_leaders(ledger_path):
+    """Return exact above-drift leaders from a live JSONL ledger, ranked fastest first (#1407)."""
+    ledger = Path(ledger_path)
+    by_sig = {}
+    wl_ctrl_ms = {}
+    wl_max_drift = {}
+    cur_wl_key = None
+    for rec in promote.read_ledger(ledger):
+        cmd = rec.get("cmd")
+        status = str(rec.get("status") or "")
+        if cmd == "workload" and rec.get("ok"):
+            wl = rec.get("workload") or {}
+            if wl:
+                cur_wl_key = (wl.get("phase", ""), wl.get("prefix", 0), wl.get("rows", 0))
+                cms = rec.get("control_ms")
+                if cms and float(cms) > 0:
+                    wl_ctrl_ms.setdefault(cur_wl_key, []).append(float(cms))
+        elif cmd == "control" and rec.get("ok") and cur_wl_key is not None:
+            cms = rec.get("control_ms")
+            if cms and float(cms) > 0:
+                wl_ctrl_ms.setdefault(cur_wl_key, []).append(float(cms))
+            dp = abs(float(rec.get("drift_pct") or 0.0))
+            wl_max_drift[cur_wl_key] = max(wl_max_drift.get(cur_wl_key, 0.0), dp)
+        elif cmd == "try":
+            wkey = (rec.get("phase") or "", rec.get("prefix", 0), rec.get("rows", 0))
+            if rec.get("control_ms") and float(rec["control_ms"]) > 0:
+                if rec.get("control_checked") or wkey not in wl_ctrl_ms:
+                    wl_ctrl_ms.setdefault(wkey, []).append(float(rec["control_ms"]))
+            dp = abs(float(rec.get("drift_pct") or 0.0))
+            wl_max_drift[wkey] = max(wl_max_drift.get(wkey, 0.0), dp)
+            if rec.get("ok") and status == "ok" and rec.get("exact"):
+                sig = str(rec.get("signature") or rec.get("id") or "")
+                key = (*wkey, sig)
+                prev = by_sig.get(key)
+                if prev is None or float(rec.get("delta_pct", -1e9)) > float(prev.get("delta_pct", -1e9)):
+                    by_sig[key] = rec
+    wl_drift_span = {}
+    for wkey, vals in wl_ctrl_ms.items():
+        span = ((max(vals) - min(vals)) / min(vals) * 100.0) if len(vals) >= 2 and min(vals) > 0 else 0.0
+        wl_drift_span[wkey] = max(span, wl_max_drift.get(wkey, 0.0))
+    leaders = []
+    for r in sorted(
+        by_sig.values(),
+        key=lambda x: (float(x.get("delta_pct", -1e9)), float(x.get("compute_delta_pct", -1e9))),
+        reverse=True,
+    ):
+        wkey = (r.get("phase") or "", r.get("prefix", 0), r.get("rows", 0))
+        delta = float(r.get("delta_pct", 0.0))
+        eff_drift = max(abs(float(r.get("drift_pct", 0.0))), wl_drift_span.get(wkey, 0.0))
+        if delta > 0.0 and not r.get("unstable") and (eff_drift == 0.0 or delta > eff_drift) and len(wl_ctrl_ms.get(wkey, ())) >= 2:
+            leaders.append(r)
+    return leaders
+
+
+def stop_promotion_summary(ledger_path, session_id=""):
+    """Build concise stop-time promotion guidance (leaders + guide text) for exact above-drift winners."""
+    leaders = above_drift_leaders(ledger_path)
+    if not leaders:
+        return [], ""
+    compact = [
+        {
+            "id": r.get("id"),
+            "seq": r.get("seq"),
+            "phase": r.get("phase"),
+            "prefix": r.get("prefix"),
+            "rows": r.get("rows"),
+            "delta_pct": r.get("delta_pct"),
+            "compute_delta_pct": r.get("compute_delta_pct"),
+            "change": r.get("change"),
+        }
+        for r in leaders[:5]
+    ]
+    return compact, promote.promotion_steps_markdown(leaders, session_id=session_id)

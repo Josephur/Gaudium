@@ -19,7 +19,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, facts, live, orders, placement, plans, results, scope
+from rapid_lib import adapter, captures, facts, live, orders, placement, plans, promote, results, scope
 
 
 def run(*args, success=True):
@@ -1633,7 +1633,10 @@ sys.stdin.readline()
         self.assertIn("duplicates=1, wrong=1", text)
         self.assertNotIn("`wrong`", text)
         self.assertNotIn("`fast-dup`", text)
-        self.assertIn("above drift — repeat", text)
+        self.assertIn("above drift — confirm & promote", text)
+        self.assertIn("Next Steps: Lead Confirmed Win(s) to `main`", text)
+        self.assertIn("8K", text)
+        self.assertIn("250K", text)
         self.assertIn("<= drift (1.5%)", text)
         self.assertIn("| slower |", text)
         self.assertLess(text.index("`fast`"), text.index("`noisy`"))
@@ -2018,6 +2021,722 @@ sys.stdin.readline()
         cli_err = run("live", "check", f"nc_relu2_gaudi2.o:{src}", f"dsa_idx_stream_score_gaudi2.o:{src}",
                       "--save-asm", self.temp / "single.s", "--engine", "HEAD", success=False)
         self.assertIn("single file", cli_err)
+
+    def test_promote_pin_scanner_exact_sites_and_catalog_integrity(self):
+        # 1. Real repository catalog integrity check (#1452).
+        real_scan = promote.scan_engine_pins(TOOLS.parent)
+        self.assertEqual(real_scan["ambiguous_consts"], [])
+
+        # Verify zero pin literal spans across the checked-in catalog are bound to >1 distinct object.
+        span_owners = {}
+        for obj, sites in real_scan["obj_to_sites"].items():
+            for site in sites:
+                key = (site["file"], site["start"], site["end"])
+                span_owners.setdefault(key, set()).add(obj)
+        shared_spans = {k: sorted(v) for k, v in span_owners.items() if len(v) > 1}
+        self.assertEqual(shared_spans, {})
+
+        # Verify Qwen4 in_place.rs SOFTMAX_TEXT vs PACK_TEXT and direct_experts/group.rs COPY vs GROUP_TRIM.
+        qsa_pack_pins = real_scan["obj_to_pins"].get("qsa_pack_gaudi2.o", [])
+        qsa_soft_pins = real_scan["obj_to_pins"].get("qsa_flat_softmax_gaudi2.o", [])
+        self.assertEqual(len(qsa_pack_pins), 1)
+        self.assertEqual(len(qsa_soft_pins), 1)
+        self.assertNotEqual(qsa_pack_pins, qsa_soft_pins)
+        self.assertEqual(
+            [s["kind"] for s in real_scan["obj_to_sites"]["qsa_pack_gaudi2.o"]],
+            ["const-use:PACK_TEXT"],
+        )
+        self.assertEqual(
+            [s["kind"] for s in real_scan["obj_to_sites"]["qsa_flat_softmax_gaudi2.o"]],
+            ["const-use:SOFTMAX_TEXT"],
+        )
+
+        copy_pins = real_scan["obj_to_pins"].get("direct_rows_copy_gaudi2.o", [])
+        trim_pins = real_scan["obj_to_pins"].get("direct_rows_group_trim_gaudi2.o", [])
+        self.assertEqual(len(copy_pins), 1)
+        self.assertEqual(len(trim_pins), 1)
+        self.assertNotEqual(copy_pins, trim_pins)
+
+        # Verify ga_rmsnorm_gaudi2.o is pinned across all 5 families.
+        ga_sites = real_scan["obj_to_sites"].get("ga_rmsnorm_gaudi2.o", [])
+        ga_fams = sorted({promote.family_for_engine_rel(s["engine_rel"]) for s in ga_sites})
+        self.assertEqual(ga_fams, ["gemma4", "inkling2", "nemochonk", "qwen3", "qwen4"])
+
+        # Preflight edit plan for one moved object in the real catalog touches ONLY its own sites;
+        # all unmoved objects retain their exact pins.
+        dummy_pin = "f" * 96
+        planned = promote.plan_pin_edits(TOOLS.parent, real_scan, {"qsa_pack_gaudi2.o": dummy_pin})
+        self.assertEqual(len(planned), len(real_scan["obj_to_sites"]["qsa_pack_gaudi2.o"]))
+        self.assertTrue(all(e["target"] == "qsa_pack_gaudi2.o" for e in planned))
+        planned_spans = {(e["file"], e["start"], e["end"]) for e in planned}
+        for obj, sites in real_scan["obj_to_sites"].items():
+            if obj == "qsa_pack_gaudi2.o":
+                continue
+            for site in sites:
+                self.assertNotIn((site["file"], site["start"], site["end"]), planned_spans)
+
+        # 2. Adjacent declaration, 3-tuple swap table, identical-pin sibling, and ambiguous-const regression (#1452).
+        soft_pin = hashlib.sha384(b"soft" * 32).hexdigest()
+        pack_pin = hashlib.sha384(b"pack" * 32).hexdigest()
+        new_pack_pin = hashlib.sha384(b"pack-new" * 32).hexdigest()
+        trim_pin = hashlib.sha384(b"trim" * 32).hexdigest()
+        copy_pin = hashlib.sha384(b"copy" * 32).hexdigest()
+        to_pin = hashlib.sha384(b"swap-to" * 32).hexdigest()
+        shared_pin = hashlib.sha384(b"same-bytes" * 32).hexdigest()
+        new_a_pin = hashlib.sha384(b"new-a" * 32).hexdigest()
+
+        wt = self.temp / "wt-adj"
+        (wt / "kernels/tpc").mkdir(parents=True)
+        (wt / "gaudium/src/engine/qwen4/direct/multi").mkdir(parents=True)
+        (wt / "gaudium/src/engine/direct_experts").mkdir(parents=True)
+        src_pack = b"void main(void) { /* pack old */ }\n"
+        src_a = b"void main(void) { /* a old */ }\n"
+        (wt / "kernels/tpc/qsa_pack_gaudi2.c").write_bytes(src_pack)
+        (wt / "kernels/tpc/a_gaudi2.c").write_bytes(src_a)
+        (wt / "kernels/tpc/direct_sources.txt").write_text(
+            "object qsa_pack_gaudi2.o qsa_pack_gaudi2.c\n"
+            "object a_gaudi2.o a_gaudi2.c\n"
+            f"source {hashlib.sha256(src_pack).hexdigest()} qsa_pack_gaudi2.c\n"
+            f"source {hashlib.sha256(src_a).hexdigest()} a_gaudi2.c\n"
+        )
+        in_place_rs = wt / "gaudium/src/engine/qwen4/direct/multi/in_place.rs"
+        in_place_rs.write_text(
+            'const SOFTMAX: &str = "qsa_flat_softmax_gaudi2.o";\n'
+            'const PACK: &str = "qsa_pack_gaudi2.o";\n'
+            f'const SOFTMAX_TEXT: [u8; 48] = abi::pin("{soft_pin}");\n'
+            f'const PACK_TEXT: [u8; 48] = abi::pin("{pack_pin}");\n'
+            'fn f() {\n'
+            '    let _ = program(SOFTMAX, SOFTMAX_TEXT);\n'
+            '    let _ = program(PACK, PACK_TEXT);\n'
+            '}\n'
+        )
+        group_rs = wt / "gaudium/src/engine/direct_experts/group.rs"
+        group_rs.write_text(
+            'const GROUP_TRIM: &str = "direct_rows_group_trim_gaudi2.o";\n'
+            'const COPY: &str = "direct_rows_copy_gaudi2.o";\n'
+            f'const GROUP_TRIM_TEXT_SHA384: [u8; 48] = pin("{trim_pin}");\n'
+            'fn g() {\n'
+            '    let _ = (GROUP_TRIM, GROUP_TRIM_TEXT_SHA384);\n'
+            '    let _ = Program {\n'
+            '        file: COPY,\n'
+            f'        spec: KernelSpec {{ text_sha384: pin("{copy_pin}"), validate: |a| {{ let x = a; Ok(()) }} }},\n'
+            '    };\n'
+            f'    let _ = ("from_obj_gaudi2.o", "to_obj_gaudi2.o", pin("{to_pin}"));\n'
+            f'    let _ = ("a_gaudi2.o", pin("{shared_pin}"));\n'
+            f'    let _ = ("b_gaudi2.o", pin("{shared_pin}"));\n'
+            '}\n'
+        )
+
+        scan = promote.scan_engine_pins(wt)
+        self.assertEqual(scan["obj_to_pins"]["qsa_pack_gaudi2.o"], [pack_pin])
+        self.assertEqual(scan["obj_to_pins"]["qsa_flat_softmax_gaudi2.o"], [soft_pin])
+        self.assertEqual(scan["obj_to_pins"]["direct_rows_copy_gaudi2.o"], [copy_pin])
+        self.assertEqual(scan["obj_to_pins"]["direct_rows_group_trim_gaudi2.o"], [trim_pin])
+        self.assertNotIn("from_obj_gaudi2.o", scan["obj_to_pins"])
+        self.assertEqual(scan["obj_to_pins"]["to_obj_gaudi2.o"], [to_pin])
+
+        # Exact-site replacement updates only a_gaudi2.o and qsa_pack_gaudi2.o, keeping b_gaudi2.o and SOFTMAX_TEXT intact.
+        edits = promote.plan_pin_edits(wt, scan, {"qsa_pack_gaudi2.o": new_pack_pin, "a_gaudi2.o": new_a_pin})
+        promote._apply_pin_edits(wt, edits)
+        self.assertIn(f'SOFTMAX_TEXT: [u8; 48] = abi::pin("{soft_pin}")', in_place_rs.read_text())
+        self.assertIn(f'PACK_TEXT: [u8; 48] = abi::pin("{new_pack_pin}")', in_place_rs.read_text())
+        group_after = group_rs.read_text()
+        self.assertIn(f'("a_gaudi2.o", pin("{new_a_pin}"))', group_after)
+        self.assertIn(f'("b_gaudi2.o", pin("{shared_pin}"))', group_after)
+        self.assertIn(trim_pin, group_after)
+        self.assertIn(copy_pin, group_after)
+
+        # Ambiguous shared const causes preflight refusal before any file is written.
+        ambig_rs = wt / "gaudium/src/engine/direct_experts/ambig.rs"
+        ambig_pin = hashlib.sha384(b"ambig" * 32).hexdigest()
+        ambig_rs.write_text(
+            f'const SHARED_PIN: [u8; 48] = pin("{ambig_pin}");\n'
+            'fn h() {\n'
+            '    let _ = ("a_gaudi2.o", SHARED_PIN);\n'
+            '    let _ = ("b_gaudi2.o", SHARED_PIN);\n'
+            '}\n'
+        )
+        ambig_scan = promote.scan_engine_pins(wt)
+        self.assertEqual(len(ambig_scan["ambiguous_consts"]), 1)
+        with self.assertRaisesRegex(ValueError, "ambiguous pin constant SHARED_PIN"):
+            promote.plan_pin_edits(wt, ambig_scan, {"a_gaudi2.o": new_pack_pin})
+        ambig_rs.unlink()
+
+        # Unrelated same-length filename array must NOT hijack a forwarded pin array, and forwarded
+        # pin arrays must disable automatic edits for any target in that file rather than guessing (#1452).
+        s1_pin = hashlib.sha384(b"shortlist1" * 16).hexdigest()
+        s2_pin = hashlib.sha384(b"shortlist2" * 16).hexdigest()
+        shortlist_rs = wt / "gaudium/src/engine/qwen4/direct/shortlist.rs"
+        shortlist_rs.write_text(
+            'pub(super) const STAGE1_FILE: &str = "direct_shortlist1_gaudi2.o";\n'
+            'pub(super) const STAGE2_FILE: &str = "direct_shortlist2_gaudi2.o";\n'
+            'const UNRELATED: [&str; 2] = ["direct_rows_copy_gaudi2.o", "other_unused_gaudi2.o"];\n'
+            'const TEXT_PINS: [[u8; 48]; 2] = [\n'
+            f'    super::abi::pin("{s1_pin}"),\n'
+            f'    super::abi::pin("{s2_pin}"),\n'
+            '];\n'
+            'fn programs_with_pins(rows: u64, text_pins: [[u8; 48]; 2]) {\n'
+            '    let _ = S1_ABI.program(STAGE1_FILE, text_pins[0]);\n'
+            '    let _ = S2_ABI.program(STAGE2_FILE, text_pins[1]);\n'
+            '}\n'
+            'fn auth() {\n'
+            '    let _ = programs_with_pins(1, TEXT_PINS);\n'
+            '}\n'
+        )
+        sl_scan = promote.scan_engine_pins(wt)
+        # Unrelated array never hijacks TEXT_PINS; promoting copy or shortlist1 refuses cleanly before any write.
+        self.assertEqual(sl_scan["obj_to_pins"]["direct_rows_copy_gaudi2.o"], [copy_pin])
+        with self.assertRaisesRegex(ValueError, "unresolved/forwarded pin.*export-kernels"):
+            promote.plan_pin_edits(wt, sl_scan, {"direct_rows_copy_gaudi2.o": new_pack_pin})
+        with self.assertRaisesRegex(ValueError, "unresolved/forwarded pin.*export-kernels"):
+            promote.plan_pin_edits(wt, sl_scan, {}, moved_targets={"direct_shortlist1_gaudi2.o"})
+        # Real checked-in repo catalog: shortlist.rs forwarded pin refuses shortlist promotion while
+        # unrelated targets (e.g. qsa_pack_gaudi2.o) still plan cleanly.
+        with self.assertRaisesRegex(ValueError, "unresolved/forwarded pin.*shortlist.rs"):
+            promote.plan_pin_edits(TOOLS.parent, real_scan, {}, moved_targets={"direct_shortlist1_gaudi2.o"})
+        shortlist_rs.unlink()
+
+        # Forwarded pin arrays fail closed across ALL shadowing/scoping patterns (#1452):
+        # local `let` shadow, two-parameter helper, duplicate array arg, qualified `mod::`,
+        # nested `self::`, `super::`, imported alias (`use ... as ...`), and unqualified ambiguity.
+        hot_pin = hashlib.sha384(b"hot-copy" * 16).hexdigest()
+        cold_pin = hashlib.sha384(b"cold-sum" * 16).hexdigest()
+        two_arr_rs = wt / "gaudium/src/engine/qwen4/direct/two_arr.rs"
+        for case_name, rust_src, targets_to_refuse in [
+            (
+                "local-let-shadow",
+                f'const HOT_PINS: [[u8; 48]; 1] = [super::abi::pin("{hot_pin}")];\n'
+                'fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_sum_gaudi2.o", pins[0]); }\n'
+                'fn build_copy(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_copy_gaudi2.o", pins[0]); }\n'
+                'fn run_shadow() { let build = build_copy; build(HOT_PINS); }\n',
+                ("direct_rows_copy_gaudi2.o", "direct_rows_sum_gaudi2.o"),
+            ),
+            (
+                "two-param-forwarded",
+                f'const HOT_PINS: [[u8; 48]; 1] = [super::abi::pin("{hot_pin}")];\n'
+                f'const COLD_PINS: [[u8; 48]; 1] = [super::abi::pin("{cold_pin}")];\n'
+                'fn both(hot: [[u8; 48]; 1], cold: [[u8; 48]; 1]) {\n'
+                '    let _ = program("direct_rows_copy_gaudi2.o", hot[0]);\n'
+                '    let _ = program("direct_rows_sum_gaudi2.o", cold[0]);\n'
+                '}\n'
+                'fn run_both() { both(HOT_PINS, COLD_PINS); }\n',
+                ("direct_rows_copy_gaudi2.o", "direct_rows_sum_gaudi2.o"),
+            ),
+            (
+                "qualified-mod",
+                f'const HOT_PINS: [[u8; 48]; 1] = [super::abi::pin("{copy_pin}")];\n'
+                'mod hot { pub fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_copy_gaudi2.o", pins[0]); } }\n'
+                'mod cold { pub fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_sum_gaudi2.o", pins[0]); } }\n'
+                'fn run_mods() { hot::build(HOT_PINS); }\n',
+                ("direct_rows_copy_gaudi2.o", "direct_rows_sum_gaudi2.o"),
+            ),
+            (
+                "nested-self",
+                f'const TOP_PINS: [[u8; 48]; 1] = [super::abi::pin("{cold_pin}")];\n'
+                'fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_sum_gaudi2.o", pins[0]); }\n'
+                'mod hot {\n'
+                f'    const HOT_PINS: [[u8; 48]; 1] = [super::super::abi::pin("{hot_pin}")];\n'
+                '    fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_copy_gaudi2.o", pins[0]); }\n'
+                '    fn run_hot() { self::build(HOT_PINS); }\n'
+                '}\n'
+                'fn run_top() { build(TOP_PINS); }\n',
+                ("direct_rows_copy_gaudi2.o", "direct_rows_sum_gaudi2.o"),
+            ),
+            (
+                "super-call",
+                'fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_copy_gaudi2.o", pins[0]); }\n'
+                'mod inner {\n'
+                f'    const SUP_PINS: [[u8; 48]; 1] = [super::super::abi::pin("{copy_pin}")];\n'
+                '    fn run_sup() { super::build(SUP_PINS); }\n'
+                '}\n',
+                ("direct_rows_copy_gaudi2.o",),
+            ),
+            (
+                "imported-alias",
+                'use hot::build as run_build;\n'
+                f'const ALIAS_PINS: [[u8; 48]; 1] = [super::abi::pin("{copy_pin}")];\n'
+                'mod hot { pub fn build(pins: [[u8; 48]; 1]) { let _ = program("direct_rows_copy_gaudi2.o", pins[0]); } }\n'
+                'fn run_alias() { run_build(ALIAS_PINS); }\n',
+                ("direct_rows_copy_gaudi2.o",),
+            ),
+        ]:
+            with self.subTest(forwarded_case=case_name):
+                two_arr_rs.write_text(rust_src)
+                sc = promote.scan_engine_pins(wt)
+                # Forwarded arrays are never misbound to any object.
+                self.assertNotIn(hot_pin, sc["obj_to_pins"].get("direct_rows_sum_gaudi2.o", []))
+                for tgt in targets_to_refuse:
+                    with self.assertRaisesRegex(ValueError, "unresolved/forwarded pin|partial pin update"):
+                        promote.plan_pin_edits(wt, sc, {tgt: new_pack_pin})
+
+        # Unrecognized/unbound duplicate occurrence of a moved kernel's pin in a file without its name
+        # MUST also be refused rather than leaving an unbound load site stale (#1452).
+        two_arr_rs.write_text(
+            f'const MYSTERY_PIN: [u8; 48] = super::abi::pin("{copy_pin}");\n'
+        )
+        ub_scan = promote.scan_engine_pins(wt)
+        with self.assertRaisesRegex(ValueError, "refusing partial pin update"):
+            promote.plan_pin_edits(wt, ub_scan, {"direct_rows_copy_gaudi2.o": new_pack_pin})
+
+    def test_promote_manifest_failure_leaves_worktree_unmodified_and_export_reserves_unique_names(self):
+        # 1. #1458: a winning .c source that #includes a header absent in the target worktree must fail
+        #    during preflight BEFORE copying any .c source or modifying any Rust pin or direct_sources.txt.
+        old_code = b"M" * 128
+        new_code = b"N" * 160
+        old_pin = hashlib.sha384(old_code).hexdigest()
+        new_pin = hashlib.sha384(new_code).hexdigest()
+
+        wt = self.temp / "wt-preflight"
+        (wt / "kernels/tpc").mkdir(parents=True)
+        (wt / "gaudium/src/engine/nemochonk/experts").mkdir(parents=True)
+        orig_c = b"void main(void) { /* baseline */ }\n"
+        orig_c_path = wt / "kernels/tpc/ga_rmsnorm_gaudi2.c"
+        orig_c_path.write_bytes(orig_c)
+        orig_ds = (
+            "object ga_rmsnorm_gaudi2.o ga_rmsnorm_gaudi2.c\n"
+            f"source {hashlib.sha256(orig_c).hexdigest()} ga_rmsnorm_gaudi2.c\n"
+        )
+        orig_ds_path = wt / "kernels/tpc/direct_sources.txt"
+        orig_ds_path.write_text(orig_ds)
+        orig_rs = f'def("ga_rmsnorm_gaudi2.o", pin("{old_pin}"));\n'
+        orig_rs_path = wt / "gaudium/src/engine/nemochonk/experts/direct_kernels.rs"
+        orig_rs_path.write_text(orig_rs)
+
+        win_c = self.temp / "win_missing_hdr.c"
+        win_c_bytes = b'#include "only_in_trial_build.h"\nvoid main(void) {}\n'
+        win_c.write_bytes(win_c_bytes)
+        win_obj = self.temp / f"{new_pin}.o"
+        win_obj_bytes = elf(code=new_code)
+        win_obj.write_bytes(win_obj_bytes)
+
+        bad_ledger = self.temp / "missing-hdr-ledger.jsonl"
+        bad_ledger.write_text(json.dumps({
+            "ok": True, "cmd": "try", "seq": 1, "id": "win-hdr", "status": "ok", "exact": True,
+            "phase": "prefill", "prefix": 0, "rows": 1024, "med_ms": 100.0, "control_ms": 110.0,
+            "delta_pct": 9.1, "compute_delta_pct": 9.1, "signature": "1122334455667788",
+            "kernels": [{
+                "target": "ga_rmsnorm_gaudi2.o",
+                "source": str(win_c),
+                "source_sha256": hashlib.sha256(win_c_bytes).hexdigest(),
+                "object": str(win_obj),
+                "object_sha256": hashlib.sha256(win_obj_bytes).hexdigest(),
+                "text_sha384": new_pin,
+                "text_bytes": len(new_code),
+            }],
+        }) + "\n")
+
+        err = run("live", "promote", bad_ledger, "1", wt, success=False)
+        self.assertIn("only_in_trial_build.h", err)
+        # Destination worktree must be completely untouched.
+        self.assertEqual(orig_c_path.read_bytes(), orig_c)
+        self.assertEqual(orig_rs_path.read_text(), orig_rs)
+        self.assertEqual(orig_ds_path.read_text(), orig_ds)
+
+        # 1b. #1452: if an edited .c source builds a sibling .o whose pin is forwarded/unresolved
+        #     in another Rust file, promote MUST abort in preflight BEFORE modifying ANY file.
+        sib_wt = self.temp / "wt-sib-forwarded"
+        (sib_wt / "kernels/tpc").mkdir(parents=True)
+        (sib_wt / "gaudium/src/engine/direct_experts").mkdir(parents=True)
+        (sib_wt / "gaudium/src/engine/qwen4/direct").mkdir(parents=True)
+        sib_orig_c = b"void main(void) { /* shared old */ }\n"
+        sib_c_path = sib_wt / "kernels/tpc/shared_gaudi2.c"
+        sib_c_path.write_bytes(sib_orig_c)
+        sib_orig_ds = (
+            "object count_gaudi2.o shared_gaudi2.c\n"
+            "object sum_gaudi2.o shared_gaudi2.c\n"
+            f"source {hashlib.sha256(sib_orig_c).hexdigest()} shared_gaudi2.c\n"
+        )
+        sib_ds_path = sib_wt / "kernels/tpc/direct_sources.txt"
+        sib_ds_path.write_text(sib_orig_ds)
+        count_rs = sib_wt / "gaudium/src/engine/direct_experts/count.rs"
+        orig_count_rs = f'def("count_gaudi2.o", pin("{old_pin}"));\n'
+        count_rs.write_text(orig_count_rs)
+        sum_pin = hashlib.sha384(b"sum-sib" * 16).hexdigest()
+        sum_rs = sib_wt / "gaudium/src/engine/qwen4/direct/sum_fwd.rs"
+        orig_sum_rs = (
+            f'const SUM_PINS: [[u8; 48]; 1] = [super::abi::pin("{sum_pin}")];\n'
+            'fn build(p: [[u8; 48]; 1]) { let _ = program("sum_gaudi2.o", p[0]); }\n'
+            'fn run() { build(SUM_PINS); }\n'
+        )
+        sum_rs.write_text(orig_sum_rs)
+
+        shared_win_c = self.temp / "shared_win.c"
+        shared_win_bytes = b"void main(void) { /* shared faster */ }\n"
+        shared_win_c.write_bytes(shared_win_bytes)
+        sib_ledger = self.temp / "sib-fwd-ledger.jsonl"
+        sib_ledger.write_text(json.dumps({
+            "ok": True, "cmd": "try", "seq": 1, "id": "win-count", "status": "ok", "exact": True,
+            "phase": "prefill", "prefix": 0, "rows": 1024, "med_ms": 100.0, "control_ms": 110.0,
+            "delta_pct": 9.1, "compute_delta_pct": 9.1, "signature": "9988776655443322",
+            "kernels": [{
+                "target": "count_gaudi2.o",
+                "source": str(shared_win_c),
+                "source_sha256": hashlib.sha256(shared_win_bytes).hexdigest(),
+                "object": str(win_obj),
+                "object_sha256": hashlib.sha256(win_obj_bytes).hexdigest(),
+                "text_sha384": new_pin,
+                "text_bytes": len(new_code),
+            }],
+        }) + "\n")
+        sib_err = run("live", "promote", sib_ledger, "1", sib_wt, success=False)
+        self.assertIn("unresolved/forwarded pin", sib_err)
+        self.assertIn("sum_gaudi2.o", sib_err)
+        self.assertEqual(sib_c_path.read_bytes(), sib_orig_c)
+        self.assertEqual(count_rs.read_text(), orig_count_rs)
+        self.assertEqual(sum_rs.read_text(), orig_sum_rs)
+        self.assertEqual(sib_ds_path.read_text(), sib_orig_ds)
+
+        # 2. #1459: three inputs named winner.c, direct_rows_place_gaudi2.c, and winner.c
+        #    with third target direct_rows_place_gaudi2.o must NOT overwrite any exported file,
+        #    and every SHA256SUMS entry must match the file on disk.
+        d1, d2, d3 = self.temp / "c1", self.temp / "c2", self.temp / "c3"
+        for d in (d1, d2, d3):
+            d.mkdir()
+        s1 = d1 / "winner.c"
+        s2 = d2 / "direct_rows_place_gaudi2.c"
+        s3 = d3 / "winner.c"
+        s1_bytes = b"void main(void) { /* first winner */ }\n"
+        s2_bytes = b"void main(void) { /* second explicit place */ }\n"
+        s3_bytes = b"void main(void) { /* third winner targeting place */ }\n"
+        s1.write_bytes(s1_bytes)
+        s2.write_bytes(s2_bytes)
+        s3.write_bytes(s3_bytes)
+
+        specs = []
+        for idx, (target, sp, sb) in enumerate([
+            ("a_gaudi2.o", s1, s1_bytes),
+            ("b_gaudi2.o", s2, s2_bytes),
+            ("direct_rows_place_gaudi2.o", s3, s3_bytes),
+        ], 1):
+            cbytes = bytes([64 + idx]) * 128
+            obytes = elf(code=cbytes)
+            opath = self.temp / f"k{idx}.o"
+            opath.write_bytes(obytes)
+            specs.append({
+                "target": target,
+                "source": str(sp),
+                "source_sha256": hashlib.sha256(sb).hexdigest(),
+                "object": str(opath),
+                "object_sha256": hashlib.sha256(obytes).hexdigest(),
+                "text_sha384": hashlib.sha384(cbytes).hexdigest(),
+                "text_bytes": len(cbytes),
+            })
+
+        exp_ledger = self.temp / "collision-ledger.jsonl"
+        exp_ledger.write_text(json.dumps({
+            "ok": True, "cmd": "try", "seq": 5, "id": "multi-win", "status": "ok", "exact": True,
+            "phase": "prefill", "prefix": 0, "rows": 1024, "med_ms": 100.0, "control_ms": 110.0,
+            "delta_pct": 9.1, "compute_delta_pct": 9.1, "signature": "abcdef0123456789",
+            "kernels": specs,
+        }) + "\n")
+        exp_dir = self.temp / "exp-unique"
+        rep = json.loads(run("live", "export-kernels", exp_ledger, "5", exp_dir, "--json"))
+        exported_src_rels = [k["exported_source"] for k in rep["kernels"]]
+        self.assertEqual(len(set(exported_src_rels)), 3)
+        self.assertEqual(exported_src_rels, [
+            "sources/winner.c",
+            "sources/direct_rows_place_gaudi2.c",
+            "sources/direct_rows_place_gaudi2-2.c",
+        ])
+        # Verify EVERY line in SHA256SUMS matches the actual file bytes on disk.
+        sum_lines = (exp_dir / "SHA256SUMS").read_text().splitlines()
+        self.assertEqual(len(sum_lines), 6)
+        seen_paths = set()
+        for line in sum_lines:
+            digest, rel = line.split("  ", 1)
+            self.assertNotIn(rel, seen_paths)
+            seen_paths.add(rel)
+            actual = hashlib.sha256((exp_dir / rel).read_bytes()).hexdigest()
+            self.assertEqual(actual, digest, f"SHA256SUMS mismatch for {rel}")
+
+    def test_live_export_kernels_and_promote_updates_pins_and_lists_families(self):
+        import socket
+        import threading
+
+        # Build a self-contained mini worktree mirroring shared pins across families + direct_sources.txt.
+        old_code = b"A" * 128
+        new_code = b"B" * 192
+        old_pin = hashlib.sha384(old_code).hexdigest()
+        new_pin = hashlib.sha384(new_code).hexdigest()
+        sib_old_pin = hashlib.sha384(b"C" * 128).hexdigest()
+
+        wt = self.temp / "wt-promo"
+        (wt / "kernels/tpc").mkdir(parents=True)
+        (wt / "gaudium/src/engine/nemochonk/experts").mkdir(parents=True)
+        (wt / "gaudium/src/engine/gemma4/direct").mkdir(parents=True)
+        (wt / "gaudium/src/engine/qwen3/direct").mkdir(parents=True)
+        orig_c = b"void main(void) { /* old */ }\n"
+        (wt / "kernels/tpc/ga_rmsnorm_gaudi2.c").write_bytes(orig_c)
+        (wt / "kernels/tpc/direct_sources.txt").write_text(
+            "object ga_rmsnorm_gaudi2.o ga_rmsnorm_gaudi2.c\n"
+            "object ga_rmsnorm_pad_gaudi2.o ga_rmsnorm_gaudi2.c\n"
+            f"source {hashlib.sha256(orig_c).hexdigest()} ga_rmsnorm_gaudi2.c\n"
+        )
+        (wt / "gaudium/src/engine/nemochonk/experts/direct_kernels.rs").write_text(
+            f'def("ga_rmsnorm_gaudi2.o", pin("{old_pin}"));\n'
+        )
+        (wt / "gaudium/src/engine/gemma4/direct/audio.rs").write_text(
+            f'TableKernel {{ file: "ga_rmsnorm_gaudi2.o", pin: pin("{old_pin}"), }},\n'
+            f'TableKernel {{ file: "ga_rmsnorm_pad_gaudi2.o", pin: pin("{sib_old_pin}"), }},\n'
+        )
+        (wt / "gaudium/src/engine/qwen3/direct/catalog.rs").write_text(
+            f'pub(super) const GA_RMSNORM_PIN: [u8; 48] = pin("{old_pin}");\n'
+            'signature!("ga_rmsnorm_gaudi2.o", GA_RMSNORM_PIN);\n'
+        )
+
+        # Create winning compiled .o and edited .c source, plus a live session ledger.
+        new_c_path = self.temp / "win_rmsnorm.c"
+        new_c_bytes = b"void main(void) { /* faster */ }\n"
+        new_c_path.write_bytes(new_c_bytes)
+        new_obj_bytes = elf(code=new_code)
+        new_obj_path = self.temp / f"{new_pin}.o"
+        new_obj_path.write_bytes(new_obj_bytes)
+
+        sess_dir = self.temp / "rapid-261230040000-abcdef"
+        sess_dir.mkdir()
+        ledger = sess_dir / "client-ledger.jsonl"
+        k_entry = {
+            "target": "ga_rmsnorm_gaudi2.o",
+            "source": str(new_c_path),
+            "source_sha256": hashlib.sha256(new_c_bytes).hexdigest(),
+            "object": str(new_obj_path),
+            "object_sha256": hashlib.sha256(new_obj_bytes).hexdigest(),
+            "text_sha384": new_pin,
+            "text_bytes": len(new_code),
+        }
+        ledger_rows = [
+            {"ok": True, "cmd": "workload", "workload": {"phase": "prefill", "prefix": 0, "rows": 1024}, "control_ms": 250.0},
+            {"ok": True, "cmd": "control", "control_ms": 250.5, "drift_pct": 0.2},
+            {"ok": True, "cmd": "try", "seq": 1, "id": "bad-try", "status": "wrong-score", "exact": False,
+             "phase": "prefill", "prefix": 0, "rows": 1024, "med_ms": 230.0, "control_ms": 250.0, "delta_pct": 8.0,
+             "kernels": [k_entry]},
+            {"ok": True, "cmd": "try", "seq": 2, "id": "win-norm", "status": "ok", "exact": True,
+             "phase": "prefill", "prefix": 0, "rows": 1024, "change": "kernel=ga_rmsnorm_gaudi2.o",
+             "med_ms": 235.0, "control_ms": 250.0, "delta_pct": 6.0, "compute_delta_pct": 6.2,
+             "drift_pct": 0.2, "signature": "feedface12345678", "kernels": [k_entry]},
+        ]
+        ledger.write_text("\n".join(json.dumps(r) for r in ledger_rows) + "\n")
+
+        # Refuses exporting non-exact try unless --force.
+        err = run("live", "export-kernels", sess_dir, "1", self.temp / "bad-exp", success=False)
+        self.assertIn("not a verified exact ok result", err)
+
+        # Export requires object_sha256, text_sha384, and text_bytes provenance before claiming verification.
+        for missing_key in ("object_sha256", "text_sha384", "text_bytes"):
+            incomplete = dict(k_entry)
+            incomplete.pop(missing_key)
+            bad_ledger = self.temp / f"missing-{missing_key}.jsonl"
+            bad_row = dict(ledger_rows[3], kernels=[incomplete])
+            bad_ledger.write_text(json.dumps(bad_row) + "\n")
+            miss_err = run("live", "export-kernels", bad_ledger, "2", self.temp / f"exp-{missing_key}", success=False)
+            self.assertIn(f"missing recorded {missing_key}", miss_err)
+
+        # Export verified winning try by seq and verify MANIFEST.md, SHA256SUMS, .o, and .c.
+        exp_dir = self.temp / "exported"
+        exp_out = json.loads(run("live", "export-kernels", sess_dir, "2", exp_dir, "--json"))
+        self.assertTrue(exp_out["ok"])
+        self.assertTrue((exp_dir / "ga_rmsnorm_gaudi2.o").is_file())
+        self.assertTrue((exp_dir / "sources/win_rmsnorm.c").is_file())
+        sums = (exp_dir / "SHA256SUMS").read_text()
+        self.assertIn(k_entry["object_sha256"] + "  ga_rmsnorm_gaudi2.o", sums)
+        self.assertIn(k_entry["source_sha256"] + "  sources/win_rmsnorm.c", sums)
+        manifest = (exp_dir / "MANIFEST.md").read_text()
+        self.assertIn("Pin authentication rule", manifest)
+        self.assertIn(new_pin, manifest)
+
+        # Promote winning try into mini worktree: copies .c, updates all 3 family pins, updates direct_sources.txt, flags sibling.
+        promo_out = run("live", "promote", sess_dir, "2", wt)
+        self.assertIn("3 family/module(s) — gemma4, nemochonk, qwen3", promo_out)
+        self.assertIn("ga_rmsnorm_pad_gaudi2.o", promo_out)
+        self.assertIn("FP8 and BF16", promo_out)
+        self.assertEqual((wt / "kernels/tpc/ga_rmsnorm_gaudi2.c").read_bytes(), new_c_bytes)
+        for rel in (
+            "gaudium/src/engine/nemochonk/experts/direct_kernels.rs",
+            "gaudium/src/engine/gemma4/direct/audio.rs",
+            "gaudium/src/engine/qwen3/direct/catalog.rs",
+        ):
+            content = (wt / rel).read_text()
+            self.assertIn(new_pin, content)
+            self.assertNotIn(old_pin, content)
+        self.assertIn(sib_old_pin, (wt / "gaudium/src/engine/gemma4/direct/audio.rs").read_text())
+        ds_after = (wt / "kernels/tpc/direct_sources.txt").read_text()
+        self.assertIn(f"source {k_entry['source_sha256']} ga_rmsnorm_gaudi2.c", ds_after)
+
+        # Source tampering after try is caught before promote unless --force.
+        new_c_path.write_bytes(b"void main(void) { /* tampered later */ }\n")
+        tamper_err = run("live", "promote", sess_dir, "2", wt, success=False)
+        self.assertIn("changed since the try ran", tamper_err)
+
+        # live stop over socket keeps stdout 1 JSON line with leaders and prints concrete promotion steps on stderr.
+        sock_path = sess_dir / "live.sock"
+
+        def serve_stop():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(2)
+            srv.settimeout(5.0)
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.recv(4096)
+                    conn.sendall((json.dumps({"ok": True, "cmd": "stop", "status": "stopping", "session": sess_dir.name}) + "\n").encode())
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve_stop, daemon=True)
+        t.start()
+        for _ in range(50):
+            if sock_path.exists():
+                break
+            time.sleep(0.02)
+        stop_cmd = subprocess.run([sys.executable, str(TOOLS / "rapid"), "live", "stop", str(sock_path)], text=True, capture_output=True)
+        t.join(timeout=3.0)
+        self.assertEqual(stop_cmd.returncode, 0, stop_cmd.stderr)
+        stop_json = json.loads(stop_cmd.stdout)
+        self.assertEqual(stop_json["leaders"][0]["id"], "win-norm")
+        self.assertIn("tools/rapid live promote", stop_cmd.stderr)
+        self.assertIn("tools/rapid live export-kernels", stop_cmd.stderr)
+
+        # rapid report prints concrete win-to-main promotion checklist when a screen leader exists.
+        lead_log = self.temp / "lead.log"
+        lead_log.write_text(log(times="80000,80001"))
+        rep_out = run("report", lead_log)
+        self.assertIn("Next steps to main", rep_out)
+        self.assertIn("8K, 32K, 64K, 128K, 250K", rep_out)
+        self.assertIn("direct_sources.txt", rep_out)
+
+    def test_live_session_id_workflow_try_export_promote_and_stop(self):
+        import shutil
+
+        # Isolated git checkout with mock .agents/tools/rapid-site and rapid-compile exercising the
+        # documented named-session workflow: live try <SID> -> export-kernels <SID> -> promote <SID> -> stop <SID>.
+        repo = self.temp / "site-repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        (repo / "tools").mkdir()
+        shutil.copy2(TOOLS / "rapid", repo / "tools/rapid")
+        shutil.copytree(TOOLS / "rapid_lib", repo / "tools/rapid_lib")
+        (repo / "kernels/tpc").mkdir(parents=True)
+        shutil.copy2(TOOLS.parent / "kernels/Makefile", repo / "kernels/Makefile")
+        shutil.copy2(TOOLS.parent / "kernels/tpc/kernels.mk", repo / "kernels/tpc/kernels.mk")
+        for hdr in (TOOLS.parent / "kernels/tpc").glob("*.h"):
+            shutil.copy2(hdr, repo / "kernels/tpc" / hdr.name)
+        old_code = b"O" * 128
+        new_code = b"N" * 192
+        old_pin = hashlib.sha384(old_code).hexdigest()
+        new_pin = hashlib.sha384(new_code).hexdigest()
+        new_obj = elf(code=new_code)
+        orig_c = b"void main(void) { /* baseline */ }\n"
+        (repo / "kernels/tpc/ga_rmsnorm_gaudi2.c").write_bytes(orig_c)
+        (repo / "kernels/tpc/direct_sources.txt").write_text(
+            "object ga_rmsnorm_gaudi2.o ga_rmsnorm_gaudi2.c\n"
+            f"source {hashlib.sha256(orig_c).hexdigest()} ga_rmsnorm_gaudi2.c\n"
+        )
+        (repo / "gaudium/src/engine/nemochonk/experts").mkdir(parents=True)
+        (repo / "gaudium/src/engine/nemochonk/experts/direct_kernels.rs").write_text(
+            f'def("ga_rmsnorm_gaudi2.o", pin("{old_pin}"));\n'
+        )
+        subprocess.run(["git", "add", "kernels", "gaudium", "tools"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+
+        sid = "rapid-261230054500-123456"
+        sess_dir = self.temp / "sessions" / sid
+        sess_dir.mkdir(parents=True)
+        ledger = sess_dir / "client-ledger.jsonl"
+        ledger.write_text(
+            json.dumps({"ok": True, "cmd": "workload", "workload": {"phase": "prefill", "prefix": 0, "rows": 1024}, "control_ms": 250.0}) + "\n"
+            + json.dumps({"ok": True, "cmd": "control", "control_ms": 250.4, "drift_pct": 0.16}) + "\n"
+        )
+
+        tools_dir = repo / ".agents/tools"
+        tools_dir.mkdir(parents=True)
+        fake_cc = tools_dir / "rapid-compile"
+        fake_cc.write_text(
+            "#!/usr/bin/env python3\n"
+            "import pathlib, sys\n"
+            f"pathlib.Path(sys.argv[2]).write_bytes({new_obj!r})\n"
+        )
+        fake_cc.chmod(0o755)
+        fake_site = tools_dir / "rapid-site"
+        fake_site.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, pathlib, sys\n"
+            f"sys.path.insert(0, {str(repo / 'tools')!r})\n"
+            "from rapid_lib import live\n"
+            "args = json.loads(sys.argv[3])\n"
+            f"sess = pathlib.Path({str(sess_dir)!r})\n"
+            "ledger = sess / 'client-ledger.jsonl'\n"
+            "cmd = args.get('cmd')\n"
+            "if cmd == 'defaults':\n"
+            "    print(json.dumps({'engine': 'HEAD'}))\n"
+            "elif cmd == 'locate':\n"
+            "    print(json.dumps({'folder': str(sess)}))\n"
+            "elif cmd == 'live' and args.get('live_cmd') == 'try':\n"
+            "    payload = args['payload']\n"
+            "    wire = live.wire_request(payload)\n"
+            "    assert all(set(k) == {'target', 'path', 'pin'} for k in wire.get('kernels', ())), wire\n"
+            "    raw_reply = {\n"
+            "        'ok': True, 'cmd': 'try', 'seq': 1, 'id': payload['id'],\n"
+            "        'status': 'ok', 'exact': True, 'phase': 'prefill', 'prefix': 0, 'rows': 1024,\n"
+            "        'change': 'kernel=ga_rmsnorm_gaudi2.o', 'med_ms': 230.0, 'control_ms': 250.0,\n"
+            "        'delta_pct': 8.0, 'compute_delta_pct': 8.1, 'drift_pct': 0.2, 'signature': 'deadbeef00112233',\n"
+            "    }\n"
+            "    entry = live.enrich_ledger_entry(raw_reply, payload)\n"
+            "    live.append_ledger(ledger, entry)\n"
+            "    print(json.dumps(entry, separators=(',', ':')))\n"
+            "elif cmd == 'live' and args.get('live_cmd') == 'stop':\n"
+            "    print(json.dumps({'ok': True, 'cmd': 'stop', 'status': 'stopping', 'session': args['target']}))\n"
+            "else:\n"
+            "    sys.exit(1)\n"
+        )
+        fake_site.chmod(0o755)
+
+        def run_repo(*args):
+            return subprocess.run(
+                [sys.executable, str(repo / "tools/rapid"), *map(str, args)],
+                cwd=repo,
+                text=True,
+                capture_output=True,
+                env={**os.environ, "XDG_CACHE_HOME": str(self.temp / "xdg")},
+            )
+
+        edit_c = self.temp / "edited_rmsnorm.c"
+        edit_c_bytes = b"void main(void) { /* optimized */ }\n"
+        edit_c.write_bytes(edit_c_bytes)
+
+        # 1. Named-session live try writes structured kernel provenance into client-ledger.jsonl.
+        t_cmd = run_repo("live", "try", sid, "--id", "win-sid", "--kernel", f"ga_rmsnorm_gaudi2.o:{edit_c}")
+        self.assertEqual(t_cmd.returncode, 0, t_cmd.stdout + t_cmd.stderr)
+        t_rep = json.loads(t_cmd.stdout)
+        self.assertEqual(t_rep["kernels"][0]["text_sha384"], new_pin)
+        self.assertEqual(t_rep["kernels"][0]["text_bytes"], len(new_code))
+
+        # 2. Named-session export-kernels resolves <SID> via locate and verifies provenance.
+        exp_dir = self.temp / "sid-export"
+        e_cmd = run_repo("live", "export-kernels", sid, "1", exp_dir, "--json")
+        self.assertEqual(e_cmd.returncode, 0, e_cmd.stdout + e_cmd.stderr)
+        e_rep = json.loads(e_cmd.stdout)
+        self.assertEqual(e_rep["kernels"][0]["text_sha384"], new_pin)
+        self.assertTrue((exp_dir / "ga_rmsnorm_gaudi2.o").is_file())
+
+        # 3. Named-session promote updates exact Rust pin site and direct_sources.txt.
+        p_cmd = run_repo("live", "promote", sid, "1", repo, "--json")
+        self.assertEqual(p_cmd.returncode, 0, p_cmd.stdout + p_cmd.stderr)
+        p_rep = json.loads(p_cmd.stdout)
+        self.assertEqual(p_rep["updated_rust_files"], ["gaudium/src/engine/nemochonk/experts/direct_kernels.rs"])
+        self.assertIn(new_pin, (repo / "gaudium/src/engine/nemochonk/experts/direct_kernels.rs").read_text())
+        self.assertIn(hashlib.sha256(edit_c_bytes).hexdigest(), (repo / "kernels/tpc/direct_sources.txt").read_text())
+
+        # 4. Named-session live stop emits adapter JSON on stdout and concrete promotion checklist on stderr.
+        s_cmd = run_repo("live", "stop", sid)
+        self.assertEqual(s_cmd.returncode, 0, s_cmd.stdout + s_cmd.stderr)
+        s_rep = json.loads(s_cmd.stdout)
+        self.assertTrue(s_rep["ok"])
+        self.assertIn("Next Steps: Lead Confirmed Win(s) to `main`", s_cmd.stderr)
+        self.assertIn(f"tools/rapid live export-kernels {sid} 1", s_cmd.stderr)
+        self.assertIn(f"tools/rapid live promote {sid} 1", s_cmd.stderr)
 
 
 if __name__ == "__main__":
