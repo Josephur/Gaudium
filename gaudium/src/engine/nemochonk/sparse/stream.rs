@@ -319,7 +319,7 @@ pub fn lower_idx_stream_sel(
             (merge_bm, &[64, 4, rows]),
         ],
         vec![topk, k_base, coff, flags],
-        rows_space(rows.min(CORES)),
+        rows_space(rows),
     )
 }
 

@@ -10872,7 +10872,7 @@ static const Case CASES[] = {
                 std::string e = simulate(g, "dsa_idx_stream_score", {&rt4, &we4, &kt4, &cur4, &meta4}, {&tuk4, &pbm4, &pcnt4}, {k_base, 0u, flags}, nullptr, false, 1, T4);
                 if (!e.empty()) return "T50 stream_score ti=" + std::to_string(ti) + ": " + e;
                 if (ti == 2) sc4_cy = g_cycles;
-                e = simulate(g, "dsa_idx_stream_sel", {&tuk4, &pbm4, &pcnt4, &puk4, &cur4}, {&buk4, &bpos4, &meta4, &mbm4}, {K_top, k_base, 0u, flags}, nullptr, false, 24);
+                e = simulate(g, "dsa_idx_stream_sel", {&tuk4, &pbm4, &pcnt4, &puk4, &cur4}, {&buk4, &bpos4, &meta4, &mbm4}, {K_top, k_base, 0u, flags}, nullptr, false, T4);
                 if (!e.empty()) return "T50 stream_sel ti=" + std::to_string(ti) + ": " + e;
                 if (ti == 2) sel_app_cy = g_cycles;
                 if (ti == 0) sel_mrg_cy = g_cycles;
@@ -10947,7 +10947,7 @@ static const Case CASES[] = {
                 std::fill(mbm64.bytes.begin(), mbm64.bytes.end(), 0x5a);
                 std::string e = simulate(g, "dsa_idx_stream_score", {&rt64, &we64, &kt64, &cur64, &meta64}, {&tuk64, &pbm64, &pcnt64}, {k_base, 0u, flags}, nullptr, false, 1, T64);
                 if (!e.empty()) return "T96_64K stream_score ti=" + std::to_string(ti) + ": " + e;
-                e = simulate(g, "dsa_idx_stream_sel", {&tuk64, &pbm64, &pcnt64, &puk64, &cur64}, {&buk64, &bpos64, &meta64, &mbm64}, {K_top, k_base, 0u, flags}, nullptr, false, 24);
+                e = simulate(g, "dsa_idx_stream_sel", {&tuk64, &pbm64, &pcnt64, &puk64, &cur64}, {&buk64, &bpos64, &meta64, &mbm64}, {K_top, k_base, 0u, flags}, nullptr, false, T64);
                 if (!e.empty()) return "T96_64K stream_sel ti=" + std::to_string(ti) + ": " + e;
                 e = simulate(g, "dsa_idx_stream_pack", {&tuk64, &buk64, &bpos64, &mbm64, &meta64}, {&puk64, &ppos64, &opos64}, {K_top, k_base, flags}, nullptr, false, T64);
                 if (!e.empty()) return "T96_64K stream_pack ti=" + std::to_string(ti) + ": " + e;

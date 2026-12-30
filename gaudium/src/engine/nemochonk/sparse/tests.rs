@@ -694,7 +694,7 @@ fn all_19_dsa_kernels_cover_exact_walked_grid_for_widths_1_to_1024() {
                 let s = lower_idx_stream_score(g_fp8, rows, 4096, plan.s_slices, 0, 0, 3, plan.raw_sram[0], weff.subspan(0, 64 * r * 4).unwrap(), ks4, cur, plan.meta, plan.tile_uk, plan.pass_bm, plan.pass_cnt).unwrap();
                 record(&s, &mut seen_files); assert_step_grid(s, plan.s_slices, rows);
                 let s = lower_idx_stream_sel(2048, rows, plan.s_slices, 0, 0, 3, plan.tile_uk, plan.pass_bm, plan.pass_cnt, plan.pool_uk, cur, plan.buf_uk, plan.buf_pos, plan.meta, plan.merge_bm).unwrap();
-                record(&s, &mut seen_files); assert_step_grid(s, rows.min(CORES), 1);
+                record(&s, &mut seen_files); assert_step_grid(s, rows, 1);
                 let s = lower_idx_stream_pack(2048, rows, 0, 3, plan.tile_uk, plan.buf_uk, plan.buf_pos, plan.merge_bm, plan.meta, plan.pool_uk, plan.pool_pos, opos.subspan(0, 2048 * r * 4).unwrap()).unwrap();
                 record(&s, &mut seen_files); assert_step_grid(s, rows, 1);
             }

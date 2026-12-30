@@ -155,7 +155,7 @@ pub(super) const DSA_IDX_STREAM_SCORE: Kernel = Kernel {
 
 pub(super) const DSA_IDX_STREAM_SEL: Kernel = Kernel {
     file: "dsa_idx_stream_sel_gaudi2.o",
-    pin: pin("38f18d2ae0338f1fe1e717ee87016c3d02ff9970420849a4a1f08c6368b5bd9795d87a2f6261349b7ee3c8245146b7db"),
+    pin: pin("7bec40e6c6e944201b9d1f9357c802b6dfaec4e61f5900e3df22f438a2103e987d74455e281abf4eb942e717623d545d"),
     operands: &[
         Input(I32),
         Input(I32),

@@ -20,8 +20,8 @@
 //   lane 5: need_merge (0 = skip/appended, 1 = pack merge_bm, 2 = empty init)
 //
 // Builds:
-//   -DSTREAM_SCORE: dsa_idx_stream_score_gaudi2.o (specialized H_idx=4/8 BF16 ReLU score + pass_bm/cnt)
-//   -DSTREAM_SEL:   dsa_idx_stream_sel_gaudi2.o   (register-QUAD/PAIR/small-pc append + cyclic-pair 2-row NG=4 merge)
+//   -DSTREAM_SCORE: dsa_idx_stream_score_gaudi2.o (512-key BF16 ReLU score + VLM k_scale + pass_bm/cnt)
+//   -DSTREAM_SEL:   dsa_idx_stream_sel_gaudi2.o   (aligned selected_lane/gather append + 2-row lockstep NG=4 merge)
 //   -DSTREAM_PACK:  dsa_idx_stream_pack_gaudi2.o  (VLM-buffered 2-chunk lockstep aligned merge pack)
 
 #define WRA MkWrA(0b11, 0b11, 0b11, 0b11)
@@ -37,109 +37,7 @@ static inline uchar256 xor_pat(uchar256 l16, int s) {
 }
 #endif
 
-#ifdef STREAM_SEL
-// Compact 64-bit rank select (used only on odd 1-chunk tail drains -> tiny .text).
-static inline int64 selected_lane_compact(int64 rank, unsigned lo, unsigned hi, int nlo) {
-    const uchar256 z8 = 0;
-    int64 index = v_i32_sel_less_i32_b(rank, nlo, 0, 32);
-    int64 word  = v_i32_sel_less_i32_b(rank, nlo, (int)lo, (int)hi);
-    rank        = v_i32_sel_less_i32_b(rank, nlo, rank, rank - nlo);
-#pragma nounroll
-    for (int s = 16; s >= 2; s >>= 1) {
-        const int mask = (1 << s) - 1;
-        const uchar256 pop = v_i32_popcnt_b(word & mask, SW_COUNT_ONES, z8);
-        const int64 n = *(const int64*)&pop;
-        index = v_i32_sel_less_i32_b(rank, n, index, index + s);
-        word  = v_i32_sel_less_i32_b(rank, n, word, v_i32_shr_b(word, s));
-        rank  = v_i32_sel_less_i32_b(rank, n, rank, rank - n);
-    }
-    return v_i32_sel_less_i32_b(rank, word & 1, index, index + 1);
-}
-
-#define SEL_STEP_PAIR(s_, m_) do { \
-    const uchar256 _pa = v_i32_popcnt_b(wa & (m_), SW_COUNT_ONES, z8); \
-    const uchar256 _pb = v_i32_popcnt_b(wb & (m_), SW_COUNT_ONES, z8); \
-    const int64 _na = *(const int64*)&_pa, _nb = *(const int64*)&_pb; \
-    ia = v_i32_sel_less_i32_b(ra, _na, ia, ia + (s_)); \
-    ib = v_i32_sel_less_i32_b(rb, _nb, ib, ib + (s_)); \
-    wa = v_i32_sel_less_i32_b(ra, _na, wa, v_i32_shr_b(wa, s_)); \
-    wb = v_i32_sel_less_i32_b(rb, _nb, wb, v_i32_shr_b(wb, s_)); \
-    ra = v_i32_sel_less_i32_b(ra, _na, ra, ra - _na); \
-    rb = v_i32_sel_less_i32_b(rb, _nb, rb, rb - _nb); \
-} while (0)
-
-#define SELECTED_LANE_PAIR(ra_in_, loA_, hiA_, nloA_, rb_in_, loB_, hiB_, nloB_, outA_, outB_) do { \
-    const uchar256 z8 = 0; \
-    int64 ra = (ra_in_), rb = (rb_in_); \
-    int64 ia = v_i32_sel_less_i32_b(ra, (nloA_), 0, 32); \
-    int64 ib = v_i32_sel_less_i32_b(rb, (nloB_), 0, 32); \
-    int64 wa = v_i32_sel_less_i32_b(ra, (nloA_), (int)(loA_), (int)(hiA_)); \
-    int64 wb = v_i32_sel_less_i32_b(rb, (nloB_), (int)(loB_), (int)(hiB_)); \
-    ra = v_i32_sel_less_i32_b(ra, (nloA_), ra, ra - (nloA_)); \
-    rb = v_i32_sel_less_i32_b(rb, (nloB_), rb, rb - (nloB_)); \
-    SEL_STEP_PAIR(16, 0xFFFF); \
-    SEL_STEP_PAIR(8,  0xFF); \
-    SEL_STEP_PAIR(4,  0xF); \
-    SEL_STEP_PAIR(2,  0x3); \
-    outA_ = v_i32_sel_less_i32_b(ra, wa & 1, ia, ia + 1); \
-    outB_ = v_i32_sel_less_i32_b(rb, wb & 1, ib, ib + 1); \
-} while (0)
-
-// Rotating-DG quarter-word-guarded gather (uniform p/q group masks for Gaudi 2 i32 shuffle;
-// 1-copy loop body keeps .text 3.5x smaller while skipping empty 16-lane quarters).
-static inline int64 gather_masked(int64 x, int64 index, unsigned lo, unsigned hi) {
-    int64 p = (index & 7) | 0x80;
-    p = p | v_i32_shl_b(p, 8);
-    p = p | v_i32_shl_b(p, 16);
-    const uchar256 pp = *(const uchar256*)&p;
-    const int64 q = p | 0x20202020;
-    const uchar256 pq = *(const uchar256*)&q;
-    const int64 group = index >> 4;
-    const int64 b8 = index & 8;
-    int64 out = 0, rx = x;
-#pragma nounroll
-    for (int g = 0; g < 4; ++g) {
-        const unsigned qw = (g < 2) ? ((lo >> (16 * g)) & 0xFFFFu) : ((hi >> (16 * (g - 2))) & 0xFFFFu);
-        if (qw) {
-            const int64 d = MOVDG_ALLI(rx, 0, 0, 0, 0);
-            const int64 a = v_i32_shuffle_b(d, pp, 0, 0);
-            const int64 b = v_i32_shuffle_b(d, pq, 0, 0);
-            out = v_i32_sel_eq_i32_b(group, g, v_i32_sel_eq_i32_b(b8, 0, a, b), out);
-        }
-        rx = MOVDG_ALLI(rx, 1, 2, 3, 0);
-    }
-    return out;
-}
-
-// 2-chunk interleaved rotating-DG quarter-word-guarded gather (uniform p/q group masks,
-// compact .text and zero VLM register spills across both STREAM_SEL and STREAM_PACK).
-#define GATHER_PAIR(xA_, idxA_, loA_, hiA_, outA_, xB_, idxB_, loB_, hiB_, outB_) do { \
-    int64 _pA = ((idxA_) & 7) | 0x80, _pB = ((idxB_) & 7) | 0x80; \
-    _pA = _pA | v_i32_shl_b(_pA, 8);  _pB = _pB | v_i32_shl_b(_pB, 8); \
-    _pA = _pA | v_i32_shl_b(_pA, 16); _pB = _pB | v_i32_shl_b(_pB, 16); \
-    const uchar256 _ppA = *(const uchar256*)&_pA, _ppB = *(const uchar256*)&_pB; \
-    const int64 _qA = _pA | 0x20202020, _qB = _pB | 0x20202020; \
-    const uchar256 _pqA = *(const uchar256*)&_qA, _pqB = *(const uchar256*)&_qB; \
-    const int64 _gA = (idxA_) >> 4, _gB = (idxB_) >> 4; \
-    const int64 _b8A = (idxA_) & 8, _b8B = (idxB_) & 8; \
-    int64 _oA = 0, _oB = 0, _rA = (xA_), _rB = (xB_); \
-    const unsigned _loU = (loA_) | (loB_), _hiU = (hiA_) | (hiB_); \
-    _Pragma("nounroll") \
-    for (int _g = 0; _g < 4; ++_g) { \
-        const unsigned _qw = (_g < 2) ? ((_loU >> (16 * _g)) & 0xFFFFu) : ((_hiU >> (16 * (_g - 2))) & 0xFFFFu); \
-        if (_qw) { \
-            const int64 _dA = MOVDG_ALLI(_rA, 0, 0, 0, 0), _dB = MOVDG_ALLI(_rB, 0, 0, 0, 0); \
-            const int64 _aA = v_i32_shuffle_b(_dA, _ppA, 0, 0), _aB = v_i32_shuffle_b(_dB, _ppB, 0, 0); \
-            const int64 _bA = v_i32_shuffle_b(_dA, _pqA, 0, 0), _bB = v_i32_shuffle_b(_dB, _pqB, 0, 0); \
-            _oA = v_i32_sel_eq_i32_b(_gA, _g, v_i32_sel_eq_i32_b(_b8A, 0, _aA, _bA), _oA); \
-            _oB = v_i32_sel_eq_i32_b(_gB, _g, v_i32_sel_eq_i32_b(_b8B, 0, _aB, _bB), _oB); \
-        } \
-        _rA = MOVDG_ALLI(_rA, 1, 2, 3, 0); \
-        _rB = MOVDG_ALLI(_rB, 1, 2, 3, 0); \
-    } \
-    outA_ = _oA; outB_ = _oB; \
-} while (0)
-#elif defined(STREAM_PACK)
+#if defined(STREAM_SEL) || defined(STREAM_PACK)
 // Compact 64-bit rank select (zero ST_TNSR_SQZ, no s=1 popcnt).
 static inline int64 selected_lane_compact(int64 rank, unsigned lo, unsigned hi, int nlo) {
     const uchar256 z8 = 0;
@@ -602,6 +500,9 @@ void main(tensor raw, tensor w_eff, tensor k_scale, tensor cursor, tensor meta,
 
 #elif defined(STREAM_SEL)
 // VLM layout (total = 208 vectors = 53,248 B <= 80 KiB Large VLM; 0 SFU lookups):
+//   Single-row merge:     U_UK[0..127] (tile/buf/pool), PL[0..31] (bitplanes), PL[32..35] (CAND)
+//   2-row lockstep merge: U_UK[0..31]=bufA, U_UK[32..63]=bufB, PL[0..31]=PL_A, PL[32..63]=PL_B,
+//                         PL[64..71]=WIN_AB, PL[72..79]=CAND_AB (tile_uk/pool_uk read from SRAM)
 __local__ int64 U_UK[128];
 __local__ int64 PL[80];
 __local__ int TB_MASK5[5];
@@ -614,6 +515,22 @@ __local__ int TB_MASK5[5];
 
 #define UPTO(B_, g_) ({ const int64 _n = v_i32_min_b(v_i32_max_b(((B_) + lane64) - 2048 * (g_), 0), 2048) >> 6; \
     v_i32_sel_eq_i32_b(_n, 32, -1, v_i32_shl_b(one32, _n) - 1); })
+
+#define BYTES_VLM(arr_, off_, r_, w_) uchar256 w_ = 0; { const int _base = (off_) + (r_); \
+    const int64 _s0 = arr_[_base];      const int64 _s1 = arr_[_base + 8]; \
+    const int64 _s2 = arr_[_base + 16]; const int64 _s3 = arr_[_base + 24]; \
+    w_ = v_u8_shuffle_b(*(const uchar256*)&_s0, B0, 0, w_); w_ = v_u8_shuffle_b(*(const uchar256*)&_s1, B1, 0, w_); \
+    w_ = v_u8_shuffle_b(*(const uchar256*)&_s2, B2, 0, w_); w_ = v_u8_shuffle_b(*(const uchar256*)&_s3, B3, 0, w_); } \
+    int64 v##w_ = *(const int64*)&w_;
+
+#define BYTES_TNSR(tnsr_, xoff_, row_, r_, w_) uchar256 w_ = 0; { int5 _c = {(xoff_) + 64 * (r_), (row_), 0, 0, 0}; \
+    const int64 _s0 = v_i32_ld_tnsr_b(_c, tnsr_, SW_L0CS); _c[0] += 512; \
+    const int64 _s1 = v_i32_ld_tnsr_b(_c, tnsr_, SW_L0CS); _c[0] += 512; \
+    const int64 _s2 = v_i32_ld_tnsr_b(_c, tnsr_, SW_L0CS); _c[0] += 512; \
+    const int64 _s3 = v_i32_ld_tnsr_b(_c, tnsr_, SW_L0CS); \
+    w_ = v_u8_shuffle_b(*(const uchar256*)&_s0, B0, 0, w_); w_ = v_u8_shuffle_b(*(const uchar256*)&_s1, B1, 0, w_); \
+    w_ = v_u8_shuffle_b(*(const uchar256*)&_s2, B2, 0, w_); w_ = v_u8_shuffle_b(*(const uchar256*)&_s3, B3, 0, w_); } \
+    int64 v##w_ = *(const int64*)&w_;
 
 #define SWAPB(a_, b_, s_, m_) { const int64 _x = (v_i32_shr_b(a_, s_) ^ b_) & (m_); b_ = b_ ^ _x; a_ = a_ ^ v_i32_shl_b(_x, s_); }
 
@@ -678,45 +595,41 @@ static inline int64 pack_meta_vec(int64 lane, int64 tau_v, int n_pool, int n_buf
     return vm;
 }
 
-// Compact bitplane builder using U_UK[64..71] (free during 2-row merge) to keep .text < 64 KiB.
 #define BUILD_PL_ROW(row_, nb_, np_, buf_vlm_off_, dst_arr_, dst_base_) do { \
     _Pragma("nounroll") \
-    for (int _g = 0; _g < 4; ++_g) { \
-        if ((_g == 2 && (nb_) == 0) || (_g == 3 && (np_) == 0)) { \
-            const int64 _z = 0; \
-            _Pragma("nounroll") \
-            for (int _k = 0; _k < 32; _k += 4) dst_arr_[(dst_base_) + _k + _g] = _z; \
-            continue; \
-        } \
-        _Pragma("nounroll") \
-        for (int _r = 0; _r < 8; ++_r) { \
-            int64 _s0, _s1, _s2, _s3; \
-            if (_g < 2) { \
-                int5 _c = {2048 * _g + 64 * _r, (row_), 0, 0, 0}; \
-                _s0 = v_i32_ld_tnsr_b(_c, tile_uk, SW_L0CS); _c[0] += 512; \
-                _s1 = v_i32_ld_tnsr_b(_c, tile_uk, SW_L0CS); _c[0] += 512; \
-                _s2 = v_i32_ld_tnsr_b(_c, tile_uk, SW_L0CS); _c[0] += 512; \
-                _s3 = v_i32_ld_tnsr_b(_c, tile_uk, SW_L0CS); \
-            } else if (_g == 2) { \
-                const int _b = (buf_vlm_off_) + _r; \
-                _s0 = U_UK[_b]; _s1 = U_UK[_b + 8]; _s2 = U_UK[_b + 16]; _s3 = U_UK[_b + 24]; \
-            } else { \
-                int5 _c = {64 * _r, (row_), 0, 0, 0}; \
-                _s0 = v_i32_ld_tnsr_b(_c, pool_uk, SW_L0CS); _c[0] += 512; \
-                _s1 = v_i32_ld_tnsr_b(_c, pool_uk, SW_L0CS); _c[0] += 512; \
-                _s2 = v_i32_ld_tnsr_b(_c, pool_uk, SW_L0CS); _c[0] += 512; \
-                _s3 = v_i32_ld_tnsr_b(_c, pool_uk, SW_L0CS); \
-            } \
-            uchar256 _w = 0; \
-            _w = v_u8_shuffle_b(*(const uchar256*)&_s0, B0, 0, _w); \
-            _w = v_u8_shuffle_b(*(const uchar256*)&_s1, B1, 0, _w); \
-            _w = v_u8_shuffle_b(*(const uchar256*)&_s2, B2, 0, _w); \
-            _w = v_u8_shuffle_b(*(const uchar256*)&_s3, B3, 0, _w); \
-            U_UK[64 + _r] = *(const int64*)&_w; \
-        } \
-        int64 vb0 = U_UK[64], vb1 = U_UK[65], vb2 = U_UK[66], vb3 = U_UK[67]; \
-        int64 vb4 = U_UK[68], vb5 = U_UK[69], vb6 = U_UK[70], vb7 = U_UK[71]; \
+    for (int _g = 0; _g < 2; ++_g) { \
+        const int _xo = 2048 * _g; \
+        BYTES_TNSR(tile_uk, _xo, (row_), 0, b0) BYTES_TNSR(tile_uk, _xo, (row_), 1, b1) \
+        BYTES_TNSR(tile_uk, _xo, (row_), 2, b2) BYTES_TNSR(tile_uk, _xo, (row_), 3, b3) \
+        BYTES_TNSR(tile_uk, _xo, (row_), 4, b4) BYTES_TNSR(tile_uk, _xo, (row_), 5, b5) \
+        BYTES_TNSR(tile_uk, _xo, (row_), 6, b6) BYTES_TNSR(tile_uk, _xo, (row_), 7, b7) \
         BITPLANES_SWAPB_STORE(dst_arr_, dst_base_, _g); \
+    } \
+    if ((nb_) > 0) { \
+        BYTES_VLM(U_UK, (buf_vlm_off_), 0, b0) BYTES_VLM(U_UK, (buf_vlm_off_), 1, b1) \
+        BYTES_VLM(U_UK, (buf_vlm_off_), 2, b2) BYTES_VLM(U_UK, (buf_vlm_off_), 3, b3) \
+        BYTES_VLM(U_UK, (buf_vlm_off_), 4, b4) BYTES_VLM(U_UK, (buf_vlm_off_), 5, b5) \
+        BYTES_VLM(U_UK, (buf_vlm_off_), 6, b6) BYTES_VLM(U_UK, (buf_vlm_off_), 7, b7) \
+        BITPLANES_SWAPB_STORE(dst_arr_, dst_base_, 2); \
+    } else { \
+        const int64 _z = 0; \
+        dst_arr_[(dst_base_) + 2]  = _z; dst_arr_[(dst_base_) + 6]  = _z; \
+        dst_arr_[(dst_base_) + 10] = _z; dst_arr_[(dst_base_) + 14] = _z; \
+        dst_arr_[(dst_base_) + 18] = _z; dst_arr_[(dst_base_) + 22] = _z; \
+        dst_arr_[(dst_base_) + 26] = _z; dst_arr_[(dst_base_) + 30] = _z; \
+    } \
+    if ((np_) > 0) { \
+        BYTES_TNSR(pool_uk, 0, (row_), 0, b0) BYTES_TNSR(pool_uk, 0, (row_), 1, b1) \
+        BYTES_TNSR(pool_uk, 0, (row_), 2, b2) BYTES_TNSR(pool_uk, 0, (row_), 3, b3) \
+        BYTES_TNSR(pool_uk, 0, (row_), 4, b4) BYTES_TNSR(pool_uk, 0, (row_), 5, b5) \
+        BYTES_TNSR(pool_uk, 0, (row_), 6, b6) BYTES_TNSR(pool_uk, 0, (row_), 7, b7) \
+        BITPLANES_SWAPB_STORE(dst_arr_, dst_base_, 3); \
+    } else { \
+        const int64 _z = 0; \
+        dst_arr_[(dst_base_) + 3]  = _z; dst_arr_[(dst_base_) + 7]  = _z; \
+        dst_arr_[(dst_base_) + 11] = _z; dst_arr_[(dst_base_) + 15] = _z; \
+        dst_arr_[(dst_base_) + 19] = _z; dst_arr_[(dst_base_) + 23] = _z; \
+        dst_arr_[(dst_base_) + 27] = _z; dst_arr_[(dst_base_) + 31] = _z; \
     } \
 } while (0)
 
@@ -730,45 +643,13 @@ static inline int64 pack_meta_vec(int64 lane, int64 tau_v, int n_pool, int n_buf
     v_i32_st_tnsr((int5){0, (g_), (row_), 0, 0}, merge_bm, _tx); \
 } while (0)
 
-#define EMIT_BUF_VEC(ru_, rp_, cpc_) do { \
-    v_uk  = v_i32_sel_geq_i32_b(lane, nbuf_l, (ru_), v_uk); \
-    v_pos = v_i32_sel_geq_i32_b(lane, nbuf_l, (rp_), v_pos); \
-    nbuf_l += (cpc_); \
-    if (nbuf_l >= 64) { \
-        const int5 _oc = {out_r, t, 0, 0, 0}; \
-        v_i32_st_tnsr(_oc, buf_uk,  v_uk); \
-        v_i32_st_tnsr(_oc, buf_pos, v_pos); \
-        out_r += 64; nbuf_l -= 64; v_uk = (ru_); v_pos = (rp_); \
-    } \
-} while (0)
-
-#define EMIT_BUF_SCALAR(uv_, pv_) do { \
-    v_uk  = v_i32_sel_eq_i32_b(lane, nbuf_l, (uv_), v_uk); \
-    v_pos = v_i32_sel_eq_i32_b(lane, nbuf_l, (pv_), v_pos); \
-    if (++nbuf_l == 64) { \
-        const int5 _oc = {out_r, t, 0, 0, 0}; \
-        v_i32_st_tnsr(_oc, buf_uk,  v_uk); \
-        v_i32_st_tnsr(_oc, buf_pos, v_pos); \
-        out_r += 64; nbuf_l = 0; \
-    } \
-} while (0)
-
-// Single-pending register drain (PAIR compaction -> zero VLM spills, compact .text < 64 KiB)
-#define DRAIN_APPEND_1() do { \
-    if (has_q) { \
-        const int64 _s0 = selected_lane_compact((lane - nbuf_l) & 63, qlo0, qhi0, qnlo0); \
-        EMIT_BUF_VEC(gather_masked(qu0, _s0, qlo0, qhi0), _s0 + (k_base + qbs0), qpc0); \
-        has_q = 0; \
-    } \
-} while (0)
-
 void main(tensor tile_uk, tensor pass_bm, tensor pass_cnt, tensor pool_uk, tensor cursor,
           tensor buf_uk, tensor buf_pos, tensor meta, tensor merge_bm,
           int K, int k_base, int coff, int flags)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
-    const int T = get_dim_size(tile_uk, 1);
+    const int t_end = idx[0] + isz[0];
     const int S = get_dim_size(pass_cnt, 1);
     const int is_first = flags & 1;
     const int is_last = (flags >> 1) & 1;
@@ -783,416 +664,176 @@ void main(tensor tile_uk, tensor pass_bm, tensor pass_cnt, tensor pool_uk, tenso
     int xor_ready = 0;
     uchar256 P8 = 0, P4 = 0, P2 = 0, P1 = 0;
 
-    const int stride = (T < 24) ? T : 24;
-    const int full48 = (T / 48) * 48;
+    for (int t = idx[0]; t < t_end; ++t) {
+        const int p = cur + t;
+        int pc = 0;
+        for (int s = 0; s < S; ++s) {
+            pc += s_i32_ld_g(gen_addr((int5){0, s, t, 0, 0}, pass_cnt));
+        }
 
-    for (int ci = idx[0]; ci < idx[0] + isz[0]; ++ci) {
-        int blk = 0;
-        int tail_t = full48 + ci;
-        int pair_step = 0;
-
-        for (;;) {
-            int t = -1;
-            int has_partner = 0;
-            if (blk < full48) {
-                t = blk + 2 * ci + pair_step;
-                has_partner = (pair_step == 0);
-                if (pair_step == 0) {
-                    pair_step = 1;
-                } else {
-                    pair_step = 0;
-                    blk += 48;
-                }
-            } else if (tail_t < T) {
-                t = tail_t;
-                tail_t += stride;
-            } else {
-                break;
-            }
-
-            const int p = cur + t;
-            int pc = 0;
-            for (int s = 0; s < S; ++s) {
-                pc += s_i32_ld_g(gen_addr((int5){0, s, t, 0, 0}, pass_cnt));
-            }
-
-            if (!is_first && pc == 0) {
-                const int nb_chk = is_last ? s_i32_ld_g(gen_addr((int5){2, t, 0, 0, 0}, meta)) : 0;
-                if (!is_last || nb_chk == 0) {
-                    const int5 mc = {0, t, 0, 0, 0};
-                    const int64 mv = v_i32_ld_tnsr_b(mc, meta);
-                    v_i32_st_tnsr(mc, meta, v_i32_sel_eq_i32_b(lane, 5, 0, mv));
-                    continue;
-                }
-            }
-            if (is_first && pc == 0) {
-                v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, 0, 0, 0, 0, 0, 2));
+        if (!is_first && pc == 0) {
+            const int nb_chk = is_last ? s_i32_ld_g(gen_addr((int5){2, t, 0, 0, 0}, meta)) : 0;
+            if (!is_last || nb_chk == 0) {
+                // Full aligned vector store (eliminates scalarSt=0x0080 / st_g on meta).
+                const int5 mc = {0, t, 0, 0, 0};
+                const int64 mv = v_i32_ld_tnsr_b(mc, meta);
+                v_i32_st_tnsr(mc, meta, v_i32_sel_eq_i32_b(lane, 5, 0, mv));
                 continue;
             }
+        }
+        if (is_first && pc == 0) {
+            v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, 0, 0, 0, 0, 0, 2));
+            continue;
+        }
 
-            unsigned tau = 0u;
-            int n_pool = 0, n_buf = 0, tot_pass = 0, m_cnt = 0;
-            if (!is_first) {
-                int5 mc = {0, t, 0, 0, 0};
-                tau      = s_u32_ld_g(gen_addr(mc, meta)); mc[0] = 1;
-                n_pool   = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 2;
-                n_buf    = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 3;
-                tot_pass = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 4;
-                m_cnt    = s_i32_ld_g(gen_addr(mc, meta));
+        unsigned tau = 0u;
+        int n_pool = 0, n_buf = 0, tot_pass = 0, m_cnt = 0;
+        if (!is_first) {
+            int5 mc = {0, t, 0, 0, 0};
+            tau      = s_u32_ld_g(gen_addr(mc, meta)); mc[0] = 1;
+            n_pool   = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 2;
+            n_buf    = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 3;
+            tot_pass = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 4;
+            m_cnt    = s_i32_ld_g(gen_addr(mc, meta));
+        }
+        tot_pass += pc;
+
+        // FAST ALIGNED VECTORIZED APPEND PATH (zero ST_TNSR_SQZ, zero partialStore, zero read-back)
+        if (!is_first && !is_last && n_pool == K && (n_buf + pc <= K) && pc > 0) {
+            const int dst_start = K - n_buf - pc;
+            const int dst_end = K - n_buf;
+            const int hi_rem = dst_end & 63;
+            const int hi_vec = dst_end & ~63;
+            // Pre-load the single shared upper boundary vector BEFORE any store to buf (zero read-back).
+            int64 old_hi_uk = 0, old_hi_pos = -1;
+            if (hi_rem > 0) {
+                const int5 hc = {hi_vec, t, 0, 0, 0};
+                old_hi_uk  = v_i32_ld_tnsr_b(hc, buf_uk);
+                old_hi_pos = v_i32_ld_tnsr_b(hc, buf_pos);
             }
-            tot_pass += pc;
-
-            // FAST ALIGNED APPEND PATH (register-only QUAD + GATHER_PAIR, zero VLM spills)
-            if (!is_first && !is_last && n_pool == K && (n_buf + pc <= K) && pc > 0) {
-                const int dst_start = K - n_buf - pc;
-                const int dst_end = K - n_buf;
-                const int hi_rem = dst_end & 63;
-                const int hi_vec = dst_end & ~63;
-                int64 old_hi_uk = 0, old_hi_pos = -1;
-                if (hi_rem > 0) {
-                    const int5 hc = {hi_vec, t, 0, 0, 0};
-                    old_hi_uk  = v_i32_ld_tnsr_b(hc, buf_uk);
-                    old_hi_pos = v_i32_ld_tnsr_b(hc, buf_pos);
-                }
-                for (int gs = 0; gs < 2; ++gs) {
-                    int5 pc0 = {0, gs, t, 0, 0}; prefetch((__global__ void*)gen_addr(pc0, pass_bm));
-                    pc0[0] = 32; prefetch((__global__ void*)gen_addr(pc0, pass_bm));
-                }
-                int out_r = dst_start & ~63;
-                int nbuf_l = dst_start & 63;
-                int64 v_uk = 0, v_pos = 0;
-#pragma nounroll
-                for (int gs = 0; gs < 2; ++gs) {
-                    int has_q = 0;
-                    unsigned qlo0 = 0, qhi0 = 0;
-                    int qnlo0 = 0, qpc0 = 0, qbs0 = 0;
-                    int64 qu0 = 0;
-
-#pragma nounroll
-                    for (int chunk = 0; chunk <= 32; ++chunk) {
-                        const unsigned wlo = (chunk < 32) ? s_u32_ld_g(gen_addr((int5){chunk,      gs, t, 0, 0}, pass_bm)) : 0u;
-                        const unsigned whi = (chunk < 32) ? s_u32_ld_g(gen_addr((int5){32 + chunk, gs, t, 0, 0}, pass_bm)) : 0u;
-                        if (chunk < 32 && (wlo | whi) == 0u) continue;
-                        const int base = 2048 * gs + 64 * chunk;
-                        const int nlo = (chunk < 32) ? (int)s_u32_popcnt(wlo, SW_COUNT_ONES) : 0;
-                        const int c_pc = (chunk < 32) ? (nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES)) : 0;
-
-                        if (chunk < 32 && c_pc >= 5 && (c_pc < 64 || nbuf_l != 0 || has_q)) {
-                            const int64 uv = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
-                            if (!has_q) {
-                                qlo0 = wlo; qhi0 = whi; qnlo0 = nlo; qpc0 = c_pc; qbs0 = base; qu0 = uv; has_q = 1;
-                            } else {
-                                const int nb0 = nbuf_l;
-                                const int nb1 = (nb0 + qpc0) & 63;
-                                int64 s0, s1, ru0, ru1;
-                                SELECTED_LANE_PAIR(
-                                    (lane - nb0) & 63, qlo0, qhi0, qnlo0,
-                                    (lane - nb1) & 63, wlo,  whi,  nlo, s0, s1);
-                                GATHER_PAIR(qu0, s0, qlo0, qhi0, ru0, uv, s1, wlo, whi, ru1);
-                                EMIT_BUF_VEC(ru0, s0 + (k_base + qbs0), qpc0);
-                                EMIT_BUF_VEC(ru1, s1 + (k_base + base), c_pc);
-                                has_q = 0;
-                            }
-                            continue;
-                        }
-
-                        DRAIN_APPEND_1();
-                        if (chunk == 32) break;
-
-                        if (c_pc <= 4) {
-                            unsigned m = wlo;
-                            for (int hf = 0; hf < 2; ++hf) {
-                                if (hf == 1) m = whi;
-                                while (m) {
-                                    const int b = 32 * hf + (int)s_u32_find_first(m, SW_FIND_ONE | SW_LSB);
-                                    m &= m - 1u;
-                                    const int uv = s_i32_ld_g(gen_addr((int5){base + b, t, 0, 0, 0}, tile_uk));
-                                    EMIT_BUF_SCALAR(uv, k_base + base + b);
-                                }
-                            }
-                            continue;
-                        }
-
-                        // c_pc == 64 && nbuf_l == 0 && !has_q: direct aligned vector copy
-                        const int64 uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
-                        const int5 oc = {out_r, t, 0, 0, 0};
-                        v_i32_st_tnsr(oc, buf_uk, uvec);
-                        v_i32_st_tnsr(oc, buf_pos, lane + (k_base + base));
-                        out_r += 64;
-                    }
-                }
-                if (nbuf_l > 0) {
-                    const int5 oc = {out_r, t, 0, 0, 0};
-                    v_i32_st_tnsr(oc, buf_uk,  v_i32_sel_less_i32_b(lane, nbuf_l, v_uk, old_hi_uk));
-                    v_i32_st_tnsr(oc, buf_pos, v_i32_sel_less_i32_b(lane, nbuf_l, v_pos, old_hi_pos));
-                }
-                v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, (int)tau, n_pool, n_buf + pc, tot_pass, m_cnt, 0));
-                continue;
+            for (int gs = 0; gs < 2; ++gs) {
+                int5 pc0 = {0, gs, t, 0, 0}; prefetch((__global__ void*)gen_addr(pc0, pass_bm));
+                pc0[0] = 32; prefetch((__global__ void*)gen_addr(pc0, pass_bm));
             }
-
-            if (!xor_ready) {
-                P8 = xor_pat(l16, 8); P4 = xor_pat(l16, 4); P2 = xor_pat(l16, 2); P1 = xor_pat(l16, 1);
-                TB_MASK5[0] = 0x55555555; TB_MASK5[1] = 0x33333333;
-                TB_MASK5[2] = 0x0F0F0F0F; TB_MASK5[3] = 0x00FF00FF; TB_MASK5[4] = 0x0000FFFF;
-                xor_ready = 1;
-            }
-
-            const int n_total = pc + n_buf + n_pool;
-
-            // 2-ROW LOCKSTEP INTERLEAVED MERGE PATH
-            if (has_partner && pc > 0 && n_total > K && (k_base + 2048 <= p) && (n_pool == 0 || n_pool == K)) {
-                const int tb_idx = t + 1;
-                int pcB = 0;
-                for (int s = 0; s < S; ++s) {
-                    pcB += s_i32_ld_g(gen_addr((int5){0, s, tb_idx, 0, 0}, pass_cnt));
-                }
-                int npB = 0, nbB = 0, tpB = 0, mcB = 0;
-                if (!is_first) {
-                    int5 mc = {1, tb_idx, 0, 0, 0};
-                    npB = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 2;
-                    nbB = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 3;
-                    tpB = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 4;
-                    mcB = s_i32_ld_g(gen_addr(mc, meta));
-                }
-                const int ntB = pcB + nbB + npB;
-                const int can_pair = (pcB > 0) && (ntB > K) && (npB == 0 || npB == K) &&
-                                     (is_first || is_last || npB != K || nbB + pcB > K);
-                if (can_pair) {
-                    tpB += pcB;
-                    if (n_buf > 0) {
-                        const int bsA = K - n_buf;
+            int out_r = dst_start & ~63;
+            int nbuf_l = dst_start & 63;
+            int64 v_uk = 0, v_pos = 0;
 #pragma nounroll
-                        for (int v = 0; v < 32; ++v) {
-                            if (64 * (v + 1) <= bsA) U_UK[v] = 0;
-                            else {
-                                const int64 bv = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, buf_uk);
-                                U_UK[v] = (64 * v >= bsA) ? bv : v_i32_sel_geq_i32_b(lane + 64 * v, bsA, bv, 0);
-                            }
+            for (int gs = 0; gs < 2; ++gs) {
+#pragma nounroll
+                for (int ib = 0; ib < 32; ++ib) {
+                    const unsigned wlo = s_u32_ld_g(gen_addr((int5){ib, gs, t, 0, 0}, pass_bm));
+                    const unsigned whi = s_u32_ld_g(gen_addr((int5){32 + ib, gs, t, 0, 0}, pass_bm));
+                    if ((wlo | whi) == 0u) continue;
+                    const int base = 2048 * gs + 64 * ib;
+                    const int nlo = (int)s_u32_popcnt(wlo, SW_COUNT_ONES);
+                    const int c_pc = nlo + (int)s_u32_popcnt(whi, SW_COUNT_ONES);
+                    if (c_pc == 1) {
+                        const int b = (wlo != 0u)
+                            ? (int)s_u32_find_first(wlo, SW_FIND_ONE | SW_LSB)
+                            : (32 + (int)s_u32_find_first(whi, SW_FIND_ONE | SW_LSB));
+                        const int uv = s_i32_ld_g(gen_addr((int5){base + b, t, 0, 0, 0}, tile_uk));
+                        v_uk  = v_i32_sel_eq_i32_b(lane, nbuf_l, uv, v_uk);
+                        v_pos = v_i32_sel_eq_i32_b(lane, nbuf_l, k_base + base + b, v_pos);
+                        if (++nbuf_l == 64) {
+                            const int5 oc = {out_r, t, 0, 0, 0};
+                            v_i32_st_tnsr(oc, buf_uk, v_uk);
+                            v_i32_st_tnsr(oc, buf_pos, v_pos);
+                            out_r += 64;
+                            nbuf_l = 0;
                         }
-                    }
-                    if (nbB > 0) {
-                        const int bsB = K - nbB;
-#pragma nounroll
-                        for (int v = 0; v < 32; ++v) {
-                            if (64 * (v + 1) <= bsB) U_UK[32 + v] = 0;
-                            else {
-                                const int64 bv = v_i32_ld_tnsr_b((int5){64 * v, tb_idx, 0, 0, 0}, buf_uk);
-                                U_UK[32 + v] = (64 * v >= bsB) ? bv : v_i32_sel_geq_i32_b(lane + 64 * v, bsB, bv, 0);
-                            }
-                        }
-                    }
-
-                    int64 kra = K, krb = K, tba = 0, tbb = 0;
-                    const int64 z0 = 0;
-                    int64 wa0 = 0, wa1 = 0, wb0 = 0, wb1 = 0;
-                    PL[WIN_A + 2] = z0; PL[WIN_A + 3] = z0;
-                    PL[WIN_B + 2] = z0; PL[WIN_B + 3] = z0;
-                    PL[CAND_A + 0] = -1; PL[CAND_A + 1] = -1;
-                    PL[CAND_A + 2] = (n_buf > 0) ? -1 : 0; PL[CAND_A + 3] = (n_pool > 0) ? -1 : 0;
-                    PL[CAND_B + 0] = -1; PL[CAND_B + 1] = -1;
-                    PL[CAND_B + 2] = (nbB > 0) ? -1 : 0; PL[CAND_B + 3] = (npB > 0) ? -1 : 0;
-
-#pragma nounroll
-                    for (int n = 3; n >= 0; --n) {
-                        const uchar256 at = (lid8 & 0x3C) + (unsigned char)n;
-                        const uchar256 on = at | 0x80;
-                        const uchar256 B0 = v_u8_sel_eq_u8_b(lid8 & 3, 0, on, at);
-                        const uchar256 B1 = v_u8_sel_eq_u8_b(lid8 & 3, 1, on, at);
-                        const uchar256 B2 = v_u8_sel_eq_u8_b(lid8 & 3, 2, on, at);
-                        const uchar256 B3 = v_u8_sel_eq_u8_b(lid8 & 3, 3, on, at);
-
-#pragma nounroll
-                        for (int _ri = 0; _ri < 2; ++_ri) {
-                            const int _row = (_ri == 0) ? t : tb_idx;
-                            const int _nb  = (_ri == 0) ? n_buf : nbB;
-                            const int _np  = (_ri == 0) ? n_pool : npB;
-                            const int _bo  = (_ri == 0) ? 0 : 32;
-                            const int _db  = (_ri == 0) ? 0 : PLB;
-                            BUILD_PL_ROW(_row, _nb, _np, _bo, PL, _db);
-                        }
-
-                        int64 ka0 = PL[CAND_A + 0], ka1 = PL[CAND_A + 1], ka2 = PL[CAND_A + 2], ka3 = PL[CAND_A + 3];
-                        int64 kb0 = PL[CAND_B + 0], kb1 = PL[CAND_B + 1], kb2 = PL[CAND_B + 2], kb3 = PL[CAND_B + 3];
-#pragma nounroll
-                        for (int b = 7; b >= 0; --b) {
-                            const int ab = 4 * b;
-                            const int64 xa0 = ka0 & PL[ab + 0],   xb0 = kb0 & PL[PLB + ab + 0];
-                            const int64 xa1 = ka1 & PL[ab + 1],   xb1 = kb1 & PL[PLB + ab + 1];
-                            const int64 xa2 = ka2 & PL[ab + 2],   xb2 = kb2 & PL[PLB + ab + 2];
-                            const int64 xa3 = ka3 & PL[ab + 3],   xb3 = kb3 & PL[PLB + ab + 3];
-                            const uchar256 pa0 = v_i32_popcnt_b(xa0, SW_COUNT_ONES, z_u8);
-                            const uchar256 pb0 = v_i32_popcnt_b(xb0, SW_COUNT_ONES, z_u8);
-                            const uchar256 pa1 = v_i32_popcnt_b(xa1, SW_COUNT_ONES, z_u8);
-                            const uchar256 pb1 = v_i32_popcnt_b(xb1, SW_COUNT_ONES, z_u8);
-                            const uchar256 pa2 = v_i32_popcnt_b(xa2, SW_COUNT_ONES, z_u8);
-                            const uchar256 pb2 = v_i32_popcnt_b(xb2, SW_COUNT_ONES, z_u8);
-                            const uchar256 pa3 = v_i32_popcnt_b(xa3, SW_COUNT_ONES, z_u8);
-                            const uchar256 pb3 = v_i32_popcnt_b(xb3, SW_COUNT_ONES, z_u8);
-                            int64 ha = (*(const int64*)&pa0 + *(const int64*)&pa1) + (*(const int64*)&pa2 + *(const int64*)&pa3);
-                            int64 hb = (*(const int64*)&pb0 + *(const int64*)&pb1) + (*(const int64*)&pb2 + *(const int64*)&pb3);
-                            REDUCE64_PAIR(ha, hb);
-                            const int64 inva = v_i32_sel_geq_i32_b(ha, kra, 0, -1);
-                            const int64 invb = v_i32_sel_geq_i32_b(hb, krb, 0, -1);
-                            wa0 = wa0 | (xa0 & inva); wb0 = wb0 | (xb0 & invb);
-                            wa1 = wa1 | (xa1 & inva); wb1 = wb1 | (xb1 & invb);
-                            PL[WIN_A + 2] = PL[WIN_A + 2] | (xa2 & inva);
-                            PL[WIN_B + 2] = PL[WIN_B + 2] | (xb2 & invb);
-                            PL[WIN_A + 3] = PL[WIN_A + 3] | (xa3 & inva);
-                            PL[WIN_B + 3] = PL[WIN_B + 3] | (xb3 & invb);
-                            ka0 = v_i32_sel_geq_i32_b(ha, kra, xa0, ka0 ^ xa0);
-                            kb0 = v_i32_sel_geq_i32_b(hb, krb, xb0, kb0 ^ xb0);
-                            ka1 = v_i32_sel_geq_i32_b(ha, kra, xa1, ka1 ^ xa1);
-                            kb1 = v_i32_sel_geq_i32_b(hb, krb, xb1, kb1 ^ xb1);
-                            ka2 = v_i32_sel_geq_i32_b(ha, kra, xa2, ka2 ^ xa2);
-                            kb2 = v_i32_sel_geq_i32_b(hb, krb, xb2, kb2 ^ xb2);
-                            ka3 = v_i32_sel_geq_i32_b(ha, kra, xa3, ka3 ^ xa3);
-                            kb3 = v_i32_sel_geq_i32_b(hb, krb, xb3, kb3 ^ xb3);
-                            const int bitv = (int)(1u << (8 * n + b));
-                            tba = v_i32_sel_geq_i32_b(ha, kra, tba | bitv, tba);
-                            tbb = v_i32_sel_geq_i32_b(hb, krb, tbb | bitv, tbb);
-                            kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
-                            krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
-                        }
-                        PL[CAND_A + 0] = ka0; PL[CAND_A + 1] = ka1; PL[CAND_A + 2] = ka2; PL[CAND_A + 3] = ka3;
-                        PL[CAND_B + 0] = kb0; PL[CAND_B + 1] = kb1; PL[CAND_B + 2] = kb2; PL[CAND_B + 3] = kb3;
-                    }
-                    PL[WIN_A + 0] = wa0; PL[WIN_A + 1] = wa1;
-                    PL[WIN_B + 0] = wb0; PL[WIN_B + 1] = wb1;
-
-                    int64 ata = 0, atb = 0;
-                    int64 ca0, ca1, cb0, cb1, ca, cb;
-                    {
-                        const uchar256 pa0 = v_i32_popcnt_b(PL[CAND_A + 0], SW_COUNT_ONES, z_u8);
-                        const uchar256 pa1 = v_i32_popcnt_b(PL[CAND_A + 1], SW_COUNT_ONES, z_u8);
-                        const uchar256 pb0 = v_i32_popcnt_b(PL[CAND_B + 0], SW_COUNT_ONES, z_u8);
-                        const uchar256 pb1 = v_i32_popcnt_b(PL[CAND_B + 1], SW_COUNT_ONES, z_u8);
-                        int64 ha = *(const int64*)&pa0 + *(const int64*)&pa1;
-                        int64 hb = *(const int64*)&pb0 + *(const int64*)&pb1;
-                        REDUCE64_PAIR(ha, hb);
-                        const int64 ga = v_i32_sel_geq_i32_b(ha, kra, -1, 0);
-                        const int64 gb = v_i32_sel_geq_i32_b(hb, krb, -1, 0);
-                        ata = v_i32_sel_geq_i32_b(ha, kra, 0, 4096);
-                        atb = v_i32_sel_geq_i32_b(hb, krb, 0, 4096);
-                        ca0 = v_i32_sel_eq_i32_b(ga, -1, PL[CAND_A + 0], PL[CAND_A + 2]);
-                        ca1 = v_i32_sel_eq_i32_b(ga, -1, PL[CAND_A + 1], PL[CAND_A + 3]);
-                        cb0 = v_i32_sel_eq_i32_b(gb, -1, PL[CAND_B + 0], PL[CAND_B + 2]);
-                        cb1 = v_i32_sel_eq_i32_b(gb, -1, PL[CAND_B + 1], PL[CAND_B + 3]);
-                        kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
-                        krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
-                    }
-                    {
-                        const uchar256 pa = v_i32_popcnt_b(ca0, SW_COUNT_ONES, z_u8);
-                        const uchar256 pb = v_i32_popcnt_b(cb0, SW_COUNT_ONES, z_u8);
-                        int64 ha = *(const int64*)&pa, hb = *(const int64*)&pb;
-                        REDUCE64_PAIR(ha, hb);
-                        ata = v_i32_sel_geq_i32_b(ha, kra, ata, ata | 2048);
-                        atb = v_i32_sel_geq_i32_b(hb, krb, atb, atb | 2048);
-                        ca  = v_i32_sel_geq_i32_b(ha, kra, ca0, ca1);
-                        cb  = v_i32_sel_geq_i32_b(hb, krb, cb0, cb1);
-                        kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
-                        krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
-                    }
-#pragma nounroll
-                    for (int b = 10; b >= 0; --b) {
-                        const int64 zm = (b >= 6) ? (int64)TB_MASK5[b - 6]
-                                                  : v_i32_sel_eq_i32_b(lane & (1 << b), 0, -1, 0);
-                        const int64 xa = ca & zm, xb = cb & zm;
-                        const uchar256 pa = v_i32_popcnt_b(xa, SW_COUNT_ONES, z_u8);
-                        const uchar256 pb = v_i32_popcnt_b(xb, SW_COUNT_ONES, z_u8);
-                        int64 ha = *(const int64*)&pa, hb = *(const int64*)&pb;
-                        REDUCE64_PAIR(ha, hb);
-                        const int bit = 1 << b;
-                        ata = v_i32_sel_geq_i32_b(ha, kra, ata, ata | bit);
-                        atb = v_i32_sel_geq_i32_b(hb, krb, atb, atb | bit);
-                        ca  = v_i32_sel_geq_i32_b(ha, kra, xa, ca ^ xa);
-                        cb  = v_i32_sel_geq_i32_b(hb, krb, xb, cb ^ xb);
-                        kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
-                        krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
-                    }
-
-#pragma nounroll
-                    for (int ri = 0; ri < 2; ++ri) {
-                        const int r_row = (ri == 0) ? t : tb_idx;
-                        const int wb_off = (ri == 0) ? WIN_A : WIN_B;
-                        const int cb_off = (ri == 0) ? CAND_A : CAND_B;
-                        const int64 atv = (ri == 0) ? ata : atb;
-#pragma nounroll
-                        for (int g = 0; g < 4; ++g) {
-                            TRANSPOSE_STORE_MBM(PL[wb_off + g] | (PL[cb_off + g] & UPTO(atv, g)), g, r_row);
-                        }
-                    }
-                    v_i32_st_tnsr((int5){0, t,      0, 0, 0}, meta, pack_meta_vec(lane, tba, K, 0, tot_pass, m_cnt + 1, 1));
-                    v_i32_st_tnsr((int5){0, tb_idx, 0, 0, 0}, meta, pack_meta_vec(lane, tbb, K, 0, tpB,      mcB + 1,   1));
-                    pair_step = 0;
-                    blk += 48;
-                    continue;
-                }
-            }
-
-            // SINGLE-ROW FALLBACK MERGE PATH
-            if (pc > 0) {
-                if (k_base + 4095 <= p) {
-#pragma nounroll
-                    for (int v = 0; v < 64; ++v) {
-                        U_UK[v] = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, tile_uk);
-                    }
-                } else {
-                    const int64 z = 0;
-#pragma nounroll
-                    for (int v = 0; v < 64; ++v) {
-                        U_UK[v] = (k_base + 64 * v > p) ? z : v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, tile_uk);
-                    }
-                }
-            } else {
-                const int64 z = 0;
-#pragma nounroll
-                for (int v = 0; v < 64; ++v) U_UK[v] = z;
-            }
-            if (n_buf > 0) {
-                const int buf_start = K - n_buf;
-#pragma nounroll
-                for (int v = 0; v < 32; ++v) {
-                    if (64 * (v + 1) <= buf_start) U_UK[64 + v] = 0;
-                    else {
-                        const int64 bv = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, buf_uk);
-                        U_UK[64 + v] = (64 * v >= buf_start) ? bv : v_i32_sel_geq_i32_b(lane + 64 * v, buf_start, bv, 0);
-                    }
-                }
-            }
-            if (n_pool > 0) {
-#pragma nounroll
-                for (int v = 0; v < 32; ++v) {
-                    if (64 * v >= n_pool) U_UK[96 + v] = 0;
-                    else {
-                        const int64 pv = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, pool_uk);
-                        U_UK[96 + v] = (64 * (v + 1) <= n_pool) ? pv : v_i32_sel_less_i32_b(lane + 64 * v, n_pool, pv, 0);
-                    }
-                }
-            }
-
-            int64 out_tb = 0;
-            int out_np = K;
-            if (n_total <= K) {
-                out_np = n_total;
-#pragma nounroll
-                for (int g = 0; g < 4; ++g) {
-                    if ((g == 2 && n_buf == 0) || (g == 3 && n_pool == 0)) {
-                        PL[g] = 0;
                         continue;
                     }
-                    int64 x = 0;
-#pragma nounroll
-                    for (int j = 0; j < 32; ++j) {
-                        x |= v_i32_sel_eq_i32_b(U_UK[32 * g + j], 0, 0, (int)(1u << j));
+                    const int64 uvec = v_i32_ld_tnsr_b((int5){base, t, 0, 0, 0}, tile_uk);
+                    const int64 rank = (lane - nbuf_l) & 63;
+                    const int64 src  = (c_pc == 64) ? rank : selected_lane_compact(rank, wlo, whi, nlo);
+                    const int64 ru   = (c_pc == 64 && nbuf_l == 0) ? uvec : gather_masked(uvec, src, wlo, whi);
+                    const int64 rp   = src + (k_base + base);
+                    v_uk  = v_i32_sel_geq_i32_b(lane, nbuf_l, ru, v_uk);
+                    v_pos = v_i32_sel_geq_i32_b(lane, nbuf_l, rp, v_pos);
+                    nbuf_l += c_pc;
+                    if (nbuf_l >= 64) {
+                        const int5 oc = {out_r, t, 0, 0, 0};
+                        v_i32_st_tnsr(oc, buf_uk, v_uk);
+                        v_i32_st_tnsr(oc, buf_pos, v_pos);
+                        out_r += 64;
+                        nbuf_l -= 64;
+                        v_uk = ru;
+                        v_pos = rp;
                     }
-                    PL[g] = x;
                 }
-            } else {
-                int64 kr = K, tb = 0;
-                int64 w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-                PL[CAND + 0] = -1; PL[CAND + 1] = -1;
-                PL[CAND + 2] = (n_buf > 0) ? -1 : 0;
-                PL[CAND + 3] = (n_pool > 0) ? -1 : 0;
+            }
+            if (nbuf_l > 0) {
+                const int5 oc = {out_r, t, 0, 0, 0};
+                v_i32_st_tnsr(oc, buf_uk,  v_i32_sel_less_i32_b(lane, nbuf_l, v_uk, old_hi_uk));
+                v_i32_st_tnsr(oc, buf_pos, v_i32_sel_less_i32_b(lane, nbuf_l, v_pos, old_hi_pos));
+            }
+            v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, (int)tau, n_pool, n_buf + pc, tot_pass, m_cnt, 0));
+            continue;
+        }
+
+        if (!xor_ready) {
+            P8 = xor_pat(l16, 8); P4 = xor_pat(l16, 4); P2 = xor_pat(l16, 2); P1 = xor_pat(l16, 1);
+            TB_MASK5[0] = 0x55555555; TB_MASK5[1] = 0x33333333;
+            TB_MASK5[2] = 0x0F0F0F0F; TB_MASK5[3] = 0x00FF00FF; TB_MASK5[4] = 0x0000FFFF;
+            xor_ready = 1;
+        }
+
+        const int n_total = pc + n_buf + n_pool;
+
+        // 2-ROW LOCKSTEP INTERLEAVED MERGE PATH: hides 4-cycle VPU reduction latency across (t, t+1)!
+        if (t + 1 < t_end && pc > 0 && n_total > K && (k_base + 2048 <= p) && (n_pool == 0 || n_pool == K)) {
+            const int tb_idx = t + 1;
+            int pcB = 0;
+            for (int s = 0; s < S; ++s) {
+                pcB += s_i32_ld_g(gen_addr((int5){0, s, tb_idx, 0, 0}, pass_cnt));
+            }
+            int npB = 0, nbB = 0, tpB = 0, mcB = 0;
+            if (!is_first) {
+                int5 mc = {1, tb_idx, 0, 0, 0};
+                npB = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 2;
+                nbB = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 3;
+                tpB = s_i32_ld_g(gen_addr(mc, meta)); mc[0] = 4;
+                mcB = s_i32_ld_g(gen_addr(mc, meta));
+            }
+            const int ntB = pcB + nbB + npB;
+            const int can_pair = (pcB > 0) && (ntB > K) && (npB == 0 || npB == K) &&
+                                 (is_first || is_last || npB != K || nbB + pcB > K);
+            if (can_pair) {
+                tpB += pcB;
+                // Load masked buf_uk into U_UK[0..31] (row A) and U_UK[32..63] (row B) if present
+                if (n_buf > 0) {
+                    const int bsA = K - n_buf;
+#pragma nounroll
+                    for (int v = 0; v < 32; ++v) {
+                        if (64 * (v + 1) <= bsA) U_UK[v] = 0;
+                        else {
+                            const int64 bv = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, buf_uk);
+                            U_UK[v] = (64 * v >= bsA) ? bv : v_i32_sel_geq_i32_b(lane + 64 * v, bsA, bv, 0);
+                        }
+                    }
+                }
+                if (nbB > 0) {
+                    const int bsB = K - nbB;
+#pragma nounroll
+                    for (int v = 0; v < 32; ++v) {
+                        if (64 * (v + 1) <= bsB) U_UK[32 + v] = 0;
+                        else {
+                            const int64 bv = v_i32_ld_tnsr_b((int5){64 * v, tb_idx, 0, 0, 0}, buf_uk);
+                            U_UK[32 + v] = (64 * v >= bsB) ? bv : v_i32_sel_geq_i32_b(lane + 64 * v, bsB, bv, 0);
+                        }
+                    }
+                }
+
+                int64 kra = K, krb = K, tba = 0, tbb = 0;
+                const int64 z0 = 0;
+                int64 wa0 = 0, wa1 = 0, wb0 = 0, wb1 = 0;
+                PL[WIN_A + 2] = z0; PL[WIN_A + 3] = z0;
+                PL[WIN_B + 2] = z0; PL[WIN_B + 3] = z0;
+                PL[CAND_A + 0] = -1; PL[CAND_A + 1] = -1;
+                PL[CAND_A + 2] = (n_buf > 0) ? -1 : 0; PL[CAND_A + 3] = (n_pool > 0) ? -1 : 0;
+                PL[CAND_B + 0] = -1; PL[CAND_B + 1] = -1;
+                PL[CAND_B + 2] = (nbB > 0) ? -1 : 0; PL[CAND_B + 3] = (npB > 0) ? -1 : 0;
 
 #pragma nounroll
                 for (int n = 3; n >= 0; --n) {
@@ -1202,88 +843,298 @@ void main(tensor tile_uk, tensor pass_bm, tensor pass_cnt, tensor pool_uk, tenso
                     const uchar256 B1 = v_u8_sel_eq_u8_b(lid8 & 3, 1, on, at);
                     const uchar256 B2 = v_u8_sel_eq_u8_b(lid8 & 3, 2, on, at);
                     const uchar256 B3 = v_u8_sel_eq_u8_b(lid8 & 3, 3, on, at);
+
 #pragma nounroll
-                    for (int g = 0; g < 4; ++g) {
-                        if ((g == 2 && n_buf == 0) || (g == 3 && n_pool == 0)) {
-                            const int64 z = 0;
-#pragma nounroll
-                            for (int k = 0; k < 32; k += 4) PL[k + g] = z;
-                            continue;
-                        }
-#pragma nounroll
-                        for (int r = 0; r < 8; ++r) {
-                            const int base = 32 * g + r;
-                            const int64 s0 = U_UK[base];      const int64 s1 = U_UK[base + 8];
-                            const int64 s2 = U_UK[base + 16]; const int64 s3 = U_UK[base + 24];
-                            uchar256 w = 0;
-                            w = v_u8_shuffle_b(*(const uchar256*)&s0, B0, 0, w);
-                            w = v_u8_shuffle_b(*(const uchar256*)&s1, B1, 0, w);
-                            w = v_u8_shuffle_b(*(const uchar256*)&s2, B2, 0, w);
-                            w = v_u8_shuffle_b(*(const uchar256*)&s3, B3, 0, w);
-                            PL[40 + r] = *(const int64*)&w;
-                        }
-                        int64 vb0 = PL[40], vb1 = PL[41], vb2 = PL[42], vb3 = PL[43];
-                        int64 vb4 = PL[44], vb5 = PL[45], vb6 = PL[46], vb7 = PL[47];
-                        BITPLANES_SWAPB_STORE(PL, 0, g);
+                    for (int _ri = 0; _ri < 2; ++_ri) {
+                        const int _row = (_ri == 0) ? t : tb_idx;
+                        const int _nb  = (_ri == 0) ? n_buf : nbB;
+                        const int _np  = (_ri == 0) ? n_pool : npB;
+                        const int _bo  = (_ri == 0) ? 0 : 32;
+                        const int _db  = (_ri == 0) ? 0 : PLB;
+                        BUILD_PL_ROW(_row, _nb, _np, _bo, PL, _db);
                     }
-                    int64 k0 = PL[CAND + 0], k1 = PL[CAND + 1], k2 = PL[CAND + 2], k3 = PL[CAND + 3];
+
+                    int64 ka0 = PL[CAND_A + 0], ka1 = PL[CAND_A + 1], ka2 = PL[CAND_A + 2], ka3 = PL[CAND_A + 3];
+                    int64 kb0 = PL[CAND_B + 0], kb1 = PL[CAND_B + 1], kb2 = PL[CAND_B + 2], kb3 = PL[CAND_B + 3];
 #pragma nounroll
                     for (int b = 7; b >= 0; --b) {
-                        const int at_b = 4 * b;
-                        const int64 x0 = k0 & PL[at_b + 0];
-                        const int64 x1 = k1 & PL[at_b + 1];
-                        const int64 x2 = k2 & PL[at_b + 2];
-                        const int64 x3 = k3 & PL[at_b + 3];
-                        const int64 h = TALLY4(x0, x1, x2, x3);
-                        const int64 inv = v_i32_sel_geq_i32_b(h, kr, 0, -1);
-                        w0 |= x0 & inv; w1 |= x1 & inv; w2 |= x2 & inv; w3 |= x3 & inv;
-                        k0 = v_i32_sel_geq_i32_b(h, kr, x0, k0 ^ x0);
-                        k1 = v_i32_sel_geq_i32_b(h, kr, x1, k1 ^ x1);
-                        k2 = v_i32_sel_geq_i32_b(h, kr, x2, k2 ^ x2);
-                        k3 = v_i32_sel_geq_i32_b(h, kr, x3, k3 ^ x3);
-                        tb = v_i32_sel_geq_i32_b(h, kr, tb | (int)(1u << (8 * n + b)), tb);
-                        kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+                        const int ab = 4 * b;
+                        const int64 xa0 = ka0 & PL[ab + 0],   xb0 = kb0 & PL[PLB + ab + 0];
+                        const int64 xa1 = ka1 & PL[ab + 1],   xb1 = kb1 & PL[PLB + ab + 1];
+                        const int64 xa2 = ka2 & PL[ab + 2],   xb2 = kb2 & PL[PLB + ab + 2];
+                        const int64 xa3 = ka3 & PL[ab + 3],   xb3 = kb3 & PL[PLB + ab + 3];
+                        const uchar256 pa0 = v_i32_popcnt_b(xa0, SW_COUNT_ONES, z_u8);
+                        const uchar256 pb0 = v_i32_popcnt_b(xb0, SW_COUNT_ONES, z_u8);
+                        const uchar256 pa1 = v_i32_popcnt_b(xa1, SW_COUNT_ONES, z_u8);
+                        const uchar256 pb1 = v_i32_popcnt_b(xb1, SW_COUNT_ONES, z_u8);
+                        const uchar256 pa2 = v_i32_popcnt_b(xa2, SW_COUNT_ONES, z_u8);
+                        const uchar256 pb2 = v_i32_popcnt_b(xb2, SW_COUNT_ONES, z_u8);
+                        const uchar256 pa3 = v_i32_popcnt_b(xa3, SW_COUNT_ONES, z_u8);
+                        const uchar256 pb3 = v_i32_popcnt_b(xb3, SW_COUNT_ONES, z_u8);
+                        int64 ha = (*(const int64*)&pa0 + *(const int64*)&pa1) + (*(const int64*)&pa2 + *(const int64*)&pa3);
+                        int64 hb = (*(const int64*)&pb0 + *(const int64*)&pb1) + (*(const int64*)&pb2 + *(const int64*)&pb3);
+                        REDUCE64_PAIR(ha, hb);
+                        const int64 inva = v_i32_sel_geq_i32_b(ha, kra, 0, -1);
+                        const int64 invb = v_i32_sel_geq_i32_b(hb, krb, 0, -1);
+                        wa0 = wa0 | (xa0 & inva); wb0 = wb0 | (xb0 & invb);
+                        wa1 = wa1 | (xa1 & inva); wb1 = wb1 | (xb1 & invb);
+                        PL[WIN_A + 2] = PL[WIN_A + 2] | (xa2 & inva);
+                        PL[WIN_B + 2] = PL[WIN_B + 2] | (xb2 & invb);
+                        PL[WIN_A + 3] = PL[WIN_A + 3] | (xa3 & inva);
+                        PL[WIN_B + 3] = PL[WIN_B + 3] | (xb3 & invb);
+                        ka0 = v_i32_sel_geq_i32_b(ha, kra, xa0, ka0 ^ xa0);
+                        kb0 = v_i32_sel_geq_i32_b(hb, krb, xb0, kb0 ^ xb0);
+                        ka1 = v_i32_sel_geq_i32_b(ha, kra, xa1, ka1 ^ xa1);
+                        kb1 = v_i32_sel_geq_i32_b(hb, krb, xb1, kb1 ^ xb1);
+                        ka2 = v_i32_sel_geq_i32_b(ha, kra, xa2, ka2 ^ xa2);
+                        kb2 = v_i32_sel_geq_i32_b(hb, krb, xb2, kb2 ^ xb2);
+                        ka3 = v_i32_sel_geq_i32_b(ha, kra, xa3, ka3 ^ xa3);
+                        kb3 = v_i32_sel_geq_i32_b(hb, krb, xb3, kb3 ^ xb3);
+                        const int bitv = (int)(1u << (8 * n + b));
+                        tba = v_i32_sel_geq_i32_b(ha, kra, tba | bitv, tba);
+                        tbb = v_i32_sel_geq_i32_b(hb, krb, tbb | bitv, tbb);
+                        kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
+                        krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
                     }
-                    PL[CAND + 0] = k0; PL[CAND + 1] = k1; PL[CAND + 2] = k2; PL[CAND + 3] = k3;
+                    PL[CAND_A + 0] = ka0; PL[CAND_A + 1] = ka1; PL[CAND_A + 2] = ka2; PL[CAND_A + 3] = ka3;
+                    PL[CAND_B + 0] = kb0; PL[CAND_B + 1] = kb1; PL[CAND_B + 2] = kb2; PL[CAND_B + 3] = kb3;
+                }
+                PL[WIN_A + 0] = wa0; PL[WIN_A + 1] = wa1;
+                PL[WIN_B + 0] = wb0; PL[WIN_B + 1] = wb1;
+
+                // 2-row lockstep hierarchical 4->2->1 tie-break!
+                int64 ata = 0, atb = 0;
+                int64 ca0, ca1, cb0, cb1, ca, cb;
+                {
+                    const uchar256 pa0 = v_i32_popcnt_b(PL[CAND_A + 0], SW_COUNT_ONES, z_u8);
+                    const uchar256 pa1 = v_i32_popcnt_b(PL[CAND_A + 1], SW_COUNT_ONES, z_u8);
+                    const uchar256 pb0 = v_i32_popcnt_b(PL[CAND_B + 0], SW_COUNT_ONES, z_u8);
+                    const uchar256 pb1 = v_i32_popcnt_b(PL[CAND_B + 1], SW_COUNT_ONES, z_u8);
+                    int64 ha = *(const int64*)&pa0 + *(const int64*)&pa1;
+                    int64 hb = *(const int64*)&pb0 + *(const int64*)&pb1;
+                    REDUCE64_PAIR(ha, hb);
+                    const int64 ga = v_i32_sel_geq_i32_b(ha, kra, -1, 0);
+                    const int64 gb = v_i32_sel_geq_i32_b(hb, krb, -1, 0);
+                    ata = v_i32_sel_geq_i32_b(ha, kra, 0, 4096);
+                    atb = v_i32_sel_geq_i32_b(hb, krb, 0, 4096);
+                    ca0 = v_i32_sel_eq_i32_b(ga, -1, PL[CAND_A + 0], PL[CAND_A + 2]);
+                    ca1 = v_i32_sel_eq_i32_b(ga, -1, PL[CAND_A + 1], PL[CAND_A + 3]);
+                    cb0 = v_i32_sel_eq_i32_b(gb, -1, PL[CAND_B + 0], PL[CAND_B + 2]);
+                    cb1 = v_i32_sel_eq_i32_b(gb, -1, PL[CAND_B + 1], PL[CAND_B + 3]);
+                    kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
+                    krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
+                }
+                {
+                    const uchar256 pa = v_i32_popcnt_b(ca0, SW_COUNT_ONES, z_u8);
+                    const uchar256 pb = v_i32_popcnt_b(cb0, SW_COUNT_ONES, z_u8);
+                    int64 ha = *(const int64*)&pa, hb = *(const int64*)&pb;
+                    REDUCE64_PAIR(ha, hb);
+                    ata = v_i32_sel_geq_i32_b(ha, kra, ata, ata | 2048);
+                    atb = v_i32_sel_geq_i32_b(hb, krb, atb, atb | 2048);
+                    ca  = v_i32_sel_geq_i32_b(ha, kra, ca0, ca1);
+                    cb  = v_i32_sel_geq_i32_b(hb, krb, cb0, cb1);
+                    kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
+                    krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
+                }
+#pragma nounroll
+                for (int b = 4; b >= 0; --b) {
+                    const int zm = TB_MASK5[b];
+                    const int64 xa = ca & zm, xb = cb & zm;
+                    const uchar256 pa = v_i32_popcnt_b(xa, SW_COUNT_ONES, z_u8);
+                    const uchar256 pb = v_i32_popcnt_b(xb, SW_COUNT_ONES, z_u8);
+                    int64 ha = *(const int64*)&pa, hb = *(const int64*)&pb;
+                    REDUCE64_PAIR(ha, hb);
+                    const int bit = 1 << (b + 6);
+                    ata = v_i32_sel_geq_i32_b(ha, kra, ata, ata | bit);
+                    atb = v_i32_sel_geq_i32_b(hb, krb, atb, atb | bit);
+                    ca  = v_i32_sel_geq_i32_b(ha, kra, xa, ca ^ xa);
+                    cb  = v_i32_sel_geq_i32_b(hb, krb, xb, cb ^ xb);
+                    kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
+                    krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
+                }
+#pragma nounroll
+                for (int b = 5; b >= 0; --b) {
+                    const int64 z = v_i32_sel_eq_i32_b(lane & (1 << b), 0, -1, 0);
+                    const int64 xa = ca & z, xb = cb & z;
+                    const uchar256 pa = v_i32_popcnt_b(xa, SW_COUNT_ONES, z_u8);
+                    const uchar256 pb = v_i32_popcnt_b(xb, SW_COUNT_ONES, z_u8);
+                    int64 ha = *(const int64*)&pa, hb = *(const int64*)&pb;
+                    REDUCE64_PAIR(ha, hb);
+                    ata = v_i32_sel_geq_i32_b(ha, kra, ata, ata | (1 << b));
+                    atb = v_i32_sel_geq_i32_b(hb, krb, atb, atb | (1 << b));
+                    ca  = v_i32_sel_geq_i32_b(ha, kra, xa, ca ^ xa);
+                    cb  = v_i32_sel_geq_i32_b(hb, krb, xb, cb ^ xb);
+                    kra = v_i32_sel_geq_i32_b(ha, kra, kra, kra - ha);
+                    krb = v_i32_sel_geq_i32_b(hb, krb, krb, krb - hb);
                 }
 
-                int64 at = 0, c0, c1, c_one;
-                {
-                    const int64 h = TALLY2(PL[CAND + 0], PL[CAND + 1]);
-                    const int64 go_lo = v_i32_sel_geq_i32_b(h, kr, -1, 0);
-                    at = v_i32_sel_geq_i32_b(h, kr, 0, 4096);
-                    c0 = v_i32_sel_eq_i32_b(go_lo, -1, PL[CAND + 0], PL[CAND + 2]);
-                    c1 = v_i32_sel_eq_i32_b(go_lo, -1, PL[CAND + 1], PL[CAND + 3]);
-                    kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
-                }
-                {
-                    const int64 h = TALLY1(c0);
-                    at = v_i32_sel_geq_i32_b(h, kr, at, at | 2048);
-                    c_one = v_i32_sel_geq_i32_b(h, kr, c0, c1);
-                    kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
-                }
+                // Emit merge_bm[0..3] for both rows A and B (compact loop saves ~2 KiB .text)!
 #pragma nounroll
-                for (int b = 10; b >= 0; --b) {
-                    const int64 zm = (b >= 6) ? (int64)TB_MASK5[b - 6]
-                                              : v_i32_sel_eq_i32_b(lane & (1 << b), 0, -1, 0);
-                    const int64 x = c_one & zm;
-                    const int64 h = TALLY1(x);
-                    at = v_i32_sel_geq_i32_b(h, kr, at, at | (1 << b));
-                    c_one = v_i32_sel_geq_i32_b(h, kr, x, c_one ^ x);
-                    kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+                for (int ri = 0; ri < 2; ++ri) {
+                    const int r_row = (ri == 0) ? t : tb_idx;
+                    const int wb_off = (ri == 0) ? WIN_A : WIN_B;
+                    const int cb_off = (ri == 0) ? CAND_A : CAND_B;
+                    const int64 atv = (ri == 0) ? ata : atb;
+#pragma nounroll
+                    for (int g = 0; g < 4; ++g) {
+                        TRANSPOSE_STORE_MBM(PL[wb_off + g] | (PL[cb_off + g] & UPTO(atv, g)), g, r_row);
+                    }
                 }
-                out_tb = tb;
-                PL[0] = w0 | (PL[CAND + 0] & UPTO(at, 0));
-                PL[1] = w1 | (PL[CAND + 1] & UPTO(at, 1));
-                PL[2] = w2 | (PL[CAND + 2] & UPTO(at, 2));
-                PL[3] = w3 | (PL[CAND + 3] & UPTO(at, 3));
+                v_i32_st_tnsr((int5){0, t,      0, 0, 0}, meta, pack_meta_vec(lane, tba, K, 0, tot_pass, m_cnt + 1, 1));
+                v_i32_st_tnsr((int5){0, tb_idx, 0, 0, 0}, meta, pack_meta_vec(lane, tbb, K, 0, tpB,      mcB + 1,   1));
+                ++t; // consumed both t and t+1!
+                continue;
             }
+        }
+
+        // SINGLE-ROW FALLBACK MERGE PATH (partial causal / odd trailing row / n_total <= K / partial n_pool)
+        if (pc > 0) {
+            if (k_base + 4095 <= p) {
+#pragma nounroll
+                for (int v = 0; v < 64; ++v) {
+                    U_UK[v] = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, tile_uk);
+                }
+            } else {
+                const int64 z = 0;
+#pragma nounroll
+                for (int v = 0; v < 64; ++v) {
+                    U_UK[v] = (k_base + 64 * v > p) ? z : v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, tile_uk);
+                }
+            }
+        } else {
+            const int64 z = 0;
+#pragma nounroll
+            for (int v = 0; v < 64; ++v) U_UK[v] = z;
+        }
+        if (n_buf > 0) {
+            const int buf_start = K - n_buf;
+#pragma nounroll
+            for (int v = 0; v < 32; ++v) {
+                if (64 * (v + 1) <= buf_start) U_UK[64 + v] = 0;
+                else {
+                    const int64 bv = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, buf_uk);
+                    U_UK[64 + v] = (64 * v >= buf_start) ? bv : v_i32_sel_geq_i32_b(lane + 64 * v, buf_start, bv, 0);
+                }
+            }
+        }
+        if (n_pool > 0) {
+#pragma nounroll
+            for (int v = 0; v < 32; ++v) {
+                if (64 * v >= n_pool) U_UK[96 + v] = 0;
+                else {
+                    const int64 pv = v_i32_ld_tnsr_b((int5){64 * v, t, 0, 0, 0}, pool_uk);
+                    U_UK[96 + v] = (64 * (v + 1) <= n_pool) ? pv : v_i32_sel_less_i32_b(lane + 64 * v, n_pool, pv, 0);
+                }
+            }
+        }
+
+        if (n_total <= K) {
 #pragma nounroll
             for (int g = 0; g < 4; ++g) {
-                TRANSPOSE_STORE_MBM(PL[g], g, t);
+                if ((g == 2 && n_buf == 0) || (g == 3 && n_pool == 0)) {
+                    const int64 z = 0;
+                    v_i32_st_tnsr((int5){0, g, t, 0, 0}, merge_bm, z);
+                    continue;
+                }
+                int64 x = 0;
+#pragma nounroll
+                for (int j = 0; j < 32; ++j) {
+                    x |= v_i32_sel_eq_i32_b(U_UK[32 * g + j], 0, 0, (int)(1u << j));
+                }
+                TRANSPOSE_STORE_MBM(x, g, t);
             }
-            v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, out_tb, out_np, 0, tot_pass, m_cnt + 1, 1));
+            v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, 0, n_total, 0, tot_pass, m_cnt + 1, 1));
+            continue;
         }
+
+        int64 kr = K, tb = 0;
+        int64 w0 = 0, w1 = 0, w2 = 0, w3 = 0;
+        PL[CAND + 0] = -1; PL[CAND + 1] = -1;
+        PL[CAND + 2] = (n_buf > 0) ? -1 : 0;
+        PL[CAND + 3] = (n_pool > 0) ? -1 : 0;
+
+#pragma nounroll
+        for (int n = 3; n >= 0; --n) {
+            const uchar256 at = (lid8 & 0x3C) + (unsigned char)n;
+            const uchar256 on = at | 0x80;
+            const uchar256 B0 = v_u8_sel_eq_u8_b(lid8 & 3, 0, on, at);
+            const uchar256 B1 = v_u8_sel_eq_u8_b(lid8 & 3, 1, on, at);
+            const uchar256 B2 = v_u8_sel_eq_u8_b(lid8 & 3, 2, on, at);
+            const uchar256 B3 = v_u8_sel_eq_u8_b(lid8 & 3, 3, on, at);
+#pragma nounroll
+            for (int g = 0; g < 4; ++g) {
+                if ((g == 2 && n_buf == 0) || (g == 3 && n_pool == 0)) {
+                    const int64 z = 0;
+#pragma nounroll
+                    for (int k = 0; k < 32; k += 4) PL[k + g] = z;
+                    continue;
+                }
+                BYTES_VLM(U_UK, 32 * g, 0, b0) BYTES_VLM(U_UK, 32 * g, 1, b1)
+                BYTES_VLM(U_UK, 32 * g, 2, b2) BYTES_VLM(U_UK, 32 * g, 3, b3)
+                BYTES_VLM(U_UK, 32 * g, 4, b4) BYTES_VLM(U_UK, 32 * g, 5, b5)
+                BYTES_VLM(U_UK, 32 * g, 6, b6) BYTES_VLM(U_UK, 32 * g, 7, b7)
+                BITPLANES_SWAPB_STORE(PL, 0, g);
+            }
+            int64 k0 = PL[CAND + 0], k1 = PL[CAND + 1], k2 = PL[CAND + 2], k3 = PL[CAND + 3];
+#pragma nounroll
+            for (int b = 7; b >= 0; --b) {
+                const int at_b = 4 * b;
+                const int64 x0 = k0 & PL[at_b + 0];
+                const int64 x1 = k1 & PL[at_b + 1];
+                const int64 x2 = k2 & PL[at_b + 2];
+                const int64 x3 = k3 & PL[at_b + 3];
+                const int64 h = TALLY4(x0, x1, x2, x3);
+                const int64 inv = v_i32_sel_geq_i32_b(h, kr, 0, -1);
+                w0 |= x0 & inv; w1 |= x1 & inv; w2 |= x2 & inv; w3 |= x3 & inv;
+                k0 = v_i32_sel_geq_i32_b(h, kr, x0, k0 ^ x0);
+                k1 = v_i32_sel_geq_i32_b(h, kr, x1, k1 ^ x1);
+                k2 = v_i32_sel_geq_i32_b(h, kr, x2, k2 ^ x2);
+                k3 = v_i32_sel_geq_i32_b(h, kr, x3, k3 ^ x3);
+                tb = v_i32_sel_geq_i32_b(h, kr, tb | (int)(1u << (8 * n + b)), tb);
+                kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+            }
+            PL[CAND + 0] = k0; PL[CAND + 1] = k1; PL[CAND + 2] = k2; PL[CAND + 3] = k3;
+        }
+
+        int64 at = 0, c0, c1, c_one;
+        {
+            const int64 h = TALLY2(PL[CAND + 0], PL[CAND + 1]);
+            const int64 go_lo = v_i32_sel_geq_i32_b(h, kr, -1, 0);
+            at = v_i32_sel_geq_i32_b(h, kr, 0, 4096);
+            c0 = v_i32_sel_eq_i32_b(go_lo, -1, PL[CAND + 0], PL[CAND + 2]);
+            c1 = v_i32_sel_eq_i32_b(go_lo, -1, PL[CAND + 1], PL[CAND + 3]);
+            kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+        }
+        {
+            const int64 h = TALLY1(c0);
+            at = v_i32_sel_geq_i32_b(h, kr, at, at | 2048);
+            c_one = v_i32_sel_geq_i32_b(h, kr, c0, c1);
+            kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+        }
+#pragma nounroll
+        for (int b = 4; b >= 0; --b) {
+            const int64 x = c_one & TB_MASK5[b];
+            const int64 h = TALLY1(x);
+            at = v_i32_sel_geq_i32_b(h, kr, at, at | (1 << (b + 6)));
+            c_one = v_i32_sel_geq_i32_b(h, kr, x, c_one ^ x);
+            kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+        }
+#pragma nounroll
+        for (int b = 5; b >= 0; --b) {
+            const int64 z = v_i32_sel_eq_i32_b(lane & (1 << b), 0, -1, 0);
+            const int64 x = c_one & z;
+            const int64 h = TALLY1(x);
+            at = v_i32_sel_geq_i32_b(h, kr, at, at | (1 << b));
+            c_one = v_i32_sel_geq_i32_b(h, kr, x, c_one ^ x);
+            kr = v_i32_sel_geq_i32_b(h, kr, kr, kr - h);
+        }
+        const int64 upto = at;
+        PL[0] = w0; PL[1] = w1; PL[2] = w2; PL[3] = w3;
+#pragma nounroll
+        for (int g = 0; g < 4; ++g) {
+            TRANSPOSE_STORE_MBM(PL[g] | (PL[CAND + g] & UPTO(upto, g)), g, t);
+        }
+        v_i32_st_tnsr((int5){0, t, 0, 0, 0}, meta, pack_meta_vec(lane, tb, K, 0, tot_pass, m_cnt + 1, 1));
     }
 }
 
