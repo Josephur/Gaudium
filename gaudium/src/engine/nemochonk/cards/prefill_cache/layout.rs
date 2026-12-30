@@ -1,3 +1,5 @@
+//! What names a prompt program, and the control memory and parts of one.
+
 use super::mask::Mask;
 use super::page_budget::DirectOffsets;
 use crate::engine::{direct_close::both, direct_prefix::release};

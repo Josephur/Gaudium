@@ -1,3 +1,5 @@
+//! Tests of the launch contracts of the expert kernels.
+
 use super::*;
 
 #[test]

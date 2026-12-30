@@ -1,3 +1,5 @@
+//! The options that choose and set a Direct engine (`--<family>-direct`, coefficients).
+//!
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
 use gaudium::engine::direct_target::{default_h6, h6_file, missing_h6_message as missing, DirectTarget, FAMILIES};

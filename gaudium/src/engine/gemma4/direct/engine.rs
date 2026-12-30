@@ -85,9 +85,9 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if !matches!(spec.family, ModelFamily::Gemma4) {
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
     }
-    // A scale table asks for FP8 where the precision is left open. So does an
-    // FP8 checkpoint.
-    let fp8 = cfg.precision.dense_fp8(cfg.fp8_act.is_some() || spec.fp8_quantized);
+    // (without a word the format of the checkpoint; a scale table names none)
+    // TODO(rusty-bends-overhaul): FP8 weights are named, or they are the checkpoint's own.
+    let fp8 = cfg.precision.dense_fp8(spec.fp8_quantized);
     spec.fp8_weights = fp8.ok_or_else(|| match cfg.precision {
         crate::engine::fp8_graph::WeightPrecision::Lbf16 => {
             "--precision lbf16 is currently only wired for Direct Muse Glimmer; Gemma 4 Direct takes bf16 or fp8"
@@ -95,7 +95,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         _ => "--precision hybrid-moe-fp8 is for mixture-of-experts models; Gemma 4 Direct takes bf16 or fp8",
     })?;
     if !spec.fp8_weights && (cfg.fp8_act.is_some() || cfg.fp8_cache.is_some()) {
-        return Err("Gemma 4 Direct reads FP8 activation scales and cached FP8 matrices with --precision fp8".into());
+        return Err("Gemma 4 Direct reads --fp8-act and --fp8-cache for FP8 weights only: add --precision fp8, or leave them out".into());
     }
     crate::core::kv_cache::check_engine_setting_taken(true, false, cfg.kv_dtype, "Gemma 4 Direct")?;
     crate::core::kv_cache::check_values(cfg.kv_fp8_values, "Gemma 4 Direct")?;

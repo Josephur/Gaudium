@@ -1,3 +1,4 @@
+// The observatory's detail panel for the part a reader picked.
 import { banks } from './geometry.js';
 import { chipActivity } from './chip.js';
 import {

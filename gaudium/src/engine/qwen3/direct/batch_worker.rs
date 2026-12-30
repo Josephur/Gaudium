@@ -89,6 +89,17 @@ pub(crate) fn start_with_grant(
     })
 }
 
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    options(cfg)?;
+    let mut cfg = cfg.clone();
+    if let (Some(d), Some(setup)) = (engine::drafting(&cfg)?, &mut cfg.spec) {
+        setup.draft_k = d.draft_k;
+    }
+    direct_batch_worker::told(PROFILE, &cfg, &engine::proposals(&cfg)?.2)
+}
+
 pub fn serve_worker() -> Reply<()> {
     direct_batch_worker::serve_worker_in(PROFILE, |o, serve| engine::serve_lanes(o.cfg, o.h6, o.parent, serve))
 }

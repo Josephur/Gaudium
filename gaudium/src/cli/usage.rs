@@ -949,7 +949,8 @@ pub(super) fn print_operator_reference() {
          \x20                       without raising): levels of minimal, low, medium, high,\n\
          \x20                       xhigh, max, or none for no effort setting. /props advertises\n\
          \x20                       them; a request's reasoning_effort goes to the nearest one\n\
-         \x20 --precision <id=p>    Weight precision of model <id>: auto (default), bf16, fp8 (a\n\
+         \x20 --precision <id=p>    Weight precision of model <id>: auto (default: the format the\n\
+         \x20                       checkpoint is stored in), bf16, fp8 (a\n\
          \x20                       BF16 checkpoint is quantised at load per output channel; give\n\
          \x20                       its activation-scale table with --fp8-act). fp8 covers every\n\
          \x20                       matrix of the layers; of Qwen4 it covers the routed experts\n\
@@ -1068,34 +1069,33 @@ pub(super) fn print_operator_reference() {
          \x20                       partly easy to guess. Against always having the better of the\n\
          \x20                       two, 14 other texts took 3% more time on average, at worst 11%\n\
          \x20                       (12B in FP8)\n\
-         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling\n\
-         \x20                       2 MTP head, DFlash2 of Muse Glimmer (default: its target's\n\
-         \x20                       format) or of a Qwen3 model, and the assistant of a Gemma 4 one\n\
-         \x20                       (default BF16). The output is unchanged. A\n\
-         \x20                       DSpine drafter takes its format from the model: the option is\n\
-         \x20                       refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
-         \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\
+         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0, the default,\n\
+         \x20                       whatever the model's weights are): DFlash2 of Muse Glimmer\n\
+         \x20                       or of a Qwen3 model, DSpine, and the assistant of a Gemma 4\n\
+         \x20                       one. The output is unchanged. DSpine in FP8 needs FP8 weights,\n\
+         \x20                       and beside those Qwen3.8-27B has it in FP8 only: name it with\n\
+         \x20                       1. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
+         \x20                       server with a drafter that does not name it itself\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
-         \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
-         \x20                       position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default, whatever the weights\n\
+         \x20                       are), fp8 (half the bytes per position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
          \x20                       supported on Direct engines yet (#447).\n\
          \x20                       Direct engines compute FP8 K/V scales analytically and\n\
          \x20                       read no K/V scale table. A Direct\n\
          \x20                       Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,\n\
-         \x20                       on one lane or several, and no table. With FP8 weights its\n\
-         \x20                       default is bf16-fp8: BF16 keys and FP8 values, which take a\n\
-         \x20                       quarter less memory and read long prompts faster than\n\
-         \x20                       bf16, which is closer to the BF16 model. With\n\
-         \x20                       --embeddings the default stays bf16, and on Qwen3.6 with\n\
-         \x20                       experts: it takes bf16-fp8 (long prompts and chats are\n\
-         \x20                       faster, the steps of short chats slower), but no fp8\n\
+         \x20                       on one lane or several, and no table. With FP8 weights it\n\
+         \x20                       also takes bf16-fp8, which needs a quarter less memory and\n\
+         \x20                       reads long prompts faster than bf16, which is closer to the\n\
+         \x20                       BF16 model. Qwen3.6 with experts takes bf16-fp8 (long\n\
+         \x20                       prompts and chats are faster, the steps of short chats\n\
+         \x20                       slower), but no fp8\n\
          \x20                       Qwen4 Direct takes bf16-fp8 on one lane or several with\n\
          \x20                       every weight format (default bf16), but no fp8\n\
          \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
-         \x20                       FP8 weights, bf16-fp8, its default there\n\
+         \x20                       FP8 weights, bf16-fp8\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, and no table\n\
          \x20 --indexer-cache <id=d>\n\
          \x20                       Sparse-attention indexer key cache of model <id> (NemoChonk Direct):\n\

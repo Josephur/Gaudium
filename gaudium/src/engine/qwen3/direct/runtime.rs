@@ -1,3 +1,5 @@
+//! The card side of a Qwen3 load: its session, its programs, prompt tiles and steps.
+//!
 //! A single target owner. No launch can cross a synchronous section
 //! boundary, and a refusal stops the run before launching more work.
 use super::{

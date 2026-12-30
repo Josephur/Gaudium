@@ -1,3 +1,5 @@
+//! The bytes of an adapter in a checkpoint: lengths, checksums and the checks on reading.
+
 use std::mem::size_of;
 
 use super::features::validate_rank;

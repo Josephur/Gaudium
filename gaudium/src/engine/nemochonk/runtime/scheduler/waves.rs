@@ -1,3 +1,5 @@
+//! Which lanes step together, and the turns between prompt tiles and steps.
+//!
 //! Physical decode commands and logical per-lane completions have different
 //! lifetimes. A score read can keep a lane busy after its wave has left.
 use super::*;

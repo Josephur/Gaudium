@@ -1,4 +1,4 @@
-//! Names the Synapse (Wave) recipes of more than one family agree on: slots of a batched step, kernels and weights.
+//! Tensor names that the step graphs of more than one family agree on: the slots of a batched step, and weights.
 
 /// Name prefix of slot `j`'s own tensors in a batched step.
 pub fn slot_pfx(j: u64) -> String {

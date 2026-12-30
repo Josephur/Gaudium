@@ -1,3 +1,5 @@
+//! The prompts of the exercises, and which language or format an example asks for.
+
 use super::{CASES, LIMIT};
 use crate::dfusion::config::{goal_label, Source};
 use crate::tokenizer::Tokenizer;

@@ -1,3 +1,5 @@
+//! The control memory of a writing program, and how its scores are laid out and picked from.
+
 use crate::engine::direct_experts::routes::Routes;
 use crate::engine::direct_f32_rows::Readout;
 use crate::engine::direct_row_list;

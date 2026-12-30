@@ -70,6 +70,10 @@
    "args": [
     "--precision",
     "fp8",
+    "--kv-cache",
+    "bf16-fp8",
+    "--draft-fp8",
+    "1",
     "--fp8-act",
     "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
     "--fp8-cache",
@@ -96,6 +100,10 @@
    "args": [
     "--precision",
     "fp8",
+    "--kv-cache",
+    "bf16-fp8",
+    "--draft-fp8",
+    "1",
     "--fp8-act",
     "{models}/Qwen3.8-27B-FP8-gaudium-pc/act_scales_lc.txt",
     "--fp8-cache",

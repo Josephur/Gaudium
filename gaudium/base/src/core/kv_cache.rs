@@ -85,18 +85,6 @@ pub fn parse_kv_dtype(s: &str) -> Option<KvDtype> {
     }
 }
 
-/// Whether Direct Qwen3 keeps FP8 values beside BF16 keys with FP8 weights where `--kv-cache` is not
-/// given.
-const FP8_VALUES_UNASKED: bool = true;
-
-/// [`FP8_VALUES_UNASKED`] of a load, `embeds`: one that serves embeddings. Such a load keeps BF16
-/// values: its vectors stay closer to those of BF16 weights, and most texts are short. `experts`: one of
-/// a model that routes experts. It keeps them too: over FP8 values its programs leave the fast one-row
-/// step of a short chat no room.
-pub const fn fp8_values_unasked(embeds: bool, experts: bool) -> bool {
-    FP8_VALUES_UNASKED && !embeds && !experts
-}
-
 /// Parses a `--kv-cache` value of a load that may keep its values in another format than its keys: the
 /// format, and whether BF16 keys go with FP8 values (`bf16-fp8`) or with BF16 ones (`bf16`).
 pub fn parse_kv_cache(s: &str) -> Option<(KvDtype, Option<bool>)> {

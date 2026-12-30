@@ -1,3 +1,5 @@
+//! Tests of the split key scan against the whole one.
+
 use super::*;
 use crate::engine::direct_abi::Pinned;
 use g2cf_exec::arena::{Arena, SCAL_BARRIER_BYTES, SRAM_BYTES};

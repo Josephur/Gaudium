@@ -1,3 +1,5 @@
+//! Tests of the vision encoder's layouts and programs.
+
 use super::*;
 use crate::engine::direct_graph::{tests::{told, Launches}, COPY_BYTES};
 use crate::fp8::f32_to_bf16_rne;

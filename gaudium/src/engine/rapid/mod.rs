@@ -1,3 +1,5 @@
+//! The Rapid runner of the NemoChonk models: a resident load that replays candidate programs.
+//!
 //! The private Rapid binary uses the engine's normal Direct worker per rank.
 mod group;
 mod rank;

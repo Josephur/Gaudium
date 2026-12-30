@@ -1,3 +1,5 @@
+//! Reads a mapped checkpoint past the page cache: finds the file behind a slice and reads it in parallel.
+
 use std::path::{Path, PathBuf};
 use gaudium_base::threads::{self, Parked};
 

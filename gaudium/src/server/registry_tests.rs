@@ -3826,7 +3826,7 @@ mod direct_binding {
         // (both when the drafter comes from `formats` and when it is also named in the base `draft` field).
         let bad_req = req_with("fp8");
         let err = register(&cfg, &reg, &bad_req, Some(&mut of()), bad_req.get("formats"), &[root.0.join("models")], &|| Ok(())).unwrap_err();
-        assert!(err.contains("DSpine in BF16") || err.contains("The engine would load"), "{err}");
+        assert!(err.contains("in BF16 only so far") || err.contains("The engine would load"), "{err}");
 
         let with_base_draft = base_line.replace(r#""draft":"""#, &format!(r#""draft":"{}""#, spine.display()));
         let bad_with_base_draft = json::parse_json(&with_base_draft.replace(
@@ -3834,7 +3834,7 @@ mod direct_binding {
             &format!(r#","formats":{{"weights":"bf16","keys":"bf16","values":"bf16","drafter":"{}","draft":"fp8"}}}}"#, spine.display()),
         )).unwrap();
         let err_base = register(&cfg, &reg, &bad_with_base_draft, Some(&mut of()), bad_with_base_draft.get("formats"), &[root.0.join("models")], &|| Ok(())).unwrap_err();
-        assert!(err_base.contains("DSpine in BF16") || err_base.contains("The engine would load"), "{err_base}");
+        assert!(err_base.contains("in BF16 only so far") || err_base.contains("The engine would load"), "{err_base}");
 
         let ok_with_base_draft = json::parse_json(&with_base_draft.replace(
             '}',
@@ -3853,7 +3853,7 @@ mod direct_binding {
         let mut trial_cfg = cfg.clone();
         let mut trial_sel = of();
         let restore_err = restore_from_with(&mut trial_cfg, &reg, Some(&mut trial_sel)).unwrap_err();
-        assert!(restore_err.contains("DSpine in BF16") || restore_err.contains("The engine would load"), "{restore_err}");
+        assert!(restore_err.contains("in BF16 only so far") || restore_err.contains("The engine would load"), "{restore_err}");
         assert_eq!(ids_of(&trial_cfg), ["first"]);
         assert!(trial_sel.owner_for("q3-spine").is_none());
 

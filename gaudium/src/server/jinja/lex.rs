@@ -1,3 +1,5 @@
+//! Splits a chat template into text and tags, and a tag into tokens.
+
 use super::{syn, Error, R};
 
 // ------------------------------------------------------------------------------------- lexer

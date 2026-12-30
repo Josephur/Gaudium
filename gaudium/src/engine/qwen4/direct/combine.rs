@@ -1,3 +1,5 @@
+//! The sum of the routed experts of a one-row step.
+//!
 //! Consume all eight down-projection rows in SRAM using the Wave reduction.
 //! The shared expert and router weights come from the parallel branches.
 use super::{

@@ -1,3 +1,5 @@
+//! Runs a parsed chat template.
+
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;

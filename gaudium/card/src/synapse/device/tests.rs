@@ -1,3 +1,5 @@
+//! Tests of the device shell against a scripted runtime: pins, streams, copies and teardown.
+
 use super::*;
 use crate::synapse::ffi::*;
 use std::cell::RefCell;

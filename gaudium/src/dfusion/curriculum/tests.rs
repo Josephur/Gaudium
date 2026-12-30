@@ -1,3 +1,5 @@
+//! Tests of the labels and of how a reply is split.
+
 use super::super::config::Source;
 use super::*;
 use crate::tokenizer::Tokenizer;

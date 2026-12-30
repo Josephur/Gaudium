@@ -1,3 +1,5 @@
+//! Tests of prefix reuse across requests.
+
 use crate::verified::pc_reads_resume_slot;
 use super::*;
 

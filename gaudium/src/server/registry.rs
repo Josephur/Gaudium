@@ -1277,7 +1277,11 @@ pub(super) fn handle_in(
         let id = field(v, "id");
         let described = || match choice {
             _ if action == "load_options" => formats::describe(served, id, v, &roots),
-            Some(choice) => context::describe(state, &formats::with(served, id, &formats::asked(served, id, choice, &roots)?)?, id),
+            Some(choice) => {
+                let choice = formats::asked(served, id, choice, &roots)?;
+                formats::refuse_unbuilt(served, id, &choice)?;
+                context::describe(state, &formats::with(served, id, &choice)?, id)
+            }
             None => context::describe(state, served, id),
         };
         return match described() {

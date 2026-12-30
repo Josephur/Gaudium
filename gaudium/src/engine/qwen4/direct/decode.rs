@@ -1,3 +1,5 @@
+//! The one-lane Qwen4 engine: its load, its requests and how it ends.
+//!
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
 #[cfg(feature = "rapid-family")]

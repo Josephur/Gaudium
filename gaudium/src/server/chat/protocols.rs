@@ -260,7 +260,7 @@ pub fn render_mistral_chat(
             Some(true) => {}
             Some(false) => {
                 // Only refuse if the model's builder does not accept "none".
-                if opts.allowed_efforts.iter().any(|l| l == "none") {
+                if opts.takes_none() {
                     opts.reasoning_effort = Some("none".into());
                 } else {
                     return Err(format!(
