@@ -116,7 +116,7 @@ pub(crate) struct Example {
 }
 
 impl Example {
-    // TODO(rusty-bends-overhaul): only vocabulary IDs may enter the persistent
+    // TODO(proof #1217): only vocabulary IDs may enter the persistent
     // suffix model, including history and hints supplied by a live verifier.
     pub(crate) fn in_vocab(&self, vocab: u32) -> bool {
         self.target < vocab
@@ -381,7 +381,7 @@ impl Model {
             }
         }
     }
-    // TODO(rusty-bends-overhaul): validate every candidate against the bound vocabulary before making a model visible.
+    // TODO(proof #1217): validate every candidate against the bound vocabulary before making a model visible.
     pub(crate) fn read(
         r: &mut Reader<'_>,
         backend: Backend,

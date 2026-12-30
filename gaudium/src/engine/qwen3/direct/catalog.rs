@@ -57,7 +57,7 @@ pub(super) struct Entry {
     pub program: Program,
 }
 
-// TODO(rusty-bends-overhaul): each softmax contract pins the same text,
+// TODO(proof #1217): each softmax contract pins the same text,
 // launch grid and accumulator extent. Only the packed QK and PV operands
 // and the active-width scalar change. The KV allocation stays fixed.
 macro_rules! attention {
@@ -75,7 +75,7 @@ macro_rules! attention {
 
 // Each instantiation defines static signatures. A runtime width cannot
 // change a grid, scalar or operand of an authenticated kernel.
-// TODO(rusty-bends-overhaul): each prompt grid covers exactly its active rows.
+// TODO(proof #1217): each prompt grid covers exactly its active rows.
 macro_rules! prompt_contracts {
     ($t:literal) => {
         &[
@@ -154,14 +154,14 @@ macro_rules! prompt_contracts {
         program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([$t,1,1,1,1],[$t.div_ceil(24),1,1,1,1]),[$t],
             Input(Bf16)=>[5120,$t],Input(Bf16)=>[5120,$t],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,$t],Output(Fp8_143)=>[5120,$t]),
     },
-    // TODO(rusty-bends-overhaul): a point of the gate is eight rows of the tile, and the points are all of its rows.
+    // TODO(proof #1217): a point of the gate is eight rows of the tile, and the points are all of its rows.
     Entry {
         guid: "gaudium_gdn_gate",
         params: &[],
         program: signature!("gdn_gate_rows_gaudi2.o",GDN_GATE_ROWS_PIN,space([$t / 8,1,1,1,1],[($t / 8u32).div_ceil(24),1,1,1,1]),[$t,8],
             Input(Bf16)=>[128,$t],Input(F32)=>[64],Input(F32)=>[64],Output(F32)=>[64,$t],Output(F32)=>[64,$t]),
     },
-    // TODO(rusty-bends-overhaul): each group of up to 256 rows reuses its own bounded scratch.
+    // TODO(proof #1217): each group of up to 256 rows reuses its own bounded scratch.
     Entry {
         guid: "gaudium_gdn_post",
         params: &[0],

@@ -373,7 +373,7 @@ impl Tiles {
     }
 
     /// Column widths and row heights in coding tree blocks (clause 6.5.1).
-    // TODO(rusty-bends-overhaul): the sizes are positive and add up to the picture.
+    // TODO(proof #1217): the sizes are positive and add up to the picture.
     pub fn sizes(&self, (w, h): (u32, u32)) -> Result<(Vec<u32>, Vec<u32>), String> {
         let even = |n: u32, of: u32| (0..n).map(|i| (i + 1) * of / n - i * of / n).collect::<Vec<_>>();
         let rest = |v: &[u32], of: u32| {
@@ -618,7 +618,7 @@ impl Sets {
     }
 
     /// The parameter sets that a slice names, if they are of a kind that is decoded here.
-    // TODO(rusty-bends-overhaul): no picture is decoded with a sequence of another profile.
+    // TODO(proof #1217): no picture is decoded with a sequence of another profile.
     pub fn of(&self, pps: usize) -> Result<(&Pps, &Sps), String> {
         let p = self.pps.get(pps).and_then(Option::as_ref).ok_or("slice names a missing PPS")?;
         let s = self.sps[p.sps].as_ref().ok_or("slice names a missing SPS")?;
@@ -667,7 +667,7 @@ impl Sets {
 /// Looks at every slice of a picture before a core or the processor decodes it: the headers must be
 /// whole and agree with the first one, the slices must come in order, and every reference that the
 /// picture uses must be there. `first` is the header as it was read, `near` the references.
-// TODO(rusty-bends-overhaul): no picture is decoded that uses a missing reference, or whose slices
+// TODO(proof #1217): no picture is decoded that uses a missing reference, or whose slices
 // contradict each other.
 fn check(sets: &Sets, first: &Slice, near: &[Vec<Named>; 2], units: &[&[u8]]) -> Result<(), String> {
     let (p, s) = sets.of(first.pps)?;

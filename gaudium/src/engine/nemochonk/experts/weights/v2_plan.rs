@@ -305,7 +305,7 @@ pub struct V2Fp8MtpWeightsPlan {
 
 impl V2Fp8MtpWeightsPlan {
     /// Plans exact HBM layout for a V2 Pass 4b FP8-143 living-row MTP MoE layer from `base` and `scan`.
-    // TODO(rusty-bends-overhaul): every slice is pairwise disjoint, 128-byte aligned, every split
+    // TODO(proof #1217): every slice is pairwise disjoint, 128-byte aligned, every split
     // U8 code half is <= i32::MAX bytes, d_exp_live <= V2_MAX_RELU2_DIM, dense prefix offsets match
     // `base` verbatim, and `total_bytes` fits within `MtpLayerWeightsPlan::moe_slice`.
     pub fn from_scan(base: &MtpMoeWeightsPlan, scan: &MoeLiveScan) -> Result<Self, String> {
@@ -418,7 +418,7 @@ impl V2Fp8MtpWeightsPlan {
 
 impl V2Fp8WeightsPlan {
     /// Plans exact HBM layout for a V2 Pass 4b FP8-143 living-row MoE block from `base` and `scan`.
-    // TODO(rusty-bends-overhaul): every slice is pairwise disjoint, 128-byte aligned, every split
+    // TODO(proof #1217): every slice is pairwise disjoint, 128-byte aligned, every split
     // U8 code half is <= i32::MAX bytes, d_exp_live <= V2_MAX_RELU2_DIM, and `total_bytes` fits
     // all dense + V2 living + exact FP32 overflow pools.
     pub fn from_scan(base: &MoeWeightsPlan, scan: &MoeLiveScan) -> Result<Self, String> {
@@ -511,7 +511,7 @@ impl V2Fp8WeightsPlan {
 
     /// Derive the alternative from a packed plan. The dense prefix ends at
     /// w1_codes. No packed pool or conversion workspace is allocated in HBM.
-    // TODO(rusty-bends-overhaul): both Kn views fit signed I32 tensor indexing and all payloads are disjoint and aligned.
+    // TODO(proof #1217): both Kn views fit signed I32 tensor indexing and all payloads are disjoint and aligned.
     pub fn expanded(&self) -> Result<Self, String> {
         if !matches!(self.matrices, V2Matrices::Packed { .. }) {
             return Err("expected packed V2 source layout".into());

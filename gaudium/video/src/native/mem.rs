@@ -59,7 +59,7 @@ impl Memory {
 }
 
 /// The smallest of the free buffers that holds `len` bytes and is not much too large.
-// TODO(rusty-bends-overhaul): a buffer has one user at a time and is never shorter than asked for.
+// TODO(proof #1217): a buffer has one user at a time and is never shorter than asked for.
 fn fitting(free: impl Iterator<Item = usize>, len: usize) -> Option<usize> {
     let most = len.saturating_mul(2).max(PAGE);
     free.enumerate().filter(|&(_, have)| (len..=most).contains(&have)).min_by_key(|&(_, have)| have).map(|(i, _)| i)
@@ -93,7 +93,7 @@ impl Span {
 /// Start alignment that every buffer the cores use has here.
 pub(super) const ALIGN: usize = 128;
 
-// TODO(rusty-bends-overhaul): a span lies inside its buffer and starts at a multiple of ALIGN.
+// TODO(proof #1217): a span lies inside its buffer and starts at a multiple of ALIGN.
 fn check_span(buf_len: usize, off: usize, len: usize) -> Result<(), String> {
     if len == 0 || !off.is_multiple_of(ALIGN) || off.checked_add(len).is_none_or(|end| end > buf_len) {
         return Err(format!("decoder memory: {len} bytes at {off} do not fit a buffer of {buf_len}"));

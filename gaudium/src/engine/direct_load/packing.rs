@@ -42,7 +42,7 @@ type WorkBuf = Buffer;
 /// `Buffer` (including `Buffer::Pinned(UploadBuffer)`) on the card-owner thread so a parked
 /// packing worker never strands a pinned upload buffer and blocks `DagSession::drop()` from
 /// freeing DMA mappings and closing the card.
-// TODO(rusty-bends-overhaul): each `idx` is held exclusively by at most one thread at a time,
+// TODO(proof #1217): each `idx` is held exclusively by at most one thread at a time,
 // and its backing `Buffer` lives in `run_with`'s `slots` until every spawned thread has exited
 // or is confirmed permanently parked (`panic_guard::is_parked`).
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -169,7 +169,7 @@ pub fn take_flag(args: &mut Vec<String>) -> std::result::Result<Option<usize>, S
 ///
 /// Never mutates the process environment; child processes inherit [`ENV`] explicitly through
 /// [`child_env`] and [`inherited_env`].
-// TODO(rusty-bends-overhaul): a stored Direct load thread override is always within 1..=256
+// TODO(proof #1217): a stored Direct load thread override is always within 1..=256
 // and never mutates the process environment after startup.
 pub fn configure(threads: usize) -> std::result::Result<(), String> {
     if !(MIN_CONFIGURED..=MAX_CONFIGURED).contains(&threads) {
@@ -246,7 +246,7 @@ fn under_way(threads: usize) -> u64 {
 /// The most host memory a load takes to send weights, however few they are and whatever they are made
 /// from: its ordinary buffers ([`heap`]; the pinned ones it has instead where it can are fewer bytes),
 /// and in each thread, the producer's included, the blocks of a file that is not in memory ([`read`]).
-// TODO(rusty-bends-overhaul): never below the buffers and blocks that are alive at one moment.
+// TODO(proof #1217): never below the buffers and blocks that are alive at one moment.
 pub(crate) fn sending(threads: usize) -> u64 {
     under_way(threads) + ((threads + 1) * (UPLOAD_CHUNK + BLOCK)) as u64
 }
@@ -254,7 +254,7 @@ pub(crate) fn sending(threads: usize) -> u64 {
 /// The host memory of a load that makes the weights `all` one behind the other and hands them to a
 /// [`Pool`] of `threads` threads, each as `[bytes it has until its last piece is on the card, bytes it
 /// takes beside them while it is made]`; with the memory it sends them through ([`sending`]).
-// TODO(rusty-bends-overhaul): never below the bytes of the weights that are alive at one moment.
+// TODO(proof #1217): never below the bytes of the weights that are alive at one moment.
 pub(crate) fn in_memory(all: impl IntoIterator<Item = [u64; 2]>, threads: usize) -> u64 {
     let [mut total, mut largest, mut second, mut making] = [0u64; 4];
     for [bytes, beside] in all {
@@ -318,7 +318,7 @@ unsafe extern "C" {
 }
 
 /// Pure thread budget helper for [`fair_threads_for_stages`] when all stages share `avail_cpus`.
-// TODO(rusty-bends-overhaul): `1 <= fair_thread_budget(avail, stages) <= 12` and
+// TODO(proof #1217): `1 <= fair_thread_budget(avail, stages) <= 12` and
 // `stages * fair_thread_budget(avail, stages) <= max(avail, stages)`.
 #[cfg(test)]
 pub(crate) fn fair_thread_budget(avail_cpus: usize, world_size: usize) -> usize {
@@ -435,7 +435,7 @@ pub(crate) fn read(src: &[u8], out: &mut [u8]) {
         read_file_parallel(&file, at + lead, blocks.get_mut(start..start + len)?, 1).ok()?.then_some((lead as usize, start, len, blocks))
     });
     match cold {
-        // TODO(rusty-bends-overhaul): lead, whole blocks and tail cover `src` once.
+        // TODO(proof #1217): lead, whole blocks and tail cover `src` once.
         Some((lead, start, len, blocks)) => {
             out[..lead].copy_from_slice(&src[..lead]);
             out[lead..lead + len].copy_from_slice(&blocks[start..start + len]);
@@ -549,7 +549,7 @@ impl Drop for PoolCloseGuard<'_, '_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): `PoolTrackerGuard` closes `queue` and waits for every started worker
+// TODO(proof #1217): `PoolTrackerGuard` closes `queue` and waits for every started worker
 // slot to finish or park before `queue` leaves scope, on both normal return and unwind.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 struct PoolTrackerGuard<'a, 'env> {
@@ -637,7 +637,7 @@ const GONE: &str = "the weight upload ended early";
 impl Link {
     /// Runs `f` with the threads that make the weights it names. What the weights are made from
     /// has to outlive the call.
-    // TODO(rusty-bends-overhaul): at most `self.threads` worker threads execute fill and compute
+    // TODO(proof #1217): at most `self.threads` worker threads execute fill and compute
     // tasks simultaneously, every queued job/task closure drops before `pool` returns, and an
     // unwind or partial worker spawn failure always closes the queue before waiting for workers.
     pub(crate) fn pool<'env, R>(&self, f: impl FnOnce(&Pool<'_, 'env>) -> Result<R>) -> Result<R> {
@@ -946,7 +946,7 @@ impl<'env> Pool<'_, 'env> {
 
     /// The weight at `dst`, made by `fill(at, out)` in pieces `out` that start at byte `at` of it.
     /// Every piece but the last is a whole number of `step` bytes.
-    // TODO(rusty-bends-overhaul): the pieces cover `dst` once, in order, each at a multiple of
+    // TODO(proof #1217): the pieces cover `dst` once, in order, each at a multiple of
     // `step`, and none is longer than a buffer or, where a step is, than one step.
     pub(crate) fn pack(
         &self,
@@ -1073,7 +1073,7 @@ fn heap(threads: usize) -> Vec<Buffer> {
 
 /// Runs `produce` on its own thread and sends every piece it names to `sink`, on this one. The
 /// pieces are made in `buffers`, all of one length.
-// TODO(rusty-bends-overhaul): every buffer is free, held by one named piece or under way, and this
+// TODO(proof #1217): every buffer is free, held by one named piece or under way, and this
 // thread waits for a name only while none is under way, so it and the producer never wait for each
 // other.
 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -1159,7 +1159,7 @@ fn run_with<R: Send>(
     // Declared AFTER `slots` so on normal return OR unwind in `sink`, `channels` drop FIRST
     // (waking any blocked producer/workers), then `tracker.wait_all()` confirms every thread has
     // exited or parked BEFORE `slots` drops.
-    // TODO(rusty-bends-overhaul): no `WorkBuf` pointer outlives `slots`, including on `sink` unwind.
+    // TODO(proof #1217): no `WorkBuf` pointer outlives `slots`, including on `sink` unwind.
     struct RunGuard {
         channels: Option<(Receiver<Piece>, Sender<WorkBuf>)>,
         tracker: Arc<crate::panic_guard::ParkTracker>,
@@ -1282,7 +1282,7 @@ fn pinned(threads: usize, free: u64) -> usize {
 
 /// The buffers of a load and how many of them are pinned: as many as [`pinned`] says, made by
 /// `pin`, or ordinary ones where there are none to be had. They only cost the load some speed.
-// TODO(rusty-bends-overhaul): a load always has buffers, all of one kind and one length.
+// TODO(proof #1217): a load always has buffers, all of one kind and one length.
 fn buffers(threads: usize, free: u64, pin: impl FnOnce(usize) -> Result<Vec<Buffer>>) -> (Vec<Buffer>, usize) {
     match pinned(threads, free) {
         0 => (heap(threads), 0),
@@ -1297,7 +1297,7 @@ fn buffers(threads: usize, free: u64, pin: impl FnOnce(usize) -> Result<Vec<Buff
 /// goes on to close it. A drain that fails is written behind the first reason, which then no longer
 /// ends the text, so a stop with a failed drain is not taken for a clean one
 /// (`direct_owner::end_of_failed_load`).
-// TODO(rusty-bends-overhaul): the error of a failed load ends with its own reason iff its uploads
+// TODO(proof #1217): the error of a failed load ends with its own reason iff its uploads
 // drained without a complaint.
 fn drained<R>(done: Result<R>, drain: impl FnOnce() -> Result<()>) -> Result<R> {
     done.map_err(|first| match drain() {
@@ -1340,7 +1340,7 @@ impl Sink for Transfers<'_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a buffer is given back after its transfer, and with the piece it
+    // TODO(proof #1217): a buffer is given back after its transfer, and with the piece it
     // was sent for: both queues are in the order of the uploads.
     fn back(&mut self, wait: bool) -> Result<Option<Buffer>> {
         let session = &mut *self.card.session;

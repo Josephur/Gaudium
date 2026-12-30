@@ -136,7 +136,7 @@ impl LiveReporter {
     }
 
     /// What this process's card counted since the last call, if anything.
-    // TODO(rusty-bends-overhaul): every counted window is handed out once.
+    // TODO(proof #1217): every counted window is handed out once.
     pub fn take_counts(&self) -> Option<CardCounts> {
         let mut st = self.shared.as_ref()?.state.lock().unwrap();
         (st.untold != CardCounts::default()).then(|| std::mem::take(&mut st.untold))

@@ -3,7 +3,7 @@
 
 use crate::engine::qwen3::prefix_cache::ImageId;
 use crate::hostmem::AnonMap;
-use crate::verified::{hc_state_due, hc_state_leaves_first, hc_state_wanted, HcEntry};
+use crate::decisions::{hc_state_due, hc_state_leaves_first, hc_state_wanted, HcEntry};
 
 use super::EngineId;
 
@@ -61,7 +61,7 @@ impl Entry {
     /// The kept positions that leave when room is needed, before any conversation does: all but the last
     /// one, which the next turn goes on from, and the one behind the turn before, which a changed last
     /// question goes on from.
-    // TODO(rusty-bends-overhaul): the last position of an entry is never among them.
+    // TODO(proof #1217): the last position of an entry is never among them.
     pub(super) fn extras(&self) -> impl Iterator<Item = &(u64, Seg)> {
         let last = self.states.last().map_or(0, |s| s.0);
         self.states

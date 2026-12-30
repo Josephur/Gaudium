@@ -139,7 +139,7 @@ fn movable(l: &Lowered, from: &[usize], j: usize) -> bool {
 
 /// Merges the launches of `l` the merged builds cover. `private` names the tensors only this
 /// graph touches; those no operation touches afterwards leave the buffer list.
-// TODO(rusty-bends-overhaul): every tensor still named holds after the merged graph what it holds
+// TODO(proof #1217): every tensor still named holds after the merged graph what it holds
 // after `l`, and every launch replaced is in exactly one merge.
 pub(crate) fn fuse(l: &mut Lowered, private: &dyn Fn(&str) -> bool) -> Result<(), String> {
     let u = Uses::of(l);

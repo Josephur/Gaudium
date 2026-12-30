@@ -14,7 +14,7 @@ pub const STEP_ROWS: u32 = 16;
 /// context any served model has. A load still has to fit its own model and card.
 pub const MAX_CONTEXT: usize = 1 << 20;
 
-// TODO(rusty-bends-overhaul): every GDP block has two disjoint convolution sides wide enough for a full writing step.
+// TODO(proof #1217): every GDP block has two disjoint convolution sides wide enough for a full writing step.
 pub fn check_ring(slots: u32, conv_bytes: u64, slot_bytes: u64) -> Result<(), String> {
     if slots != 2
         || slot_bytes == 0
@@ -34,7 +34,7 @@ fn writing_has_both_convolution_sides() {
     assert!(check_ring(2, 0, 1 << 59).is_err());
 }
 
-// TODO(rusty-bends-overhaul): extra work space fits after all existing reservations and leaves a safety margin.
+// TODO(proof #1217): extra work space fits after all existing reservations and leaves a safety margin.
 pub fn extra_scratch(free: u64, request: Option<u64>) -> Result<u64, String> {
     let safe = free.saturating_sub(256 * MIB) / MIB;
     let mib = request.unwrap_or_else(|| (safe / 8).min(128));
@@ -44,7 +44,7 @@ pub fn extra_scratch(free: u64, request: Option<u64>) -> Result<u64, String> {
     Ok(mib * MIB)
 }
 
-// TODO(rusty-bends-overhaul): a round's own sample count obeys the same 2..=20 bound as the session's.
+// TODO(proof #1217): a round's own sample count obeys the same 2..=20 bound as the session's.
 pub fn samples(raw: &str) -> Result<usize, String> {
     let digits = raw.strip_suffix('\n').unwrap_or(raw);
     digits
@@ -92,7 +92,7 @@ fn warm_up_checks_two_successive_medians() {
 /// of the round's own control arms. Every candidate is followed by a control, and a first
 /// bind of new code is slower than a rebind, hence the margin. Returns the seconds needed
 /// and the seconds left when the round does not fit.
-// TODO(rusty-bends-overhaul): a round starts its candidates only when its projection ends inside the lease.
+// TODO(proof #1217): a round starts its candidates only when its projection ends inside the lease.
 pub fn round_fits(arm_us: u128, trials: usize, left_s: u64) -> Result<(), (u64, u64)> {
     let us = arm_us
         .saturating_mul(2 * trials as u128)
@@ -149,13 +149,13 @@ pub struct Replay {
 
 impl Replay {
     /// Rows of a block that are read wide.
-    // TODO(rusty-bends-overhaul): the rows read and the tokens generated fill a block exactly, and most of it is read.
+    // TODO(proof #1217): the rows read and the tokens generated fill a block exactly, and most of it is read.
     pub fn wide(self) -> usize {
         BLOCK_ROWS - self.generate.min(MAX_GENERATE)
     }
 
     /// Positions of the context that `blocks` blocks fill.
-    // TODO(rusty-bends-overhaul): a replay of n blocks fills n whole blocks from position zero, without overflow.
+    // TODO(proof #1217): a replay of n blocks fills n whole blocks from position zero, without overflow.
     pub fn positions(self, blocks: usize) -> Option<usize> {
         blocks.checked_mul(BLOCK_ROWS)
     }
@@ -167,14 +167,14 @@ impl Replay {
 
     /// The context position whose token check `k` of `block` predicts: check zero follows the
     /// rows read wide, every later one a generated token.
-    // TODO(rusty-bends-overhaul): the checks of a block predict rising positions, the last of them the first position of the next block.
+    // TODO(proof #1217): the checks of a block predict rising positions, the last of them the first position of the next block.
     pub fn predicted(self, block: usize, k: usize) -> usize {
         block * BLOCK_ROWS + self.wide() + k
     }
 
     /// The stretches of blocks a candidate replays, in rising order: the whole context, or with
     /// windows the first blocks, the blocks around every depth of the ladder and the last blocks.
-    // TODO(rusty-bends-overhaul): the stretches are disjoint, rising, inside the replay, and need at most MAX_MARKS starts.
+    // TODO(proof #1217): the stretches are disjoint, rising, inside the replay, and need at most MAX_MARKS starts.
     pub fn windows(self, blocks: usize) -> Vec<(usize, usize)> {
         if self.window == 0 {
             return vec![(0, blocks)];
@@ -210,7 +210,7 @@ impl Replay {
 }
 
 /// The block counts at which a replay of `blocks` blocks closes a speed segment, in rising order.
-// TODO(rusty-bends-overhaul): the segments of a replay are disjoint, in order, and end at its last block.
+// TODO(proof #1217): the segments of a replay are disjoint, in order, and end at its last block.
 pub fn ladder(blocks: usize) -> Vec<usize> {
     let mut ends: Vec<_> = LADDER
         .iter()
@@ -262,7 +262,7 @@ fn the_windows_of_a_replay_lie_around_the_ladder_and_at_both_ends() {
 }
 
 /// A short digest of one row of scores, for comparing two replays row by row.
-// TODO(rusty-bends-overhaul): rows with different bits or a different order of bits fold to different digests in practice, and equal rows always fold alike.
+// TODO(proof #1217): rows with different bits or a different order of bits fold to different digests in practice, and equal rows always fold alike.
 pub fn fold(scores: &[f32]) -> u64 {
     scores.iter().fold(0x9e37_79b9_7f4a_7c15, |h, v| {
         (h ^ u64::from(v.to_bits()))
@@ -288,7 +288,7 @@ fn a_score_digest_sees_values_signs_and_order() {
 /// not run yet. Measured on one card at 65,536 positions: 38 s a candidate, projected 50 s.
 /// With windows the control also replays them once before the first candidate, the way a
 /// candidate does: half of `each` and ten seconds more.
-// TODO(rusty-bends-overhaul): a replay starts its candidates only when its projection ends inside the lease.
+// TODO(proof #1217): a replay starts its candidates only when its projection ends inside the lease.
 pub fn replay_fits(
     walk_us: u128,
     blocks: usize,
@@ -388,7 +388,7 @@ fn flag(s: &str) -> Result<bool, String> {
 
 /// Chain, merge and time. `-` in the column of the lost merge switch marks a line that may leave
 /// the other two to the engine with `-`. A line without that mark means what it always did.
-// TODO(rusty-bends-overhaul): a two-valued line parses as before, and an inherited switch is never read as a named one.
+// TODO(proof #1217): a two-valued line parses as before, and an inherited switch is never read as a named one.
 fn switches(fields: [&str; 3]) -> Result<([bool; 3], Option<Inherit>), String> {
     let [chain, merge, time] = fields;
     if merge != "-" {
@@ -410,7 +410,7 @@ fn ident(s: &str) -> bool {
 }
 
 impl Trial {
-    // TODO(rusty-bends-overhaul): the entire replay interval belongs to the real prompt and to the allocated context.
+    // TODO(proof #1217): the entire replay interval belongs to the real prompt and to the allocated context.
     pub fn check_input(&self, available: usize, context: u64) -> Result<(), String> {
         let end = self.positions().ok_or("token interval overflow")?;
         if self.replay.is_some() {
@@ -439,7 +439,7 @@ impl Trial {
         }
     }
 
-    // TODO(rusty-bends-overhaul): in-flight tiles never exceed the granted stages or the number of complete prompt tiles.
+    // TODO(proof #1217): in-flight tiles never exceed the granted stages or the number of complete prompt tiles.
     pub fn depth(&self, cards: usize) -> Result<usize, String> {
         let limit = cards.min(self.rows / self.tile);
         let depth = self.pipeline.unwrap_or(limit);
@@ -471,7 +471,7 @@ impl Trial {
     }
 
     /// A captured schedule names the graphs of one program, so nothing else may differ from it.
-    // TODO(rusty-bends-overhaul): orders bind only to the program they were captured from, its flags, tile and depth included.
+    // TODO(proof #1217): orders bind only to the program they were captured from, its flags, tile and depth included.
     pub fn follows(&self, control: &Self, same_depth: bool) -> Result<(), String> {
         let shape = |t: &Self| (t.tile, t.chain, t.merge, t.time, t.inherit);
         if self.orders.is_some() && !(same_depth && shape(self) == shape(control)) {
@@ -483,7 +483,7 @@ impl Trial {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): all variants use the same bounded, aligned prompt and write at most one planned step or tile at once.
+    // TODO(proof #1217): all variants use the same bounded, aligned prompt and write at most one planned step or tile at once.
     pub fn parse(line: &str) -> Result<Self, String> {
         let parts: Vec<_> = line.split('\t').collect();
         let [id, phase, prefix, rows, tile, chain, merge, time, scores, file, digest, extra @ ..] =
@@ -637,7 +637,7 @@ pub fn batch(s: &str) -> Result<Vec<Trial>, String> {
     Ok(trials)
 }
 
-// TODO(rusty-bends-overhaul): malformed or mixed workloads fail before a round can consume card time.
+// TODO(proof #1217): malformed or mixed workloads fail before a round can consume card time.
 pub fn trials(s: &str) -> Result<Vec<Trial>, String> {
     if s.len() > 262144 {
         return Err("Rapid plan exceeds 256 KiB".into());
@@ -694,7 +694,7 @@ pub fn describe(work: &[Work]) -> String {
 
 pub type Orders = BTreeMap<String, Vec<usize>>;
 
-// TODO(rusty-bends-overhaul): a supplied order has no repeated shape, target or index and must also pass mapping against the real edges.
+// TODO(proof #1217): a supplied order has no repeated shape, target or index and must also pass mapping against the real edges.
 pub fn orders(data: &str) -> Result<Orders, String> {
     let mut orders = Orders::new();
     for line in data.lines() {

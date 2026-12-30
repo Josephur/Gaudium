@@ -1,4 +1,4 @@
-//! The memory decisions of `gaudium_base::verified`, as `rt/src/safety/snapshot_mem.rt` makes them.
+//! The memory decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_mem.rt` makes them.
 use super::Num;
 
 #[repr(C)]

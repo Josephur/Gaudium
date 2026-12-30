@@ -51,7 +51,7 @@ pub(crate) const MAX_K: u64 = 8192;
 
 /// The fewest slices of a reduction of `k` that each fit one product: equal slices, each a
 /// multiple of 64 (`None`: no such split).
-// TODO(rusty-bends-overhaul): Some(s) => s * (k / s) == k, (k / s) % 64 == 0, k / s <= MAX_K, and
+// TODO(proof #1217): Some(s) => s * (k / s) == k, (k / s) % 64 == 0, k / s <= MAX_K, and
 // no smaller s has those properties.
 pub(crate) fn slices(k: u64) -> Option<u64> {
     if k == 0 || k % 64 != 0 {
@@ -117,7 +117,7 @@ pub(crate) struct Values {
 }
 
 impl Values {
-    // TODO(rusty-bends-overhaul): the node's tensors hold what the products of its pages read and write,
+    // TODO(proof #1217): the node's tensors hold what the products of its pages read and write,
     // and nothing else.
     fn of(n: &NodeIoView<'_>, params: &[u32]) -> Result<Self, String> {
         let bad = |what: &str| format!("{}: {what}", n.name);
@@ -138,7 +138,7 @@ impl Values {
     }
 
     /// The products over the probabilities, the values and the parts, page after page.
-    // TODO(rusty-bends-overhaul): every page's products read the rows of that page alone.
+    // TODO(proof #1217): every page's products read the rows of that page alone.
     fn products(&self, [p, v, y]: [Span; 3]) -> Result<Vec<Operation>, String> {
         let page = |s: Span, i: u64| part(s, self.pages, i);
         let of = |i: u64| self.attend.sums(self.t, page(p, i)?, page(v, i)?, self.keys, page(y, i)?);
@@ -243,7 +243,7 @@ impl Views {
     }
 
     /// Tensor `part` is the bytes of `whole` from `offset` on.
-    // TODO(rusty-bends-overhaul): a tensor another graph knows is never moved, and every view lies
+    // TODO(proof #1217): a tensor another graph knows is never moved, and every view lies
     // inside its buffer.
     fn put(&mut self, node: &str, whole: usize, part: usize, offset: u64) -> Result<(), String> {
         let ((w, at), (p, inner)) = (self.find(whole), self.find(part));
@@ -311,7 +311,7 @@ fn u32of(v: u64, what: &str) -> Result<u32, String> {
 
 /// The matrix product of a `gemm` / `batch_gemm` node and whether its weight must be stored
 /// `[K, N]` (only a persistent weight can be).
-// TODO(rusty-bends-overhaul): the product reads exactly the bytes of A, B and C the node's dims
+// TODO(proof #1217): the product reads exactly the bytes of A, B and C the node's dims
 // give, with the node's transposition, and every dim fits its MME limit.
 fn matrix(n: &NodeIoView<'_>, attrs: &[u8]) -> Result<(Matrix, bool), String> {
     let ([x, w], [y]) = (n.inputs.as_slice(), n.outputs.as_slice()) else {
@@ -518,7 +518,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
 /// decode or multi-lane step graph: the writer is redirected to persistent [`STEER_IN`] (preserving
 /// the unsteered residual for `GAUDIUM_STEER_VERIFY=1` and future step taps), and `A{app}_steer`
 /// immediately projects [`STEER_IN`] into `A{app}_out` before every downstream reader.
-// TODO(rusty-bends-overhaul): `A{app}_out` has a single whole-buffer writer with no earlier reader;
+// TODO(proof #1217): `A{app}_out` has a single whole-buffer writer with no earlier reader;
 // redirecting that writer to `steer_in` and inserting `A{app}_steer` at `w + 1` leaves every
 // downstream consumer reading the projected residual and `steer_in` holding the exact unsteered rows.
 pub(crate) fn inject_steer(l: &mut Lowered, app: usize, hid: u64, slots: u32) -> Result<(), String> {
@@ -619,7 +619,7 @@ pub(crate) fn inject_steer(l: &mut Lowered, app: usize, hid: u64, slots: u32) ->
 
 /// One-op lowered prompt steering pass: reads persistent [`STEER_IN`], [`STEER_DIR`], and
 /// [`STEER_DOSE`] (1 slot) and writes [`STEER_OUT`] (bound to `Slot::Src(steer_app + 1)`).
-// TODO(rusty-bends-overhaul): single-op graph with disjoint persistent buffers matching STEER_KERNEL.
+// TODO(proof #1217): single-op graph with disjoint persistent buffers matching STEER_KERNEL.
 pub(crate) fn prompt_steer(hid: u64, rows: u64) -> Result<Lowered, String> {
     if hid == 0 || !hid.is_multiple_of(128) || rows == 0 {
         return Err(format!("invalid prompt steering geometry: hid={hid}, rows={rows}"));
@@ -669,7 +669,7 @@ pub(crate) fn matrices(op: &Op, views: &[Span]) -> Result<Vec<Operation>, String
 /// The MME operations of a product over the device views `a`, `b`, `c` (each the whole tensor,
 /// every batch member it has; `c` holds every part of a split reduction): one per batch member, slice of
 /// the reduction and block of at most [`MAX_ROWS`] rows.
-// TODO(rusty-bends-overhaul): the operations write every byte of c exactly once and read only
+// TODO(proof #1217): the operations write every byte of c exactly once and read only
 // inside a and b.
 pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Operation>, String> {
     let (m, k, n) = (u64::from(p.m), u64::from(p.k), u64::from(p.n));

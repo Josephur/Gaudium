@@ -19,7 +19,7 @@ pub(crate) struct Tiles {
 }
 
 impl Tiles {
-    // TODO(rusty-bends-overhaul): each query slice has the matching range and output rows and fits its rotating score and weight slots.
+    // TODO(proof #1217): each query slice has the matching range and output rows and fits its rotating score and weight slots.
     pub(crate) fn attend(
         &mut self,
         b: &Bind<'_, '_>,

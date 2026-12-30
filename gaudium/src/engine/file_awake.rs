@@ -66,7 +66,7 @@ impl FileAwake {
 
 impl Drop for FileAwake {
     fn drop(&mut self) {
-        // TODO(rusty-bends-overhaul): the thread and its files end with the table.
+        // TODO(proof #1217): the thread and its files end with the table.
         if let Some(Some((shared, thread))) = self.thread.take() {
             shared.stop.store(true, Ordering::Relaxed);
             thread.thread().unpark();
@@ -123,7 +123,7 @@ fn run(files: &[(File, u64)], shared: &Shared) {
 
 /// The `n`-th page to read, scattered over the files so that the drive's own cache does not
 /// answer for it.
-// TODO(rusty-bends-overhaul): the page is aligned and lies wholly inside its file.
+// TODO(proof #1217): the page is aligned and lies wholly inside its file.
 fn place(files: &[(File, u64)], n: u64) -> (&File, u64) {
     let r = super::qwen4_ple::splitmix64(n);
     let (file, pages) = &files[(r % files.len() as u64) as usize];

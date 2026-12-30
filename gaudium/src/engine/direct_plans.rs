@@ -17,7 +17,7 @@ impl<T: Clone> Plans<T> {
 
     /// The plan made of `key` before, or the one `make` gives now. A refusal is not remembered:
     /// what it read may be there the next time. Others may plan while `make` runs.
-    // TODO(rusty-bends-overhaul): a plan handed out again was made of an equal key.
+    // TODO(proof #1217): a plan handed out again was made of an equal key.
     pub(crate) fn get<E>(&self, key: String, make: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
         let last = || self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((_, plan)) = last().iter().find(|(k, _)| *k == key) {
@@ -38,13 +38,13 @@ impl<T: Clone> Plans<T> {
 /// them and refused alone), the size of the card's memory, and the state of every file of the checkpoint, the drafter
 /// and the kernels, of the probes and of `files`. The memory that is free on the card is no part of
 /// a plan: each load asks for it when it opens the card (`direct_hbm::check_free`).
-// TODO(rusty-bends-overhaul): a plan made beside other models is never handed to a load that is alone.
+// TODO(proof #1217): a plan made beside other models is never handed to a load that is alone.
 pub(crate) fn made_of(cfg: &EngineConfig, files: &[PathBuf]) -> String {
     use crate::nic::options;
     made_on(cfg, files, &format!("{:?} {} {:?}", options::get(), options::several_models(), super::direct_hbm::limit_opt_for(cfg)))
 }
 
-// TODO(rusty-bends-overhaul): no field left out here changes a plan.
+// TODO(proof #1217): no field left out here changes a plan.
 fn made_on(cfg: &EngineConfig, files: &[PathBuf], site: &str) -> String {
     let cfg = EngineConfig {
         teardown_err: None,

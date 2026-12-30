@@ -36,7 +36,7 @@ struct Mark {
 /// step reads nothing else before it writes it. Anywhere else the mark takes every state and step input.
 /// The rows of the caches stay where they are: those below the mark are not written again, and those
 /// from it on are written before they count, as behind a rejected draft.
-// TODO(rusty-bends-overhaul): a mark holds every byte past the caches that a step behind it reads
+// TODO(proof #1217): a mark holds every byte past the caches that a step behind it reads
 // before it writes it.
 fn marked_state(layout: &Layout, pos: usize, settled: bool) -> Result<Vec<(u64, u64)>> {
     if settled && (pos as u64).is_multiple_of(kept::SAVED_GRID) {
@@ -51,14 +51,14 @@ fn marked_state(layout: &Layout, pos: usize, settled: bool) -> Result<Vec<(u64, 
 
 /// The rows in front of the planner's tiles when a replay goes on at `pos`: the planner starts on
 /// a multiple of 8, and a forced reply step takes each row before that.
-// TODO(rusty-bends-overhaul): the single rows and the tiles behind them cover [pos, end) once.
+// TODO(proof #1217): the single rows and the tiles behind them cover [pos, end) once.
 fn single_rows(pos: usize, end: usize) -> usize {
     pos.next_multiple_of(8).min(end).saturating_sub(pos)
 }
 
 /// The prompt the planner is asked about when a replay goes on behind `pos` rows with `ids`. It looks at
 /// the rows from its cursor on and at the prompt's length, so the rows in front stand for their count.
-// TODO(rusty-bends-overhaul): no tile depends on a row in front of the cursor it starts at.
+// TODO(proof #1217): no tile depends on a row in front of the cursor it starts at.
 fn behind(pos: usize, ids: &[i32]) -> Vec<i32> {
     let mut prompt = vec![0; pos];
     prompt.extend_from_slice(ids);
@@ -104,7 +104,7 @@ pub(in crate::engine::qwen4::direct) fn screen(
 
 impl Adapter<'_, '_, '_> {
     /// Reads `prompt` from the lane's cursor to its end.
-    // TODO(rusty-bends-overhaul): prompt padding never contributes to position or to the scored row.
+    // TODO(proof #1217): prompt padding never contributes to position or to the scored row.
     fn prompt(&mut self, ids: &[i32]) -> Result<()> {
         let s = &mut self.owner.session;
         let lane = &mut self.lane;
@@ -120,7 +120,7 @@ impl Adapter<'_, '_, '_> {
         // (only a load with FP8 weights has it, and Rapid loads BF16)
         let final_block = s.block.as_ref().filter(|b| b.has_readout()).map(|b| b.rows);
         while lane.pos < ids.len() {
-            // TODO(rusty-bends-overhaul): no prompt is read here in other programs than serving reads it in.
+            // TODO(proof #1217): no prompt is read here in other programs than serving reads it in.
             if ends_in_a_block(final_block, ids.len() - lane.pos, lane.settled(), lane.pos) {
                 return Err("Rapid does not read a prompt that ends in a block with its own readout yet".into());
             }
@@ -169,7 +169,7 @@ impl Adapter<'_, '_, '_> {
         self.prompt(prefix)
     }
     /// The lane takes the row of the last forced reply step, as a reply takes the token it chose.
-    // TODO(rusty-bends-overhaul): every row of the stream advances the lane once, in order.
+    // TODO(proof #1217): every row of the stream advances the lane once, in order.
     fn commit(&mut self) -> Result<()> {
         match self.replay.stepped.take() {
             Some(id) => self.lane.advance(&[id], 1),
@@ -198,7 +198,7 @@ impl Adapter<'_, '_, '_> {
     }
     /// Reads `ids` behind the `pos` rows of the request: as a prompt that ends with them and goes on
     /// from a kept position at `pos`.
-    // TODO(rusty-bends-overhaul): a replay reads its rows in order, each once, and none at or past
+    // TODO(proof #1217): a replay reads its rows in order, each once, and none at or past
     // the context of the load; a failed read leaves a request that only a reset or a rewind continues.
     fn read(&mut self, ids: &[i32], pos: usize) -> Result<()> {
         self.commit()?;
@@ -225,7 +225,7 @@ impl Adapter<'_, '_, '_> {
         Ok(())
     }
     /// Keeps the request's position in `slot`, in place of what that slot held.
-    // TODO(rusty-bends-overhaul): a mark holds every byte past the append-only rows that a step behind it
+    // TODO(proof #1217): a mark holds every byte past the append-only rows that a step behind it
     // reads before it writes it, and the lane of the rows in front of it; none is taken inside a failed read.
     fn keep(&mut self, slot: usize) -> Result<bool> {
         let slot = rapid_family::mark_slot(slot)?;
@@ -253,7 +253,7 @@ impl Adapter<'_, '_, '_> {
     /// Returns to the mark in `slot`, shallower or deeper than the last row read. Nothing is cleared: the
     /// rows below the mark are the ones it was taken behind, and a row from it on is written again before it
     /// counts, as behind a rejected draft.
-    // TODO(rusty-bends-overhaul): behind a rewind the lane, the state it reads and the token lines are those
+    // TODO(proof #1217): behind a rewind the lane, the state it reads and the token lines are those
     // of the mark, the mark stays, and no row is gone on from whose numbers may not be finite.
     fn back(&mut self, slot: usize) -> Result<()> {
         let m = self.replay.marks.get(&rapid_family::mark_slot(slot)?).ok_or_else(|| format!("Rapid replay has no mark in slot {slot}"))?;
@@ -307,7 +307,7 @@ enum Settling {
 
 /// The way to settle a lane that is `odd` at `slot` behind a step of `prev` rows. `tile`: a full tile of
 /// `prev` rows has a copy. `turn`: the session has the copy of a whole side.
-// TODO(rusty-bends-overhaul): every way leaves side 0 with the state at the lane's cursor and the lane
+// TODO(proof #1217): every way leaves side 0 with the state at the lane's cursor and the lane
 // even at slot 0, and a lane that is not settled behind a step of up to 64 rows always has one.
 fn settling(odd: bool, slot: usize, prev: usize, tile: bool, turn: bool) -> Settling {
     if (!odd && slot == 0) || prev as u64 > RING {
@@ -438,7 +438,7 @@ impl rapid_family::Resident for Adapter<'_, '_, '_> {
     }
 }
 
-// TODO(rusty-bends-overhaul): every chunk and byte must be in RAM with no disk fallback or corrupt chunks.
+// TODO(proof #1217): every chunk and byte must be in RAM with no disk fallback or corrupt chunks.
 fn resident(s: crate::engine::qwen4_ple::PleLookupStats) -> Reply<bool> {
     if s.total_chunks == 0 || s.total_bytes == 0 || s.corrupt_chunks != 0 || s.disk_rows != 0 {
         return Err(format!(

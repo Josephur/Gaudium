@@ -20,7 +20,7 @@
 //!   words of every expected group, so a stream that is identical but wrong still fails;
 //! - **after**: step 3 gives step 1's tokens under every sampler setting.
 //!
-//! The verdict is the verified `vs_identity_ok` / `vs_row_ok` (`verified/vision_suite.bend`);
+//! The verdict is the verified `vs_identity_ok` / `vs_row_ok` (`gaudium/decisions/src/vision_suite.rs`);
 //! this module parses, runs processes and reads text. A new model family or drafter (Gemma 4
 //! and its `-assistant` drafter) is a further `models` entry or `methods` entry of the suite
 //! file; nothing here is specific to one.

@@ -191,7 +191,7 @@ impl WideMoeSchedule {
         product(rows, d_sh, d, [sh_a, w.shared_w2, u_shared], &[n_act], nodes)
     }
 
-    // TODO(rusty-bends-overhaul): both contributions finish before the residual write, in this DAG or an earlier program.
+    // TODO(proof #1217): both contributions finish before the residual write, in this DAG or an earlier program.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_residual(
         &self,

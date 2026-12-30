@@ -103,13 +103,13 @@ pub(super) fn layout(require: &mut impl FnMut(&str, &[usize], bool) -> Result<()
 
 // A still occupies the last slot of a causal temporal pair. The preceding
 // slot is zero on encoding and discarded on decoding, even on frame zero.
-// TODO(rusty-bends-overhaul): each retained output subpixel reads a channel of its own input pixel.
+// TODO(proof #1217): each retained output subpixel reads a channel of its own input pixel.
 fn up_channel(a: usize, sub: usize, inputs: usize, outputs: usize, temporal: bool) -> usize {
     let slots = if temporal { 8 } else { 4 };
     (slots * a + slots - 4 + sub) / (slots * outputs / inputs)
 }
 
-// TODO(rusty-bends-overhaul): each temporal pair preserves one input channel and supplies a zero history slot.
+// TODO(proof #1217): each temporal pair preserves one input channel and supplies a zero history slot.
 fn down_channel(a: usize, temporal: bool) -> Option<usize> {
     if temporal {
         (a % 2 == 1).then_some(a / 2)
@@ -136,7 +136,7 @@ impl Map {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): each patch reads only valid source pixels, otherwise supplying zero padding.
+    // TODO(proof #1217): each patch reads only valid source pixels, otherwise supplying zero padding.
     fn patches<T: Default + Copy + Send>(
         &self,
         k: usize,

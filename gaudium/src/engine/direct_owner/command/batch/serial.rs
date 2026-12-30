@@ -5,7 +5,7 @@ use super::{Batch, BatchTeacher, EngineConfig, GenEngine, GenParams, Path, Reply
 impl Batch {
     /// Validate the entire input before the load. A context refusal affects only
     /// its own row. Syntax and vocabulary errors still invalidate the input file.
-    // TODO(rusty-bends-overhaul): each surviving row keeps its original seed index.
+    // TODO(proof #1217): each surviving row keeps its original seed index.
     pub fn serial(
         mut self,
         cfg: &EngineConfig,
@@ -48,7 +48,7 @@ impl Batch {
                     return Err("stop requested during Direct batch".to_owned());
                 }
                 let rep = engine.generate_cancellable(prompt, params, None, &mut |_| {})?;
-                // TODO(rusty-bends-overhaul): a partial reply never reaches the file or the teacher.
+                // TODO(proof #1217): a partial reply never reaches the file or the teacher.
                 if rep.stopped_by_cancel {
                     return Err("stop requested during Direct batch".to_owned());
                 }

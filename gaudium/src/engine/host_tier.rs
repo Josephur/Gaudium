@@ -34,8 +34,8 @@
 //! (`hc_copy_wins`). Device tiles that still equal the entry's (nothing wrote them since the
 //! last copy) are not copied again.
 //!
-//! Every decision is the verified core's (`verified/host_cache.bend`, the host-tier section of
-//! `verified/kv_pool.bend`); the copies go through the transfer ring (`synapse/xfer.rs`).
+//! Every decision is the decision crate's (`gaudium/decisions/src/host_cache.rs`, the host-tier section of
+//! `gaudium/decisions/src/kv_pool.rs`); the copies go through the transfer ring (`synapse/xfer.rs`).
 
 use std::collections::BTreeMap as Map;
 use std::sync::Arc;
@@ -46,7 +46,7 @@ use save_behind::Behind;
 pub(crate) use save_behind::{Goal, Share};
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
 use crate::synapse::xfer::{Piece, XferStats};
-use crate::verified::{
+use crate::decisions::{
     hc_cache_span, hc_cache_tiles, hc_calibrate_bytes, hc_clean_hi, hc_clean_join_hi,
     hc_clean_join_lo, hc_clean_lo, hc_copy_wins, hc_layout, hc_loses_unsaved, hc_must_flush,
     hc_new_tiles, hc_piece_dev_off, hc_piece_host_off, hc_piece_inside, hc_piece_len,
@@ -116,13 +116,13 @@ pub struct SaveReport {
 }
 
 /// Whether a slice of `most` bytes that copied `done` leaves the next `piece` to the next slice.
-// TODO(rusty-bends-overhaul): never for the first piece of a slice, and never without a limit.
+// TODO(proof #1217): never for the first piece of a slice, and never without a limit.
 fn over(done: u64, piece: u64, most: u64) -> bool {
     done > 0 && done.saturating_add(piece) > most
 }
 
 /// The rate `old`, which stands for so many bytes, and the one `new` was copied at, as one.
-// TODO(rusty-bends-overhaul): it lies between the two, and stands for RATE_WEIGHT bytes at most.
+// TODO(proof #1217): it lies between the two, and stands for RATE_WEIGHT bytes at most.
 fn rate_with(old: (u64, u64), new: (u64, u64)) -> (u64, u64) {
     // (so that no product or sum overflows, whatever the clock says)
     let (old, new) = ((old.0, old.1.min(RATE_WEIGHT)), (new.0, new.1.min(1 << 40)));
@@ -136,7 +136,7 @@ fn rate_with(old: (u64, u64), new: (u64, u64)) -> (u64, u64) {
 
 /// `true`: copying `bytes` out takes at most `1 / part` of the time reading `rows` again takes, with both
 /// rates known.
-// TODO(rusty-bends-overhaul): never `true` for more bytes or fewer rows where it is `false`.
+// TODO(proof #1217): never `true` for more bytes or fewer rows where it is `false`.
 fn copies_within(part: u128, bytes: u64, rows: u64, rates: &Rates) -> bool {
     let (save, read) = (u128::from(bytes) * u128::from(rates.prefill_rows), u128::from(rows) * u128::from(rates.to_host));
     rates.to_host > 0 && rates.prefill_rows > 0 && save.saturating_mul(part) <= read
@@ -174,7 +174,7 @@ fn digests(ids: &[i32], at: &[usize]) -> Vec<(usize, u64)> {
 pub type Sums = Vec<u64>;
 
 /// The checksum of a block of the store, which `pieces` pieces fill, from theirs at `from` on.
-// TODO(rusty-bends-overhaul): blocks that differ in the checksum of one piece differ in theirs.
+// TODO(proof #1217): blocks that differ in the checksum of one piece differ in theirs.
 pub(crate) fn block_sum(sums: &[u64], from: usize, pieces: usize) -> Option<u64> {
     let own = sums.get(from..from + pieces)?;
     Some(own.iter().fold(pieces as u64, |all, &s| mix64(all ^ s)))
@@ -190,7 +190,7 @@ pub(crate) fn mix64(x: u64) -> u64 {
 /// The checksum of a run of bytes: eight sums side by side, each over every eighth word. A copy of
 /// gigabytes sums all it moves, so this runs at the speed of the memory, several times that of one
 /// CRC-32C after another.
-// TODO(rusty-bends-overhaul): every step is a bijection of the sum and of the word, so bytes that
+// TODO(proof #1217): every step is a bijection of the sum and of the word, so bytes that
 // differ within one word never have the same checksum.
 pub(crate) fn bytes_sum(data: &[u8]) -> u64 {
     const K: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -225,7 +225,7 @@ pub trait Copier {
 /// Where the K/V rows of a prompt lie on the device: every attention layer's key and value
 /// cache is `chunks` chunks of `chunk_rows` rows, and inside a chunk each of `heads` heads
 /// holds its rows one after the other (`row_bytes` each). Every size and offset of it is the
-/// verified core's (`verified/host_cache.bend`, section 16); this type holds the numbers and
+/// decision crate's (`gaudium/decisions/src/host_cache.rs`); this type holds the numbers and
 /// adds the offsets to addresses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowLayout {
@@ -401,7 +401,7 @@ impl RowLayout {
                     out.push((addr + dev_off, len));
                     continue;
                 };
-                // TODO(rusty-bends-overhaul): row 0 alone moves to its own place, and the two
+                // TODO(proof #1217): row 0 alone moves to its own place, and the two
                 // ranges are the bytes of the one they stand for, in its order.
                 out.push((if t == 0 { apart } else { addr + dev_off }, self.row_bytes));
                 out.push((addr + dev_off + self.row_bytes, len - self.row_bytes));
@@ -529,7 +529,7 @@ impl RowSet {
 
     /// Appends the pieces of tile `t`, whose segment of [`Self::tile_bytes`] is at `host`. An
     /// error names a tile some cache has no place for; nothing was appended for it.
-    // TODO(rusty-bends-overhaul): the parts' pieces fill the segment, each byte once: part `i`
+    // TODO(proof #1217): the parts' pieces fill the segment, each byte once: part `i`
     // writes `[sum of the parts before it, + its tile_bytes)`, which its own laws fill.
     pub(crate) fn tile_pieces(
         &self,
@@ -580,7 +580,7 @@ const PIECE: u64 = 1 << 10;
 
 /// The device ranges `ranges` in parts of [`PIECE`] at most. The checksum of a block is that of its pieces,
 /// so all that copy or check a state take the ranges as they come from here.
-// TODO(rusty-bends-overhaul): the parts are the same bytes in the same order.
+// TODO(proof #1217): the parts are the same bytes in the same order.
 pub(crate) fn in_pieces(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
     let parts = |&(at, bytes): &(u64, u64)| (0..bytes.div_ceil(PIECE)).map(move |i| (at + i * PIECE, PIECE.min(bytes - i * PIECE)));
     ranges.iter().flat_map(parts).collect()
@@ -767,7 +767,7 @@ impl HostTier {
             .chain(self.ring_owner.iter())
             .copied()
             .filter(|id| {
-                !crate::verified::ln_tier_record_trusted(
+                !crate::decisions::ln_tier_record_trusted(
                     self.seen.get(id).copied().unwrap_or(0),
                     count(id),
                 )
@@ -788,7 +788,7 @@ impl HostTier {
     fn note_write(&mut self, id: u64) {
         let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         let c = writes.entry(id).or_insert(0);
-        *c = crate::verified::ln_tier_write_count(*c);
+        *c = crate::decisions::ln_tier_write_count(*c);
         self.seen.insert(id, *c);
     }
 
@@ -921,7 +921,7 @@ impl HostTier {
 
     /// What [`Self::begin_request`] saves of the held prompt for a request with `prompt`, which shares `cap`
     /// rows with it: nothing (`None`), or all, in at most so many seconds more after `spent_ms` of slices.
-    // TODO(rusty-bends-overhaul): a prompt that is lost once is saved whole when it is held again and dropped,
+    // TODO(proof #1217): a prompt that is lost once is saved whole when it is held again and dropped,
     // if copying it is faster than reading it; one whose copy is slower is never waited for.
     fn due(&self, table: &PrefixCache, prompt: &[i32], cap: u64, spent_ms: f64) -> Option<Option<f64>> {
         let kept_rows = table.kept_rows();
@@ -982,7 +982,7 @@ impl HostTier {
     /// With [`Self::saving_behind`]: about the bytes a request with a prompt of `rows` rows waits for when the
     /// held one is saved behind it. That is what is left of the prompt behind an earlier request, and the held
     /// rows it writes over before its first token; also a position when it has no slot to spare for it.
-    // TODO(rusty-bends-overhaul): never less for a longer prompt.
+    // TODO(proof #1217): never less for a longer prompt.
     fn waits_for(&self, table: &PrefixCache, rows: u64) -> u64 {
         let tile = self.rows.tile();
         let there = self.partial.and_then(|id| self.clean.get(&id)).filter(|iv| iv.0 == 0).map_or(0, |iv| iv.1);
@@ -1000,7 +1000,7 @@ impl HostTier {
     }
 
     /// The held prompt leaves the card, and host memory does not have it whole.
-    // TODO(rusty-bends-overhaul): no id that only requests with `cache_prompt: false` read goes into a digest.
+    // TODO(proof #1217): no id that only requests with `cache_prompt: false` read goes into a digest.
     fn note_lost(&self, table: &PrefixCache) {
         let (held, _, kept) = table.open();
         let Some(&(tiles, _)) = kept.last() else { return };
@@ -1023,7 +1023,7 @@ impl HostTier {
 
     /// Whether [`Self::begin_request`] would first save something of what the card holds, whole: with
     /// [`Self::saving_behind`] only what the conversation of one still behind an earlier request needs.
-    // TODO(rusty-bends-overhaul): true exactly when it copies to host memory before anything else, and
+    // TODO(proof #1217): true exactly when it copies to host memory before anything else, and
     // not only what the request writes over.
     pub(crate) fn saves_first(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool) -> bool {
         (!self.may_wait || self.behind_must()) && self.unsaved
@@ -1052,7 +1052,7 @@ impl HostTier {
     /// [`Self::begin_request`] would restore nothing, or what is left is one slice for it.
     // The tiles lie next to those that equal the entry's, so that these stay one interval. An entry
     // that other lanes write in the meantime is copied again, but not for ever.
-    // TODO(rusty-bends-overhaul): every slice adds a tile to the entry's clean interval, and the
+    // TODO(proof #1217): every slice adds a tile to the entry's clean interval, and the
     // bytes of all slices of a request stay below twice its rows' and one slice.
     fn next_back(&mut self, table: &PrefixCache, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64, most: u64) -> Option<Back> {
         if self.ring_bytes > 0 || !pc_request_may_reuse(wanted, false, table.enabled()) || self.saves_first(table, prompt, images, wanted) {
@@ -1086,7 +1086,7 @@ impl HostTier {
     /// One slice of the rows a request with this prompt will go on from, of about `most` bytes, between
     /// two steps of other lanes. Afterwards the device holds that much of the saved prompt, whatever
     /// request comes next.
-    // TODO(rusty-bends-overhaul): no tile counts as the entry's before its checksum was compared.
+    // TODO(proof #1217): no tile counts as the entry's before its checksum was compared.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn restore_slice(&mut self, table: &mut PrefixCache, copier: &mut dyn Copier, prompt: &[i32], images: &[ImageId], wanted: bool, offer: u64, most: u64) -> Result<(), String> {
         if self.may_wait {
@@ -1144,7 +1144,7 @@ impl HostTier {
 
     /// The steps of other lanes write to this one from row `row` on while it waits: the tiles there are
     /// those of no entry any more.
-    // TODO(rusty-bends-overhaul): no entry's clean interval has a row that such a step writes.
+    // TODO(proof #1217): no entry's clean interval has a row that such a step writes.
     fn parks_at(&mut self, row: u64) {
         let (from, to) = (hc_written_lo(row, self.rows.tile()), hc_written_hi(row + PARKED_ROWS, self.rows.tile()));
         for iv in self.clean.values_mut() {
@@ -1332,7 +1332,7 @@ impl HostTier {
             Ok((st, bad))
         });
         match res {
-            // TODO(rusty-bends-overhaul): no request resumes from a block whose checksum differs.
+            // TODO(proof #1217): no request resumes from a block whose checksum differs.
             Ok((_, Some(what))) => {
                 // The card holds a part of a damaged copy: nothing of it counts, and the prompt is
                 // read from its first row, which writes over all of it.
@@ -1352,7 +1352,7 @@ impl HostTier {
                 self.torn(table);
                 Err(e)
             }
-            // TODO(rusty-bends-overhaul): no request goes on from rows of a copy that was not whole.
+            // TODO(proof #1217): no request goes on from rows of a copy that was not whole.
             Ok((st, None)) if late => {
                 // The card holds any part of it: nothing there counts, and the prompt is read from its first
                 // row. What host memory holds stays as it was.
@@ -1489,7 +1489,7 @@ impl HostTier {
 
     /// [`Self::end_request`] of a prompt that was read ahead: it leaves nothing new to save, and says
     /// nothing of how a request reads.
-    // TODO(rusty-bends-overhaul): what is to be saved behind it was to be saved before it.
+    // TODO(proof #1217): what is to be saved behind it was to be saved before it.
     pub(crate) fn end_ahead(&mut self, ok: bool, resume: u64, written_end: u64) {
         let (unsaved, last_reused) = (self.unsaved, self.last_reused);
         self.end_request(ok, resume, written_end, 0, 0.0);
@@ -1522,7 +1522,7 @@ impl HostTier {
 
     /// [`Self::save`], which gives way too before it copied more than `most` bytes, but not before one
     /// tile or state is whole.
-    // TODO(rusty-bends-overhaul): every call with work left copies one whole tile, state or ring image,
+    // TODO(proof #1217): every call with work left copies one whole tile, state or ring image,
     // or gives the save up, so slices come to an end.
     fn save_within(&mut self, table: &PrefixCache, copier: &mut dyn Copier, stop: &mut dyn FnMut() -> bool, most: u64) -> Result<SaveReport, String> {
         let mut rep = SaveReport::default();
@@ -1554,7 +1554,7 @@ impl HostTier {
         // unsaved.)
         self.void_rewritten();
         // (the drafter's rings are at the held prompt's end: they serve no part of it)
-        // TODO(rusty-bends-overhaul): host memory never holds a token, row or state that only requests
+        // TODO(proof #1217): host memory never holds a token, row or state that only requests
         // with `cache_prompt: false` read.
         let (held, images, mut kept) = table.open();
         if self.ring_bytes > 0 && held.len() < table.held().0.len() {
@@ -4132,16 +4132,16 @@ mod tests {
             (ROUND_TILES, RATE_MIN_BYTES, CALIBRATE_BYTES),
             (64, 32 << 20, 128 << 20)
         );
-        assert_eq!(crate::verified::hc_default_share(), 4);
+        assert_eq!(crate::decisions::hc_default_share(), 4);
         // a prompt continues an entry when it shares at least as many tiles as it drops
-        use crate::verified::hc_continues;
+        use crate::decisions::hc_continues;
         assert!(hc_continues(5, 6) && hc_continues(3, 6) && !hc_continues(2, 6));
         // a request pays for a save only of a conversation whose last request took rows over
-        use crate::verified::hc_must_flush;
+        use crate::decisions::hc_must_flush;
         assert!(hc_must_flush(true, 512, 0, 2048) && !hc_must_flush(true, 0, 0, 2048));
         // the rings are copied when the entry has no image, or one that does not reach its
         // last kept position; a save is whole only when neither is the case
-        use crate::verified::hc_ring_short;
+        use crate::decisions::hc_ring_short;
         assert!(hc_ring_short(false, 6, 6) && hc_ring_short(true, 4, 6));
         assert!(!hc_ring_short(true, 6, 6) && !hc_ring_short(true, 8, 6));
         assert!(hc_saved_whole(true, 8192, true, 6, 6) && hc_saved_whole(true, 0, false, 0, 6));
@@ -4204,7 +4204,7 @@ mod tests {
         assert!(RowLayout::new(vec![0], 12345, 2, 4096, 2, 16, 512).is_err());
         assert!(RowLayout::new(vec![], 0, 2, 4096, 2, 16, 512).is_err());
         // [kv8] FP8 caches permute V rows in 256-row blocks: a 128-row tile would split one
-        let fp8 = crate::verified::kv_vperm_rows(crate::verified::KvDtype::KvFp8);
+        let fp8 = crate::decisions::kv_vperm_rows(crate::decisions::KvDtype::KvFp8);
         assert!(RowLayout::with_block(vec![0], 2 * 2 * 4096 * 16, 2, 4096, 2, 16, 128, fp8).is_err());
         assert!(RowLayout::with_block(vec![0], 2 * 2 * 4096 * 16, 2, 4096, 2, 16, 256, fp8).is_ok());
         assert!(RowLayout::new(vec![0], 2 * 2 * 4096 * 16, 2, 4096, 2, 16, 128).is_ok());

@@ -4,7 +4,7 @@
 //! time, or at once while the card is idle.
 
 use super::*;
-use crate::{cache_ram::Block, verified::{hc_new_tiles, hc_resume_valid}};
+use crate::{cache_ram::Block, decisions::{hc_new_tiles, hc_resume_valid}};
 use std::time::Duration;
 
 /// Milliseconds the rest of a save may take of each second in which lanes write. Their steps wait for it,
@@ -68,7 +68,7 @@ pub(crate) enum Goal {
 }
 
 /// When the next slice of the rest is due while lanes write.
-// TODO(rusty-bends-overhaul): over any time, the slices take at most SHARE of it and one slice.
+// TODO(proof #1217): over any time, the slices take at most SHARE of it and one slice.
 #[derive(Default)]
 pub(crate) struct Share {
     credit_ms: f64,
@@ -119,7 +119,7 @@ impl HostTier {
 
     /// The prompt `table` holds and host memory lacks is saved from now on behind the request that drops
     /// it. Nothing is copied yet.
-    // TODO(rusty-bends-overhaul): a share has one prompt behind at most, and it is in host memory whole or
+    // TODO(proof #1217): a share has one prompt behind at most, and it is in host memory whole or
     // given up before the next one takes its place.
     pub(super) fn leave_behind(&mut self, table: &PrefixCache) {
         debug_assert!(self.behind.is_none() && self.may_wait);
@@ -195,9 +195,9 @@ impl HostTier {
 
     /// The same with the store at hand.
     /// Requests wait for it no longer than reading its rows again takes: then the prompt is given up.
-    // TODO(rusty-bends-overhaul): behind a call for tiles or a slot, host memory holds those rows and that
+    // TODO(proof #1217): behind a call for tiles or a slot, host memory holds those rows and that
     // state, or the prompt is given up: nothing is copied from the card after it was written over.
-    // TODO(rusty-bends-overhaul): no copy of a prompt begins once requests have waited `again` rows' reading for it.
+    // TODO(proof #1217): no copy of a prompt begins once requests have waited `again` rows' reading for it.
     pub(super) fn copy_behind(&mut self, store: &mut HostCache, copier: &mut dyn Copier, goal: Goal, stop: &mut dyn FnMut() -> bool) -> Result<(), String> {
         let (t0, mut copied) = (Instant::now(), 0);
         let forced = matches!(goal, Goal::Tiles(_) | Goal::Slot(_));
@@ -251,7 +251,7 @@ impl HostTier {
 
     /// Copies the next `tiles` tiles in one go, or as many as `stop` and the room in host memory allow (`None`:
     /// `stop` came first). Each goes to its entry; one that came in part goes on in the next call.
-    // TODO(rusty-bends-overhaul): tiles go to the entry in order, each once and whole, and every other block
+    // TODO(proof #1217): tiles go to the entry in order, each once and whole, and every other block
     // is given back.
     fn copy_tiles(&mut self, store: &mut HostCache, copier: &mut dyn Copier, tiles: u64, stop: &mut dyn FnMut() -> bool) -> Result<Option<u64>, String> {
         let Some((entry, from)) = self.behind.as_ref().map(|b| (b.entry, b.tiles)) else { return Ok(None) };
@@ -301,7 +301,7 @@ impl HostTier {
     /// Copies up to `room` bytes of one tile or state, a piece at least if this is the `first` of a slice
     /// (`None`: the next piece is for another slice, or `stop` came first). It goes to its entry once it is whole.
     /// An entry that has gone, or no room for it, gives the prompt up.
-    // TODO(rusty-bends-overhaul): a slice is as many bytes as it was given at most, or one piece.
+    // TODO(proof #1217): a slice is as many bytes as it was given at most, or one piece.
     fn copy_part(&mut self, store: &mut HostCache, copier: &mut dyn Copier, (state, at, slot): (bool, u64, usize), (room, first): (u64, bool), stop: &mut dyn FnMut() -> bool) -> Result<Option<u64>, String> {
         let Some(b) = &mut self.behind else { return Ok(None) };
         let bytes = if state { self.state_bytes } else { self.rows.tile_bytes() };
@@ -421,7 +421,7 @@ impl HostTier {
 
     /// Another prompt is to take the place of the one behind: what its conversation cannot do without goes to
     /// host memory now, and the other positions, which had not come by then, are given up.
-    // TODO(rusty-bends-overhaul): afterwards nothing is behind, and the entry has the prompt's last position,
+    // TODO(proof #1217): afterwards nothing is behind, and the entry has the prompt's last position,
     // or the save was given up.
     pub(super) fn end_with_must(&mut self, copier: &mut dyn Copier) -> Result<(), String> {
         self.save_behind(copier, Goal::Must(u64::MAX), &mut || false)?;
@@ -434,7 +434,7 @@ impl HostTier {
     }
 
     /// Gives up the positions in the slots `which` names, except those the conversation cannot do without.
-    // TODO(rusty-bends-overhaul): no state is given up that its conversation cannot do without.
+    // TODO(proof #1217): no state is given up that its conversation cannot do without.
     fn drop_left(&mut self, which: impl Fn(usize) -> bool) {
         let Some(b) = &mut self.behind else { return };
         let (entry, before) = (b.entry, b.left.len());
@@ -457,7 +457,7 @@ impl HostTier {
     /// When a prompt behind still needs every slot of `mine`, those the running request may write to, that
     /// request may have the one of a position the conversation can do without: the one closest behind another,
     /// so that a chat edited there reads the fewest rows again.
-    // TODO(rusty-bends-overhaul): no position the conversation needs is ever the spare one, and the rows
+    // TODO(proof #1217): no position the conversation needs is ever the spare one, and the rows
     // between it and the position before it are the fewest of all that may be.
     pub(crate) fn spare_one(&mut self, mine: &[usize]) {
         if let Some(b) = &mut self.behind {
@@ -509,7 +509,7 @@ impl HostTier {
     /// The position a request with this prompt waits for until it is in host memory, as whole tiles, and the
     /// slot of its state if that has not come: one it can go on from, past the `offer` rows it has without it
     /// and past what host memory offers already, when that copy takes less time than reading the rows between.
-    // TODO(rusty-bends-overhaul): a request no position of it serves never waits for the save of another.
+    // TODO(proof #1217): a request no position of it serves never waits for the save of another.
     pub(super) fn behind_serves(&self, prompt: &[i32], images: &[ImageId], offer: u64) -> Option<(u64, Option<usize>)> {
         let b = self.behind.as_ref()?;
         let tile = self.rows.tile();

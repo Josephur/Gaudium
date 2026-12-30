@@ -36,7 +36,7 @@ impl Bits {
         self.pos
     }
 
-    // TODO(rusty-bends-overhaul): a read past the end is an error, never a value.
+    // TODO(proof #1217): a read past the end is an error, never a value.
     pub fn flag(&mut self) -> Result<bool, String> {
         let b = self.data.get(self.pos / 8).ok_or("header ends early")?;
         let v = b >> (7 - self.pos % 8) & 1 == 1;

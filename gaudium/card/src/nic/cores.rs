@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use super::layout::{self as fw, block};
 use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The device block of NIC port 0's core; port `n`'s is at `+ (n / 2) * 0x80000 + (n % 2) *
 /// 0x20000` (the driver's register map: two queue managers per NIC macro).
@@ -252,7 +252,7 @@ impl CoreLink {
 
     /// Ends the session of a Direct owner: returns once the core reads no device memory any more, with
     /// what had taken it out of use, if anything did.
-    // TODO(rusty-bends-overhaul): Never release the DAG while an ARC can
+    // TODO(proof #1217): Never release the DAG while an ARC can
     // still read a supplied address, including on a timeout or unwind.
     fn retire(&mut self) -> Result<(), String> {
         if !self.quiet() && !self.stop(QUIET_WAIT) {
@@ -288,7 +288,7 @@ impl CoreLink {
     /// Releases the mapping of the core's data memory. Afterwards no word is readable
     /// (`word_at` sees an empty block): reads give 0, writes are dropped and a request times out,
     /// so a clone of [`NicCores`] that outlives the device holds no mapping of it.
-    // TODO(rusty-bends-overhaul): after unmap, bytes == 0 and no rd / wr touches base
+    // TODO(proof #1217): after unmap, bytes == 0 and no rd / wr touches base
     fn unmap(&mut self) {
         if self.bytes > 0 {
             // SAFETY: the mapping made in `map_hw_block`, released once (bytes is 0 after).

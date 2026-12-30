@@ -119,7 +119,7 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
         moe_slots: MoeSlots::default(),
         autoround,
         autoround_plan: None,
-        kv_dtype: crate::verified::KvDtype::KvBf16,
+        kv_dtype: crate::decisions::KvDtype::KvBf16,
         bf16_values: false,
         indexer_kv_dtype: None,
         fp8_values: false,

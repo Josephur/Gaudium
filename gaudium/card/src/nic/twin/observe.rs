@@ -49,7 +49,7 @@ impl RadarShape {
 
     /// Bits the elements are decoded coarser, so that the sum of `pos` of them fits: one for
     /// every doubling of `fw::DEF_CHUNK_POS` positions.
-    // TODO(rusty-bends-overhaul): for every pos up to MAX_CHUNK_POS, pos elements of at most
+    // TODO(proof #1217): for every pos up to MAX_CHUNK_POS, pos elements of at most
     // 2^(8 + ACC_MAX_SHIFT - coarse), and 2^7 steps of 2^(8 + STEP_MAX_SHIFT - coarse), sum to at
     // most 2^30.
     pub(super) fn coarse(&self) -> i32 {

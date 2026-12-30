@@ -18,7 +18,7 @@ pub(in super::super) struct Reset {
 // reads those before its cursor only, as after a resume, and a prompt that a request drops may
 // still be on its way from there to host memory. After a request that did not end cleanly they are
 // cleared too ([`super::old_rows`]).
-// TODO(rusty-bends-overhaul): the reset boundary includes all replay
+// TODO(proof #1217): the reset boundary includes all replay
 // state, IDs and drafter ranges with or without fixed gather planes, and no K/V row.
 fn ranges(
     model: Span,
@@ -52,7 +52,7 @@ fn ranges(
     Ok((spans, once))
 }
 
-// TODO(rusty-bends-overhaul): the destination ranges are disjoint aligned
+// TODO(proof #1217): the destination ranges are disjoint aligned
 // mutable storage. Every write reads an immutable prefix of the zero slab.
 fn split(zero: Span, spans: &[Span]) -> Result<Vec<(Span, Span)>> {
     if !zero.address().is_multiple_of(CACHE_LINE)
@@ -81,7 +81,7 @@ fn split(zero: Span, spans: &[Span]) -> Result<Vec<(Span, Span)>> {
     }
     Ok(plan)
 }
-// TODO(rusty-bends-overhaul): only the K/V rows, whole scratch and gathered K/V
+// TODO(proof #1217): only the K/V rows, whole scratch and gathered K/V
 // planes can skip the per-request clear. The gather rewrites every slot
 // including padding. The replay rings always reset.
 fn partition(plan: &[(Span, Span)], once: &[Span]) -> Result<usize> {
@@ -106,14 +106,14 @@ fn partition(plan: &[(Span, Span)], once: &[Span]) -> Result<usize> {
 }
 
 /// How many of the clears behind the regular ones are those of the K/V rows `kv`: they come first.
-// TODO(rusty-bends-overhaul): they cover every row, and nothing else.
+// TODO(proof #1217): they cover every row, and nothing else.
 fn rows_of(once: &[(Span, Span)], kv: Span) -> usize {
     once.iter().take_while(|(_, d)| kv.contains(*d)).count()
 }
 
 /// Clears `spans` once, from the zeros at `zero`, by one program after the other that lasts no longer than
 /// that: a load of several lanes has no command pages to keep them.
-// TODO(rusty-bends-overhaul): every byte of the spans is written, and nothing else.
+// TODO(proof #1217): every byte of the spans is written, and nothing else.
 pub(super) fn once(s: &mut Session<'_, '_>, zero: Span, spans: &[Span]) -> Result<()> {
     for (from, to) in split(zero, spans)? {
         s.lease.before_program()?;
@@ -173,7 +173,7 @@ impl Reset {
         }
         let plan = split(zero.span(), &spans)?;
         let regular = partition(&plan, &spans[once..])?;
-        // TODO(rusty-bends-overhaul): a rejected readback or clear owns the
+        // TODO(proof #1217): a rejected readback or clear owns the
         // current transfer as well as all previously verified transfers.
         let kv = buf.model.span().subspan(layout.weights, layout.kv)?;
         let mut init = Self { zero, dags: Vec::with_capacity(plan.len()), regular, rows: rows_of(&plan[regular..], kv) };

@@ -13,7 +13,7 @@
 //!
 //! Which rows of the weight buffer a probe is (`nc_row_off`, `nc_rows_bytes`), whether a step's
 //! products fit the core's result area (`nc_count_fits`) and whether the step's buffer was still
-//! that step's when the core had read it (`nc_fresh`) are the verified core's.
+//! that step's when the core had read it (`nc_fresh`) are the decision crate's.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,7 +29,7 @@ use super::layout as fw;
 use super::selftest::CORE_HZ;
 use super::wire::ProbeSetup;
 use crate::json::{parse_json, JsonValue};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// The format name a probes file carries.
 pub const FORMAT: &str = "gaudium-probes-1";

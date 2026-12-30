@@ -1,7 +1,7 @@
 //! Bounded critical-path improvements to a wired order. All costs are CPU-side ranking units.
 use super::{Clocks, Times, Work};
 
-// TODO(rusty-bends-overhaul): the earliest unissued node is ready, and no matrix more than 64 places later can beat it.
+// TODO(proof #1217): the earliest unissued node is ready, and no matrix more than 64 places later can beat it.
 pub(super) fn feed(work: &[Work<'_>], children: &[Vec<usize>], left: &mut [usize]) -> Vec<usize> {
     let mut order = Vec::with_capacity(work.len());
     for first in 0..work.len() {
@@ -116,7 +116,7 @@ impl Trace {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every path crosses this cut via a FIFO or an explicit cross-engine edge.
+    // TODO(proof #1217): every path crosses this cut via a FIFO or an explicit cross-engine edge.
     fn span(&self, j: usize, crossing: &[(usize, usize)]) -> Times {
         let mut span = [0; 2];
         for q in 0..2 {
@@ -134,7 +134,7 @@ impl Trace {
     }
 }
 
-// TODO(rusty-bends-overhaul): every accepted rotation crosses no parent and reduces one span without increasing either.
+// TODO(proof #1217): every accepted rotation crosses no parent and reduces one span without increasing either.
 pub(super) fn polish(
     work: &[Work<'_>],
     children: &[Vec<usize>],

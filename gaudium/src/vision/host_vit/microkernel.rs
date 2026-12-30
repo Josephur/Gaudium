@@ -25,7 +25,7 @@ pub(crate) fn pack_a_panel(
     if kc == 0 {
         return;
     }
-    // TODO(rusty-bends-overhaul): `pack_a_panel` reads strictly `mr` rows in `m0..m0+mr` and
+    // TODO(proof #1217): `pack_a_panel` reads strictly `mr` rows in `m0..m0+mr` and
     // `kc` columns in `k0..k0+kc` from `a`, and writes strictly `kc * MR` f32s to `dst`.
     let dst_need = kc
         .checked_mul(MR)
@@ -92,7 +92,7 @@ pub(crate) unsafe fn microkernel_6x16_bf16(
     b_pack_bf16: &[u16],
     c: &mut [f32; MR * NR],
 ) {
-    // TODO(rusty-bends-overhaul): BF16 6x16 microkernel runs AVX2+FMA only with verified CPU+OS
+    // TODO(proof #1217): BF16 6x16 microkernel runs AVX2+FMA only with verified CPU+OS
     // support and reads strictly `kc * MR` f32s from `a_pack` and `kc * NR` u16s from `b_pack_bf16`.
     let a_need = kc
         .checked_mul(MR)
@@ -157,7 +157,7 @@ pub(crate) unsafe fn microkernel_6x16_f32(
     b_pack: &[f32],
     c: &mut [f32; MR * NR],
 ) {
-    // TODO(rusty-bends-overhaul): F32 6x16 microkernel runs AVX2+FMA only with verified CPU+OS
+    // TODO(proof #1217): F32 6x16 microkernel runs AVX2+FMA only with verified CPU+OS
     // support and reads strictly `kc * MR` f32s from `a_pack` and `kc * NR` f32s from `b_pack`.
     let a_need = kc
         .checked_mul(MR)
