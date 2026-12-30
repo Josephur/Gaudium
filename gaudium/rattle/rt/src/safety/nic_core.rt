@@ -37,6 +37,11 @@ pub(crate) fn core_step(state: u8, event: u8) -> u8
         ((state ≡ 1) ⊎ (state ≡ 2)) → ((result ≡ 0) ⊎ (result ≡ 3)) → ((event ≡ 5) ⊎ (event ≡ 3))
     }
     ensures configured_by_answer { state ≢ 2 → result ≡ 2 → (state ≡ 1) × (event ≡ 1) }
+    ensures verified_is_ready { state ≡ 0 → event ≡ 0 → result ≡ 1 }
+    ensures configured { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 1 → result ≡ 2 }
+    ensures trouble_is_failed { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 3 → result ≡ 3 }
+    ensures a_stop_is_off { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 5 → result ≡ 0 }
+    ensures an_answer_changes_nothing { ((state ≡ 1) ⊎ (state ≡ 2)) → ((event ≡ 0) ⊎ (event ≡ 2)) → result ≡ state }
     ensures none { ((4 < state) ⊎ (5 < event)) → result ≡ 255 }
 {
     if state > LOST || event > STOP {
