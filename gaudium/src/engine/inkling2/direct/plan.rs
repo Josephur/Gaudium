@@ -1142,7 +1142,7 @@ mod tests {
                         let (rows, t) = next_tile(&d, tile, max_ctx, pos, left.min(max_ctx - pos), &bucket);
                         let nch = bucket(pos + t);
                         assert!(1 <= rows && rows <= t && rows <= left && t <= tile && pos + t <= max_ctx);
-                        assert!(nch <= tile_chunks(&d, t, max_ctx) && (d.pages(t, nch) || shapes.iter().any(|&(w, n)| w == t && n >= nch)), "{t} rows over {nch} chunks at {pos}, {left} left");
+                        assert!(nch <= tile_chunks(&d, t, max_ctx) && (d.pages(t, nch) || shapes.iter().any(|&(w, n)| !d.pages(w, n) && w >= t && n >= nch)), "{t} rows over {nch} chunks at {pos}, {left} left");
                         paged_late += u64::from(d.pages(t, nch) && rows <= 512 && nch > 42);
                     }
                 }
