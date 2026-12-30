@@ -362,6 +362,10 @@ mod cases {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(levels, ["low", "high", "max"]);
+        // no level "none": it always reasons, and a request to go without is refused
+        assert_eq!(at(&props, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(false));
+        let (st, why) = h.chat(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        assert_eq!(st, 400, "{why:?}");
         let (st, slots_raw) = h.get("/slots");
         assert_eq!(st, 200, "{slots_raw}");
         let slots = json::parse_json(&slots_raw).unwrap();
