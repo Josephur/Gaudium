@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::bits::{payload, units, Bits};
+use super::bits::{marked_damaged, payload, refuse_marked, units, Bits};
 use super::h264_tables::CABAC;
 use super::jpeg::{swap_words, ZIGZAG_8X8};
 use super::mem::{DmaBuf, Span};
@@ -333,7 +333,7 @@ impl Pps {
     }
 }
 
-/// Whether a unit is a picture parameter set for CABAC.
+/// Whether a unit is a picture parameter set for CABAC, also one that is [`marked_damaged`].
 fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
     if unit.first().is_none_or(|b| b & 31 != 8) {
         return Ok(false);
@@ -343,11 +343,12 @@ fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
     b.flag()
 }
 
-/// Whether a file's video is one that a core takes: no CABAC in any parameter set, no picture that is
-/// too small, and none that is missing or names one that is.
-// TODO(proof #1217): false for every track of which `refuse_cabac` refuses a packet.
+/// Whether a file's video is one that a core takes: no unit that is [`marked_damaged`], no CABAC in any
+/// parameter set, no picture that is too small, and none that is missing or names one that is.
+// TODO(proof #1217): false for every track of which `refuse_cabac` or `refuse_marked` refuses a packet.
 pub fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
     let fits = |u: &[u8]| match u.first().map(|b| b & 31) {
+        _ if marked_damaged(u) => false,
         Some(7) => Sps::read(&mut Bits::new(&u[1..], HEADER)).is_ok_and(|(_, s)| s.shape().check("H.264", SMALL, None).is_ok()),
         Some(8) => chooses_cabac(u) == Ok(false),
         _ => true,
@@ -1024,7 +1025,8 @@ impl<F: Clone> Dpb<F> {
 const SMALL: u32 = 16;
 
 /// Checks the pictures of a stream as [`Stream::decode`] does before a core gets them, without a
-/// card. With a parameter set for CABAC anywhere in it, every slice of the stream is read to its end.
+/// card, and refuses units that are [`marked_damaged`]. With a parameter set for CABAC anywhere in it, every
+/// slice of the stream is read to its end.
 /// Returns how many pictures there are.
 pub fn check_h264(packets: &[Vec<u8>]) -> Result<usize, String> {
     check_within(packets, CHECK_LIMIT)
@@ -1037,6 +1039,7 @@ pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize
     let mut dpb = Dpb::new();
     let mut n = 0;
     for p in packets {
+        refuse_marked(p).map_err(|e| format!("picture {n}: {e}"))?;
         let Some((h, slices)) = s.read(p)? else { continue };
         let sps = s.of(&h)?;
         let poc = dpb.start(sps, &h).map_err(|e| format!("picture {n}: {e}"))?;
@@ -1125,6 +1128,7 @@ impl Stream {
     pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
         // Stays until the check below is proven on a card with damaged files.
         refuse_cabac(packet)?;
+        refuse_marked(packet)?;
         let Some((h, slices)) = self.sets.read(packet)? else { return Ok(None) };
         let pps = self.sets.pps[h.pps].clone().ok_or("missing PPS")?;
         let sps = self.sets.sps[pps.sps].clone().ok_or("missing SPS")?;
@@ -1328,6 +1332,23 @@ pub(crate) mod tests {
         assert!(!for_card(&tiny, &file));
         // A sample that is cut short.
         assert!(!for_card(&track, &file[..file.len() - 1]));
+        // A set in the file's header whose first bit says that it is damaged.
+        for set in 0..2 {
+            let mut marked = track.clone();
+            [&mut marked.params.sps, &mut marked.params.pps][set][0][0] ^= 0x80;
+            assert!(!for_card(&marked, &file), "set {set}");
+        }
+    }
+
+    /// The first bit, which makes a file one for the processor, does not hide a set for CABAC.
+    #[test]
+    fn a_set_for_cabac_with_its_first_bit_set_still_refuses_the_card() {
+        use crate::soft::{CABAC, CAVLC};
+        for head in [0x68, 0xe8] {
+            let (cavlc, cabac) = ([&[head][..], &CAVLC].concat(), [&[head][..], &CABAC].concat());
+            assert_eq!((chooses_cabac(&cavlc), chooses_cabac(&cabac)), (Ok(false), Ok(true)), "{head:#x}");
+            assert!(refuse_cabac(&[&[0, 0, 1][..], &cabac].concat()).unwrap_err().contains("CABAC"));
+        }
     }
 
     fn sps() -> Sps {
@@ -1478,8 +1499,8 @@ pub(crate) mod tests {
         for_card(&track, &file)
     }
 
-    #[test]
-    fn a_cavlc_file_with_a_lost_reference_is_for_the_processor() {
+    /// The units of each picture of [`CAVLC_INTER`].
+    fn cavlc_pictures() -> Vec<Vec<Vec<u8>>> {
         let bytes: Vec<u8> = (0..CAVLC_INTER.len() / 2).map(|i| u8::from_str_radix(&CAVLC_INTER[2 * i..2 * i + 2], 16).unwrap()).collect();
         let mut good: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
         for u in units(&bytes) {
@@ -1490,6 +1511,32 @@ pub(crate) mod tests {
             good.last_mut().unwrap().push(u.to_vec());
         }
         assert_eq!(good.len(), 8);
+        good
+    }
+
+    /// Everything else in the unit is as before, so its first bit alone keeps the file from a core.
+    #[test]
+    fn a_cavlc_file_with_the_first_bit_of_a_unit_set_is_for_the_processor() {
+        let good = cavlc_pictures();
+        assert!(taken(&good));
+        for k in 0..good.len() {
+            for u in 0..good[k].len() {
+                let mut p = good.clone();
+                p[k][u][0] ^= 0x80;
+                assert!(!taken(&p), "picture {k}, unit {u}");
+            }
+            // Side data and the end of a sequence, which no core gets, tell the same about the file.
+            for (unit, fits) in [([0x06, 0x80], true), ([0x86, 0x80], false), ([0x0c, 0x80], true), ([0x8c, 0x80], false)] {
+                let mut p = good.clone();
+                p[k].insert(0, unit.to_vec());
+                assert_eq!(taken(&p), fits, "picture {k}, {unit:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cavlc_file_with_a_lost_reference_is_for_the_processor() {
+        let good = cavlc_pictures();
         assert!(taken(&good));
         for k in 0..7 {
             let mut p = good.clone();

@@ -145,6 +145,22 @@ pub(crate) fn units(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Whether the first bit of a unit is set. H.264 (clause 7.4.1) and HEVC (clause 7.4.2.2) want it to be
+/// 0; a 1 says that the unit is damaged, whatever the rest of it looks like.
+pub(crate) fn marked_damaged(unit: &[u8]) -> bool {
+    unit.first().is_some_and(|b| b & 0x80 != 0)
+}
+
+/// Refuses an H.264 or HEVC packet for a core when any of its units is [`marked_damaged`]: what a core
+/// does with such a unit was never tried.
+// TODO(proof #1217): no unit whose first bit is set is given to a core.
+pub(crate) fn refuse_marked(packet: &[u8]) -> Result<(), String> {
+    if units(packet).into_iter().any(marked_damaged) {
+        return Err("damaged video: the first bit of a unit is set".into());
+    }
+    Ok(())
+}
+
 /// The payload of a whole unit without emulation prevention bytes. Refuses what no encoder writes: a
 /// start code inside, or a prevention byte where none is needed.
 pub(crate) fn payload(b: &[u8]) -> Result<Vec<u8>, String> {
@@ -191,5 +207,21 @@ mod tests {
         let b = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0, 0];
         assert_eq!(units(&b), [&[0x67, 1, 2][..], &[0x68, 3], &[0x65]]);
         assert!(units(&[1, 2, 3]).is_empty());
+    }
+
+    /// Every kind of unit, in H.264 (the kind in the low bits) and in HEVC (above the layer): the first
+    /// bit alone decides, and one such unit among good ones is enough.
+    #[test]
+    fn a_unit_with_its_first_bit_set_is_refused_whatever_its_kind() {
+        for head in 0..=u8::MAX {
+            let set = head >= 0x80;
+            assert_eq!(marked_damaged(&[head, 1, 2]), set, "{head:#x}");
+            for packet in [&[0, 0, 1, head, 1, 0x80][..], &[0, 0, 0, 1, 0x67, 1, 0, 0, 1, head, 1, 0, 0, 1, 0x65, 0x88]] {
+                assert_eq!(refuse_marked(packet).is_err(), set, "{head:#x}");
+            }
+        }
+        // The first bit of any other byte says nothing.
+        assert!(!marked_damaged(&[]) && !marked_damaged(&[0x65, 0x88, 0xff]));
+        assert_eq!(refuse_marked(&[0, 0, 1, 0x65, 0x88, 0xff]), Ok(()));
     }
 }
