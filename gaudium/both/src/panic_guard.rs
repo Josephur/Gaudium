@@ -3,8 +3,9 @@
 //! A panic of code compiled with OpenRattle (`rattle` or `openrattle-native`) does not unwind: it raises a signal on
 //! its thread, SIGILL for a panic, a bad index, an overflow or a division by zero, SIGTRAP for a full stack or OOM,
 //! SIGABRT for a panic or abort of C/Rust code below it. In a build of Rust alone the same signals come from
-//! `abort()`, from an instruction that this processor does not have, or from outside. All of them are called a panic
-//! here. By default the process then dies at once, with work on the card still running. Here the handler parks that
+//! `abort()`, from an instruction that this processor does not have, or from outside. In every build code below Rust
+//! can divide by zero (SIGFPE), and a mapped file can become shorter than what is read of it (SIGBUS). All of them are
+//! called a panic here. By default the process then dies at once, with work on the card still running. Here the handler parks that
 //! thread for good, so what it has lent out stays valid, and an ordinary thread asks the process to stop as SIGTERM
 //! does: the owner of the card finishes its step, drains and closes.
 //!
@@ -39,8 +40,10 @@ pub const LIMIT: Duration = Duration::from_secs(350);
 const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
 const SIGABRT: i32 = 6;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
 const SIGTERM: i32 = 15;
-const SIGNALS: [i32; 3] = [SIGILL, SIGTRAP, SIGABRT];
+const SIGNALS: [i32; 5] = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE];
 const SA_SIGINFO: i32 = 4;
 const SA_RESTART: i32 = 0x1000_0000;
 /// A full stack has no room for the handler.
@@ -126,6 +129,10 @@ struct ParkState {
     active_pages: AtomicPtr<ActivePage>,
     /// Fixed fast array for untracked `is_parked(tid)` callers.
     parked_tids: [AtomicI32; PARKED_TIDS_CAP],
+    /// Of the first panic: the address that the kernel gives with a fault, valid as [`fault_address`] says.
+    address: AtomicU64,
+    /// Of the first panic: the kernel's `si_code`.
+    code: AtomicI32,
 }
 
 // TODO(rusty-bends-overhaul): ParkState, ActiveEntry and ActivePage layouts are verified at runtime
@@ -157,7 +164,9 @@ const _: () = {
     assert!(offset_of!(ParkState, parked_len) == 44);
     assert!(offset_of!(ParkState, active_pages) == 48);
     assert!(offset_of!(ParkState, parked_tids) == 56);
-    assert!(size_of::<ParkState>() == 56 + PARKED_TIDS_CAP * 4);
+    assert!(offset_of!(ParkState, address) == 56 + PARKED_TIDS_CAP * 4);
+    assert!(offset_of!(ParkState, code) == 64 + PARKED_TIDS_CAP * 4);
+    assert!(size_of::<ParkState>() == 72 + PARKED_TIDS_CAP * 4);
     assert!(EXIT_NOT_IN_ORDER == 71);
 };
 
@@ -176,6 +185,8 @@ static STATE: ParkState = ParkState {
     parked_len: AtomicI32::new(0),
     active_pages: AtomicPtr::new(std::ptr::null_mut()),
     parked_tids: [const { AtomicI32::new(0) }; PARKED_TIDS_CAP],
+    address: AtomicU64::new(0),
+    code: AtomicI32::new(0),
 };
 
 /// The guard has asked for the stop.
@@ -254,6 +265,8 @@ struct AsmAbiLayout {
     off_sig_outside: u32,
     size_signal_state: u32,
     exit_not_in_order: u32,
+    off_address: u32,
+    off_code: u32,
 }
 
 /// glibc's `struct sigaction` on x86-64.
@@ -290,8 +303,8 @@ pub fn verify_asm_abi() -> Result<(), String> {
     // SAFETY: `gaudium_panic_abi` returns a `'static` read-only table in `.rodata`.
     let asm = unsafe { &*gaudium_panic_abi() };
     let (sig_term, sig_stops, sig_outside, sig_size) = crate::signals::signal_state_abi();
-    let checks: [(&str, u32, usize); 34] = [
-        ("field_count", asm.field_count, 33),
+    let checks: [(&str, u32, usize); 36] = [
+        ("field_count", asm.field_count, 35),
         ("off_taken", asm.off_taken, offset_of!(ParkState, taken)),
         ("off_thread", asm.off_thread, offset_of!(ParkState, thread)),
         ("off_own", asm.off_own, offset_of!(ParkState, own)),
@@ -325,6 +338,8 @@ pub fn verify_asm_abi() -> Result<(), String> {
         ("off_sig_outside", asm.off_sig_outside, sig_outside),
         ("size_signal_state", asm.size_signal_state, sig_size),
         ("exit_not_in_order", asm.exit_not_in_order, EXIT_NOT_IN_ORDER as usize),
+        ("off_address", asm.off_address, offset_of!(ParkState, address)),
+        ("off_code", asm.off_code, offset_of!(ParkState, code)),
     ];
     for (name, got, want) in checks {
         if got as usize != want {
@@ -364,8 +379,9 @@ pub(crate) struct Info {
     errno: i32,
     code: i32,
     _pad: i32,
-    /// Of the sender, when a process sent it.
+    /// The sender's number, when a process sent it. When the kernel found a fault, the whole word is its address.
     pid: i32,
+    uid: i32,
 }
 
 /// Whether this process sent the signal to itself.
@@ -436,6 +452,10 @@ extern "C" fn park(signal: i32, info: *const Info, _: *mut c_void) {
             // a code above zero is a fault that the kernel found in what the thread itself did
             let own = is_own(info) || (!info.is_null() && (*info).code > 0);
             STATE.own.store(i32::from(own), SeqCst);
+            if !info.is_null() {
+                STATE.address.store((&raw const (*info).pid).cast::<u64>().read(), SeqCst);
+                STATE.code.store((*info).code, SeqCst);
+            }
             STATE.hit.store(signal, SeqCst);
             let bell = STATE.bell.load(SeqCst);
             if bell >= 0 {
@@ -563,6 +583,16 @@ pub struct Hit {
 
 pub fn first_hit() -> Option<Hit> {
     hit().map(|signal| Hit { signal, thread: STATE.thread.load(SeqCst), own: STATE.own.load(SeqCst) != 0 })
+}
+
+/// The address that a fault of the first panic is about: of the instruction for SIGILL and SIGFPE, of the memory for
+/// SIGBUS. `None`: the kernel gave none, or a program sent the signal.
+// TODO(rusty-bends-overhaul): a sender's number is never shown as an address.
+pub fn fault_address() -> Option<u64> {
+    /// The kernel raised it itself and knows no more.
+    const SI_KERNEL: i32 = 0x80;
+    let fault = hit().is_some_and(|signal| ![SIGTRAP, SIGABRT].contains(&signal));
+    (fault && (1..SI_KERNEL).contains(&STATE.code.load(SeqCst))).then(|| STATE.address.load(SeqCst))
 }
 
 /// Whether the guard has asked this process to stop.
@@ -1845,7 +1875,7 @@ fn child_is_left() -> bool {
 
 /// Blocks purely asynchronous signals on the current guard thread so stop requests and external
 /// async signals route to engine threads instead of interrupting the guard. Synchronous trap
-/// signals (`SIGILL`, `SIGTRAP`, `SIGABRT`) remain unblocked so a real fault in the guard enters
+/// signals ([`SIGNALS`]) remain unblocked so a real fault in the guard enters
 /// our handler rather than Linux forcing `SIG_DFL` and killing an open card.
 #[allow(unsafe_code)]
 fn block_async_signals() {
@@ -2038,8 +2068,13 @@ fn watch(bell: i32) {
     line.text("\ngaudium: a panic (").text(match STATE.hit.load(SeqCst) {
         SIGILL => "SIGILL: panic, index, overflow or division",
         SIGTRAP => "SIGTRAP: the stack is full",
+        SIGBUS => "SIGBUS: memory that cannot be read or written, as behind the end of a mapped file that became shorter",
+        SIGFPE => "SIGFPE: arithmetic, as a division by zero in code below Rust",
         _ => "SIGABRT: abort",
     });
+    if let Some(address) = fault_address() {
+        line.text(", at address ").address(address);
+    }
     line.text(") on thread ").number(STATE.thread.load(SeqCst) as usize).text(
         if STATE.own.load(SeqCst) != 0 {
             ". That thread stays parked; the process stops in order.\n"
@@ -2093,6 +2128,14 @@ impl Line {
             }
         }
         self.text(std::str::from_utf8(&out[at..]).unwrap_or("?"))
+    }
+
+    fn address(&mut self, v: u64) -> &mut Self {
+        let mut out = *b"0x0000000000000000";
+        for (i, digit) in out[2..].iter_mut().enumerate() {
+            *digit = b"0123456789abcdef"[(v >> (60 - 4 * i) & 15) as usize];
+        }
+        self.text(std::str::from_utf8(&out).unwrap_or("?"))
     }
 
     /// To standard error, unless its reader hangs.
@@ -2186,6 +2229,11 @@ mod tests {
         let mut l = Line::default();
         l.number(usize::MAX);
         assert_eq!(&l.0[..l.1], usize::MAX.to_string().as_bytes());
+        for v in [0, 0x1000, 0x7f12_3456_789a, u64::MAX] {
+            let mut l = Line::default();
+            l.address(v);
+            assert_eq!(&l.0[..l.1], format!("{v:#018x}").as_bytes());
+        }
     }
 
     /// Wait briefly for a peer `UnixStream` to observe EOF (or `ConnectionReset` when `allow_reset`

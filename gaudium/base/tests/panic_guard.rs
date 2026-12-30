@@ -32,7 +32,7 @@ fn take_the_handlers() {
         assert!(!unsafe { dlopen(file.as_ptr(), 0x102) }.is_null());
         return;
     }
-    for sig in [1, 3, 4, 5, 6, 15] {
+    for sig in [1, 3, 4, 5, 6, 7, 8, 15] {
         // SAFETY: the handler does nothing.
         unsafe { signal(sig, foreign as extern "C" fn(i32) as usize) };
     }
@@ -53,6 +53,32 @@ fn map(file: &Path) -> impl FnOnce() {
     assert_ne!(at, usize::MAX);
     // SAFETY: the mapping made above, which nobody else has.
     move || assert_eq!(unsafe { munmap(at as *mut _, 4096) }, 0)
+}
+
+/// A fault of code below Rust. Says where, if that is known ahead of it.
+#[allow(unsafe_code)]
+fn fault(what: &str, dir: &Path) {
+    match what {
+        "divide" => {
+            // SAFETY: divides by zero, which raises SIGFPE.
+            unsafe { std::arch::asm!("div {0:e}", in(reg) 0u32, inout("eax") 1u32 => _, inout("edx") 0u32 => _) }
+        }
+        "cut" => {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn mmap(at: *mut std::ffi::c_void, n: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+            }
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.join("cut")).unwrap();
+            file.set_len(4096).unwrap();
+            // SAFETY: a shared read-only mapping of a file of one page, which is still mapped when it is read.
+            let at = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, file.as_raw_fd(), 0) } as *const u8;
+            file.set_len(0).unwrap();
+            println!("the fault is at {:#018x}", at as usize + 100);
+            // SAFETY: raises SIGBUS, since the page is no longer in the file.
+            unsafe { at.add(100).read_volatile() };
+        }
+        _ => unreachable!("{what}"),
+    }
 }
 
 fn this_thread() -> u32 {
@@ -176,8 +202,11 @@ fn child() {
     let raise_sig: Option<i32> = match how {
         "raise-ill" => Some(4),
         "raise-trap" => Some(5),
+        "raise-bus" => Some(7),
+        "raise-fpe" => Some(8),
         _ => None,
     };
+    let own_fault = how.strip_prefix("fault-").map(|what| (what.to_string(), dir.clone()));
     std::thread::spawn(move || {
         let _held = hangs.then(|| HELD.lock().unwrap());
         PANICS.store(this_thread(), SeqCst);
@@ -193,7 +222,12 @@ fn child() {
             ran_after_raise_w.store(true, SeqCst);
             return;
         }
-        gaudium_both::trial_panic(kind);
+        match own_fault {
+            Some((what, dir)) => fault(&what, &dir),
+            None => {
+                gaudium_both::trial_panic(kind);
+            }
+        }
         println!("no panic");
         std::process::abort();
     });
@@ -220,7 +254,7 @@ fn child() {
             close(wr);
         }
     }
-    if how == "raise-ill" || how == "raise-trap" {
+    if raise_sig.is_some() {
         let tid = PANICS.load(SeqCst) as i32;
         while !panic_guard::is_parked(tid) {
             assert!(start.elapsed() < Duration::from_secs(10), "{how}: thread never parked");
@@ -410,6 +444,8 @@ fn signals_from_outside_are_not_the_guards() {
     for (how, signal, hit, stops, code) in [
         // external SIGILL records the hit, rings the bell, and returns without parking the owner
         ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_CODE),
+        ("sent-bus", "BUS", "hit: 7 own false", "guard true outside 0", panic_guard::EXIT_CODE),
+        ("sent-fpe", "FPE", "hit: 8 own false", "guard true outside 0", panic_guard::EXIT_CODE),
         ("sent-term", "TERM", "hit: none", "guard false outside 1", 0),
         ("sent-hup", "HUP", "hit: none", "guard false outside 1", 0),
         ("sent-quit", "QUIT", "hit: none", "guard false outside 1", 0),
@@ -423,7 +459,8 @@ fn signals_from_outside_are_not_the_guards() {
         let (ended, err, out, _) = run.end();
         assert_eq!(ended, Some(code), "{how}: {err}{out}");
         assert!(out.contains(hit) && out.contains(stops), "{how}: {err}{out}");
-        if how == "sent-ill" {
+        if ["ILL", "BUS", "FPE"].contains(&signal) {
+            assert!(err.contains(&format!("a panic (SIG{signal}: ")) && !err.contains(", at address"), "{how}: {err}");
             assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
         }
     }
@@ -471,11 +508,26 @@ fn outside_panic_signals_restart_blocked_syscalls() {
 /// In-process `raise(SIGILL)` and `raise(SIGTRAP)` park the calling thread and drain in order.
 #[test]
 fn in_process_raise_parks_for_all_panic_signals() {
-    for (how, sig) in [("raise-ill", 4), ("raise-trap", 5)] {
+    for (how, sig) in [("raise-ill", 4), ("raise-trap", 5), ("raise-bus", 7), ("raise-fpe", 8)] {
         let (ended, err, out, _) = Case::new(how, 0).end();
         assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
         assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {out}");
         assert!(err.contains("That thread stays parked") && err.contains("went well"), "{how}: {err}");
+        assert!(!err.contains(", at address"), "{how}: the sender is no address: {err}");
+    }
+}
+
+/// Faults that the processor raises in code below Rust. The line names the signal and the address.
+#[test]
+fn a_fault_below_rust_ends_in_order_and_names_its_address() {
+    for (how, sig, word) in [("fault-divide", 8, "SIGFPE: "), ("fault-cut", 7, "SIGBUS: ")] {
+        let (ended, err, out, _) = Case::new(how, 0).end();
+        assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
+        assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {err}{out}");
+        assert!(err.contains(&format!("gaudium: a panic ({word}")) && err.contains(", at address 0x") && err.contains("went well"), "{how}: {err}");
+        if let Some(at) = out.lines().find_map(|l| l.strip_prefix("the fault is at ")) {
+            assert!(err.contains(&format!(", at address {at})")), "{how}: {at}: {err}");
+        }
     }
 }
 
