@@ -1,7 +1,8 @@
 // Unit tests of the settings of a reply (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { OPTIONS, GROUPS, settingsFor, withOption, changedOptions, resetOptions, wrongNumber, perModel, replyFields, blocked, readBias } from '../js/lib/options.js';
+import { OPTIONS, GROUPS, settingsFor, withOption, changedOptions, idleOptions, resetOptions, wrongNumber, perModel, replyFields, blocked, readBias } from '../js/lib/options.js';
+import { draw, all, off } from './render.mjs';
 import { DEFAULTS } from '../js/lib/settings.js';
 import { buildBody } from '../js/lib/api.js';
 
@@ -43,6 +44,26 @@ test('the reset takes back the draft tokens too and leaves other models and the 
   assert.deepEqual([names(r, 'a'), names(r, 'b')], [[], ['seed', 'draftTokens']]);
   assert.equal(r.theme, 'dark');
   assert.ok(!perModel('theme') && perModel('seed'));
+});
+
+test('a saved value whose control is hidden is not counted as in use, and the reset clears it (#1341)', async () => {
+  const { ReplyOptions } = await import('../js/ui/options.js');
+  let s = { ...DEFAULTS };
+  for (const [k, v] of [['format', 'schema'], ['schema', '{"type":"integer"}'], ['format', 'text']]) s = withOption(s, 'a', k, v);
+  const head = async (now) => {
+    const root = await draw(ReplyOptions, { settings: settingsFor(now, 'a'), set() {}, props: null, model: 'a', changed: changedOptions(now, 'a'), idle: idleOptions(now, 'a'),
+      onReset() {}, methods: [], efforts: [], drafts: { range: null, value: '' }, onDrafts() {} });
+    const [button] = all(root, (e) => (e.id || e.attrs.id) === 's-reset');
+    return { off: off(button), says: button.parentNode.textContent };
+  };
+  assert.deepEqual([names(s, 'a'), idleOptions(s, 'a').map((o) => o.key)], [[], ['schema']]);
+  assert.equal(replyFields(settingsFor(s, 'a')).response_format, undefined);
+  const before = await head(s);
+  assert.equal(before.off, false);
+  assert.match(before.says, /not in use now: JSON schema/);
+  s = resetOptions(s, 'a');
+  assert.equal(settingsFor(s, 'a').schema, DEFAULTS.schema);
+  assert.equal((await head(s)).off, true);
 });
 
 test('a number out of range is named with the range', () => {

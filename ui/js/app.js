@@ -33,7 +33,7 @@ import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { ownPage, isOld, keepForReload, takeKept, lossText } from './lib/oldpage.js';
 import { OldPageNotice } from './ui/oldpage.js';
 import { blocksOfPath, syncRuntime, wrapMessage, errorMessage, adoptCalls, callIsA2ui, RENDER_TOOL } from './lib/a2ui.js';
-import { perModel, settingsFor, withOption, resetOptions, changedOptions } from './lib/options.js';
+import { perModel, settingsFor, withOption, resetOptions, changedOptions, idleOptions } from './lib/options.js';
 import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed, loadInsightTab, saveInsightTab } from './lib/settings.js';
 
 const settings0 = loadSettings();
@@ -1047,7 +1047,7 @@ export function App() {
       </div>` : null}
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props}
-        reply=${{ tools: toolCount, model: desc.name || servedModel(), changed, onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
+        reply=${{ tools: toolCount, model: desc.name || servedModel(), changed, idle: idleOptions(s.settings, servedModel()), onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
     ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}

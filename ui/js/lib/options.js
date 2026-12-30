@@ -63,11 +63,14 @@ function keep(settings, model, own) {
   return { ...settings, byModel };
 }
 
-// The settings of `model` that differ from the defaults, in the order of the panel.
-export function changedOptions(settings, model) {
+// The settings of `model` that differ from the defaults, in the order of the panel. `idle` are the ones the panel does not show now
+// (a schema while the format is Text): they do nothing, but they come back with their control, so the reset clears them too.
+function differing(settings, model, idle) {
   const s = settingsFor(settings, model);
-  return OPTIONS.filter((o) => (!o.only || o.only(s)) && (o.key === 'draftTokens' ? (s.draftTokens || {})[model] != null : s[o.key] !== DEFAULTS[o.key]));
+  return OPTIONS.filter((o) => (!o.only || o.only(s)) !== idle && (o.key === 'draftTokens' ? (s.draftTokens || {})[model] != null : s[o.key] !== DEFAULTS[o.key]));
 }
+export const changedOptions = (settings, model) => differing(settings, model, false);
+export const idleOptions = (settings, model) => differing(settings, model, true);
 // All of them back to the defaults, for `model` alone: a value kept for every model stays for the others.
 export function resetOptions(settings, model) {
   const own = {};

@@ -22,7 +22,7 @@ function NumberOption({ o, value, dflt, changed, set, why }) {
       placeholder=${o.empty || (dflt != null ? `default: ${dflt}` : 'default')} onInput=${(e) => set(o.key, e.target.value)} /></${Field}>`;
 }
 
-export function ReplyOptions({ settings: s, set, props, model, changed, onReset, tools = 0, methods, efforts, greedyOnlyList, greedyMethod, sampledMethod, drafts, onDrafts }) {
+export function ReplyOptions({ settings: s, set, props, model, changed, idle = [], onReset, tools = 0, methods, efforts, greedyOnlyList, greedyMethod, sampledMethod, drafts, onDrafts }) {
   const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
   const guard = (props && props.loop_guard) || {};
   const guardDefault = (key) => ({ loopRepeats: guard.repeats || null, loopTokens: guard.tokens || null })[key];
@@ -46,8 +46,8 @@ export function ReplyOptions({ settings: s, set, props, model, changed, onReset,
     return html`<${NumberOption} key=${o.key} o=${o} value=${s[o.key]} dflt=${o.param ? def[o.param] : guardDefault(o.key)} changed=${c} set=${set} why=${why} />`;
   };
   return html`<div class="opt-head">
-      <span role="status">${changed.length ? `${changed.length} ${changed.length === 1 ? 'setting differs' : 'settings differ'} from the default` : 'Everything is at its default'}${model ? html` for <b>${model}</b>` : null}.</span>
-      <button class="btn" id="s-reset" disabled=${!changed.length} onClick=${onReset}>Reset to defaults</button>
+      <span role="status">${changed.length ? `${changed.length} ${changed.length === 1 ? 'setting differs' : 'settings differ'} from the default` : 'Everything is at its default'}${model ? html` for <b>${model}</b>` : null}.${idle.length ? ` Saved, but not in use now: ${idle.map((o) => o.label).join(', ')}.` : ''}</span>
+      <button class="btn" id="s-reset" disabled=${!changed.length && !idle.length} onClick=${onReset}>Reset to defaults</button>
     </div>
     ${GROUPS.map((g) => { const own = OPTIONS.filter((o) => o.group === g.id && (!o.only || o.only(s)));
       const body = html`${g.help ? html`<p class="notice">${g.help}</p>` : null}<div class="grid2">${own.map(field)}</div>`;
