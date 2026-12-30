@@ -17,7 +17,7 @@ gaudium --serve ... --ghost-drafts
 ```
 
 `GET /props` then carries `"ghost_drafts": {"enabled": true}` for each model whose engine reports
-its drafts (Qwen3 / Qwen3.5 / Qwen3.8, Qwen4, Muse Glimmer, Gemma 4 and Inkling 2), and the Web UI shows a
+its drafts (Qwen3, Qwen3.5 / 3.6 / 3.8, Qwen4, Muse Glimmer, Gemma 4 and Inkling 2), and the Web UI shows a
 **Ghost drafts** checkbox in its settings (on by default once offered). A server without the
 flag adds nothing to `/props`, and the checkbox is not shown.
 

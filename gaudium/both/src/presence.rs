@@ -59,22 +59,45 @@ impl Presence {
     // TODO(rusty-bends-overhaul): only the kernel's word that the child has ended, or is none of this process's,
     // makes it gone. Every other answer counts as a child that is there.
     pub fn there(&self) -> bool {
+        match self.look() {
+            Look::Error(e) => e != Some(ECHILD),
+            Look::There => true,
+            Look::Ended { .. } => false,
+        }
+    }
+
+    /// Whether the child has ended by a signal or with another code than 0, for as long as nobody has waited for it.
+    pub fn failed(&self) -> bool {
+        matches!(self.look(), Look::Ended { well: false })
+    }
+
+    fn look(&self) -> Look {
         // WNOHANG | WEXITED | WNOWAIT | __WALL
         const LOOK: i32 = 1 | 4 | 0x0100_0000 | 0x4000_0000;
+        const CLD_EXITED: u32 = 1;
         let (kind, id) = match &self.0 {
             By::Handle(handle) => (P_PIDFD, handle.as_raw_fd() as u32),
             #[cfg(not(feature = "openrattle-native"))]
             By::Number(pid) => (P_PID, *pid),
             #[cfg(feature = "openrattle-native")]
-            By::Gone => return false,
+            By::Gone => return Look::Error(Some(ECHILD)),
         };
-        // The fifth integer of the kernel's `siginfo_t`, at byte 16, is the child that has ended, 0 for none.
+        // The kernel's `siginfo_t`: at byte 8 how the child ended, at 16 its number, 0 for none, at 24 its code.
         let mut info = [0u64; 16];
         // SAFETY: `info` has the 128 bytes of a `siginfo_t`.
-        if unsafe { waitid(kind, id, &mut info, LOOK) } == 0 {
-            info[2] as u32 == 0
+        if unsafe { waitid(kind, id, &mut info, LOOK) } != 0 {
+            Look::Error(crate::c_error::last().raw_os_error())
+        } else if info[2] as u32 == 0 {
+            Look::There
         } else {
-            crate::c_error::last().raw_os_error() != Some(ECHILD)
+            Look::Ended { well: info[1] as u32 == CLD_EXITED && info[3] as u32 == 0 }
         }
     }
+}
+
+/// What the kernel says about a child.
+enum Look {
+    There,
+    Ended { well: bool },
+    Error(Option<i32>),
 }

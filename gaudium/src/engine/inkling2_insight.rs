@@ -49,7 +49,6 @@ pub(super) fn tap_model(d: &IkDims) -> TapModel {
         kv_chunk: IK_CHUNK,
         // the hidden state the final mix and the head read last (a NaN or an infinity any
         // application makes reaches it)
-        watchdog_unit: units.saturating_sub(1),
         hidden_name: |a| format!("A{a}_out"),
         query_name: |a| format!("A{a}_qb"),
         kcache_name: |a| format!("A{a}_kcache"),
@@ -70,7 +69,7 @@ mod tests {
         // the global applications: layers 5, 11, 17, 23 of the stack, the looped span's three passes
         assert_eq!(m.attention_units, vec![5, 11, 17, 23, 29, 35, 41, 47]);
         assert_eq!(m.default_radar_unit, Some(35));
-        assert_eq!((m.nkv, m.gq, m.dh, m.hidden_stride, m.watchdog_unit), (8, 3, 128, 2 * 2304, 47));
+        assert_eq!((m.nkv, m.gq, m.dh, m.hidden_stride), (8, 3, 128, 2 * 2304));
         assert_eq!(m.kv_dtype, KvDtype::KvBf16);
         assert_eq!(m.tensor_name(35, crate::nic::options::TapKind::Query), "A35_qb");
     }

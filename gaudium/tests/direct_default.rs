@@ -1812,7 +1812,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
-            "--circuit-breaker is not available",
+            "--circuit-breaker has been retired: the logits of every request are checked for NaN and infinity without it. Omit",
         ),
         (
             &["--busy-wait", "100", "--vision-suite", "missing.json"][..],

@@ -44,9 +44,16 @@ pub const RETIRED_PREFILL: &str =
     "--prefill has been retired: a Direct engine chooses its prompt tiles by itself, and tools/rapid times other programs for them (docs/rapid.md). Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
-/// (the detector is there, its watch on a request went with the graph engines)
-pub const UNWATCHED: &str =
-    "--circuit-breaker is not available: no Direct engine lets it watch a request yet. Omit it and its settings. A server ends a reply that repeats itself without it (--loop-guard)";
+
+/// `flag`: `--circuit-breaker` or the one of its settings that was given.
+pub fn retired_breaker(flag: &str, mode: &str) -> String {
+    let loops = match mode {
+        "--serve" => " A server also ends a reply that repeats itself: --loop-guard is on by default, and --loop-guard 8,128 is as strict as the breaker was.",
+        "--generate" => " A reply that repeats itself ends at --max-new.",
+        _ => "",
+    };
+    format!("{flag} has been retired: the logits of every request are checked for NaN and infinity without it.{loops} Omit --circuit-breaker and its settings")
+}
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -355,7 +362,8 @@ pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
 }
 
 fn refuse_front(front: &DirectFront) -> ! {
-    front.refuse_retired();
+    // (a server has refused a retired option before it reads its Direct ones)
+    front.refuse_retired("--generate");
     eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on supported Direct models, --prompt-store and --load-threads)");
     std::process::exit(2);
 }

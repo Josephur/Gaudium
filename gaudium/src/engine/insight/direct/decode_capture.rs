@@ -409,7 +409,6 @@ mod tests {
             kv_dtype: kv_cache::KvDtype::KvBf16,
             kv_chunk: 4096,
             default_radar_unit: Some(1),
-            watchdog_unit: 3,
             hidden_name: |i| format!("L{i}_out"),
             query_name: |i| format!("L{i}_qb"),
             kcache_name: |i| format!("L{i}_kcache"),
