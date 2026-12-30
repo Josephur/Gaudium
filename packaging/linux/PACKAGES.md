@@ -5,8 +5,8 @@ the system. Like the archive they contain **no Intel Gaudi software and no compi
 install the Intel Gaudi driver, firmware and SDK from Intel, then build the kernels on the host.
 
 **A machine of your own cannot run a model with this package yet**
-(<https://github.com/Josephur/Gaudium/issues/1132>): a Direct engine also needs a grant for the card, a scheduler
-configuration and, for some models, Gaudium's own firmware. `docs/upgrading.md` lists every part, the options
+(<https://github.com/Josephur/Gaudium/issues/1132>): a Direct engine also needs a scheduler
+configuration, a build of the driver library that it knows and, for some models, Gaudium's own firmware. `docs/upgrading.md` lists every part, the options
 that changed since older versions and the way back to one.
 
 | Path | What |
@@ -34,15 +34,17 @@ that changed since older versions and the way back to one.
    sudo gaudium-build-kernels
    ```
 
-3. Configure Direct startup in `/etc/gaudium/gaudium.env`: set `GAUDIUM_H6=/path/to/h6_file`
-   (or pass `--h6 <file>` in `GAUDIUM_SERVE_ARGS`), name the model and server options
+3. Configure Direct startup in `/etc/gaudium/gaudium.env`: name the model and server options
    (`GAUDIUM_SERVE_ARGS=--model /path/to/model --max-ctx 32768`), and set an API key when the port
-   is reachable from other machines.
+   is reachable from other machines. `GAUDIUM_H6=auto` takes the coefficient table of the Direct
+   engines from the installed `libSynapse.so`; a settings file from an older package needs that line.
+   The service takes a lock of its own on the machine's one card (`--own-card-lock`). Where a card
+   queue hands out the card, set `GAUDIUM_CARD_LOCK=` (empty) there.
 4. Start the service, and at boot if wanted: `sudo systemctl enable --now gaudium`.
    `journalctl -u gaudium -f` shows the server's log; the API and the Web UI answer on port 8090.
 
-After an SDK upgrade, run `gaudium-build-kernels` again and update `GAUDIUM_H6` if the SDK
-coefficient file changed (Direct engines compile no Synapse recipe cache).
+After an SDK upgrade, run `gaudium-build-kernels` again, and if `GAUDIUM_H6` names a file, check that it is
+still the right one (Direct engines compile no Synapse recipe cache).
 
 Only one process may open the card at a time: stop the service cleanly (`systemctl stop gaudium`)
 before running anything else on it. Never `kill -9` (`SIGKILL`) or `docker rm -f` an active

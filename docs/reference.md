@@ -284,7 +284,8 @@ Usage: gaudium run --model <checkpoint> [options]
 
   --model <path>      Checkpoint directory (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --h6 <file>         Direct coefficient file, or auto to take it from the vendor's
+                      installed libSynapse.so (GAUDIUM_H6)
   --prompt <text>     Text input (default: "The capital of France is")
   --prompt-file <file>  Read prompt text from a file
   --chat              Apply the checkpoint's chat format
@@ -301,7 +302,8 @@ Usage: gaudium serve --model <id>=<checkpoint> [options]
 
   --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)
   --kernels <dir>         Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)
+  --h6 <file>             Direct coefficient file for every alias, or auto to take
+                          it from the vendor's installed libSynapse.so (GAUDIUM_H6)
   --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)
   --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)
   --max-ctx <N>           Default context capacity (4096 tokens)
@@ -317,7 +319,8 @@ Usage: gaudium embed --model <checkpoint> --prompt <text> [options]
 
   --model <path>      Embedding checkpoint (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --h6 <file>         Direct coefficient file, or auto to take it from the vendor's
+                      installed libSynapse.so (GAUDIUM_H6)
   --prompt <text>     Input text (repeat to batch several inputs)
   --max-ctx <N>       Context capacity (default: 4096 tokens)
   --embed-batch <N>   Packed token budget (default: 512)
@@ -509,6 +512,15 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         names them. Opt-in (default: the layer starts and the environment
                         is left as it is). Processes the engine starts (--vision-suite
                         rows) inherit the setting
+  --own-card-lock       For a machine without a card queue, where nothing else hands out
+                        the card: this process takes a lock of its own on its one card
+                        and keeps it until it ends. Without it a load that no queue
+                        started is refused. Refused itself where a queue is installed or
+                        one of its variables is set (GAUDI_CARD_OWNER,
+                        GAUDI_CARDLOCK_DIR, GAUDI_LIVE_DIR, GAUDIUM_LIVE_ROOT,
+                        GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,
+                        GAUDIUM_CARDS or IG_PCI, and while another program has the card
+                        open. A card that was just given back is waited for up to 60 s
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of

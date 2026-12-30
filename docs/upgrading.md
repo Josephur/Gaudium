@@ -19,8 +19,8 @@ previous release until that issue is closed. These are the parts a Direct engine
 | Part | Where it comes from | In the package |
 |---|---|---|
 | Kernels built for this version | `make -C kernels` or `gaudium-build-kernels`. **Build them again for every version**: each program is compared with the digest the engine was built for. | sources only |
-| The coefficient table (H6), named with `--h6 FILE` or `GAUDIUM_H6` | your Intel Gaudi SDK. The engine checks its digest. | no, and no tool extracts it yet |
-| A grant for the card: the variables `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR` | a card queue that hands out the card | no |
+| The coefficient table (H6), named with `--h6 FILE` or `GAUDIUM_H6` | your Intel Gaudi SDK: `--h6 auto` takes it from the installed `libSynapse.so`, which it reads as a file and never loads. The engine checks its digest. | no |
+| A grant for the card: the variables `GAUDI_CARD_OWNER` and `GAUDI_CARDLOCK_DIR` | a card queue that hands out the card. On a machine without one, put [`--own-card-lock`](server.md#a-machine-without-a-card-queue) in front of the command. | the service file has the option |
 | The scheduler configuration, named in `SCAL_CFG_OVERRIDE_PATH` | the G2CFirm SDK | no |
 | The driver library (`libhl-thunk.so`) and `libscal.so` in a build the engine knows | your Intel Gaudi SDK, at the release this version was tested with | no |
 | Gaudium's own firmware image, for Qwen3.6-35B-A3B, Qwen4-35B-A3B, Inkling 2 and NemoChonk | G2CFirm | no |
@@ -40,7 +40,7 @@ no card. The command is good when it ends with
 the card's HBM size is unknown: the driver did not answer on /nonexistent
 ```
 
-Any other message names what to change. A good end here means that **the start is accepted**. It is no result of a
+Leave out `--own-card-lock` here, because it asks for the card first. Any other message names what to change. A good end here means that **the start is accepted**. It is no result of a
 card. What this cannot tell: whether the model fits on the card, whether every
 kernel is the right one, and whether the grant and the firmware are in order. A NIC profile has a check of its
 own: `gaudium --direct-nic-profile preflight DIR`. `--mock-engine` is no check of a command:
@@ -53,7 +53,7 @@ server with two or more models is less strict: see [below the table](#good-to-kn
 
 | Old | Now |
 |---|---|
-| no `--h6` | Add `--h6 FILE` or set `GAUDIUM_H6`. |
+| no `--h6` | Add `--h6 auto` or `--h6 FILE`, or set `GAUDIUM_H6` to one of them. |
 | `--no-comm-layer` before `--serve` or `--generate` | Leave it out. The Direct engines do not start that layer. `--no-comm-layer --doctor` and the card tests (`--nic-selftest`, `--mme-selftest`, `--probe-copy`, `--probe-park-copy`) still take it. |
 | `--nic-firmware IMAGE` with `--context-radar`, `--mind-reader` or `--observatory` | Stage a profile once and name it with `--direct-nic DIR`. Qwen4 needs `--q4-direct-nic DIR --q4-direct-plan token --q4-direct-g2r1 reports` instead. See [Direct NIC profiles](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). |
 | `--nic-firmware IMAGE` with `--steer` | Leave out `--nic-firmware`. |

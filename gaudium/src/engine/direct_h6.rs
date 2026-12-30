@@ -264,7 +264,7 @@ mod tests {
         drop(private);
         assert!(!file.exists());
         // the made-up bytes are not the table that this build runs
-        let e = extract(&second.join(LIBRARY), |file| crate::engine::direct_load::check_h6(file)).unwrap_err();
+        let e = extract(&second.join(LIBRARY), |file| crate::engine::direct_load::check_h6(file)).map(drop).unwrap_err();
         assert!(e.contains("another SDK release"), "{e}");
         assert_eq!(resolve("table.bin".into()), Ok("table.bin".into()));
     }

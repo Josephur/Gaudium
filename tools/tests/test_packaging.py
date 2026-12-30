@@ -108,6 +108,18 @@ class Packaging(unittest.TestCase):
             return {m.name.removeprefix(NAME + "/"): tar.extractfile(m).read() for m in tar if m.isfile()}
 
 
+class Service(unittest.TestCase):
+    def test_the_service_takes_the_card_by_itself_and_a_setting_can_switch_that_off(self):
+        linux = ROOT / "packaging/linux"
+        unit = (linux / "gaudium.service").read_text().splitlines()
+        self.assertIn("Environment=GAUDIUM_CARD_LOCK=--own-card-lock", unit)
+        # an unquoted variable that is empty is no argument at all (systemd.service(5))
+        self.assertIn("ExecStart=/usr/bin/gaudium $GAUDIUM_CARD_LOCK --serve $GAUDIUM_SERVE_ARGS", unit)
+        settings = [line for line in (linux / "gaudium.env").read_text().splitlines() if not line.startswith("#")]
+        self.assertIn("GAUDIUM_H6=auto", settings)
+        self.assertFalse([line for line in settings if line.startswith("GAUDIUM_CARD_LOCK")])
+
+
 class CargoArchive(Packaging):
     def test_the_ordinary_archive_is_the_default_and_holds_every_licence_it_names(self):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"))
