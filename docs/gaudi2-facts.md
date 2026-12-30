@@ -310,3 +310,25 @@ Rules:
 - **What to do:** Count active rows per core. When the counts are uneven, compare dynamic assignment with a flattened grid that distributes those rows across cores.
 - **Numbers:** 24 active TPC cores; dynamic active-row load balancing paired with VLM caching, `x2` dual-issue, and `SW_L0CS` shaved -5.60 ms/tile (+3.43% wall / +3.39% compute) on HL-225.
 - **Source:** HL-225 card measurements (A), [measurement record](https://github.com/Josephur/Gaudium/issues/1378).
+
+
+### [G2-031] A core without work in one TPC launch starts the next kernel late
+- **Category:** scheduling
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** A TPC core that has no box in a launch starts its box of the next launch late. The delay grows with the size of that kernel's text, and the matrix engines wait for the last core. That the instruction fetch is lost behind an empty launch is an inference, not proved.
+- **What to do:** In short launches of a step (fewer rows than cores), give every core a box and let the kernel return at once past its data. Check each kernel's guard on the index space first, and measure the gain in the server: command line runs showed about twice the saving.
+- **Numbers:** Start after 16 us instead of 3.8 us (44 KB text), 3.5 instead of 0.25 us (18 KB), 1.5 instead of 0.1 to 0.2 us (2.7 KB). Together with folded channel scales and one drafter program: Qwen3.8-27B with FP8 weights 2.0 to 3.1 % faster decode at 8K to 250K, BF16 weights no change.
+- **Source:** HL-225 card measurements, issue #1460, PR #1469
+
+
+### [G2-032] Strict FP32 batch products are slow for small recurrent state sums
+- **Category:** hardware
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** In a decode step of a gated DeltaNet layer (48 value heads), forming the state sums as strict FP32 batch products on the matrix engines takes longer than the vector cores need for the same sums.
+- **What to do:** Keep the state sums of short steps on the vector cores. Use the matrix engines for them in prompt tiles only.
+- **Numbers:** Two products took about 17 us (FP8 weights) and 35 us (BF16 weights). The whole recurrence kernel takes about 34 us a layer, 45 % of it in the state sums (about 15 us).
+- **Source:** HL-225 card measurements, issue #1471
