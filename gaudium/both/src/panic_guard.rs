@@ -476,6 +476,7 @@ pub fn install() -> Result<(), String> {
     static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
     STARTED
         .get_or_init(|| {
+            crate::signals::left_alone();
             #[cfg(feature = "openrattle-native")]
             {
                 verify_asm_abi()?;
@@ -525,14 +526,14 @@ type Handler = extern "C" fn(i32, *const Info, *mut c_void);
 
 /// As `signal` sets a handler, but this one learns who sent the signal.
 #[cfg(not(feature = "openrattle-native"))]
-pub(crate) fn set_stop_handlers(signals: [i32; 2], handler: Handler) {
-    set_raw(signals, handler as usize, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
+pub(crate) fn set_stop_handler(signal: i32, handler: Handler) {
+    set_raw([signal], handler as usize, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
 }
 
-/// Sets a raw C/assembly SA_SIGINFO handler address for the stop signals.
+/// Sets a raw C/assembly SA_SIGINFO handler address for a stop signal.
 #[cfg(feature = "openrattle-native")]
-pub(crate) fn set_raw_stop_handlers(signals: [i32; 2], handler: usize) {
-    set_raw(signals, handler, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
+pub(crate) fn set_raw_stop_handler(signal: i32, handler: usize) {
+    set_raw([signal], handler, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
 }
 
 #[allow(unsafe_code)]
