@@ -2462,6 +2462,8 @@ mod direct_binding {
             streamed: None,
         };
         let ask = |card: u64, action: &str, more: &str| {
+            // (each question goes to a server that has started again after the last change)
+            crate::signals::term_flag().store(false, std::sync::atomic::Ordering::Release);
             let body = json::parse_json(&format!(r#"{{"action":"{action}","id":"glim"{more}}}"#)).unwrap();
             let out = Arc::new(Mutex::new(Vec::new()));
             let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
