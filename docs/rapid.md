@@ -33,6 +33,8 @@ Use the exact `--model` selector below on `plan`, `init`, and `run` (`next` inhe
 | `qwen3` | Qwen3-8B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (40,960) |
 | `qwen3.6` | Qwen3.6-35B-A3B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (8,192) |
 | `qwen3.8` | Qwen3.8-27B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (262,144) |
+| `holo4-27b` | Holo4-27B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (untested on card) |
+| `holo4-35b` | Holo4-35B-A3B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (untested on card) |
 | `qwen4` | Qwen4-35B-A3B (1) | BF16 weights & KV | Order only (block verifier; lookup table in RAM) | 32 / 4,096 | Quick (262,144; 1M blocked by #748) |
 
 All single-card models run 1 lane, K=0, BF16, zero extra scratch (`--reserve-mib 0`), prefill from position 0, and 1-row decode after a positive prefix. Keep `--reserve-mib auto` on `nano`/`flash`.
@@ -180,7 +182,7 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 | `next` / `status` / `finish` | Add batches to an open session, inspect progress (`--until-ready`), or drain after queued rounds. |
 | `attach` / `collect` / `cancel` | Reconnect to a detached run, fetch an unfollowed finished run, or withdraw/stop a session. |
 | `report` | Print ranked report from a session ID or directory (`--json` for machine output). |
-| `live` | Open-ended real-time Nano session: `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`, `export-kernels`, `promote` (1 JSON line in/out). |
+| `live` | Open-ended real-time session (all models; 1..8 cards on `nano`/`flash`, 1 card on other Direct families): `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`, `export-kernels`, `promote` (1 JSON line in/out). |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
 **Key options:** `--kv bf16|fp8` (NemoChonk), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
@@ -189,21 +191,28 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 
 ---
 
-## Live session (Nano, real-time single-candidate mode)
+## Live session (all models, single-card & multi-card real-time mode)
 
-For interactive or adaptive search without a 20-candidate batch cap, keep Nano loaded on one yielding card and send one candidate at a time (one command in, one compact JSON line out).
+For interactive or adaptive search without a 20-candidate batch cap, keep a model loaded on a yielding card grant and send one candidate at a time (one command in, one compact JSON line out). `nano` and `flash` run on `rapid-stage` across `1..8` cards (`--cards`, `--pipeline`, switches, orders, and TPC `.c`/`.o` kernels); all other Direct models (`gemma4`, `gemma4-e4b`, `gemma4-12b`, `gemma4-31b`, `inkling2`, `muse`, `qwen3`, `qwen3.6`, `qwen3.8`, `holo4-27b`, `holo4-35b`, `qwen4`) run on `rapid-family` on 1 card in BF16 (priority weights and captured `.order` schedules; unsupported switches, kernels, or `--cards > 1` are refused cleanly).
 
 **1. Start a session** (use `--prepare-only` first to verify off card; add `--reload` to reload automatically after clean queue yields when health passes):
 ```bash
+# Single-card Nano (256K):
 tools/rapid live start --model nano --context 262144 --prompt stream --reload
+# Four-card Flash (default 4 cards):
+tools/rapid live start --model flash --cards 4 --context 8192 --prompt stream
+# Single-card Direct family (Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4):
+tools/rapid live start --model qwen3.8 --context 8192 --prompt stream
 # Prints: Session ID <SID>  followed by a ready JSON line.
 ```
 
-**2. Set the active workload** (`decode`, 8K `prefill`, or deep `prefill` up to loaded `--context`):
+**2. Set the active workload** (`decode`, 8K `prefill`, multi-card `--pipeline` `prefill`, or deep `prefill` up to loaded `--context`):
 ```bash
 tools/rapid live workload <SID> decode --prefix 1024 --rows 1 --samples 5 --control-every 5
-# Or deep prefill:
+# Or deep prefill (NemoChonk):
 tools/rapid live workload <SID> prefill --prefix 245760 --rows 1024 --samples 3 --control-every 5
+# Or multi-card Flash multi-tile prefill:
+tools/rapid live workload <SID> prefill --prefix 0 --rows 4096 --tile 1024 --pipeline 4 --samples 3
 ```
 
 **3. Audit `.c` kernel edits off card before spending a try** (`tpc-clang -S` with exact `kernels.mk` `-x c++` flags: checks `.text` bytes vs 64 KiB cap, VLM local-memory `st_l_v`/`ld_l_v` counts separated by immediate vs register addressing, `set_indx`, `nop`, hardware loop depth `>= 4` `#1321` risk, and Small-VLM 16 KiB errors; pass a directory to `--save-asm` when checking multiple kernels):
@@ -254,10 +263,10 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 
 - **Stage timing.** One prompt tile or one decode step at one context depth, 2–20 samples on one load. Ranks leads above ~3% against that load's control; not a serving speed.
 - **Replay timing and checks.** Single-run read/generate figures are indicative only (control fill and `--full`; quick mode prints no candidate speed). Compares tokens and score digests at checked positions, not K/V rows or (on single-card families) state between blocks.
-- **Quick mode** (models nano, flash, qwen3, qwen3.6, qwen3.8, qwen4). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
-- **Gemma 4, Inkling 2, Muse, Qwen3, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
+- **Quick mode** (models nano, flash, qwen3, qwen3.6, qwen3.8, holo4-27b, holo4-35b, qwen4). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
+- **Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
 - **NemoChonk wide command area (#745).** Rapid runs every NemoChonk load in the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles by default; the preflight and report print in capitals when the control is not the served program. Four-card Flash and contexts above 262,144 are not affected.
-- **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers; 1-card Nano and 4-card Flash card-qualified). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken (Qwen4 at 1,048,576 is refused by the engine, #748).
+- **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers in both batch and `live` modes; 1-card Nano and 4-card Flash batch card-qualified; multi-card `live` and non-NemoChonk `live` are host-tested pending on-card qualification). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken (Qwen4 at 1,048,576 is refused by the engine, #748).
 
 **Not good at. It runs, but the answer is weak. Use the named tool.**
 

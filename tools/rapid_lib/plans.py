@@ -44,10 +44,10 @@ DIRECT = {"muse": (8192,1024), "gemma4": (4096,4096),
 # Keep checkpoint identity in captures even when two models use one adapter.
 ADAPTER = {name:name for name in DIRECT}
 ADAPTER.update({"gemma4-e4b":"gemma4", "gemma4-12b":"gemma4", "gemma4-31b":"gemma4",
-                "qwen3.6":"qwen3", "qwen3.8":"qwen3"})
+                "qwen3.6":"qwen3", "qwen3.8":"qwen3", "holo4-27b":"qwen3", "holo4-35b":"qwen3"})
 # The longest context each checkpoint is rated for. The engine's check of the actual load still decides.
 RATED = {"nano": 1 << 20, "flash": 1 << 20, "muse": 1 << 20, "inkling2": 1 << 20, "qwen4": 1 << 20,
-         "qwen3": 40960, "qwen3.6": 262144, "qwen3.8": 262144,
+         "qwen3": 40960, "qwen3.6": 262144, "qwen3.8": 262144, "holo4-27b": 262144, "holo4-35b": 262144,
          "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144}
 # Default context, maximum context, alignment.
 DIRECT = {name:(DIRECT[family][0], RATED[name], DIRECT[family][1]) for name,family in ADAPTER.items()}
@@ -61,7 +61,7 @@ GENERATE = 32
 WINDOW = 2
 LADDER = (8192, 32768, 65536, 131072, 249856, 524288)
 # Models whose runner can continue from a position the control kept. With the others every candidate fills the whole context.
-WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "qwen4")
+WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "holo4-27b", "holo4-35b", "qwen4")
 # The longest replay of each checkpoint that ran to its end on a card, and a longer one that was tried and did not.
 # Evidence, not a limit: the plan says when a replay goes beyond it. The guide lists the sessions. Update both together.
 REPLAYED = {"nano": 1 << 20, "flash": 8192, "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144,
@@ -77,6 +77,26 @@ FIRST = {"prefill": ("vector-first", "late", "alternate", "group", "unlock", "la
 
 # What a baseline may name. Everything it leaves out stays as the engine resolved it for the session.
 BASELINE = {"prefill": ("tile", "pipeline", "chain", "time"), "decode": ("time",)}
+
+
+def default_cards(model):
+    return 4 if model == "flash" else 1
+
+
+def default_model(cards):
+    return "flash" if (cards or 1) >= 4 else "nano"
+
+
+def default_rows(phase, model):
+    if phase == "decode":
+        return 1
+    return 32 if model == "qwen4" else 1024
+
+
+def default_prefix(phase, model):
+    if phase == "prefill":
+        return 0
+    return 32 if model == "qwen4" else 1024
 
 
 def baseline_option(text):

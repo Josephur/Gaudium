@@ -1905,7 +1905,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/engine/rapid/`
 
 - `group.rs`: Card-free validation for a single ordered set of workers and the evidence they return
-- `live.rs`: Open-ended Unix-socket live Rapid session for real-time single-candidate screening
+- `live.rs`: Open-ended Unix-socket live Rapid session for real-time single-candidate screening (1..=8 cards)
+- `live_wire.rs`: Shared Unix-socket JSON wire protocol helpers for live Rapid sessions across runners
 - `mod.rs`: The Rapid runner of the NemoChonk models: a resident load that replays candidate programs
 - `overlay.rs`: The candidate's programs that are on the card beside the load's own
 - `plan.rs`: Portable, card-free decisions shared by the experiment runner and host tests

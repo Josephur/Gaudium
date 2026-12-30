@@ -2738,6 +2738,127 @@ sys.stdin.readline()
         self.assertIn(f"tools/rapid live export-kernels {sid} 1", s_cmd.stderr)
         self.assertIn(f"tools/rapid live promote {sid} 1", s_cmd.stderr)
 
+    def test_live_start_multicard_and_all_models_resolution(self):
+        # Default model/card pairing mirrors plan/run: 1..3 -> nano, 4..8 -> flash, flash -> 4 cards.
+        d1 = live.resolve_live_start()
+        self.assertEqual((d1["model"], d1["cards"], d1["context"], d1["runner"], d1["family"]),
+                         ("nano", 1, 8192, "rapid-stage", "nemochonk"))
+        d2 = live.resolve_live_start(cards=2)
+        self.assertEqual((d2["model"], d2["cards"], d2["runner"]), ("nano", 2, "rapid-stage"))
+        d4 = live.resolve_live_start(cards=4)
+        self.assertEqual((d4["model"], d4["cards"], d4["runner"]), ("flash", 4, "rapid-stage"))
+        fl = live.resolve_live_start(model="flash")
+        self.assertEqual((fl["model"], fl["cards"], fl["runner"]), ("flash", 4, "rapid-stage"))
+        fl8 = live.resolve_live_start(model="flash", cards=8, context=32768, kv="fp8", reserve_mib="0", idle=300)
+        self.assertEqual((fl8["cards"], fl8["context"], fl8["kv"], fl8["reserve_mib"], fl8["idle"]),
+                         (8, 32768, "fp8", "0", 300))
+
+        # Every single-card Direct model resolves to rapid-family and refuses unsupported configs off card.
+        for model, (default_ctx, cap, step) in plans.DIRECT.items():
+            with self.subTest(model=model):
+                res = live.resolve_live_start(model=model)
+                self.assertEqual(res["model"], model)
+                self.assertEqual(res["cards"], 1)
+                self.assertEqual(res["context"], default_ctx)
+                self.assertEqual(res["kv"], "bf16")
+                self.assertEqual(res["reserve_mib"], "0")
+                self.assertEqual(res["runner"], "rapid-family")
+                self.assertEqual(res["family"], plans.ADAPTER[model])
+                with self.assertRaisesRegex(ValueError, "rapid-family"):
+                    live.resolve_live_start(model=model, cards=2)
+                with self.assertRaisesRegex(ValueError, "BF16 KV"):
+                    live.resolve_live_start(model=model, kv="fp8")
+                with self.assertRaisesRegex(ValueError, "reserve"):
+                    live.resolve_live_start(model=model, reserve_mib="64")
+                with self.assertRaisesRegex(ValueError, "--context"):
+                    live.resolve_live_start(model=model, context=cap + step)
+                with self.assertRaisesRegex(ValueError, "--context"):
+                    live.resolve_live_start(model=model, context=step + 1)
+
+        # Invalid NemoChonk and global live start parameters fail off card.
+        for bad in (
+            dict(model="unknown"),
+            dict(cards=0),
+            dict(cards=9),
+            dict(idle=0),
+            dict(idle=901),
+            dict(kv="int8"),
+            dict(model="nano", context=1000),
+            dict(model="nano", reserve_mib="-1"),
+            dict(model="nano", reserve_mib="99999"),
+        ):
+            with self.assertRaises(ValueError):
+                live.resolve_live_start(**bad)
+
+        # CLI live start exposes --cards and all models, and refuses invalid combinations before site calls.
+        help_start = run("live", "start", "--help")
+        self.assertIn("--cards", help_start)
+        self.assertIn("holo4-27b", help_start)
+        self.assertIn("holo4-35b", help_start)
+        err_mc = run("live", "start", "--model", "gemma4", "--cards", "2", success=False)
+        self.assertIn("rapid-family", err_mc)
+        err_kv = run("live", "start", "--model", "qwen3.8", "--kv", "fp8", success=False)
+        self.assertIn("BF16 KV", err_kv)
+        err_res = run("live", "start", "--model", "nano", "--reserve-mib", "99999", success=False)
+        self.assertIn("reserve-mib", err_res)
+
+    def test_live_pipeline_and_nested_workload_control_ms(self):
+        wl = live.build_workload_request("prefill", prefix=0, rows=4096, tile=1024, pipeline=2)
+        self.assertEqual(wl["pipeline"], 2)
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            live.build_workload_request("prefill", prefix=0, rows=1024, tile=1024, pipeline=2)
+        with self.assertRaisesRegex(ValueError, "pipeline"):
+            live.build_workload_request("decode", prefix=1024, rows=1, pipeline=2)
+        with self.assertRaisesRegex(ValueError, "tile"):
+            live.build_workload_request("decode", prefix=1024, rows=1, tile=2)
+
+        tr = live.build_try_request("pipe2", tile=1024, pipeline=2)
+        self.assertEqual(tr["pipeline"], 2)
+        with self.assertRaisesRegex(ValueError, "either priority weights or an explicit --order"):
+            live.build_try_request("both", priority='{"matrix":1}', order_path="/tmp/a.order", order_sha384="a" * 96)
+
+        self.assertIn("--pipeline", run("live", "workload", "--help"))
+        self.assertIn("--pipeline", run("live", "try", "--help"))
+
+        # Runner workload responses store control_ms inside nested `workload`; top20 and drift checks must read it.
+        ledger = self.temp / "nested-ledger.jsonl"
+        entries = [
+            {"ok": True, "cmd": "workload", "workload": {"phase": "prefill", "prefix": 0, "rows": 4096, "control_ms": 200.0}},
+            {"ok": True, "cmd": "control", "control_ms": 201.0, "drift_pct": 0.5},
+            {"ok": True, "cmd": "try", "seq": 1, "id": "pipe2", "status": "ok", "exact": True,
+             "phase": "prefill", "prefix": 0, "rows": 4096, "change": "pipeline=2",
+             "med_ms": 180.0, "control_ms": 200.0, "delta_pct": 10.0, "compute_delta_pct": 10.0,
+             "drift_pct": 0.5, "signature": "1122334455667788"},
+        ]
+        ledger.write_text("".join(json.dumps(e) + "\n" for e in entries))
+        top_md = self.temp / "top20.md"
+        live.update_top20(ledger, top_md, session_label="nested-test")
+        text = top_md.read_text()
+        self.assertIn("200.000", text)
+        self.assertIn("pipe2", text)
+        self.assertIn("above drift — confirm & promote", text)
+        leaders = live.above_drift_leaders(ledger)
+        self.assertEqual([x["id"] for x in leaders], ["pipe2"])
+
+    def test_holo4_models_and_init_defaults(self):
+        for model in ("holo4-27b", "holo4-35b"):
+            with self.subTest(model=model):
+                self.assertIn(model, plans.MODELS)
+                self.assertIn(model, plans.WINDOWS)
+                self.assertEqual(plans.ADAPTER[model], "qwen3")
+                self.assertEqual(plans.RATED[model], 262144)
+                out = run("plan", "prefill", "--model", model, "--replay", "max")
+                self.assertIn(f"NO REPLAY OF {model} HAS RUN ON A CARD", out)
+                self.assertIn("262144 context", out)
+
+        # init picks model-aware default cards (flash -> 4) and rows (qwen4 -> 32) and refuses --baseline on DIRECT.
+        flash_items = json.loads(run("init", "prefill", "--model", "flash", "--rows", "4096"))
+        self.assertTrue(any(item.get("pipeline") == 2 for item in flash_items), flash_items)
+        qwen4_items = json.loads(run("init", "prefill", "--model", "qwen4"))
+        self.assertEqual(len(qwen4_items), 20)
+        err_base = run("init", "prefill", "--model", "gemma4", "--baseline", '{"prefill":{"chain":true}}', success=False)
+        self.assertIn("Remove --baseline", err_base)
+
 
 if __name__ == "__main__":
     unittest.main()
