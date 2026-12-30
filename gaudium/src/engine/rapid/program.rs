@@ -495,7 +495,7 @@ mod non_movable_tests {
     use super::*;
     use g2cf_exec::arena::Arena;
     use g2cf_exec::packets::dag::EdmaTransfer;
-    use g2cf_exec::Element;
+    use g2cf_exec::tpc::Element;
 
     #[test]
     fn non_movable_dag_records_graph_and_node_counts_without_reordering() {

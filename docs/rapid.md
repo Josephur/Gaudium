@@ -19,8 +19,8 @@ Use the exact `--model` selector below on `plan`, `init`, and `run` (`next` inhe
 
 | `--model` | Checkpoint (cards) | Resolved formats | What you can change | Default rows / ctx | Replay mode (longest card-verified) |
 |---|---|---|---|---|---|
-| `nano` | NemoChonk Nano (1) | FP8-V2 experts, BF16 elsewhere | Order, `tile`, `pipeline`, `chain`, `time`, `--baseline`, `.c` TPC kernels | 1,024 / 8,192 | Quick (1,048,576) |
-| `flash` | NemoChonk Flash (4) | FP8-V2 experts, BF16 elsewhere | Same as `nano` | 1,024 / 8,192 | Quick (8,192) |
+| `nano` | NemoChonk Nano (1) | Batch: FP8-V2 experts, BF16 elsewhere; Live: pure BF16 (`experts=file`) unless `--experts`/`--precision` given | Order, `tile`, `pipeline`, `chain`, `time`, `--baseline`, `.c` TPC kernels | 1,024 / 8,192 | Quick (1,048,576) |
+| `flash` | NemoChonk Flash (4) | Batch: FP8-V2 experts, BF16 elsewhere (override with `--precision`/`--experts`) | Same as `nano` | 1,024 / 8,192 | Quick (8,192) |
 | `gemma4` | Gemma 4 E2B (1) | BF16 weights & KV | Order (`priority` or `order`) only | 1,024 / 4,096 | Whole fill (131,072) |
 | `gemma4-e4b` | Gemma 4 E4B (1) | BF16 weights & KV | Order only | 1,024 / 4,096 | Whole fill (131,072) |
 | `gemma4-12b` | Gemma 4 12B (1) | BF16 weights & KV | Order only | 1,024 / 4,096 | Whole fill (262,144) |
@@ -213,6 +213,8 @@ tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/e
 ```
 
 **4. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
+
+> **Promoting live kernel wins:** Compiled `.o` objects from a live session **cannot** be laid over `--kernels` of an existing release binary — the engine authenticates every kernel's `.text` SHA-384 against its compiled-in pin and refuses any mismatch (`#1411`). Copy winning `.c` sources into a clean worktree, rebuild, update their `.text` pins in every Rust file that pins them and `kernels/tpc/direct_sources.txt`, and build a staged binary for full-model §5 verification.
 
 **5. Explicit control check, status, and clean stop:**
 ```bash
