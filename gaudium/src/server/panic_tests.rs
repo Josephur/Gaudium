@@ -1,4 +1,5 @@
-//! What a panic in Rattle does to a server and its Direct worker, each in a process of its own (`rattle-trial`).
+//! What a panic in Rattle, or a fault in a build without it, does to a server and its Direct worker, each in a process
+//! of its own.
 //!
 //! The server is the real one from its accept loop to its exit code, and so are the worker's client, its process, its
 //! protocol and its end. Only the card is made up: the worker opens a file that is named like one, which the guard
@@ -10,6 +11,7 @@ use crate::engine::direct_close::{Left, Teardown};
 use crate::engine::mem_report::MemReport;
 use crate::engine::EngineConfig;
 use crate::panic_guard::{self, EXIT_CODE, EXIT_NOT_IN_ORDER};
+#[cfg(feature = "rattle-trial")]
 use gaudium_base::both::{self, Part};
 use crate::engine::multi_card::describe::{LaneStepSlice, TileArgs};
 use crate::engine::multi_card::pci::parse_pci_list;
@@ -67,7 +69,14 @@ pub(crate) fn peer(arg: &str) {
         // the program's own workers, as `main` starts them
         _ if std::env::var_os(CASE).is_some() => {
             panic_guard::install().unwrap();
+            #[cfg(feature = "rattle-trial")]
             both::panic_in(Part::Json);
+            // (without Rattle the fault comes on a thread beside the worker's own, at the same time)
+            #[cfg(not(feature = "rattle-trial"))]
+            {
+                panic_guard::this_is_a_worker();
+                thread::spawn(|| gaudium_base::trial_panic(0));
+            }
             match crate::engine::serve_direct_worker(arg) {
                 Some(code) => code,
                 None => return,
@@ -94,6 +103,12 @@ impl LaneServer for MadeUp {
     }
     fn step_lanes(&mut self, _: Vec<BatchLaneAdmit>, cancels: &[usize], _: HostRows<'_>) -> Stepped {
         thread::sleep(Duration::from_millis(20));
+        if self.case.how == "owner" && self.out.len() == 3 {
+            gaudium_base::trial_panic(0);
+        }
+        if self.case.how == "worker-active" && self.out.len() == 3 {
+            thread::spawn(|| gaudium_base::trial_panic(5));
+        }
         if !cancels.is_empty() {
             let end = GenReport { stopped_by_cancel: true, generated_tokens: self.out.clone(), method: "made up".into(), ..Default::default() };
             return Ok(BatchLaneStepResult { dones: vec![(0, end)], ..Default::default() });
@@ -108,7 +123,10 @@ impl BatchLaneServer for MadeUp {
         let case = Case::of_process();
         gaudium_base::before_a_card()?;
         let card = std::fs::File::open(case.dir.join("accel/accel0")).unwrap();
-        if case.how.starts_with("worker") {
+        if case.how == "owner" {
+            panic_guard::set_limit(Duration::from_secs(1));
+        }
+        if matches!(case.how.as_str(), "worker" | "worker-child") {
             let how = case.how.clone();
             let freed = case.dir.join("freed");
             thread::spawn(move || {
@@ -123,7 +141,15 @@ impl BatchLaneServer for MadeUp {
     }
     fn close(self, left: Left) -> Result<(), String> {
         assert_eq!(left, Left::Whole);
-        thread::sleep(self.case.drain);
+        if self.case.how == "worker-active" {
+            std::fs::write(self.case.dir.join("closing"), "").unwrap();
+            let begun = Instant::now();
+            while !self.case.dir.join("release-drain").exists() && begun.elapsed() < Duration::from_secs(30) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        } else {
+            thread::sleep(self.case.drain);
+        }
         std::fs::write(self.case.dir.join("drained"), "").unwrap();
         drop(self.card);
         Ok(())
@@ -237,6 +263,7 @@ fn server() -> i32 {
     assert_eq!(panic_guard::limit(), Duration::from_secs(case.limit) + crate::engine::direct_left::BEHIND_STOP);
     crate::signals::install();
     panic_guard::install().unwrap();
+    crate::engine::direct_left::ONE_SERVER.store(true, Ordering::Relaxed);
     if how == "old-limit" {
         // the guard's limit as it was: shorter than the drain
         panic_guard::set_limit(Duration::from_secs(1));
@@ -257,7 +284,7 @@ fn server() -> i32 {
     }
     // (its owner never closes it: a server that is parked in a lock does not get there either)
     let _cluster = (how == "cluster").then(|| std::mem::ManuallyDrop::new(cluster(&case)));
-    if how != "cluster" {
+    if !matches!(how, "cluster" | "worker-reaped") {
         let made_up = engine(PROFILE, &case.dir, &teardown).unwrap();
         h.state.slot.lock().unwrap().engine = Some(made_up);
     }
@@ -265,8 +292,8 @@ fn server() -> i32 {
     match how {
         // as a request does while it reads its body
         "request" | "old-limit" => parks(move || std::mem::forget(state.fault_exit.answering())),
-        // another request has the card at that time
-        "busy" => {
+        // another request has the card at that time (`owner`: its worker panics on the thread that drives the card)
+        "busy" | "owner" => {
             let (runs, is) = std::sync::mpsc::channel();
             let other = Arc::clone(&state);
             thread::spawn(move || {
@@ -284,7 +311,9 @@ fn server() -> i32 {
                 other.slot.lock().unwrap().engine = Some(engine);
             });
             is.recv().unwrap();
-            parks(|| ());
+            if how == "busy" {
+                parks(|| ());
+            }
         }
         // the parked thread has a lock that the way out needs, so nobody asks the worker to close
         "lock" | "helper" | "cluster" => {
@@ -307,10 +336,39 @@ fn server() -> i32 {
         }
         // the worker panics with the card open; the server is asked to stop later, by the test
         "worker" | "worker-child" => eprintln!("OPEN"),
+        // active request enters dispose_poisoned_engine while the failed worker is still draining
+        "worker-active" => {
+            let other = Arc::clone(&state);
+            thread::spawn(move || {
+                let _op = other.card_op.lock().unwrap();
+                let mut engine = other.slot.lock().unwrap().engine.take().unwrap();
+                let ends = crate::signals::term_flag();
+                let r = engine.generate_cancellable(&[1, 2], &crate::engine::GenParams { max_new: 1000, ..Default::default() }, Some(ends), &mut |_| {});
+                let why = match r {
+                    Err(e) => e,
+                    Ok(_) => "worker stopped mid-request".into(),
+                };
+                assert!(engine.is_poisoned(), "expected poisoned engine after worker panic: {why}");
+                let _ = other.dispose_poisoned_engine(engine, why, false);
+                eprintln!("DISPOSED");
+            });
+        }
+        // failed worker has already been reaped and dropped from Launched, before teardown_failed is recorded
+        "worker-reaped" => {
+            let listener = UnixListener::bind(case.dir.join("reaped.sock")).unwrap();
+            let child = Command::new("sh").args(["-c", &format!("exit {EXIT_CODE}")]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+            let mut launched = crate::engine::direct_left::started(child, listener.as_fd());
+            let err = crate::engine::direct_left::wait_for_test(&mut launched).unwrap_err();
+            assert!(err.contains(&format!("unix_wait_status({})", EXIT_CODE << 8)), "{err}");
+            drop(launched);
+            assert!(crate::engine::direct_left::one_failed(), "one_failed dropped to false after Launched::drop");
+            state.slot.lock().unwrap().lifecycle = Lifecycle::Failed("poisoned before teardown_failed".into());
+        }
         _ => panic!("{how}"),
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
+    eprintln!("PORT {}", listener.local_addr().unwrap().port());
     super::super::accept_requests(&h.state, &listener);
     let served = super::super::shut_down(&h.state, &listener, None);
     eprintln!("CLOSED {served:?} {:?}", teardown.lock().unwrap());
@@ -358,6 +416,19 @@ impl Run {
             assert!(self.child.try_wait().unwrap().is_none() && self.start.elapsed() < Duration::from_secs(40), "{}", self.err());
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// What `GET path` answers.
+    fn get(&mut self, path: &str) -> String {
+        self.until(|r| r.err().contains("PORT "));
+        let err = self.err();
+        let port: u16 = err.split_once("PORT ").unwrap().1.lines().next().unwrap().parse().unwrap();
+        let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+        let mut all = String::new();
+        c.read_to_string(&mut all).unwrap();
+        all
     }
 
     /// Its code, what it wrote, whether its worker closed the card, and how long it took.
@@ -439,7 +510,22 @@ fn a_panic_in_a_worker_ends_that_worker_in_order() {
         for (how, code) in [("worker", EXIT_CODE), ("worker-child", EXIT_NOT_IN_ORDER)] {
             s.spawn(move || {
                 let mut run = Run::new(how, 20, 1500, None);
+                // the worker waits in a read for the next request: it closes the card, and the server is not well meanwhile
+                run.until(|r| r.err().contains("gaudium: a panic"));
+                let shown = |run: &mut Run| {
+                    let health = run.get("/health");
+                    assert!(health.contains(" 503 ") && health.contains(r#""reason":"worker_failed""#), "{how}: {health}");
+                    let engine = run.get("/gaudium/engine");
+                    assert!(engine.contains(r#""state":"failed""#) && !engine.contains(r#""state":"ready""#), "{how}: {engine}");
+                };
+                shown(&mut run);
+                assert!(!run.dir.join("drained").exists(), "{how}: too late to see it");
                 run.until(|r| r.dir.join("drained").exists());
+                // nor behind it, whether the worker has ended or not
+                for _ in 0..20 {
+                    shown(&mut run);
+                    thread::sleep(Duration::from_millis(20));
+                }
                 if how == "worker-child" {
                     run.until(|r| r.err().contains("a child process is still there"));
                 }
@@ -462,6 +548,80 @@ fn a_panic_in_a_worker_ends_that_worker_in_order() {
             assert!(code == Some(0) && err.contains("a worker that has taken no card ends at once"), "{code:?} {err}");
             assert!(err.contains("LOAD ") && took < Duration::from_secs(15), "{took:?} {err}");
             assert!(err.contains(&format!("unix_wait_status({})", EXIT_NOT_IN_ORDER << 8)), "{err}");
+        });
+    });
+}
+
+/// A worker whose own card thread is parked cannot close the card. It stays, says which card it has and that nothing else
+/// may open it, and the server does not call it well.
+#[test]
+fn a_worker_that_cannot_close_its_card_says_so() {
+    let mut run = Run::new("owner", 5, 0, None);
+    run.until(|r| r.err().contains("in docs/server.md"));
+    let err = run.err();
+    let pid = err.split_once("gaudium: process ").unwrap().1.split(' ').next().unwrap().to_string();
+    for words in ["NOT IN ORDER", "Do not kill it", " may still hold card /dev/accel/accel0. Let nothing else open it"] {
+        assert!(err.contains(words), "{words}: {err}");
+    }
+    let health = run.get("/health");
+    assert!(health.contains(" 503 ") && health.contains("worker_failed"), "{health}");
+    // the server ends at its limit, without the worker
+    assert!(crate::signals::stop_child(&mut run.child));
+    let (code, err, drained, _) = run.end();
+    let there = Path::new("/proc").join(&pid).exists();
+    // (no card is there: the test ends its own process)
+    let _ = Command::new("kill").args(["-KILL", &pid]).status();
+    assert!(code == Some(0) && !drained && there && err.contains(&format!("worker {pid} (state ")), "{code:?} {there}: {err}");
+}
+
+/// `/health` stays 503 during both teardown windows (#1161):
+/// 1. while `dispose_poisoned_engine` has switched `lifecycle` to `Failed` and `drop(eng)` is still waiting for the
+///    panicked worker to drain the card, and
+/// 2. after `direct_left::wait` reaps the failed worker and `Launched::drop` unlists it, before `record_teardown_failure`
+///    sets `slot.teardown_failed`.
+#[test]
+fn health_stays_503_through_worker_drain_and_reap_handoff() {
+    thread::scope(|s| {
+        // Window 1: active request enters dispose_poisoned_engine while worker drain is held open.
+        s.spawn(|| {
+            let mut run = Run::new("worker-active", 20, 0, None);
+            run.until(|r| r.dir.join("closing").exists());
+            // Wait until dispose_poisoned_engine has flipped lifecycle to Failed and entered drop(eng).
+            let begun = Instant::now();
+            loop {
+                let engine = run.get("/gaudium/engine");
+                if engine.contains("engine poisoned:") {
+                    assert!(engine.contains(r#""state":"failed""#) && !engine.contains(r#""state":"ready""#), "{engine}");
+                    break;
+                }
+                assert!(begun.elapsed() < Duration::from_secs(15), "never entered dispose_poisoned_engine: {engine}\n{}", run.err());
+                thread::sleep(Duration::from_millis(10));
+            }
+            // Worker is still draining and teardown_failed is still None: /health must stay 503 worker_failed, never 200 ok.
+            for _ in 0..10 {
+                let health = run.get("/health");
+                assert!(health.contains(" 503 ") && health.contains(r#""reason":"worker_failed""#), "during drain: {health}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::write(run.dir.join("release-drain"), "").unwrap();
+            run.until(|r| r.err().contains("DISPOSED"));
+            let health = run.get("/health");
+            assert!(health.contains(" 503 ") && health.contains(r#""reason":"card_closed""#), "after dispose: {health}");
+            let engine = run.get("/gaudium/engine");
+            assert!(engine.contains(r#""state":"failed""#) && engine.contains("the card is closed after a fault"), "{engine}");
+            assert!(crate::signals::stop_child(&mut run.child));
+            let (ended, err, drained, _) = run.end();
+            // (the server has no panic: its own code says that a worker did not close as it should)
+            assert!(ended == Some(1) && drained, "{ended:?} drained={drained}: {err}");
+        });
+        // Window 2: worker already reaped and Launched dropped, before teardown_failed is recorded.
+        s.spawn(|| {
+            let mut run = Run::new("worker-reaped", 20, 0, None);
+            let health = run.get("/health");
+            assert!(health.contains(" 503 ") && health.contains(r#""reason":"worker_failed""#), "after reap+drop: {health}");
+            assert!(crate::signals::stop_child(&mut run.child));
+            let (ended, err, _, _) = run.end();
+            assert_eq!(ended, Some(0), "{err}");
         });
     });
 }

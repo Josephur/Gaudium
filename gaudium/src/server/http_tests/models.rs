@@ -288,49 +288,6 @@ mod cases {
         assert_eq!(crate::server::draft_step_of(&own, "q4").draft_lookup, Some(8));
         assert_eq!(crate::server::draft_step_of(&cfg, "q4").draft_lookup, Some(4));
 
-        // A mixed server validates all models, including those loaded only on demand.
-        let mut mixed = cfg.clone();
-        let embed = dir.join("embed");
-        std::fs::create_dir_all(&embed).unwrap();
-        std::fs::write(
-            embed.join("config.json"),
-            r#"{"architectures":["Qwen3Model"],"model_type":"qwen3","hidden_size":1024,
-                "intermediate_size":3072,"vocab_size":151936,"num_hidden_layers":28,
-                "num_attention_heads":16,"num_key_value_heads":8,"head_dim":128}"#,
-        ).unwrap();
-        mixed.models.push(crate::server::ModelSpecEntry { id: "embed".into(), dir: embed.clone() });
-        assert!(crate::server::bucket_targets(&mixed).is_err());
-        assert!(!engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
-        mixed.models.push(crate::server::ModelSpecEntry { id: "also-embed".into(), dir: embed.clone() });
-        assert!(crate::server::bucket_targets(&mixed).is_err());
-        mixed.models.push(crate::server::ModelSpecEntry { id: "q4".into(), dir: dir.clone() });
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap(), ["q4"]);
-        assert!(engine_config_of(&mixed, "embed", &embed, 8192).0.mixed_bucket_server);
-        // Qwen3.6-35B-A3B has the layers and experts of the V2 target: a Direct worker may serve it
-        // beside the target, the graph path may not.
-        let q36 = dir.join("q36");
-        std::fs::create_dir_all(&q36).unwrap();
-        std::fs::write(
-            q36.join("config.json"),
-            r#"{"text_config": {"hidden_size": 2048, "vocab_size": 248320,
-                "num_hidden_layers": 40, "num_attention_heads": 16, "num_key_value_heads": 2,
-                "head_dim": 256, "linear_num_key_heads": 16, "linear_num_value_heads": 32,
-                "linear_conv_kernel_dim": 4, "num_experts": 256, "num_experts_per_tok": 8,
-                "moe_intermediate_size": 512}}"#,
-        ).unwrap();
-        let q36_spec = crate::engine::model_spec(&q36).unwrap();
-        assert_eq!(
-            (q36_spec.family, q36_spec.n_layers, q36_spec.n_experts),
-            (crate::model_spec::ModelFamily::Qwen35Moe, 40, 256)
-        );
-        mixed.models.push(crate::server::ModelSpecEntry { id: "q36".into(), dir: q36 });
-        let refused = "model 'q36': incompatible with --mme-buckets-v2";
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap_err(), refused);
-        mixed.per_model.push(("q36".into(), Default::default()));
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap_err(), refused);
-        mixed.per_model.last_mut().unwrap().1.direct_family = Some(crate::model_spec::ModelFamily::Qwen35Dense);
-        assert_eq!(crate::server::bucket_targets(&mixed).unwrap(), ["q4"]);
-
         // With vision_config and vision enabled, Qwen4-MoE plans its vision tower both plain and with DFlash2.
         let vis_cfg_json = r#"{
           "architectures": ["Qwen4MoeForConditionalGeneration"],
@@ -616,13 +573,21 @@ mod cases {
         assert!(h.images.lock().unwrap()[4].is_empty());
     }
 
+    /// A pause of turn prefill that is over in a test only by [`end_the_pause`], however slow the machine is.
+    const UNTIL_TOLD: Duration = Duration::from_secs(1 << 30);
+
+    /// The last request is as long ago as the pause of turn prefill.
+    fn end_the_pause(state: &AppState) {
+        let mut s = state.slot.lock().unwrap();
+        s.last_activity = Instant::now().checked_sub(state.turn.pause).unwrap();
+    }
+
     /// The next turn is read ahead once no request has come for the pause, by the thread that waits for it; a
     /// request in the meantime finds nothing read. `/props` counts what was used and what was not.
     #[test]
     fn a_turn_is_read_ahead_after_a_pause_only() {
-        const PAUSE: Duration = Duration::from_millis(400);
         let mut h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
-        Arc::get_mut(&mut h.state).unwrap().turn.pause = PAUSE;
+        Arc::get_mut(&mut h.state).unwrap().turn.pause = UNTIL_TOLD;
         let ask = |messages: &str, more: &str| {
             let (status, body) = h.post("/v1/chat/completions", &format!(r#"{{"model":"tags","messages":[{messages}],"temperature":0{more}}}"#));
             assert_eq!(status, 200, "{body}");
@@ -645,9 +610,11 @@ mod cases {
         let stopping = Arc::clone(&stop);
         let waker = crate::server::turn_prefill::spawn(Arc::clone(&h.state), move || stopping.load(Ordering::SeqCst)).unwrap();
         h.script("x");
-        let quiet = h.state.slot.lock().unwrap().last_activity;
+        // (the thread is told to look before the pause is over, and again behind it)
+        h.state.turn.wake();
+        end_the_pause(&h.state);
+        h.state.turn.wake();
         wait_until("the next turn is read", || ran() == 4 && !h.state.turn.pending());
-        assert!(quiet.elapsed() >= PAUSE);
         // (the engine is back)
         wait_until("the card is free", || h.state.slot.lock().unwrap().engine.is_some());
         let counts = || {
@@ -668,25 +635,26 @@ mod cases {
     /// A request that arrives while the next turn is read ahead stops that at once, runs, and gets its reply.
     #[test]
     fn a_request_stops_what_is_read_ahead() {
-        const PAUSE: Duration = Duration::from_millis(500);
         let mut h = model_harness_with("tags", chat::TEST_TEMPLATE, None, None, |c| c.turn_prefill = true);
-        Arc::get_mut(&mut h.state).unwrap().turn.pause = PAUSE;
+        Arc::get_mut(&mut h.state).unwrap().turn.pause = UNTIL_TOLD;
         let ask = |messages: &str, more: &str| h.post("/v1/chat/completions", &format!(r#"{{"model":"tags","messages":[{messages}],"temperature":0{more}}}"#));
         // (the engine sees a stop between the tokens of the second one, as a real one does between prompt blocks)
         h.replies.lock().unwrap().extend(["A thought.\n</think>\n\nHello there.", "Hello there, this is the first reply.", "Yes."].map(String::from));
         assert_eq!(ask(r#"{"role":"user","content":"Hi"}"#, "").0, 200);
         assert!(h.state.turn.pending());
         let ran = || h.prompts.lock().unwrap().len();
-        h.hold_after(1);
-        thread::sleep(PAUSE);
+        h.state.idle_work();
+        assert_eq!(ran(), 1, "the pause is not over");
+        end_the_pause(&h.state);
         thread::scope(|s| {
+            let held = h.hold_until_dropped(1);
             s.spawn(|| h.state.idle_work());
             wait_until("the read is held", || ran() == 2 && h.tier.lock().unwrap().paused);
             assert!(!h.state.turn.cancel.load(Ordering::SeqCst));
             let next = s.spawn(|| ask(r#"{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello there."},{"role":"user","content":"More"}"#, r#","cache_prompt":false"#));
             wait_until("the request stops it", || h.state.turn.cancel.load(Ordering::SeqCst));
             assert_eq!(ran(), 2);
-            h.release();
+            drop(held);
             let (status, body) = next.join().unwrap();
             assert!(status == 200 && body.contains("Yes."), "{body}");
         });

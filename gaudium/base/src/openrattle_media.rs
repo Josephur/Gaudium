@@ -7,6 +7,7 @@ pub mod card_node;
 pub mod child_program;
 pub mod heap_meter;
 pub mod hostmem;
+pub mod log_behind;
 pub mod hw_block;
 pub mod core {
     pub mod hbm;

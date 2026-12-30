@@ -12,7 +12,7 @@ communication they are idle. The engine can load this image on them (`gaudium --
 | 47 | recorder | follows the compute sync manager's launch counters, one record per launch (`docs/flight-recorder.md`) |
 | 48 | patcher | multiplies hidden-state rows with one steering direction per layer, runs the dose rule on the products and keeps each lane's dose in a control table in device memory (`docs/steering.md`) |
 | 49 | observer | reads retained Direct route slots or activation samples for the [inference observatory](../../docs/observatory.md) |
-| 68 | watchdog | counts the NaNs and infinities in rows of a step's buffer (`docs/circuit-breaker.md`) |
+| 68 | watchdog | counts the NaNs and infinities in rows of a step's buffer (asked by `--nic-selftest` only) |
 | 50..67 | none | answers the runtime's start handshake and idles |
 
 The runtime loads one image per engine cluster, so all 24 cores get the same image; a core reads its

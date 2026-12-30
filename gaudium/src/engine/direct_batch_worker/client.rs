@@ -468,9 +468,6 @@ impl GenEngine for Proxy {
     fn last_vision_report(&self) -> Option<VisionReport> {
         self.images.report.clone()
     }
-    fn audio_budget(&self) -> Option<super::super::gemma4::audio::AudioBudget> {
-        self.audio.map(|a| a.budget)
-    }
     fn set_request_audio(&mut self, clips: Vec<crate::audio::ClipFeatures>) -> Reply<()> {
         self.clips.clear();
         self.clips = self.clips_of(clips)?;

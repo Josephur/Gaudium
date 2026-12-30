@@ -80,89 +80,33 @@ impl WidthPolicy {
     /// as timed already: with enqueue-ahead a width would otherwise be launched once more per
     /// launch in flight than its timing needs.
     pub fn choose_with_pending(&self, room: u64, pending: &[u64]) -> u64 {
-        self.choose_from(&self.stats, &self.age, room, pending, &|_| true, false)
-    }
-
-    /// The launch times with a straight line through the two widest timed widths standing in
-    /// for the widths not timed yet (a step's time grows with its rows): what `lazy` choices
-    /// compare instead of launching a wide step only to time it.
-    pub(in crate::engine) fn cost_extrapolated(&self) -> TreeCost {
-        let mut cost = self.cost.clone();
-        let mut timed: Vec<(f64, f64)> = (0..self.shapes.len())
-            .filter(|&i| self.timed(i) >= Self::MIN_TIMED)
-            .map(|i| (self.shapes[i].n_nodes() as f64, self.cost.measured[&self.keys[i]].0))
-            .collect();
-        timed.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if let [.., a, b] = timed[..] {
-            let per_row = ((b.1 - a.1) / (b.0 - a.0)).max(0.0);
-            for i in 0..self.shapes.len() {
-                if self.timed(i) < Self::MIN_TIMED {
-                    let ms = b.1 + (self.shapes[i].n_nodes() as f64 - b.0) * per_row;
-                    cost.measured
-                        .insert(self.keys[i].clone(), (ms.max(a.1.min(b.1)), Self::MIN_TIMED));
-                }
-            }
-        }
-        cost
-    }
-
-    /// [`Self::choose_with_pending`] on another acceptance record (`stats`, `age`) and with the widths limited to those `ok` allows; the launch
-    /// times are this policy's. `lazy`: only the two narrowest widths are launched to be timed;
-    /// a wider one is compared at the time the line through the timed ones gives it
-    /// ([`Self::cost_extrapolated`]) until its own launches have timed it. Where a row is
-    /// expensive (a long context) a wide step launched only for its timing costs more than it
-    /// tells.
-    pub(in crate::engine) fn choose_from(
-        &self,
-        stats: &TreeStats,
-        age: &[usize],
-        room: u64,
-        pending: &[u64],
-        ok: &dyn Fn(u64) -> bool,
-        lazy: bool,
-    ) -> u64 {
         let fits: Vec<usize> = (0..self.shapes.len())
-            .filter(|&i| {
-                self.shapes[i].n_nodes() as u64 <= room && ok(self.shapes[i].spine() as u64)
-            })
+            .filter(|&i| self.shapes[i].n_nodes() as u64 <= room)
             .collect();
         let in_flight = |i: usize| {
             let k = self.shapes[i].spine() as u64;
             pending.iter().filter(|&&p| p == k).count()
         };
-        // (the shapes are listed widest first)
-        let to_time = if lazy {
-            &fits[fits.len().saturating_sub(2)..]
-        } else {
-            &fits[..]
-        };
-        if let Some(&i) = to_time
+        if let Some(&i) = fits
             .iter()
             .find(|&&i| self.timed(i) + in_flight(i) < Self::MIN_TIMED)
         {
             return self.shapes[i].spine() as u64;
         }
         // a width not launched for long is timed once more: the context it was timed at is gone
-        if let Some(&i) = to_time
+        if let Some(&i) = fits
             .iter()
             .find(|&&i| self.cost.width_due(&self.keys[i]) && in_flight(i) == 0)
         {
             return self.shapes[i].spine() as u64;
         }
-        let extrapolated;
-        let cost = if lazy {
-            extrapolated = self.cost_extrapolated();
-            &extrapolated
-        } else {
-            &self.cost
-        };
         let mut best = 0;
         let mut rate = -1.0;
         for i in fits {
             let shape = &self.shapes[i];
             let k = shape.spine();
-            let ms = cost.estimate_ms(shape, k, &self.keys[i]);
-            let gain = Self::expected(stats, age, k) / ms;
+            let ms = self.cost.estimate_ms(shape, k, &self.keys[i]);
+            let gain = Self::expected(&self.stats, &self.age, k) / ms;
             if gain > rate + 1e-12 {
                 best = k as u64;
                 rate = gain;

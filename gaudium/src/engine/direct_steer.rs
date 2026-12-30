@@ -1677,6 +1677,33 @@ struct ReadoutLane {
     model: crate::nic::twin::SteerLane,
 }
 
+fn mode_word(mode: u32) -> &'static str {
+    use crate::nic::layout as fw;
+    match mode {
+        fw::SM_AUTO => "auto",
+        fw::SM_MANUAL => "manual",
+        _ => "off",
+    }
+}
+
+/// Replays the fixed-point twin rule state through one step's trigger-layer raw dots, returning
+/// each row's post-step dose and total fired count.
+fn replay(
+    model: &mut crate::nic::twin::SteerLane,
+    rule: &crate::nic::twin::SteerRule,
+    trigger: &[i32],
+) -> (Vec<i32>, u32) {
+    let mut fired = 0;
+    let doses = trigger
+        .iter()
+        .map(|d| {
+            fired += model.step(rule, std::slice::from_ref(d), true);
+            model.alpha
+        })
+        .collect();
+    (doses, fired)
+}
+
 fn apply_wire_mode(
     mode_slot: &mut u32,
     model: &mut crate::nic::twin::SteerLane,
@@ -1821,7 +1848,7 @@ impl SteerReadout {
             }
             _ => self.rule,
         };
-        let _ = crate::nic::steer::replay(&mut l.model, &rule, &[verdict.raw_dot]);
+        let _ = replay(&mut l.model, &rule, &[verdict.raw_dot]);
         let mode = if verdict.armed { WIRE_MODE_AUTO_ARMED } else { WIRE_MODE_AUTO_UNARMED };
         l.last_live = (mode, steer::dose_fixed(f64::from(verdict.dose)));
     }
@@ -1943,7 +1970,7 @@ impl SteerReadout {
         }
         let trigger_dots = trigger_dots.ok_or("steering readout trigger layer was not read")?;
         let alpha_in = l.model.alpha;
-        let (doses, fired) = crate::nic::steer::replay(&mut l.model, &self.rule, &trigger_dots);
+        let (doses, fired) = replay(&mut l.model, &self.rule, &trigger_dots);
         let step = l.step;
         let base = l.base;
         let gen_from = l.base + l.emitted;
@@ -1961,7 +1988,7 @@ impl SteerReadout {
             fired,
             fired_all: l.model.fired,
             rows_all: l.model.rows,
-            mode: crate::nic::steer::mode_word(l.mode),
+            mode: mode_word(l.mode),
             saturated,
             core_us: 0.0,
             applied: Some(applied_dose),
@@ -2752,7 +2779,7 @@ pub(crate) mod tests {
         );
         let mut twin_lane = crate::nic::twin::SteerLane::default();
         twin_lane.ctl(&patch.rule_fixed(), crate::nic::layout::SM_AUTO, 0, true);
-        let (twin_doses, twin_fired) = crate::nic::steer::replay(
+        let (twin_doses, twin_fired) = replay(
             &mut twin_lane,
             &patch.rule_fixed(),
             &[c10[0][0].dot, c10[1][0].dot],

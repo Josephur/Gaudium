@@ -1424,42 +1424,12 @@ pub fn hbm_plan_report(spec: &ModelSpec, max_ctx: u64) -> Result<(crate::engine:
     Ok((report, total))
 }
 
+#[cfg(test)]
 pub(crate) use crate::engine::shared::wave_names::is_weight_or_table;
 
 #[cfg(test)]
 pub(crate) fn is_kv_tensor(name: &str) -> bool {
     name.ends_with("_kcache") || name.ends_with("_vcache") || name.ends_with("_vscale")
-}
-
-pub(crate) fn is_generic_layer_weight(name: &str) -> bool {
-    // [moe/fp8 hook] the generic per-layer names of the extra layer weights
-    if name
-        .strip_prefix("L_")
-        .is_some_and(crate::engine::moe::is_ext_layer_weight)
-    {
-        return true;
-    }
-    matches!(
-        name,
-        "L_w_in"
-            | "L_w_post"
-            | "L_W_qg"
-            | "L_W_k"
-            | "L_W_v"
-            | "L_qn_w"
-            | "L_kn_w"
-            | "L_W_qkvz"
-            | "L_W_ba"
-            | "L_conv_w"
-            | "L_conv_b"
-            | "L_A_log"
-            | "L_dt_bias"
-            | "L_norm_w"
-            | "L_W_o"
-            | "L_W_gate"
-            | "L_W_up"
-            | "L_W_down"
-    )
 }
 
 #[cfg(test)]

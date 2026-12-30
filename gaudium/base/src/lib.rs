@@ -8,7 +8,6 @@ static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 pub mod card_meter;
 pub mod card_node;
 pub mod child_program;
-pub mod circuit_breaker;
 pub mod core;
 pub mod ctx_budget;
 pub mod digest;
@@ -19,6 +18,7 @@ pub mod heap_meter;
 pub mod host_clock;
 pub mod hostmem;
 pub mod hw_block;
+pub mod log_behind;
 pub mod logit_row;
 pub mod own_files;
 pub mod prefix_park;
@@ -34,10 +34,13 @@ pub use gaudium_both::{before_a_card, environment, process, threads};
 pub use gaudium_both::{c_error, presence};
 #[cfg(feature = "rattle")]
 pub use gaudium_both::both;
-#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub use gaudium_both::panic_guard;
-#[cfg(feature = "rattle-trial")]
-pub use gaudium_both::trial_panic;
+#[cfg(any(
+    feature = "rattle-trial",
+    all(feature = "test-support", not(any(feature = "rattle-trial", feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64")
+))]
+pub use gaudium_both::{trial_panic, TRIAL_PANICS};
 pub use gaudium_files::{base64, json, safetensors};
 #[cfg(not(feature = "rusty-bends"))]
 pub use gaudium_snapshot::snapshot_hooks;

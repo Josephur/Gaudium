@@ -4,7 +4,7 @@
 //! All predicates and bounds math delegate directly to `verified/tensor_bounds.bend`.
 
 use crate::verified::{
-    align128, align_up, gdn_dims_valid, gqa_dims_valid, hidden_dims_valid, kv8_vpos, kv8_vpos128,
+    align128, gdn_dims_valid, gqa_dims_valid, hidden_dims_valid, kv8_vpos, kv8_vpos128,
     lane128, lane256, moe_dims_valid, tree_node_valid, tree_shape_bounds_valid,
 };
 
@@ -39,11 +39,6 @@ pub enum ShapeError {
         depth: u64,
         rank: u64,
     },
-}
-
-/// Safe upward alignment (div-by-zero safe: `align == 0` returns `x`).
-pub fn align_up_safe(x: u64, align: u64) -> u64 {
-    align_up(x, align)
 }
 
 /// 128-element / 128-byte upward alignment.
@@ -182,14 +177,15 @@ pub fn validate_draft_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verified::align_up;
 
     #[test]
     fn alignment_bounds() {
-        assert_eq!(align_up_safe(0, 128), 0);
-        assert_eq!(align_up_safe(1, 128), 128);
-        assert_eq!(align_up_safe(128, 128), 128);
-        assert_eq!(align_up_safe(129, 128), 256);
-        assert_eq!(align_up_safe(777, 0), 777); // div-by-zero safe
+        assert_eq!(align_up(0, 128), 0);
+        assert_eq!(align_up(1, 128), 128);
+        assert_eq!(align_up(128, 128), 128);
+        assert_eq!(align_up(129, 128), 256);
+        assert_eq!(align_up(777, 0), 777); // div-by-zero safe
         assert_eq!(align_128(5120), 5120);
     }
 

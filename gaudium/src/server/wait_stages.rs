@@ -1,4 +1,5 @@
-//! Where a request's time went before the engine took it: one log line when that was long.
+//! Where a request's time went before the engine took it, and where it went after that beside reading
+//! and writing: one log line each when that was long.
 
 use std::time::{Duration, Instant};
 
@@ -68,9 +69,55 @@ impl WaitStages {
     }
 }
 
+/// The times of a reply that has ended. Each is known anyway or costs one reading of the clock a request.
+pub(super) struct ReplyTimes {
+    /// The engine took the request.
+    pub(super) taken: Instant,
+    /// The server had the first and the last token.
+    pub(super) first_token: Option<Instant>,
+    pub(super) last_token: Option<Instant>,
+    /// What the engine says reading the prompt and writing the tokens took.
+    pub(super) read_ms: f64,
+    pub(super) written_ms: f64,
+}
+
+impl ReplyTimes {
+    /// The line for the log when the reply, sent whole at `ended`, took [`LONG`] more than reading and
+    /// writing it: a wait of the server, or a client that reads slowly.
+    pub(super) fn line(&self, ended: Instant) -> Option<String> {
+        let ms = |from: Instant, to: Instant| to.saturating_duration_since(from).as_secs_f64() * 1e3;
+        let all = ms(self.taken, ended);
+        let more = all - self.read_ms - self.written_ms;
+        if more < LONG.as_secs_f64() * 1e3 {
+            return None;
+        }
+        let (first, last) = (self.first_token.unwrap_or(ended), self.last_token.unwrap_or(ended));
+        Some(format!(
+            "took {all:.1} ms, {more:.1} ms more than its reading ({:.1}) and writing ({:.1}) (ms: to the first token {:.1}, to the last token {:.1}, to the end of the reply {:.1})",
+            self.read_ms, self.written_ms, ms(self.taken, first), ms(first, last), ms(last, ended),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_has_a_line_only_when_it_took_far_longer_than_its_tokens() {
+        let taken = Instant::now();
+        let at = |ms: u64| taken + Duration::from_millis(ms);
+        let reply = ReplyTimes { taken, first_token: Some(at(120)), last_token: Some(at(5_020)), read_ms: 100.0, written_ms: 4_900.0 };
+        assert_eq!(reply.line(at(5_499)), None);
+        assert_eq!(
+            reply.line(at(16_100)).unwrap(),
+            "took 16100.0 ms, 11100.0 ms more than its reading (100.0) and writing (4900.0) (ms: to the first token 120.0, \
+             to the last token 4900.0, to the end of the reply 11080.0)"
+        );
+        // (a reply without a token has all of it before the first one)
+        let none = ReplyTimes { first_token: None, last_token: None, read_ms: 0.0, written_ms: 0.0, ..reply };
+        assert!(none.line(at(500)).unwrap().contains("to the first token 500.0, to the last token 0.0, to the end of the reply 0.0"));
+    }
 
     const ALL: [Stage; 8] = [
         Stage::Template, Stage::Tokenizing, Stage::Fields, Stage::QueueTurn,

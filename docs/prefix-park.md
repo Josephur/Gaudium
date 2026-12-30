@@ -4,6 +4,9 @@
 prompts on the card after another conversation has taken the lane. Several lanes of a
 Direct engine do the same ([below](#several-lanes)).
 
+> A server with **one** model refuses these options at the moment, although its engine can park
+> ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). A server with several models takes them.
+
 ## What it does
 
 An engine resumes a request from the rows of its prompt that the card still holds
@@ -36,12 +39,12 @@ All three are given first, before the mode (like `--no-comm-layer`).
 
 Both size options take a plain value, for every served model, or `<model id>=<value>` for one
 model (given again for another), as `--model-ctx` and `--parallel` do; a model's own value wins
-over the plain one. One command line can so give the graph engine 2.7 GiB of 2,048-row slots
-and a Direct engine at 262,144 positions slots of 100,000 rows:
+over the plain one. One command line can so give most models 2.7 GiB of 2,048-row slots
+and one at 262,144 positions slots of 100,000 rows:
 
 ```
 gaudium --prefix-park-gb 2.7 --prefix-park-rows 2048 \
-        --prefix-park-gb long=15 --prefix-park-rows long=100000 serve ...
+        --prefix-park-gb long=15 --prefix-park-rows long=100000 --serve ...
 ```
 
 A `--prefix-park-rows` for a model needs a `--prefix-park-gb` that applies to it (its own or the

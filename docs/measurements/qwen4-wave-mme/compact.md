@@ -213,8 +213,10 @@ per-channel products. The graph retains those TPC scales to preserve quality.
 
 ## Recheck the logs offline
 
-Use `python3 tools/bench/q4_wave_gate.py <directory> --control cv1 --candidate cm3`
-for the first pass and add `--warm` for the repeated comparison. The tool
+These logs were checked with `q4_wave_gate.py`, which left the tree with the Wave
+engine (last in commit `d1658de7c`):
+`python3 q4_wave_gate.py <directory> --control cv1 --candidate cm3`
+for the first pass, with `--warm` for the repeated comparison. The tool
 checks live negotiation, recipes and widths, greedy IDs, forced logits,
 timing summaries and complete profile traces. A failed speed comparison exits
 1 and incomplete or inconsistent evidence exits 2. K=0 checks identity and

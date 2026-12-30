@@ -101,8 +101,8 @@ pub(super) fn plan(
     nic: bool,
 ) -> Result<Option<DirectPlan>, String> {
     let o = crate::nic::options::get();
-    if o.watchdog || o.recorder {
-        return Err("NemoChonk Direct does not run watchdog or recorder".into());
+    if o.recorder {
+        return Err("NemoChonk Direct does not run the flight recorder".into());
     }
     if !o.radar && !o.asks_probes() && !o.observatory {
         return Ok(None);

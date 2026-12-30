@@ -1409,7 +1409,7 @@ impl Resident {
         let dir = &rt.plan.steering.patch.layers[rt.plan.steering.patch.trigger].dir.direction;
         let doses = vec![dose; rows as usize];
         crate::engine::direct_steer::verify_rows_exact("g4-direct", &x_bytes, &y_bytes, hp, dir, &doses)?;
-        eprintln!("[g4-direct] steer verify: layer={} rows={} dose={:.4} mismatches=0", st.layer, rows, dose);
+        crate::log_behind!("[g4-direct] steer verify: layer={} rows={} dose={:.4} mismatches=0", st.layer, rows, dose);
         Ok(())
     }
 

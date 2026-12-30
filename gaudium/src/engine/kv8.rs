@@ -425,7 +425,8 @@ mod tests {
 
     #[test]
     fn k8v4_per_lane_kv_bytes() {
-        use crate::core::kv_cache::{k_row_bytes, v_code_row_bytes, v_scale_row_bytes};
+        use crate::core::kv_cache::{k_row_bytes, v_scale_row_bytes};
+        use crate::verified::kv_v_code_row_bytes;
 
         const GIB: u64 = 1 << 30;
         let n_attn = 16u64;
@@ -433,7 +434,7 @@ mod tests {
         let dh = 256u64;
         let lane_bytes = |ctx: u64, d: KvDtype| -> u64 {
             let k = n_attn * ctx * k_row_bytes(n_kv, dh, d);
-            let vc = n_attn * ctx * v_code_row_bytes(n_kv, dh, d);
+            let vc = n_attn * ctx * kv_v_code_row_bytes(n_kv, dh, d);
             let vs = n_attn * ctx * v_scale_row_bytes(n_kv, dh, d);
             k + vc + vs
         };

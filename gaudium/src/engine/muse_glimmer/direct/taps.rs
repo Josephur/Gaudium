@@ -54,7 +54,6 @@ pub(super) fn model() -> TapModel {
         query_order: QueryOrder::HeadGroupRows,
         kv_dtype: KvDtype::KvBf16,
         kv_chunk: u64::from(KV_CHUNK),
-        watchdog_unit: N_LAYERS as u64 - 1,
         hidden_name: |l| format!("L{l}_out"),
         query_name: |l| format!("L{l}_q"),
         kcache_name: |l| format!("L{l}_k"),

@@ -14,6 +14,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use crate::panic_guard::{sigaction, Action};
 
 #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
 static TERM_FLAG: AtomicBool = AtomicBool::new(false);
@@ -79,10 +81,10 @@ extern "C" fn on_term_signal(_sig: i32) {
 }
 
 /// The stop signals that did not come from this process itself.
-#[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 static FROM_OUTSIDE: AtomicUsize = AtomicUsize::new(0);
 
-#[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 extern "C" fn on_term_from(signal: i32, info: *const crate::panic_guard::Info, _: *mut std::ffi::c_void) {
     if !crate::panic_guard::is_own(info) {
         FROM_OUTSIDE.fetch_add(1, Ordering::Relaxed);
@@ -92,7 +94,7 @@ extern "C" fn on_term_from(signal: i32, info: *const crate::panic_guard::Info, _
 
 /// Of [`stops_asked`], those that somebody else sent: not the panic guard's own. The kernel keeps only one of two
 /// that wait at the same time.
-#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn stops_from_outside() -> usize {
     #[cfg(feature = "openrattle-native")]
     return SIGNAL_STATE.from_outside.load(Ordering::Relaxed);
@@ -144,9 +146,9 @@ fn set_handlers() {
         let handler = unsafe { gaudium_signal_arm((&SIGNAL_STATE as *const SignalState).cast_mut()) };
         return crate::panic_guard::set_raw_stop_handlers([SIGINT, SIGTERM], handler);
     }
-    #[cfg(all(feature = "rattle", not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     return crate::panic_guard::set_stop_handlers([SIGINT, SIGTERM], on_term_from);
-    #[cfg(not(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     // SAFETY: the handler only performs async-signal-safe atomic operations.
     unsafe {
         // The signal ABI takes either a C function address or a sentinel word.
@@ -155,22 +157,6 @@ fn set_handlers() {
         signal(SIGINT, handler);
         signal(SIGTERM, handler);
     }
-}
-
-/// glibc's `struct sigaction` on x86-64.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-#[derive(Clone, Copy)]
-#[repr(C)]
-struct Action {
-    handler: usize,
-    mask: [u64; 16],
-    flags: i32,
-    restorer: usize,
-}
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-unsafe extern "C" {
-    fn sigaction(signal: i32, new: *const Action, old: *mut Action) -> i32;
 }
 
 /// Runs `look` and then puts back what this process did on every signal that the runtime's logger takes. For a
@@ -218,12 +204,12 @@ pub fn reassert() {
     if WANTED.load(Ordering::Relaxed) {
         set_handlers();
     }
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::reassert();
 }
 
 /// Asks this process to stop as SIGTERM from outside does. Takes no lock and no memory.
-#[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn ask_for_stop() {
     if WANTED.load(Ordering::Relaxed) {
         crate::panic_guard::terminate_self();
@@ -310,14 +296,14 @@ pub fn terminate_child(child: &mut crate::process::Child) -> bool {
     }
     // Also check the cached status. A second call after wait must not
     // use the number again, even if another process has acquired it.
-    #[cfg(all(not(feature = "openrattle-native"), feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
     {
         // (behind a panic the guard collects children too)
         crate::panic_guard::terminate(child.id(), || matches!(child.try_wait(), Ok(None)))
     }
     #[cfg(not(any(
         feature = "openrattle-native",
-        all(feature = "rattle", target_os = "linux", target_arch = "x86_64")
+        all(target_os = "linux", target_arch = "x86_64")
     )))]
     #[allow(unsafe_code)]
     {

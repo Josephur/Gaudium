@@ -37,7 +37,7 @@ fn main() {
         process::exit(2);
     }
 
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Err(error) = gaudium::panic_guard::install() {
         eprintln!("{error}");
         process::exit(2);

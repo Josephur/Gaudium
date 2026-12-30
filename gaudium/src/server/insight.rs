@@ -127,7 +127,7 @@ fn steer_json(off: Option<&[Unavailable]>, id: &str, family: ModelFamily, direct
 }
 
 /// Pure core of [`steer_ask`]: refuses per-request `gaudium_steer` when steering is absent or
-/// when `(family, direct)` only reads and reports without applying the projection and the
+/// when `(family, direct)` does not apply the projection and the
 /// resolved control enables steering (`ctl.enabled == true`). Explicitly turning steering off
 /// (`{"enabled": false}`) stays accepted on every engine with `--steer`.
 // TODO(rusty-bends-overhaul): any per-request gaudium_steer enabling steering on an engine where
@@ -597,11 +597,11 @@ mod tests {
                 let ask_req = crate::json::parse_json("{\"gaudium_steer\":{\"enabled\":true,\"mode\":\"manual\",\"alpha\":0.5}}").unwrap();
                 let ask_res = steer_ask_with(&ask_req, Some(&st), None, fam, direct);
                 assert_eq!(ask_res.is_ok(), wired, "gaudium_steer on {fam:?} direct={direct}: {ask_res:?}");
-                // Turning steering off for one request is accepted on every engine (including read-only ones).
+                // Turning steering off for one request is accepted on every engine (including ones that apply no dose).
                 let off_req = crate::json::parse_json("{\"gaudium_steer\":{\"enabled\":false}}").unwrap();
                 let off_res = steer_ask_with(&off_req, Some(&st), None, fam, direct).unwrap().unwrap();
                 assert_eq!(off_res.enabled, Some(false), "enabled=false on {fam:?} direct={direct}");
-                // Plain requests without gaudium_steer are always allowed even on read-only backends.
+                // Plain requests without gaudium_steer are always allowed even where no dose is applied.
                 let plain_req = crate::json::parse_json("{\"messages\":[]}").unwrap();
                 assert_eq!(steer_ask_with(&plain_req, Some(&st), None, fam, direct), Ok(None));
             }

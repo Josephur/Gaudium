@@ -272,7 +272,6 @@ pub struct MtpGeom {
     pub vocab_in: u64,
     pub vocab_out: u64,
     pub vocab_pad: u64,
-    pub logit_softcap: f32,
     /// Quantize drafter attention/MLP weights (`mtw_L*_*`) in `fp8_143` (`--draft-fp8`).
     pub fp8_layers: bool,
     /// Quantize drafter vocabulary head in `fp8_143` (`mtw_W_head`) instead of sharing BF16 `W_head`.
@@ -311,7 +310,6 @@ impl MtpGeom {
             vocab_in: d.vocab_in,
             vocab_out: d.vocab_out,
             vocab_pad: d.vocab_pad,
-            logit_softcap: d.logit_softcap,
             fp8_layers: false,
             fp8_head: false,
             c,

@@ -1,18 +1,16 @@
 # Activation steering (`--steer`)
 
-A steering patch names one direction `r` of the hidden state per layer. One of the card's idle NIC cores
-(`docs/nic-cores.md`) reads how far hidden rows point along each direction (`h . r`): the prompt's last token,
-and every generated token. The dose belongs to the projection
+A steering patch names one direction `r` of the hidden state per layer. The server reads how far the prompt's
+last token points along it (`h . r`), and a kernel of the step runs the projection
 
 ```
 h' = h - dose * (h . r) * r
 ```
 
 which takes the direction out of a hidden row (dose 1), leaves the row alone (dose 0) or adds the direction
-(a negative dose). On Gemma 4 a device kernel runs the projection on the output of one layer, at every position
-of the prompt and of the reply, with a dose it reads from device memory at every launch: no weight changes, and
-turning it on, off or to another dose needs no reload and no new recipe. The Web UI shows the readings as a
-layer-by-token map with the control beside it (the "Dimmer").
+(a negative dose). The kernel runs on the output of one layer, at every position of the prompt and of the reply,
+with a dose it reads from device memory at every launch: no weight changes, and turning it on, off or to another
+dose needs no reload. The Web UI has the control and the readings the server sends (the "Dimmer").
 
 The method is the single-direction refusal ablation of Arditi et al., "Refusal in Language Models Is Mediated by
 a Single Direction" (arXiv 2406.11717), in the form of the `refusal-dimmer` walkthrough
@@ -24,13 +22,23 @@ With the flag, steering still starts **off**: it is turned on, set and turned of
 and at dose 0 the tokens are those of a run without the flag.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --steer patch.json --serve ...
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --steer patch.json --generate ...   # prints a summary per request
+gaudium --steer patch.json --serve --model <dir> ...
+gaudium --steer patch.json --generate --model <dir> ...   # prints a summary per request
 ```
+
+These two commands work for Qwen 3 / 3.5 / 3.6 / 3.8, Gemma 4 and Muse Glimmer. **Qwen 4 MoE and Inkling 2** take a
+patch only on a server with two or more models, for example beside a small second model:
+
+```
+gaudium --steer moe=patch.json --serve --model moe=<dir> --model small=<other dir> ...
+```
+
+With Qwen 4 MoE or Inkling 2 as the only model, `--serve` and `--generate` stop at the start (exit code 2) and name the
+models that take `--steer` ([#1152](https://github.com/Josephur/Gaudium/issues/1152)).
 
 | Option | Meaning |
 |---|---|
-| `--steer <patch file>` | read this patch for every model (needs `--nic-firmware`); taken before the mode |
+| `--steer <patch file>` | read this patch for every model; taken before the mode |
 | `--steer <model id>=<patch file>` | give the model `<model id>` a patch of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it is served without steering and `/props` says why |
 
 Every file named is read at start, so a file that cannot be read fails the start, not the first request. A
@@ -39,15 +47,13 @@ shape.
 
 ## What works today, and what does not
 
-**Applied on Gemma 4 (Direct and stock), Muse Glimmer (Direct), Qwen 3 / 3.5 / 3.6 (Direct), Qwen 4 MoE (Direct), and Inkling 2 (Direct)** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
+**Applied on Gemma 4, Muse Glimmer, Qwen 3 / 3.5 / 3.6 / 3.8, Qwen 4 MoE and Inkling 2** (`insight.steer.apply.wired: true` in `/props`): the projection runs on the output rows
 of the patch's trigger layer (on Inkling 2, the trigger application `0..n_apps` of the looped trunk; on Qwen 4 MoE, the 4-stream `8,192`-wide hyper-connection residual `L<l>_R_out`), in the prefill and in every decode step, with a fixed dose (mode `manual`) or the
 dose the rule sets from the prompt's end (mode `auto`: its last token, or the one a prompt reading names). Every lane (`--parallel N`, where supported) has a dose of its
 own, so concurrent requests with different controls each get the tokens they get alone, and a drafter
 (`--draft-model`: the assistant, DFlash2, DSpine, or Inkling 2's own `mtp` drafter) leaves the tokens those of the same dose without it. A load
 with `--steer` is refused, with the reason, where the projection is not wired: a calibration load, a hidden
-width that is not a multiple of 128, or a kernel directory without the steering library. On stock Gemma 4, a request with images
-or audio is refused while steering is on for it (turn it off for that request:
-`"gaudium_steer": {"enabled": false}`).
+width that is not a multiple of 128, or a kernel directory without the steering kernel.
 
 A request that names its own `gaudium_steer` keeps that setting until it ends; live `POST /gaudium/patch`
 updates affect only requests that did not name one. Any prompt whose dose changes while it is being read is
@@ -67,13 +73,11 @@ reading). Multi-lane Muse Glimmer retains one extra unsteered trigger-layer plan
 steered Direct families reuse existing retained planes at 0 B extra HBM. Qwen 4's one-lane token schedule
 continues to refuse `--steer`.
 
-**Read and reported only, on the stock graph engines that have step taps without a projection** (stock Qwen 3 family, stock Qwen 4 MoE, and stock Inkling 2: the same loads and graphs as `--mind-reader`): the readings of generated tokens, the rule, the
-control table, the live control and the Web UI's cards. Their decode graphs have no projection, so **their
-tokens are exactly what they are without the flag**. `/props` says so per model (`wired: false` and the
-reason), startup logs that the engine reads and reports only, per-request `gaudium_steer` returns HTTP 400
-with that reason unless it turns steering off (`"enabled": false`), the Web UI repeats it in the Dimmer's card, and the numbers the UI labels "after" are then what the
-dose would leave, computed from the readings. Each `(ModelFamily, direct)` engine answers for itself in one place
-(`steer::apply_status_for`, an exhaustive match), so wiring an engine changes its answer there and nowhere else.
+**Not applied on Qwen 3 MoE and NemoChonk.** `/props` says so per model (`wired: false` and the reason), startup
+logs it, per-request `gaudium_steer` returns HTTP 400 with that reason unless it turns steering off
+(`"enabled": false`), and the Web UI repeats it in the Dimmer's card. Each model family answers for itself in
+one place (`steer::apply_status_for`, an exhaustive match), so wiring one changes its answer there and nowhere
+else.
 
 For model-wide edits, see [Weight patches at load](#weight-patches-at-load).
 
@@ -81,8 +85,8 @@ What remains is listed at the end.
 
 ## Load-time measurements
 
-One Gaudi 2, Gemma 4 12B IT, 48 layers, BF16 decoder, tied head and KV, 8,192
-context, one lane, greedy, thinking off, no drafter (one token per step).
+These were taken on the graph engine that Direct has replaced. One Gaudi 2, Gemma 4
+12B IT, 48 layers, BF16 decoder, tied head and KV, 8,192 context, one lane, greedy, thinking off, no drafter (one token per step).
 After warm-up, three local HTTP requests each asked for the first thirty elements
 of the periodic table, with 29 input and 128 output tokens. The patch combined all
 six edits across query weights, a head norm, an MLP output, a layer scalar and
@@ -124,8 +128,7 @@ Keep activation and weight edits in separate files. The two flags can be used to
 A Direct model of any family takes the names of its own checkpoint, with or without the
 checkpoint's prefix, in every format it is served in. A tensor must be stored as BF16: the
 matrices of a prequantised FP8 checkpoint are refused, its BF16 tensors are not. GGUF files
-are refused. On the graph engine only Gemma 4 BF16 checkpoints can be edited, and there
-only tensors of the text decoder's plan.
+are refused.
 
 Names include `embed_tokens.weight` (both input and output where the checkpoint ties
 them), `norm.weight` and everything under `layers.N.`. Layer numbers are zero-based and
@@ -189,11 +192,10 @@ gaudium --allow-runtime-patch small=first.json --allow-runtime-patch small=secon
 
 An unqualified set of files is the default. A named model's own set replaces the default.
 Duplicate names within a set fail startup. The model loads with its base weights, including
-any `--weight-patch` edits. No firmware is needed. Direct models of every family and
-format take live patches, and so do BF16 Gemma 4 models on the graph engine. The two do it
-differently.
+any `--weight-patch` edits. No firmware is needed. Direct models of every family but NemoChonk take
+live patches, in every format.
 
-**A live switch of a Direct model is a reload.** The server writes the new
+**A live switch is a reload.** The server writes the new
 [folder](#what-a-direct-load-does), closes the engine and loads the model with it. That
 takes as long as any load of the model, and **the prompts kept for the conversations are dropped**: the next
 turn of each one is read from its beginning. The answer to the admin call comes when the model is
@@ -209,10 +211,6 @@ kept prompts were computed with the old weights.
 * The selection stays with the model until it is changed or the server ends, also when the model
   is parked or replaced by another one in between.
 * Undo loads the original checkpoint. Replies are those of a server that never had an edit.
-
-**The graph engine** exchanges the weights in place. It validates all live files against the plan and keeps
-one host snapshot per affected tensor, up to 2 GiB of original BF16 data per load.
-Allow additional space for the replacement images and packing scratch.
 
 Use **Model insights → Weights** to select a patch, set its strength and apply
 it between requests. **Undo** restores the base. **Refresh** reads the current state
@@ -230,43 +228,10 @@ starts from the base. Switch by sending a different registered name. To undo, se
 `{"model":"small","weights":{"name":null}}` or set the active strength to zero.
 The endpoint accepts no paths or tensor data. The response and `/props` include
 `weight_patch` with `loaded` (the startup patch name or null), `available` (registered
-names), `reload` (whether a change loads the model again), `resident`, `name` (the active live patch or null) and `strength`. On the graph
-engine, unloading the model discards the live change.
+names), `reload` (whether a change loads the model again), `resident`, `name` (the active live patch or null) and `strength`.
 
 A busy or nonresident model returns HTTP 409. Send a request to load it and retry
-when idle. Invalid selections return 400. On the graph engine the server holds exclusive access to the
-resident engine, builds the entire replacement in host memory and drains all streams
-before uploading. It reads each image back in full and compares the bytes, including
-on undo. A device error discards the engine before it can serve another request.
-No edited weights are written to disk and the patch allocates no new HBM.
-
-### Live measurements on the graph engine
-
-On the same card and workload as the [load test](#load-time-measurements), two
-registered patches raised the loaded server's host RSS from 827 to 1,030 MiB.
-All states used 23.69 GiB of planned HBM. No new recipe compiled. Server timings
-exclude the admin calls.
-
-| Live state | Decode tok/s | Wall tok/s | ms/step | TTFT ms | Prefill tok/s | Estimated GB/s |
-|---|---:|---:|---:|---:|---:|---:|
-| Registered, inactive | 79.26 | 78.47 | 12.716 | 15.29 | 1,897 | 1,855 |
-| Six edits | 79.26 | 78.47 | 12.716 | 15.29 | 1,896 | 1,855 |
-| Quarter strength | 79.26 | 78.41 | 12.716 | 15.30 | 1,896 | 1,854 |
-| Second patch | 79.26 | 78.47 | 12.716 | 15.30 | 1,896 | 1,855 |
-| Undo | 79.26 | 78.48 | 12.716 | 15.26 | 1,900 | 1,855 |
-
-The five calls (apply, reduce, switch, switch back, undo) took 216, 196, 195,
-193 and 189 ms including full device readback. All 128 IDs matched between
-live and load-time application, between both quarter-strength runs, and between
-the original checkpoint, inactive and undone states. An unknown name returned
-400. A change attempted during decoding returned 409 and the in-flight reply
-matched the original IDs. The admin response matched the next `/props` each time.
-
-A separate run loaded the same six edits at startup. A live patch then zeroed
-a different slice of the already edited final norm, changing the output.
-A registered name at strength zero and an explicit null selection each restored
-all 128 IDs from the startup-edited model. The smaller changes took 0.36–0.47 ms
-including readback. An unknown name at strength zero still returned 400.
+when idle. Invalid selections return 400.
 
 ## The patch file (`gaudium-patch-1`)
 
@@ -296,7 +261,7 @@ including readback. An unknown name at strength zero still returned 400.
 |---|---|
 | `name`, `title`, `what`, `model` | shown with the patch; `title` defaults to `name` |
 | `hidden` | the length of the hidden state (1 to 8192); a model of another width is served without the patch, with the reason in `/props` |
-| `x_base` | the exponent base of the hidden states' fixed-point form on the core, as in a probes file (`docs/mind-reader.md`): a fixed-point 1 stands for `2^(x_base - 134)` |
+| `x_base` | the exponent base of the hidden states' fixed-point form, as in a probes file (`docs/mind-reader.md`): a fixed-point 1 stands for `2^(x_base - 134)` |
 | `steer.layers` | 1 to 16 layers. `layer`: the layer whose output rows are read. `direction`: `hidden` f32 values, base64; it is normalised to length 1 at load. `mean_base`, `std_base`, `mean_target`: what `h . r` was measured to be on the two prompt sets the direction was made from (the set it points away from, and the set it points toward). `threshold` (optional): the reading above which a row counts as pointing along the direction; the midpoint of the two means when absent |
 | `steer.prompt` | optional, up to 4 prompt readings, for prompts whose last token does not say what the patch looks for (below). `name`; `ends_with`: the token ids a prompt must end in for this reading to be used (the longest match wins); `back`: the token read, counted back from the prompt's last (0), inside `ends_with`; `direction`, `mean_base`, `std_base`, `mean_target`, `threshold`: as a layer's, measured at that token on the trigger layer's rows |
 | `steer.trigger_layer` | the layer whose readings drive the dose rule (default: the first) |
@@ -306,7 +271,7 @@ including readback. An unknown name at strength zero still returned 400.
 
 A file is refused, with the reason, when it is not this format, a direction has another length than `hidden`
 or is zero, a layer is named twice, the rule's dose lies outside the range, or the thresholds do not fit the
-core's fixed point.
+reading's fixed point.
 
 **Prompt readings.** A chat template can end its prompts in more than one way. Gemma 4's ends in
 `<|turn>model`, a newline and an empty thought with thinking off, and after the newline with thinking on, and the
@@ -316,7 +281,7 @@ tokens, take mode `auto`'s verdict from that token, with that direction and thre
 projection always takes out the trigger layer's direction, and a prompt that ends in no reading's tokens is read
 at its last token as without the list.
 
-A patch may list several layers; all of them are read, and the projection runs at the trigger layer only.
+A patch may list several layers; the projection and the reading are at the trigger layer only.
 
 ## Making a patch (`tools/steer/dimmer.py`)
 
@@ -364,11 +329,11 @@ a verdict on: the trigger layer's BF16 row of the token it reads, before any pro
 threshold and the verdict. `prompt_logits` writes `<dir>/logits-<n>.bf16` for each request that asks for
 `logprobs`: the logits row its first token is chosen from. A row that cannot be written is told in the server's
 log as `[capture] FAIL` and changes no reply; the tool ends there. `GAUDIUM_STEER_ROWS_DUMP` and
-`GAUDIUM_PREFILL_LOGITS_DUMP`, which did this for the stock Gemma 4 engine only, are retired: a start that has
+`GAUDIUM_PREFILL_LOGITS_DUMP`, which did this for the old Gemma 4 engine only, are retired: a start that has
 one of them says so.
 
 Given the same rows, the steps compute what they did with those variables, to the last bit. A row itself is the
-engine's: Direct's BF16 arithmetic is not the stock engine's, so a patch made before is reproduced closely, not
+engine's: Direct's BF16 arithmetic is not the old engine's, so a patch made before is reproduced closely, not
 exactly.
 
 
@@ -376,32 +341,25 @@ Results for one model are under "What was measured".
 
 ## How it runs
 
-**The core.** NIC core ARC 48 has the role "patcher" in the engine's firmware (`firmware/nic-core`). It is
-given one buffer in device memory: a control table of 256 bytes, then one direction row per layer and one per prompt reading as signed
-bytes (`round(r / unit)` with the largest element at 127; `/props` reports the cosine between a direction and
-its byte row as `quant_cos`, above 0.93 for any direction of up to 8192 values).
+**The reading.** Mode `auto` reads one row of a prompt: the trigger layer's output at the prompt's last token,
+before the projection. The server takes the product of the row (12-bit fixed point) with the direction as
+signed bytes (`round(r / unit)` with the largest element at 127; `/props` reports the cosine between a
+direction and its byte row as `quant_cos`, above 0.93 for any direction of up to 8192 values), and compares it
+with the threshold. Every family takes the verdict in one function (`eval_prompt_verdict` in
+`src/engine/direct_steer.rs`). No NIC core is asked. A reading is of the layer's own output: a dose that works
+does not lower the reading that set it.
 
-**A step.** After a decode step the engine names the output rows of the patch's layers for the tokens the step
-accepted (the same shared tap layer as the mind reader, `src/engine/insight/`). Per row and layer the core
-returns the product of the row (12-bit fixed point) with the direction row, and the row's sum of squares. The
-engine turns them into `h . r` and `|h|` in real units. A reading is of the layer's own output, before the
-projection: a dose that works does not lower the reading that set it.
-
-**The projection (Gemma 4).** The kernel `gaudium_steer` (`kernels/tpc/steer_gaudi2.c`, in a glue library of
-its own, so no other recipe's cache key changes) takes rows of BF16, the direction as f32 and the dose, and per
+**The projection.** The kernel `gaudium_steer` (`kernels/tpc/steer_gaudi2.c`) takes rows of BF16, the direction as f32 and the dose, and per
 row converts to f32, sums `h . r` in f32, subtracts `dose * (h . r) * r` in f32 and casts back to BF16 once. A
 dose of 0 returns every row with its values unchanged (the conversions are exact). In a decode step it is a node after the trigger layer; in the prefill
 the trigger layer of a tile writes its rows to a buffer of their own and one more launch projects them into
 the rows the next layer reads. The direction (`hidden` f32) and the dose (a cell of 64 f32 per lane) are
 planned device buffers; the kernel reads the cell at every launch.
 
-**Lanes.** Lane 0's cell is the one the single-request graphs read (a server without lanes has only it); lane
-`j`'s is a buffer of its own beside the lane's other per-request inputs. Every launch that projects a lane's
-rows binds that lane's cell: the projection of its prefill tiles, and its slot of each batched decode or
-verify step. A batched step of `S` lanes joins the slots' cells into one `{64, S}` operand; the kernel's index space is
-`{rows per lane, S}`, and group `s` of the rows (slot `s`'s tokens, `rows / S` of them, the same count for every
-slot of a step) is projected with column `s`. A lane's projection therefore reads only its own dose, and its
-rows are the same whichever lanes share the step: the per-row arithmetic does not depend on the other rows.
+**Lanes.** Every lane has a dose cell of its own. A step of `S` lanes joins the slots' cells into one `{64, S}`
+operand; the kernel's index space is `{rows per lane, S}`, and group `s` of the rows (slot `s`'s tokens) is
+projected with column `s`. A lane's projection therefore reads only its own dose, and its rows are the same
+whichever lanes share the step: the per-row arithmetic does not depend on the other rows.
 
 **Drafters.** The target's verify step runs the full decoder with the projection, at the lane's dose, on every
 row it checks; a draft only decides how many of the target's own tokens one step accepts. So the tokens with a
@@ -417,42 +375,19 @@ first launch that runs with a dose is a defined one:
 
 - *A request begins.* Mode `manual`: the dose is in the cell before the first prefill launch, and every
   position of the prompt and the reply is projected with it. Off, or mode `auto` before its verdict: 0.
-- *Mode `auto`, the prompt boundary.* After the trigger layer of the prefill tile that holds the prompt's last
-  row the engine waits for that launch, and the core reads that row (before the projection) and runs the rule on
-  it. A prompt that takes one of the patch's prompt readings is read at that reading's token instead (in the tile
-  that holds it), along its direction and against its threshold; one cell is computed, and no reply token pays for it. A reading above the threshold arms the rule, and the request runs with the rule's dose for the whole
-  reply; a prompt of several tiles is then prefilled again from its first row, so every position is projected.
-  (Layers up to the trigger layer do not depend on the dose, so the reading is the same on the second pass and
-  is not asked for again.) A reading at or below the threshold leaves the dose at 0. The dose of a reply is
+- *Mode `auto`, the prompt boundary.* The prompt is read with dose 0, and the trigger layer's row of its last
+  token gives the verdict. A prompt that takes one of the patch's prompt readings is read at that reading's
+  token instead, along its direction and against its threshold. A reading above the threshold arms the rule, and
+  the request runs with the rule's dose for the whole reply; the prompt is then read again from its first row, so
+  every position is projected. A reading at or below the threshold leaves the dose at 0. The dose of a reply is
   therefore a function of its prompt alone: the same request gives the same tokens. A reply whose thinking
   budget runs out is made in two runs (`docs/server.md`): the second one keeps the first one's verdict.
 - *The live control changes during a reply.* The decode loop stops launching, collects what it has queued,
-  writes the cell, and carries on; the frames say from which token the new dose ran. Which token that is
-  depends on when the `POST` arrived. A request's own `gaudium_steer` is fixed for the request.
+  writes the cell, and carries on. Which token the new dose runs from depends on when the `POST` arrived. A request's own `gaudium_steer` is fixed for the request.
 - *Lanes.* A lane's cell is written when its request starts, after the step the lanes run ahead (with a
   drafter) has landed, so no launch reading the cell is queued. A change of the live control reaches every lane
   that follows it at the lanes' next step: the serve loop lands the step queued ahead, writes the cells of the
   lanes whose dose changed, and goes on. A lane whose request names its own control keeps it.
-
-The rule still runs on the core for every generated token, and its state is reported (`armed`, `fired`, the
-rule's own dose `alpha`), but those per-token steps do not change the dose a reply runs with.
-
-**The rule.** The trigger layer's readings drive the rule of the row's lane, on the core, token by token: a
-reading above the threshold fires the rule (the lane is armed); an armed lane's dose moves to `alpha` (at once,
-or by `ramp` per token); readings below `release` count the hold down, and at zero the rule lets go and the
-dose moves back to 0. In mode `manual` the dose is the control's, in mode `off` it is 0. A request's start
-clears its lane's rule state.
-
-**The control table.** Two slots of doses (one signed fixed-point word per lane, 256 = 1.0, up to 16 lanes).
-The core writes the slot that is not live, then makes it live with one store of the word `LIVE` and counts an
-epoch; a reader takes `LIVE`, then that slot, and never sees a slot half written. The engine mirrors every
-rule step on its own integer model of the firmware (`card/src/nic/twin.rs`) and compares the doses and counts the
-core returns with it; a disagreement is logged. The table is the core's own record of its per-token rule; the
-projection kernel reads the engine's dose cell, not the table.
-
-The core reads and writes only buffers the engine planned and named to it (`docs/nic-cores.md`, "What a core
-can reach"). It depends on nothing of the stock engine firmware: not on its private data structures, not on
-sync-manager signal sets.
 
 ## The live control
 
@@ -487,9 +422,8 @@ server with the flag serves without steering.
 
 ## The readings on a reply's stream
 
-A request with `"gaudium_insight": true` gets, in chunks of its stream, `gaudium_insight.steer`: an array of
-frames, one per decode step whose readings arrived, and on a model that applies the dose one frame for the
-prompt boundary before them.
+The format of `gaudium_insight.steer`, which a request with `"gaudium_insight": true` gets in chunks of its stream:
+an array of frames, one for the prompt boundary and one per decode step whose readings arrived.
 
 ```json
 { "step": 12, "from": 40, "dot": [[0.8, 1.9], [6.2, 7.0]], "norm": [[41.0, 44.2], [40.3, 43.9]],
@@ -504,22 +438,18 @@ prompt boundary before them.
 | `alpha_in`, `alpha` | the lane's dose before the first row, and after each row's rule step |
 | `armed`, `fired`, `fired_all`, `rows_all` | whether the rule is armed after the step; the rows of this step that fired it; and since the request began, the rows that fired it and the rows it saw |
 | `mode` | `off`, `auto` or `manual`: the lane's setting at this step |
-| `sat` | hidden values that reached the limit of the core's fixed point in this step |
-| `core_us` | the time the core took for the step |
+| `sat` | hidden values that reached the limit of the reading's fixed point in this step |
+| `core_us` | the time the readings of the step took |
 | `applied` | the dose the projection ran with for these rows; absent on a model that applies none |
 | `prompt` | `true` on the prompt boundary's frame only: one row, the prompt's last token, of which the trigger layer's cell is the reading (the other layers' cells are 0). Its `armed` is the rule's verdict and its `applied` the dose the reply begins with. It names no reply token (`from` is 0) |
 | `reading` | on the prompt boundary's frame, when the verdict came from one of the patch's prompt readings: `i`, its place in `/props`' `prompt`, and `x`, what it read, to be held against that entry's threshold and means. The frame's row is then that reading's token, and its `dot` still the trigger layer's reading of it |
 
-The reply's token texts come in `gaudium_insight.tokens` as for the mind reader. With steering off the frames
-still come (mode `off`, dose 0): the readings are the baseline.
+The reply's token texts come in `gaudium_insight.tokens` as for the mind reader.
 
-On Direct engines, `mode: "auto"` emits the prompt-boundary steering frame (`prompt: true`, `reading`,
-`armed`, `applied`) directly from the host verdict without requiring NIC taps. Per-token decode steering
-readout frames are not yet emitted without a trigger-layer tap (#1109). When a request asks for
-`"gaudium_insight": true` on a Direct load without NIC readouts and does not take a `mode: "auto"`
-prompt verdict (for example in `manual` or `off` mode), the stream sends `"unavailable"` with the reason;
-when other NIC readouts (`--context-radar`, `--mind-reader`, or `--observatory`) are active, the stream
-carries their readings alongside any prompt-boundary steering frame.
+In mode `auto` the prompt boundary's frame comes from the host's verdict and needs no NIC core. The frames of the
+reply tokens are not sent yet (#1109). A request with `"gaudium_insight": true` that takes no verdict (mode
+`manual` or `off`) gets `"unavailable"` with the reason on a load without other readouts; with `--context-radar`,
+`--mind-reader` or `--observatory` the stream carries their readings beside any prompt frame.
 
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the
 reply's readings), and with `GAUDIUM_RADAR_DUMP=1` one `STEER-ROW` line per token.
@@ -562,46 +492,33 @@ shown with those.
 
 ## Limits
 
-- **Stock Gemma 4, text prompts.** On the stock Gemma 4 engine, a prompt with images or audio is refused
-  while steering is on for it, and the other stock families read and report without applying. On Direct
-  engines (Gemma 4, Muse Glimmer, Qwen 3 / 3.5 / 3.6, Qwen 4 MoE, and Inkling 2), multimodal prompts
-  (images and audio where the model supports them) are steered and answered normally, with prefix-cache
-  entries keyed by both the steering dose and media marks.
-- **One layer is projected.** A patch of several layers has all of them read, and the trigger layer projected.
-- **Mode `auto` decides once, at the prompt's end.** The per-token rule on the core (ramp, hold,
-  release, a rule that arms in the middle of a reply) is computed and shown and does not change the dose: the
-  core reads a step's rows after the step has run, so a dose set from token *t* would reach a later token
-  that depends on timing, and a step whose buffer was rewritten while the core read it is dropped, not
-  guessed. A dose that follows the reply token by token needs the rule's step in the graph or a wait per step.
+- **Pictures and audio are steered** where the model takes them. Prefix-cache entries are keyed by the dose and by
+  the media.
+- **One layer is projected.** The trigger layer's; the other layers of a patch are shown in `/props` and not used.
+- **Mode `auto` decides once, at the prompt's end.** The rule's `ramp`, `hold` and `release` are parsed and shown,
+  and do not change the dose of a reply. A dose that follows the reply token by token needs the rule's step in
+  the graph or a wait per step.
 - **A reading is of the prompt forms it was measured on.** A prompt that ends another way (a template of its
   own, a reply continued after a tool's answer) is read at its last token against the trigger layer's
   threshold, which may say nothing there. `dimmer.py reading` makes one for such a form.
 - **With thinking on, dose 1.0 leaves most refusals standing** for the measured patch ("Thinking prompts" below).
-- **A prompt that arms the rule is prefilled twice** when it spans more than one prefill tile (256 rows): once
-  up to the reading, once with the dose.
-- **A change of the live control during a reply lands at a step that depends on when it arrived.** The frames
-  say which. A request that must not move names its own control (`gaudium_steer`).
-- **Without the core's answer there is no verdict.** A core that does not answer the prompt boundary's read
-  within 250 ms, or is out of use, leaves mode `auto` at dose 0; the reason is logged. Mode `manual` does not
-  depend on the core.
-- **The reading is the core's**: an 8-bit direction row against 12-bit hidden values (`quant_cos` in `/props`
+- **A prompt that arms the rule is read twice**: once for the reading, once with the dose.
+- **A change of the live control during a reply lands at a step that depends on when it arrived.** A request that must not move names its own control (`gaudium_steer`).
+- **The reading is a fixed-point one**: an 8-bit direction row against 12-bit hidden values (`quant_cos` in `/props`
   says how close the byte row is). The projection itself uses the f32 direction.
-- **The prompt cache is not keyed by the dose.** The Gemma 4 engine prefills every request's prompt from its
-  first row; an engine that reuses a prompt prefix across requests would have to key it by the dose.
-- Up to 16 layers read, 16 lanes, a hidden state of up to 8192 values (a multiple of 128 for the projection);
+- Up to 16 layers in a patch, and a hidden state of up to 8192 values (a multiple of 128 for the projection);
   BF16 hidden rows.
 
 ## What it costs
 
-One NIC core (ARC 48); the core's buffer (256 bytes plus `hidden` bytes per layer and prompt reading, planned and reported with the
-step taps); and, on a model that applies the dose, the direction as f32 (`hidden * 4` bytes), a dose cell per
-lane (256 bytes each), the projected rows of the decode step and one more prefill tile buffer
-(`tile rows * hidden * 2` bytes). The kernel is one more node in the decode step and one more launch per prefill tile. The numbers for
-one model are in the next section.
+The direction as f32 (`hidden * 4` bytes), a dose cell per lane (256 bytes each) and the projected rows of the
+step, all planned and reported with the load. The kernel is one more node per step. Without `--steer` there is
+none of it.
 
 ## What was measured
 
-Gemma 4 12B (48 layers, hidden 3840), BF16 weights and K/V, one lane, no drafter, greedy, context 8192, prefill
+These were taken on the graph engine that Direct has replaced, with the NIC core that read the rows for it. Gemma 4
+12B (48 layers, hidden 3840), BF16 weights and K/V, one lane, no drafter, greedy, context 8192, prefill
 tiles of 256 rows, on one Gaudi 2; 2026-12-11. The patch: `tools/steer/dimmer.py` with its defaults (32 prompts
 per split and set, seed 0).
 
@@ -806,7 +723,7 @@ case and keep both cases in the denominator. These are case studies.
 ### Testing the directions
 
 A single lane captured the five derivation prompts with thinking on and steering
-off, on the stock engine of that release. The two prompt directions used the last and penultimate layer-30 rows
+off, on the graph engine of that release. The two prompt directions used the last and penultimate layer-30 rows
 of each prompt (then `GAUDIUM_STEER_ROWS_DUMP`). For reasoning directions, `--tap-capture` recorded
 64 decode steps per prompt with no visible answer yet. Each prompt contributed
 the mean of rows 8 through 31 (zero-based) at the given layer. In both cases
@@ -1010,19 +927,17 @@ refusal and judge rates, which still count every reply that has text.
   lane's rows are bit for bit those of a pass at its own dose alone.
 - The firmware's patcher role in both emulators (`firmware/nic-core/check/scenario_patcher.txt`: every
   reading, rule step, table word and refusal, against an integer model written independently of the image).
-- The engine's own integer model against the same scenario, the rule and the table (`card/src/nic/twin.rs`), the
-  patch file and the control (`src/steer/`), the worker (`src/nic/steer.rs`), the Gemma 4 graphs, the
-  direction's layout and the request's dose, a cell per lane and a batched step that binds each slot's
-  (`src/engine/gemma4_steer.rs`, `src/engine/gemma4_lanes.rs`), the shared tap layer's plan and
-  shapes (`src/engine/insight/`), the server contract (`src/server/insight.rs`), and the Web UI's numbers
-  (`ui/test/steer.test.mjs`).
+- The host's integer model against the same scenario, the rule and the table (`card/src/nic/twin/`), the patch
+  file and the control (`src/steer/`), the kernel's contract, the direction's layout, a cell per lane and the
+  verdict (`src/engine/direct_steer.rs`), each family's steered steps, the server contract
+  (`src/server/insight.rs`), and the Web UI's numbers (`ui/test/steer.test.mjs`).
 - `tools/steer/dimmer.py` without a card: its arithmetic on recorded rows (`tools/steer/test_dimmer.py`), and
   `draft`, `reading` and `card` against a server with the mock engine (`gaudium/tests/direct_routes.rs`).
 - On the card: the measurements above.
 
 ## What remains
 
-1. Applying the projection on the remaining stock graph families (`steer::apply_status_for`).
-2. Prompts with images or audio on the stock Gemma 4 engine (Direct engines already steer them).
+1. The readings of the reply tokens on the stream (#1109).
+2. Applying the projection on Qwen 3 MoE and NemoChonk (`steer::apply_status_for`).
 3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.
