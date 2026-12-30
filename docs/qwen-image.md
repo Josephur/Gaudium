@@ -181,17 +181,22 @@ gaudium --generate-image --model "$PIPELINE" --precision bf16 \
 Select `flow` to pack each normalized tile once for Q/K/V and once for
 the MLP gate and up projections. Each group runs in one checked program.
 Its products use separate slices of the existing output panel and retain
-their own FP8 channel scales. Select `vae` to gather convolution patches
-directly into padded BF16 upload rows for encoding and decoding. This also
-applies to the BF16 VAE in an FP8 pipeline. Select `both` to combine them.
-Normal generation and HTTP serving keep the control path.
+their own FP8 channel scales. Convolution patches are always gathered
+directly into padded BF16 upload rows for encoding and decoding, in normal
+generation and HTTP serving as well as in the screen; this also applies to
+the BF16 VAE in an FP8 pipeline (#679). Select `vae` to replay that served
+packing: it runs the control's exact programs, so the verdict is
+`duplicate-control` and timings are never ranked (#1465). Select `both`
+to screen the `flow` pairing on top of the always-on packing; only the
+flow part can win or lose.
 
 The order is control, candidate, candidate, control, all in one load.
 Each render starts with fresh conditioning and the same seed. Every replay
 must match the first control's final latent digest and PNG bytes. A mismatch
 aborts and drains the session. The output file contains the first control.
-The screen stops after the first pair if the candidate takes over 10% longer.
-It shortlists only candidates saving more than 5% in both orders.
+For a distinct candidate the screen stops after the first pair if it takes
+over 10% longer, and shortlists only candidates saving more than 5% in
+both orders.
 
 Stderr reports the resolved precision, resident load time, counts of
 completed projection groups and directly packed patch rows, conditioning,
