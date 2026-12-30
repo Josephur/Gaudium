@@ -1592,6 +1592,10 @@ Engine environment variables:
   GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and
                         steered residual rows at the steering layer after each decode
                         step and verify every BF16 element against host arithmetic
+  SCAL_CFG_OVERRIDE_PATH  The scheduler configuration of a Direct load. Unset,
+                        and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH
+                        or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for
+                        the vendor's own firmware images and names it here
   GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8
                         and Muse Glimmer server workers alongside Qwen4.
                         Overrides the inherited SCAL patch and clears the private

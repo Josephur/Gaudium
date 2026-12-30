@@ -112,6 +112,30 @@ fn free(mut ask: impl FnMut() -> Result<CardState, String>, mut pause: impl FnMu
     }
 }
 
+/// Asks the SDK whether it knows the driver library of this machine, before anything is told that the card is there. A
+/// machine with a queue is one of ours and its load says the same; elsewhere the build is new more often than not.
+/// Every other trouble with the library is left to the load, which names it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn driver_library() -> Result<(), String> {
+    match g2cf_exec::runtime::collective::nic_card::load_verified_api() {
+        Err(e) => unknown_library(&e.to_string()).map_or(Ok(()), Err),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// What the SDK's refusal `why` of a library means for the person at the machine, if it is one.
+fn unknown_library(why: &str) -> Option<String> {
+    let rest = &why[why.find("unverified lib")?..];
+    let reason = if rest.starts_with("unverified libhl-thunk.so") {
+        "The vendor's package compiles this library on each machine, so a new machine can have a build of its own. This \
+         version of Gaudium has no way to accept one yet (https://github.com/Josephur/Gaudium/issues/1132)"
+    } else {
+        "It belongs to another release of the vendor's SDK than this version of Gaudium was tested with. Install that \
+         release (docs/upgrading.md)"
+    };
+    Some(format!("the driver library is a build that this version does not know: {rest}. {reason}"))
+}
+
 /// Takes the card for this process and all it starts, for the rest of its life. Call it once, while the process has
 /// one thread, before anything asks for a grant.
 // TODO(rusty-bends-overhaul): the grant is written only by the process that has the lock, on a machine without a sign
@@ -128,6 +152,8 @@ pub fn take() -> Result<(), String> {
     let place = place(&control).map_err(because)?;
     let card = lock(&place).map_err(because)?;
     free(|| card_state(&control), std::thread::sleep, RELEASE).map_err(because)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    driver_library().map_err(because)?;
     let dir = PrivateDir::new(PREFIX).map_err(|e| because(format!("a directory for the grant: {e}")))?;
     let owner = format!("own/{}", std::process::id());
     write_grant(dir.path(), &owner).map_err(|e| because(format!("write the grant: {e}")))?;

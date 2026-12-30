@@ -716,7 +716,8 @@ gaudium --own-card-lock --serve --model <model_dir> --kernels <kernel_dir> --h6 
 The program then takes a lock of its own on the machine's one card and keeps it until it ends, also while the model
 is parked. The system gives the lock back however the program ends, and a second program with the option is refused.
 First it asks the driver whether another program has the card open: then it refuses to start. A card that was just
-given back is waited for, up to 60 seconds.
+given back is waited for, up to 60 seconds. It also compares the driver library with the builds it knows and refuses
+another one with its SHA-256 ([what a machine needs](upgrading.md#what-a-machine-needs)).
 
 The option holds one card. With several cards in the machine, name the one to use in `GAUDIUM_CARD_CONTROL`. A model
 on several cards is refused (`--cards`, `GAUDIUM_CARDS`, `IG_PCI`). It is refused as well on a machine with a card queue:

@@ -83,6 +83,10 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and\n\
          \x20                       steered residual rows at the steering layer after each decode\n\
          \x20                       step and verify every BF16 element against host arithmetic\n\
+         \x20 SCAL_CFG_OVERRIDE_PATH  The scheduler configuration of a Direct load. Unset,\n\
+         \x20                       and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH\n\
+         \x20                       or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for\n\
+         \x20                       the vendor's own firmware images and names it here\n\
          \x20 GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8\n\
          \x20                       and Muse Glimmer server workers alongside Qwen4.\n\
          \x20                       Overrides the inherited SCAL patch and clears the private\n\

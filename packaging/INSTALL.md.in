@@ -29,8 +29,9 @@ change, and this is not a stable release.
   compiler and header, so the archive has their sources and you build them once with your SDK
   installation.
 
-- **What a model start needs besides:** the scheduler configuration, a build of the driver library that the engine
-  knows and, for some models, Gaudium's own firmware. **A machine of your own cannot run a model with this archive yet**
+- **What a model start needs besides:** a build of the driver library that the engine knows and, for some models,
+  Gaudium's own firmware. The vendor's package compiles that library on each machine, and the engine knows two builds
+  of it, so **most machines cannot run a model with this archive yet**
   (<https://github.com/Josephur/Gaudium/issues/1132>). `docs/upgrading.md` lists every part.
 
 ## Requirements

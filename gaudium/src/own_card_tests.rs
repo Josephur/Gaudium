@@ -50,6 +50,16 @@ fn the_grant_is_one_that_a_lease_takes() {
     lease.before_program().unwrap();
 }
 
+#[test]
+fn an_unknown_driver_library_is_explained_with_its_digest() {
+    let digest = "0123456789abcdef".repeat(4);
+    let thunk = unknown_library(&format!("unverified libhl-thunk.so SHA-256 {digest}")).unwrap();
+    assert!(thunk.contains(&digest) && thunk.contains("compiles this library on each machine") && thunk.contains("/1132"), "{thunk}");
+    let scal = unknown_library(&format!("unverified libscal.so SHA-256 {digest}")).unwrap();
+    assert!(scal.contains(&digest) && scal.contains("another release"), "{scal}");
+    assert_eq!(unknown_library("libscal.so: cannot open shared object file"), None);
+}
+
 const ROLE: &str = "GAUDIUM_TEST_OWN_CARD";
 
 /// This test program again as `role`, with the card `file` stands for and `vars`, and nothing else in its environment.

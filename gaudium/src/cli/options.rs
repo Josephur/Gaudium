@@ -490,15 +490,19 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
         }
-        if own_card_args > 0 {
-            // the last step: the card is taken for a line that has passed every other check, and by a process that
-            // still has one thread
-            let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
-            let taken = if opens && live { gaudium::own_card::take() } else if opens { Ok(()) } else { Err(gaudium::own_card::no_card_command()) };
-            if let Err(e) = taken {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
+        let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
+        // the last steps: for a line that has passed every other check, and in a process that still has one thread
+        let ready = if own_card_args > 0 && !opens {
+            Err(gaudium::own_card::no_card_command())
+        } else if opens && live {
+            let card = if own_card_args > 0 { gaudium::own_card::take() } else { Ok(()) };
+            card.and_then(|()| gaudium::stock_config::supply())
+        } else {
+            Ok(())
+        };
+        if let Err(e) = ready {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
         }
     };
     Some((front, setup))

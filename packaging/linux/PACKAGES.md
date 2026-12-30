@@ -4,10 +4,10 @@ The `.deb`, `.rpm` and Arch packages hold the same files as the release archive,
 the system. Like the archive they contain **no Intel Gaudi software and no compiled kernel**:
 install the Intel Gaudi driver, firmware and SDK from Intel, then build the kernels on the host.
 
-**A machine of your own cannot run a model with this package yet**
-(<https://github.com/Josephur/Gaudium/issues/1132>): a Direct engine also needs a scheduler
-configuration, a build of the driver library that it knows and, for some models, Gaudium's own firmware. `docs/upgrading.md` lists every part, the options
-that changed since older versions and the way back to one.
+**Most machines cannot run a model with this package yet**
+(<https://github.com/Josephur/Gaudium/issues/1132>): the vendor's package compiles the driver library on each
+machine, and the engine knows two builds of it. Some models also need Gaudium's own firmware, which is not in the
+package. `docs/upgrading.md` lists every part, the options that changed since older versions and the way back to one.
 
 | Path | What |
 |---|---|

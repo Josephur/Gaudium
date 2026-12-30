@@ -75,6 +75,7 @@ pub mod sampler;
 pub mod sampler_penalty;
 pub mod server;
 pub mod steer;
+pub mod stock_config;
 pub mod weight_patch;
 pub mod tokenizer;
 pub mod weight_compare;
