@@ -57,7 +57,7 @@ pub fn fs_quota(l: FsLedger) -> u64 {
 }
 
 #[inline]
-pub fn fs_store_if(u: u64, f: u64, n: u64, size: u64, fits: bool) -> FsUpload {
+pub(crate) fn fs_store_if(u: u64, f: u64, n: u64, size: u64, fits: bool) -> FsUpload {
     match fits {
         true => FsUpload::FsStored(n, FsLedger::FsLedger((u).checked_add(size).expect("a number past 64 bits"), (f).saturating_sub(size), (1_u64).checked_add(n).expect("a number past 64 bits"))),
         false => FsUpload::FsOverQuota(f),
@@ -65,7 +65,7 @@ pub fn fs_store_if(u: u64, f: u64, n: u64, size: u64, fits: bool) -> FsUpload {
 }
 
 #[inline]
-pub fn fs_upload_go(u: u64, f: u64, n: u64, size: u64, in_cap: bool) -> FsUpload {
+pub(crate) fn fs_upload_go(u: u64, f: u64, n: u64, size: u64, in_cap: bool) -> FsUpload {
     match in_cap {
         true => fs_store_if(u, f, n, size, ((size) <= (f))),
         false => FsUpload::FsTooLarge,
@@ -74,7 +74,7 @@ pub fn fs_upload_go(u: u64, f: u64, n: u64, size: u64, in_cap: bool) -> FsUpload
 
 /// An upload of `size` bytes against the per-file cap `cap` and the free bytes.
 #[inline]
-pub fn fs_upload(l: FsLedger, cap: u64, size: u64) -> FsUpload {
+pub(crate) fn fs_upload(l: FsLedger, cap: u64, size: u64) -> FsUpload {
     match l {
         FsLedger::FsLedger(u, f, n) => fs_upload_go(u, f, n, size, ((size) <= (cap))),
     }
@@ -91,86 +91,8 @@ pub fn fs_upload_ledger(l: FsLedger, r: FsUpload) -> FsLedger {
     }
 }
 
-/// Whether an upload was stored.
 #[inline]
-pub fn fs_is_stored(r: FsUpload) -> bool {
-    match r {
-        FsUpload::FsStored(_, _) => true,
-        FsUpload::FsTooLarge => false,
-        FsUpload::FsOverQuota(_) => false,
-        FsUpload::FsNoIds => false,
-    }
-}
-
-/// A stored id is at or above the counter `n` it was decided against, and below `m` (the counter of
-/// the ledger after it).
-#[inline]
-pub fn fs_id_fresh(n: u64, r: FsUpload, m: u64) -> bool {
-    match r {
-        FsUpload::FsStored(id, _) => ((((n) <= (id))) && (((id) < (m)))),
-        FsUpload::FsTooLarge => true,
-        FsUpload::FsOverQuota(_) => true,
-        FsUpload::FsNoIds => true,
-    }
-}
-
-/// The bytes an upload of `size` bytes takes: its size when stored, none when refused.
-#[inline]
-pub fn fs_taken(r: FsUpload, size: u64) -> u64 {
-    match r {
-        FsUpload::FsStored(_, _) => size,
-        FsUpload::FsTooLarge => 0_u64,
-        FsUpload::FsOverQuota(_) => 0_u64,
-        FsUpload::FsNoIds => 0_u64,
-    }
-}
-
-#[inline]
-pub fn fs_refused_rightly(size: u64, cap: u64, room: u64, r: FsUpload) -> bool {
-    match r {
-        FsUpload::FsStored(_, _) => true,
-        FsUpload::FsTooLarge => (!(((size) <= (cap)))),
-        FsUpload::FsOverQuota(_) => (!(((size) <= (room)))),
-        FsUpload::FsNoIds => true,
-    }
-}
-
-/// Whether an upload's id decision is true against the counter `n` and the id limit `lim`: a stored
-/// id is below the limit, and the ids run out only once the counter has reached it.
-#[inline]
-pub fn fs_ids_rightly(n: u64, lim: u64, r: FsUpload) -> bool {
-    match r {
-        FsUpload::FsStored(id, _) => ((id) < (lim)),
-        FsUpload::FsTooLarge => true,
-        FsUpload::FsOverQuota(_) => true,
-        FsUpload::FsNoIds => (!(((n) < (lim)))),
-    }
-}
-
-/// `u` when `r` stores the upload, `r` itself when it refuses it.
-#[inline]
-pub fn fs_when_stored(r: FsUpload, u: FsUpload) -> FsUpload {
-    match r {
-        FsUpload::FsStored(_, _) => u,
-        FsUpload::FsTooLarge => FsUpload::FsTooLarge,
-        FsUpload::FsOverQuota(x) => FsUpload::FsOverQuota(x),
-        FsUpload::FsNoIds => FsUpload::FsNoIds,
-    }
-}
-
-/// `a` when `r` stores the upload, `l` when it refuses it (whatever the refusal).
-#[inline]
-pub fn fs_kept_if_refused(r: FsUpload, a: FsLedger, l: FsLedger) -> FsLedger {
-    match r {
-        FsUpload::FsStored(_, _) => a,
-        FsUpload::FsTooLarge => l,
-        FsUpload::FsOverQuota(_) => l,
-        FsUpload::FsNoIds => l,
-    }
-}
-
-#[inline]
-pub fn fs_release_if(u: u64, f: u64, n: u64, size: u64, counted: bool) -> FsLedger {
+pub(crate) fn fs_release_if(u: u64, f: u64, n: u64, size: u64, counted: bool) -> FsLedger {
     match counted {
         true => FsLedger::FsLedger((u).saturating_sub(size), (f).checked_add(size).expect("a number past 64 bits"), n),
         false => FsLedger::FsLedger(u, f, n),
@@ -178,14 +100,14 @@ pub fn fs_release_if(u: u64, f: u64, n: u64, size: u64, counted: bool) -> FsLedg
 }
 
 #[inline]
-pub fn fs_release(l: FsLedger, size: u64) -> FsLedger {
+pub(crate) fn fs_release(l: FsLedger, size: u64) -> FsLedger {
     match l {
         FsLedger::FsLedger(u, f, n) => fs_release_if(u, f, n, size, ((size) <= (u))),
     }
 }
 
 #[inline]
-pub fn fs_delete_go(l: FsLedger, size: u64, live: bool) -> FsLedger {
+pub(crate) fn fs_delete_go(l: FsLedger, size: u64, live: bool) -> FsLedger {
     match live {
         true => fs_release(l, size),
         false => l,
@@ -250,7 +172,7 @@ pub enum FsStart {
 }
 
 #[inline]
-pub fn fs_start_go(u: u64, n: u64, quota: u64, fits: bool) -> FsStart {
+pub(crate) fn fs_start_go(u: u64, n: u64, quota: u64, fits: bool) -> FsStart {
     match fits {
         true => FsStart::FsReady(FsLedger::FsLedger(u, (quota).saturating_sub(u), n)),
         false => FsStart::FsOverfull,
@@ -267,23 +189,6 @@ pub fn fs_start(l: FsLedger, quota: u64) -> FsStart {
     }
 }
 
-#[inline]
-pub fn fs_is_ready(r: FsStart) -> bool {
-    match r {
-        FsStart::FsReady(_) => true,
-        FsStart::FsOverfull => false,
-    }
-}
-
-/// The ledger a ready start serves with (an empty ledger for a refused one).
-#[inline]
-pub fn fs_start_ledger(r: FsStart) -> FsLedger {
-    match r {
-        FsStart::FsReady(l) => l,
-        FsStart::FsOverfull => FsLedger::FsLedger(0_u64, 0_u64, 0_u64),
-    }
-}
-
 /// A reservation: the ticket (its bytes, live until given back) and the ledger that counts it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FsHold {
@@ -291,7 +196,7 @@ pub enum FsHold {
 }
 
 #[inline]
-pub fn fs_hold_go(u: u64, f: u64, n: u64, g: u64) -> FsHold {
+pub(crate) fn fs_hold_go(u: u64, f: u64, n: u64, g: u64) -> FsHold {
     FsHold::FsHeld(FsEntry::FsEntry(g, true), FsLedger::FsLedger((u).checked_add(g).expect("a number past 64 bits"), (f).saturating_sub(g), n))
 }
 
@@ -320,7 +225,7 @@ pub fn fs_hold_ledger(h: FsHold) -> FsLedger {
 }
 
 #[inline]
-pub fn fs_commit_ids(l: FsLedger, cap: u64, size: u64, ids_left: bool) -> FsUpload {
+pub(crate) fn fs_commit_ids(l: FsLedger, cap: u64, size: u64, ids_left: bool) -> FsUpload {
     match ids_left {
         true => fs_upload(l, cap, size),
         false => FsUpload::FsNoIds,
@@ -329,7 +234,7 @@ pub fn fs_commit_ids(l: FsLedger, cap: u64, size: u64, ids_left: bool) -> FsUplo
 
 /// An upload that ran past its reservation (`held` bytes): its bytes were not all read.
 #[inline]
-pub fn fs_commit_past(held: u64, cap: u64, size: u64, in_cap: bool) -> FsUpload {
+pub(crate) fn fs_commit_past(held: u64, cap: u64, size: u64, in_cap: bool) -> FsUpload {
     match in_cap {
         true => FsUpload::FsOverQuota(held),
         false => FsUpload::FsTooLarge,
@@ -337,7 +242,7 @@ pub fn fs_commit_past(held: u64, cap: u64, size: u64, in_cap: bool) -> FsUpload 
 }
 
 #[inline]
-pub fn fs_commit_go(l: FsLedger, cap: u64, lim: u64, held: u64, size: u64, in_held: bool) -> FsUpload {
+pub(crate) fn fs_commit_go(l: FsLedger, cap: u64, lim: u64, held: u64, size: u64, in_held: bool) -> FsUpload {
     match in_held {
         true => fs_commit_ids(l, cap, size, ((fs_next(l)) < (lim))),
         false => fs_commit_past(held, cap, size, ((size) <= (cap))),
@@ -382,14 +287,7 @@ pub fn fs_count_live(c: FsCount) -> u64 {
 }
 
 #[inline]
-pub fn fs_count_max(c: FsCount) -> u64 {
-    match c {
-        FsCount::FsCount(_, m) => m,
-    }
-}
-
-#[inline]
-pub fn fs_take_go(n: u64, m: u64, room: bool) -> FsTake {
+pub(crate) fn fs_take_go(n: u64, m: u64, room: bool) -> FsTake {
     match room {
         true => FsTake::FsTaken(FsCount::FsCount((1_u64).checked_add(n).expect("a number past 64 bits"), m)),
         false => FsTake::FsTooMany(n, m),
@@ -413,55 +311,8 @@ pub fn fs_take_count(c: FsCount, t: FsTake) -> FsCount {
     }
 }
 
-/// Whether a take gave the upload its slot.
 #[inline]
-pub fn fs_take_ok(t: FsTake) -> bool {
-    match t {
-        FsTake::FsTaken(_) => true,
-        FsTake::FsTooMany(_, _) => false,
-    }
-}
-
-/// Whether a take kept the count within `m`, the bound it was decided against: a given slot leaves
-/// at most `m` files, and the bound unchanged.
-#[inline]
-pub fn fs_take_within(m: u64, t: FsTake) -> bool {
-    match t {
-        FsTake::FsTaken(a) => ((((fs_count_live(a)) <= (m))) && (((fs_count_max(a)) == (m)))),
-        FsTake::FsTooMany(_, _) => true,
-    }
-}
-
-/// Whether a take that gave its slot counted it: the count after it is above `n`, the count before.
-#[inline]
-pub fn fs_take_raises(n: u64, t: FsTake) -> bool {
-    match t {
-        FsTake::FsTaken(a) => ((n) < (fs_count_live(a))),
-        FsTake::FsTooMany(_, _) => true,
-    }
-}
-
-/// Whether `a`, the count the store keeps after a take decided against `c`, counts a given slot:
-/// more files than `c`, at most `c`'s bound, and that bound unchanged.
-#[inline]
-pub fn fs_take_counted(c: FsCount, t: FsTake, a: FsCount) -> bool {
-    match t {
-        FsTake::FsTaken(_) => ((((fs_count_live(c)) < (fs_count_live(a)))) && (((((fs_count_live(a)) <= (fs_count_max(c)))) && (((fs_count_max(a)) == (fs_count_max(c))))))),
-        FsTake::FsTooMany(_, _) => true,
-    }
-}
-
-/// `a` when the take gave the slot, `c` when it refused it.
-#[inline]
-pub fn fs_take_kept(t: FsTake, a: FsCount, c: FsCount) -> FsCount {
-    match t {
-        FsTake::FsTaken(_) => a,
-        FsTake::FsTooMany(_, _) => c,
-    }
-}
-
-#[inline]
-pub fn fs_count_give_go(n: u64, m: u64, held: bool) -> FsCount {
+pub(crate) fn fs_count_give_go(n: u64, m: u64, held: bool) -> FsCount {
     match held {
         true => FsCount::FsCount((n).saturating_sub(1_u64), m),
         false => FsCount::FsCount(n, m),

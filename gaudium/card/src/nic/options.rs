@@ -521,7 +521,7 @@ pub fn load_notes() -> Vec<Unavailable> {
 
 /// The load's decision for one feature it was asked for (`decisions::nc_feature_use`): `Ok(true)`
 /// runs it, `Ok(false)` serves the model without it (noted for [`load_notes`]), `Err` fails the
-/// load. `fit`: the answer of `nc_feature`; `shape_ok`: the model fits the feature; `why`: the
+/// load. `fit`: whether the firmware can run it; `shape_ok`: the model fits the feature; `why`: the
 /// reason it cannot run, used when it does not.
 pub fn decide(flag: &'static str, fit: v::NcFeature, shape_ok: bool, why: String) -> Result<bool, String> {
     note(decide_with(several_models(), flag, fit, shape_ok, why))

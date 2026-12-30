@@ -90,7 +90,7 @@ pub fn gram_budget_ok(used: u64, add: u64, cap: u64) -> bool {
 /// The ledger after a charge: what was charged added when gram_budget_ok accepts it, else one
 /// past the cap, where gram_budget_ok refuses every later charge (the call stays cut short).
 #[inline]
-pub fn gram_budget_step(ok: bool, used: u64, add: u64, cap: u64) -> u64 {
+pub(crate) fn gram_budget_step(ok: bool, used: u64, add: u64, cap: u64) -> u64 {
     match ok {
         true => (used).checked_add(add).expect("a number past 64 bits"),
         false => (1_u64).checked_add(cap).expect("a number past 64 bits"),
@@ -112,7 +112,7 @@ pub enum GramCacheAct {
 }
 
 #[inline]
-pub fn gram_cache_pick(fits: bool) -> GramCacheAct {
+pub(crate) fn gram_cache_pick(fits: bool) -> GramCacheAct {
     match fits {
         true => GramCacheAct::GcKeep,
         false => GramCacheAct::GcClear,

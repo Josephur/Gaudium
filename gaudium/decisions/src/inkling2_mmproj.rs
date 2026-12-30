@@ -56,7 +56,7 @@ pub fn mmp_matches(family: bool, proj: u64, hidden: u64) -> bool {
 /// A matching file `i` of rank `rank` against an earlier choice `bi` of rank `br`: the new file
 /// only when its rank is strictly better (a tie keeps the earlier file, the first in name order).
 #[inline]
-pub fn mmp_better(i: u64, rank: u64, bi: u64, br: u64) -> MmpPick {
+pub(crate) fn mmp_better(i: u64, rank: u64, bi: u64, br: u64) -> MmpPick {
     if ((rank) < (br)) { MmpPick::MmpAt(i, rank) } else { MmpPick::MmpAt(bi, br) }
 }
 
@@ -76,7 +76,7 @@ pub fn mmp_step(ok: bool, best: MmpPick, i: u64, rank: u64) -> MmpPick {
 /// and with the model's hidden size as its width (`same_width`). The type is read first (another
 /// type's width is not a projection of this family's).
 #[inline]
-pub fn mmp_fit_of(family: bool, same_width: bool) -> MmpFit {
+pub(crate) fn mmp_fit_of(family: bool, same_width: bool) -> MmpFit {
     match family {
         false => MmpFit::MmpOtherType,
         true => match same_width {
@@ -99,74 +99,5 @@ pub fn mmp_outcome(files: u64, best: MmpPick) -> MmpOutcome {
     match best {
         MmpPick::MmpAt(bi, br) => MmpOutcome::MmpUse(bi),
         MmpPick::MmpNone => if ((files) == (0_u64)) { MmpOutcome::MmpTextOnly } else { MmpOutcome::MmpNoMatch },
-    }
-}
-
-/// Whether a file is chosen.
-#[inline]
-pub fn mmp_some(p: MmpPick) -> bool {
-    match p {
-        MmpPick::MmpNone => false,
-        MmpPick::MmpAt(pi, pr) => true,
-    }
-}
-
-/// Whether a file is chosen and its rank is at most `r`.
-#[inline]
-pub fn mmp_rank_le(p: MmpPick, r: u64) -> bool {
-    match p {
-        MmpPick::MmpNone => false,
-        MmpPick::MmpAt(pi, pr) => ((pr) <= (r)),
-    }
-}
-
-/// Whether `new` is no worse than `old`: nothing was chosen before, or the rank did not grow.
-#[inline]
-pub fn mmp_no_worse(new: MmpPick, old: MmpPick) -> bool {
-    match old {
-        MmpPick::MmpNone => true,
-        MmpPick::MmpAt(oi, orank) => mmp_rank_le(new, orank),
-    }
-}
-
-/// Whether the chosen file is file `k`.
-#[inline]
-pub fn mmp_has_index(p: MmpPick, k: u64) -> bool {
-    match p {
-        MmpPick::MmpNone => false,
-        MmpPick::MmpAt(pi, pr) => ((pi) == (k)),
-    }
-}
-
-/// Whether file `ni` is file `i` or the earlier choice `old`.
-#[inline]
-pub fn mmp_at_from(ni: u64, old: MmpPick, i: u64) -> bool {
-    ((((ni) == (i))) || (mmp_has_index(old, ni)))
-}
-
-/// Whether `new` (after seeing file `i`) is file `i` or the earlier choice `old` (none only when
-/// there was none).
-#[inline]
-pub fn mmp_index_from(new: MmpPick, old: MmpPick, i: u64) -> bool {
-    match new {
-        MmpPick::MmpNone => (!(mmp_some(old))),
-        MmpPick::MmpAt(ni, nr) => mmp_at_from(ni, old, i),
-    }
-}
-
-#[inline]
-pub fn mmp_fit_serves(f: MmpFit) -> bool {
-    match f {
-        MmpFit::MmpServes => true,
-        _ => false,
-    }
-}
-
-/// The fit is a file refused as of another projector type.
-#[inline]
-pub fn mmp_fit_other_type(f: MmpFit) -> bool {
-    match f {
-        MmpFit::MmpOtherType => true,
-        _ => false,
     }
 }

@@ -30,7 +30,7 @@ pub fn ikr_decide_moe(is_inkling2: bool, form: IkMoeForm, dims_ok: bool) -> IkMo
 }
 
 #[inline]
-pub fn ikr_dec_is_routed(dec: IkMoeDecision) -> bool {
+pub(crate) fn ikr_dec_is_routed(dec: IkMoeDecision) -> bool {
     match dec {
         IkMoeDecision::IkDecRouted => true,
         IkMoeDecision::IkDecDense => false,
@@ -155,13 +155,6 @@ pub fn ikr_plan_len(k: u64, t: u64) -> Option<u64> {
     Some((1_u64).checked_add((5_u64).checked_mul((k).checked_mul(t)?)?)?)
 }
 
-/// Whether `(vocab_out, vocab_pad)` satisfies the on-card softcap + Gumbel-max sampler contract:
-/// at least one emitted token, all emitted ids inside `vocab_pad`, and `vocab_pad` aligned to 128 lanes.
-#[inline]
-pub fn ikr_sampler_vocab_ok(vocab_out: u64, vocab_pad: u64) -> bool {
-    ((((vocab_out) > (0_u64))) && (((((vocab_out) <= (vocab_pad))) && ((({ let __a = vocab_pad; let __b = 128_u64; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))))))
-}
-
 /// Default speculative draft width K per verify step for a model's own MTP block drafter.
 /// (Dense execution runs at full block - 1; routed verify scales with active expert union.)
 #[inline]
@@ -176,21 +169,4 @@ pub fn ikr_mtp_width(routed: bool, block: u64) -> u64 {
     } },
     },
     }
-}
-
-/// Widest prefill tile a form may use: the engine's own limit `max_tile`, and for the routed form
-/// also `routed_max` (its expert plan is laid out for tiles up to that many rows).
-#[inline]
-pub fn ikr_prefill_tile_cap(routed: bool, routed_max: u64, max_tile: u64) -> u64 {
-    match routed {
-        true => (routed_max).min(max_tile),
-        false => max_tile,
-    }
-}
-
-/// Prefill tile the device-memory plan search starts from: the requested rows, at least one, at
-/// most what the form may use. Rings and activations are sized from it.
-#[inline]
-pub fn ikr_prefill_tile(req: u64, routed: bool, routed_max: u64, max_tile: u64) -> u64 {
-    (1_u64).max((req).min(ikr_prefill_tile_cap(routed, routed_max, max_tile)))
 }
