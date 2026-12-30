@@ -83,6 +83,10 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and\n\
          \x20                       steered residual rows at the steering layer after each decode\n\
          \x20                       step and verify every BF16 element against host arithmetic\n\
+         \x20 SCAL_CFG_OVERRIDE_PATH  The scheduler configuration of a Direct load. Unset,\n\
+         \x20                       and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH\n\
+         \x20                       or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for\n\
+         \x20                       the vendor's own firmware images and names it here\n\
          \x20 GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8\n\
          \x20                       and Muse Glimmer server workers alongside Qwen4.\n\
          \x20                       Overrides the inherited SCAL patch and clears the private\n\
@@ -187,11 +191,6 @@ pub(super) fn print_tail() {
          \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
          \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
          \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
-         \x20 GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue\n\
-         \x20                       libraries, as in the kernel simulator (docs/kernel-sim.md). No\n\
-         \x20                       engine loads the glue, a Direct load reads the pinned objects\n\
-         \x20 GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels\n\
-         \x20                       prints the tensor shapes of a node it refuses\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
          \x20                       version (release builds set it; unset = the version alone).\n\
@@ -322,7 +321,7 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch\n\
          \x20 GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with\n\
          \x20                       --ik2-direct-batch\n\
-         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them\n\
+         \x20 GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM, GAUDIUM_VDEC_LIB  Nothing replaces them\n\
          \n\
          Generate options:\n\
          \x20 --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,\n\
@@ -1385,10 +1384,8 @@ pub(super) fn print_tail() {
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V\n\
-         \x20                       bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
-         \x20                       packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense\n\
-         \x20                       Qwen3.5 / 3.8 hybrids, K=0, DSpine or DFlash2; its K=0 stream is the\n\
-         \x20                       reference of its speculation; prefill runs 256-row tiles.\n\
+         \x20                       bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20                       supported on Direct engines yet (#447).\n\
          \x20                       A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,\n\
          \x20                       without a table, and keeps its 512-row prompt tiles. With\n\
          \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.\n\
@@ -1400,9 +1397,9 @@ pub(super) fn print_tail() {
          \x20                       FP8 weights, bf16-fp8, its default there\n\
          \x20 --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8\n\
          \x20                       (default, group-128) or bf16\n\
-         \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
-         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
-         \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
+         \x20 --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for\n\
+         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (a file path\n\
+         \x20                       is refused pending #785; Direct engines read no K/V scale table)\n\
          \x20 --rope-scaling <s>    Positions past the context the model was trained on: auto\n\
          \x20                       (default) runs a request that fits that context with the model's\n\
          \x20                       own positions and a longer one with the YaRN extension its model\n\

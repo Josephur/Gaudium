@@ -35,13 +35,7 @@ impl AppState {
             return Err(why.into());
         }
         let open = |cfg: &Qwen3Config| {
-            let unedited;
-            let cfg = if self.is_direct(target_idx) {
-                unedited = self.edited(target_idx, cfg)?;
-                &unedited
-            } else {
-                cfg
-            };
+            let cfg = &self.edited(target_idx, cfg)?;
             let id = &self.models[target_idx].id;
             if let Some(selected) = &self.comparison {
                 match selected {
@@ -102,12 +96,12 @@ impl AppState {
                 think_close: &m.format.think_close,
                 eos: &m.extra_eos_ids,
             };
-            let chat = direct::makes_probes(&self.cfg, &m.id, self.is_direct(target_idx)).map(|()| &chat);
+            let chat = direct::makes_probes(&self.cfg, &m.id).map(|()| &chat);
             crate::engine::insight::calibrate::load(Some(&m.id), cfg, chat, &open)
         })
     }
 
-    /// `cfg` for a load of the Direct model `idx`: from the checkpoint, or from a folder with the edits
+    /// `cfg` for a load of model `idx`: from the checkpoint, or from a folder with the edits
     /// of `--weight-patch` and of the live patch in use. The slot keeps that folder and what it is.
     // TODO(rusty-bends-overhaul): the selection the slot names is the one the loaded weights have.
     pub(super) fn edited(&self, idx: usize, cfg: &Qwen3Config) -> Result<Qwen3Config, String> {
@@ -206,7 +200,7 @@ impl AppState {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
             let disabled = s.disabled_taps.get(&target_idx).copied().unwrap_or_default();
-            let weights = !self.is_direct(target_idx) || s.weight_selection.selection == s.weight_selection.wanted(target_idx);
+            let weights = s.weight_selection.selection == s.weight_selection.wanted(target_idx);
             if weights && disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
                 && s.engine.is_some()
             {
@@ -355,7 +349,7 @@ impl AppState {
         let host_tier = eng.host_tier_facts();
         // what the readout says about this model comes from the engine that loaded it
         // (the stand-in of a Direct engine runs no format: it says the ones that were planned)
-        let planned = (self.cfg.mock_engine.is_some() && self.is_direct(target_idx)).then(|| self.run_facts(target_idx));
+        let planned = self.cfg.mock_engine.is_some().then(|| self.run_facts(target_idx));
         let facts = if let Some(planned) = planned { RunFacts { from_engine: true, hbm_bytes: Some(hbm), ..planned } } else { RunFacts {
             from_engine: true,
             fp8_weights: eng.spec().fp8_weights,
@@ -365,7 +359,7 @@ impl AppState {
             moe_routed: eng.spec().moe_routed,
             moe_slots: eng.spec().moe_slots,
             kv_dtype: eng.spec().kv_dtype,
-            fp8_values: self.is_direct(target_idx) && crate::engine::fp8_values(eng.spec()),
+            fp8_values: crate::engine::fp8_values(eng.spec()),
             indexer_kv_dtype: eng.spec().indexer_kv_dtype,
             drafter: eng.spec_info().map(|i| {
                 DrafterFacts::from_engine(&i, drafter_dir.as_deref().and_then(dir_name))
@@ -388,10 +382,6 @@ impl AppState {
             }
         }
         s.insight_off[target_idx] = Some(off);
-        if !self.is_direct(target_idx) {
-            s.weight_selection.selection = Default::default();
-            s.weight_selection.view = None;
-        }
         s.engine = Some(eng);
         s.resident_idx = Some(target_idx);
         s.lifecycle = Lifecycle::Ready(target_idx);

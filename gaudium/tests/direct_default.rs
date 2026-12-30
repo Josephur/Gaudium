@@ -1718,6 +1718,8 @@ fn retired_recipe_modes_and_controls_fail_explicitly_without_falling_back() {
         (&["--serve", "--prepare-recipes", "idle"][..], "--prepare-recipes has been retired"),
         (&["--serve", "--prepare-recipes", "on-demand"][..], "--prepare-recipes has been retired"),
         (&["serve", "--prepare-recipes=idle", "--dfusion-file=missing"][..], "--prepare-recipes has been retired"),
+        (&["--serve", "--vdec-split", "0,1"][..], "--vdec-split has been retired"),
+        (&["serve", "--vdec-split=0.5,0.5"][..], "--vdec-split has been retired"),
         (&["serve", "--cache-dir", placement_str, "--cache-trim-every=1"][..], "--cache-trim-every"),
         (&["--serve", "--cache-max-gb", "10"][..], "--cache-max-gb"),
         (&["--serve", "--cache-keep-days", "1"][..], "--cache-keep-days"),
@@ -1804,11 +1806,11 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
     for (args, expected) in [
         (
             &["--mme-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "without global runtime options for firmware",
+            "--mme-firmware is not used by Direct engines",
         ),
         (
             &["--nic-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "without global runtime options for firmware",
+            "--nic-firmware is not used by Direct engines",
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
@@ -1832,7 +1834,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--prefix-park-gb", "1", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--prefix-park-gb",
         ),
         (
             &["--prompt-store", fr_str, "--vision-suite", "missing.json"][..],
@@ -2030,6 +2032,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         out_dir: root.join("out"),
         only: Vec::new(),
         extra: Vec::new(),
+        own_card: false,
         parse_generate_flags: None,
         validate_child_command: None,
     };

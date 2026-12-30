@@ -32,7 +32,8 @@ fn print_run() {
          \n\
          \x20 --model <path>      Checkpoint directory (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
-         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
+         \x20 --h6 <file>         Direct coefficient file, or auto to take it from the vendor's\n\
+         \x20                     installed libSynapse.so (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Text input (default: \"The capital of France is\")\n\
          \x20 --prompt-file <file>  Read prompt text from a file\n\
          \x20 --chat              Apply the checkpoint's chat format\n\
@@ -53,7 +54,8 @@ fn print_serve() {
          \n\
          \x20 --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)\n\
          \x20 --kernels <dir>         Built kernels (GAUDIUM_KERNELS)\n\
-         \x20 --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)\n\
+         \x20 --h6 <file>             Direct coefficient file for every alias, or auto to take\n\
+         \x20                         it from the vendor's installed libSynapse.so (GAUDIUM_H6)\n\
          \x20 --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)\n\
          \x20 --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)\n\
          \x20 --max-ctx <N>           Default context capacity (4096 tokens)\n\
@@ -73,7 +75,8 @@ fn print_embed() {
          \n\
          \x20 --model <path>      Embedding checkpoint (GAUDIUM_MODEL)\n\
          \x20 --kernels <dir>     Built kernels (GAUDIUM_KERNELS)\n\
-         \x20 --h6 <file>         Direct coefficient file (GAUDIUM_H6)\n\
+         \x20 --h6 <file>         Direct coefficient file, or auto to take it from the vendor's\n\
+         \x20                     installed libSynapse.so (GAUDIUM_H6)\n\
          \x20 --prompt <text>     Input text (repeat to batch several inputs)\n\
          \x20 --max-ctx <N>       Context capacity (default: 4096 tokens)\n\
          \x20 --embed-batch <N>   Packed token budget (default: 512)\n\
@@ -276,7 +279,10 @@ pub(super) fn print_operator_reference() {
          \n\
          Options for every mode (first, before the mode, in any order:\n\
          gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):\n\
-         \x20 --no-comm-layer       Start the SynapseAI runtime without its collective-communication\n\
+         \x20 --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or\n\
+         \x20                       --generate, which print a notice and do not start that layer;\n\
+         \x20                       still applies to --doctor and card self-tests). Starts the\n\
+         \x20                       SynapseAI runtime without its collective-communication\n\
          \x20                       (multi-card) layer, which Gaudium does not use, so the device\n\
          \x20                       memory that layer holds is free for the model. Sets\n\
          \x20                       ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in\n\
@@ -285,12 +291,24 @@ pub(super) fn print_operator_reference() {
          \x20                       names them. Opt-in (default: the layer starts and the environment\n\
          \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
          \x20                       rows) inherit the setting\n\
+         \x20 --own-card-lock       For a machine without a card queue, where nothing else hands out\n\
+         \x20                       the card: this process takes a lock of its own on its one card\n\
+         \x20                       and keeps it until it ends. Without it a load that no queue\n\
+         \x20                       started is refused. Refused itself where a queue is installed or\n\
+         \x20                       one of its variables is set (GAUDI_CARD_OWNER,\n\
+         \x20                       GAUDI_CARDLOCK_DIR, GAUDI_LIVE_DIR, GAUDIUM_LIVE_ROOT,\n\
+         \x20                       GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,\n\
+         \x20                       GAUDIUM_CARDS or IG_PCI, and while another program has the card\n\
+         \x20                       open. A card that was just given back is waited for up to 60 s\n\
          \x20 --load-threads <n>    Threads that read and convert the weights of a Direct model\n\
          \x20                       while they are uploaded, 1 to 256 (default: the cores this\n\
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\
          \x20                       host memory. Overrides GAUDIUM_LOAD_THREADS for the command\n\
          \x20                       and its Direct load workers\n\
-         \x20 --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step\n\
+         \x20 --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or\n\
+         \x20                       --generate, which print a notice and do not wait through\n\
+         \x20                       Synapse; still applies to legacy Synapse waits). Opt-in\n\
+         \x20                       (default: 0, off). The stream and event waits of a step\n\
          \x20                       first poll the runtime's query call, which reads the counter\n\
          \x20                       the driver maps into the process and never sleeps, for up to\n\
          \x20                       <us> microseconds (at most 250000), then calls the blocking wait\n\
@@ -1038,15 +1056,14 @@ pub(super) fn print_operator_reference() {
          \x20                       gaudi2 is proven safe for damaged files: headers and references\n\
          \x20                       are checked first, but not the data inside a picture, and a\n\
          \x20                       damaged video can make the card reset. Use them only for files\n\
-         \x20                       from people you trust. Direct models drive the decoder cores\n\
-         \x20                       themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)\n\
+         \x20                       from people you trust. The server drives the card's decoder cores\n\
+         \x20                       directly\n\
          \x20 --vdec-cpu-hevc       Let the processor decode HEVC as well (off by default): in cpu mode\n\
          \x20                       all of it, otherwise what no card can take\n\
-         \x20 --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM\n\
+         \x20 --vdec-pool <SIZE>    Total VDEC surface buffer pool in host RAM\n\
          \x20                       (e.g. 512M, 2G, 16G; default: 512M)\n\
-         \x20 --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for\n\
-         \x20                       0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%\n\
-         \x20                       HBM within remaining margin; default: 0,1)\n\
+         \x20 --vdec-split <h,r>    Retired. The built-in decoder keeps its buffers in host RAM and\n\
+         \x20                       reserves no HBM\n\
          \x20 --draft-beside <id=dir>\n\
          \x20                       A second drafter for a Direct Gemma 4 model on one lane: a block\n\
          \x20                       drafter beside the -assistant checkpoint of --draft-model, or the\n\
@@ -1055,11 +1072,10 @@ pub(super) fn print_operator_reference() {
          \x20                       partly easy to guess. Against always having the better of the\n\
          \x20                       two, 14 other texts took 3% more time on average, at worst 11%\n\
          \x20                       (12B in FP8)\n\
-         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a\n\
-         \x20                       graph model, the Inkling 2 MTP head, Muse Glimmer Direct\n\
-         \x20                       (default: its target's format), DFlash2 of a Direct Qwen3 model\n\
-         \x20                       and the assistant of a Direct Gemma 4 one (default BF16). The\n\
-         \x20                       output is unchanged. A Direct\n\
+         \x20 --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling\n\
+         \x20                       2 MTP head, DFlash2 of Muse Glimmer (default: its target's\n\
+         \x20                       format) or of a Qwen3 model, and the assistant of a Gemma 4 one\n\
+         \x20                       (default BF16). The output is unchanged. A\n\
          \x20                       DSpine drafter takes its format from the model: the option is\n\
          \x20                       refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
          \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\
@@ -1068,11 +1084,10 @@ pub(super) fn print_operator_reference() {
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
          \x20 --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per\n\
-         \x20                       position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
-         \x20                       INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8\n\
-         \x20                       hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its\n\
-         \x20                       drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present\n\
-         \x20                       or falls back to analytical Cauchy-Schwarz bounds. A Direct\n\
+         \x20                       position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
+         \x20                       supported on Direct engines yet (#447).\n\
+         \x20                       Direct engines compute FP8 K/V scales analytically and\n\
+         \x20                       read no K/V scale table. A Direct\n\
          \x20                       Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,\n\
          \x20                       on one lane or several, and no table. With FP8 weights its\n\
          \x20                       default is bf16-fp8: BF16 keys and FP8 values, which take a\n\
@@ -1089,9 +1104,9 @@ pub(super) fn print_operator_reference() {
          \x20 --indexer-cache <id=d>\n\
          \x20                       Sparse-attention indexer key cache of model <id> (NemoChonk Direct):\n\
          \x20                       fp8 (default, group-128) or bf16\n\
-         \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
-         \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
-         \x20                       if present, else analytical)\n\
+         \x20 --kv-scales <id=file> K/V calibration of model <id>: 'auto' for calibration-free\n\
+         \x20                       analytical bounds (a file path is refused pending #785; Direct\n\
+         \x20                       engines read no K/V scale table)\n\
          \x20 --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:\n\
          \x20                       auto (default), off, yarn or yarn:FACTOR, as for --generate\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\

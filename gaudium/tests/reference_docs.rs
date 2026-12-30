@@ -1,7 +1,6 @@
 //! Keeps `gaudium --help-all` and `docs/reference.md` true to the code.
 //!
-//! The test reads the sources of the engine (`src/`, `build.rs`, the kernel glue under
-//! `../kernels`) and of its tests, takes every command-line flag and every environment variable
+//! The test reads the sources of the engine (`src/`, `build.rs` and the runtime kernels) and of its tests, takes every command-line flag and every environment variable
 //! they name, and fails when one of them is not documented:
 //!
 //! - a flag the binary compares its arguments with (a string literal that is exactly `--name`,
@@ -15,8 +14,8 @@
 //! What counts as an environment variable: a string literal that is a whole `GAUDIUM_*` or
 //! `GAUDI_*` name wherever it stands (so a name kept in a constant or passed to a helper
 //! counts), and any other whole name passed directly to `var(..)`, `var_os(..)` or
-//! `getenv(..)`. A name computed at run time is not seen; the per-kernel `GAUDIUM_<KERNEL>_ELF`
-//! variables are such a family and are documented under that one spelling.
+//! `getenv(..)`. The archived graph descriptions also contain old ELF fingerprint keys. The
+//! engine uses these as data, and the simulator's settings are outside this scan.
 //!
 //! Test code is a `#[cfg(test)]` item, a file whose name ends in `tests.rs`, and everything
 //! under a `tests` directory.
@@ -52,8 +51,6 @@ const FOREIGN_FLAGS: &[&str] = &[
     "--priority",
     "--express",
 ];
-/// How the help spells the per-kernel ELF variables.
-const ELF_FAMILY: &str = "GAUDIUM_<KERNEL>_ELF";
 const HELP_BEGIN: &str =
     "<!-- help:begin (written by the reference_docs test; do not edit by hand) -->";
 const HELP_END: &str = "<!-- help:end -->";
@@ -67,15 +64,6 @@ fn is_flag(s: &str) -> bool {
     };
     let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     rest.starts_with(ok) && rest.ends_with(ok) && rest.chars().all(|c| ok(c) || c == '-')
-}
-
-/// The spelling a variable is documented under.
-fn documented_as(name: &str) -> String {
-    if name.starts_with("GAUDIUM_") && name.ends_with("_ELF") {
-        ELF_FAMILY.to_string()
-    } else {
-        name.to_string()
-    }
 }
 
 /// Every `--flag` a text names.
@@ -104,19 +92,12 @@ fn flags_in(text: &str) -> BTreeSet<String> {
     out
 }
 
-/// Every word of capitals, digits and underscores a text has (`GAUDIUM_<KERNEL>_ELF` counts as
-/// one word).
+/// Every name made of capitals, digits and underscores.
 fn names_in(text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let text = text.replace(ELF_FAMILY, " \u{1}ELF_FAMILY\u{1} ");
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '\u{1}')) {
-        if word == "\u{1}ELF_FAMILY\u{1}" {
-            out.insert(ELF_FAMILY.to_string());
-        } else if is_env_name(word) {
-            out.insert(word.to_string());
-        }
-    }
-    out
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|word| is_env_name(word))
+        .map(str::to_string)
+        .collect()
 }
 
 /// What the sources name.
@@ -138,7 +119,7 @@ fn scan_sources(manifest: &Path) -> Found {
     source_files(&manifest.join("tests"), &["rs"], &mut files);
     files.push(manifest.join("build.rs"));
     source_files(
-        &manifest.join("../kernels"),
+        &manifest.join("../kernels/tpc"),
         &["c", "cpp", "h", "hpp", "inc"],
         &mut files,
     );
@@ -156,6 +137,9 @@ fn scan_sources(manifest: &Path) -> Found {
             if !is_env_name(&lit.text) {
                 continue;
             }
+            if !lit.env_read && lit.text.starts_with("GAUDIUM_") && lit.text.ends_with("_ELF") {
+                continue;
+            }
             let counts = is_project_name(&lit.text)
                 || (lit.env_read && !GENERAL_ENV.contains(&lit.text.as_str()));
             if !counts {
@@ -164,10 +148,10 @@ fn scan_sources(manifest: &Path) -> Found {
             if lit.in_test {
                 // other programs' variables a test reads are that test's own business
                 if is_project_name(&lit.text) {
-                    test_only.insert(documented_as(&lit.text));
+                    test_only.insert(lit.text.clone());
                 }
             } else {
-                found.engine_env.insert(documented_as(&lit.text));
+                found.engine_env.insert(lit.text.clone());
             }
         }
     }
@@ -298,7 +282,6 @@ fn the_scan_finds_this_crates_own_flags_and_variables() {
     for v in [
         "GAUDIUM_KERNELS",
         "GAUDIUM_LOAD_THREADS",
-        ELF_FAMILY,
         "GC_KERNEL_PATH",
     ] {
         assert!(found.engine_env.contains(v), "{v} not found in the sources");
@@ -374,11 +357,9 @@ fn flags_and_names_are_told_apart_from_prose() {
             && !is_env_name("Mixed_Case")
     );
     assert_eq!(
-        names_in("or GAUDIUM_KERNELS; GAUDI_LIVE=0, GAUDIUM_<KERNEL>_ELF and K=0 HBM"),
-        ["GAUDIUM_KERNELS", "GAUDI_LIVE", ELF_FAMILY, "HBM"]
+        names_in("or GAUDIUM_KERNELS; GAUDI_LIVE=0 and K=0 HBM"),
+        ["GAUDIUM_KERNELS", "GAUDI_LIVE", "HBM"]
             .map(String::from)
             .into()
     );
-    assert_eq!(documented_as("GAUDIUM_GDN_ELF"), ELF_FAMILY);
-    assert_eq!(documented_as("GAUDIUM_KERNELS"), "GAUDIUM_KERNELS");
 }

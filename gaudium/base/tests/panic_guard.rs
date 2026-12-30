@@ -32,7 +32,7 @@ fn take_the_handlers() {
         assert!(!unsafe { dlopen(file.as_ptr(), 0x102) }.is_null());
         return;
     }
-    for sig in [4, 5, 6, 15] {
+    for sig in [1, 3, 4, 5, 6, 7, 8, 11, 15] {
         // SAFETY: the handler does nothing.
         unsafe { signal(sig, foreign as extern "C" fn(i32) as usize) };
     }
@@ -53,6 +53,87 @@ fn map(file: &Path) -> impl FnOnce() {
     assert_ne!(at, usize::MAX);
     // SAFETY: the mapping made above, which nobody else has.
     move || assert_eq!(unsafe { munmap(at as *mut _, 4096) }, 0)
+}
+
+#[inline(never)]
+fn deeper(n: u64) -> u64 {
+    if n == u64::MAX {
+        return n;
+    }
+    let here = std::hint::black_box([n; 128]);
+    deeper(n + 1) + here[n as usize % 128]
+}
+
+/// The kernel's `stack_t`.
+#[repr(C)]
+struct Stack(*mut std::ffi::c_void, i32, usize);
+
+extern "C" {
+    fn sigaltstack(new: *const Stack, old: *mut Stack) -> i32;
+}
+
+/// How large this thread's other stack for signals is, 0 for none.
+#[allow(unsafe_code)]
+fn other_stack() -> usize {
+    let mut now = Stack(std::ptr::null_mut(), 0, 0);
+    // SAFETY: only asks.
+    assert_eq!(unsafe { sigaltstack(std::ptr::null(), &mut now) }, 0);
+    if now.1 & 2 == 0 { now.2 } else { 0 }
+}
+
+#[allow(unsafe_code)]
+fn without_other_stack() {
+    // SAFETY: takes the stack away; no handler runs on it. (2: SS_DISABLE)
+    assert_eq!(unsafe { sigaltstack(&Stack(std::ptr::null_mut(), 2, 0), std::ptr::null_mut()) }, 0);
+}
+
+/// A fault of code below Rust. Says where, if that is known ahead of it.
+#[allow(unsafe_code)]
+fn fault(what: &str, dir: &Path) {
+    match what {
+        "divide" => {
+            // SAFETY: divides by zero, which raises SIGFPE.
+            unsafe { std::arch::asm!("div {0:e}", in(reg) 0u32, inout("eax") 1u32 => _, inout("edx") 0u32 => _) }
+        }
+        "cut" => {
+            use std::os::fd::AsRawFd;
+            extern "C" {
+                fn mmap(at: *mut std::ffi::c_void, n: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut std::ffi::c_void;
+            }
+            let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(dir.join("cut")).unwrap();
+            file.set_len(4096).unwrap();
+            // SAFETY: a shared read-only mapping of a file of one page, which is still mapped when it is read.
+            let at = unsafe { mmap(std::ptr::null_mut(), 4096, 1, 1, file.as_raw_fd(), 0) } as *const u8;
+            file.set_len(0).unwrap();
+            println!("the fault is at {:#018x}", at as usize + 100);
+            // SAFETY: raises SIGBUS, since the page is no longer in the file.
+            unsafe { at.add(100).read_volatile() };
+        }
+        // SAFETY: raises SIGILL and touches nothing.
+        "ill" => unsafe { std::arch::asm!("ud2") },
+        "null" => {
+            println!("the fault is at {:#018x}", 0);
+            // SAFETY: raises SIGSEGV, since nothing is mapped there.
+            unsafe { std::hint::black_box(std::ptr::null::<u8>()).read_volatile() };
+        }
+        // (the processor takes no such address, and the kernel does not say which it was)
+        // SAFETY: raises SIGSEGV.
+        "wild" => unsafe {
+            std::hint::black_box((1usize << 63) as *const u8).read_volatile();
+        },
+        "stack" => {
+            assert_ne!(other_stack(), 0, "the standard library gave this thread no stack for the handler");
+            println!("{}", deeper(1));
+        }
+        // a thread that the standard library did not start, or not with a stack for the handler
+        "own-stack" => {
+            without_other_stack();
+            panic_guard::opening().unwrap().closed(true);
+            assert_eq!(other_stack(), 64 << 10);
+            println!("{}", deeper(1));
+        }
+        _ => unreachable!("{what}"),
+    }
 }
 
 fn this_thread() -> u32 {
@@ -81,7 +162,7 @@ fn child() {
     take_the_handlers();
     signals::reassert();
     // (in the case `race` the kind is the limit)
-    let limit = if hangs || how.starts_with("sent") || how == "second-watch-safe" { SHORT } else { Duration::from_secs(20) };
+    let limit = if hangs || how.starts_with("sent") || ["second-watch-safe", "owner-faults"].contains(&how) { SHORT } else { Duration::from_secs(20) };
     let (kind, limit) = if how == "race" { (0, Duration::from_micros(200 * kind as u64)) } else { (kind, limit) };
     panic_guard::set_limit(limit);
     // (a server is not alone: there a stop from outside may come too)
@@ -89,6 +170,7 @@ fn child() {
         panic_guard::only_the_guard_may_stop();
     }
     match how {
+        "late-line" | "late-before-end" => panic_guard::watch_is_late_for_test(),
         "second-watch-open" => panic_guard::panic_in_watch_while_open_for_test(),
         "second-watch-safe" => panic_guard::panic_in_watch_when_safe_for_test(),
         "second-leave-open" => panic_guard::panic_in_leave_while_open_for_test(),
@@ -176,8 +258,14 @@ fn child() {
     let raise_sig: Option<i32> = match how {
         "raise-ill" => Some(4),
         "raise-trap" => Some(5),
+        "raise-bus" | "late-before-end" => Some(7),
+        "raise-fpe" => Some(8),
+        "raise-segv" => Some(11),
         _ => None,
     };
+    // "twice-<first>-<second>", "owner-faults": the owner of the card
+    let twice = how.strip_prefix("twice-").and_then(|t| t.split_once('-'));
+    let own_fault = how.strip_prefix("fault-").or(twice.map(|(first, _)| first)).map(|what| (what.to_string(), dir.clone()));
     std::thread::spawn(move || {
         let _held = hangs.then(|| HELD.lock().unwrap());
         PANICS.store(this_thread(), SeqCst);
@@ -193,7 +281,12 @@ fn child() {
             ran_after_raise_w.store(true, SeqCst);
             return;
         }
-        gaudium_both::trial_panic(kind);
+        match own_fault {
+            Some((what, dir)) => fault(&what, &dir),
+            None => {
+                gaudium_both::trial_panic(kind);
+            }
+        }
         println!("no panic");
         std::process::abort();
     });
@@ -220,7 +313,7 @@ fn child() {
             close(wr);
         }
     }
-    if how == "raise-ill" || how == "raise-trap" {
+    if raise_sig.is_some() && how != "late-before-end" {
         let tid = PANICS.load(SeqCst) as i32;
         while !panic_guard::is_parked(tid) {
             assert!(start.elapsed() < Duration::from_secs(10), "{how}: thread never parked");
@@ -233,6 +326,22 @@ fn child() {
     println!("hit: {}", hit.map_or("none".into(), |h| format!("{} own {} there {}", h.signal, h.own, h.thread == PANICS.load(SeqCst) as i32)));
     println!("stops: guard {} outside {}", panic_guard::asked_to_stop(), signals::stops_from_outside());
     assert_eq!(panic_guard::opening().map(|c| c.closed(true)).is_err(), hit.is_some(), "a card was opened behind a panic");
+    // the way out is under way, and the card is still open
+    if let Some(second) = twice.map(|(_, second)| second).or((how == "sent-then-null").then_some("null")) {
+        let (at, second, dir) = (std::sync::Arc::new(AtomicU32::new(0)), second.to_string(), dir.clone());
+        let its = std::sync::Arc::clone(&at);
+        std::thread::spawn(move || {
+            its.store(this_thread(), SeqCst);
+            fault(&second, &dir);
+        });
+        while !panic_guard::is_parked(at.load(SeqCst) as i32) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{how}: the second thread never parked");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    if how == "owner-faults" {
+        fault("null", &dir);
+    }
     let (device, freed) = (dir.join("accel/accel0"), dir.join("freed"));
     // what still has the card when the owner is through, or hangs, and gives it back once the test says so
     let mut card = Some(card);
@@ -277,6 +386,13 @@ fn child() {
     if let Some(card) = card {
         card.closed(how != "failed");
     }
+    if how == "late-before-end" {
+        extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: exercises the forced-exit path (`server/fault_exit.rs`) with a late watcher (#1158).
+        unsafe { _exit(panic_guard::before_the_end(75)) }
+    }
     let _wait = HELD.lock().unwrap();
     while QUEUED.load(SeqCst) > 0 {
         std::thread::sleep(Duration::from_millis(1));
@@ -294,14 +410,34 @@ struct Case {
 }
 
 impl Case {
+    #[allow(unsafe_code)]
     fn new(how: &str, kind: usize) -> Self {
+        use std::os::unix::process::CommandExt;
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        let mut run = Command::new(std::env::current_exe().unwrap());
+        // Reset inherited SIGHUP/SIGQUIT ignores so positive tests do not depend on the caller's shell (#1168).
+        // SAFETY: async-signal-safe reset of SIGHUP (1) and SIGQUIT (3) to SIG_DFL (0) before exec.
+        unsafe {
+            run.pre_exec(|| {
+                signal(1, 0);
+                signal(3, 0);
+                Ok(())
+            });
+        }
+        Self::by(run, how, kind)
+    }
+
+    /// `run`: what starts the case.
+    fn by(mut run: Command, how: &str, kind: usize) -> Self {
         let dir = std::env::temp_dir().join(format!("gaudium-panic-guard-{}-{how}-{kind}", std::process::id()));
         std::fs::create_dir_all(dir.join("accel")).unwrap();
         std::fs::write(dir.join("accel/accel0"), [0; 4096]).unwrap();
         let file = |name| Stdio::from(std::fs::File::create(dir.join(name)).unwrap());
         // (ahead of the start: on a busy machine the child has run for a while when `spawn` returns)
         let start = Instant::now();
-        let child = Command::new(std::env::current_exe().unwrap())
+        let child = run
             .args(["--exact", "child", "--nocapture", "--test-threads=1"])
             .env(CASE, format!("{how} {kind} {}", dir.display()))
             .stdout(file("out"))
@@ -347,6 +483,19 @@ fn every_kind_of_panic_ends_in_order() {
     }
 }
 
+/// The program is through before the guard's thread has written a word: the panic is still named, once.
+#[test]
+fn a_quick_end_still_names_the_panic() {
+    let (code, err, out, _) = Case::new("late-line", 0).end();
+    assert_eq!(code, Some(panic_guard::EXIT_CODE), "{err}{out}");
+    assert_eq!(err.matches("gaudium: a panic (SIGILL").count(), 1, "{err}");
+    assert!(err.find("a panic (SIGILL") < err.find("went well"), "{err}");
+
+    let (code, err, out, _) = Case::new("late-before-end", 0).end();
+    assert_eq!(code, Some(panic_guard::EXIT_NOT_IN_ORDER), "{err}{out}");
+    assert_eq!(err.matches("gaudium: a panic (SIGBUS").count(), 1, "{err}");
+}
+
 /// Neither the limit nor the end of the program ends the process while something in it may have a card.
 #[test]
 fn the_process_stays_while_it_may_have_a_card() {
@@ -390,7 +539,14 @@ fn signals_from_outside_are_not_the_guards() {
     for (how, signal, hit, stops, code) in [
         // external SIGILL records the hit, rings the bell, and returns without parking the owner
         ("sent-ill", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_CODE),
+        ("sent-bus", "BUS", "hit: 7 own false", "guard true outside 0", panic_guard::EXIT_CODE),
+        ("sent-fpe", "FPE", "hit: 8 own false", "guard true outside 0", panic_guard::EXIT_CODE),
+        ("sent-segv", "SEGV", "hit: 11 own false", "guard true outside 0", panic_guard::EXIT_CODE),
+        // a thread's own fault behind it
+        ("sent-then-null", "ILL", "hit: 4 own false", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
         ("sent-term", "TERM", "hit: none", "guard false outside 1", 0),
+        ("sent-hup", "HUP", "hit: none", "guard false outside 1", 0),
+        ("sent-quit", "QUIT", "hit: none", "guard false outside 1", 0),
         // behind every look at the stops, while the card closes
         ("late-term", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_NOT_IN_ORDER),
         ("late-term-server", "TERM", "hit: 4 own true", "guard true outside 0", panic_guard::EXIT_CODE),
@@ -401,10 +557,28 @@ fn signals_from_outside_are_not_the_guards() {
         let (ended, err, out, _) = run.end();
         assert_eq!(ended, Some(code), "{how}: {err}{out}");
         assert!(out.contains(hit) && out.contains(stops), "{how}: {err}{out}");
-        if how == "sent-ill" {
+        if ["ILL", "BUS", "FPE", "SEGV"].contains(&signal) {
+            assert!(err.contains(&format!("a panic (SIG{signal}: ")) && !err.contains(", at address"), "{how}: {err}");
             assert!(err.contains("(from outside)") && !err.contains("That thread stays parked"), "{how}: {err}");
         }
     }
+}
+
+/// `nohup` and a shell's background start: SIGHUP and SIGQUIT stay ignored, also behind the runtime's loader.
+#[test]
+fn a_signal_ignored_at_the_start_asks_for_nothing() {
+    let mut run = Command::new("sh");
+    run.args(["-c", "trap '' HUP QUIT; exec \"$0\" \"$@\""]).arg(std::env::current_exe().unwrap());
+    let mut run = Case::by(run, "sent-ignored", 0);
+    until(&run.dir.join("ready"));
+    let send = |signal: &str, to: u32| assert!(Command::new("sh").args(["-c", &format!("kill -{signal} {to}")]).status().unwrap().success());
+    send("HUP", run.child.id());
+    send("QUIT", run.child.id());
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(run.child.try_wait().unwrap().is_none() && !run.read("out").contains("hit:"), "{}{}", run.read("err"), run.read("out"));
+    send("TERM", run.child.id());
+    let (ended, err, out, _) = run.end();
+    assert!(ended == Some(0) && out.contains("hit: none") && out.contains("guard false outside 1"), "{ended:?} {err}{out}");
 }
 
 /// An outside SIGILL or SIGTRAP restarts a blocked raw read(2) via SA_RESTART while still draining.
@@ -432,12 +606,76 @@ fn outside_panic_signals_restart_blocked_syscalls() {
 /// In-process `raise(SIGILL)` and `raise(SIGTRAP)` park the calling thread and drain in order.
 #[test]
 fn in_process_raise_parks_for_all_panic_signals() {
-    for (how, sig) in [("raise-ill", 4), ("raise-trap", 5)] {
+    for (how, sig) in [("raise-ill", 4), ("raise-trap", 5), ("raise-bus", 7), ("raise-fpe", 8), ("raise-segv", 11)] {
         let (ended, err, out, _) = Case::new(how, 0).end();
         assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
         assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {out}");
         assert!(err.contains("That thread stays parked") && err.contains("went well"), "{how}: {err}");
+        assert!(!err.contains(", at address"), "{how}: the sender is no address: {err}");
     }
+}
+
+/// Faults that the processor raises in code below Rust. The line names the signal and the address.
+#[test]
+fn a_fault_below_rust_ends_in_order_and_names_its_address() {
+    let cases = [("fault-divide", 8, "SIGFPE: "), ("fault-cut", 7, "SIGBUS: "), ("fault-null", 11, "SIGSEGV: "), ("fault-wild", 11, "SIGSEGV: "),
+        ("fault-stack", 11, "SIGSEGV: "), ("fault-own-stack", 11, "SIGSEGV: ")];
+    for (how, sig, word) in cases {
+        let (ended, err, out, _) = Case::new(how, 0).end();
+        assert_eq!(ended, Some(panic_guard::EXIT_CODE), "{how}: {err}{out}");
+        assert!(out.contains(&format!("hit: {sig} own true there true")) && out.contains("the owner is through"), "{how}: {err}{out}");
+        assert!(err.contains(&format!("gaudium: a panic ({word}")) && err.contains(", at address 0x") == (how != "fault-wild") && err.contains("went well"), "{how}: {err}");
+        if let Some(at) = out.lines().find_map(|l| l.strip_prefix("the fault is at ")) {
+            assert!(err.contains(&format!(", at address {at})")), "{how}: {at}: {err}");
+        }
+    }
+}
+
+/// Behind a fault of memory or arithmetic another thread's fault leaves nothing certain: the owner still closes the card,
+/// once, and the way out is not in order. Panics alone, as of several helpers of one step, are no such thing.
+#[test]
+fn a_second_fault_during_the_way_out_is_never_in_order() {
+    for (how, code) in [("twice-null-ill", 71), ("twice-ill-null", 71), ("twice-null-null", 71), ("twice-ill-divide", 71), ("twice-cut-ill", 71), ("twice-ill-stack", 71), ("twice-ill-ill", 70)] {
+        let (ended, err, out, took) = Case::new(how, 0).end();
+        assert!(ended == Some(code) && out.contains("the owner is through") && took < Duration::from_secs(10), "{how}: {ended:?} {err}{out}");
+        assert_eq!((err.contains("another thread faulted"), err.contains("NOT IN ORDER"), err.contains("went well")), (code == 71, code == 71, code == 70), "{how}: {err}");
+        assert_eq!(err.matches("gaudium: a panic (").count(), 1, "{how}: {err}");
+    }
+}
+
+/// The thread that would close the card is the one that faults: nobody can close it, and the process stays.
+#[test]
+fn a_second_fault_of_the_cards_owner_keeps_the_process() {
+    let mut run = Case::new("owner-faults", 0);
+    while !run.read("err").contains("The process stays") {
+        assert!(run.child.try_wait().unwrap().is_none() && run.start.elapsed() < Duration::from_secs(20), "{}", run.read("err"));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    std::thread::sleep(3 * SHORT);
+    assert!(run.child.try_wait().unwrap().is_none(), "ended with a card: {}", run.read("err"));
+    assert!(run.read("err").contains("did not end in time") && !run.read("err").contains("went well"));
+    // (no card is there: the test ends its own process)
+    run.child.kill().unwrap();
+    assert_eq!(run.end().0, None);
+}
+
+/// Each thread's own stack for the handler goes with it.
+#[test]
+#[allow(unsafe_code)]
+fn the_stack_for_the_handler_goes_with_its_thread() {
+    let maps = || std::fs::read_to_string("/proc/self/maps").unwrap().lines().count();
+    let threads = |n: usize| (0..n).for_each(|_| {
+        std::thread::spawn(|| {
+            let before = other_stack();
+            without_other_stack();
+            panic_guard::opening().unwrap().closed(true);
+            assert!(before != 64 << 10 && other_stack() == 64 << 10);
+        }).join().unwrap();
+    });
+    threads(5);
+    let before = maps();
+    threads(200);
+    assert!(maps() < before + 100, "{before} mappings became {}", maps());
 }
 
 /// Regression for #1099: in a parent process whose child worker holds the card (`card_taken() == false`),

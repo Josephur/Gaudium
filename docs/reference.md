@@ -284,7 +284,8 @@ Usage: gaudium run --model <checkpoint> [options]
 
   --model <path>      Checkpoint directory (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --h6 <file>         Direct coefficient file, or auto to take it from the vendor's
+                      installed libSynapse.so (GAUDIUM_H6)
   --prompt <text>     Text input (default: "The capital of France is")
   --prompt-file <file>  Read prompt text from a file
   --chat              Apply the checkpoint's chat format
@@ -301,7 +302,8 @@ Usage: gaudium serve --model <id>=<checkpoint> [options]
 
   --model <path|id=path>  Checkpoint, optionally named (repeat for more aliases)
   --kernels <dir>         Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>             Direct coefficient file for every alias (GAUDIUM_H6)
+  --h6 <file>             Direct coefficient file for every alias, or auto to take
+                          it from the vendor's installed libSynapse.so (GAUDIUM_H6)
   --host <addr>           Bind address (GAUDIUM_SERVE_HOST, default 0.0.0.0)
   --port <N>              HTTP port (GAUDIUM_SERVE_PORT, default 8090)
   --max-ctx <N>           Default context capacity (4096 tokens)
@@ -317,7 +319,8 @@ Usage: gaudium embed --model <checkpoint> --prompt <text> [options]
 
   --model <path>      Embedding checkpoint (GAUDIUM_MODEL)
   --kernels <dir>     Built kernels (GAUDIUM_KERNELS)
-  --h6 <file>         Direct coefficient file (GAUDIUM_H6)
+  --h6 <file>         Direct coefficient file, or auto to take it from the vendor's
+                      installed libSynapse.so (GAUDIUM_H6)
   --prompt <text>     Input text (repeat to batch several inputs)
   --max-ctx <N>       Context capacity (default: 4096 tokens)
   --embed-batch <N>   Packed token budget (default: 512)
@@ -500,7 +503,10 @@ Usage:
 
 Options for every mode (first, before the mode, in any order:
 gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
-  --no-comm-layer       Start the SynapseAI runtime without its collective-communication
+  --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or
+                        --generate, which print a notice and do not start that layer;
+                        still applies to --doctor and card self-tests). Starts the
+                        SynapseAI runtime without its collective-communication
                         (multi-card) layer, which Gaudium does not use, so the device
                         memory that layer holds is free for the model. Sets
                         ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in
@@ -509,12 +515,24 @@ gaudium --no-comm-layer --flight-recorder fr.bin --serve ...):
                         names them. Opt-in (default: the layer starts and the environment
                         is left as it is). Processes the engine starts (--vision-suite
                         rows) inherit the setting
+  --own-card-lock       For a machine without a card queue, where nothing else hands out
+                        the card: this process takes a lock of its own on its one card
+                        and keeps it until it ends. Without it a load that no queue
+                        started is refused. Refused itself where a queue is installed or
+                        one of its variables is set (GAUDI_CARD_OWNER,
+                        GAUDI_CARDLOCK_DIR, GAUDI_LIVE_DIR, GAUDIUM_LIVE_ROOT,
+                        GAUDIUM_QUEUE_CONFIG), with --card-queue, with --cards,
+                        GAUDIUM_CARDS or IG_PCI, and while another program has the card
+                        open. A card that was just given back is waited for up to 60 s
   --load-threads <n>    Threads that read and convert the weights of a Direct model
                         while they are uploaded, 1 to 256 (default: the cores this
                         process may use less one, at most 32). Each takes up to 16 MiB of
                         host memory. Overrides GAUDIUM_LOAD_THREADS for the command
                         and its Direct load workers
-  --busy-wait <us>      Opt-in (default: 0, off). The stream and event waits of a step
+  --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or
+                        --generate, which print a notice and do not wait through
+                        Synapse; still applies to legacy Synapse waits). Opt-in
+                        (default: 0, off). The stream and event waits of a step
                         first poll the runtime's query call, which reads the counter
                         the driver maps into the process and never sleeps, for up to
                         <us> microseconds (at most 250000), then calls the blocking wait
@@ -1262,15 +1280,14 @@ Serve options:
                         gaudi2 is proven safe for damaged files: headers and references
                         are checked first, but not the data inside a picture, and a
                         damaged video can make the card reset. Use them only for files
-                        from people you trust. Direct models drive the decoder cores
-                        themselves, others need libhvldec.so (GAUDIUM_VDEC_LIB)
+                        from people you trust. The server drives the card's decoder cores
+                        directly
   --vdec-cpu-hevc       Let the processor decode HEVC as well (off by default): in cpu mode
                         all of it, otherwise what no card can take
-  --vdec-pool <SIZE>    Total split VDEC surface buffer pool across HBM and host RAM
+  --vdec-pool <SIZE>    Total VDEC surface buffer pool in host RAM
                         (e.g. 512M, 2G, 16G; default: 512M)
-  --vdec-split <h,r>    HBM vs host-RAM weight split for the VDEC pool (e.g. 0,1 for
-                        0% HBM / 100% HMMU host RAM, 0.5,0.5 for 50/50, 1,0 for 100%
-                        HBM within remaining margin; default: 0,1)
+  --vdec-split <h,r>    Retired. The built-in decoder keeps its buffers in host RAM and
+                        reserves no HBM
   --draft-beside <id=dir>
                         A second drafter for a Direct Gemma 4 model on one lane: a block
                         drafter beside the -assistant checkpoint of --draft-model, or the
@@ -1279,11 +1296,10 @@ Serve options:
                         partly easy to guess. Against always having the better of the
                         two, 14 other texts took 3% more time on average, at worst 11%
                         (12B in FP8)
-  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): DSpine of a
-                        graph model, the Inkling 2 MTP head, Muse Glimmer Direct
-                        (default: its target's format), DFlash2 of a Direct Qwen3 model
-                        and the assistant of a Direct Gemma 4 one (default BF16). The
-                        output is unchanged. A Direct
+  --draft-fp8 <id=0|1>  Model <id>'s drafter layers in FP8 (1) or BF16 (0): the Inkling
+                        2 MTP head, DFlash2 of Muse Glimmer (default: its target's
+                        format) or of a Qwen3 model, and the assistant of a Gemma 4 one
+                        (default BF16). The output is unchanged. A
                         DSpine drafter takes its format from the model: the option is
                         refused there. GAUDIUM_DRAFT_FP8 sets it for every model of the
                         server but the Direct Qwen3 ones, which ignore the variable
@@ -1292,11 +1308,10 @@ Serve options:
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
   --kv-cache <id=d>     K/V cache of model <id>: bf16 (default), fp8 (half the bytes per
-                        position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
-                        INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8
-                        hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its
-                        drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present
-                        or falls back to analytical Cauchy-Schwarz bounds. A Direct
+                        position), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
+                        supported on Direct engines yet (#447).
+                        Direct engines compute FP8 K/V scales analytically and
+                        read no K/V scale table. A Direct
                         Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,
                         on one lane or several, and no table. With FP8 weights its
                         default is bf16-fp8: BF16 keys and FP8 values, which take a
@@ -1313,9 +1328,9 @@ Serve options:
   --indexer-cache <id=d>
                         Sparse-attention indexer key cache of model <id> (NemoChonk Direct):
                         fp8 (default, group-128) or bf16
-  --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
-                        analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
-                        if present, else analytical)
+  --kv-scales <id=file> K/V calibration of model <id>: 'auto' for calibration-free
+                        analytical bounds (a file path is refused pending #785; Direct
+                        engines read no K/V scale table)
   --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:
                         auto (default), off, yarn or yarn:FACTOR, as for --generate
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
@@ -1586,6 +1601,10 @@ Engine environment variables:
   GAUDIUM_STEER_VERIFY  1 = Direct steering diagnostic: read back the unsteered and
                         steered residual rows at the steering layer after each decode
                         step and verify every BF16 element against host arithmetic
+  SCAL_CFG_OVERRIDE_PATH  The scheduler configuration of a Direct load. Unset,
+                        and with no HABANA_SCAL_BIN_PATH, HABANA_SCAL_DEBUG_BIN_PATH
+                        or GAUDIUM_DIRECT_STOCK_CONFIG, the program writes the one for
+                        the vendor's own firmware images and names it here
   GAUDIUM_DIRECT_STOCK_CONFIG  Absolute stock-sram.json path for stock Qwen3.8
                         and Muse Glimmer server workers alongside Qwen4.
                         Overrides the inherited SCAL patch and clears the private
@@ -1690,11 +1709,6 @@ Engine environment variables:
                         scale table while a Muse Glimmer --precision fp8 load uploads.
   GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
                         /usr/lib/habanalabs/libSynapse.so and the loader's search path
-  GAUDIUM_<KERNEL>_ELF  One TPC kernel's ELF file, read by the graph-compiler glue
-                        libraries, as in the kernel simulator (docs/kernel-sim.md). No
-                        engine loads the glue, a Direct load reads the pinned objects
-  GAUDIUM_W4_GLUE_DEBUG Set (any value) = the graph-compiler glue of the MoE W4 kernels
-                        prints the tensor shapes of a node it refuses
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
                         version (release builds set it; unset = the version alone).
@@ -1825,7 +1839,7 @@ Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes o
   GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch
   GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with
                         --ik2-direct-batch
-  GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM  Nothing replaces them
+  GAUDIUM_IKV_DUMP, GAUDIUM_IK_AMAX_BF16, GAUDIUM_G4_NORM, GAUDIUM_VDEC_LIB  Nothing replaces them
 
 Generate options:
   --model <dir>         Model directory (or GAUDIUM_MODEL); or a GGUF file (Inkling 2,
@@ -2888,10 +2902,8 @@ Generate options:
                         Direct Muse Glimmer and Gemma 4 keep those of each
                         checkpoint in a folder of its own there
   --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V
-                        bytes), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
-                        packed INT4-V with per-64-group BF16 scales, 392 B/pos/head). Dense
-                        Qwen3.5 / 3.8 hybrids, K=0, DSpine or DFlash2; its K=0 stream is the
-                        reference of its speculation; prefill runs 256-row tiles.
+                        bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not
+                        supported on Direct engines yet (#447).
                         A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,
                         without a table, and keeps its 512-row prompt tiles. With
                         FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.
@@ -2903,9 +2915,9 @@ Generate options:
                         FP8 weights, bf16-fp8, its default there
   --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8
                         (default, group-128) or bf16
-  --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
-                        calibration-free analytical Cauchy-Schwarz V bounds (default:
-                        <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)
+  --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for
+                        calibration-free analytical Cauchy-Schwarz V bounds (a file path
+                        is refused pending #785; Direct engines read no K/V scale table)
   --rope-scaling <s>    Positions past the context the model was trained on: auto
                         (default) runs a request that fits that context with the model's
                         own positions and a longer one with the YaRN extension its model
@@ -3125,8 +3137,11 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |
 | `GAUDIUM_TEST_UP_TO_THE_GRANT` | the tests `a_load_reads_every_header_ahead_of_the_grant` | Set by the test itself for the process it starts: the folder with the damaged weight files. |
+| `GAUDIUM_TEST_OWN_CARD` | `own_card::tests::one_process_at_a_time_has_the_card` | Set by the test itself for the child processes it starts: `holder` or `second`. |
+| `GAUDIUM_TEST_STOCK_CONFIG` | `stock_config::tests::the_sdk_takes_the_file_that_is_written` | Set by the test itself for the isolated child process that checks `stock_config::supply()` against `g2cf-exec` preflight. |
 | `GAUDIUM_TEST_LONG_WORKER_TMPDIR` | `engine::multi_card::worker_sockets::tests` | Set by the parent test for the process it starts with a temporary folder whose path is longer than a socket address allows. |
 | `GAUDIUM_TEST_WORKER_ALIAS` | `engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load` | The parent test selects the `plain` or `compressed` alias for its child process to verify without opening a card. |
+| `GAUDIUM_TEST_PROMPT_BEHIND_A_FAULT` | `prompt_store::tests::behind_a_fault_of_memory_no_prompt_gets_its_name` | Set by the test itself for its child process: the signal number raised before attempting a prompt-store write. |
 | `GAUDIUM_CALIBRATION_PROGRESS_TEST` | `cli::commands::tests::fp8_calibration_progress_survives_broken_stderr` | Set by the test for its subprocesses to select a working or broken stderr stream. |
 | `GAUDIUM_FIRST_SCALES_BROKEN_STDERR_TEST` | `engine::first_scales::tests::calibration_diagnostics_are_best_effort_when_stderr_breaks` | Set by the test for its subprocess with broken stderr. |
 | `GAUDIUM_FIRST_SCALES_OUTPUT_TEST` | `engine::first_scales::tests::a_measured_table_gets_its_name_only_after_a_run_that_ended_well` | Set by the test for the processes that stand for a calibration: how each ends, and the table's place. |

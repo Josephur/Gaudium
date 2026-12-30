@@ -47,21 +47,17 @@ mod cases {
     }
 
     #[test]
-    fn a_direct_request_bans_the_tokens_its_model_suppresses() {
+    fn a_request_bans_the_tokens_its_model_suppresses() {
         let mut h = harness();
         let state = Arc::get_mut(&mut h.state).unwrap();
         state.models[0].suppressed = vec![7, 9];
-        let id = state.models[0].id.clone();
+        state.models[0].spec.family = ModelFamily::MuseGlimmer;
         let banned = |h: &mut Harness, extra: &str| {
             h.script("</think>\n\n{banned}.");
             let (status, r) = h.chat(extra);
             assert_eq!(status, 200, "{}", r.dump());
             s(&r, &["choices", "0", "message", "content"]).to_string()
         };
-        assert_eq!(banned(&mut h, ""), "0.", "the graph engines do not suppress tokens");
-        let state = Arc::get_mut(&mut h.state).unwrap();
-        let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1, beside: None };
-        state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
         assert_eq!(banned(&mut h, ""), "2.");
         // a request's own bias cannot bring one back, and keeps its other entries
         assert_eq!(banned(&mut h, r#","logit_bias":{"7":50,"8":-100}"#), "3.");
@@ -92,10 +88,6 @@ mod cases {
             };
             direct::Comparison::Aliases([(name, worker)].into())
         };
-        state.comparison = Some(route("another-alias".into()));
-        let wave = json::parse_json(&state.model_entry_json(0)).unwrap();
-        assert_eq!(s(&wave, &["meta", "greedy"]), "df-ap");
-        assert_eq!(s(&wave, &["meta", "sampled"]), "0");
         state.comparison = Some(route(id));
         assert!(!state.run_facts(0).from_engine);
         let direct = json::parse_json(&state.model_entry_json(0)).unwrap();
@@ -166,10 +158,9 @@ mod cases {
         assert_eq!(status, 400, "{}", v.dump());
     }
 
-    /// Drafting Gemma 4 lanes take `gaudium_method: "0"` on Direct, where each lane chooses for itself;
-    /// the graph path's shared step refuses it.
+    /// Drafting Gemma 4 lanes take `gaudium_method: "0"`: each lane chooses for itself.
     #[test]
-    fn direct_gemma4_lanes_take_a_request_without_drafts() {
+    fn gemma4_lanes_take_a_request_without_drafts() {
         let mut h = harness();
         let state = Arc::get_mut(&mut h.state).unwrap();
         state.models[0].spec.family = ModelFamily::Gemma4;
@@ -177,14 +168,10 @@ mod cases {
         let id = state.models[0].id.clone();
         let opts = ModelRunOptions { draft_model: Some("test-dflash2".into()), ..Default::default() };
         state.cfg.per_model = vec![(id.clone(), opts)];
-        let ask = r#","temperature":0,"gaudium_method":"0""#;
-        let (status, v) = h.chat(ask);
-        assert_eq!(status, 400, "{}", v.dump());
         let worker = direct::Route::Glimmer { h6: "unused".into(), profile: None, bytes: 1, beside: None };
-        let state = Arc::get_mut(&mut h.state).unwrap();
         state.comparison = Some(direct::Comparison::Aliases([(id, worker)].into()));
         h.script("t\n</think>\n\nplain={plain}");
-        let (status, v) = h.chat(ask);
+        let (status, v) = h.chat(r#","temperature":0,"gaudium_method":"0""#);
         assert_eq!(status, 200, "{}", v.dump());
         assert_eq!(s(&v, &["choices", "0", "message", "content"]), "plain=true");
     }
@@ -1258,7 +1245,7 @@ mod cases {
         // that serves its four lanes splits the budget; one that falls back to one lane (Gemma 4
         // with a DSpine drafter, which has no batched steps there) keeps all of it; a Direct alias
         // serves the lanes asked (its route refuses what it cannot run), one lane keeping the whole
-        // budget. The graph engine stops at 16 lanes, and gives each its share of all.
+        // budget. An alias without a route stops at 16 lanes, and gives each its share of all.
         let mut cfg = cfg;
         let draft = dir.join("plain-drafter");
         let g4 = dir.join("g4");

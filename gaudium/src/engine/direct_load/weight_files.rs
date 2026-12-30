@@ -31,7 +31,7 @@ pub(crate) mod up_to_the_grant {
 
     const DIR: &str = "GAUDIUM_TEST_UP_TO_THE_GRANT";
     /// What a [`Lease`](crate::engine::shared::lease::Lease) says without an owner in the environment.
-    const NO_GRANT: &str = "environment variable not found";
+    const NO_GRANT: &str = "no grant for the card: GAUDI_CARD_OWNER and GAUDI_CARDLOCK_DIR are not set";
 
     /// `header` and `payload` bytes behind it, as a safetensors file.
     pub(crate) fn file(header: &str, payload: usize) -> Vec<u8> {

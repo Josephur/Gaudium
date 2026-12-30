@@ -158,7 +158,6 @@ pub(super) fn run_prompt(
         state.insight_off(idx).as_deref(),
         &state.models[idx].id,
         state.models[idx].spec.family,
-        state.is_direct(idx),
     ) {
         Ok(a) => a,
         Err(e) => {
@@ -280,8 +279,8 @@ pub(super) fn run_prompt(
 
     // The method this request takes follows from the model's drafter, sampling mode, and
     // per-slot fallback rules (`ln_slot_uses_spec_req`): a request may name it (`gaudium_method`)
-    // but can not pick another one, except `0`: no speculation (the plain K=0 decode), on an
-    // engine that can run one request without its drafter (`engine::spec_off_per_request`).
+    // but can not pick another one, except `0`: no speculation (the plain K=0 decode). Every
+    // engine runs one request without its drafter: a lane proposes nothing for it.
     let run_facts = state.run_facts(idx);
     let drafter = run_facts.drafter.as_ref();
     let (m_greedy, m_sampled, m_loaded, _) = readout::method_set(drafter);
@@ -290,24 +289,8 @@ pub(super) fn run_prompt(
         .and_then(|v| v.as_str())
         .filter(|w| !w.is_empty() && *w != "default");
     let spec_off = want_method == Some(readout::METHOD_OFF);
-    if !crate::verified::spec_off_admitted(drafter.is_some(), state.spec_off_ok(idx), spec_off) {
-        refuse(
-            api,
-            stream,
-            begun.as_ref(),
-            400,
-            "invalid_request_error",
-            &format!(
-                "method '0' (no speculation) is not available for model '{}': its engine runs every \
-                 request in its lanes with the drafter (serve it without --parallel to turn the \
-                 drafter off per request)",
-                m.id
-            ),
-        );
-        return;
-    }
     // A drafting Direct lane verifies the host's choice against the proposed ID, and scores it.
-    // Preserve explicit K=0 and the other engines' host-pick fallback.
+    // Preserve explicit K=0 and the mock engine's host-pick fallback.
     let host_verified = state.comparison.as_ref().is_some_and(|c| c.verifies_host_picks(&m.id));
     let host_requires_plain = penalised && !host_verified;
     let fusion_ready = dfusion.map_or_else(
@@ -343,7 +326,7 @@ pub(super) fn run_prompt(
                     "method '{want}' is not available for this request: this engine runs {m_loaded} \
                      ({} requests: {method}; selectable: {})",
                     if is_greedy { "greedy" } else { "sampled" },
-                    readout::selectable_methods(drafter, state.spec_off_ok(idx)).join(" "),
+                    readout::selectable_methods(drafter).join(" "),
                 ),
             );
             return;
@@ -876,7 +859,7 @@ pub(super) fn run_prompt(
         )
     };
     // (the lanes of a Direct model hand their steps' drafts over as events, `LaneOut::Drafts`)
-    let lane_ghosts = lane_mode && shows_ghosts(state.is_direct(idx));
+    let lane_ghosts = lane_mode && shows_ghosts(true);
     let run_params = |r: usize| Qwen3GenParams {
         ghost: lane_ghosts.then(|| crate::ghost::GhostTap::new(|_| ())),
         seed: choices::choice_seed(seed, r as u64),

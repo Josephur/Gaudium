@@ -172,7 +172,7 @@ mod tests {
             args.set("--dfusion-file", dir.join("head.bin").display().to_string())
                 .unwrap();
             let mut options = args.finish().unwrap().unwrap();
-            crate::dfusion::runtime::admit(&mut options, cfg, true)
+            crate::dfusion::runtime::admit(&mut options, cfg)
                 .map(|kind| (kind.id(), options.width, options.seed_can_skip))
         };
         for cfg in [&mut one, &mut lanes] {

@@ -19,6 +19,9 @@ pub(super) struct DirectFront {
     #[cfg(test)]
     decode_capture: bool,
     store: usize,
+    park: usize,
+    comm_layer_off: usize,
+    busy_wait: usize,
     steer: usize,
     edit: usize,
     live_edit: usize,
@@ -26,10 +29,17 @@ pub(super) struct DirectFront {
     mme_buckets_v2: bool,
     check_placement: bool,
     breaker: Option<&'static str>,
-    firmware: bool,
+    nic_firmware: bool,
+    mme_firmware: bool,
+    #[allow(dead_code)]
+    flight_recorder: bool,
+    #[allow(dead_code)]
+    flight_recorder_nic: bool,
     observatory: bool,
     observatory_trace: bool,
     generation_first: bool,
+    serve_first: bool,
+    own_card: bool,
 }
 
 impl DirectFront {
@@ -44,7 +54,9 @@ impl DirectFront {
                 + self.store
                 + self.steer
                 + self.load
-                + if self.generation_first { self.edit } else { 0 }
+                + self.comm_layer_off
+                + self.busy_wait
+                + if self.generation_first { self.edit } else { self.park }
     }
 
     /// Whether every global option is one a routed Direct server takes: those of a standalone
@@ -52,7 +64,17 @@ impl DirectFront {
     // TODO(rusty-bends-overhaul): a routed Direct server refuses every global option its workers
     // neither take nor check for each alias.
     pub(super) fn routed(&self) -> bool {
-        self.count == self.taps + self.capture + self.store + self.steer + self.load + self.edit + self.live_edit
+        self.count
+            == self.taps
+                + self.capture
+                + self.store
+                + self.steer
+                + self.load
+                + self.edit
+                + self.live_edit
+                + self.comm_layer_off
+                + self.busy_wait
+                + self.park
     }
 
     /// Whether every global option is one Direct embeddings and FP8 calibration take
@@ -93,6 +115,28 @@ impl DirectFront {
         self.observatory
     }
 
+    pub(super) fn has_nic_firmware(&self) -> bool {
+        self.nic_firmware
+    }
+
+    pub(super) fn has_mme_firmware(&self) -> bool {
+        self.mme_firmware
+    }
+
+    pub(super) fn has_park(&self) -> bool {
+        self.park > 0
+    }
+
+    pub(super) fn is_serve_first(&self) -> bool {
+        self.serve_first
+    }
+
+    /// Whether this process holds the lock of the card itself (`--own-card-lock`). No engine is told of it, so it does
+    /// not count among the options that a Direct owner takes or refuses.
+    pub(super) fn own_card(&self) -> bool {
+        self.own_card
+    }
+
     /// What a retired option among them, or one no engine serves, is refused with.
     fn retired(&self) -> Option<Retired> {
         if self.mme_buckets_v2 {
@@ -117,9 +161,8 @@ impl DirectFront {
     /// before reading checkpoints, checking required paths, or installing process-wide state.
     pub(super) fn check_mode(&self, mode: &str, live: bool) {
         self.refuse_retired(mode);
-        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") && self.firmware {
-            eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
-            process::exit(2);
+        if live && matches!(mode, "--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite") {
+            super::direct::refuse_front_for(self, mode);
         }
         if self.observatory && !matches!((mode, self.observatory_trace), ("--serve", false) | ("--generate", true)) {
             eprintln!("FAIL: use --observatory before --serve or --observatory-trace <file> before --generate");
@@ -175,6 +218,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut direct_tap_args = 0;
     let mut capture_args = 0;
     let mut direct_store_args = 0;
+    let mut park_args = 0;
+    let mut comm_layer_args = 0;
+    let mut busy_wait_args = 0;
     let mut direct_steer_args = 0;
     let mut edit_args = 0;
     let mut live_edit_args = 0;
@@ -182,6 +228,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut direct_load_args = 0;
     let mut observatory = false;
     let mut observatory_trace = false;
+    let mut flight_recorder_nic = false;
     let mut comm_layer_off = false;
     let mut check_placement = false;
     let mut busy_wait = None;
@@ -196,16 +243,24 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut breaker = None;
     let mut park = gaudium::prefix_park::FrontOptions::default();
     let mut prompts = gaudium::prompt_store::FrontOptions::default();
+    let mut own_card_args = 0;
     loop {
-        if gaudium::synapse::comm_layer::take_flag(args) {
-            comm_layer_off = true;
+        let before = args.len();
+        if args.get(1).is_some_and(|arg| arg == gaudium::own_card::FLAG) {
+            args.remove(1);
+            own_card_args += 1;
             continue;
         }
-        let before = args.len();
+        if gaudium::synapse::comm_layer::take_flag(args) {
+            comm_layer_off = true;
+            comm_layer_args += before - args.len();
+            continue;
+        }
         let direct_tap = matches!(args.get(1).map(String::as_str),
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
         let is_observatory = matches!(args.get(1).map(String::as_str), Some("--observatory" | "--observatory-trace"));
         let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
+        let is_recorder_nic = args.get(1).is_some_and(|a| a == gaudium::nic::options::RECORDER_FLAG);
         let captures = args.get(1).is_some_and(|a| {
             [gaudium::nic::options::CAPTURE_FLAG, gaudium::nic::options::CAPTURE_TENSORS_FLAG].contains(&a.as_str())
         });
@@ -237,6 +292,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 if is_observatory_trace {
                     observatory_trace = true;
                 }
+                if is_recorder_nic {
+                    flight_recorder_nic = true;
+                }
                 continue;
             }
             Ok(false) => {}
@@ -252,6 +310,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         match gaudium::synapse::wait_poll::take_flag(args) {
             Ok(Some(us)) => {
                 busy_wait = Some(us);
+                busy_wait_args += before - args.len();
                 continue;
             }
             Ok(None) => {}
@@ -311,14 +370,19 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 process::exit(2);
             }
         }
-        match flight.take_one(args).and_then(|took| {
-            if took {
-                Ok(true)
-            } else {
-                park.take_one(args)
-            }
-        }) {
+        match flight.take_one(args) {
             Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
+        }
+        match park.take_one(args) {
+            Ok(true) => {
+                park_args += before - args.len();
+                continue;
+            }
             Ok(false) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
@@ -343,6 +407,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         process::exit(2);
     }
     let generation_first = matches!(args.get(1).map(String::as_str), Some("run" | "--generate"));
+    let serve_first = matches!(args.get(1).map(String::as_str), Some("serve" | "--serve"));
     let park = match park.finish() {
         Ok(p) => p,
         Err(e) => {
@@ -368,7 +433,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    let front_count = original_count - args.len();
+    let front_count = original_count - args.len() - own_card_args;
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
@@ -376,6 +441,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         #[cfg(test)]
         decode_capture: capture_args != 0 && !nic_options.captures_prompts_only(),
         store: direct_store_args,
+        park: park_args,
+        comm_layer_off: comm_layer_args,
+        busy_wait: busy_wait_args,
         steer: direct_steer_args,
         edit: edit_args,
         live_edit: live_edit_args,
@@ -383,25 +451,34 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         mme_buckets_v2,
         check_placement,
         breaker,
-        firmware: mme_firmware.is_some() || nic_firmware.is_some(),
+        nic_firmware: nic_firmware.is_some(),
+        mme_firmware: mme_firmware.is_some(),
+        flight_recorder: flight.is_some(),
+        flight_recorder_nic,
         observatory,
         observatory_trace,
         generation_first,
+        serve_first,
+        own_card: own_card_args > 0,
     };
     let load_only = front.load_only();
     let retired = front.retired();
+    let refusal_serve = super::direct::front_refusal(&front, true);
+    let refusal_other = super::direct::front_refusal(&front, false);
     let setup = move |mode: Option<&str>, live: bool| {
         if let Some(retired) = retired {
             eprintln!("FAIL: {}", retired.why(mode.unwrap_or_default()));
             process::exit(2);
         }
-        // Direct never stages compute firmware through the graph runtime. This guard also
-        // applies when checkpoint metadata selects every owner. The mock engine opens none.
-        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"))
-            && (mme_firmware.is_some() || nic_firmware.is_some())
-        {
-            eprintln!("FAIL: Direct requires a verified deployment without global runtime options for firmware");
-            process::exit(2);
+        // Direct never stages compute firmware or unsupported legacy runtime overrides through the
+        // graph runtime. This guard applies equally to one-model and multi-model starts. The mock
+        // engine opens none.
+        if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite")) {
+            let refused = if mode == Some("--serve") { refusal_serve } else { refusal_other };
+            if let Some(e) = refused {
+                eprintln!("FAIL: {e}");
+                process::exit(2);
+            }
         }
         if mode == Some("--vision-suite")
             && front_count != direct_tap_args + direct_steer_args + direct_load_args
@@ -421,18 +498,26 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             process::exit(2);
         }
         if comm_layer_off {
-            // before any mode loads the runtime library, while the process is single-threaded
-            if let Err(e) = gaudium::synapse::comm_layer::switch_off() {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
+            if live && matches!(mode, Some("--serve" | "--generate")) {
+                eprintln!("{}", super::direct::DIRECT_NO_COMM_LAYER_NOTICE);
+            } else {
+                // before any mode loads the runtime library, while the process is single-threaded
+                if let Err(e) = gaudium::synapse::comm_layer::switch_off() {
+                    eprintln!("FAIL: {e}");
+                    process::exit(2);
+                }
             }
         }
         if let Some(cfg) = flight {
             gaudium::synapse::flight_recorder::configure(cfg);
         }
         if let Some(asked) = busy_wait {
-            let budget = gaudium::synapse::wait_poll::configure(asked);
-            eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
+            if live && matches!(mode, Some("--serve" | "--generate")) {
+                eprintln!("{}", super::direct::DIRECT_BUSY_WAIT_NOTICE);
+            } else {
+                let budget = gaudium::synapse::wait_poll::configure(asked);
+                eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
+            }
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(n) = load_threads {
@@ -498,6 +583,23 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         if let Some(mut cfg) = prompts {
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
+        }
+        let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
+        // the last steps: for a line that has passed every other check, and in a process that still has one thread
+        let ready = if own_card_args > 0 && !opens {
+            Err(gaudium::own_card::no_card_command())
+        } else if opens && live {
+            // Install all process environment variables while single-threaded and before any vendor library is loaded;
+            // only then inspect the driver library (with signal dispositions saved and restored).
+            let card = if own_card_args > 0 { gaudium::own_card::take() } else { Ok(()) };
+            card.and_then(|()| gaudium::stock_config::supply())
+                .and_then(|()| if own_card_args > 0 { gaudium::own_card::check_driver_library() } else { Ok(()) })
+        } else {
+            Ok(())
+        };
+        if let Err(e) = ready {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
         }
     };
     Some((front, setup))
@@ -791,9 +893,8 @@ pub(super) fn check_direct_options(
     diagnostic: Option<&str>,
     sample_check: bool,
 ) -> Result<(), String> {
-    let direct = flags.contains(&"--q4-direct");
-    let fusion = direct && flags.contains(&"--dfusion-file");
-    let verify = direct && (fusion || flags.contains(&"--spec"));
+    let fusion = flags.contains(&"--dfusion-file");
+    let verify = fusion || flags.contains(&"--spec");
     if verify {
         if !fusion && !flags.contains(&"--draft-model") {
             return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
@@ -813,7 +914,7 @@ pub(super) fn check_direct_options(
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
-    let blocks = direct && diagnostic.is_none();
+    let blocks = diagnostic.is_none();
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     if resume && (save || flags.contains(&"--q4-save-readout")) {
@@ -828,18 +929,15 @@ pub(super) fn check_direct_options(
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}
-            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" => {}
             "--fp8-act" | "--fp8-cache" if blocks => {}
-            "--kv-cache" if direct => {}
+            "--kv-cache" | "--seed" | "--ple-tier" => {}
             // A repeat replays the first prompt and sampler. The separate
             // capture, forced-token and verification paths have their own state.
             "--repeat" if blocks && !verify && !sample_check
                 && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
-            "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
-            "--seed" if direct || save || resume => {}
-            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume) && !save => {}
-            "--cache-dir" | "--no-cache" if (save || resume) && !direct => {}
-            "--ple-tier" if direct || save || resume => {}
+            "--prefix-cache" if !save && !resume && !flags.contains(&"--q4-save-readout") => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if !save => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
             | "--generate"
@@ -869,18 +967,17 @@ pub(super) fn check_direct_options(
             | "--profile-steps"
             | "--verbose"
             | "-v" => {}
-            _ => return Err(format!("Qwen4 direct comparison does not support {name}")),
+            _ => return Err(format!("Qwen4 Direct does not support {name}")),
         }
     }
     if !temperature.is_finite()
         || temperature < 0.0
-        || (!direct && !resume && temperature != 0.0)
         || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
             || (blocks && fp8))
         || (ctx != KV_CHUNK && !(blocks && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576 (4096 for a Wave comparison), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576, a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())

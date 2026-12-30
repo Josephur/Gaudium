@@ -696,7 +696,6 @@ impl Colour {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::parse_vdec_split;
 
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * MIB;
@@ -727,7 +726,7 @@ mod tests {
         let remaining_margin = usable - ledger.total_bytes();
 
         let cfg = VdecConfig {
-            hbm_bps: parse_vdec_split("1,0").unwrap(),
+            hbm_bps: 10_000,
             pool_bytes: 2 * GIB,
             ..VdecConfig::default()
         };

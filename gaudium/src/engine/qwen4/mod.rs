@@ -46,8 +46,6 @@ pub mod packer;
 pub mod ref_twin;
 use super::host_pick as pick;
 
-pub(crate) use mtp::Q4_MTP_DEFAULT_WIDTHS;
-
 /// Adaptive DFlash2 draft widths announced by Direct Qwen4 loads (widest first).
 pub(crate) const DIRECT_DFLASH2_WIDTHS: [u64; 3] = [7, 3, 1];
 
@@ -495,11 +493,6 @@ impl HostPle {
 // The engine
 // ------------------------------------------------------------------------------------------------
 
-/// Verify widths a drafter runs when `--draft-k` names none: the step picks one per launch from
-/// the acceptance so far and each width's measured time (`WidthPolicy`). Rows cost more here than
-/// on a dense model (each row routes to its own experts), so a narrow width is in the set.
-pub(crate) const Q4_DEFAULT_WIDTHS: [u64; 3] = [1, 3, 7];
-
 /// Opens the checkpoint's spec and checks it is a Qwen4-MoE model this engine runs.
 fn load_spec(cfg: &EngineConfig) -> Result<(ModelSpec, String), String> {
     let path = cfg.model_dir.join("config.json");
@@ -675,9 +668,7 @@ pub(in crate::engine::qwen4) fn resolve_q4_formats(
         let (act, kept) = if cfg.fp8_act.is_some() || env_set || path.is_file() {
             load_hybrid_moe_act_table(&path, spec)?
         } else {
-            // Decode Wave MME / TPC-indexed FP8 and `--prefill tile<=2048` with Wave MME need no
-            // activation-scale table; wider `moe_hf8` prefill tiles (or runs without `--mme-firmware`)
-            // fail closed right after graph planning when `act` is empty.
+            // the FP8 experts need no activation-scale table
             Default::default()
         };
         spec.bf16_sites = kept;
@@ -1046,7 +1037,7 @@ pub(in crate::engine) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The engine's block limit is the one the kernel and its glue are built with.
+    /// The engine's block limit matches the kernel and the simulator launch fixture.
     #[test]
     fn qsa_block_limit_matches_the_kernel_sources() {
         use graphs::{QSA_SELECT_BLOCKS_PER_VECTOR as PER, QSA_SELECT_VLM_VECTORS as NVV};
@@ -1054,8 +1045,8 @@ pub(in crate::engine) mod tests {
         let kernel = std::fs::read_to_string(root.join("tpc/qsa_select_gaudi2.c")).unwrap();
         assert!(kernel.contains(&format!("#define NVV {NVV}\n")));
         assert!(kernel.contains(&format!("NVV * {PER} = {QSA_SELECT_MAX_BLOCKS} blocks")));
-        let glue = std::fs::read_to_string(root.join("glue/gdn_glue.cpp")).unwrap();
-        assert!(glue.contains(&format!("QSA_SELECT_MAX_BLOCKS = {NVV} * {PER};")));
+        let fixture = std::fs::read_to_string(root.join("sim/fixtures/gdn_glue.cpp")).unwrap();
+        assert!(fixture.contains(&format!("QSA_SELECT_MAX_BLOCKS = {NVV} * {PER};")));
     }
 
     /// A checkpoint the kernels compute differently, and options the engine does not run yet,
@@ -1190,7 +1181,7 @@ pub(in crate::engine) mod tests {
     fn mtp_cfg_validation_and_bounds() {
         let spec = spec_35b_mtp();
         let def = mtp::Q4MtpCfg::validate(&spec, &[], 0).unwrap();
-        assert_eq!(def.widths, Q4_MTP_DEFAULT_WIDTHS.to_vec());
+        assert_eq!(def.widths, mtp::Q4_MTP_DEFAULT_WIDTHS.to_vec());
         assert_eq!(def.kd, 2);
         assert_eq!(def.ckpt_slots(), 3);
         assert_eq!(def.slack_rows, 4);

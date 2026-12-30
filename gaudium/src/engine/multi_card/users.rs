@@ -569,6 +569,10 @@ pub(super) mod tests {
             let told = Arc::clone(&called);
             let mut all = UsersOverCards::new((0..n).map(|_| engine()).collect()).unwrap().with_way(Box::new(move |n| told.lock().unwrap().push(n)));
             let (mut feed, ends) = line(2);
+            // Keep the second job shorter than `together` so that if job 0 finishes before
+            // `hand_out` dequeues job 1 under CPU contention, job 1 cannot start a second common
+            // reading with no third job to call it out.
+            feed.jobs[1].prompt.truncate(10);
             all.serve_lanes(&mut feed).unwrap();
             assert!(ends.iter().all(|e| e.try_iter().any(|e| matches!(e, LaneOut::Done(d) if d.report.is_ok()))));
             assert_eq!(*called.lock().unwrap(), [1], "{n} cards");

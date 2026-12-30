@@ -3,8 +3,9 @@
 //! A panic of code compiled with OpenRattle (`rattle` or `openrattle-native`) does not unwind: it raises a signal on
 //! its thread, SIGILL for a panic, a bad index, an overflow or a division by zero, SIGTRAP for a full stack or OOM,
 //! SIGABRT for a panic or abort of C/Rust code below it. In a build of Rust alone the same signals come from
-//! `abort()`, from an instruction that this processor does not have, or from outside. All of them are called a panic
-//! here. By default the process then dies at once, with work on the card still running. Here the handler parks that
+//! `abort()`, from an instruction that this processor does not have, or from outside. In every build code below Rust
+//! can divide by zero (SIGFPE), a mapped file can become shorter than what is read of it (SIGBUS), and any unsafe code can
+//! touch memory that is not there or fill its stack (SIGSEGV). All of them are called a panic here. By default the process then dies at once, with work on the card still running. Here the handler parks that
 //! thread for good, so what it has lent out stays valid, and an ordinary thread asks the process to stop as SIGTERM
 //! does: the owner of the card finishes its step, drains and closes.
 //!
@@ -14,6 +15,9 @@
 //! A genuine second panic inside the guard watcher or exit handler ends the process immediately with
 //! [`EXIT_NOT_IN_ORDER`] only when no card or child can be open; otherwise it parks and holds the process so
 //! live card work is never killed.
+//!
+//! Behind SIGSEGV, SIGBUS and SIGFPE the memory of the process may be damaged. There is one way out and no second one:
+//! when another thread faults before the end, that thread parks too, and the way out is not in order.
 //!
 //! The parked thread may have a lock that the way out needs. Then nobody asks a worker to close its card any more, and
 //! the worker would wait for this process as this process waits for it. So before the guard waits it lets go of what
@@ -39,11 +43,16 @@ pub const LIMIT: Duration = Duration::from_secs(350);
 const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
 const SIGABRT: i32 = 6;
+const SIGBUS: i32 = 7;
+const SIGFPE: i32 = 8;
+const SIGSEGV: i32 = 11;
 const SIGTERM: i32 = 15;
-const SIGNALS: [i32; 3] = [SIGILL, SIGTRAP, SIGABRT];
+const SIGNALS: [i32; 6] = [SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV];
+/// Those that no panic of Rattle code raises, as bits: behind them nothing in memory is certain.
+const FAULTS: i32 = 1 << SIGBUS | 1 << SIGFPE | 1 << SIGSEGV;
 const SA_SIGINFO: i32 = 4;
 const SA_RESTART: i32 = 0x1000_0000;
-/// A full stack has no room for the handler.
+/// A full stack has no room for the handler. The other stack is of [`own_stack`] or of the standard library.
 const SA_ONSTACK: i32 = 0x0800_0000;
 
 /// Shared state between the signal handler (`park` / `gaudium_panic_park`) and the guard thread.
@@ -120,6 +129,12 @@ struct ParkState {
     active_pages: AtomicPtr<ActivePage>,
     /// Fixed fast array for untracked `is_parked(tid)` callers.
     parked_tids: [AtomicI32; PARKED_TIDS_CAP],
+    /// Of the first panic: the address that the kernel gives with a fault, valid as [`fault_address`] says.
+    address: AtomicU64,
+    /// Of the first panic: the kernel's `si_code`.
+    code: AtomicI32,
+    /// Signals, as bits, with which a thread parked behind the first panic.
+    later: AtomicI32,
 }
 
 // TODO(rusty-bends-overhaul): ParkState, ActiveEntry and ActivePage layouts are verified at runtime
@@ -151,7 +166,10 @@ const _: () = {
     assert!(offset_of!(ParkState, parked_len) == 44);
     assert!(offset_of!(ParkState, active_pages) == 48);
     assert!(offset_of!(ParkState, parked_tids) == 56);
-    assert!(size_of::<ParkState>() == 56 + PARKED_TIDS_CAP * 4);
+    assert!(offset_of!(ParkState, address) == 56 + PARKED_TIDS_CAP * 4);
+    assert!(offset_of!(ParkState, code) == 64 + PARKED_TIDS_CAP * 4);
+    assert!(offset_of!(ParkState, later) == 68 + PARKED_TIDS_CAP * 4);
+    assert!(size_of::<ParkState>() == 72 + PARKED_TIDS_CAP * 4);
     assert!(EXIT_NOT_IN_ORDER == 71);
 };
 
@@ -170,6 +188,9 @@ static STATE: ParkState = ParkState {
     parked_len: AtomicI32::new(0),
     active_pages: AtomicPtr::new(std::ptr::null_mut()),
     parked_tids: [const { AtomicI32::new(0) }; PARKED_TIDS_CAP],
+    address: AtomicU64::new(0),
+    code: AtomicI32::new(0),
+    later: AtomicI32::new(0),
 };
 
 /// The guard has asked for the stop.
@@ -209,6 +230,8 @@ const INJECT_WATCH_SAFE: u8 = 2;
 const INJECT_LEAVE_OPEN: u8 = 3;
 #[cfg(any(test, feature = "test-support"))]
 const INJECT_LEAVE_SAFE: u8 = 4;
+#[cfg(any(test, feature = "test-support"))]
+const INJECT_WATCH_LATE: u8 = 5;
 
 /// ABI layout table exported by `gaudium_panic_abi()` in `panic_park_x86_64.S`.
 #[cfg(feature = "openrattle-native")]
@@ -248,6 +271,9 @@ struct AsmAbiLayout {
     off_sig_outside: u32,
     size_signal_state: u32,
     exit_not_in_order: u32,
+    off_address: u32,
+    off_code: u32,
+    off_later: u32,
 }
 
 /// glibc's `struct sigaction` on x86-64.
@@ -284,8 +310,8 @@ pub fn verify_asm_abi() -> Result<(), String> {
     // SAFETY: `gaudium_panic_abi` returns a `'static` read-only table in `.rodata`.
     let asm = unsafe { &*gaudium_panic_abi() };
     let (sig_term, sig_stops, sig_outside, sig_size) = crate::signals::signal_state_abi();
-    let checks: [(&str, u32, usize); 34] = [
-        ("field_count", asm.field_count, 33),
+    let checks: [(&str, u32, usize); 37] = [
+        ("field_count", asm.field_count, 36),
         ("off_taken", asm.off_taken, offset_of!(ParkState, taken)),
         ("off_thread", asm.off_thread, offset_of!(ParkState, thread)),
         ("off_own", asm.off_own, offset_of!(ParkState, own)),
@@ -319,6 +345,9 @@ pub fn verify_asm_abi() -> Result<(), String> {
         ("off_sig_outside", asm.off_sig_outside, sig_outside),
         ("size_signal_state", asm.size_signal_state, sig_size),
         ("exit_not_in_order", asm.exit_not_in_order, EXIT_NOT_IN_ORDER as usize),
+        ("off_address", asm.off_address, offset_of!(ParkState, address)),
+        ("off_code", asm.off_code, offset_of!(ParkState, code)),
+        ("off_later", asm.off_later, offset_of!(ParkState, later)),
     ];
     for (name, got, want) in checks {
         if got as usize != want {
@@ -358,8 +387,9 @@ pub(crate) struct Info {
     errno: i32,
     code: i32,
     _pad: i32,
-    /// Of the sender, when a process sent it.
+    /// The sender's number, when a process sent it. When the kernel found a fault, the whole word is its address.
     pid: i32,
+    uid: i32,
 }
 
 /// Whether this process sent the signal to itself.
@@ -430,11 +460,17 @@ extern "C" fn park(signal: i32, info: *const Info, _: *mut c_void) {
             // a code above zero is a fault that the kernel found in what the thread itself did
             let own = is_own(info) || (!info.is_null() && (*info).code > 0);
             STATE.own.store(i32::from(own), SeqCst);
+            if !info.is_null() {
+                STATE.address.store((&raw const (*info).pid).cast::<u64>().read(), SeqCst);
+                STATE.code.store((*info).code, SeqCst);
+            }
             STATE.hit.store(signal, SeqCst);
             let bell = STATE.bell.load(SeqCst);
             if bell >= 0 {
                 write(bell, [1u8].as_ptr().cast(), 1);
             }
+        } else {
+            STATE.later.fetch_or(1 << signal, SeqCst);
         }
         let idx = STATE.parked_len.fetch_add(1, SeqCst);
         if (0..PARKED_TIDS_CAP as i32).contains(&idx) {
@@ -470,6 +506,10 @@ pub fn install() -> Result<(), String> {
     static STARTED: OnceLock<Result<(), String>> = OnceLock::new();
     STARTED
         .get_or_init(|| {
+            crate::signals::left_alone();
+            if !own_stack() {
+                return Err("panic guard: no memory for its stack".into());
+            }
             #[cfg(feature = "openrattle-native")]
             {
                 verify_asm_abi()?;
@@ -491,6 +531,78 @@ pub fn install() -> Result<(), String> {
         .clone()?;
     set_handlers();
     Ok(())
+}
+
+/// The kernel's `stack_t`.
+#[repr(C)]
+struct Stack {
+    start: *mut c_void,
+    flags: i32,
+    size: usize,
+}
+
+const STACK_DISABLED: i32 = 2;
+const NO_STACK: Stack = Stack { start: std::ptr::null_mut(), flags: STACK_DISABLED, size: 0 };
+/// Ahead of the stack, never readable: whatever runs over its end does not write into something else.
+const STACK_END: usize = 4096;
+/// The kernel's frame, with every register of the processor, takes up to 12 KiB of it.
+const STACK_SIZE: usize = 64 << 10;
+
+unsafe extern "C" {
+    fn sigaltstack(new: *const Stack, old: *mut Stack) -> i32;
+    fn mmap(at: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+    fn mprotect(at: *mut c_void, n: usize, prot: i32) -> i32;
+    fn munmap(at: *mut c_void, n: usize) -> i32;
+}
+
+/// What [`own_stack`] mapped for a thread. 0: nothing.
+struct OwnStack(std::cell::Cell<usize>);
+
+thread_local! {
+    static OWN_STACK: OwnStack = const { OwnStack(std::cell::Cell::new(0)) };
+}
+
+impl Drop for OwnStack {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: this thread ends and has no handler under way. The first one keeps its stack for the end of the
+        // process. What is unmapped was mapped in `own_stack`, and the kernel has forgotten it just before.
+        unsafe {
+            if self.0.get() != 0 && gettid() != getpid() && sigaltstack(&NO_STACK, std::ptr::null_mut()) == 0 {
+                munmap(self.0.get() as *mut c_void, STACK_END + STACK_SIZE);
+            }
+        }
+    }
+}
+
+/// Gives the calling thread another stack for the handlers, unless it has one: with its own stack full no handler
+/// could run, and the process would die with work on the card. The standard library of a Cargo build does this for its
+/// threads, that of OpenRattle does not. False: there is no memory for it.
+///
+/// Every thread that opens a card comes here ([`crate::before_a_card`], [`opening`]), and in a native build every one
+/// that [`crate::threads`] starts. A thread of the vendor's runtime does not.
+// TODO(rusty-bends-overhaul): a thread that has opened a card, or is about to, has another stack for the handler.
+#[allow(unsafe_code)]
+pub(crate) fn own_stack() -> bool {
+    let mut now = NO_STACK;
+    // SAFETY: only asks. Then a new mapping, which nobody else has, and which stays until the thread ends.
+    unsafe {
+        if sigaltstack(std::ptr::null(), &mut now) == 0 && now.flags & STACK_DISABLED == 0 {
+            return true;
+        }
+        // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+        let at = mmap(std::ptr::null_mut(), STACK_END + STACK_SIZE, 1 | 2, 0x02 | 0x20, -1, 0);
+        if at as usize == usize::MAX {
+            return false;
+        }
+        let stack = Stack { start: at.byte_add(STACK_END), flags: 0, size: STACK_SIZE };
+        if mprotect(at, STACK_END, 0) != 0 || sigaltstack(&stack, std::ptr::null_mut()) != 0 {
+            munmap(at, STACK_END + STACK_SIZE);
+            return false;
+        }
+        OWN_STACK.with(|mapped| mapped.0.set(at as usize));
+    }
+    true
 }
 
 /// Puts the handlers back once [`install`] was called.
@@ -519,14 +631,14 @@ type Handler = extern "C" fn(i32, *const Info, *mut c_void);
 
 /// As `signal` sets a handler, but this one learns who sent the signal.
 #[cfg(not(feature = "openrattle-native"))]
-pub(crate) fn set_stop_handlers(signals: [i32; 2], handler: Handler) {
-    set_raw(signals, handler as usize, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
+pub(crate) fn set_stop_handler(signal: i32, handler: Handler) {
+    set_raw([signal], handler as usize, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
 }
 
-/// Sets a raw C/assembly SA_SIGINFO handler address for the stop signals.
+/// Sets a raw C/assembly SA_SIGINFO handler address for a stop signal.
 #[cfg(feature = "openrattle-native")]
-pub(crate) fn set_raw_stop_handlers(signals: [i32; 2], handler: usize) {
-    set_raw(signals, handler, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
+pub(crate) fn set_raw_stop_handler(signal: i32, handler: usize) {
+    set_raw([signal], handler, Action { handler: 0, mask: [0; 16], flags: SA_RESTART | SA_SIGINFO, restorer: 0 });
 }
 
 #[allow(unsafe_code)]
@@ -556,6 +668,16 @@ pub struct Hit {
 
 pub fn first_hit() -> Option<Hit> {
     hit().map(|signal| Hit { signal, thread: STATE.thread.load(SeqCst), own: STATE.own.load(SeqCst) != 0 })
+}
+
+/// The address that a fault of the first panic is about: of the instruction for SIGILL and SIGFPE, of the memory for
+/// SIGBUS and SIGSEGV. `None`: the kernel gave none, or a program sent the signal.
+// TODO(rusty-bends-overhaul): a sender's number is never shown as an address.
+pub fn fault_address() -> Option<u64> {
+    /// The kernel raised it itself and knows no more.
+    const SI_KERNEL: i32 = 0x80;
+    let fault = hit().is_some_and(|signal| ![SIGTRAP, SIGABRT].contains(&signal));
+    (fault && (1..SI_KERNEL).contains(&STATE.code.load(SeqCst))).then(|| STATE.address.load(SeqCst))
 }
 
 /// Whether the guard has asked this process to stop.
@@ -1456,6 +1578,12 @@ pub(crate) fn before_a_card() -> Result<(), String> {
     Ok(())
 }
 
+/// For host tests only: the guard's thread asks for the stop and then gets no processor for a while.
+#[cfg(any(test, feature = "test-support"))]
+pub fn watch_is_late_for_test() {
+    INJECT_HANDLER_PANIC.store(INJECT_WATCH_LATE, SeqCst);
+}
+
 /// For host tests only: forces a second panic inside `watch` right after waking (while a card/child may be open).
 #[cfg(any(test, feature = "test-support"))]
 pub fn panic_in_watch_while_open_for_test() {
@@ -1682,6 +1810,9 @@ pub struct Opened(());
 
 /// Call before a card is opened. Behind a panic none is opened any more.
 pub fn opening() -> Result<Opened, &'static str> {
+    if !own_stack() {
+        return Err("no memory for the stack of the panic guard: this process opens no card");
+    }
     STATE.safe_to_exit.store(0, SeqCst);
     STATE.open_cards.fetch_add(1, SeqCst);
     let opened = Opened(());
@@ -1843,7 +1974,7 @@ fn child_is_left() -> bool {
 
 /// Blocks purely asynchronous signals on the current guard thread so stop requests and external
 /// async signals route to engine threads instead of interrupting the guard. Synchronous trap
-/// signals (`SIGILL`, `SIGTRAP`, `SIGABRT`) remain unblocked so a real fault in the guard enters
+/// signals ([`SIGNALS`]) remain unblocked so a real fault in the guard enters
 /// our handler rather than Linux forcing `SIG_DFL` and killing an open card.
 #[allow(unsafe_code)]
 fn block_async_signals() {
@@ -1926,6 +2057,7 @@ pub fn before_the_end(code: i32) -> i32 {
     block_async_signals();
     // SAFETY: `gettid` takes no arguments; marks this thread so a second panic inside teardown is handled safely.
     STATE.leaving_tid.store(unsafe { gettid() }, SeqCst);
+    tell_of_the_panic();
     went_wrong();
     hold_the_process();
     EXIT_NOT_IN_ORDER
@@ -1946,6 +2078,7 @@ extern "C" fn leave(code: i32, _: *mut c_void) {
     if INJECT_HANDLER_PANIC.load(SeqCst) == INJECT_LEAVE_OPEN {
         trigger_injected_handler_panic("panic_guard::leave (card open)");
     }
+    tell_of_the_panic();
     if code != 0 || STATE.guard_failed.load(SeqCst) != 0 {
         went_wrong();
     }
@@ -1959,6 +2092,10 @@ extern "C" fn leave(code: i32, _: *mut c_void) {
     if ALONE.load(SeqCst) && crate::signals::stops_from_outside() > 0 {
         went_wrong();
     }
+    if faulted_again() {
+        went_wrong();
+        Line::default().text("gaudium: another thread faulted during the way out behind the panic\n").say();
+    }
     let well = OUTCOME.compare_exchange(UNSETTLED, WELL, SeqCst, SeqCst).is_ok();
     Line::default().text(match (well, STAYS_DOWN.load(SeqCst)) {
         (true, _) => "gaudium: the way out behind the panic went well: no card is open\n",
@@ -1967,6 +2104,22 @@ extern "C" fn leave(code: i32, _: *mut c_void) {
     }).say();
     // SAFETY: ends the process. The standard library flushed its output before the exit handlers.
     unsafe { _exit(if well { EXIT_CODE } else { EXIT_NOT_IN_ORDER }) }
+}
+
+/// Whether a thread parked behind the first panic, and one of the two was a fault of memory or arithmetic. Several
+/// panics of Rattle code, as of the helpers of one step, are no such thing.
+// TODO(rusty-bends-overhaul): behind a second fault that came before this, the process never ends with EXIT_CODE.
+fn faulted_again() -> bool {
+    let (later, first) = (STATE.later.load(SeqCst), first_hit().map_or(0, |h| i32::from(h.own) << h.signal));
+    later != 0 && (later | first) & FAULTS != 0
+}
+
+/// Whether this process itself caused a fault of memory or arithmetic: whatever it still holds in memory may be wrong,
+/// and must not go where a later start reads it.
+// TODO(rusty-bends-overhaul): nothing gets a lasting name behind such a fault.
+pub fn memory_is_in_doubt() -> bool {
+    let first = first_hit().map_or(0, |h| i32::from(h.own) << h.signal);
+    (first | STATE.later.load(SeqCst)) & FAULTS != 0
 }
 
 fn card_taken() -> bool {
@@ -2020,6 +2173,42 @@ fn tell_by_name() {
     tell_name(NAME);
 }
 
+/// Whether the line that names the panic is written: 0 no, 1 somebody writes it, 2 yes.
+static TOLD: AtomicU8 = AtomicU8::new(0);
+
+/// Writes what happened, once. The guard asks for the stop ahead of this, since standard error may hang; so the end of a
+/// program that needs no time may come here first, or while the guard still writes. Then it waits, for a second at most.
+// TODO(rusty-bends-overhaul): no process ends in order behind a panic without the line that names it.
+fn tell_of_the_panic() {
+    if TOLD.compare_exchange(0, 1, SeqCst, SeqCst).is_err() {
+        let start = Instant::now();
+        while TOLD.load(SeqCst) != 2 && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        return;
+    }
+    let mut line = Line::default();
+    line.text("\ngaudium: a panic (").text(match STATE.hit.load(SeqCst) {
+        SIGILL => "SIGILL: panic, index, overflow or division",
+        SIGTRAP => "SIGTRAP: the stack is full",
+        SIGBUS => "SIGBUS: memory that cannot be read or written, as behind the end of a mapped file that became shorter",
+        SIGSEGV => "SIGSEGV: memory that this program does not have, or a full stack",
+        SIGFPE => "SIGFPE: arithmetic, as a division by zero in code below Rust",
+        _ => "SIGABRT: abort",
+    });
+    if let Some(address) = fault_address() {
+        line.text(", at address ").address(address);
+    }
+    line.text(") on thread ").number(STATE.thread.load(SeqCst) as usize).text(
+        if STATE.own.load(SeqCst) != 0 {
+            ". That thread stays parked; the process stops in order.\n"
+        } else {
+            " (from outside). The process stops in order.\n"
+        },
+    ).say();
+    TOLD.store(2, SeqCst);
+}
+
 /// The guard's thread. Behind the panic it takes no lock and no memory, since the parked thread may hold either.
 // TODO(rusty-bends-overhaul): it ends the process only when no card can be open, and never with EXIT_CODE.
 #[allow(unsafe_code)]
@@ -2036,6 +2225,10 @@ fn watch(bell: i32) {
     }
     ASKED.store(true, SeqCst);
     crate::signals::ask_for_stop();
+    #[cfg(any(test, feature = "test-support"))]
+    if INJECT_HANDLER_PANIC.load(SeqCst) == INJECT_WATCH_LATE {
+        std::thread::sleep(Duration::from_millis(300));
+    }
     // (its number is for a person, and by the time that is needed only a mapping of it may be left)
     device_is_open();
     if WORKER.load(SeqCst) {
@@ -2049,19 +2242,7 @@ fn watch(bell: i32) {
             shutdown_of(fd, READING);
         }
     }
-    let mut line = Line::default();
-    line.text("\ngaudium: a panic (").text(match STATE.hit.load(SeqCst) {
-        SIGILL => "SIGILL: panic, index, overflow or division",
-        SIGTRAP => "SIGTRAP: the stack is full",
-        _ => "SIGABRT: abort",
-    });
-    line.text(") on thread ").number(STATE.thread.load(SeqCst) as usize).text(
-        if STATE.own.load(SeqCst) != 0 {
-            ". That thread stays parked; the process stops in order.\n"
-        } else {
-            " (from outside). The process stops in order.\n"
-        },
-    ).say();
+    tell_of_the_panic();
     let why = no_way_out();
     if why.is_none() {
         sleep_full(limit());
@@ -2108,6 +2289,14 @@ impl Line {
             }
         }
         self.text(std::str::from_utf8(&out[at..]).unwrap_or("?"))
+    }
+
+    fn address(&mut self, v: u64) -> &mut Self {
+        let mut out = *b"0x0000000000000000";
+        for (i, digit) in out[2..].iter_mut().enumerate() {
+            *digit = b"0123456789abcdef"[(v >> (60 - 4 * i) & 15) as usize];
+        }
+        self.text(std::str::from_utf8(&out).unwrap_or("?"))
     }
 
     /// To standard error, unless its reader hangs.
@@ -2201,6 +2390,11 @@ mod tests {
         let mut l = Line::default();
         l.number(usize::MAX);
         assert_eq!(&l.0[..l.1], usize::MAX.to_string().as_bytes());
+        for v in [0, 0x1000, 0x7f12_3456_789a, u64::MAX] {
+            let mut l = Line::default();
+            l.address(v);
+            assert_eq!(&l.0[..l.1], format!("{v:#018x}").as_bytes());
+        }
     }
 
     /// Wait briefly for a peer `UnixStream` to observe EOF (or `ConnectionReset` when `allow_reset`

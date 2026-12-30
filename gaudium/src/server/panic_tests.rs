@@ -71,11 +71,13 @@ pub(crate) fn peer(arg: &str) {
             panic_guard::install().unwrap();
             #[cfg(feature = "rattle-trial")]
             both::panic_in(Part::Json);
-            // (without Rattle the fault comes on a thread beside the worker's own, at the same time)
+            // (without Rattle the fault comes on a thread beside the worker's own; keep the main
+            // thread from racing into `serve_direct_worker` -> `exit(2)` -> `leave(2)` ahead of `watch`)
             #[cfg(not(feature = "rattle-trial"))]
             {
                 panic_guard::this_is_a_worker();
                 thread::spawn(|| gaudium_base::trial_panic(0));
+                thread::sleep(Duration::from_secs(10));
             }
             match crate::engine::serve_direct_worker(arg) {
                 Some(code) => code,

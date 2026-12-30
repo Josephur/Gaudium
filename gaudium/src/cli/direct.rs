@@ -1,6 +1,6 @@
 //! Parse coefficient overrides in one place. Only parsed option names reach
 //! this module. A prompt, system message or file name cannot select a backend.
-use gaudium::engine::direct_target::{default_h6, missing_h6_message as missing, DirectTarget, FAMILIES};
+use gaudium::engine::direct_target::{default_h6, h6_file, missing_h6_message as missing, DirectTarget, FAMILIES};
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::server::ModelSpecEntry;
 use std::path::{Path, PathBuf};
@@ -44,6 +44,8 @@ pub const RETIRED_PREFILL: &str =
     "--prefill has been retired: a Direct engine chooses its prompt tiles by itself, and tools/rapid times other programs for them (docs/rapid.md). Omit it";
 pub const RETIRED_PREFILL_WARM: &str =
     "--prefill-warm has been retired: a Direct engine compiles no prefill recipes. Omit it";
+pub const RETIRED_VDEC_SPLIT: &str =
+    "--vdec-split has been retired: the built-in decoder keeps its buffers in host memory and reserves no HBM. Omit --vdec-split";
 
 /// `flag`: `--circuit-breaker` or the one of its settings that was given.
 pub fn retired_breaker(flag: &str, mode: &str) -> String {
@@ -54,6 +56,17 @@ pub fn retired_breaker(flag: &str, mode: &str) -> String {
     };
     format!("{flag} has been retired: the logits of every request are checked for NaN and infinity without it.{loops} Omit --circuit-breaker and its settings")
 }
+
+pub const DIRECT_NIC_FIRMWARE: &str =
+    "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
+pub const DIRECT_MME_FIRMWARE: &str =
+    "--mme-firmware is not used by Direct engines: set SCAL_CFG_OVERRIDE_PATH / HABANA_SCAL_BIN_PATH or GAUDIUM_DIRECT_ROUTED_PROFILE for routed-expert MME images, --q4-direct-nic <dir> for Qwen4 readers, and --direct-nic <dir> for stock-MME readers (see docs/g2cfirm.md)";
+pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
+    "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
+pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
+    "--no-comm-layer has no effect: the Direct engines do not start that layer";
+pub const DIRECT_BUSY_WAIT_NOTICE: &str =
+    "--busy-wait has no effect: the Direct engines do not wait through Synapse";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -203,11 +216,11 @@ impl DirectArgs {
                 })
             })
         {
-            return Ok(selected);
+            return Ok(Selection { h6: h6_file(selected.h6)?, ..selected });
         }
         let target = detect()?;
         let h6 = self.default_h6().ok_or_else(|| missing(target))?;
-        Ok(Selection { target, h6 })
+        Ok(Selection { target, h6: h6_file(h6)? })
     }
 
     /// Fill in every unassigned text alias. Preserve the two standalone
@@ -218,7 +231,10 @@ impl DirectArgs {
         standalone_q3: bool,
         diagnostic_q4: bool,
     ) -> Result<(), String> {
-        let common = self.default_h6();
+        for file in self.h6.iter_mut().chain([&mut self.common]).flatten() {
+            *file = h6_file(std::mem::take(file))?;
+        }
+        let common = self.default_h6().map(h6_file).transpose()?;
         let single = models.len() == 1
             && self.ids.iter().all(Vec::is_empty)
             && !models[0].dir.join("model_index.json").is_file();
@@ -295,9 +311,10 @@ fn wrong_h6(file: &Path, mock: bool) -> Option<String> {
 /// Explicit and inferred standalone loads have identical tap requirements. The parsed front
 /// decides them, so an explicit selector is refused before any global option takes effect.
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
-    if !front.standalone() || !takes_steering(engine, front) {
+    if !front.standalone() {
         refuse_front(front);
     }
+    check_steering(engine, front);
     check_tap_profile(engine, front, q4_profile, stock_profile);
 }
 
@@ -313,8 +330,11 @@ pub fn check_routed_controls(
     if model_count <= 1 {
         check_tap_profile(engine, front, q4_profile, stock_profile);
     }
-    if !front.routed() || (model_count <= 1 && !takes_steering(engine, front)) {
+    if !front.routed() {
         refuse_front(front);
+    }
+    if model_count <= 1 {
+        check_steering(engine, front);
     }
 }
 
@@ -338,15 +358,57 @@ pub fn check_restored_controls(
     }
 }
 
-fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
-    use DirectEngine::*;
-    !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
+/// Refuses `--steer` for a sole Direct model whose engine does not wire steering according to
+/// [`gaudium::steer::apply_status_for_direct`] (the same source of truth used by multi-model
+/// servers and `/props`).
+pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
+    if !front.steers() {
+        return;
+    }
+    let status = gaudium::steer::apply_status_for_direct(engine);
+    if !status.wired {
+        eprintln!(
+            "FAIL: {} is not supported on {}: {}",
+            gaudium::nic::options::STEER_FLAG,
+            engine.label(),
+            status.why
+        );
+        std::process::exit(2);
+    }
+}
+
+/// One shared lookup for non-retired global front options refused by Direct engines, used by both
+/// one-model and multi-model starts as well as early mode checks. `serve`: whether the command is
+/// `--serve` or `serve` (which accepts prefix parking). Retired global options (including
+/// mode-specific `--circuit-breaker` retirement) are checked before this by [`refuse_front_for`].
+// TODO(rusty-bends-overhaul): one-model and multi-model Direct starts refuse the same front
+// options with the same message before reading checkpoints or opening a card.
+pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static str> {
+    if front.has_nic_firmware() {
+        return Some(DIRECT_NIC_FIRMWARE);
+    }
+    if front.has_mme_firmware() {
+        return Some(DIRECT_MME_FIRMWARE);
+    }
+    if !serve && front.has_park() {
+        return Some(DIRECT_PREFIX_PARK_SERVE_ONLY);
+    }
+    None
+}
+
+/// Refuses retired global options and any front option in [`front_refusal`] before mode setup or
+/// checkpoint reads.
+pub(super) fn refuse_front_for(front: &DirectFront, mode: &str) {
+    front.refuse_retired(mode);
+    if let Some(e) = front_refusal(front, mode == "--serve") {
+        eprintln!("FAIL: {e}");
+        std::process::exit(2);
+    }
 }
 
 fn refuse_front(front: &DirectFront) -> ! {
-    // (a server has refused a retired option before it reads its Direct ones)
-    front.refuse_retired("--generate");
-    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    refuse_front_for(front, if front.is_serve_first() { "--serve" } else { "--generate" });
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on supported Direct models, --prompt-store, --prefix-park-gb on --serve, and --load-threads)");
     std::process::exit(2);
 }
 

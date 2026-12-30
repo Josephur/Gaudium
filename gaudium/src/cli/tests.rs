@@ -362,7 +362,7 @@ fn q4_direct_requires_the_qualified_text_path() {
     use WeightPrecision::{Bf16, Fp8};
     let check = |flags: &[&str], temperature, precision, ctx| {
         let diagnostic = flags.iter().copied().find(|name| {
-            flags.contains(&"--q4-direct") && matches!(*name,
+            matches!(*name,
                 "--q4-direct-nic" | "--q4-save-prefill" | "--q4-resume-prefill"
                 | "--q4-save-readout" | "--profile-steps")
         });
@@ -384,14 +384,12 @@ fn q4_direct_requires_the_qualified_text_path() {
     for flag in [
         "--build-cache",
         "--spec",
-        "--image",
+        "--cache-dir",
         "--kv-dtype",
         "--draft-k",
     ] {
         assert!(check(&[flag], 0., Bf16, 4096).is_err());
     }
-    assert!(check(&[], 0.5, Bf16, 4096).is_err());
-    assert!(check(&[], 0., Fp8, 4096).is_err());
     let save = "--q4-save-prefill";
     let resume = "--q4-resume-prefill";
     let direct = "--q4-direct";
@@ -467,33 +465,23 @@ fn q4_direct_requires_the_qualified_text_path() {
     }
     assert!(check(&[direct], f32::NAN, Bf16, 4096).is_err());
     assert!(check(&[direct], -0.2, Bf16, 4096).is_err());
-    assert!(check(
-        &[save, "--ple-tier", "--cache-dir"],
-        0.,
-        Bf16,
-        4096
-    )
-    .is_ok());
+    assert!(check(&[save, "--ple-tier"], 0., Bf16, 4096).is_ok());
     assert!(check(&[direct, resume], 0., Bf16, 4096).is_ok());
-    assert!(check(&[resume, "--prompt", "--cache-dir"], 0., Bf16, 4096).is_ok());
+    assert!(check(&[resume, "--prompt"], 0., Bf16, 4096).is_ok());
     assert!(check(&[resume, "--seed", "--sampling"], 0.65, Bf16, 4096).is_ok());
     assert!(check(&[resume, "--seed"], 0., Fp8, 4096).is_err());
     assert!(check(&[resume], 0., Bf16, 8192).is_err());
     assert!(check(&[direct, resume, "--q4-save-readout"], 0., Bf16, 4096).is_err());
     for selector in ["--q4-direct-g2r1", "--q4-direct-plan", "--q4-direct-nic"] {
         assert!(check(&[direct, selector], 0., Bf16, 4096).is_ok());
-        assert!(check(&[selector], 0., Bf16, 4096).is_err());
-        assert!(check(&[save, selector], 0., Bf16, 4096).is_err());
     }
     for incompatible in [
         [save, resume],
         [resume, "--spec"],
-        [resume, "--q4-direct-nic"],
         [save, "--spec"],
     ] {
         assert!(check(&incompatible, 0., Bf16, 4096).is_err());
     }
-    assert!(check(&[], 0., Bf16, 8192).is_err());
 }
 
 #[test]
@@ -2179,4 +2167,24 @@ fn direct_decode_capture_is_a_front_option_without_nic_requirements() {
         assert!(front.captures() && front.routed() && !front.taps());
         assert_eq!(front.captures_decode(), captures_decode);
     }
+}
+
+/// The lock of the card changes nothing about which owners take the other global options.
+#[test]
+fn the_own_card_lock_is_no_option_of_an_engine() {
+    let front = |words: &[&str]| {
+        let mut args = words.iter().map(|w| w.to_string()).collect();
+        let (front, _) = super::options::parse_front(&mut args).unwrap();
+        (args, front)
+    };
+    let lock = gaudium::own_card::FLAG;
+    for line in [&["gaudium", lock, "--serve"][..], &["gaudium", lock, "--load-threads", "4", lock, "--serve"]] {
+        let (args, front) = front(line);
+        assert_eq!(args, ["gaudium", "--serve"]);
+        assert!(front.own_card() && front.standalone() && front.routed() && front.load_only());
+    }
+    let (_, other) = front(&["gaudium", lock, "--busy-wait", "5", "--serve"]);
+    assert!(other.own_card() && !other.standalone() && !other.routed() && !other.load_only());
+    let (args, plain) = front(&["gaudium", "--generate", lock]);
+    assert!(!plain.own_card() && args.len() == 3);
 }

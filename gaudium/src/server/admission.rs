@@ -195,7 +195,6 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
                 matches!(f, MuseGlimmer | Qwen3 | Qwen35Dense | Qwen35Moe)
             }),
             Some((Some(_), "mtp", _)) => family == Some(ModelFamily::Gemma4),
-            Some((Some(_), "dspine", _)) => family.is_none(),
             Some((None, "mtp", _)) => dir
                 .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
                 .is_some_and(|s| s.family == ModelFamily::Inkling2),
@@ -203,11 +202,11 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
         };
         if !ok {
             return Err(match (planned_drafter_of(cfg, id), family) {
-                (Some((_, "dspine", _)), Some(_)) => format!(
-                    "--draft-fp8 {id}: the DSpine drafter of a Direct model takes its format from the model, so it cannot be chosen. Leave the option out"
+                (Some((_, "dspine", _)), _) => format!(
+                    "--draft-fp8 {id}: the DSpine drafter takes its format from the model, so it cannot be chosen. Leave the option out"
                 ),
                 _ => format!(
-                    "--draft-fp8 {id}: only the DSpine drafter of a graph model, the Inkling 2 MTP head, the DFlash2 drafter of a Direct Muse Glimmer or Qwen3 model and the assistant of a Direct Gemma 4 model have a choice of format"
+                    "--draft-fp8 {id}: only the Inkling 2 MTP head, the DFlash2 drafter of a Muse Glimmer or Qwen3 model and the assistant of a Gemma 4 model have a choice of format"
                 ),
             });
         }
@@ -1008,7 +1007,7 @@ pub(super) fn engine_config_of(
 /// numbers. A model without a Direct route is checked from its checkpoint and options alone
 /// (`engine::launch_check`), with the configuration a load of it takes ([`engine_config_of`]):
 /// a context the kernels do not reach is refused. The server starts without the refused
-/// models and says why; it does not start when no model is left. A graph model whose configuration
+/// models and says why; it does not start when no model is left. A model whose configuration
 /// cannot be planned here is left to its load, which reports it.
 // TODO(rusty-bends-overhaul): the start fails only when every model is refused.
 #[cfg(test)]

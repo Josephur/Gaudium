@@ -423,7 +423,7 @@ impl Route {
 }
 
 // TODO(rusty-bends-overhaul): Resolve only named aliases, never a directory
-// or a family. A repeated or unknown selector cannot change a Wave owner.
+// or a family. A repeated or unknown selector cannot change another owner.
 #[cfg(test)]
 fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> Result<(), String> {
     select_families(models, [&[], requested, &[], &[], &[], &[]])
@@ -653,9 +653,15 @@ fn resolve_lanes(
     images: Option<crate::verified::VisDevice>,
     tiles: bool,
 ) -> Result<(), String> {
-    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
-    if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() {
-        return Err("runs several lanes without MTP or embedding options".into());
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    if own.own_mtp {
+        if matches!(family, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe) {
+            return Err("cannot use checkpoint MTP on several lanes: Direct checkpoint MTP for Qwen is pending (#784)".into());
+        }
+        return Err("runs several lanes without MTP".into());
+    }
+    if own.pooling.is_some() || own.embed_batch.is_some() {
+        return Err("runs several lanes without embedding options".into());
     }
     if own.draft_model.is_some() && (!matches!(family, Qwen35Dense | Qwen4Moe | MuseGlimmer) || seeded) {
         return Err("runs several lanes at K=0: only those of the Qwen3 family, Qwen4 and Muse Glimmer take a drafter, and no DFusion seed beside it".into());
@@ -770,7 +776,7 @@ fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded:
     Ok(())
 }
 
-// No Wave precision override crosses into a fresh DSpine owner. Of the server's host memory the
+// No stale precision override crosses into a fresh DSpine owner. Of the server's host memory the
 // owner is told only what is left of the budget (`direct_host::tell`).
 // The worker derives drafter precision from this alias's own target and the drafter's table.
 fn configure_dspine(cfg: &mut Qwen3Config) {
@@ -1015,7 +1021,8 @@ impl Selection {
         } else {
             let h6 = self.defaults.h6.clone().ok_or_else(|| {
                 format!(
-                    "Direct needs an H6 file for {} '{id}'. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted)",
+                    "Direct needs an H6 file for {} '{id}'. Set GAUDIUM_H6 or pass --h6 FILE ({} FILE is also accepted). \
+                     --h6 auto takes the table from the vendor's library on this machine",
                     target.alias, target.flag
                 )
             })?;
@@ -1136,7 +1143,7 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     plan(cfg, id, capacity).map(|r| r.map(drop).map_err(Refusal::text))
 }
 
-/// The owner of model `id` alone; `None`: it runs on the old engine.
+/// The owner of model `id` alone; `None`: no Direct selection names it.
 fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectAliases<'a>>>> {
     let one = sel.families.each_ref().map(|family| {
         let (ids, h6, profile) = family.as_ref()?;
@@ -1147,7 +1154,7 @@ fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectA
 }
 
 /// The settings of a load of model `id` before its memory is planned: enough for the family's own check of
-/// the formats, and quick. `None`: it runs on the old engine.
+/// the formats, and quick. `None`: no Direct selection names it.
 pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
     let sel = selection_snapshot()?;
     let one = owner_of(&sel, id)?;
@@ -1715,6 +1722,16 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
     }
     let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
     if par > 1 {
+        if plan.lanes <= 1 && plan.prefix_slots > 1 && own.is_some_and(|o| !o.moe_lanes) {
+            let slots_desc = if plan.prefix_cache_asked {
+                format!("--prefix-cache {}", plan.prefix_slots)
+            } else {
+                format!("default --prefix-cache {}", plan.prefix_slots)
+            };
+            return Err(told(format!(
+                "--moe-lanes {id}=off leaves one lane (overriding --parallel {par}), and Direct Qwen3 keeps at most one resident prefix on one lane ({slots_desc}); omit --moe-lanes {id}=off or pass --parallel {id}=1 / --prefix-cache 1"
+            )));
+        }
         configure_block(&mut plan);
         validate_q3_batch(&plan).map_err(told)?;
     } else {
@@ -2307,10 +2324,6 @@ fn run_routed_server_inner(
         for (id, cap) in capacities {
             cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
-        // Only a model on the graph runtime can use the vendor's decoder library.
-        cfg.vdec.library &= cfg.models.iter().any(|m| {
-            !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)
-        });
         super::super::shutdown::run_server_with_selection(
             cfg, Some(super::Comparison::Aliases(routes)), Some(selection),
         )
@@ -2339,7 +2352,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_select_exactly_one_owner_and_leave_wave_available() {
+    fn aliases_select_exactly_one_owner() {
         let check = |ids: &[&str]| {
             selected(
                 ["q4", "q4-fp8", "q4-direct"].into_iter(),
@@ -2356,7 +2369,7 @@ mod tests {
     }
 
     #[test]
-    fn route_selection_leaves_wave_features_enabled_on_the_original_ids() {
+    fn route_selection_matches_only_selected_alias_ids() {
         use super::super::Comparison;
         let routes = Comparison::Aliases(Routes::from([(
             "q4-direct".to_owned(),
@@ -2366,10 +2379,9 @@ mod tests {
                 bytes: 1,
             },
         )]));
-        assert!(routes.direct_alias("q4-direct"));
+        assert!(routes.host_readout("q4-direct").is_some());
         for id in ["q4", "q4-fp8", "q38", "q38-fp8", "Q4-DIRECT"] {
-            assert!(!routes.selects(id));
-            assert!(!routes.direct_alias(id));
+            assert!(routes.host_readout(id).is_none(), "{id}");
         }
     }
 
@@ -2533,7 +2545,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_rejects_wave_features_before_replacing_an_owner() {
+    fn direct_rejects_unsupported_options_before_selecting_an_owner() {
         let cfg = || Qwen3Config::new("missing-model".into(), "missing-kernels".into());
         validate_options(&cfg()).unwrap();
         // no drafter: any context, with images
@@ -2714,7 +2726,12 @@ mod tests {
             assert_eq!(resolve_lanes(&mut own, family, seeded, None, true).is_ok(), runs);
         }
         let mut own = ModelRunOptions { own_mtp: true, ..Default::default() };
-        assert!(resolve_lanes(&mut own, Qwen35Dense, false, None, true).is_err());
+        for family in [ModelFamily::Qwen3, Qwen35Dense, ModelFamily::Qwen35Moe, Qwen4Moe] {
+            let err = resolve_lanes(&mut own, family, false, None, true).unwrap_err();
+            assert!(err.contains("#784"), "{family:?}: {err}");
+        }
+        let err = resolve_lanes(&mut own, MuseGlimmer, false, None, true).unwrap_err();
+        assert!(err.contains("without MTP"), "{err}");
     }
 
     /// Server-wide radar, reader and observatory options leave these aliases alone.
@@ -2731,7 +2748,7 @@ mod tests {
         }
         assert!(!has_taps(Qwen35Dense, 1, true, true));
         // (a load without them does not calibrate probes first)
-        assert_eq!([(true, true), (true, false), (false, true)].map(|(direct, taps)| super::super::probes_of(direct, taps).is_ok()), [true, false, false]);
+        assert_eq!([true, false].map(|taps| super::super::probes_of(taps).is_ok()), [true, false]);
         // several lanes
         let four: Vec<_> = [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2].into_iter().filter(|&f| has_taps(f, 4, false, true)).collect();
         assert_eq!(four, [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2]);

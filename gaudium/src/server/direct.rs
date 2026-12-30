@@ -29,25 +29,21 @@ thread_local! {
     pub(super) static PROBES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether a load of model `id`, one of a Direct engine if `direct`, may make the probes it reads
+/// Whether a load of model `id` may make the probes it reads
 /// (`--mind-reader auto`), or why not. It reads the description of the checkpoint, which takes milliseconds.
-pub(super) fn makes_probes(cfg: &ServerConfig, id: &str, direct: bool) -> Result<(), &'static str> {
+pub(super) fn makes_probes(cfg: &ServerConfig, id: &str) -> Result<(), &'static str> {
     #[cfg(test)]
     PROBES_ASKED.with(|n| n.set(n.get() + 1));
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let taps = aliases::takes_taps(cfg, id);
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let taps = { let _ = (cfg, id); true };
-    probes_of(direct, taps)
+    probes_of(taps)
 }
 
 // TODO(rusty-bends-overhaul): a load that gives no readouts never waits for a calibration.
-fn probes_of(direct: bool, taps: bool) -> Result<(), &'static str> {
-    match (direct, taps) {
-        (true, true) => Ok(()),
-        (true, false) => Err("it is served without readouts"),
-        (false, _) => Err("probes are calibrated on the Direct engines"),
-    }
+fn probes_of(taps: bool) -> Result<(), &'static str> {
+    if taps { Ok(()) } else { Err("it is served without readouts") }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -110,17 +106,6 @@ impl Comparison {
                 Route::Qwen4 { .. } | Route::Q4Batch { .. } | Route::DSpine { .. } | Route::Q3Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } | Route::NemoChonk { .. } => true,
                 Route::Refused(_) => false,
             }),
-        }
-    }
-
-    pub(super) fn direct_alias(&self, id: &str) -> bool {
-        self.selects(id)
-    }
-
-    pub(super) fn selects(&self, id: &str) -> bool {
-        match self {
-            Self::Aliases(routes) => routes.contains_key(id),
-            Self::Direct(_) | Self::DSpine { .. } => true,
         }
     }
 
@@ -279,7 +264,6 @@ fn check_server(
 
 fn text_only(cfg: &mut ServerConfig) {
     cfg.vision = false;
-    // Opening the hardware codec would also load libSynapse in a Direct owner.
     cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
     cfg.vdec.hbm_bps = 0;
     cfg.cache_ram_bytes = Some(0);
@@ -563,8 +547,6 @@ pub fn run_dspine_server(
     }
     cfg.draft_step.check_direct_step_flags("Direct Qwen3")?;
     cfg.audio_max_tokens=0;
-    // The vendor's decoder library would load libSynapse beside a Direct owner.
-    cfg.vdec.library=false;
     cfg.vdec.hbm_bps=0;
     cfg.prefix_slots=cfg.prefix_slots.min(1);
     #[cfg(all(target_os="linux",target_arch="x86_64"))]

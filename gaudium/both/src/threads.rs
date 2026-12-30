@@ -174,6 +174,7 @@ where
         target_arch = "x86_64"
     ))]
     builder.spawn(move || {
+        crate::panic_guard::own_stack();
         apply_os_name();
         work()
     })
@@ -202,6 +203,7 @@ where
         target_arch = "x86_64"
     ))]
     builder.spawn_scoped(scope, move || {
+        crate::panic_guard::own_stack();
         apply_os_name();
         work()
     })

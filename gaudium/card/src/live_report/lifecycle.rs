@@ -85,7 +85,7 @@ impl LiveReporter {
     /// Start the PID's only writer before the driver can show an active context.
     /// This runs after grant checks and gives no card-lock authority.
     pub fn for_device_open() -> Self {
-        let site = Path::new("/etc/gaudium-live");
+        let site = Path::new(super::SITE);
         let live = if site.is_symlink() && site.is_dir() {
             Self::device_in(site, live_dir_from_env(), true)
         } else {

@@ -12,7 +12,7 @@ change, and this is not a stable release.
 | Path | What |
 |---|---|
 | `bin/gaudium` | The engine and its HTTP server (one binary). |
-| `kernels/` | The **sources** of Gaudium's TPC kernels (`tpc/`) and graph-compiler glue libraries (`glue/`), with their `Makefile`. You compile them (below). |
+| `kernels/` | The **sources** of Gaudium's TPC kernels (`tpc/`), with their `Makefile`. You compile them (below). |
 | `ui/` | The Web UI the server serves. |
 | `docs/` | The command-line and environment reference, host OS setup/tuning notes (`host-tuning.md`), and the notes on the MCP proxy and HTTPS. |
 | `BUILD-INFO.txt` | The commit, the processor it needs and the tool versions of this build. |
@@ -25,12 +25,13 @@ change, and this is not a stable release.
 - **The Intel Gaudi software.** Gaudium runs on top of Intel's driver, firmware and SDK
   (SynapseAI). Their licence does not allow redistribution: you install them yourself, from
   Intel.
-- **Compiled kernels.** The kernels and glue libraries are compiled with the SDK's own
+- **Compiled kernels.** The kernels are compiled with the SDK's own
   compiler and header, so the archive has their sources and you build them once with your SDK
   installation.
 
-- **What a model start needs besides:** a grant for the card, the scheduler configuration and, for some
-  models, Gaudium's own firmware. **A machine of your own cannot run a model with this archive yet**
+- **What a model start needs besides:** a build of the driver library that the engine knows and, for some models,
+  Gaudium's own firmware. The vendor's package compiles that library on each machine, and the engine knows two builds
+  of it, so **most machines cannot run a model with this archive yet**
   (<https://github.com/Josephur/Gaudium/issues/1132>). `docs/upgrading.md` lists every part.
 
 ## Requirements
@@ -42,7 +43,7 @@ change, and this is not a stable release.
   `/usr/include/habanalabs`) and `habanalabs-tools` (`tpc-clang`). Follow the
   [Intel Gaudi installation guide](https://docs.habana.ai/en/latest/Installation_Guide/index.html);
   the packages come from [Intel's package repository](https://vault.habana.ai/).
-- `make` and `g++` to build the kernels.
+- `make` to build the kernels.
 - @PROCESSOR@
 - Linux x86_64 with glibc @GLIBC_MIN@ or later (this build was made on @OS_NAME@).
 - **Linux kernel 6.8+:** boot with `iommu=pt` (`intel_iommu=on` or `amd_iommu=on`) so Gaudi 2's
@@ -59,7 +60,7 @@ sha256sum -c @NAME@.tar.gz.sha256        # next to the downloaded archive
 tar -xzf @NAME@.tar.gz
 cd @NAME@
 
-# Kernels and glue libraries, compiled with your SDK installation into build/kernels/
+# Kernel objects, compiled with your SDK installation into build/kernels/
 make -C kernels -j"$(nproc)"
 ```
 
@@ -75,11 +76,13 @@ bin/gaudium                              # verified-core self-check (no card nee
 bin/gaudium --doctor                     # host readiness preflight (no card opened)
 bin/gaudium --hpu-smoke                  # small live test on the card
 
-bin/gaudium --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 <h6_file> \
+bin/gaudium --own-card-lock --serve --model <model_dir> --kernels "$PWD/build/kernels" --h6 auto \
             --ui-dir "$PWD/ui" --max-ctx 32768    # API + Web UI on port 8090
 ```
 
-Set `GAUDIUM_H6` (or pass `--h6`) to the Direct coefficient file for your SDK installation.
+`--own-card-lock` says that this machine has no card queue, so the program takes a lock of its own on its one card.
+Leave it out where a queue hands out the card. `--h6 auto` (or `GAUDIUM_H6=auto`) takes the coefficient table of the
+Direct engines from the installed `libSynapse.so`. A file with the table can be named instead.
 The server stages `--weight-patch` views in a temporary directory by default. Use `--cache-dir <dir>`
 to choose a staging directory and cache Qwen DSpine tables there.
 

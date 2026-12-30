@@ -100,7 +100,7 @@ pub(super) fn fit(options: Options, engine: &crate::engine::EngineConfig, cards:
     if cards > 1 {
         return Err(ONE_CARD.into());
     }
-    Runtime::fit(options, engine, true)
+    Runtime::fit(options, engine)
 }
 
 /// The options of a running server as the next start has them: its file is a kept one by then, also where it
@@ -157,15 +157,11 @@ pub(super) fn open(
             route.configure(&mut target)
         }
     }
-    let direct = comparison.is_some_and(|c| c.direct_alias(&m.id));
-    if !direct && comparison.is_some_and(|c| c.selects(&m.id)) {
-        return Err("DFusion cannot use this Direct profile".into());
-    }
     if m.cards > 1 {
         return Err(ONE_CARD.into());
     }
     if m.lanes > 1 {
-        if !direct || target.spec.is_some() || target.lanes != m.lanes as u64 {
+        if target.spec.is_some() || target.lanes != m.lanes as u64 {
             return Err(
                 "Parallel DFusion needs a native Direct K=0 batch owner without a draft checkpoint"
                     .into(),
@@ -178,7 +174,7 @@ pub(super) fn open(
         let delay = options.idle_after.max(options.auto_after).as_secs();
         eprintln!("[server] DFusion lessons require {delay}s of quiet and a resident model. {flag} is {release}s. Parking stops background generation.");
     }
-    let runtime = Runtime::open(options, &target, direct, m.tokenizer.clone())?;
+    let runtime = Runtime::open(options, &target, m.tokenizer.clone())?;
     eprintln!(
         "[server] DFusion enabled for '{}' {}",
         m.id,
@@ -206,16 +202,13 @@ impl AppState {
         media: bool,
         admission: Option<u64>,
     ) -> Result<(Option<&'s Runtime>, crate::dfusion::Request<'r>), &'static str> {
-        // A Direct owner can verify the reply without ever replaying the
-        // image placeholders or retaining any part of the media prompt.
-        let text_only = media && !self.is_direct(idx);
+        // (the owner verifies the reply without ever replaying the image placeholders or
+        // retaining any part of the media prompt)
         let runtime = match val.get(ENABLE_FIELD) {
             Some(v) if v.as_bool() == Some(false) => None,
             Some(v) if v.as_bool() != Some(true) || self.fusion_for(idx).is_none() => {
                 return Err("gaudium_dfusion needs a boolean and a configured model");
             }
-            Some(_) if text_only => return Err("DFusion requires a text-only request"),
-            None if text_only => None,
             _ => self.fusion_for(idx),
         };
         let category = match val.get(CATEGORY_FIELD) {
