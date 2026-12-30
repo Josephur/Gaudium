@@ -162,6 +162,8 @@ struct Rank {
     /// The control's committed state, by the position a replay or a window of it ended at.
     expected: BTreeMap<u64, Vec<Vec<u8>>>,
     before: Option<[ProgramCacheStats; 5]>,
+    /// Measured 4 KiB command pages used by the active workload's control program (live mode).
+    control_cmd_pages: usize,
 }
 
 pub(in crate::engine::nemochonk::cards::direct_stage) fn install(
@@ -184,6 +186,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn install(
         marks: Vec::new(),
         expected: BTreeMap::new(),
         before: None,
+        control_cmd_pages: 0,
     }));
 }
 
@@ -213,7 +216,7 @@ struct Start {
     spans: Vec<(Span, Vec<u8>)>,
 }
 
-// TODO(proof #1217): a replay from position zero reads no KV or index row it has not written itself.
+// TODO(proof #1217): a timed replay saves, restores and compares every KV and index row written behind the prefix (`[prefix, prefix + rows)`), without copying the read-only `[0, prefix)` prefix.
 fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
     let end = t.positions().ok_or("attempt beyond loaded context")?;
     if end as u64 > b.arena.max_ctx {
@@ -226,7 +229,7 @@ fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
         return Ok(Vec::new());
     }
     Ok(b.bound_lane(0)?
-        .append_only_prefix_spans(end as u32)
+        .append_only_range_spans(t.prefix as u32, t.rows as u32)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|(_, _, span)| span)
@@ -361,7 +364,7 @@ impl Rank {
                 if *id != t.id || (self.arm != 0 && self.expected.is_empty()) {
                     return Err("worker selected the wrong program".into());
                 }
-                self.pool.select(b, t)?;
+                self.pool.select_with_budget(b, t, self.control_cmd_pages)?;
                 if self.expected.is_empty() {
                     program::capture();
                     self.capturing = true;
@@ -406,6 +409,127 @@ impl Rank {
             ["inspect"] => return self.inspect(b),
             ["wait"] if self.before.is_none() => {
                 b.live.set_phase("ready", "Rapid waiting for a round")
+            }
+            ["live_workload", path, pin] if self.before.is_none() => {
+                let raw = text(Path::new(path), MAX_BASELINE)?;
+                if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != *pin {
+                    return Err("live control plan changed in transit".into());
+                }
+                let control = Trial::parse(raw.trim_end_matches('\n'))?;
+                control.depth(self.cards)?;
+                self.trials = vec![control];
+                self.pool.select(b, &self.trials[0])?;
+                self.start = None;
+                self.capturing = false;
+                self.marks.clear();
+                self.expected.clear();
+                self.before = None;
+                self.control_cmd_pages = 0;
+                self.round = self.round.saturating_add(1).max(1);
+                b.reset_lane(0)?;
+            }
+            ["live_save"] if self.round > 0 && self.before.is_none() => {
+                // Zero everything the measured window writes behind the resident prefix before
+                // capturing the baseline start snapshot so every candidate starts identically.
+                for span in rows(b, &self.trials[0])? {
+                    b.upload_bytes(span, &vec![0; span.bytes() as usize])?;
+                }
+                self.start = Some(Start::capture(b, &self.trials[0])?);
+            }
+            ["live_mark_cmd"] if self.round > 0 && self.before.is_none() => {
+                let (free, total) = program::code_pool_pages(b)?;
+                self.control_cmd_pages = total.saturating_sub(free);
+                let slots = plan::code_slots_left(total, self.control_cmd_pages);
+                return Ok(format!(
+                    "{free} {total} {} {slots} {}",
+                    self.control_cmd_pages,
+                    self.pool.host_bytes()
+                ));
+            }
+            ["live_budget"] => {
+                let (free, total) = program::code_pool_pages(b)?;
+                let slots = plan::code_slots_left(total, self.control_cmd_pages);
+                return Ok(format!(
+                    "{free} {total} {} {slots} {}",
+                    self.control_cmd_pages,
+                    self.pool.host_bytes()
+                ));
+            }
+            ["live_prepare", path, pin] if self.start.is_some() && self.before.is_none() => {
+                let result: Result<(), String> = (|| {
+                    let raw = text(Path::new(path), 65536)?;
+                    if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != *pin {
+                        return Err("live candidate request changed in transit".into());
+                    }
+                    let mut lines = raw.lines();
+                    let plan_line = lines.next().ok_or("missing live trial line")?;
+                    let trial = Trial::parse(plan_line)?;
+                    let control = self.trials.first().ok_or("no active live workload")?;
+                    if trial.control() != control.control() {
+                        return Err(
+                            "candidate changes phase, prefix or rows of the active workload".into(),
+                        );
+                    }
+                    let depth = control.depth(self.cards)?;
+                    trial.follows(control, trial.depth(self.cards)? == depth)?;
+                    let mut order_path: Option<(String, PathBuf)> = None;
+                    let mut kernel_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+                    for line in lines {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let parts: Vec<_> = line.split('\t').collect();
+                        match parts.as_slice() {
+                            ["order", hash, p] => {
+                                order_path = Some(((*hash).to_owned(), PathBuf::from(p)));
+                            }
+                            ["kernel", target, p] => {
+                                kernel_paths.insert((*target).to_owned(), PathBuf::from(p));
+                            }
+                            _ => return Err("malformed live staging entry".into()),
+                        }
+                    }
+                    let mut new_kernels = 0usize;
+                    for k in &trial.kernels {
+                        if !self.pool.has_staged(k) {
+                            new_kernels += 1;
+                        }
+                    }
+                    if new_kernels > 0 {
+                        let (_, total) = program::code_pool_pages(b)?;
+                        let slots = plan::code_slots_left(total, self.control_cmd_pages);
+                        if new_kernels > slots {
+                            return Err(format!(
+                                "code-budget-full: need {new_kernels} kernel slot(s), {slots} left"
+                            ));
+                        }
+                    }
+                    if let Some(hash) = &trial.orders {
+                        let (oh, op) = order_path
+                            .as_ref()
+                            .ok_or("missing order file path for live candidate")?;
+                        if oh != hash {
+                            return Err("order hash mismatch in live candidate".into());
+                        }
+                        self.pool.load_order_file(op, hash)?;
+                    }
+                    for k in &trial.kernels {
+                        let kp = kernel_paths
+                            .get(&k.file)
+                            .ok_or_else(|| format!("missing object path for {}", k.file))?;
+                        self.pool.check_file(kp, k)?;
+                    }
+                    if self.trials.len() > 1 {
+                        self.trials[1] = trial;
+                    } else {
+                        self.trials.push(trial);
+                    }
+                    Ok(())
+                })();
+                return match result {
+                    Ok(()) => Ok("ok".into()),
+                    Err(e) => Ok(format!("refused\t{}", e.replace(['\n', '\r', '\t'], " "))),
+                };
             }
             _ => return Err(format!("invalid Rapid command or stage state: {cmd}")),
         }

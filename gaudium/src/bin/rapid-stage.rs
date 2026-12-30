@@ -18,7 +18,7 @@ fn main() {
         }
         Some("--help" | "-h") if args.len() == 1 => {
             println!(
-                "Usage: rapid-stage <kernels | check DIR MODEL KERNELS PROMPT | run DIR MODEL KERNELS PROMPT PCI DEADLINE QUEUE_HOOK H6>\nStart sessions with tools/rapid."
+                "Usage: rapid-stage <kernels | check DIR MODEL KERNELS PROMPT | run DIR MODEL KERNELS PROMPT PCI DEADLINE QUEUE_HOOK H6 | live DIR MODEL KERNELS PROMPT PCI SOCK LEDGER QUEUE_HOOK H6>\nStart sessions with tools/rapid."
             );
             return;
         }
