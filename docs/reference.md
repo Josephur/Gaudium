@@ -2458,9 +2458,10 @@ Generate options:
                         GAUDIUM_DIRECT_PROMPT_LOOKUP minimum. Its value 0 disables
                         lookup. Each hit skips neural drafting. The anchor and drafts
                         must fit the admitted verify rows on every stage.
-                        GAUDIUM_NEMO_WAVE_PACK=0|1 (default 0) groups five or more
-                        decoding lanes into stable batches of up to four. Smaller
-                        multi-card sets use stage balancing and measured pacing.
+                        GAUDIUM_NEMO_WAVE_PACK=0|1 (default 1 on multi-card
+                        pipelines, 0 on one card) balances decoding lanes across
+                        all pipeline stages into stable waves of up to four, with
+                        stage balancing and measured pacing for smaller sets.
                         Other values are refused before opening.
                         GAUDIUM_NEMO_PACKED_STEP=0 disables automatic packed trunk steps
                         (2..=4 ready lanes, <=16 rows). GAUDIUM_NEMO_BATCHED_DRAFT=0

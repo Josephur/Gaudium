@@ -267,7 +267,7 @@ fn stream_bytes(rows: u64, dim: u64, topk: u64, stream_row_bytes: u64) -> Result
 // TODO(proof #1217): a stage chains by itself only where the plan of its load did.
 pub(super) fn auto_order_layout(spec: &NemoChonkSpec, arena: &super::stage_loader::StageArenaPlan, tiles: TileOptions) -> bool {
     arena.border_rows <= tiles.auto_chain_rows(arena.world_size)
-        && StageFormats::native_layout(spec, arena.world_size, arena.lanes as u64)
+        && StageFormats::native_order_layout(spec, arena.world_size, arena.lanes as u64)
 }
 
 // TODO(proof #1217): a chained preset must fit the arena planned for this stage before opening it.
@@ -1045,7 +1045,7 @@ pub(crate) fn plan_direct(
     }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let auto_chain = formats.precision() == Some(crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8)
-        && StageFormats::native_layout(spec, cards.len(), opts.state.lanes)
+        && StageFormats::native_order_layout(spec, cards.len(), opts.state.lanes)
         && opts.state.kv_format == crate::engine::nemochonk::spec::KvCacheFormat::Bf16
         && (64..=tiles.auto_chain_rows(cards.len())).contains(&opts.tile_rows)
         && std::env::var_os(super::dag_sched::ENV).is_none()
@@ -1566,34 +1566,40 @@ mod tests {
         use super::super::{dag_sched::Schedule, stage_loader::{FormatSettings, StageArenaPlan}};
         use crate::engine::fp8_graph::WeightPrecision;
         let spec = flash_spec_for_tests();
-        let opts = flash_opts(262_144, 1, 4, 1024, 4, true);
         let cards: Vec<_> = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0").unwrap()
             .into_iter().map(CardBudget::test_hl225).collect();
-        assert!(StageFormats::native_layout(&spec, cards.len(), opts.state.lanes));
+        assert!(StageFormats::native_layout(&spec, 4, 1));
         assert!(!StageFormats::native_layout(&spec, 4, 2));
         assert!(!StageFormats::native_layout(&spec, 2, 1));
-        for precision in [WeightPrecision::Bf16, WeightPrecision::HybridMoeFp8] {
-            let (formats, wire) = StageFormats::for_layout(
-                &spec, precision, FormatSettings::default(), cards.len(), 1, true, false,
-            ).unwrap();
-            let plan = plan_direct(&spec, opts, cards.clone(), None, 0, &formats, TileOptions::default()).unwrap();
-            assert_eq!(formats.precision(), Some(precision));
-            assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), formats);
-            assert_eq!(plan.stages.len(), 4);
-            for stage in &plan.stages {
-                let mut arena = StageArenaPlan::plan_with_formats(
-                    &spec, &plan, stage, opts.state, opts.tile_rows, 2, opts.max_step_rows, &formats,
+        assert!(!StageFormats::native_order_layout(&spec, 4, 0));
+        assert!(!StageFormats::native_order_layout(&spec, 2, 1));
+        for lanes in [1u64, 2, 3, 5, 8] {
+            let opts = flash_opts(262_144 / lanes, lanes, 4, 1024, 0, true);
+            assert!(StageFormats::native_order_layout(&spec, cards.len(), opts.state.lanes), "{lanes}");
+            for precision in [WeightPrecision::Bf16, WeightPrecision::HybridMoeFp8] {
+                let (formats, wire) = StageFormats::for_layout(
+                    &spec, precision, FormatSettings::default(), cards.len(), lanes, true, false,
                 ).unwrap();
-                assert_eq!(arena.formats, formats);
-                let eligible = StageFormats::native_layout(&spec, arena.world_size, arena.lanes as u64);
-                let auto = Schedule::automatic(&spec, &arena, eligible, true);
-                assert_eq!(Schedule::automatic(&spec, &arena, false, true), Schedule::Default);
-                if precision == WeightPrecision::Bf16 {
-                    assert_eq!(auto, Schedule::Default);
-                } else {
-                    assert_eq!(auto, Schedule::ChainPolishBurst);
-                    arena.scratch.bytes = 0;
-                    assert_eq!(Schedule::automatic(&spec, &arena, eligible, true), Schedule::PolishBurst);
+                let plan = plan_direct(&spec, opts, cards.clone(), None, 0, &formats, TileOptions::default()).unwrap();
+                assert_eq!(formats.precision(), Some(precision));
+                assert_eq!(StageFormats::resolve(&spec, wire.vars()).unwrap(), formats);
+                assert_eq!(plan.stages.len(), 4);
+                for stage in &plan.stages {
+                    let mut arena = StageArenaPlan::plan_with_formats(
+                        &spec, &plan, stage, opts.state, opts.tile_rows, 2, opts.max_step_rows, &formats,
+                    ).unwrap();
+                    assert_eq!(arena.formats, formats);
+                    let eligible = StageFormats::native_order_layout(&spec, arena.world_size, arena.lanes as u64);
+                    assert!(eligible, "{lanes}");
+                    let auto = Schedule::automatic(&spec, &arena, eligible, true);
+                    assert_eq!(Schedule::automatic(&spec, &arena, false, true), Schedule::Default);
+                    if precision == WeightPrecision::Bf16 {
+                        assert_eq!(auto, Schedule::Default);
+                    } else {
+                        assert_eq!(auto, Schedule::ChainPolishBurst);
+                        arena.scratch.bytes = 0;
+                        assert_eq!(Schedule::automatic(&spec, &arena, eligible, true), Schedule::PolishBurst);
+                    }
                 }
             }
         }
