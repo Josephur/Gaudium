@@ -179,7 +179,8 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_DIRECT_ENGINE_TRACE  <file> = of the steps GAUDIUM_DIRECT_STEP_PROF marks\n\
          \x20                       on a Direct model, every other one runs unchanged while the\n\
          \x20                       card notes when each vector core starts and stops, and the\n\
-         \x20                       others give the times of their queues. Every process writes\n\
+         \x20                       others give the times of their queues. Programs with eDMA\n\
+         \x20                       and no TPC signal always give queue times. Each process writes\n\
          \x20                       <file>.<process id>, a line of JSON a program. Marked steps\n\
          \x20                       take longer, their tokens are the same, and the load does not\n\
          \x20                       count its memory traffic. The matrix engines give no signals:\n\

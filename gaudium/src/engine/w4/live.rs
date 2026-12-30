@@ -1,3 +1,5 @@
+//! Finds the columns of an MXFP4 expert that hold any weight, and packs only those.
+
 use super::pack::{mxfp4_tiled_code_pos, mxfp4_tiled_scale_pos};
 use super::{extract_mxfp4_nibble, NibbleOrder};
 

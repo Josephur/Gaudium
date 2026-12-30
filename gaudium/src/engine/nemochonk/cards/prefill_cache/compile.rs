@@ -1,3 +1,5 @@
+//! Compiles the planned prompt programs, or builds them from ones the stage already holds.
+
 use super::mask::{commit, Control, Mask};
 use super::layout::{
     push_compute, release_fixed_if_unique, CachedPrefillFixed, CachedPrefillProgram, CachedPrefillStep,

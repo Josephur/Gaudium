@@ -1,3 +1,5 @@
+//! Where the radar and mind reader find the rows of a one-row step.
+//!
 //! The token schedule keeps its single-assignment activations intact
 //! through each drain. Other schedules recycle them before the head.
 use super::*;

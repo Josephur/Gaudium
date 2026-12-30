@@ -1,3 +1,5 @@
+//! Kept prompts of all cards of a pipeline in host memory and on disk.
+//!
 //! A whole pipeline is one evictable snapshot. The row block holds consecutive
 //! stage images and the state block is their directory, published last.
 mod capture;

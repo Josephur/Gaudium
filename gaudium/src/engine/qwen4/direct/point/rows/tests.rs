@@ -1,3 +1,5 @@
+//! Tests of the point operations of several rows.
+
 use super::{contract, embed, Rows, RESIDUAL_ROW};
 use crate::{
     engine::qwen4::{

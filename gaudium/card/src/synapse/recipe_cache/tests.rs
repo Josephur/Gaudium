@@ -1,3 +1,5 @@
+//! Tests of SHA-256, of the kernel digests and of the recipe cache.
+
 use std::collections::BTreeMap;
 use std::fs;
 

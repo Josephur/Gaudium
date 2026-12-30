@@ -1,3 +1,4 @@
+// Where the observatory's records come from: the live server or a file.
 import { frame, kept, ordered, parseTrace, SCHEMA, LIVE_PAGE_MS } from './trace.js';
 import { loadSettings } from '../lib/settings.js';
 

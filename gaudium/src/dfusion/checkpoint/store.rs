@@ -1,3 +1,5 @@
+//! The checkpoint's file: a lock beside it and its atomic replacement.
+
 use super::{binding::Binding, state::State};
 use crate::dfusion::config::{Lock, Options, MAX_FILE};
 #[cfg(unix)]

@@ -1,3 +1,5 @@
+//! The thread that writes kept prompts to disk, and its counters.
+//!
 //! One writer per loaded pipeline. Accepts RAM snapshots or a bounded
 //! stream from the retiring lane. Shutdown closes the sender and joins the worker after it drains.
 use super::*;

@@ -1,3 +1,5 @@
+//! One request on the served load, from its prompt to its last token.
+//!
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
 use super::super::super::{

@@ -1,3 +1,5 @@
+//! Tests of the integer model of the NIC firmware.
+
 use super::*;
 use std::collections::BTreeMap;
 

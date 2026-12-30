@@ -1,3 +1,5 @@
+//! The options of DFusion: its modes and its sources of examples.
+//!
 //! Per-checkpoint options. Mode switches never implicitly grant access to a data source.
 use super::adapter::{Adapter, MAX_RANK};
 use std::{

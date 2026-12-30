@@ -7,8 +7,9 @@ import { fmtInt } from '../lib/stats.js';
 import { Icon } from './icons.js';
 import { SteerCards, WeightCard } from './steer.js';
 
-// The icon of each tab; "Not available" has none, it is the quiet one.
-const TAB_ICON = { radar: 'pulse', mind: 'brain', steer: 'sliders', weights: 'chip' };
+// The icon of each tab
+const TAB_ICON = { radar: 'pulse', mind: 'brain', steer: 'sliders', weights: 'chip', observatory: 'monitor' };
+const NOT_HERE = 'Not available for this model';
 
 function cssVar(el, name) { return getComputedStyle(el).getPropertyValue(name).trim() || '#888'; }
 
@@ -108,9 +109,10 @@ export function MindPanel({ mind, info, live, picked, onProbe }) {
 }
 
 // A feature the server runs for other models that this model was loaded without, and why.
-export function UnavailableCard({ feature, why, lead = 'Not available for this model' }) {
+// `tab`: the feature has a tab of its own, which already shows its name.
+export function UnavailableCard({ feature, why, lead = NOT_HERE, tab }) {
   return html`<section class="insight-card insight-off">
-    <h3>${feature}</h3>
+    <h3 class=${cx(tab && 'tab-name')}>${feature}</h3>
     <div class="insight-note">${lead}: ${why}</div>
   </section>`;
 }
@@ -121,6 +123,7 @@ export function InsightPanel({ tab, onTab, weights, weightKey, weightsBusy, weig
   const tabs = insightTabs({ offered, mindInfo, weights, steerInfo });
   const cur = shownTab(tabs, tab);
   const at = tabs.findIndex((t) => t.id === cur);
+  const shown = tabs[at];
   const body = useRef(null);
   const row = useRef(null);
   useEffect(() => { if (body.current) body.current.scrollTop = 0; }, [cur]);
@@ -138,15 +141,17 @@ export function InsightPanel({ tab, onTab, weights, weightKey, weightsBusy, weig
   return html`<aside class=${cx('insight', live && 'is-live')} aria-label="Model insights">
     ${tabs.length > 1 ? html`<div class="tabs insight-tabs" ref=${row} role="tablist" aria-label="Parts of the model insights" onKeyDown=${onKeyDown}>
       ${tabs.map((t) => html`<button key=${t.id} type="button" role="tab" id=${`insight-tab-${t.id}`} aria-controls="insight-body" aria-selected=${t.id === cur} tabIndex=${t.id === cur ? 0 : -1}
-        class=${cx('tab', t.id === cur && 'on', t.id === 'off' && 'quiet')} onClick=${() => onTab(t.id)}>${TAB_ICON[t.id] ? html`<span class="tab-icon"><${Icon} name=${TAB_ICON[t.id]} />${
-          live && t.id === cur && (cur === 'radar' || cur === 'mind') ? html`<span class="live-dot" aria-hidden="true" title="following the reply"></span>` : null}</span>` : null}${t.title}</button>`)}</div>` : null}
+        class=${cx('tab', t.id === cur && 'on', t.off && 'off')} title=${t.off ? `${NOT_HERE}: ${t.why}` : undefined} aria-describedby=${t.off ? `insight-why-${t.id}` : undefined}
+        onClick=${() => onTab(t.id)}><span class="tab-icon"><${Icon} name=${TAB_ICON[t.id]} />${
+          live && t.id === cur && !t.off && (cur === 'radar' || cur === 'mind') ? html`<span class="live-dot" aria-hidden="true" title="following the reply"></span>` : null}</span>${t.title}</button>`)}</div>` : null}
     <div class="insight-body" id="insight-body" ref=${body} role=${tabs.length > 1 ? 'tabpanel' : undefined} aria-labelledby=${tabs.length > 1 ? `insight-tab-${cur}` : undefined}>
     ${none ? html`<${UnavailableCard} feature="This reply" lead="Some steps gave no readout" why=${none} />` : null}
-    ${cur === 'radar' ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
-    ${cur === 'mind' ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
-    ${cur === 'steer' ? html`<${SteerCards} offered=${offered.steer} info=${steerInfo || offered.steer} st=${steer} live=${live} running=${running} onSet=${onSteer} chatSteer=${chatSteer} onChatSteer=${onChatSteer} busy=${steerBusy} error=${steerError} view=${steerMap} onView=${onSteerMap} themeKey=${themeKey} />` : null}
+    ${cur === 'radar' && !shown.off ? html`<${RadarPanel} radar=${radar} live=${live} passage=${passage} onPick=${onPick} themeKey=${themeKey} />` : null}
+    ${cur === 'mind' && !shown.off ? html`<${MindPanel} mind=${mind} info=${mindInfo || offered.mind} live=${live} picked=${probe} onProbe=${onProbe} />` : null}
+    ${cur === 'steer' && !shown.off ? html`<${SteerCards} offered=${offered.steer} info=${steerInfo || offered.steer} st=${steer} live=${live} running=${running} onSet=${onSteer} chatSteer=${chatSteer} onChatSteer=${onChatSteer} busy=${steerBusy} error=${steerError} view=${steerMap} onView=${onSteerMap} themeKey=${themeKey} />` : null}
     ${weights ? html`<div key="weights" hidden=${cur !== 'weights'}><${WeightCard} key=${weightKey} info=${weights} busy=${weightsBusy} error=${weightsError} onSet=${onWeights} onRefresh=${onRefresh} /></div>` : null}
-    ${cur === 'off' ? offered.unavailable.map((u) => html`<${UnavailableCard} key=${u.feature} feature=${u.feature} why=${u.why} />`) : null}
+    ${shown && shown.why ? html`<${UnavailableCard} feature=${shown.title} why=${shown.why} tab />` : null}
     </div>
+    ${tabs.length > 1 ? tabs.filter((t) => t.off).map((t) => html`<span key=${`why-${t.id}`} id=${`insight-why-${t.id}`} hidden>${NOT_HERE}: ${t.why}</span>`) : null}
   </aside>`;
 }
