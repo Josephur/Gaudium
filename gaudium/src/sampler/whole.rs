@@ -26,6 +26,22 @@ fn block(row: &[u16], tv: &[f32; NTH], phase_b: bool, m: f32, inv_t: f32) -> [f3
     acc.map(|a| tree(&a))
 }
 
+#[test]
+fn paired_thresholds_keep_each_lanes_sum_in_order() {
+    let row: Vec<_> = (0..BLK + 127)
+        .map(|i| f32_to_bf16_rne(((i * 37) % 101) as f32 * 0.125 - 8.0))
+        .collect();
+    let near = Near {
+        ids: (0..row.len() as u32).collect(),
+        logits: row.iter().copied().map(bf16_to_f32).collect(),
+    };
+    let tv = std::array::from_fn(|j| j as f32 * 0.75 - 8.0);
+    let got = totals(row.len(), &near, 4.5, 1.25, &tv, true);
+    let first = block(&row[..BLK], &tv, true, 4.5, 1.25);
+    let tail = block(&row[BLK..], &tv, true, 4.5, 1.25);
+    assert_eq!(got.map(f32::to_bits), std::array::from_fn(|j| (first[j] + tail[j]).to_bits()));
+}
+
 /// The search state and the threshold key of a row.
 fn support(row: &[u16], dev: &DevSampleParams, role: i32, searched: bool) -> (SearchState, i32, bool) {
     let on = |f| dev.i[3] & f != 0;
