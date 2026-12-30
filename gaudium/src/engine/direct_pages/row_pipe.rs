@@ -417,7 +417,54 @@ pub(crate) struct RowPageKernels<'k> {
     fp8: bool,
 }
 
+/// What binds the launches of these kernels: a session's binder, or the SDK's own check on a host.
+pub(crate) trait RowBinder {
+    fn bind(&self, table: &TableKernels<'_>, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], sp: IndexSpace) -> Result<Launch, Error>;
+}
+
+impl RowBinder for DagBinder<'_> {
+    fn bind(&self, table: &TableKernels<'_>, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], sp: IndexSpace) -> Result<Launch, Error> {
+        table.launch(self, kernel, views, scalars, sp)
+    }
+}
+
+/// A host's stand-in for a session that owns `buffers`: launches pass the contracts of their kernels, whose text is not needed.
+#[cfg(test)]
+pub(crate) struct HostBinder {
+    code: Vec<g2cf_exec::tpc::Authenticated<'static>>,
+    window: Span,
+    owned: Vec<Span>,
+}
+
+#[cfg(test)]
+impl HostBinder {
+    pub(crate) fn new(buffers: &[Span]) -> Result<Self, Error> {
+        use g2cf_exec::{arena::Arena, tpc::KERNEL_BYTES};
+        let window = Arena::hbm(0x1001_6010_0000_0000, KERNEL_BYTES)?.backing();
+        Ok(Self { code: crate::engine::direct_abi::host_table(&DEFS, None)?, window, owned: [buffers, &[window]].concat() })
+    }
+
+    /// What a load would make of `nodes`: every edge its data needs, or the SDK's refusal.
+    pub(crate) fn edges(&self, nodes: Vec<Node>, reuse: &[Span]) -> Result<Vec<Node>, Error> {
+        Ok(g2cf_exec::packets::dag::Dag::with_tiled_reuse(nodes, &self.owned, reuse)?)
+    }
+}
+
+#[cfg(test)]
+impl RowBinder for HostBinder {
+    fn bind(&self, _: &TableKernels<'_>, kernel: usize, views: &[(Span, &[u32])], scalars: &[u32], sp: IndexSpace) -> Result<Launch, Error> {
+        let args = views.iter().map(|&(s, d)| Tensor::dense(s, d)).collect::<Result<Vec<_>, _>>()?;
+        Ok(self.code[kernel].launch(&self.owned, self.window, &args, scalars, sp, g2cf_exec::tpc::Cache::Prefetch)?)
+    }
+}
+
 impl RowPageKernels<'_> {
+    /// Kernels without a card, for [`HostBinder`].
+    #[cfg(test)]
+    pub(crate) fn on_host(fp8: bool) -> Self {
+        Self { table: TableKernels::on_host(&DEFS), fp8 }
+    }
+
     pub(crate) fn handles(&self) -> Vec<StagedKernel> {
         self.table.handles()
     }
@@ -435,13 +482,13 @@ impl RowPageKernels<'_> {
 
     pub(crate) fn launch(
         &self,
-        b: &DagBinder<'_>,
+        b: &impl RowBinder,
         kernel: RowKernel,
         views: &[(Span, &[u32])],
         scalars: &[u32],
         sp: IndexSpace,
     ) -> Result<Launch, Error> {
-        self.table.launch(b, kernel as usize, views, scalars, sp)
+        b.bind(&self.table, kernel as usize, views, scalars, sp)
     }
 }
 
@@ -456,7 +503,7 @@ fn fp8(s: Span, stride: u32) -> Fp8Matrix {
 /// Device-side group cursor table launch (`attn_cursors_gaudi2.o`): fills `groups` 128-byte lines
 /// with `cur - g * group_keys`.
 pub(crate) fn cursors(
-    b: &DagBinder<'_>,
+    b: &impl RowBinder,
     k: &RowPageKernels<'_>,
     cursor: Span,
     lines: Span,
@@ -474,7 +521,7 @@ pub(crate) fn cursors(
 
 /// Direct paired-V combine + normalize (`attn128_combine_vp_gaudi2.o`), e.g. for SWA (`nch = 1`).
 pub(crate) fn combine_vp(
-    b: &DagBinder<'_>,
+    b: &impl RowBinder,
     k: &RowPageKernels<'_>,
     rows: u32,
     groups: u32,
@@ -501,7 +548,7 @@ pub(crate) fn combine_vp(
 /// `attn128_combine_vp_oct_gaudi2.o` for FP8 weights).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn combine_vp_acc(
-    b: &DagBinder<'_>,
+    b: &impl RowBinder,
     k: &RowPageKernels<'_>,
     rows: u32,
     groups: u32,
@@ -529,7 +576,7 @@ pub(crate) fn combine_vp_acc(
 
 /// Final `ao_acc / s_acc` normalisation (`attn128_combinex_gaudi2.o`, `nch = 1`).
 pub(crate) fn combine_finish(
-    b: &DagBinder<'_>,
+    b: &impl RowBinder,
     k: &RowPageKernels<'_>,
     rows: u32,
     groups: u32,
@@ -807,7 +854,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
     /// when `partial` / `stats` buffers are reused across chunks inside one multi-chunk DAG.
     pub(crate) fn unit(
         &mut self,
-        b: &DagBinder<'_>,
+        b: &impl RowBinder,
         nodes: &mut Vec<Node>,
         u: &RowUnit,
         extra_sm_after: Option<usize>,
@@ -839,7 +886,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
     /// `started` is called once, behind the first launch, which has released the last `P V` of what came before.
     pub(crate) fn run(
         &mut self,
-        b: &DagBinder<'_>,
+        b: &impl RowBinder,
         nodes: &mut Vec<Node>,
         r: &RowRun<'_>,
         mut started: impl FnMut(&mut Vec<Node>) -> Result<(), Error>,
@@ -871,7 +918,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
     }
 
     /// The operations of units that share one softmax launch: a `Q K^T` each, the launch, and a `P V` for each page.
-    fn launch(&mut self, b: &DagBinder<'_>, nodes: &mut Vec<Node>, u: &RowRun<'_>) -> Result<usize, Error> {
+    fn launch(&mut self, b: &impl RowBinder, nodes: &mut Vec<Node>, u: &RowRun<'_>) -> Result<usize, Error> {
         let slot = self.next;
         self.next = (slot + 1) % N;
         let (heads, pages) = (u.queries.len() as u32, u.values.len() as u32);
@@ -1033,6 +1080,38 @@ mod tests {
         assert_eq!(launches(4, 3, 2, 3), [(0, 2, 1), (2, 2, 1), (4, 2, 1)]);
         assert_eq!(launches(8, 0, 2, 4).len(), 8);
         assert_eq!(launches(2, 4, 2, 4), [(0, 2, 1), (2, 2, 1), (4, 2, 1), (6, 2, 1)]);
+    }
+
+    /// The programs of several lanes: a page of each lane after the other, in slots of one page. With a place for the scores of every
+    /// launch the SDK takes them, and one launch more is refused by name before that.
+    #[test]
+    fn joined_launches_of_many_lanes_never_share_a_place() {
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 8 << 30).unwrap();
+        let mut take = |bytes: u64| ar.persistent(bytes, 128).unwrap();
+        let (rows, keys, lanes) = (16u32, 4096u32, 16usize);
+        let page = 2 * matrix_bytes(rows, keys, 2);
+        for fp8 in [false, true] {
+            let slots: Vec<Span> = (0..4 + lanes).map(|_| take(page)).collect();
+            let (q, k, v, line) = (take(2 * matrix_bytes(rows, 128, 2)), take(2 * matrix_bytes(keys, 128, 2)), take(matrix_bytes(keys, 256, 2)), take(128));
+            let half = |s: Span| [s.subspan(0, s.bytes() / 2).unwrap(), s.subspan(s.bytes() / 2, s.bytes() / 2).unwrap()];
+            let sums: Vec<[Span; 2]> = (0..=lanes).map(|_| [take(2 * matrix_bytes(rows, 256, 4)), take(2 * matrix_bytes(rows, 128, 4))]).collect();
+            let owned = [&slots[..], &[q, k, v, line], &sums.concat()].concat();
+            let (b, rk) = (HostBinder::new(&owned).unwrap(), RowPageKernels::on_host(fp8));
+            let build = |runs: usize| -> Result<Vec<Node>, Error> {
+                let mut nodes = Vec::new();
+                let mut pipe = RowPipeline::<2>::new(&rk, rows, 128, [slots[0], slots[1]], [slots[2], slots[3]])?.with_places(&slots[4..])?;
+                for [partial, stats] in &sums[..runs] {
+                    pipe.run(&b, &mut nodes, &RowRun {
+                        queries: &half(q), keys: &half(k), values: &[v], key_rows: keys, partial: *partial, stats: *stats,
+                        mask: RowMask::Causal { cursor: line.subspan(0, 4)?, block_t: 1, coff: 0, pbase: 0 }, block: None,
+                    }, |_| Ok(()))?;
+                }
+                pipe.finish(&mut nodes);
+                Ok(nodes)
+            };
+            b.edges(build(lanes).unwrap(), &slots[..4]).unwrap_or_else(|e| panic!("FP8 values {fp8}: {e}"));
+            assert!(build(lanes + 1).err().unwrap().to_string().contains("launches 2 units and then 1"));
+        }
     }
 
     #[test]

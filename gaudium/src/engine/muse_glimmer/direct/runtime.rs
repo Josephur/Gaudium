@@ -2009,14 +2009,14 @@ fn append_decode_pre_nodes(
 #[allow(clippy::too_many_arguments)]
 fn append_decode_swa_nodes(
     nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
+    b: &impl row_pipe::RowBinder,
     rk: &RowPageKernels<'_>,
     views: &StepViews<'_>,
     layer: usize,
     idx_in_group: usize,
 ) -> Result<()> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores[idx_in_group..=idx_in_group])?;
     for (v, layout) in &views.lanes {
         let (ls, pg) = (&layout.layers[layer], &layout.pages);
         pipe.run(b, nodes, &RowRun {
@@ -2207,7 +2207,7 @@ fn append_decode_post_nodes(
 /// from `layout.layers[layer]` (`src = Some((layer, chunk))`) or from the eDMA staging buffer
 /// (`src = None`), and folding online into `(decode_ao_acc, decode_stats_acc)`.
 fn decode_chunk_nodes(
-    b: &DagBinder<'_>,
+    b: &impl row_pipe::RowBinder,
     rk: &RowPageKernels<'_>,
     views: &StepViews<'_>,
     src: Option<(usize, usize)>,
@@ -2215,7 +2215,7 @@ fn decode_chunk_nodes(
     first: bool,
 ) -> Result<Vec<Node>> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores[PF_SWA_FUSED..])?;
     let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
     for (v, layout) in &views.lanes {
         let pg = &layout.pages;
@@ -2366,6 +2366,72 @@ fn adjoined(whole: Span, parts: &[Span]) -> Result<Span> {
     Ok(whole.subspan(first.address() - whole.address(), bytes)?)
 }
 
+/// What the program of four chunks writes more than once.
+fn decode_quad_reuse(v: &DecodeView, pg: &PagesScratch) -> Result<Vec<Span>> {
+    Ok([&pg.decode_scores[..], &pg.decode_probs, &[pg.decode_ao_acc_view(v.q_rows)?, pg.decode_stats_acc_view(v.q_rows)?]].concat())
+}
+
+/// The operations of [`prepare_decode_quad_dag`].
+fn decode_quad_nodes(
+    b: &impl row_pipe::RowBinder,
+    rk: &RowPageKernels<'_>,
+    v: &DecodeView,
+    layout: &ModelLayout,
+    layer: usize,
+    c0: usize,
+) -> Result<Vec<Node>> {
+    let (pg, ls) = (&layout.pages, &layout.layers[layer]);
+    let (ao_acc, st_acc) = (pg.decode_ao_acc_view(v.q_rows)?, pg.decode_stats_acc_view(v.q_rows)?);
+    let queries = v.head_queries()?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
+    let mut nodes = Vec::with_capacity(DECODE_QUAD_CHUNKS * (PF_PAGES * N_KV_HEADS as usize * 3 + 1));
+    let mut prev_combine: Option<usize> = None;
+    let emit_combine = |nodes: &mut Vec<Node>, prev: &mut Option<usize>, slot_i: usize| -> Result<()> {
+        let comb_id = nodes.len();
+        let first = c0 == 0 && slot_i == 0;
+        nodes.push(Node {
+            op: row_pipe::combine_vp_acc(
+                b,
+                rk,
+                v.q_rows,
+                N_KV_HEADS,
+                PF_PAGES as u32,
+                first,
+                pg.decode_part_view(slot_i, v.q_rows, PF_PAGES)?,
+                pg.decode_stats_view(slot_i, v.q_rows, PF_PAGES)?,
+                ao_acc,
+                st_acc,
+            )?,
+            after: (*prev).into_iter().collect(),
+        });
+        *prev = Some(comb_id);
+        Ok(())
+    };
+    for i in 0..DECODE_QUAD_CHUNKS {
+        let chunk = c0 + i;
+        let keys = (0..PF_PAGES).flat_map(|p| [(p, 0), (p, 1)]).map(|(p, h)| ls.k_page(chunk, h, p)).collect::<Result<Vec<_>>>()?;
+        let values = (0..PF_PAGES).map(|p| ls.v_page(chunk, p)).collect::<Result<Vec<_>>>()?;
+        pipe.run(b, &mut nodes, &RowRun {
+            queries: &queries,
+            keys: &keys,
+            values: &values,
+            key_rows: PF_PAGE,
+            partial: pg.decode_part_view(i, v.q_rows, PF_PAGES)?,
+            stats: pg.decode_stats_view(i, v.q_rows, PF_PAGES)?,
+            mask: RowMask::Causal { cursor: pg.group_cursor(chunk)?, block_t: v.t, coff: 0, pbase: 0 },
+            block: v.table,
+        }, |nodes| {
+            // Chunk `i`'s first launch releases chunk `i - 1`'s last products without an MME
+            // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
+            if i > 0 { emit_combine(nodes, &mut prev_combine, i - 1)?; }
+            Ok(())
+        })?;
+    }
+    pipe.finish(&mut nodes);
+    emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;
+    Ok(nodes)
+}
+
 /// One direct in-place 4-chunk decode DAG for full layer `layer`, chunks `c0..c0 + DECODE_QUAD_CHUNKS`:
 /// zero K/V staging, alternates two SRAM `(ao_part, stats)` chunk buffers so chunk `i`'s
 /// `combine_vp_acc` runs completely in parallel with chunk `i + 1`'s `Q K^T`, `softmax`, and `P V`.
@@ -2380,67 +2446,10 @@ fn prepare_decode_quad_dag(
     layer: usize,
     c0: usize,
 ) -> Result<PreparedDag> {
-    let pg = &layout.pages;
-    let ls = &layout.layers[layer];
-    let ao_acc = pg.decode_ao_acc_view(v.q_rows)?;
-    let st_acc = pg.decode_stats_acc_view(v.q_rows)?;
-    let reuse = vec![
-        pg.decode_scores[0],
-        pg.decode_scores[1],
-        pg.decode_probs[0],
-        pg.decode_probs[1],
-        ao_acc,
-        st_acc,
-    ];
-    let queries = v.head_queries()?;
+    let reuse = decode_quad_reuse(v, &layout.pages)?;
     let what = format!("decode_quad(t={},l={},c0={})", v.t, layer, c0);
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
-        let mut nodes = Vec::with_capacity(DECODE_QUAD_CHUNKS * (PF_PAGES * N_KV_HEADS as usize * 3 + 1));
-        let mut prev_combine: Option<usize> = None;
-        let emit_combine = |nodes: &mut Vec<Node>, prev: &mut Option<usize>, slot_i: usize| -> Result<()> {
-            let comb_id = nodes.len();
-            let first = c0 == 0 && slot_i == 0;
-            nodes.push(Node {
-                op: row_pipe::combine_vp_acc(
-                    b,
-                    rk,
-                    v.q_rows,
-                    N_KV_HEADS,
-                    PF_PAGES as u32,
-                    first,
-                    pg.decode_part_view(slot_i, v.q_rows, PF_PAGES)?,
-                    pg.decode_stats_view(slot_i, v.q_rows, PF_PAGES)?,
-                    ao_acc,
-                    st_acc,
-                )?,
-                after: (*prev).into_iter().collect(),
-            });
-            *prev = Some(comb_id);
-            Ok(())
-        };
-        for i in 0..DECODE_QUAD_CHUNKS {
-            let chunk = c0 + i;
-            let keys = (0..PF_PAGES).flat_map(|p| [(p, 0), (p, 1)]).map(|(p, h)| ls.k_page(chunk, h, p)).collect::<Result<Vec<_>>>()?;
-            let values = (0..PF_PAGES).map(|p| ls.v_page(chunk, p)).collect::<Result<Vec<_>>>()?;
-            pipe.run(b, &mut nodes, &RowRun {
-                queries: &queries,
-                keys: &keys,
-                values: &values,
-                key_rows: PF_PAGE,
-                partial: pg.decode_part_view(i, v.q_rows, PF_PAGES)?,
-                stats: pg.decode_stats_view(i, v.q_rows, PF_PAGES)?,
-                mask: RowMask::Causal { cursor: pg.group_cursor(chunk)?, block_t: v.t, coff: 0, pbase: 0 },
-                block: v.table,
-            }, |nodes| {
-                // Chunk `i`'s first launch releases chunk `i - 1`'s last products without an MME
-                // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
-                if i > 0 { emit_combine(nodes, &mut prev_combine, i - 1)?; }
-                Ok(())
-            })?;
-        }
-        pipe.finish(&mut nodes);
-        emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;
+        let nodes = decode_quad_nodes(b, rk, v, layout, layer, c0)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
     }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
@@ -5652,6 +5661,64 @@ mod exact_tests {
                 assert_eq!(all.iter().map(|s| s.bytes()).sum::<u64>(), PfSlots::total(keys, n == PF_SLOTS8));
                 assert!(all.iter().enumerate().all(|(i, s)| all[..i].iter().all(|o| !o.overlaps(*s))));
             }
+        }
+    }
+
+    /// The attention of a writing step passes the SDK's check of every program shape: the three window layers of a group, a chunk
+    /// beside a window layer, a chunk of one to four pages, and four chunks. One launch then does what a page and head each did,
+    /// in a step of one row; a drafted block keeps a launch for each.
+    #[test]
+    fn the_attention_of_a_writing_step_passes_the_check_of_a_load() {
+        use crate::engine::{direct_pages::row_pipe::HostBinder, muse_glimmer::direct::layout::{Formats, WeightMode}};
+        let launches = |nodes: &[Node]| nodes.iter().filter(|n| matches!(&n.op, Operation::Tpc(_))).count();
+        // A window layer reads what the layers before it made, so in a load all of it waits for their products.
+        let append = |nodes: &mut Vec<Node>, b: &HostBinder, rk: &RowPageKernels<'_>, views: &StepViews<'_>, idx: usize| {
+            let start = nodes.len();
+            append_decode_swa_nodes(nodes, b, rk, views, idx, idx).unwrap();
+            let before: Vec<usize> = (0..start).filter(|&i| matches!(&nodes[i].op, Operation::Fp32(_))).collect();
+            for n in nodes[start..].iter_mut().filter(|n| matches!(&n.op, Operation::Gemm(_))) {
+                n.after.extend(before.iter().filter(|p| !n.after.contains(p)).copied().collect::<Vec<_>>());
+            }
+        };
+        let check = |b: &HostBinder, nodes: Vec<Node>, reuse: &[Span], what: &str| {
+            direct_trace::edges_by(|n| b.edges(n, reuse).map_err(|e| e.to_string()), nodes, &[], what)
+        };
+        for (weights, values8) in [(WeightMode::Bf16, false), (WeightMode::Fp8, false), (WeightMode::Fp8, true), (WeightMode::Lbf16, false)] {
+            let layout = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 512 << 30, Drafter::resolve(true, false), Formats { weights, values8 }, None, 131_072).unwrap();
+            let rk = RowPageKernels::on_host(values8);
+            let b = HostBinder::new(&[g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes).unwrap().backing()]).unwrap();
+            for block in [false, true] {
+                let what = format!("{weights:?} weights, FP8 values {values8}, block {block}");
+                let views = StepViews::one(block, Slots::default(), &layout);
+                let reuse = views.reuse();
+                let each = if block { N_KV_HEADS as usize } else { 1 };
+                let mut group = Vec::new();
+                for idx in 0..PF_SWA_FUSED {
+                    append(&mut group, &b, &rk, &views, idx);
+                }
+                assert_eq!(launches(&group), PF_SWA_FUSED * each, "{what}");
+                check(&b, group, &reuse, "window layers").unwrap_or_else(|e| panic!("{what}: {e}"));
+                for pages in 1..=PF_PAGES {
+                    let chunk = decode_chunk_nodes(&b, &rk, &views, Some((PF_SWA_FUSED, 0)), pages, true).unwrap();
+                    assert_eq!(launches(&chunk), 1 + if block { 2 * pages } else { 1 }, "{what}, {pages} pages");
+                    let own = [&reuse[..], &[views.all.1.pages.decode_ao_acc, views.all.1.pages.decode_stats_acc]].concat();
+                    check(&b, chunk, &own, "chunk").unwrap_or_else(|e| panic!("{what}, {pages} pages: {e}"));
+                }
+                let (v, pg) = (&views.all.0, &layout.pages);
+                let quad = decode_quad_nodes(&b, &rk, v, &layout, PF_SWA_FUSED, 0).unwrap();
+                assert_eq!(launches(&quad), DECODE_QUAD_CHUNKS * (1 + if block { 2 * PF_PAGES } else { 1 }), "{what}");
+                check(&b, quad, &decode_quad_reuse(v, pg).unwrap(), "four chunks").unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            // The place of an earlier launch cannot be written again: this is what a load refused.
+            let mut same = layout.clone();
+            same.pages.row_scores = [same.pages.row_scores[0]; DECODE_QUAD_CHUNKS];
+            let views = StepViews::one(false, Slots::default(), &same);
+            let mut group = Vec::new();
+            for idx in 0..2 {
+                append(&mut group, &b, &rk, &views, idx);
+            }
+            let again = [&views.reuse()[..], &same.pages.row_scores[..1]].concat();
+            assert!(b.edges(group, &again).is_err(), "{weights:?}");
         }
     }
 

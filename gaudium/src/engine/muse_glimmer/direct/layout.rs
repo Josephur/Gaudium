@@ -448,7 +448,8 @@ pub(super) struct PagesScratch {
     /// Decode ping-pong BF16 scores `[256 x 4096]` each (SRAM `[0..4 MiB)`).
     pub(super) decode_scores: [Span; PF_SLOTS],
     /// The scores of the joined launches of a one-row step, one place for each launch of a program: no slot can be written again
-    /// head by head once a launch has read it as a whole.
+    /// head by head once a launch has read it as a whole. A window layer takes the place of its number in the program, a chunk
+    /// beside window layers the last one, and a program of four chunks all of them.
     pub(super) row_scores: [Span; DECODE_QUAD_SLOTS],
     /// Decode ping-pong BF16 probabilities `[256 x 4096]` each (SRAM `[4..8 MiB)`).
     pub(super) decode_probs: [Span; PF_SLOTS],

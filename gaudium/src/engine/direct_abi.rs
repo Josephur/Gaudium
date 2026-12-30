@@ -719,6 +719,12 @@ pub(crate) struct TableKernels<'k> {
 }
 
 impl TableKernels<'_> {
+    /// The kernels of `defs` on no card.
+    #[cfg(test)]
+    pub(crate) fn on_host(defs: &'static [TableKernel]) -> Self {
+        Self { defs, code: vec![], handles: vec![] }
+    }
+
     /// Where the kernels are on the card, for [`TableTexts::staged`].
     pub(crate) fn handles(&self) -> Vec<StagedKernel> {
         self.handles.clone()
