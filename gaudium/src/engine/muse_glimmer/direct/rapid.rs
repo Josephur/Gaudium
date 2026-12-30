@@ -49,7 +49,7 @@ fn planned(formats: Formats, context: u32) -> Result<(u64, u64, u64), String> {
     Ok((total, report.part_bytes("target-weights"), report.part_bytes(PREFIX_PART)))
 }
 
-// TODO(rusty-bends-overhaul): all weights fit inside the arena and arena, marked position and owner fit the grant.
+// TODO(proof #1217): all weights fit inside the arena and arena, marked position and owner fit the grant.
 fn budget(total: u64, weights: u64, mark: u64, usable: u64) -> Result<Budget, String> {
     let overhead = STOCK_RESERVE.checked_add(mark);
     let arena = overhead
@@ -111,7 +111,7 @@ pub(crate) fn run(c: &Config) -> Result<(), String> {
 
 /// Whether a candidate that changes the decode step (`rows == 1`) or the prompt programs changes the
 /// programs `what` in a replay: one request then runs its kind at every context length.
-// TODO(rusty-bends-overhaul): in a replay every program a candidate's rows name is scored, and no other.
+// TODO(proof #1217): in a replay every program a candidate's rows name is scored, and no other.
 fn replayed(what: &str, rows: usize) -> bool {
     let of = |names: &[&str]| names.iter().any(|n| what.starts_with(n));
     if rows == 1 {
@@ -220,7 +220,7 @@ pub(super) fn screen(
     Ok(adapter.model)
 }
 
-// TODO(rusty-bends-overhaul): only one valid decode row may follow the populated prefix, and prefill starts at zero.
+// TODO(proof #1217): only one valid decode row may follow the populated prefix, and prefill starts at zero.
 fn validate(
     ids: &[i32],
     pos: usize,
@@ -245,7 +245,7 @@ fn validate(
 /// A prompt tile starts on a multiple of its rows, as every tile of a serving prompt does: read from
 /// row 0 or from a kept position, two tiles apart. No program reads a tile that lies across two pages
 /// of values.
-// TODO(rusty-bends-overhaul): a replay starts prompt tiles only at rows serving starts them at.
+// TODO(proof #1217): a replay starts prompt tiles only at rows serving starts them at.
 fn tile_start(pos: usize) -> Result<(), String> {
     match pos.is_multiple_of(PREFILL_ROWS as usize) {
         true => Ok(()),

@@ -188,7 +188,7 @@ pub struct Inkling2Spec {
 impl Inkling2Spec {
     /// Layer applications of one token.
     pub fn apps(&self, n_layers: u64) -> u64 {
-        crate::verified::ik_apps(n_layers, self.loop_start, self.loop_end, self.passes)
+        crate::decisions::ik_apps(n_layers, self.loop_start, self.loop_end, self.passes)
     }
 }
 
@@ -383,11 +383,11 @@ pub struct ModelSpec {
     /// [kv8] Element type of the trunk's K/V caches, chosen at load (`--kv-cache`; not a
     /// checkpoint property): FP8 caches go with the `-DKV8` attention kernels and a scale table
     /// (`core/kv_cache.rs`, `engine/kv8.rs`).
-    pub kv_dtype: crate::verified::KvDtype,
+    pub kv_dtype: crate::decisions::KvDtype,
     /// The load keeps BF16 values (`--kv-cache bf16`) where Direct Qwen3 may keep FP8 ones with FP8 weights.
     pub bf16_values: bool,
     /// Element type of sparse-attention indexer keys (`--indexer-cache`; `None`: model has no selectable indexer cache).
-    pub indexer_kv_dtype: Option<crate::verified::KvDtype>,
+    pub indexer_kv_dtype: Option<crate::decisions::KvDtype>,
     /// The load keeps FP8 values beside BF16 keys (`--kv-cache bf16-fp8`) on Direct Qwen4 and Muse Glimmer.
     /// FP8 keys are named by `kv_dtype`.
     pub fp8_values: bool,
@@ -409,14 +409,14 @@ pub struct ModelSpec {
 /// the host, and its prefill reads the experts in no slot from a staging tensor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MoeSlots {
-    pub plan: crate::verified::MsPlan,
+    pub plan: crate::decisions::MsPlan,
     pub gate_ids: u64,
     /// Rows of the widest pass the plan holds slots for: a wider gated pass is refused when its
     /// graph is built (its experts might not fit the slots at once).
     pub rows: u64,
     /// The packed layers of a load that keeps some layers' experts as FP8 codes on the card
     /// (`engine/moe_pack.rs`). With spilled layers every layer is packed: their slots hold codes.
-    pub pack: crate::verified::MpPlan,
+    pub pack: crate::decisions::MpPlan,
     /// BF16 slots of each packed layer that keep experts expanded between passes (`0`: none), and
     /// the rows of the widest pass they hold.
     pub hot: u64,
@@ -426,10 +426,10 @@ pub struct MoeSlots {
 impl Default for MoeSlots {
     fn default() -> Self {
         Self {
-            plan: crate::verified::MsPlan::MsAll,
+            plan: crate::decisions::MsPlan::MsAll,
             gate_ids: 0,
             rows: 0,
-            pack: crate::verified::MpPlan::MpPlain,
+            pack: crate::decisions::MpPlan::MpPlain,
             hot: 0,
             hot_rows: 0,
         }
@@ -440,14 +440,14 @@ impl MoeSlots {
     /// Slots of trunk layer `l` of a model of `n_layers` layers and `n_experts` experts
     /// (`ms_layer_slots`).
     pub fn layer_slots(&self, l: u64, n_layers: u64, n_experts: u64) -> u64 {
-        crate::verified::ms_layer_slots(self.plan, l, n_layers, n_experts)
+        crate::decisions::ms_layer_slots(self.plan, l, n_layers, n_experts)
     }
 
     /// The slots of a spilled layer and the staged experts of its prefill (`None`: nothing
     /// spills).
     pub fn spill(&self, n_experts: u64) -> Option<(u64, u64)> {
-        let x = crate::verified::ms_stage_count(self.plan, n_experts);
-        (x > 0).then(|| (crate::verified::ms_spill_slots(self.plan, n_experts), x))
+        let x = crate::decisions::ms_stage_count(self.plan, n_experts);
+        (x > 0).then(|| (crate::decisions::ms_spill_slots(self.plan, n_experts), x))
     }
 }
 

@@ -150,7 +150,7 @@ pub(super) struct HeadScale {
 }
 
 impl HeadScale {
-    // TODO(rusty-bends-overhaul): the exact power-of-two casts cancel once, before the nonlinear cap.
+    // TODO(proof #1217): the exact power-of-two casts cancel once, before the nonlinear cap.
     fn new(gain: &[f32], kb: i32) -> Result<Self> {
         let ka = crate::engine::lm_head::cast_scale(gain, false)?.k;
         let cast = 2f32.powi(ka);
@@ -170,7 +170,7 @@ pub(super) struct Readout {
 }
 
 impl Readout {
-    // TODO(rusty-bends-overhaul): before card open, validate the source even on a checkpoint cache hit.
+    // TODO(proof #1217): before card open, validate the source even on a checkpoint cache hit.
     pub(super) fn prepare(dir: &Path, spec: &ModelSpec, draft: Drafter, files: Option<&Fp8Files>) -> Result<Option<Self>> {
         if !spec.lm_head.is_fp8() && !draft.fp8() {
             return Ok(None);
@@ -194,7 +194,7 @@ impl Readout {
 
 /// What every layout stores beside its layers: the vocabulary matrices, the final norm and the
 /// RoPE tables, whose rows the threads compute.
-// TODO(rusty-bends-overhaul): a RoPE table holds one row per position its span has room for.
+// TODO(proof #1217): a RoPE table holds one row per position its span has room for.
 pub(super) fn upload_shared<'env>(
     pool: &Pool<'_, 'env>,
     store: &'env SafetensorsStore,
@@ -205,7 +205,7 @@ pub(super) fn upload_shared<'env>(
 ) -> Result<Option<i32>> {
     let (h, v) = (u64::from(HIDDEN), VOCAB as u64);
     upload_padded_vocab(pool, "embed_tokens", embed_tokens, require_bf16(store, &format!("{prefix}embed_tokens.weight"), &[v, h])?)?;
-    // TODO(rusty-bends-overhaul): each distinct head is written once, including its zero padding.
+    // TODO(proof #1217): each distinct head is written once, including its zero padding.
     let draft = draft.filter(|d| d.present);
     let target8 = readout.as_ref().is_some_and(|r| r.scale.is_some());
     let bf16 = if target8 { draft.filter(|d| !d.fp8).map(|d| d.lm_head) } else { Some(lm_head) };
@@ -257,7 +257,7 @@ fn matrix<'a>(store: &'a SafetensorsStore, key: &str, shape: [u64; 2]) -> Result
 }
 
 /// Refuses a checkpoint with matrices this engine does not read, before the card is asked for.
-// TODO(rusty-bends-overhaul): every matrix that `upload_layer` reads is one of these.
+// TODO(proof #1217): every matrix that `upload_layer` reads is one of these.
 pub(super) fn check_matrices(model_dir: &Path, prefix: &str) -> std::result::Result<(), String> {
     let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))?;
     let layers = (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("{prefix}layers.{l}.{name}.weight"), [n.into(), k.into()])));
@@ -277,7 +277,7 @@ const FP8_HEAD: &str = "draft_lm_head";
 /// copied from the checkpoint or the cache as it is lies in mapped files. `files` covers both readers.
 /// `coded`: the checkpoint's matrices are FP8, so every one that is not in the cache is decoded;
 /// `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
-// TODO(rusty-bends-overhaul): every copy of a weight matrix that a load makes in memory is part of a step.
+// TODO(proof #1217): every copy of a weight matrix that a load makes in memory is part of a step.
 pub(super) fn host_steps(files: Option<&Fp8Files>, coded: bool, drafter: Drafter, formats: Formats, threads: usize) -> Vec<crate::hostmem::Stage> {
     let step = |what, scratch| crate::hostmem::Stage { what, keeps: 0, scratch };
     // (every checkpoint has its readout in BF16)
@@ -299,7 +299,7 @@ pub(super) fn load_fp8_files(
     cfg: &crate::engine::EngineConfig,
     spec: &ModelSpec,
 ) -> std::result::Result<Option<Fp8Files>, String> {
-    // TODO(rusty-bends-overhaul): only the trunk needs an activation table. Either FP8 reader can use the cache.
+    // TODO(proof #1217): only the trunk needs an activation table. Either FP8 reader can use the cache.
     if !spec.fp8_weights && (spec.lm_head.is_fp8() || super::engine::drafter_fp8(cfg)) {
         return Ok(Some(Fp8Files::matrix_cache(cfg)));
     }
@@ -310,7 +310,7 @@ pub(super) fn load_fp8_files(
 /// (`[N_KV_HEADS * 128, K]`) go into `[even 0..63, odd 64..127]` lane order, so
 /// the sums of `PV256` feed `v_convert_f32_to_bf16_all_b` of the kernels that gate them directly, with
 /// zero extra deinterleave kernel.
-// TODO(rusty-bends-overhaul): prove v_lane_row is a bijection on rows within each
+// TODO(proof #1217): prove v_lane_row is a bijection on rows within each
 // 128-row KV head that maps row i -> 2*i and row 64+i -> 2*i+1 for i in 0..64.
 fn v_lane_row(r: usize) -> usize {
     let head = HEAD_DIM as usize;
@@ -335,7 +335,7 @@ fn upload_v_lanes<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: impl 
 
 // Single and batched attention use different KV layouts but store the same weights;
 // single-lane paired-V sets `permute_v_lanes = true` after quantization (preserving `--fp8-cache`).
-// TODO(rusty-bends-overhaul): K and V partition the projection span at the resolved element size.
+// TODO(proof #1217): K and V partition the projection span at the resolved element size.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_layer<'env, S>(
     pool: &Pool<'_, 'env>,
@@ -440,7 +440,7 @@ pub(super) fn upload_layer<'env, S>(
 
 /// The BF16 and losslessly packed projections have the same bound. Work one row at a time
 /// so the upload never needs a second copy of the matrix, including on a warm packed load.
-// TODO(rusty-bends-overhaul): all V rows fit at V_STORE and the BF16 gate divides by twice that scale.
+// TODO(proof #1217): all V rows fit at V_STORE and the BF16 gate divides by twice that scale.
 fn value_table(l: usize, norm: &[u8], weights: &[u8]) -> Result<Vec<u8>> {
     use fp8_onescale::sidx;
     let row = HIDDEN as usize * 2;
@@ -530,7 +530,7 @@ pub(super) struct Lbf16Source<'s> {
 }
 
 impl<'s> Lbf16Source<'s> {
-    // TODO(rusty-bends-overhaul): authenticate both kernels and bound every slab before card acquisition.
+    // TODO(proof #1217): authenticate both kernels and bound every slab before card acquisition.
     pub(super) fn open(kernels: &Path, store: &'s SafetensorsStore, dir: &Path, spec: &ModelSpec, no_cache: bool) -> Result<Self> {
         if direct_trace::skip()?.is_some() {
             return Err("GAUDIUM_DIRECT_SKIP timing run is not supported with --precision lbf16".into());
@@ -593,7 +593,7 @@ pub(super) struct PackedLayer<'a, F> {
 }
 
 impl<F: Fn(&[Tensor], u32, IndexSpace) -> Result<Operation>> PackedLayer<'_, F> {
-    // TODO(rusty-bends-overhaul): KV fits one tile, Q and gate have independent joins over all m rows.
+    // TODO(proof #1217): KV fits one tile, Q and gate have independent joins over all m rows.
     pub(super) fn pre(&self, nodes: &mut Vec<Node>, m: u32,
         a: Span, [q, kv, gate]: [Span; 3], after: &[usize]) -> Result<Vec<usize>>
     {
@@ -605,7 +605,7 @@ impl<F: Fn(&[Tensor], u32, IndexSpace) -> Result<Operation>> PackedLayer<'_, F> 
         ])
     }
 
-    // TODO(rusty-bends-overhaul): each join precedes its consumers; both MLP inputs live until SwiGLU.
+    // TODO(proof #1217): each join precedes its consumers; both MLP inputs live until SwiGLU.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn post(&self, nodes: &mut Vec<Node>, m: u32,
         [ao, o, norm, gate, up, act, down]: [Span; 7], after: &[usize],
@@ -638,7 +638,7 @@ impl<F: Fn(&[Tensor], u32, IndexSpace) -> Result<Operation>> PackedLayer<'_, F> 
     /// Returns barrier node IDs (all emitted `tile_join` nodes if any, else the last <=2
     /// `lbf16_4e` TPC nodes dominating both ping-pong bank chains) so the next non-`lbf16_4e`
     /// TPC node cannot interleave with `Cache::Resident` launches.
-    // TODO(rusty-bends-overhaul): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
+    // TODO(proof #1217): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
     // precedes every subsequent lbf16_4e TPC (Resident), and the returned barrier dominates all
     // lbf16_4e TPC nodes of this group.
     #[allow(clippy::too_many_arguments)]
@@ -1483,7 +1483,7 @@ const fn alone(c: usize, quads: usize) -> bool {
 }
 
 /// The programs that read the keys up to `end`, of a layer with the first `quads` quads and the single chunks `single`.
-// TODO(rusty-bends-overhaul): every page of keys below `end` is read by one program, and the chunks ascend.
+// TODO(proof #1217): every page of keys below `end` is read by one program, and the chunks ascend.
 fn chunk_runs(end: u32, quads: usize, single: impl Fn(usize) -> bool, mut run: impl FnMut(ChunkRun)) {
     let mut c = 0;
     while c / DECODE_QUAD_CHUNKS < quads && MG_GRID.group_pages(end, c + DECODE_QUAD_CHUNKS - 1) > 0 {
@@ -1722,20 +1722,20 @@ impl<'a> StepViews<'a> {
 
     /// Of a drafted block of each of `lanes`, whose rows lie one lane behind the other in the buffers of
     /// `all`; `wide`: the kernels over so many rows.
-    // TODO(rusty-bends-overhaul): the rows of `all` are those of `lanes`, each once and in their order.
+    // TODO(proof #1217): the rows of `all` are those of `lanes`, each once and in their order.
     pub(super) fn joint([one, wide]: [Slots; 2], all: &'a ModelLayout, lanes: &'a [ModelLayout], outs: [Span; PF_SWA_FUSED]) -> Self {
         let mut whole = DecodeView::new(true, wide, all);
         whole.t = ROWS * lanes.len() as u32;
         Self { all: (whole, all), lanes: lanes.iter().map(|l| (DecodeView::new(true, one, l), l)).collect(), outs: Some(outs) }
     }
 
-    // TODO(rusty-bends-overhaul): even in a joint step q_rows counts the rows of one lane's head.
+    // TODO(proof #1217): even in a joint step q_rows counts the rows of one lane's head.
     fn query_head_bytes(&self) -> u64 {
         u64::from(self.all.0.q_rows * HEAD_DIM) * self.all.1.cache.query().bytes()
     }
 
     /// Where the attention's output goes at `window`'s place in a program: of all rows, and of each lane.
-    // TODO(rusty-bends-overhaul): the lanes' parts are disjoint and fill the whole.
+    // TODO(proof #1217): the lanes' parts are disjoint and fill the whole.
     fn attention_out(&self, window: Option<usize>) -> Result<(Span, Vec<Span>)> {
         let of = |v: &DecodeView| f8_in(v.f8, |a| a.ao, v.ao_flat);
         let Some(whole) = window.and_then(|idx| self.outs.map(|outs| outs[idx])) else {
@@ -1861,7 +1861,7 @@ impl DecodeView {
     }
 }
 
-// TODO(rusty-bends-overhaul): the last verified position is inside the allocated KV cache.
+// TODO(proof #1217): the last verified position is inside the allocated KV cache.
 fn verifier_end(base: u32, max_kv: u32) -> Result<u32> {
     let end = base.checked_add(ROWS).filter(|&e| e <= max_kv)
         .ok_or("verifier block exceeds target context")?;
@@ -1892,7 +1892,7 @@ pub(super) fn build_embed_nodes(
 }
 
 /// The cast and the multiplier must describe the same checkpoint and the same projection.
-// TODO(rusty-bends-overhaul): an FP8 input has exactly one byte per hidden value and its own output span.
+// TODO(proof #1217): an FP8 input has exactly one byte per hidden value and its own output span.
 pub(super) fn head_norm(
     launch: impl Fn(Slot, &[Span], &[u32]) -> Result<Operation>,
     slot: Slot,
@@ -2553,7 +2553,7 @@ pub(super) enum DecodePart {
     Pre(usize),
 }
 
-// TODO(rusty-bends-overhaul): a packed program ends before smaller tiles reuse a bank.
+// TODO(proof #1217): a packed program ends before smaller tiles reuse a bank.
 // The full layer's post follows its chunks in the next group or the final readout.
 pub(super) fn decode_parts(g: usize, packed: bool) -> Vec<DecodePart> {
     use DecodePart::*;
@@ -2872,7 +2872,7 @@ pub(super) enum Stream {
 
 impl Stream {
     /// The layers whose K/V rows it reads, and those whose it writes.
-    // TODO(rusty-bends-overhaul): no program of a prompt pair but the pages of a full-attention layer
+    // TODO(proof #1217): no program of a prompt pair but the pages of a full-attention layer
     // touches any other layer's rows.
     pub(super) fn rows(self) -> [Option<usize>; 2] {
         match self {
@@ -3050,7 +3050,7 @@ fn f8_in(f8: F8, pick: impl Fn(&Fp8Acts) -> Span, bf16: Span) -> Span {
 }
 
 /// Insert the scale table when the selected projection or attention output program takes one.
-// TODO(rusty-bends-overhaul): the scale input precedes the outputs, including for BF16 gates over FP8 values.
+// TODO(proof #1217): the scale input precedes the outputs, including for BF16 gates over FP8 values.
 #[allow(clippy::too_many_arguments)]
 fn scaled_op(
     b: &DagBinder<'_>,
@@ -3178,7 +3178,7 @@ fn append_pf_attn_prep_tv(
 }
 
 /// Query rows of sub-block `s` for KV head `head` in the key format.
-// TODO(rusty-bends-overhaul): one sub-block splits evenly into disjoint query planes by KV head.
+// TODO(proof #1217): one sub-block splits evenly into disjoint query planes by KV head.
 fn pf_unit_queries(pf: &PrefillScratch, s: usize, head: usize) -> Result<Span> {
     let block = pf.q_sub(s)?;
     let bytes = block.bytes() / u64::from(N_KV_HEADS);
@@ -3894,7 +3894,7 @@ fn prepare_prefill_pair_dags(
     let skip = direct_trace::skip()?;
     // The pool: one tile's inputs of the dense products, behind them the other tile's (`s6`) or the window slots, and at the end
     // both tiles' gated attention outputs, which one program leaves for the next, behind the slots of the page programs between.
-    // TODO(rusty-bends-overhaul): no two of these overlap that are live at once.
+    // TODO(proof #1217): no two of these overlap that are live at once.
     let tiles = [
         (pf_a_hbm, fp8_a_hbm, pg.pf_swa_part[0], pg.pf_swa_stats[0]),
         (layout.prefill_b, layout.fp8.map(|f| f.prefill_b), pg.pf_swa_part_b, pg.pf_swa_stats_b),
@@ -4047,7 +4047,7 @@ pub(super) fn sram_bytes(layout: &ModelLayout) -> u64 {
     (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram).max(lbf16_sram)
 }
 
-// TODO(rusty-bends-overhaul): the exact same placement is checked on host and bound on card.
+// TODO(proof #1217): the exact same placement is checked on host and bound on card.
 pub(super) fn bind_sram(layout: &mut ModelLayout, sram: Span) -> Result<()> {
     let (sz_nrm, sz_act, sz_ao) = prefill_sizes(layout);
     let ds = PagesScratch::DECODE_SLOT_BYTES;
@@ -4089,7 +4089,7 @@ pub(super) fn bind_sram(layout: &mut ModelLayout, sram: Span) -> Result<()> {
         // - [0..39.0 MiB): 2 x 19.5 MiB LBF16 ping-pong banks (decode pre+swa & post DAGs)
         // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0] (100% disjoint)
         // - [0..12.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
-        // TODO(rusty-bends-overhaul): LBF16 decode banks [0..39 MiB) are strictly disjoint from
+        // TODO(proof #1217): LBF16 decode banks [0..39 MiB) are strictly disjoint from
         // decode_scores/probs/swa_part[0]/swa_stats[0] [39..47.75 MiB), and full-attention
         // decode_ao_part/stats [0..12 MiB) are disjoint from decode_scores/probs [39..47 MiB).
         let mut lb_off = 0u64;
@@ -4216,7 +4216,7 @@ fn pf_pair_programs<'a>(
 
 /// Puts `embeds` in the place of rows of the tile at `at`, which has `most`: `(row, values)`, in order.
 /// Rows that follow each other go up in one piece.
-// TODO(rusty-bends-overhaul): every row lands at its own place in the tile, and none outside it.
+// TODO(proof #1217): every row lands at its own place in the tile, and none outside it.
 fn upload_rows(session: &mut DagSession, hbm: ResidentBuffer, at: u64, most: u32, embeds: &[(u32, &[u16])]) -> Result<()> {
     for (first, bytes) in row_pieces(most, embeds)? {
         session.upload_range(hbm, at + u64::from(first) * u64::from(HIDDEN) * 2, &bytes)?;
@@ -4388,7 +4388,7 @@ impl ResidentModel {
     /// every layout). `drafter`: the DFlash2 drafter to lay out and prepare, if any.
     /// `for_calibrate`: also prepare per-layer block DAGs for FP8 calibration.
     /// `beside`: HBM bytes the caller allocates from the session after the load.
-    // TODO(rusty-bends-overhaul): prove a drafter is never prepared without the block
+    // TODO(proof #1217): prove a drafter is never prepared without the block
     // verifier, and that the block programs touch no drafter span.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_and_load_mode(
@@ -4511,7 +4511,7 @@ impl ResidentModel {
             None
         };
 
-        // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
+        // TODO(proof #1217): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
         let retain = super::taps::retain_for(tapping.plan.as_ref(), tapping.capture)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain::all(None)));
@@ -4781,7 +4781,7 @@ impl ResidentModel {
             let lease = tapping.lease.expect("Rapid supplied the active owner lease");
             use crate::engine::rapid_family;
             let pairs = model.prefill_pair_dags.is_some();
-            // TODO(rusty-bends-overhaul): a generation reset invalidates every program, so replace all handles before replay.
+            // TODO(proof #1217): a generation reset invalidates every program, so replace all handles before replay.
             if model.block_plan.is_some() || model.calib_dags.is_some() || model.draft_dags.is_some()
                 || model.steer.is_some() || model.taps.is_some() || model.pending_taps.is_some() {
                 c.closing("error");
@@ -4840,7 +4840,7 @@ impl ResidentModel {
     /// Prepares programs that read the chunks past [`INPLACE_CHUNKS`] in place for the decode steps, as many as the
     /// command pages everything else of the load has left hold: first the quads, from the shortest context up, since
     /// one saves every longer step its four copies; then the chunks that a step reads behind its last quad.
-    // TODO(rusty-bends-overhaul): called behind everything else a load prepares, so it takes no page anything needs,
+    // TODO(proof #1217): called behind everything else a load prepares, so it takes no page anything needs,
     // and a want of pages never fails a load.
     pub(super) fn fill_in_place(&mut self, before: impl Fn() -> std::result::Result<(), String>) -> Result<()> {
         let Some((texts, handles, slots)) = self.later.take() else { return Ok(()) };
@@ -5023,7 +5023,7 @@ impl ResidentModel {
 
     /// Upload what the programs of a block read from the host: its tokens, the position of its first row, and where its rows stand
     /// and what they see.
-    // TODO(rusty-bends-overhaul): the three spans lie one behind the other with nothing between them but the padding of their lines.
+    // TODO(proof #1217): the three spans lie one behind the other with nothing between them but the padding of their lines.
     fn put_block(&mut self, block: &BlockRows, base: u32) -> Result<()> {
         let sc = &self.layout.block;
         let (tokens, table) = (block.tokens.map(|t| (t as i32).to_le_bytes()), block.table());
@@ -5395,7 +5395,7 @@ impl ResidentModel {
 
     /// The token after row `row` of `rows`, whose input stands at `pos`: from the row's list, or from the row itself where
     /// the list does not decide it.
-    // TODO(rusty-bends-overhaul): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
+    // TODO(proof #1217): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
     // list and the row read in its place are the same row of the same pass.
     fn pick_row(&mut self, rows: Span, row: usize, list: Option<&[u8]>, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
         if let Some(id) = list.map(|l| pick.listed(l, pos)).transpose()?.flatten() {

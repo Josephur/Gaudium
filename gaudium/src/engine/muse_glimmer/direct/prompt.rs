@@ -54,7 +54,7 @@ pub(super) fn state(layout: &ModelLayout) -> PromptState {
 /// The rows of caches `(K, V)`, one pair a full-attention layer, by head: 16,384 keys of each of two heads of
 /// 128 channels, and pages of 4,096 values of both heads side by side, BF16 ones or FP8 ones (`values8`), which
 /// are paired within 256 rows (`mg_attn_prep` `-DV8`).
-// TODO(rusty-bends-overhaul): a saved row range holds the values of exactly its tokens: `block` is
+// TODO(proof #1217): a saved row range holds the values of exactly its tokens: `block` is
 // a multiple of the rows the prep kernel permutes, and `row_bytes` is the layout's.
 fn saved_rows(caches: impl Iterator<Item = (Span, Span)>, cache: Numbers) -> [SavedRows; 2] {
     let (k, v) = caches.unzip();
@@ -81,7 +81,7 @@ pub(super) fn park(
 }
 
 /// How the K/V rows of a load are stored, for the key of its prompts on disk.
-// TODO(rusty-bends-overhaul): loads that store K or V in different formats have different keys.
+// TODO(proof #1217): loads that store K or V in different formats have different keys.
 fn kv_format(cache: Numbers) -> &'static str {
     match cache {
         Numbers::Bf16 => "BF16 keys, BF16 values",
@@ -222,7 +222,7 @@ fn run_inner(
     if let Some(who) = p.together.filter(|_| from == 0 && auto_probe.is_none()) {
         match super::rotate::read(resident, &ids, who, &|| p.stop.load(Ordering::Relaxed), &|rows| live.prefill_progress(rows as u64))? {
             Read::Alone => {}
-            // TODO(rusty-bends-overhaul): no later request starts from what a card holds of a prompt it read
+            // TODO(proof #1217): no later request starts from what a card holds of a prompt it read
             // only in part.
             Read::Elsewhere => {
                 kept.failed();
@@ -297,7 +297,7 @@ fn run_inner(
 /// Evaluates any `auto_probe` covering `pos..pos+rows` BEFORE running the final-row readout pick,
 /// so an armed probe on the final tile never asks the host (or local sampler) to pick token 0 for
 /// a discarded unsteered pass.
-// TODO(rusty-bends-overhaul): when `auto_probe` covers `vrow` and arms, `pick_last` is never
+// TODO(proof #1217): when `auto_probe` covers `vrow` and arms, `pick_last` is never
 // called for the discarded probe tile.
 fn resolve_tile_tail<C>(
     ctx: &mut C,
@@ -338,7 +338,7 @@ pub(super) enum Pass {
     Token,
 }
 
-// TODO(rusty-bends-overhaul): the pair starts on its grid, contains no embedding override,
+// TODO(proof #1217): the pair starts on its grid, contains no embedding override,
 // and the final pick is in the last buffer, before any padding.
 pub(super) fn select(
     plan: PromptPlan, pos: usize, len: usize, most: usize, pairs: bool, blocks: bool, embeds: &EmbedRows,
@@ -357,7 +357,7 @@ pub(super) fn select(
     }
 }
 
-// TODO(rusty-bends-overhaul): the rows `from..` are run once each, in order, and `drained` sees
+// TODO(proof #1217): the rows `from..` are run once each, in order, and `drained` sees
 // every whole TILE; the drafter's context K/V follows each of the target's rows.
 pub(super) fn pass(
     resident: &mut ResidentModel,

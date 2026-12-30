@@ -170,7 +170,7 @@ impl<'a, 'b, 'k> Emit<'a, 'b, 'k> {
 /// Conservative power-of-two FP8 activation exponents for the 5-layer drafter and its
 /// drafter-only `lm_head`: zero saturation up to `+-120` (`ka = 1`) / `+-240` (`ka = 0`) and
 /// `ka + kb <= 10` so BF16 MME outputs never overflow.
-// TODO(rusty-bends-overhaul): every drafter FP8 output factor `2^(ka + kb)` is cancelled
+// TODO(proof #1217): every drafter FP8 output factor `2^(ka + kb)` is cancelled
 // bit-exactly by power-of-two scaling in `dl.scale`, `conv_base_out`+out-half `conv_proj`,
 // or the head's caps (`append_head_nodes`), leaving the target readout untouched.
 const DRAFT_KA_AO: i32 = 1;
@@ -328,7 +328,7 @@ pub(super) struct Context<'a> {
 }
 
 /// The program of `c`, in the scratch of `all`.
-// TODO(rusty-bends-overhaul): each row's keys and values go to its lane's ring at its own position.
+// TODO(proof #1217): each row's keys and values go to its lane's ring at its own position.
 pub(super) fn prepare_context<'a>(session: &mut DagSession, bound: &Bound<'_>, texts: &Texts, all: &ModelLayout, c: &Context<'a>) -> Result<PreparedDag> {
     let (d, rows, [add, norm, prep]) = (&all.draft, c.each * c.lanes.len() as u32, c.kernels);
     let first = |s: Span, columns: u32| s.subspan(0, u64::from(rows) * u64::from(columns) * 2);
@@ -943,7 +943,7 @@ impl<const CAPTURE: bool> super::fusion::Target for BlockTarget<'_, CAPTURE> {
     }
 
     fn verify(&mut self, block: &Rows, pos: u32) -> Result<Verdict> {
-        // TODO(rusty-bends-overhaul): the 16 rows land at pos..pos+16 <= max_kv and
+        // TODO(proof #1217): the 16 rows land at pos..pos+16 <= max_kv and
         // every token indexes inside the embedding table.
         let max_kv = self.resident.layout.max_kv_tokens();
         if pos > max_kv - ROWS || block.tokens.iter().any(|&t| t as usize >= VOCAB) {

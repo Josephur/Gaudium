@@ -539,7 +539,7 @@ mod direct_binding {
     #[test]
     fn restored_direct_alias_keeps_its_formats_and_dfusion_file() {
         use crate::dfusion::{Arguments, Origin, Saved};
-        use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+        use crate::{engine::fp8_graph::WeightPrecision, decisions::KvDtype};
 
         let (root, reg, _, _, q3_h6, common_h6, mut cfg) = direct_site("alias-head");
         let q4_dir = root.0.join("models/q4");
@@ -742,7 +742,7 @@ mod direct_binding {
         prior_cfg.per_model.push((
             "prior-alias".into(),
             ModelRunOptions {
-                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                kv_dtype: Some(crate::decisions::KvDtype::KvFp8),
                 switch_hold_secs: Some(45),
                 parallel: Some(2),
                 ..Default::default()
@@ -752,7 +752,7 @@ mod direct_binding {
         add_with(&mut prior_cfg, &reg, &parse(&add_line("prior-alias", &q3_dir, 16384)), Some(&mut prior_sel), true).unwrap();
         let matches: Vec<_> = prior_cfg.per_model.iter().filter(|(k, _)| k == "prior-alias").collect();
         assert_eq!(matches.len(), 1, "must merge instead of pushing a duplicate per_model entry");
-        assert_eq!(matches[0].1.kv_dtype, Some(crate::verified::KvDtype::KvFp8));
+        assert_eq!(matches[0].1.kv_dtype, Some(crate::decisions::KvDtype::KvFp8));
         assert_eq!(matches[0].1.switch_hold_secs, Some(45));
         assert_eq!(matches[0].1.parallel, Some(2));
         assert_eq!(matches[0].1.max_ctx, Some(16384));
@@ -1443,7 +1443,7 @@ mod direct_binding {
             "rt-alias".into(),
             ModelRunOptions {
                 parallel: Some(2),
-                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                kv_dtype: Some(crate::decisions::KvDtype::KvFp8),
                 ..Default::default()
             },
         ));
@@ -1462,7 +1462,7 @@ mod direct_binding {
             "rt-alias".into(),
             ModelRunOptions {
                 parallel: Some(2),
-                kv_dtype: Some(crate::verified::KvDtype::KvFp8),
+                kv_dtype: Some(crate::decisions::KvDtype::KvFp8),
                 ..Default::default()
             },
         ));
@@ -1470,7 +1470,7 @@ mod direct_binding {
         assert_eq!(restore_from_with(&mut with_cli, &reg, Some(&mut sel)), Ok(false));
         let own = &with_cli.per_model.iter().find(|(k, _)| k == "rt-alias").unwrap().1;
         assert_eq!(own.parallel, Some(2));
-        assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvFp8));
+        assert_eq!(own.kv_dtype, Some(crate::decisions::KvDtype::KvFp8));
         assert_eq!(own.max_ctx, Some(16384));
 
         // Restart AFTER removing the temporary CLI override: reverts to requested `parallel: 1`.
@@ -2980,7 +2980,7 @@ mod direct_binding {
         assert!(needed(&engine_of(&restored, "fp8")), "the fixture must be a first load");
         assert_eq!((ids_of(&restored), ctx_of(&restored, "fp8")), (vec!["first", "fp8"], Some(16384)));
         let own = &restored.per_model.iter().find(|(k, _)| k == "fp8").unwrap().1;
-        assert_eq!((own.kv_dtype, own.formats_lost.as_deref()), (Some(crate::verified::KvDtype::KvFp8), None));
+        assert_eq!((own.kv_dtype, own.formats_lost.as_deref()), (Some(crate::decisions::KvDtype::KvFp8), None));
 
         // the plan is the one that the measured table gives, and it is weighed against the card
         let bytes = |cfg: &ServerConfig| {
@@ -3466,7 +3466,7 @@ mod direct_binding {
                 bf16_probes.set(bf16_probes.get() + 1);
                 let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16), "capacity spy must see effective BF16 weights");
-                assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16), "capacity spy must see effective BF16 KV");
+                assert_eq!(own.kv_dtype, Some(crate::decisions::KvDtype::KvBf16), "capacity spy must see effective BF16 KV");
                 Ok(Some(TEST_CARD_BYTES))
             },
         )
@@ -3486,7 +3486,7 @@ mod direct_binding {
                 restore_probes.set(restore_probes.get() + 1);
                 let own = &seen.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
                 assert_eq!(own.precision, Some(WeightPrecision::Bf16));
-                assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16));
+                assert_eq!(own.kv_dtype, Some(crate::decisions::KvDtype::KvBf16));
                 assert_eq!(own.max_ctx, Some(16384));
                 Ok(Some(TEST_CARD_BYTES))
             }),
@@ -3498,7 +3498,7 @@ mod direct_binding {
         assert!(sel.owner_for("q38").is_some());
         let own = &restored.per_model.iter().find(|(k, _)| k == "q38").unwrap().1;
         assert_eq!(own.precision, Some(WeightPrecision::Bf16));
-        assert_eq!(own.kv_dtype, Some(crate::verified::KvDtype::KvBf16));
+        assert_eq!(own.kv_dtype, Some(crate::decisions::KvDtype::KvBf16));
         assert_eq!(own.formats_lost, None);
 
         // Even with a stale saved context (0), the valid saved BF16 choice still keeps the accepted alias.

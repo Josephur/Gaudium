@@ -225,8 +225,8 @@ impl LaneJob {
     /// `ln_vision_exclusive`), given whether the loaded engine shares its decode RoPE tables
     /// across lanes.
     pub fn exclusive(&self, shares_decode_rope: bool) -> bool {
-        crate::verified::g4l_job_exclusive(
-            crate::verified::ln_vision_exclusive(self.has_images(), shares_decode_rope),
+        crate::decisions::g4l_job_exclusive(
+            crate::decisions::ln_vision_exclusive(self.has_images(), shares_decode_rope),
             self.has_audio(),
         )
     }
@@ -531,7 +531,7 @@ pub trait GenEngine: Send {
     /// the control that switches it off for this prompt, whatever the server's is. An engine of several lanes
     /// has to find the chat's own; this one knows of none.
     fn read_ahead(&mut self, _last: &[i32], ids: &[i32], steer: Option<crate::steer::Request>, cancel: &AtomicBool) -> Result<Option<GenReport>, String> {
-        // TODO(rusty-bends-overhaul): an engine of several lanes that does not look for the chat's reads nothing.
+        // TODO(proof #1217): an engine of several lanes that does not look for the chat's reads nothing.
         if self.lanes() > 1 {
             return Ok(None);
         }
@@ -704,7 +704,7 @@ pub struct MoeLanes {
     /// Drafter FP8 calibration is enabled (shares single-stream calibration state).
     pub draft_fp8_calibrate: bool,
     /// Configured drafter kind (`None` when K=0).
-    pub draft_kind: Option<crate::verified::DraftKind>,
+    pub draft_kind: Option<crate::decisions::DraftKind>,
 }
 
 /// Does the engine of this model have batched steps for several lanes (`--parallel`) that a load
@@ -713,10 +713,10 @@ pub struct MoeLanes {
 /// DFlash2 batch across dense or routed forms, including uncached or on-card `Packed`/`Hot`
 /// caches without host slots), Qwen4-MoE by `lanes_policy_ok`, Gemma 4 by `g4l_lanes_allowed`,
 /// Inkling 2 by `ikl_lanes_admit`, and Muse Glimmer with its DFlash2 drafter or none.
-pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::LaneDrafter) -> bool {
+pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::decisions::LaneDrafter) -> bool {
     match spec.family {
         ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
-            crate::verified::ln_moe_lanes_ok(
+            crate::decisions::ln_moe_lanes_ok(
                 spec.is_moe(),
                 moe.asked,
                 moe.routed,
@@ -730,17 +730,17 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
         }
         ModelFamily::Gemma4 => {
             let g4_drafter = match d {
-                crate::verified::LaneDrafter::LdNone => crate::verified::G4LaneDrafter::G4LdNone,
-                crate::verified::LaneDrafter::LdBatched => {
-                    crate::verified::G4LaneDrafter::G4LdAssist
+                crate::decisions::LaneDrafter::LdNone => crate::decisions::G4LaneDrafter::G4LdNone,
+                crate::decisions::LaneDrafter::LdBatched => {
+                    crate::decisions::G4LaneDrafter::G4LdAssist
                 }
-                crate::verified::LaneDrafter::LdDSpine | crate::verified::LaneDrafter::LdOther => {
-                    crate::verified::G4LaneDrafter::G4LdOther
+                crate::decisions::LaneDrafter::LdDSpine | crate::decisions::LaneDrafter::LdOther => {
+                    crate::decisions::G4LaneDrafter::G4LdOther
                 }
             };
-            crate::verified::g4l_lanes_allowed(false, g4_drafter)
+            crate::decisions::g4l_lanes_allowed(false, g4_drafter)
         }
-        ModelFamily::Inkling2 => crate::verified::ikl_lanes_admit(
+        ModelFamily::Inkling2 => crate::decisions::ikl_lanes_admit(
             moe.asked,
             moe.fp8_calibrate,
             moe.draft_fp8_calibrate,
@@ -750,10 +750,10 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
             false,
             false,
             moe.draft_kind.is_some(),
-            moe.draft_kind.unwrap_or(crate::verified::DraftKind::DkOther),
+            moe.draft_kind.unwrap_or(crate::decisions::DraftKind::DkOther),
             d,
         ),
-        ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => matches!(d, crate::verified::LaneDrafter::LdNone | crate::verified::LaneDrafter::LdBatched),
+        ModelFamily::MuseGlimmer | ModelFamily::NemoChonk => matches!(d, crate::decisions::LaneDrafter::LdNone | crate::decisions::LaneDrafter::LdBatched),
         // a drafter checkpoint is never served on its own; Qwen3 MoE (plain Qwen3 attention with
         // routed experts) loads the Qwen engine, whose batched steps were not built or measured
         // for it
@@ -766,13 +766,13 @@ pub fn lanes_supported(spec: &ModelSpec, moe: MoeLanes, d: crate::verified::Lane
 /// steps are built for), or another. `kind`: the load's drafter, if it has one. The engine and
 /// the server both ask this, so they agree on which loads get lanes.
 pub fn lane_drafter(
-    kind: Option<crate::verified::DraftKind>,
+    kind: Option<crate::decisions::DraftKind>,
     verify: step_opts::GdnVerify,
-) -> crate::verified::LaneDrafter {
+) -> crate::decisions::LaneDrafter {
     // (the batched speculative steps are built for the checkpointed and the replayed verify rows)
-    crate::verified::ln_lane_kind(
+    crate::decisions::ln_lane_kind(
         kind.is_some(),
-        kind.unwrap_or(crate::verified::DraftKind::DkOther),
+        kind.unwrap_or(crate::decisions::DraftKind::DkOther),
         matches!(
             verify,
             step_opts::GdnVerify::Checkpoint | step_opts::GdnVerify::Replay
@@ -784,14 +784,14 @@ pub fn lane_drafter(
 /// `ln_lane_verify`): the form asked for, else for several lanes the replay form, else the
 /// default. The engine and the server both ask this.
 pub fn lane_verify(opts: &step_opts::StepOpts, lanes: u64) -> step_opts::GdnVerify {
-    use crate::verified::VerifyForm;
+    use crate::decisions::VerifyForm;
     use step_opts::GdnVerify;
     let form = match opts.gdn_verify {
         GdnVerify::Checkpoint => VerifyForm::VfCheckpoint,
         GdnVerify::Replay => VerifyForm::VfReplay,
         GdnVerify::Mme => VerifyForm::VfMme,
     };
-    match crate::verified::ln_lane_verify(opts.gdn_verify_asked, form, lanes) {
+    match crate::decisions::ln_lane_verify(opts.gdn_verify_asked, form, lanes) {
         VerifyForm::VfCheckpoint => GdnVerify::Checkpoint,
         VerifyForm::VfReplay => GdnVerify::Replay,
         VerifyForm::VfMme => GdnVerify::Mme,
@@ -828,7 +828,7 @@ pub fn direct_masks_suppressed(family: ModelFamily) -> bool {
 
 /// Whether a Direct load keeps FP8 values beside BF16 keys. `m`: the load's own description, which its
 /// admission returned: its worker is told what this says ([`kv_word`]), and the server shows it.
-// TODO(rusty-bends-overhaul): true exactly when the load's layout has FP8 values beside BF16 keys.
+// TODO(proof #1217): true exactly when the load's layout has FP8 values beside BF16 keys.
 pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
     match m.family {
         ModelFamily::MuseGlimmer | ModelFamily::Qwen4Moe => m.fp8_values,
@@ -838,7 +838,7 @@ pub(crate) fn fp8_values(m: &ModelSpec) -> bool {
 
 /// [`fp8_values`] of a load that has not been admitted yet, `asked` as `--kv-cache` names the values.
 /// `m`: the registered model with the formats of its load. Reads no file.
-// TODO(rusty-bends-overhaul): FP8 values are shown for no load that did not name them.
+// TODO(proof #1217): FP8 values are shown for no load that did not name them.
 pub(crate) fn planned_fp8_values(m: ModelSpec, asked: Option<bool>) -> bool {
     asked == Some(true) && (matches!(m.family, ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer) || fp8_values(&ModelSpec { bf16_values: false, ..m }))
 }
@@ -997,11 +997,11 @@ pub fn clamp_ctx_to_model(requested: u64, model_dir: &std::path::Path, scaling: 
 }
 
 /// Rounds up to a whole KV chunk, saturating at the largest representable whole chunk.
-// TODO(rusty-bends-overhaul): the result is a nonzero multiple of KV_CHUNK and the round-up cannot overflow.
+// TODO(proof #1217): the result is a nonzero multiple of KV_CHUNK and the round-up cannot overflow.
 pub(crate) fn align_served_ctx(requested: u64) -> u64 {
     let chunk = qwen3::KV_CHUNK;
     let largest = u64::MAX / chunk * chunk;
-    crate::verified::align_up(requested.clamp(chunk, largest), chunk)
+    crate::decisions::align_up(requested.clamp(chunk, largest), chunk)
 }
 
 /// Runs the worker of a Direct model that `arg` names to its end, in the process that is that worker, and gives its exit
@@ -1060,7 +1060,7 @@ mod tests {
 
     #[test]
     fn inkling2_lanes_supported_covers_k0_and_mtp_only() {
-        use crate::verified::{DraftKind, LaneDrafter};
+        use crate::decisions::{DraftKind, LaneDrafter};
         let json = r#"{
           "architectures":["Inkling2LoopForConditionalGeneration"],
           "model_type":"inkling2_loop",
@@ -1147,11 +1147,11 @@ mod tests {
 mod lane_drafter_tests {
     use super::lane_drafter;
     use super::step_opts::GdnVerify;
-    use crate::verified::LaneDrafter;
+    use crate::decisions::LaneDrafter;
 
     #[test]
     fn the_batched_drafters_with_checkpointed_or_replayed_verify_rows_count_as_lane_drafters() {
-        use crate::verified::DraftKind;
+        use crate::decisions::DraftKind;
         for (kind, want) in [
             (DraftKind::DkDSpine, LaneDrafter::LdDSpine),
             (DraftKind::DkDFlash2, LaneDrafter::LdBatched),

@@ -102,14 +102,14 @@ pub(super) struct LayerSpans<S = Span> {
 
 /// How the keys of a full layer lie in every run of positions, and the queries of a step: each head has
 /// a block of its own ([`LayerSpans::k_page`]).
-// TODO(rusty-bends-overhaul): the reader sees the same head stride for Q and K as the prep.
+// TODO(proof #1217): the reader sees the same head stride for Q and K as the prep.
 pub(super) fn attention_blocks(cache: Numbers) -> [Blocks; 2] {
     let row = HEAD_DIM as u64 * cache.key().bytes();
     [Blocks { count: N_KV_HEADS as u64, row }, Blocks { count: Q_DIM as u64 / HEAD_DIM as u64, row }]
 }
 
 impl LayerSpans {
-    // TODO(rusty-bends-overhaul): each head has one row per token in the selected storage width.
+    // TODO(proof #1217): each head has one row per token in the selected storage width.
     fn k_bytes(&self, rows: u32) -> u64 {
         u64::from(rows) * u64::from(HEAD_DIM) * self.cache.key().bytes()
     }
@@ -233,7 +233,7 @@ pub(super) struct Kept {
 impl Kept {
     /// The planes `retain` asks for, each of the bytes `take` is given: the output rows of a layer take
     /// `rows`, its query block `queries`.
-    // TODO(rusty-bends-overhaul): kept planes are disjoint from every other span, and a query block is
+    // TODO(proof #1217): kept planes are disjoint from every other span, and a query block is
     // kept only for a full-attention layer.
     pub(super) fn take(retain: Retain, [rows, queries]: [u64; 2], mut take: impl FnMut(u64) -> Result<Span>) -> Result<Self> {
         if retain.query.is_some_and(|l| l >= N_LAYERS || !is_full_layer(l)) {
@@ -249,7 +249,7 @@ impl Kept {
         Ok(Self { outputs, query })
     }
 
-    // TODO(rusty-bends-overhaul): residual index 2l+2 is layer l's output and
+    // TODO(proof #1217): residual index 2l+2 is layer l's output and
     // layer l+1's input, and no other index maps to a kept plane.
     pub(super) fn residual(kept: &Option<Self>, idx: usize, rotating: [Span; 3]) -> Span {
         let plane = kept.as_ref().filter(|_| idx >= 2 && idx % 2 == 0).and_then(|k| k.output((idx - 2) / 2));
@@ -279,7 +279,7 @@ impl Kept {
 
 impl BlockScratch {
     /// Leaves the rows of a step in the planes `kept` too, those of a steered layer before its steering.
-    // TODO(rusty-bends-overhaul): every layer writes its output rows to the plane its readers take.
+    // TODO(proof #1217): every layer writes its output rows to the plane its readers take.
     pub(super) fn keep(&mut self, kept: Option<Kept>) {
         self.kept = kept;
         if let Some((layer, raw, _)) = &mut self.steer {
@@ -364,7 +364,7 @@ impl PrefillScratch {
             _ => self.residual(2 * (N_LAYERS - 1) + 2),
         }
     }
-    // TODO(rusty-bends-overhaul): the prefill queries split evenly into PF_SUBS disjoint blocks.
+    // TODO(proof #1217): the prefill queries split evenly into PF_SUBS disjoint blocks.
     pub(super) fn q_sub(&self, s: usize) -> Result<Span> {
         let bytes = self.q_grouped.bytes() / PF_SUBS as u64;
         Ok(self.q_grouped.subspan(s as u64 * bytes, bytes)?)
@@ -386,7 +386,7 @@ pub(super) const PF_SLOTS8: usize = 3;
 
 /// The slots for scores (BF16) and weights (in the format of the values) that the units of a prompt program take in turn, each
 /// of `PF_M_ATTN` rows: [`PF_SLOTS`] of both with BF16 values, [`PF_SLOTS8`] with FP8 ones.
-// TODO(rusty-bends-overhaul): the slots in use are pairwise disjoint, and `bytes` holds all of them.
+// TODO(proof #1217): the slots in use are pairwise disjoint, and `bytes` holds all of them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PfSlots {
     scores: [Span; PF_SLOTS8],
@@ -437,7 +437,7 @@ pub(super) const DECODE_QUAD_SLOTS: usize = 4;
 /// Scratch of queries-as-rows paged attention (`engine::direct_pages::row_pipe`) for both
 /// decode (`T=1`, `T=16`) and 512-row prefill. Ping-pong score/prob/decode-partial slots are
 /// allocated in HBM by default and repointed into device SRAM at session open.
-// TODO(rusty-bends-overhaul): every span below is exactly the extent its accessor's
+// TODO(proof #1217): every span below is exactly the extent its accessor's
 // dimensions name, 128-byte aligned, and disjoint from every other span of the layout.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PagesScratch {
@@ -510,7 +510,7 @@ impl PagesScratch {
     }
 
     /// Staged K page `[128, 4096]` for `(head, page)`.
-    // TODO(rusty-bends-overhaul): the staged chunk holds PF_PAGES equal pages per head in the key width.
+    // TODO(proof #1217): the staged chunk holds PF_PAGES equal pages per head in the key width.
     pub(super) fn stage_k_page(&self, head: usize, page: usize) -> Result<Span> {
         let head_bytes = self.stage_k.bytes() / u64::from(N_KV_HEADS);
         let page_bytes = head_bytes / PF_PAGES as u64;
@@ -592,7 +592,7 @@ impl PagesScratch {
     }
 
     /// The place of `(page, unit)` among the partials of a chunk: page after page.
-    // TODO(rusty-bends-overhaul): one place for each page and unit, below `PF_PAGES * PF_UNITS`.
+    // TODO(proof #1217): one place for each page and unit, below `PF_PAGES * PF_UNITS`.
     fn pf_place(page: usize, unit: u32) -> u64 {
         page as u64 * u64::from(PF_UNITS) + u64::from(unit)
     }
@@ -675,7 +675,7 @@ pub(crate) enum Drafter {
 
 impl Drafter {
     /// `fp8`: `--draft-fp8 1` names it. Without a name the drafter runs BF16, beside every format of the target.
-    // TODO(rusty-bends-overhaul): no format of the target decides the drafter's.
+    // TODO(proof #1217): no format of the target decides the drafter's.
     pub(crate) const fn resolve(present: bool, fp8: bool) -> Self {
         match (present, fp8) {
             (false, _) => Self::Absent,
@@ -862,20 +862,20 @@ impl Formats {
     pub(crate) const BF16: Self = Self { head_fp8: false, weights: WeightMode::Bf16, cache: Numbers::Bf16 };
 
     /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`); BF16 ones without a name.
-    // TODO(rusty-bends-overhaul): FP8 values are never in a load that did not name them.
+    // TODO(proof #1217): FP8 values are never in a load that did not name them.
     pub(super) fn resolve(weights: WeightMode, asked: Option<bool>) -> Self {
         Self { head_fp8: false, weights, cache: if asked == Some(true) { Numbers::Values8 } else { Numbers::Bf16 } }
     }
 
     /// The formats of the load that `spec` describes ([`super::descriptor`]).
-    // TODO(rusty-bends-overhaul): a load plans, runs and shows the formats of its one description.
+    // TODO(proof #1217): a load plans, runs and shows the formats of its one description.
     pub(crate) fn of(spec: &crate::model_spec::ModelSpec) -> Self {
         let weights = match (spec.fp8_weights, spec.lbf16_weights) {
             (true, _) => WeightMode::Fp8,
             (_, true) => WeightMode::Lbf16,
             _ => WeightMode::Bf16,
         };
-        let cache = if spec.kv_dtype == crate::verified::KvDtype::KvFp8 {
+        let cache = if spec.kv_dtype == crate::decisions::KvDtype::KvFp8 {
             Numbers::Fp8
         } else if crate::engine::fp8_values(spec) {
             Numbers::Values8
@@ -935,7 +935,7 @@ impl Allocator {
 }
 
 impl ModelLayout {
-    // TODO(rusty-bends-overhaul): a lane step has at most 64 rows, a joint verifier
+    // TODO(proof #1217): a lane step has at most 64 rows, a joint verifier
     // at most 256. Both may borrow the prompt's disjoint 512-row tile outputs.
     pub(super) fn decode_banks(&self, packed: bool) -> Result<Option<(Lbf16SramPlan, [Span; 4])>> {
         match (packed, self.lbf16) {
@@ -964,7 +964,7 @@ impl ModelLayout {
     /// What a drafted step writes for its [`ROWS`] rows, a span each: the target's buffers and the
     /// drafter's. Several lanes that step together have their rows in them one lane behind the other
     /// ([`super::joint`]).
-    // TODO(rusty-bends-overhaul): every span but the last ones is a whole number of cache lines for each
+    // TODO(proof #1217): every span but the last ones is a whole number of cache lines for each
     // lane, and the list has the same spans in the same order for equal formats.
     pub(super) fn block_rows(&mut self) -> Vec<&mut Span> {
         let b = &mut self.block;
@@ -1072,7 +1072,7 @@ impl ModelLayout {
     /// `retain`: also lay out the planes the taps read, after everything
     /// else, so every other span is where an untapped layout has it.
     /// `max_ctx`: sizes full-attention KV caches to `ceil(max_ctx / KV_CHUNK)` chunks (1..=64).
-    // TODO(rusty-bends-overhaul): prove kv_chunks = ceil(min(max_ctx, MAX_CTX) / KV_CHUNK).clamp(1, MAX_CHUNKS)
+    // TODO(proof #1217): prove kv_chunks = ceil(min(max_ctx, MAX_CTX) / KV_CHUNK).clamp(1, MAX_CHUNKS)
     // covers every admitted token in 0..max_ctx without exceeding MAX_CTX.
     #[cfg(test)]
     pub(super) fn build_for_ctx(
@@ -1097,7 +1097,7 @@ impl ModelLayout {
     ) -> Result<Self> {
         let Formats { weights: mode, cache, head_fp8 } = formats.into();
         let values8 = cache.values8();
-        // TODO(rusty-bends-overhaul): the prep and score product agree on Q and K element width.
+        // TODO(proof #1217): the prep and score product agree on Q and K element width.
         let qk = |elements: u64| elements * cache.key().bytes();
         let (fp8, lbf16) = (mode.is_fp8(), mode.is_lbf16());
         let mut a = Allocator {
@@ -1113,7 +1113,7 @@ impl ModelLayout {
         let vpad = u64::from(VOCAB_PAD);
         let ctx = u64::from(MAX_CTX);
         let kv_chunks = max_ctx.min(MAX_CTX).div_ceil(KV_CHUNK).clamp(1, MAX_CHUNKS);
-        // TODO(rusty-bends-overhaul): context = min(max_ctx, MAX_CTX, kv_chunks * KV_CHUNK), so a
+        // TODO(proof #1217): context = min(max_ctx, MAX_CTX, kv_chunks * KV_CHUNK), so a
         // request is admitted against the configured context, never the rounded-up allocation.
         let context = max_ctx.min(MAX_CTX).min(kv_chunks * KV_CHUNK);
         let full_kv_len = u64::from(kv_chunks) * u64::from(KV_CHUNK);
@@ -1123,13 +1123,13 @@ impl ModelLayout {
         // 1. Weights + RoPE tables
         let w_start = a.used;
         let embed_tokens = a.alloc(bf16_bytes(vpad * h))?;
-        // TODO(rusty-bends-overhaul): the padded head has one byte per FP8 code or two per BF16 weight.
+        // TODO(proof #1217): the padded head has one byte per FP8 code or two per BF16 weight.
         let lm_head = a.alloc(vpad * h * if head_fp8 { 1 } else { 2 })?;
         let final_norm = a.alloc(bf16_bytes(h))?;
         let rope_cos = a.alloc(bf16_bytes(ctx * dh))?;
         let rope_sin = a.alloc(bf16_bytes(ctx * dh))?;
 
-        // TODO(rusty-bends-overhaul): dense weight span bytes equal exact BF16 (2B), FP8 (1B), or
+        // TODO(proof #1217): dense weight span bytes equal exact BF16 (2B), FP8 (1B), or
         // LBF16 deterministic slab upper bound per matrix geometry.
         let dense = |n: u32, k: u32, tile_n: u32| -> Result<u64> {
             match mode {
@@ -1158,7 +1158,7 @@ impl ModelLayout {
                 a.alloc(mlp_gu_bytes)?,
                 a.alloc(mlp_gu_bytes)?,
                 a.alloc(mlp_down_bytes)?,
-                // TODO(rusty-bends-overhaul): every layer using FP8 projections or values owns one 64-word table.
+                // TODO(proof #1217): every layer using FP8 projections or values owns one 64-word table.
                 if fp8 || values8 { Some(a.alloc(256)?) } else { None },
             ));
         }
@@ -1170,7 +1170,7 @@ impl ModelLayout {
         let kv_start = a.used;
         let ring_bytes = qk(nkv * ring * dh);
         let sliding = (0..N_LAYERS).filter(|&l| !is_full_layer(l)).count() as u64;
-        // TODO(rusty-bends-overhaul): FP8 values take one byte an element, BF16 values two; every
+        // TODO(proof #1217): FP8 values take one byte an element, BF16 values two; every
         // V span of the layout (rings, chunks, staging) has the format `values8` names.
         let v_of = |k: u64| k / cache.key().bytes() * cache.value().bytes();
         let mut rings = vec![a.alloc(sliding * (ring_bytes + v_of(ring_bytes)))?];
@@ -1449,7 +1449,7 @@ impl ModelLayout {
             let d_fc = a.alloc(bf16_bytes(h * u64::from(DG_FC_IN)))?;
             let d_hidden_norm = a.alloc(bf16_bytes(h))?;
             let d_final_norm = a.alloc(bf16_bytes(h))?;
-            // TODO(rusty-bends-overhaul): allocate a second vocabulary matrix exactly for unlike formats.
+            // TODO(proof #1217): allocate a second vocabulary matrix exactly for unlike formats.
             let d_lm_head = if d_fp8 == head_fp8 { lm_head } else { a.alloc(d_wb(vpad * h))? };
             let d_ring = bf16_bytes(dg * ring * dh);
             rings.push(a.alloc(2 * DG_LAYERS as u64 * d_ring)?);

@@ -81,7 +81,7 @@ impl Fp8Files {
 
     /// Before a load stores its first matrix: makes the checkpoint's folder, and writes into a new one which
     /// checkpoint it is for, as its name does not tell. One that was there stays as it is.
-    // TODO(rusty-bends-overhaul): the file is written only by the load that made the folder, and once.
+    // TODO(proof #1217): the file is written only by the load that made the folder, and once.
     pub(crate) fn label(&self) {
         let Some(own) = &self.cache else { return };
         let _ = own.parent().map(std::fs::create_dir_all);
@@ -109,7 +109,7 @@ fn about(model: &Path) -> String {
 /// are converted again. Nothing outside it is read or changed, also not the matrices that older programs
 /// left in `dir` itself, which name no checkpoint. `None`, with a line in the log, when the checkpoint
 /// cannot be told from another one: the load converts its weights and keeps nothing.
-// TODO(rusty-bends-overhaul): two checkpoints with different digests never share an entry.
+// TODO(proof #1217): two checkpoints with different digests never share an entry.
 fn cache_of(dir: &Path, model: &Path) -> Option<PathBuf> {
     let mut h = Sha256::new();
     h.update_str("gaudium-fp8-onescale-1");
@@ -133,7 +133,7 @@ fn cache_of(dir: &Path, model: &Path) -> Option<PathBuf> {
 /// The folder `own` of a checkpoint, which may be a link to a folder of the same name, moved to another
 /// drive: then that one. An error for a link to anything else, for matrices that are links, as they could be
 /// those of another checkpoint or files outside the cache, and for whatever cannot be looked at.
-// TODO(rusty-bends-overhaul): there is no folder yet, or the real one has the checkpoint's name, and every
+// TODO(proof #1217): there is no folder yet, or the real one has the checkpoint's name, and every
 // name in it was seen and is no matrix behind a link.
 fn unlinked(own: &Path) -> Result<PathBuf, String> {
     let at = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
@@ -179,7 +179,7 @@ pub(crate) mod sidx {
 }
 
 /// Per-tensor power-of-two scale exponent: the largest `kb` with `amax * 2^kb <= 240`.
-// TODO(rusty-bends-overhaul): kb is the largest integer with amax * 2^kb <= FP8_MAX (no saturation).
+// TODO(proof #1217): kb is the largest integer with amax * 2^kb <= FP8_MAX (no saturation).
 pub(crate) fn pow2_exponent(amax: f32) -> i32 {
     if weight_scale_quotient(amax).is_none() {
         return 0;
@@ -241,7 +241,7 @@ impl Codes {
 /// (`--fp8-cache`): entry `<name>_onescale`, in the house format with the one scale repeated per
 /// row, so it cannot be taken for a per-row entry of the same matrix. `src` is read only when the
 /// directory does not hold the matrix. A directory that takes no file costs the conversion at every load.
-// TODO(rusty-bends-overhaul): a cache entry is used only when all n scales are one power of two.
+// TODO(proof #1217): a cache entry is used only when all n scales are one power of two.
 pub(crate) fn load_matrix<'a>(
     cache: Option<&Path>,
     name: &str,
@@ -276,7 +276,7 @@ pub(crate) fn load_matrix<'a>(
 }
 
 /// Whether [`load_matrix`] takes the matrix `name` `[n, k]` from `cache`.
-// TODO(rusty-bends-overhaul): a matrix that counts as cached is one a load does not convert.
+// TODO(proof #1217): a matrix that counts as cached is one a load does not convert.
 pub(crate) fn cached(cache: Option<&Path>, name: &str, n: u64, k: u64) -> bool {
     cache.is_some_and(|dir| matches!(cache_scales(dir, &format!("{name}_onescale"), n as usize, k as usize), Ok(Some(_))))
 }
@@ -284,7 +284,7 @@ pub(crate) fn cached(cache: Option<&Path>, name: &str, n: u64, k: u64) -> bool {
 /// The matrices of `all`, `(name, n, k)`, that a load converts, for [`in_memory`]: those `cache` does not
 /// hold. One from the cache is a mapped file. `coded`: the checkpoint holds them in FP8 of its own scales,
 /// and each is BF16 while it is converted ([`fp8_pack::matrix_bf16`]).
-// TODO(rusty-bends-overhaul): never below the codes that are alive at one moment.
+// TODO(proof #1217): never below the codes that are alive at one moment.
 pub(crate) fn conversion<'c, N, I>(cache: Option<&'c Path>, all: I, coded: bool) -> impl Iterator<Item = [u64; 2]> + use<'c, N, I>
 where
     N: AsRef<str>,
@@ -316,7 +316,7 @@ pub(crate) struct LayerKb {
 
 /// The layer's `[64] f32` scale table (`sidx` slots 0..6, rest zero), after checking that
 /// every factor left on a BF16 product stays where the scale-invariant consumers tolerate it.
-// TODO(rusty-bends-overhaul): every factor is a finite power of two; Q/K factors >= 2^-2 (RMS eps
+// TODO(proof #1217): every factor is a finite power of two; Q/K factors >= 2^-2 (RMS eps
 // 1e-5 stays negligible), post-norm input factors in [2^-6, 2^60] (eps 1e-8, BF16 range).
 pub(crate) fn layer_table(layer: usize, ka: [i32; 4], kb: LayerKb) -> Result<[f32; 64], String> {
     let [ka_in, k_ao, ka_mlp, k_act] = ka;
@@ -358,7 +358,7 @@ pub(crate) fn layer_table(layer: usize, ka: [i32; 4], kb: LayerKb) -> Result<[f3
 /// The bound comes from the weights alone: an input whose RMS is 1 has length `sqrt(k)`, so row `c`
 /// gives at most `|| W8_c gain || sqrt(k) 2^ka`. It is reached by an input parallel to that row, so
 /// real values stay some octaves below, where FP8 has the same relative precision.
-// TODO(rusty-bends-overhaul): for every input of RMS <= 1, |V| * 2^vs <= FP8_MAX (no saturation).
+// TODO(proof #1217): for every input of RMS <= 1, |V| * 2^vs <= FP8_MAX (no saturation).
 pub(crate) fn value_exponent(codes: &[u8], gain: &[f32], ka: i32) -> Result<i32, String> {
     let k = gain.len();
     if k == 0 || codes.is_empty() || codes.len() % k != 0 {
@@ -389,7 +389,7 @@ pub(crate) fn value_exponent(codes: &[u8], gain: &[f32], ka: i32) -> Result<i32,
 /// [`value_exponent`] of the values of BF16 `weights`, `[n, k]`, whose input is the mean over streams of
 /// a normed vector times the gains of its stream, `gains` with `k` factors each. It holds for the weights
 /// and the input as they are and rounded to FP8: each is then at most a sixteenth larger.
-// TODO(rusty-bends-overhaul): for every input of RMS <= 1 a stream, |V| * 2^vs <= FP8_MAX (no saturation).
+// TODO(proof #1217): for every input of RMS <= 1 a stream, |V| * 2^vs <= FP8_MAX (no saturation).
 pub(crate) fn bound_exponent(weights: &[f32], gains: &[&[f32]]) -> Result<i32, String> {
     let k = gains.first().map_or(0, |g| g.len());
     if k == 0 || weights.is_empty() || !weights.len().is_multiple_of(k) || gains.iter().any(|g| g.len() != k) {
@@ -416,7 +416,7 @@ pub(crate) fn bound_exponent(weights: &[f32], gains: &[&[f32]]) -> Result<i32, S
 /// Has the layer of `table` ([`layer_table`]) store its values as FP8 `V * 2^vs`. The attention
 /// output is then twice the stored value (the FP8 softmax reports half the sum of its weights), so
 /// the cast of the `o_proj` input takes both factors out.
-// TODO(rusty-bends-overhaul): AO * 2 * V_STORE is the AO of the table with BF16 values.
+// TODO(proof #1217): AO * 2 * V_STORE is the AO of the table with BF16 values.
 pub(crate) fn store_values(layer: usize, table: &mut [f32; 64], vs: i32) -> Result<(), String> {
     let (s, ao) = (2f32.powi(vs), &mut table[sidx::AO as usize]);
     *ao /= 2.0 * s;

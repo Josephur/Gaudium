@@ -114,7 +114,7 @@ use crate::{
     engine::{EngineConfig, GenEngine, GenParams, GenReport},
     model_spec::ModelSpec,
     nic::insight::InsightTap,
-    verified::VisDevice,
+    decisions::VisDevice,
     vision::{preprocess::PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::prefix_cache::PrefixStats;
@@ -284,7 +284,7 @@ impl Link {
         self.send_bf16(row)
     }
 
-    // TODO(rusty-bends-overhaul): a received row holds exactly one entry per
+    // TODO(proof #1217): a received row holds exactly one entry per
     // vocabulary token.
     fn recv_row(&mut self) -> io::Result<(u32, Vec<u16>)> {
         let pos = self.recv_u32()?;
@@ -338,7 +338,7 @@ impl Link {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a call frame's counts never exceed one block.
+    // TODO(proof #1217): a call frame's counts never exceed one block.
     fn recv_call(&mut self, code: u8) -> io::Result<Call> {
         let count = |link: &mut Self| -> io::Result<usize> {
             let n = link.recv_u32()? as usize;
@@ -680,7 +680,7 @@ struct Readouts {
 }
 
 impl Readouts {
-    // TODO(rusty-bends-overhaul): a step never reports more final rows than
+    // TODO(proof #1217): a step never reports more final rows than
     // reply tokens delivered, and a frame belongs to the step before it.
     fn step(&mut self, rows: u64, generated: usize) -> io::Result<()> {
         if let Some((rows, ..)) = self.current.take() {
@@ -728,7 +728,7 @@ struct Views<'a> {
 /// Parent side of one one-lane request: deliver its tokens, forward a
 /// cancel once, and answer the child's DFusion frames with the request's own
 /// tap. The learned head never leaves this process.
-// TODO(rusty-bends-overhaul): a child frame reaches the tap only when the request
+// TODO(proof #1217): a child frame reaches the tap only when the request
 // carries one and the loaded verifier can send that frame; steps strictly increase.
 // A row reaches the request's picker only when the request reads its rows, at
 // most once per output token, in increasing input positions.
@@ -978,7 +978,7 @@ impl Proxy {
         let p_insight = p.insight.as_ref().filter(|_| self.tapped);
         let pace = p.dfusion.as_ref().map(Pace::of);
         let mode = self.mode;
-        // TODO(rusty-bends-overhaul): the request drafts exactly when the child routes it to a verifier.
+        // TODO(proof #1217): the request drafts exactly when the child routes it to a verifier.
         let drafts = !matches!(fusion::route(mode, p.non_speculative, p.force_tokens.is_some(), pace), super::fusion::Route::K0);
         self.feed.begin(prompt.len(), LABEL, if drafts { "drafting" } else { "K=0" });
         let (link, feed) = (&mut self.link, &mut self.feed);
@@ -1461,7 +1461,7 @@ impl Host for LinkHost<'_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): the frames of a step follow its row count
+    // TODO(proof #1217): the frames of a step follow its row count
     // and precede the next step's, so the parent can place every readout.
     fn tapped(&mut self, rows: usize) {
         if self.tap.is_none() {
@@ -1601,7 +1601,7 @@ impl Host for LinkHost<'_> {
         })
     }
 
-    // TODO(rusty-bends-overhaul): only an explicit seed decision can skip
+    // TODO(proof #1217): only an explicit seed decision can skip
     // verification. The owner checks every block's anchor and vocabulary.
     fn fusion(&mut self, call: Call, _generated: &[i32]) -> Reply<Option<[i32; BLOCK]>> {
         let asked = (|| -> io::Result<Reply<Option<[i32; BLOCK]>>> {
@@ -1839,7 +1839,7 @@ mod tests {
 
     #[test]
     fn the_worker_loads_the_precision_the_parent_planned() {
-        use crate::{core::kv_cache::word, engine::fp8_graph::WeightPrecision, verified::KvDtype};
+        use crate::{core::kv_cache::word, engine::fp8_graph::WeightPrecision, decisions::KvDtype};
         let (mut w, mut r) = pair();
         let mut cfg = EngineConfig::new(PathBuf::from("model"), PathBuf::from("kernels"));
         cfg.fp8_act = Some(PathBuf::from("elsewhere/scales.txt"));
