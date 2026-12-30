@@ -184,6 +184,7 @@ pub(super) mod inner {
                 .replace("{carried}", &format!("{:?}", params.pen_carried))
                 .replace("{plain}", &params.non_speculative.to_string())
                 .replace("{spec_k}", &format!("{:?}", params.spec_k))
+                .replace("{draft_tokens}", &params.draft_tokens.to_string())
                 .replace(
                     "{sampler}",
                     &format!(
@@ -458,6 +459,7 @@ pub(super) mod inner {
                 xray: false,
                 per_model: Vec::new(),
                 draft_k: Vec::new(),
+                draft_tokens: None,
                 draft_step: crate::engine::step_opts::StepOpts::default(),
                 vision: true,
                 vision_max_patches: DEFAULT_VISION_MAX_PATCHES,

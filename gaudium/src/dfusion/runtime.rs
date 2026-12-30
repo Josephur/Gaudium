@@ -991,8 +991,9 @@ impl Runtime {
     }
 
     /// Used to label a request before it reaches the queue. A cold seed
-    /// and a category routed to the target both run at K=0.
-    pub(crate) fn uses_drafter(&self, ids: &[i32], request: Request<'_>) -> bool {
+    /// and a category routed to the target both run at K=0. A request that `named` its number of drafts
+    /// is not routed.
+    pub(crate) fn uses_drafter(&self, ids: &[i32], request: Request<'_>, named: bool) -> bool {
         let sh = &self.shared;
         let modes = sh.modes();
         if sh.teacher_only {
@@ -1009,7 +1010,7 @@ impl Runtime {
                 && request.current(self.admission_version()),
         );
         let p = sh.progress.lock().unwrap();
-        (sh.backend != Backend::Seed || p.state.active.is_some()) && !self.bypass(&p.state, task)
+        (sh.backend != Backend::Seed || p.state.active.is_some()) && (named || !self.bypass(&p.state, task))
     }
     fn task(&self, ids: &[i32]) -> (u8, u32) {
         let s = &self.shared;
@@ -1114,7 +1115,8 @@ impl Runtime {
             let collect = listen && progress.learning();
             let capture = listen && o.source.responses();
             let skip =
-                self.bypass(s, task) && params.spec_k.is_none() && params.force_draft_k.is_none();
+                self.bypass(s, task) && params.spec_k.is_none() && params.force_draft_k.is_none()
+                    && !matches!(params.draft_tokens, crate::engine::shared::spec::DraftTokens::Fixed(_));
             let stride = if capture && collect && !seed {
                 sh.stride.load(Ordering::Acquire)
             } else {
@@ -1896,7 +1898,7 @@ mod tests {
             .unwrap()
             .finish(&[-1; 3], &reports);
         assert_eq!(rt.shared.ring.len(), 14);
-        assert!(!rt.uses_drafter(&ids, Request::text(None)));
+        assert!(!rt.uses_drafter(&ids, Request::text(None), false));
         let mut eng = Teacher::default();
         rt.finish_cli(&mut eng).unwrap();
         assert_eq!(eng.counter, 0);
@@ -2590,7 +2592,7 @@ mod tests {
         let mut eng = Teacher::default();
         let o = lab.options("idle");
         let rt = lab.runtime(o.clone());
-        assert!(!rt.uses_drafter(&[], Request::text(None)));
+        assert!(!rt.uses_drafter(&[], Request::text(None), false));
         let before = run(&rt, &mut eng);
         rt.finish_cli(&mut eng).unwrap();
         {
@@ -2599,7 +2601,7 @@ mod tests {
         }
         rt.control("promote", None).unwrap();
         rt.control("modes", Some("paused")).unwrap();
-        assert!(rt.uses_drafter(&[], Request::text(None)));
+        assert!(rt.uses_drafter(&[], Request::text(None), false));
         let after = run(&rt, &mut eng);
         assert_eq!(after.generated_tokens, before.generated_tokens);
         assert!(after.draft_accepted > 0 && before.drafted == 0);

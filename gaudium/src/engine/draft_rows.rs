@@ -41,6 +41,13 @@ impl Rows {
         }
     }
 
+    /// Leaves `most` drafts in the chain. The one behind the last of them sees what its parent sees and
+    /// itself, as a row beside the chain does, so from there on they are such rows.
+    // TODO(proof #1217): the chain never grows, and no row changes what it reads.
+    pub(crate) fn limit(&mut self, most: usize) {
+        self.chain = self.chain.min(most);
+    }
+
     // TODO(proof #1217): rows 0..=chain are the plain block's rows: row r has depth r and
     // sees rows 0..=r alone. A row beside the chain sees its parent's rows and itself, and its parent
     // stands before it one place nearer to the anchor.

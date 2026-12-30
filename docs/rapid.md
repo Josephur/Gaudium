@@ -176,11 +176,47 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 | `next` / `status` / `finish` | Add batches to an open session, inspect progress (`--until-ready`), or drain after queued rounds. |
 | `attach` / `collect` / `cancel` | Reconnect to a detached run, fetch an unfollowed finished run, or withdraw/stop a session. |
 | `report` | Print ranked report from a session ID or directory (`--json` for machine output). |
+| `live` | Open-ended real-time Nano session: `start`, `workload`, `try`, `control`, `status`, `stop` (1 JSON line in/out). |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
 **Key options:** `--kv bf16|fp8` (NemoChonk), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
 
 **Native OpenRattle builds:** When `RATTLE_HOME` and `--sdk` (or `GAUDIUM_RAPID_SDK`) point to the pinned OpenRattle checkout and prebuilt G2CFirm SDK, `build` and `kernels` compile natively with `tools/rattle/native` (`--build auto`, default); otherwise they fall back to Cargo (`--build native` forbids fallback; `--build cargo` forces Cargo). `GAUDIUM_RAPID_NATIVE_CACHE` shares the OpenRattle crate cache across checkouts.
+
+---
+
+## Live session (Nano, real-time single-candidate mode)
+
+For interactive or adaptive search without a 20-candidate batch cap, keep Nano loaded on one yielding card and send one candidate at a time (one command in, one compact JSON line out).
+
+**1. Start a session** (use `--prepare-only` first to verify off card; add `--reload` to reload automatically after clean queue yields when health passes):
+```bash
+tools/rapid live start --model nano --context 262144 --prompt stream --reload
+# Prints: Session ID <SID>  followed by a ready JSON line.
+```
+
+**2. Set the active workload** (`decode`, 8K `prefill`, or deep `prefill` up to loaded `--context`):
+```bash
+tools/rapid live workload <SID> decode --prefix 1024 --rows 1 --samples 5 --control-every 5
+# Or deep prefill:
+tools/rapid live workload <SID> prefill --prefix 245760 --rows 1024 --samples 3 --control-every 5
+```
+
+**3. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.o` kernel — combinable):
+```bash
+tools/rapid live try <SID> --id pri-m128 --priority '{"matrix":128,"depth":32}'
+tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
+tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c
+```
+
+**4. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
+
+**5. Explicit control check, status, and clean stop:**
+```bash
+tools/rapid live control <SID>
+tools/rapid live status <SID>
+tools/rapid live stop <SID>
+```
 
 ---
 

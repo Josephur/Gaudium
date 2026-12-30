@@ -93,6 +93,8 @@ pub struct ServerConfig {
     pub per_model: Vec<(String, ModelRunOptions)>,
     /// DSpine draft widths (one value = fixed, several = adaptive).
     pub draft_k: Vec<u64>,
+    /// Draft tokens of a request that names no number (`--draft-tokens`; `None`: the engine chooses).
+    pub draft_tokens: Option<crate::engine::shared::spec::DraftTokens>,
     /// DSpine draft options of the command line (`StepOpts::set_draft_option`); each DSpine
     /// model takes those it can (`StepOpts::apply_draft_options`).
     pub draft_step: crate::engine::step_opts::StepOpts,
@@ -197,6 +199,8 @@ pub struct ModelRunOptions {
     /// Lookup rows after this model's draft block instead of the server's
     /// (`--draft-lookup <id=L>`; 0: none, and no wider step in its device-memory plan).
     pub draft_lookup: Option<u64>,
+    /// This model's own default number of draft tokens (`--draft-tokens <id=n>`).
+    pub draft_tokens: Option<crate::engine::shared::spec::DraftTokens>,
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
@@ -273,6 +277,7 @@ impl Default for ModelRunOptions {
             draft_beside: None,
             draft_fp8: None,
             draft_lookup: None,
+            draft_tokens: None,
             precision: None,
             lm_head: None,
             own_mtp: false,

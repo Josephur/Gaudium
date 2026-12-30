@@ -1036,7 +1036,7 @@ impl Resident<'_, '_> {
             if use_lookup {
                 return prepare_step(if single && remaining == 1 { 0 } else { k }, adaptive, lane.pos, lane.limit,
                     prompt.len(), &report.generated_tokens, proposal,
-                    || flash.ok_or("missing DFlash2 device")?.choose(s, lane.prev, remaining.try_into()?));
+                    || flash.ok_or("missing DFlash2 device")?.choose(s, lane.prev, remaining.try_into()?).map(|t| t.min(k + 1)));
             }
             let mut inputs = match proposal {
                 Proposal::Empty => Vec::new(),
@@ -1046,7 +1046,7 @@ impl Resident<'_, '_> {
             let next = &mut inputs;
             let max = width_for_ctx(k, lane.pos, lane.limit);
             let mut t = if adaptive && max > 1 {
-                flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?
+                flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?.min(k + 1)
             } else {
                 max
             };
@@ -1092,6 +1092,7 @@ impl Resident<'_, '_> {
             }
             Ok((inputs, StepOrigin::Plain))
         };
+        let most = params.draft_tokens.most();
         let mut next = Vec::new();
         let mut active_origin = StepOrigin::Plain;
 
@@ -1150,17 +1151,20 @@ impl Resident<'_, '_> {
                     token(id)?;
                 }
                 report.stopped_by_eos = eos(params, self.spec, id);
-                Ok(Some((id, report.stopped_by_eos || budget.is_exhausted())))
+                // (no row behind the number of drafts the request takes gives a token)
+                Ok(Some((id, report.stopped_by_eos || budget.is_exhausted() || row >= most)))
             })?;
+            // The card may have accepted rows that the request did not take.
+            r.repicked |= params.draft_tokens.cuts(t - 1);
             part(Phase::Other);
             if n == 0 {
                 break;
             }
             report.launches += 1;
-            report.drafted += (t - 1) as u64;
+            report.drafted += (t - 1).min(most) as u64;
             report.draft_accepted += (n - 1) as u64;
             if t > 1 {
-                for attempts in &mut attempts[..t - 1] {
+                for attempts in &mut attempts[..(t - 1).min(most)] {
                     *attempts += 1;
                 }
                 for v in &mut hits[..n - 1] {
@@ -1176,7 +1180,7 @@ impl Resident<'_, '_> {
                 }
             }
             if let Some(index) = &mut lookup {
-                index.observe_step(active_origin, t, n, last)?;
+                index.observe_step(active_origin, t, n, last || n > most)?;
                 index.push_committed(ids)?;
             }
             let drafted = (t - 1) as u64;
@@ -1195,7 +1199,7 @@ impl Resident<'_, '_> {
             } else {
                 None
             };
-            s.live.step(n as u64, drafted, (n - 1) as u64);
+            s.live.step(n as u64, drafted.min(most as u64), (n - 1) as u64);
             let advance = |s: &mut Session<'_, '_>,
                            lane: &mut Lane,
                            lookup: &mut Option<SuffixLookup>|

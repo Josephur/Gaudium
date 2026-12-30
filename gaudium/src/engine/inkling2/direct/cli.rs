@@ -9,7 +9,7 @@ use super::runtime::{check_host, describe, experts, weights, Engine, Options};
 use crate::engine::direct_close::Left;
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
 use crate::engine::direct_owner::finish_command;
-use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{DraftBudget, SpecConfig, SpecMethod};
 use crate::engine::GenReport;
 use crate::engine::shared::sampling::dev_params;
 use crate::live_profile::{during, Phase};
@@ -23,10 +23,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let (mut hbm_gib, mut verbose, mut plan_only) = (None, false, false);
-    let (mut step_prompt, mut drafting, mut draft_check) = (false, false, false);
+    let (mut step_prompt, mut drafting, mut draft_check, mut draft_trace) = (false, false, false, false);
     let mut widths = None;
     let mut score_last = 0u64;
-    let (mut profile, mut profile_at) = (None, None);
+    let (mut profile, mut profile_at, mut time_at) = (None, None, Vec::new());
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
     let mut diagnostic = dump.is_some();
     let batch = Batch::new("ik2", 1, 64).parse(args, |b, flag, value| {
@@ -38,10 +38,12 @@ fn run(args: &[String]) -> Result<(), String> {
             "--dump" => dump = Some(PathBuf::from(value()?)),
             "--profile" => profile = Some(PathBuf::from(value()?)),
             "--profile-at" => profile_at = Some(number(value()?)?),
+            "--time-at" => time_at = value()?.split(',').map(|v| number(v.trim().into())).collect::<Result<Vec<_>, _>>()?,
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
             "--step-prompt" => step_prompt = true,
             "--draft-check" => (drafting, draft_check) = (true, true),
+            "--draft-trace" => (drafting, draft_trace) = (true, true),
             "--score-last" => score_last = number(value()?)?,
             _ => return Err(b.unknown(flag)),
         }
@@ -119,6 +121,9 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(pos) = profile_at.filter(|&p| p >= max_ctx) {
         return Err(format!("--profile-at {pos} is past the context of {max_ctx}"));
     }
+    if let Some(pos) = time_at.iter().find(|&&p| p >= max_ctx) {
+        return Err(format!("--time-at {pos} is past the context of {max_ctx}"));
+    }
     let mut reqs = batch.read(m.spec.vocab, tokenizer.as_ref())?;
     let mut forced: Vec<Vec<i32>> = Vec::new();
     for (id, ids, n) in &mut reqs {
@@ -172,10 +177,12 @@ fn run(args: &[String]) -> Result<(), String> {
             e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
             e.follow = drafted;
             let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
-            let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
+            let mut policy = drafted.then(|| DraftBudget::new(&counts)).flatten();
             // The steps of this request and their time, by draft count.
             let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
             let mut cycles = 0usize;
+            // With `--draft-trace`, how many drafts of a whole block each token would have kept.
+            let mut kept_at = String::new();
             let prep = e.programs.spent;
             let t = Instant::now();
             let mut next = 0;
@@ -224,11 +231,21 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 cycles += 1;
                 let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
+                if draft_trace && room > 0 {
+                    let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
+                    let row = tried.iter().zip(&picks).take_while(|(a, b)| a == b).count();
+                    kept_at.push_str(&row.to_string());
+                    next = picks[0];
+                    e.kept(1);
+                    e.owner.live.step(1, room as u64, 0);
+                    pos += 1;
+                    continue;
+                }
                 let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
                 if room == 0 {
                     next = during(Phase::Verify, || e.step(next, pos))?;
                     if let Some(p) = &mut policy {
-                        p.observe_acceptance(0, 0);
+                        p.saw(0, 0, Some(e.spent()));
                         let of = ran.entry(0).or_default();
                         *of = (of.0 + 1, of.1 + e.step_ms);
                     }
@@ -247,7 +264,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 e.kept(row + 1);
                 drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.observe_acceptance(room as u64, row);
+                    p.saw(room as u64, row, Some(e.spent()));
                 }
                 let of = ran.entry(room as u64).or_default();
                 *of = (of.0 + 1, of.1 + e.step_ms);
@@ -276,7 +293,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 made as f64 / step_run,
                 if report.stopped_by_eos { ", stopped at EOS" } else { "" }
             );
-            if drafted && forced.is_empty() {
+            if draft_trace {
+                eprintln!("[ik2-direct] {id}: drafts kept behind each token: {kept_at}");
+            } else if drafted && forced.is_empty() {
                 let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
                 eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
                 let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
@@ -318,6 +337,11 @@ fn run(args: &[String]) -> Result<(), String> {
             "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
             prompt_s, gen_s
         );
+        for &pos in &time_at {
+            for line in e.time_at(pos)? {
+                eprintln!("[ik2-direct] {line}");
+            }
+        }
         if let Some(dir) = &profile {
             // The results stand without it: a program the tracer refuses is reported only.
             let pos = profile_at.unwrap_or(end.min(max_ctx - 1));

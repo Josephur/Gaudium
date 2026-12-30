@@ -63,6 +63,7 @@ export function buildBody(messages, s, tools, opts = {}) {
   const seed = num(s.seed); if (seed != null && isFinite(seed) && seed >= 0) b.seed = seed;
   const mt = num(s.max_tokens); if (mt != null && isFinite(mt) && mt > 0) b.max_tokens = mt;
   if (s.method && s.method !== 'default') b.gaudium_method = s.method;
+  if (s.draftSent) b.gaudium_draft_tokens = s.draftSent;   // lib/drafts.js draftPlan
   if (tools && tools.length) b.tools = tools;
   if (s.day) b.gaudium_date = s.day;   // for a template that writes the date into the prompt (lib/tree.js chatDay)
   if (s.a2ui) b.gaudium_a2ui = gaudiumA2ui();   // this page draws A2UI surfaces: the server adds the model's instructions

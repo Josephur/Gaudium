@@ -353,7 +353,33 @@ void main(tensor scores, tensor cursor, tensor P, tensor stats, int T, int nch, 
                     int5 cn = {0, row + 1, b, 0, 0};
                     n0 = NEG; n1 = NEG; n2 = NEG; n3 = NEG;
 #ifdef PIPE8   // eight exp chains per iteration (two 256-column blocks): for an exp whose chain is too short for four to fill the VPU
-                    for (int j = 0; j < C; j += 512) { PIPE_S1(j) PIPE_S1(j + 256) PIPE_S2(j) PIPE_S2(j + 256) }
+                    // Load the current row from VLM and the next from the tensor
+                    // before the first store. This lets the scheduler overlap the
+                    // loads with all eight exponentials. Preserve the order of
+                    // contributions to each of the four maxima and sums.
+#define NEXT_SCORE(i) cn[0] = j + 64 * (i); float64 y##i = v_f32_ld_tnsr_b(cn, scores)
+#define STORE_PAIR(i, a, b_) { float128 pair; pair.v1 = a; pair.v2 = b_; \
+                               int5 oc = {j + 64 * (i), row, b, 0, 0}; \
+                               v_bf16_st_tnsr(oc, P, v_convert_f32_to_bf16_all_b(pair)); }
+                    for (int j = 0; j < C; j += 512) {
+                        const int q = j >> 6;
+                        float64 x0 = XP[xb + q], x1 = XP[xb + q + 1], x2 = XP[xb + q + 2], x3 = XP[xb + q + 3];
+                        float64 x4 = XP[xb + q + 4], x5 = XP[xb + q + 5], x6 = XP[xb + q + 6], x7 = XP[xb + q + 7];
+                        NEXT_SCORE(0); NEXT_SCORE(1); NEXT_SCORE(2); NEXT_SCORE(3);
+                        NEXT_SCORE(4); NEXT_SCORE(5); NEXT_SCORE(6); NEXT_SCORE(7);
+                        n0 = v_f32_max_b(n0, y0); n1 = v_f32_max_b(n1, y1); n2 = v_f32_max_b(n2, y2); n3 = v_f32_max_b(n3, y3);
+                        n0 = v_f32_max_b(n0, y4); n1 = v_f32_max_b(n1, y5); n2 = v_f32_max_b(n2, y6); n3 = v_f32_max_b(n3, y7);
+                        XP[nb + q] = y0; XP[nb + q + 1] = y1; XP[nb + q + 2] = y2; XP[nb + q + 3] = y3;
+                        XP[nb + q + 4] = y4; XP[nb + q + 5] = y5; XP[nb + q + 6] = y6; XP[nb + q + 7] = y7;
+                        float64 e0 = DEXP(SQK(x0 - m)), e1 = DEXP(SQK(x1 - m)), e2 = DEXP(SQK(x2 - m)), e3 = DEXP(SQK(x3 - m));
+                        float64 e4 = DEXP(SQK(x4 - m)), e5 = DEXP(SQK(x5 - m)), e6 = DEXP(SQK(x6 - m)), e7 = DEXP(SQK(x7 - m));
+                        s0 = s0 + e0; s1 = s1 + e1; s2 = s2 + e2; s3 = s3 + e3;
+                        s0 = s0 + e4; s1 = s1 + e5; s2 = s2 + e6; s3 = s3 + e7;
+                        STORE_PAIR(0, e0, e1) STORE_PAIR(2, e2, e3)
+                        STORE_PAIR(4, e4, e5) STORE_PAIR(6, e6, e7)
+                    }
+#undef STORE_PAIR
+#undef NEXT_SCORE
 #else
                     for (int j = 0; j < C; j += 256) { PIPE_S1(j) PIPE_S2(j) }
 #endif

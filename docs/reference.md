@@ -362,11 +362,17 @@ Usage:
                                             accessibility, NIC pcs_link_toggles, and host
                                             sysctl/THP summary; respects --no-comm-layer).
                                             Exit 0 clean, 2 warnings, 1 blocked
-  gaudium --no-comm-layer --nic-firmware <image> --nic-selftest
+  gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card
+                                            with the compiled kernels, checked bit for bit
+                                            against the host (docs/host-tuning.md). Needs no
+                                            model. Exit 1 also when it fails
+  gaudium --nic-selftest <image>
                                             Check the engine's firmware on the card's NIC
                                             cores against the engine's own model of it, at
                                             the shapes of a real model (opens the card; no
-                                            model is loaded; docs/nic-cores.md)
+                                            model is loaded; docs/nic-cores.md).
+                                            --nic-selftest-worker is its internal second
+                                            process
   gaudium --mme-firmware <image> --mme-selftest
                                             Check external MME Engine ARC firmware
                                             (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:
@@ -1199,8 +1205,15 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
-                        A request turns drafting off for itself with
-                        "gaudium_method":"0".
+  --draft-tokens <n>    Draft tokens a step may use when a request names no number:
+                        auto (default: the engine chooses), off, a number such as 3
+                        (that many in every step with room for them) or max:3 (the
+                        engine chooses, never above 3). <id>=<n> sets it for one
+                        model (repeatable). It holds for every drafter: DSpine,
+                        DFlash2, MTP and assistant. A number that a served drafter
+                        cannot do is refused at the start with the allowed range. A
+                        request sets its own with "gaudium_draft_tokens". The reply
+                        is the same at every number, only the speed changes.
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
@@ -2527,6 +2540,9 @@ Generate options:
                         prompt tile with its engine and times, and prints the time of
                         that step; --profile-at <pos> takes the step at another
                         position (its result is meaningless, its work is not).
+                        --time-at <pos,...> times the widest prompt tile at
+                        each position, its graphs by kind and the steps by draft
+                        count, without reading up to there.
                         --score-last <n> scores the last n tokens of every prompt as
                         its forced continuation and prints their mean NLL.
                         --draft writes with the checkpoint's block drafter
@@ -2535,6 +2551,9 @@ Generate options:
                         tokens. --draft-k <list> names the draft counts a step
                         chooses between by acceptance and time (1 to 7, default
                         7,3,1; one count is fixed).
+                        --draft-trace prints, behind every token of a greedy
+                        reply, how many of a whole block's drafts would have
+                        been kept, to compare rules for the draft count.
                         --precision hybrid-moe-fp8 runs the experts in FP8 (default
                         BF16).
                         --plan-only prints the memory plan and packs every weight
@@ -2708,6 +2727,10 @@ Generate options:
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest
                         listed in the replay form, else at the narrowest)
+  --draft-tokens <n>    Draft tokens a step may use: auto (default), off, a number
+                        such as 3, or max:3 (the engine chooses, never above 3). A
+                        number runs in the narrowest loaded --draft-k step that
+                        covers it. The output is unchanged. Needs --spec
   --sweep-draft-k       Measurement: with several --draft-k widths, run every request once
                         per listed width as a fixed-width run, then once with the width
                         policy (one engine load for a whole width sweep)

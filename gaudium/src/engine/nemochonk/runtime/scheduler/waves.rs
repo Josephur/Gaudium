@@ -102,7 +102,7 @@ impl Cohorts {
                     && cfg.builtin_mtp_depth > 0
                     && cfg.prompt_lookup_max == 0
                     && (!cfg.adaptive_depth
-                        || a.job.params.spec_k.or(a.job.params.force_draft_k).is_some())
+                        || a.fixed_drafts())
                     && a.spec_enabled()
                     && a.pending_drafts.is_none()
                     && a.draft_capacity(cfg.max_ctx) > 0

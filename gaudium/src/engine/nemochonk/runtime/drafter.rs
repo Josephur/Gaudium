@@ -27,7 +27,19 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("mtp", &[DEFAULT_MTP_DEPTH as u64])],
         beside_widths: None,
+        lookup: Some(lookup_drafts),
     };
+
+/// The most drafts this process lets a prompt lookup put in a step beside `kind`.
+fn lookup_drafts(kind: &str) -> u64 {
+    let width = if kind == "mtp" { super::engine::lookup_max_from_env().unwrap_or(0) } else { 0 };
+    longest_lookup(width, prompt_lookup_min()) as u64
+}
+
+/// A lookup of `width` drafts that is on only with a shortest match `min`.
+pub(crate) fn longest_lookup(width: usize, min: Option<usize>) -> usize {
+    min.map_or(0, |_| width)
+}
 
 /// Identifies which speculative drafter occupies the generic drafter slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

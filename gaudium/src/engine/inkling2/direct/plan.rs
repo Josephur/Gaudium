@@ -557,8 +557,13 @@ pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
     let block = d.drafter.as_ref().map_or(1, |c| c.block);
     let mut steps: Vec<(u64, usize, u64)> = own.iter().flat_map(|&nch| lane_rows(d).map(move |t| (nch, 1, t))).collect();
     steps.extend(shared.iter().flat_map(|&nch| shared_shapes(p.lanes, block).map(move |(n, t)| (nch, n, t))));
+    let drafter = super::draft::geom(d, p.max_ctx, p.tile)?;
     let need = |&(nch, n, t): &(u64, usize, u64)| -> Result<u64, String> {
-        let l = if n == 1 { lane_lower(d, p, nch, t)? } else { lanes_lower(d, p, nch, t, n)? };
+        let l = match &drafter {
+            _ if n > 1 => lanes_lower(d, p, nch, t, n)?,
+            Some(g) => super::draft::step(g, d, p, nch, t)?,
+            None => lane_lower(d, p, nch, t)?,
+        };
         Ok(bind::scratch(&l)?.1)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -1044,7 +1049,7 @@ mod tests {
             let lengths: std::collections::BTreeSet<u64> = (1..=most).flat_map(|n| [crate::engine::inkling2::step_bucket(n, most), if lanes > 1 { lanes_chunks(n, most) } else { 1 }]).collect();
             for &nch in &lengths {
                 for t in lane_rows(&d) {
-                    let need = fits(lane_lower(&d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
+                    let need = fits(draft::step(&g, &d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
                     (own, first) = (own.max(need), if (nch, t) == (most, 8) { need } else { first });
                     if t > 1 {
                         fits(draft::block(&g, nch, t, 1).unwrap(), &|| format!("a block for {t} rows over {nch} chunks"));

@@ -9703,6 +9703,35 @@ static const Case CASES[] = {
          return std::string();
      }},
     {"ga_softmax_ring", case_ga_softmax_ring},
+    {"attn_softmax_chunkx", [](Glue& g) -> std::string {
+        // Compare the eight-chain pipeline with the same arithmetic staged one row at a time.
+        // First page wholly visible, second causal, last fully masked. A single row tests the drain alone.
+        for (uint32_t columns : {256u, 512u, 1024u, 3840u, 4096u}) {
+            for (uint32_t rows : {1u, 3u, 17u}) {
+                constexpr uint32_t pages = 3, origin = 4096;
+                Buf x(DATA_F32, {columns, rows, pages}), cursor(DATA_I32, {1});
+                Buf p(DATA_BF16, x.sizes), stats(DATA_F32, {64, 2, rows, pages});
+                Buf expected(DATA_BF16, x.sizes), reference(DATA_F32, stats.sizes);
+                // Vary the input base in 256-byte increments without changing the tensor shape.
+                std::vector<uint8_t> storage(x.bytes.size() + 768);
+                auto base = (reinterpret_cast<uintptr_t>(storage.data()) + 255) & ~uintptr_t{255};
+                x.sparse = reinterpret_cast<uint8_t*>(base + (rows % 3) * 256);
+                auto* scores = reinterpret_cast<float*>(x.sparse);
+                for (size_t j = 0; j < x.count(); ++j) scores[j] = float(int(j * 17713 % 3571) - 1785) / 32;
+                scores[12] = NAN;
+                scores[31] = -INFINITY;
+                if (rows > 1) scores[columns + 57] = INFINITY;
+                cursor.i32()[0] = origin + columns;
+                const std::vector<uint32_t> args{rows, pages, columns, 0, 0, origin};
+                auto e = simulate(g, "attn_softmax_chunkxs", {&x, &cursor}, {&expected, &reference}, args, nullptr, false, rows, pages);
+                if (e.empty()) e = simulate(g, "attn_softmax_chunkx", {&x, &cursor}, {&p, &stats}, args, nullptr, false, rows, pages);
+                if (!e.empty()) return e;
+                if (expected.bytes != p.bytes || reference.bytes != stats.bytes)
+                    return "different probabilities or statistics at " + std::to_string(rows) + " rows of " + std::to_string(columns);
+            }
+        }
+        return "";
+    }},
     {"attn_softmax_pack", [](Glue& g) -> std::string {
          using Bounds = std::vector<std::pair<int32_t, int32_t>>;
          // short and long texts, one across a column block, an empty row; then tiles full of texts whose rows run in fours

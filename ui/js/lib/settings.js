@@ -8,6 +8,7 @@ export const DEFAULTS = {
   showReasoning: 'stream',    // stream: open while it streams, then folds | always | never
   temperature: '', top_k: '', top_p: '', min_p: '', seed: '', max_tokens: '',
   method: 'default',          // gaudium_method: default (greedy -> engine greedy default, sampled -> sampled default) or a loaded run
+  draftTokens: {},            // gaudium_draft_tokens by model id: 'auto', 'off', '3' or 'max:3'; no entry = the server's default (lib/drafts.js)
   sendReasoning: true,        // send earlier turns' reasoning back (the template re-renders it; prefix reuse matches)
   pdfMode: 'text',            // text | images
   videoFps: 2,                // frames per second of video time drawn from an attached video file (the model's own rate is 2)

@@ -5,6 +5,8 @@ import { Icon } from './icons.js';
 import { methodInfo, greedyOnly, fmtInt, fmt1 } from '../lib/stats.js';
 import { profileLines } from '../lib/profile.js';
 import { methodPickLabel } from '../lib/methods.js';
+import { draftHelp } from '../lib/drafts.js';
+import { DraftPick } from './drafts.js';
 import { placementOf, drafterNames, thinkingFixed } from '../lib/model.js';
 import { busyInfo, telemetryLine } from '../lib/card.js';
 import { WaterfallPanel } from './readout.js';
@@ -43,7 +45,7 @@ function Seg({ value, options, onChange, label, disabled = false }) {
   return html`<div class="seg-ctl" role="radiogroup" aria-label=${label}>${options.map(([v, t]) => html`<button type="button" role="radio" disabled=${disabled} aria-checked=${value === v} class=${value === v ? 'on' : ''} onClick=${() => onChange(v)}>${t}</button>`)}</div>`;
 }
 
-export function SettingsDialog({ settings, vision = true, video = false, set, onClose, props, methods, efforts, mcp, mcpAct, proxyEnabled, tab0, greedyOnlyList, greedyMethod, sampledMethod }) {
+export function SettingsDialog({ settings, vision = true, video = false, set, onClose, props, methods, efforts, mcp, mcpAct, proxyEnabled, tab0, greedyOnlyList, greedyMethod, sampledMethod, drafts, onDrafts }) {
   const [tab, setTab] = useState(tab0 || 'general');
   const s = settings;
   const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
@@ -92,6 +94,8 @@ export function SettingsDialog({ settings, vision = true, video = false, set, on
         ${num('seed', 'Seed', 'Empty = a new random seed per message. The same seed gives the same reply, with or without speculation.', '1')}
         ${num('max_tokens', 'Max tokens', 'Empty = until the context is full.', '1')}
       </div>
+      <${Field} id="s-drafts" label="Draft tokens" help=${`How many tokens the drafter guesses ahead in each step. The reply is the same at every number, only the speed changes. ${draftHelp(drafts.range, drafts.range && drafts.range.max ? methodInfo(greedyMethod || sampledMethod || '').short : '')}${drafts.why && drafts.range && drafts.range.max ? ` ${drafts.why}` : ''} Kept for each model.`}>
+        <${DraftPick} id="s-drafts" plan=${drafts} onPick=${onDrafts} /></${Field}>
       <${Field} id="s-method" label="Speculative method" help="Which of the engine's loaded runs serves the request (gaudium_method). The default picks the greedy or the sampled default. Off runs the request without speculation (plain decoding, the reference every speculative run is exact to). Greedy-only runs (external drafters, trees, auto) run greedy (temperature 0) when picked, shown by a “greedy” chip next to the method.">
         ${methods.length > 1 ? html`<select id="s-method" value=${s.method} onChange=${(e) => set('method', e.target.value)}><option value="default">engine default</option>${methods.map((m) => html`<option value=${m}>${methodPickLabel(m)} (${m})${greedyOnly(m, greedyOnlyList) ? ' · greedy only' : ''}</option>`)}</select>` : html`<div class="notice">This model's engine runs one method: ${methodInfo(methods[0] || greedyMethod || sampledMethod || '').label}.</div>`}</${Field}>` : null}
     ${tab === 'reasoning' ? html`

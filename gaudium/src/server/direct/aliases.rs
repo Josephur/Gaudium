@@ -3085,6 +3085,7 @@ mod tests {
             xray: false,
             per_model,
             draft_k: Vec::new(),
+            draft_tokens: None,
             draft_step: crate::engine::step_opts::StepOpts::default(),
             vision: true,
             vision_max_patches: 8192,

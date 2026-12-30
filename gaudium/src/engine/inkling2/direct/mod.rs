@@ -520,13 +520,12 @@ mod tests {
             let mut routes = Routes::new(words);
             let nch = plan::chunks(&d, max_ctx);
             let mut runs = vec![];
-            for l in [draft::block(&g, nch, g.c.block, 1).unwrap(), draft::context(&g, 8).unwrap(), draft::context(&g, 1).unwrap()] {
+            let whole = [1, 2, 4, 8].map(|rows| draft::step(&g, &d, &p, nch, rows).unwrap());
+            for l in [draft::block(&g, nch, g.c.block, 1).unwrap()].into_iter().chain(whole) {
                 let names = draft::step_names(&g, &d, &l, &bufs, 0).unwrap();
                 runs.push((l, names));
             }
-            for rows in draft::COUNTS.map(|n| n + 1) {
-                runs.push((plan::lane_lower(&d, &p, nch, rows).unwrap(), bufs.clone()));
-            }
+            runs.push((plan::lane_lower(&d, &p, nch, 1).unwrap(), bufs.clone()));
             let steps = runs.len();
             let key = PromptKey::Context(p.tile);
             let (l, _) = runtime::prompt_graph(&d, Some(&g), max_ctx, key).unwrap();

@@ -534,7 +534,7 @@ pub fn start_for_device() -> Option<NicCores> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -549,7 +549,7 @@ mod tests {
     }
 
     /// A link over ordinary memory, with a "core" played by the test.
-    fn fake(words: &mut Vec<u32>) -> CoreLink {
+    pub(in crate::nic) fn fake(words: &mut Vec<u32>) -> CoreLink {
         let c = CoreLink {
             base: words.as_mut_ptr(),
             bytes: (words.len() * 4) as u64,

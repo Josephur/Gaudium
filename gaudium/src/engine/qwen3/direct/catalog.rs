@@ -18,7 +18,7 @@ pub(super) const ATTN_POST_F32_PIN:[u8;48]=pin("5b22baf82c03d6598c2d4ead2ca1a741
 pub(super) const ATTN_PREP_PIN:[u8;48]=pin("29b93d4862ef2f686b620a8681a56ebfa00b05c9ebe37a00b1f353592d41cb5967288ba3f4823c39217d70ddb7754378");
 // Prompt rows: every TPC takes a block of rows of all 28 head points.
 const ATTN_PREPR_PIN:[u8;48]=pin("ecf9bddc555901172e6925eca1460131acd7ac88a7e256c4a62d3ec2c5548c104b547f60a252bd41f2657f9819a6537c");
-pub(super) const ATTN_SOFTMAX_CHUNKX_PIN:[u8;48]=pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb");
+pub(super) const ATTN_SOFTMAX_CHUNKX_PIN:[u8;48]=pin("917e9fb751a1ea4441bfffa917101054d0956934c79f0ad697f2b5a6d2c36804f479a1174371469ed0ed2e0b3e9e23a8");
 const DF_ATTN_PREP_PIN:[u8;48]=direct_dflash2::ATTN_PREP.1;
 const DF_CTX_PIN:[u8;48]=direct_dflash2::CTX.1;
 const DF_IDS_PIN:[u8;48]=direct_dflash2::IDS.1;
