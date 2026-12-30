@@ -499,8 +499,13 @@ const STAND_IN: u64 = 0x1001_6000_0000_0000;
 pub(super) fn short_of_commands(d: &G4Dims, ctx: u32, beside: &Extra, ks: &Widths, encoders: usize) -> Result<bool> {
     use g2cf_exec::{arena::Arena, runtime::dag::MAX_STOCK_SHARED_BYTES, tpc::KERNEL_BYTES};
     let bytes = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
-    let layout = Layout::build(d, ctx, beside, STAND_IN, bytes)?;
-    let data = [Arena::hbm(STAND_IN, bytes)?.backing()];
+    let mut layout = Layout::build(d, ctx, beside, STAND_IN, bytes)?;
+    let mut data = vec![Arena::hbm(STAND_IN, bytes)?.backing()];
+    if let units @ 1.. = Layout::unit_bytes(d) {
+        let area = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.persistent(units, 128)?;
+        layout = layout.with_units(area)?;
+        data.push(area);
+    }
     let text = Arena::hbm((STAND_IN + bytes).next_multiple_of(KERNEL_BYTES), KERNEL_BYTES)?.backing();
     let kernels = Kernels::host(None, &data, text)?;
     let emit = Emit::new(&kernels, &layout);
@@ -1031,6 +1036,11 @@ impl Resident {
             if layout.total() != planned.total() {
                 return Err(format!("Gemma 4 Direct layout of {} bytes differs from its plan of {}", layout.total(), planned.total()).into());
             }
+            let layout = match Layout::unit_bytes(d) {
+                0 => layout,
+                _ if std::env::var("GAUDIUM_G4_UNITS").is_ok_and(|v| v == "0") => layout,
+                n => layout.with_units(session.alloc_sram_aligned(n, 128)?.span())?,
+            };
             let lanes = match lanes {
                 Some((n, kept)) => {
                     let bytes = LaneLayout::plan(&layout, n, kept)?.bytes.total();
@@ -1861,8 +1871,14 @@ pub(crate) fn host_check(d: &G4Dims, ctx: u32, beside: &Extra, lanes: Option<(u3
     const BASE: u64 = 0x1001_6000_0000_0000;
     let window = g2cf_exec::tpc::KERNEL_BYTES;
     let arena = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
-    let layout = Layout::build(d, ctx, beside, BASE, arena)?;
+    let mut layout = Layout::build(d, ctx, beside, BASE, arena)?;
     let mut data = vec![g2cf_exec::arena::Arena::hbm(BASE, arena)?.backing()];
+    let units = Layout::unit_bytes(d);
+    if units > 0 {
+        let area = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.persistent(units, 128)?;
+        layout = layout.with_units(area)?;
+        data.push(area);
+    }
     let mut end = BASE + arena;
     let lanes = match lanes {
         Some((n, kept)) => {

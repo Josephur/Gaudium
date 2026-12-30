@@ -19,7 +19,7 @@
 //! engine's dependency inference adds no edges for a rewrite).
 use super::kernels::{rows, Bind, Cast, Front, Kernels, Merge, Query, Sight};
 use super::plan::{global_el, prompt_layers, score_el, Acts, Decoder, Dense, Drafter, Embedder, LayerKv, Layout, Ring, CHUNK, MAX_ROWS, STEP_ROWS, TILE};
-use crate::engine::direct_dense::{bf16_nk, f32_rows, fp8_f32_rows, fp8_nk, fp8_scores, product_blocks};
+use crate::engine::direct_dense::{bf16_nk, f32_rows, f32_tiles, fp8_f32_rows, fp8_nk, fp8_scores, product_blocks};
 use crate::engine::fp8_onescale::sidx;
 use crate::engine::direct_list::merge_pair_by;
 use crate::engine::direct_spare::ByWidth;
@@ -260,6 +260,7 @@ impl<'a> Emit<'a> {
         v.extend(self.l.glob.scores);
         v.extend(self.l.glob.probs);
         v.extend(self.l.glob.values.iter().flatten());
+        v.extend(self.l.glob.units.iter().flatten().flatten());
         v
     }
 
@@ -498,6 +499,9 @@ impl<'a> Emit<'a> {
     // weights are gathered.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chunk_run(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, first: u32, count: u32) -> Result<()> {
+        if let Some(places) = self.m.glob.units {
+            return self.unit_run(p, b, layer, a, n, first..first + count, places);
+        }
         let slot = |c: u32| ((c - first) % 2) as usize;
         let mut blocks = 1;
         for c in first..first + count {
@@ -513,6 +517,41 @@ impl<'a> Emit<'a> {
                 self.score(p, layer, a.gqb, n, c + 1, 1, slot(c + 1))?;
             }
             self.gather(p, b, layer, n, [c, 1], blocks, slot(c))?;
+        }
+        Ok(())
+    }
+
+    /// The same in units of one query head's rows against one chunk, whose scores and weights stay in SRAM: the
+    /// matrix engine scores a unit in one of `places` while the kernels weigh the unit before it in the other,
+    /// and then takes that one's weights to the values.
+    // TODO(proof #1217): the units cover every row of every query head and chunk once, and one that takes a
+    // place waits for the last reader of what lay there.
+    #[allow(clippy::too_many_arguments)]
+    fn unit_run(&self, p: &mut Prog, b: Bind<'_, '_>, layer: usize, a: &Acts, n: u32, chunks: std::ops::Range<u32>, places: [[Span; 2]; 2]) -> Result<()> {
+        p.mark(format!("layer {layer} chunks {}..{} units", chunks.start, chunks.end));
+        let (kv, gl) = (self.m.seen[layer], self.m.glob);
+        let ([_, rk, _], [nkv, dh, r]) = self.chunk_shape(n);
+        let (gq, cur) = (r / n, lead(a.flow.cursor, 4)?);
+        let (n64, dh64, keys) = (u64::from(n), u64::from(dh), u64::from(n) * u64::from(CHUNK));
+        let of = |s: Span, i: u32, bytes: u64| part(s, u64::from(i) * bytes, bytes);
+        let mut waiting: Option<(Vec<Operation>, [Span; 2], Span)> = None;
+        let heads = chunks.flat_map(|c| (0..nkv * gq).map(move |head| (c, head)));
+        for ((c, head), turn) in heads.zip([0, 1].into_iter().cycle()) {
+            let (group, at) = (c * nkv + head / gq, c * nkv * gq + head);
+            let [sc, pr] = [lead(places[turn][0], keys * 4)?, lead(places[turn][1], keys * 2)?];
+            let (q, k) = (of(a.gqb, head, n64 * dh64 * 2)?, of(kv.k, group, rk)?);
+            let score = f32_tiles(n, dh, CHUNK, BLayout::Nk, [n, CHUNK], [q, k, sc])?;
+            p.extend(score.into_iter().map(Operation::Fp32).collect(), &[q, k], &[sc]);
+            let st = of(gl.stats, at, n64 * 512)?;
+            p.push(self.k.soft_chunk(b, [sc, cur, pr, st], CHUNK, n, 1, n, c * CHUNK, 1, self.sight, None)?, &[sc, cur], &[pr, st]);
+            let (v, out) = (of(kv.v, group, rk)?, of(gl.part, at, n64 * dh64 * 4)?);
+            let value = f32_rows(n, CHUNK, dh, BLayout::Kn, [pr, v, out])?;
+            if let Some((ops, reads, out)) = waiting.replace((value, [pr, v], out)) {
+                p.extend(ops, &reads, &[out]);
+            }
+        }
+        if let Some((ops, reads, out)) = waiting {
+            p.extend(ops, &reads, &[out]);
         }
         Ok(())
     }

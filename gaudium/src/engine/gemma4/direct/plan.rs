@@ -7,7 +7,7 @@
 //! the programs. A context that does not fit is refused with its byte count.
 use super::block::{self, Block, BlockDraft};
 use crate::core::kv_cache::KV8_TABLE_LEN;
-use crate::engine::{direct_lanes::LaneKeep, direct_row_list::LIST_BYTES};
+use crate::engine::{direct_lanes::LaneKeep, direct_pages::joint::Slots, direct_row_list::LIST_BYTES};
 use crate::engine::gemma4::{G4Dims, G4_CHUNK};
 use crate::engine::insight::direct::Blocks;
 use crate::model_spec::ModelSpec;
@@ -315,6 +315,8 @@ pub(crate) struct Glob {
     /// One chunk's FP8 values in halves of 256 channels `{256, CHUNK, dh / 256, nkv}`, for a tile's
     /// products over either pair of score buffers.
     pub(crate) values: Option<[Span; 2]>,
+    /// The places in SRAM of a tile's [`UNIT`]s, scores and weights each, which the units take in turn.
+    pub(crate) units: Option<[[Span; 2]; 2]>,
     /// Every chunk's partial output f32 `{dh, gq rows, nkv chunks}` (of a tile over FP8 values
     /// `{256, gq rows, dh / 256, nkv chunks}`) and statistics `{64, 2, gq rows, nkv chunks}`,
     /// chunk-major.
@@ -552,6 +554,9 @@ pub(crate) fn score_el(d: &G4Dims) -> u64 {
     if d.kv8 { 2 } else { 4 }
 }
 
+/// Scores (f32) and weights (bf16) of a unit: the rows of a tile in one query head, against one chunk.
+const UNIT: [u64; 2] = [TILE as u64 * CHUNK as u64 * 4, TILE as u64 * CHUNK as u64 * 2];
+
 pub(super) struct Bump {
     arena: Arena,
     base: u64,
@@ -662,6 +667,18 @@ fn acts(a: &mut Bump, d: &G4Dims, rows: u32, hp: u64, flow: Flow, x: [Span; 2], 
 }
 
 impl Layout {
+    /// SRAM in which a tile's global attention keeps its scores and weights: none over FP8 keys and values.
+    pub(crate) fn unit_bytes(d: &G4Dims) -> u64 {
+        if d.kv8 { 0 } else { Slots::bytes(UNIT, 2).expect("places of a unit") }
+    }
+
+    /// The layout with `area` ([`Self::unit_bytes`]) for those.
+    pub(crate) fn with_units(mut self, area: Span) -> Result<Self, String> {
+        let places = Slots::cut(area, UNIT, 2).map_err(|e| e.to_string())?;
+        self.dec.glob.units = Some([0, 1].map(|i| [places.span(i, 0), places.span(i, 1)]));
+        Ok(self)
+    }
+
     /// The bytes a load of `ctx` positions takes (a layout built at [`PLAN_BASE`]).
     pub(crate) fn plan(d: &G4Dims, ctx: u32, extra: &Extra) -> Result<Self, String> {
         Self::build(d, ctx, extra, PLAN_BASE, u64::MAX)
@@ -946,6 +963,7 @@ impl Layout {
         let glob = Glob {
             scores: [vec(&mut a, chunk_b * score_el(d), &mut sb)?, vec(&mut a, chunk_b * score_el(d), &mut sb)?],
             probs: [vec(&mut a, chunk_b * global_el(d), &mut sb)?, vec(&mut a, chunk_b * global_el(d), &mut sb)?],
+            units: None,
             values: d.kv8.then(|| {
                 let mut one = || vec(&mut a, u64::from(CHUNK) * g_dh * g_nkv, &mut sb);
                 Ok::<_, String>([one()?, one()?])
