@@ -28,19 +28,27 @@ fn the_option_takes_the_card_or_says_why_not() {
 
     let (plain, code) = run(&GENERATE, &card, &[]);
     assert!(code == Some(1) && plain.contains("no-model") && !plain.contains("own-card-lock"), "{plain}");
-    // the same end of the same command, now behind the lock
+    // On a host with an installed queue link (/etc/gaudium-live), the binary must refuse --own-card-lock;
+    // on a host without one, it takes the lock and reaches the same end of the command.
+    let host_has_queue = Path::new(gaudium::live_report::SITE).symlink_metadata().is_ok();
     let (own, code) = run(&join(&["--own-card-lock"], &GENERATE), &card, &[]);
-    assert!(code == Some(1) && own.contains(HELD) && own.contains(plain.lines().last().unwrap()), "{own}");
+    if host_has_queue {
+        assert!(code == Some(2) && own.contains("this machine has a card queue") && own.contains(gaudium::live_report::SITE) && !own.contains(HELD), "{own}");
+    } else {
+        assert!(code == Some(1) && own.contains(HELD) && own.contains(plain.lines().last().unwrap()), "{own}");
+    }
 
     let queue = [("GAUDI_LIVE_DIR", "x")];
-    let refused: [(&[&str], &[(&str, &str)], i32, &str); 6] = [
+    let mut refused: Vec<(&[&str], &[(&str, &str)], i32, &str)> = vec![
         (&GENERATE, &queue, 2, "this machine has a card queue (GAUDI_LIVE_DIR is set)"),
-        (&GENERATE, &[("GAUDIUM_CARDS", "01:00.0")], 2, "it holds one card, but GAUDIUM_CARDS is set"),
         (&["--generate", "--cards", "01:00.0", "--model", "m", "--kernels", "k", "--prompt", "hi"], &[], 1, "does not go together with --cards"),
         (&["--serve", "--model", "m", "--kernels", "k", "--cards", "01:00.0"], &[], 1, "does not go together with --cards"),
         (&["--serve", "--model", "m", "--kernels", "k", "--card-queue", "tool"], &[], 1, "does not go together with --card-queue"),
         (&["--inspect-model", "no-model"], &[], 2, "goes in front of a command that opens the card"),
     ];
+    if !host_has_queue {
+        refused.push((&GENERATE, &[("GAUDIUM_CARDS", "01:00.0")], 2, "it holds one card, but GAUDIUM_CARDS is set"));
+    }
     for (args, vars, want, why) in refused {
         let (said, code) = run(&join(&["--own-card-lock"], args), &card, vars);
         assert!(code == Some(want) && said.contains(why) && !said.contains(HELD), "{args:?}: {code:?} {said}");

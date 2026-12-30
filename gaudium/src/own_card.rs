@@ -141,8 +141,12 @@ fn unknown_library(why: &str) -> Option<String> {
 // TODO(rusty-bends-overhaul): the grant is written only by the process that has the lock, on a machine without a sign
 // of a queue, after the driver said that nobody has the card open.
 pub fn take() -> Result<(), String> {
+    take_at(Path::new(crate::live_report::SITE))
+}
+
+fn take_at(site: &Path) -> Result<(), String> {
     let because = |e: String| format!("{FLAG}: {e}");
-    if let Some(sign) = queue_sign(|name| std::env::var_os(name), Path::new(crate::live_report::SITE)) {
+    if let Some(sign) = queue_sign(|name| std::env::var_os(name), site) {
         return Err(because(format!("this machine has a card queue ({sign}). Start the program through it, without {FLAG}")));
     }
     if let Some(name) = CARDS.into_iter().find(|name| std::env::var_os(name).is_some()) {

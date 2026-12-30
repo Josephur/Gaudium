@@ -91,7 +91,8 @@ fn wait_for(out: &mut impl std::io::BufRead, mark: &str) -> String {
 #[test]
 fn one_process_at_a_time_has_the_card() {
     if let Ok(role) = std::env::var(ROLE) {
-        match take() {
+        let CardControl::Scan(card) = CardControl::from_env() else { panic!("test expects scan control") };
+        match take_at(&card.with_file_name("site")) {
             Err(e) => return println!("REFUSED {e}"),
             Ok(()) => println!("\nTAKEN {}", std::env::var(LOCK_DIR).unwrap()),
         }
@@ -135,4 +136,8 @@ fn one_process_at_a_time_has_the_card() {
     assert!(said(start("second", &card, &[])).contains("REFUSED --own-card-lock: another program has the card open"));
     drop(open);
     assert!(said(start("second", &card, &[])).contains("TAKEN "));
+    let site = card.with_file_name("site");
+    std::os::unix::fs::symlink(dir.join("live"), &site).unwrap();
+    let installed = said(start("second", &card, &[]));
+    assert!(installed.contains("REFUSED --own-card-lock: this machine has a card queue") && installed.contains("is installed"), "{installed}");
 }
