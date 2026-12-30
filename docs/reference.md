@@ -1193,8 +1193,9 @@ Serve options:
                         raw BF16; refused on other routes)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
                         fp8 (opt-in, for an untied model of the Qwen3 family with FP8
-                        weights: half the matrix's bytes; its K=0 stream is its own
-                        and the reference of its drafter; see --lm-head under generate)
+                        weights and for Muse Glimmer with any weights: half the
+                        matrix's bytes; its K=0 stream is its own and the reference
+                        of its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
@@ -2886,7 +2887,8 @@ Generate options:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
                         by an FP8 GEMM: half the matrix's HBM and bytes read per step).
                         For Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights and untied
-                        embeddings, on one or several lanes. Any other load is refused
+                        embeddings, and for Muse Glimmer with BF16, FP8 or LBF16 weights,
+                        on one or several lanes. Any other load is refused
                         with the reason. The cast scale of the final-norm rows is derived
                         from the norm's weight (no calibration). A precision of its own:
                         its K=0 stream is not the BF16 head's, and it is the reference of
