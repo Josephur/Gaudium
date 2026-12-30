@@ -1149,6 +1149,9 @@ fn a_load_its_owner_refuses_measures_no_scales() {
         ]
     };
     let mut q3 = both();
+    // (Qwen3 has an FP8 output layer, with scales that are powers of two)
+    q3.pop();
+    q3.push(refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8Amax, "powers of two"));
     q3.push(refused("context", |c, _| c.max_ctx = 5000, "4096"));
     q3.push(refused("batch context", |c, _| (c.lanes, c.max_ctx) = (2, 5000), "4096"));
     q3.push(refused("expert form", |c, _| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8"));

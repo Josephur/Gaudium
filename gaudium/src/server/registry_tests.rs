@@ -4764,6 +4764,7 @@ mod direct_binding {
         let fmt_b_line = {
             let _scope = crate::server::direct::scope_selection(&sel_a);
             let choice_b = Choice {
+                head_fp8: false,
                 weights: Weights::Bf16,
                 cache: Cache::Bf16,
                 drafter: Drafter::File(drafter_b.clone()),
@@ -4772,6 +4773,7 @@ mod direct_binding {
             formats::record(&with_a, "q3-b", &choice_b).unwrap().0.unwrap()
         };
         let bf16_none = Choice {
+            head_fp8: false,
             weights: Weights::Bf16,
             cache: Cache::Bf16,
             drafter: Drafter::None,
@@ -4962,6 +4964,7 @@ mod direct_binding {
                     assert!(matches!(parsed.get("set").unwrap().get("draft"), Some(json::JsonValue::Null)));
                     if expected_weights == Weights::Bf16 {
                         let back_own = Choice {
+                            head_fp8: false,
                             weights: Weights::Bf16,
                             cache: Cache::Bf16,
                             drafter: Drafter::Own,
@@ -5102,7 +5105,7 @@ mod direct_binding {
         {
             let _scope = crate::server::direct::scope_selection(&sel_q3);
             let (cur, _) = formats::current(&reset_q3, "q3-reset").unwrap();
-            assert_eq!(cur, Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
+            assert_eq!(cur, Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
         }
 
         let nano_base = add_line("nano-reset", &nano_dir, 8192);

@@ -641,7 +641,7 @@ pub(super) fn run_generate_with(
             "--lm-head" => {
                 let s = options.value()?;
                 lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
-                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16, fp8, fp8-amax)"))?;
+                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16 or fp8)"))?;
             }
             "--fp8-act" => fp8_act = Some(options.path()?),
             "--fp8-cache" => fp8_cache = Some(options.path()?),
