@@ -65,3 +65,14 @@ test('the job sends the choice, checks that the server runs it, and goes back wh
   assert.match(s.jobs.get().error, /no room The model is back at its earlier formats/);
   assert.deepEqual(s.formats, { weights:'old' });
 });
+
+test('an output-only change reaches the model restart with every other choice intact', async () => {
+  const before = { weights:'fp8', keys:'bf16', values:'fp8', drafter:'/draft', draft:'bf16', head:'bf16' };
+  const choice = pickOption({ state:'ok', entry:'M', formats:{ ...before, head:'fp8' } });
+  assert.ok(!sameFormats(before, choice.formats));
+  const s = server();
+  s.formats = before;
+  await s.jobs.start({ ...plan, formatsBefore:before, formats:choice.formats });
+  assert.deepEqual(s.posts, [['set_formats', { id:'M', formats:{ ...before, head:'fp8' }, disabled_taps:0 }]]);
+  assert.equal(s.jobs.get().ended, 'ok');
+});

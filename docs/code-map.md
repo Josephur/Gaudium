@@ -75,7 +75,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `embeddings.rs`: OpenAI-compatible embeddings endpoint (`POST /v1/embeddings`, `POST /embeddings`) and cross-request dynamic batch coalescing queue (`EmbedHub`)
 - `fault_exit.rs`: `--exit-on-card-fault <dir>`: a server whose card is closed for good ends its process, so that a service manager starts a new one
 - `first_load.rs`: The model that a start loads by itself
-- `formats.rs`: What a Direct model is loaded in, as the model screen offers it and changes it: the formats of its weights and of its cache, its drafter and that one's format
+- `formats.rs`: What a Direct model is loaded in, as the model screen offers it and changes it: the formats of its weights, output layer and cache, its drafter and that one's …
 - `fusion.rs`: DFusion uses the normal server owner, queue and shutdown sequence
 - `ghost.rs`: Ghost drafts on the wire (`--ghost-drafts`, `crate::ghost`)
 - `http_head.rs`: Bounds on the head of a request (request line plus header lines) and the errors reading a request answers with

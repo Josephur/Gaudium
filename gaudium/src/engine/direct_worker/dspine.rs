@@ -1913,6 +1913,26 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_worker_of_one_lane_receives_the_requested_readout() {
+        use crate::engine::lm_head::LmHeadPrecision;
+        let mut plain = seed_client();
+        (plain.seed, plain.widths) = (false, vec![]);
+        plain.fp8 = true;
+        for family in [crate::model_spec::ModelFamily::Qwen35Dense, crate::model_spec::ModelFamily::Qwen35Moe] {
+            plain.family = family;
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.lm_head = LmHeadPrecision::Fp8;
+            plain.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!((child.lm_head, child.precision), (cfg.lm_head, crate::engine::fp8_graph::WeightPrecision::Fp8));
+        }
+    }
+
+    #[test]
     fn a_report_carries_what_parking_did() {
         use crate::engine::shared::park::ParkReport;
         for park in [None, Some(ParkReport { parked: true, park_bytes: 7 << 30, restored: true, restore_rows: 99_840, ..Default::default() })] {

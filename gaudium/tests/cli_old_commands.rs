@@ -409,14 +409,14 @@ fn qwen3_owner_refusals_name_setting_and_family() {
         );
     }
 
-    // `--lm-head fp8` on Qwen3-8B and Qwen3.8-27B
+    // `--lm-head fp8` beside BF16 weights on Qwen3-8B and Qwen3.8-27B
     for (label, model) in [("q3-8b", &q3), ("q38-27b", &q38)] {
         let said = f.stderr(&[
             "--generate", "--model", s(model), "--lm-head", "fp8",
             "--prompt-ids", "1,2", "--max-new", "1",
         ]);
         assert!(
-            said.contains("Direct Qwen3") && said.contains("--lm-head fp8"),
+            said.contains("--lm-head fp8: the trunk runs BF16 weights") && said.contains("--precision fp8"),
             "{label} lm-head fp8: {said}"
         );
         assert!(!said.contains("Qwen3.8"), "must not hardcode Qwen3.8 for {label}: {said}");
@@ -617,7 +617,8 @@ fn format_support_reasons_never_mention_old_engine() {
     let q3 = Shape { family: ModelFamily::Qwen3, experts: false, lanes: 1, embeds: false };
     assert!(matches!(load_formats::weights(&q3, Weights::LowBit), Support::NotYet(_, m) if m.contains("not supported yet")));
     assert!(matches!(load_formats::cache(&q3, Cache::Fp8Int4, Weights::Bf16), Support::NotYet(447, m) if m.contains("not supported yet")));
-    assert!(matches!(load_formats::fp8_head(&q3), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
+    let q4 = Shape { family: ModelFamily::Qwen4Moe, experts: true, lanes: 1, embeds: false };
+    assert!(matches!(load_formats::fp8_head(&q4), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
     let q38 = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
     assert!(matches!(load_formats::drafter(&q38, Kind::Mtp, true), Support::NotYet(_, m) if m.contains("not supported yet")));
     let q3m = Shape { family: ModelFamily::Qwen3Moe, experts: true, lanes: 1, embeds: false };

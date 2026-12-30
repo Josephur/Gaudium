@@ -1799,7 +1799,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         .disk_format
         .as_deref()
         .map_or(String::new(), |d| format!(" (from {d} on disk)"));
-    eprintln!("[gaudium] Direct {source}: {} weights{on_disk}, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
+    eprintln!("[gaudium] Direct {source}: {} weights{on_disk}, K/V: {}, output layer: {}{drafter}", word(layout.fp8), layout.numbers().name(), word(load.model.lm_head.is_fp8()));
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",

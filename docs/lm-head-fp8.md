@@ -1,8 +1,9 @@
 # Opt-in FP8 readout matrix (`--lm-head`)
 
-> **Not available now.** The graph engines had this format, and they are removed. No Direct engine has it yet, so
-> `--lm-head fp8` is refused before the card is opened ([#721](https://github.com/Josephur/Gaudium/issues/721)).
-> The text below describes it as it was built.
+> **What runs it now.** Direct Qwen3-8B, Qwen3.6-35B-A3B and Qwen3.8-27B with FP8 weights, on one lane or several, with
+> or without a drafter, accept `--lm-head fp8`. NemoChonk also accepts this option independently of the experts
+> and the drafter's output layer. Other Direct families refuse it before opening a card. All refuse `fp8-amax`.
+> The tables under [Card measurements](#card-measurements) come from the graph engines, which are removed.
 
 The readout matrix (`lm_head`, `[vocabulary, hidden]`) of an untied model is the largest single
 matrix every decode step reads in full. By default it stays BF16. `--lm-head fp8` (generate) or

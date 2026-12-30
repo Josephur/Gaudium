@@ -1092,10 +1092,9 @@ Serve options:
                         Weight format of one part of model <id>, bf16 or fp8, which
                         wins over --precision for that part (see under --generate)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
-                        fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or
-                        Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the
-                        matrix's bytes; its K=0 stream is its own and the reference of
-                        its drafter; see --lm-head under generate)
+                        fp8 (opt-in for NemoChonk or an untied Qwen3 model with FP8
+                        weights: half the matrix's bytes; its K=0 stream is its own
+                        and the reference of its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
@@ -1775,7 +1774,8 @@ Generate options:
                         with --precision fp8 and such a table, with FP8 weights over
                         BF16 KV: any context that is a multiple of 4096 up to 262144.
                         For Qwen3.8-27B:
-                        Use BF16 or FP8 weights with a BF16 head. A single lane
+                        Use BF16 or FP8 weights. With FP8 weights the output
+                        layer can be FP8 too (--lm-head fp8). A single lane
                         supports any context that is a multiple of 4096 up to
                         262144; above 4096 it runs the 262144-position programs,
                         with K/V caches sized to the context in 16384-row groups.
@@ -1973,7 +1973,7 @@ Generate options:
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
                         requests and --out <file> for JSONL results. Qwen3 needs at
                         least 2 lanes (one runs with --q3-direct), and takes
-                        --precision, --fp8-act and --fp8-cache.
+                        --precision, --fp8-act, --fp8-cache and --lm-head.
                         It takes --kv-cache bf16, bf16-fp8 or fp8. Qwen4 also
                         accepts --input and --output as aliases. With --lanes 1, Qwen4
                         processes up to 64 prompt tokens per step, then one token
@@ -2778,17 +2778,16 @@ Generate options:
                         split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
                         Qwen4, auto/ram/nvme load in the background after ready with
                         parallel disk reads for uncached rows; HBM tiers are refused.
-  --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:
+  --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default) or fp8 (opt-in:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
-                        by an FP8 GEMM: half the matrix's HBM and bytes read per step) or
-                        fp8-amax (the same, each row scaled by its own amax / 240). For an
-                        untied dense or mixture-of-experts Qwen3-family or Qwen4-MoE model
-                        running FP8 weights or hybrid-moe-fp8; any other load is refused
+                        by an FP8 GEMM: half the matrix's HBM and bytes read per step).
+                        For NemoChonk, or Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights
+                        and untied embeddings, on one or several lanes. Other loads fail
                         with the reason. The cast scale of the final-norm rows is derived
                         from the norm's weight (no calibration). A precision of its own:
                         its K=0 stream is not the BF16 head's, and it is the reference of
                         its speculation. A DSpine drafter keeps a BF16 copy of the matrix
-                        for its base scores
+                        for its base scores (docs/lm-head-fp8.md)
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)

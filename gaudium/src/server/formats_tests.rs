@@ -168,12 +168,12 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
     for m in &site.models {
         for weights in Weights::ALL.into_iter().filter(|w| w.precision().is_some()) {
             for cache in Cache::ALL {
-                asked.push((m, None, Choice { weights, cache, drafter: Drafter::None, draft_fp8: None }));
+                asked.push((m, None, Choice { head_fp8: false, weights, cache, drafter: Drafter::None, draft_fp8: None }));
                 // (a drafter meets each format of the weights and of the cache once, not every pair)
                 let pairs = [(Weights::Bf16, Cache::Bf16), (Weights::Fp8, Cache::Bf16), (Weights::Fp8, Cache::Bf16Fp8), (Weights::Fp8Experts, Cache::Bf16)];
                 for (kind, drafter) in m.drafters.iter().filter(|_| pairs.contains(&(weights, cache))) {
                     for fp8 in [false, true] {
-                        asked.push((m, Some(*kind), Choice { weights, cache, drafter: drafter.clone(), draft_fp8: Some(fp8) }));
+                        asked.push((m, Some(*kind), Choice { head_fp8: false, weights, cache, drafter: drafter.clone(), draft_fp8: Some(fp8) }));
                     }
                 }
             }
@@ -433,7 +433,7 @@ fn no_context_is_told_for_formats_that_a_load_refuses() {
     let site = site();
     let model = |name: &str| site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
     let of = |name: &str, kind| model(name).drafters.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
-    let bf16 = |drafter, fp8| Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter, draft_fp8: fp8 };
+    let bf16 = |drafter, fp8| Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter, draft_fp8: fp8, head_fp8: false };
     for (name, kind) in [("q3", Kind::DSpine), ("q38", Kind::DSpine), ("gemma", Kind::DFlash2), ("q4", Kind::DFlash2)] {
         let (id, choice) = (&model(name).id, bf16(of(name, kind), Some(true)));
         let why = formats::refuse_unbuilt(&site.cfg, id, &choice).unwrap_err();
@@ -491,7 +491,7 @@ fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
         return; // (this machine names a table for every load)
     }
     let families = ["q3", "q38", "q36", "q4", "glimmer", "gemma"];
-    let none = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let none = Choice { head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
     let mut asked = Vec::new();
     for name in families {
         let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
@@ -803,7 +803,7 @@ fn a_choice_reaches_the_next_start_whole_or_not_at_all() {
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("roots"), "").unwrap();
     let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
-    let choice = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: flash, draft_fp8: Some(false) };
+    let choice = Choice { head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: flash, draft_fp8: Some(false) };
     let (line, next) = formats::record(&site.cfg, id, &choice).unwrap();
     let line = line.unwrap();
     assert_eq!(formats::current(&next, id).unwrap().0, choice);
@@ -853,7 +853,7 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
     let base = site.dir.join("registry-stale");
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("roots"), "").unwrap();
-    let choice = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let choice = Choice { head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
     let good = formats::record(&site.cfg, id, &choice).unwrap().0.unwrap() + "\n";
     let gone = format!("{{\"formats\":{},\"id\":\"{id}\"}}\n", formats::json_of(&Choice { drafter: Drafter::File("/gone".into()), draft_fp8: Some(true), ..choice.clone() }));
     let context = |id: &str, n: u64| format!("{{\"context\":{n},\"id\":\"{id}\"}}\n");
@@ -918,8 +918,8 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     cfg.dfusion = Some(crate::dfusion::Options { model: Some(id.into()), ..options.clone() });
     let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::load_as_run(cfg, id).unwrap().unwrap().0).unwrap();
 
-    let bf16 = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
-    let set = |weights| formats::with(&cfg, id, &Choice { weights, ..bf16.clone() }).unwrap();
+    let bf16 = Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
+    let set = |weights| formats::with(&cfg, id, &Choice { head_fp8: false, weights, ..bf16.clone() }).unwrap();
     let (stored, fp8) = (set(Weights::Lbf16), set(Weights::Fp8));
     assert!(formats::changed(&stored, id) && formats::changed(&fp8, id) && !formats::changed(&cfg, id));
     assert_eq!(fit(&cfg).file_name("coding"), "coding.bf16.dflash2.dfusion");
@@ -971,7 +971,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     assert!(refused.contains("--draft-k") && refused.contains("no other model drafts with it"), "{refused}");
 
     // the screen lists it with the formats to load instead, and it fits them
-    let now = Choice { weights: Weights::Fp8, ..bf16.clone() };
+    let now = Choice { head_fp8: false, weights: Weights::Fp8, ..bf16.clone() };
     let rows = saved(&cfg, Some(&now));
     assert_eq!(rows.len(), 1);
     let said = |key: &str| rows[0].get(key).and_then(JsonValue::as_str).unwrap_or("");
@@ -1069,11 +1069,11 @@ fn explicit_registry_heads_are_preserved_or_refused() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn the_scales_of_a_name_that_runs_bf16_now_are_still_found() {
     let site = site();
-    let plain = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let plain = Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
     let (line, cfg) = formats::record(&site.cfg, "formats-q38-scales", &plain).unwrap();
     assert!(line.is_some());
     for id in ["formats-q38-1", "formats-q38-4"] {
-        let next = formats::with(&cfg, id, &Choice { weights: Weights::Fp8, ..plain.clone() }).unwrap();
+        let next = formats::with(&cfg, id, &Choice { head_fp8: false, weights: Weights::Fp8, ..plain.clone() }).unwrap();
         assert_eq!(formats::judged(&next, id).unwrap().0.weights, Weights::Fp8, "{id}");
     }
 }
@@ -1097,6 +1097,24 @@ fn holo4_aliases_plan_native_context_and_separate_formats() {
             let bytes = qwen3::direct::serving_bytes(&cfg, false).unwrap();
             eprintln!("{id} at {} positions with vision: {bytes} bytes", cfg.max_ctx);
             sizes.push(bytes);
+            use crate::engine::lm_head::LmHeadPrecision;
+            cfg.lm_head = LmHeadPrecision::Fp8;
+            if weights == Weights::Fp8 {
+                assert!(table::loaded(&cfg).unwrap().head_fp8);
+                let smaller = qwen3::direct::serving_bytes(&cfg, false).unwrap();
+                eprintln!("{id} FP8 head at {} positions with vision: {smaller} bytes", cfg.max_ctx);
+                assert!(smaller < bytes);
+                let first = formats::current(&site.cfg, &id).unwrap().0;
+                let head = Choice { head_fp8: true, ..first.clone() };
+                let (_, next) = formats::record(&site.cfg, &id, &head).unwrap();
+                assert_eq!(formats::current(&next, &id).unwrap().0, head);
+                assert_eq!(formats::parse(&json::parse_json(&formats::json_of(&head)).unwrap()).unwrap(), head);
+                assert_eq!(formats::record(&next, &id, &first).unwrap().0, None);
+            } else {
+                assert!(table::loaded(&cfg).is_err());
+            }
+            cfg.lm_head = LmHeadPrecision::Fp8Amax;
+            assert!(table::loaded(&cfg).is_err());
         }
         assert!(sizes[0] > sizes[1] && sizes[1] > 1 << 30);
     }
