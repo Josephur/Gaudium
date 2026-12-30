@@ -461,11 +461,9 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         // (every embedding and calibration is Direct, with a selector or without one)
         (&["--flight-recorder", path, "--embed", "--prompt", "--q3-direct"], "without global runtime options"),
         (&["--prompt-store", path, "--embed", "--prompt", "hello"], "without global runtime options"),
-        // every family is checked, and only some engines take steering
+        // every family is checked, and only wired engines take steering
         (&["--flight-recorder", path, "--generate", "--nemochonk-direct", "absent"], "without global runtime options"),
         (&["--flight-recorder", path, "--serve", "--ik2-direct", "absent"], "without global runtime options"),
-        (&["--prompt-store", path, "--steer", "absent", "--generate", "--q4-direct", "absent"], "without global runtime options"),
-        (&["--prompt-store", path, "--steer", "absent", "--serve", "--ik2-direct", "absent"], "without global runtime options"),
         // no Direct load takes firmware of the graph runtime, whichever way its owner is found
         (&["--mme-firmware", "absent", "--flight-recorder", path, "--generate", "--h6", "absent"], "--mme-firmware is not used by Direct engines"),
         (&["--mme-firmware", "absent", "--flight-recorder", path, "--ghost-drafts", "--serve"], "--mme-firmware is not used by Direct engines"),
@@ -474,6 +472,17 @@ fn the_direct_guard_reads_options_and_never_their_values() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
         assert!(stderr.starts_with("FAIL: ") && stderr.contains(expected), "{args:?}: {stderr}");
+        assert!(!dir.exists(), "{args:?} created {path}");
+    }
+    // Unwired Direct engines (NemoChonk) refuse `--steer` by name and reason before global setup.
+    for args in [
+        &["--prompt-store", path, "--steer", "absent", "--generate", "--nemochonk-direct", "absent"][..],
+        &["--prompt-store", path, "--steer", "absent", "--serve", "--nemochonk-direct", "absent"],
+    ] {
+        let result = output(args);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains("--steer is not supported on Direct NemoChonk") && stderr.contains("#369"), "{args:?}: {stderr}");
         assert!(!dir.exists(), "{args:?} created {path}");
     }
     // Retired `--check-placement` is refused without ever creating its directory, even when an

@@ -101,7 +101,7 @@ logs its process id and state (`worker <pid> is still there`), never ends it, an
 With `--exit-on-card-fault` it also leaves only once that worker has.
 The log says `worker <pid> has left` once it has, however late.
 
-**Stopping the server.** Asked to stop (SIGTERM or SIGINT), the server ends only once its worker has
+**Stopping the server.** Asked to stop (SIGTERM, SIGINT, SIGHUP or SIGQUIT), the server ends only once its worker has
 closed the card and left, or after `--stop-limit` seconds (default 320). The log and `GET /health` say
 what it waits for. The limit counts from the signal and covers the whole wait, also for a request or a
 load that hangs. At its end the log names the worker process that is still there; the server leaves it
@@ -110,6 +110,8 @@ service manager kills what is left: some as soon as the server itself has ended 
 container whose first process is the server), others after a time of their own (systemd by default,
 `TimeoutStopSec`). A worker killed with work under way can reset the card, or leave it unusable until
 it is reset by hand.
+SIGHUP is what a program gets when its terminal goes, SIGQUIT is Ctrl-\\. A signal of these two that was ignored when the
+server started stays ignored, so `nohup gaudium ...` goes on without its terminal.
 
 Requests for a reply that wait for the card when the stop comes get the same 503 as new ones; embedding
 requests that wait still get their turn. Replies that run have
@@ -132,20 +134,24 @@ a worker that needs longer is then killed. If the log says that the worker still
 end, look at that process before you start the server again: until it has left, a new one cannot open the
 card.
 
-**After a fault signal** (SIGILL, SIGTRAP, SIGABRT: a processor instruction that is not there, `abort()`, a panic of
-Rattle code, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
+**After a fault signal** (SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV: a processor instruction that is not there,
+`abort()`, a panic of Rattle code, a mapped file that became shorter, a division by zero or a wrong address in code below
+Rust, a full stack, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
 server stops as above, and requests under way are cut. This holds for every build for Linux on x86-64.
 
 | Code | Meaning | May it be started again by itself? |
 |---|---|---|
 | 70 | the stop went well and the card is closed; this start is counted | yes |
-| 71 | the stop did not go well, or starts are not counted, or there were too many | no: look at the log first |
+| 71 | the stop did not go well, another thread faulted during it, or starts are not counted, or there were too many | no: look at the log first |
 
 Starts behind a panic are counted together with the card faults, in the directory of `--exit-on-card-fault`: at most 2
 within 30 minutes. Without that option nothing counts them, and the code is 71. The packaged unit has
 `RestartPreventExitStatus=71`; other service managers need the same rule. In both cases the process ends only once no
 worker is left, however long that takes, and it never ends a worker. When it cannot ask a worker to close the card any
 more, it ends the connection, and the worker drains and closes the card by itself. Do not kill either of them.
+
+SIGSEGV, SIGBUS and SIGFPE can mean that the memory of the process is damaged. If the process caused one of them itself, a
+prompt that was on its way to `--prompt-store` is not kept.
 
 A worker that gets such a signal closes the card and ends with the same two codes; its server goes on. That card stays
 closed for the server until the server is started again, also behind code 70. From the signal on `GET /health` answers 503

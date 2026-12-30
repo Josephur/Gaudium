@@ -702,6 +702,30 @@ pub fn apply_status_for(family: ModelFamily) -> ApplyStatus {
     }
 }
 
+/// Whether a Direct CLI engine applies `--steer`, derived from [`apply_status_for`] (the single
+/// source of truth shared by `/props`, multi-model servers, one-model servers, and `--generate`).
+// TODO(rusty-bends-overhaul): every Direct generation engine returns the same `wired` status here
+// as `apply_status_for` for its model family.
+pub fn apply_status_for_direct(engine: crate::engine::option_support::DirectEngine) -> ApplyStatus {
+    use crate::engine::option_support::DirectEngine::*;
+    match engine {
+        Qwen3 => apply_status_for(ModelFamily::Qwen3),
+        Gemma4 => apply_status_for(ModelFamily::Gemma4),
+        MuseGlimmer => apply_status_for(ModelFamily::MuseGlimmer),
+        Qwen4 => apply_status_for(ModelFamily::Qwen4Moe),
+        Inkling2 => apply_status_for(ModelFamily::Inkling2),
+        NemoChonk => apply_status_for(ModelFamily::NemoChonk),
+        Qwen3Embed => ApplyStatus {
+            wired: false,
+            why: "embeddings do not run steering",
+        },
+        Gemma4Check => ApplyStatus {
+            wired: false,
+            why: "the self-check does not run steering",
+        },
+    }
+}
+
 /// The host's reference of the projection: `h' = h - alpha * (h . r) * r` in f32, for a unit
 /// direction `r`. What a device kernel is compared with.
 pub fn project(h: &mut [f32], r: &[f32], alpha: f32) -> f32 {

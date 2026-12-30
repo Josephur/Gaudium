@@ -217,11 +217,11 @@ _Static_assert(offsetof(struct clone_args, exit_signal) == 32 && offsetof(struct
 _Static_assert(offsetof(struct clone_args, stack_size) == 48 && offsetof(struct clone_args, tls) == 56, "clone_args");
 _Static_assert(AT_FDCWD == -100 && O_RDONLY == 0 && O_WRONLY == 1, "openat flags");
 _Static_assert(F_GETFD == 1 && F_SETFD == 2 && FD_CLOEXEC == 1 && F_DUPFD_CLOEXEC == 1030, "descriptor flags");
-_Static_assert(SIG_BLOCK == 0 && SIG_SETMASK == 2 && SIGHUP == 1 && SIGINT == 2 && SIGQUIT == 3 && SIGILL == 4 && SIGTRAP == 5 && SIGABRT == 6 && SIGKILL == 9 && SIGUSR1 == 10 && SIGUSR2 == 12 && SIGPIPE == 13 && SIGALRM == 14 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
+_Static_assert(SIG_BLOCK == 0 && SIG_SETMASK == 2 && SIGHUP == 1 && SIGINT == 2 && SIGQUIT == 3 && SIGILL == 4 && SIGTRAP == 5 && SIGABRT == 6 && SIGBUS == 7 && SIGFPE == 8 && SIGKILL == 9 && SIGSEGV == 11 && SIGUSR1 == 10 && SIGUSR2 == 12 && SIGPIPE == 13 && SIGALRM == 14 && SIGTERM == 15 && SIGCHLD == 17 && SIGSTOP == 19, "signals");
 _Static_assert(SA_SIGINFO == 4 && SA_ONSTACK == 0x08000000 && SA_RESTART == 0x10000000, "sigaction flags");
 _Static_assert(EPERM == 1 && ENOENT == 2 && ESRCH == 3 && EINTR == 4 && EIO == 5 && ECHILD == 10 && EACCES == 13 && ENOTDIR == 20 && EINVAL == 22 && ENOSYS == 38, "errors");
 _Static_assert(sizeof(siginfo_t) == 128 && offsetof(siginfo_t, si_code) == 8, "wait information");
-_Static_assert(offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
+_Static_assert(offsetof(siginfo_t, si_addr) == 16 && offsetof(siginfo_t, si_pid) == 16 && offsetof(siginfo_t, si_status) == 24, "wait information");
 _Static_assert(P_ALL == 0 && P_PIDFD == 3 && WNOHANG == 1 && WEXITED == 4 && WNOWAIT == 0x01000000 && __WALL == 0x40000000 && (WNOHANG | WEXITED | WNOWAIT | __WALL) == 0x41000005 && sizeof(id_t) == 4, "wait by handle");
 _Static_assert(CLD_EXITED == 1 && CLD_KILLED == 2 && CLD_DUMPED == 3, "wait codes");
 _Static_assert(sizeof(pid_t) == 4 && sizeof(struct pollfd) == 8 && offsetof(struct pollfd, fd) == 0 && offsetof(struct pollfd, events) == 4 && offsetof(struct pollfd, revents) == 6 && POLLIN == 1 && POLLOUT == 4, "process ABI");
