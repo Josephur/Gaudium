@@ -15,7 +15,7 @@
 //! before the card is touched.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::draft::{policy, COUNTS};
+use super::draft::COUNTS;
 use super::image::{Images, Pictures};
 use super::plan;
 use super::reuse;
@@ -32,7 +32,7 @@ use crate::engine::insight::direct::link::Ask;
 use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::mem_report::MemReport;
 use crate::engine::shared::prefix_cache::{ImageId, PrefixStats, Reuse};
-use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod, WidthPolicy};
+use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod, DraftBudget};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::graph::DataType as SynDataType;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
@@ -278,7 +278,7 @@ pub(crate) struct Server<const CAPTURE: bool = false> {
     /// The draft counts of the load.
     counts: Vec<u64>,
     /// The request, and what chooses the drafts of its steps (`None`: it makes none).
-    lane: Option<Lane<i32, Option<WidthPolicy>>>,
+    lane: Option<Lane<i32, Option<DraftBudget>>>,
     /// The drafts the last step checked.
     drafted: Vec<i32>,
     /// Steering start queued for the next admission on lane 0.
@@ -399,7 +399,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         self.steer_dirty = false;
         self.steer_auto_probe = probe;
         let marks = self.marks(init_dose);
-        let drafts = policy(&counts);
+        let drafts = DraftBudget::new(&counts);
         self.engine.owner.admit(0, a.prompt.len());
         let started = Instant::now();
         let (session, lease) = self.engine.card();
@@ -621,7 +621,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
             self.engine.kept(tokens.len());
         }
         if let Some(p) = st.auxiliary.as_mut().filter(|_| !reading && !tokens.is_empty()) {
-            p.observe_acceptance(drafts.len() as u64, tokens.len() - 1);
+            p.saw(drafts.len() as u64, tokens.len() - 1, Some(self.engine.against_plain()));
         }
         self.engine.owner.drafted(drafts.len());
         self.drafted = drafts;

@@ -12,7 +12,6 @@
 //! [`pace::Pace`] takes the way that makes the most tokens a millisecond, by what the steps took.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::draft::policy;
 use super::image::Pictures;
 use super::pace;
 use super::plan::{self, kept_name, Place, Plan, CARRY};
@@ -36,7 +35,7 @@ use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::shared::prefix_cache::{ImageId, PrefixStats};
-use crate::engine::shared::spec::WidthPolicy;
+use crate::engine::shared::spec::DraftBudget;
 use crate::engine::{EngineConfig, GenParams};
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
@@ -51,7 +50,7 @@ struct Seat {
     /// Tokens of the request's prompt.
     prompt: usize,
     /// What chooses the drafts of its steps (`None`: it makes none).
-    drafts: Option<WidthPolicy>,
+    drafts: Option<DraftBudget>,
     /// The row of its last pass whose context the next block starts from.
     markov: u64,
     /// The drafts of its last step.
@@ -178,7 +177,7 @@ impl Engine {
             let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
             let turn = |a: &Ask<'_>| {
                 let seat = &self.seats[a.lane];
-                let drafts = rows > 1 && self.room(a) >= rows - 1 && seat.drafts.as_ref().is_some_and(|p| p.expected_tokens(rows - 1) > 0.0);
+                let drafts = rows > 1 && self.room(a) >= rows - 1 && seat.drafts.as_ref().is_some_and(|p| p.has(rows - 1));
                 Turn { lane: a.lane, tok: a.last, pos: a.pos as u64, drafts, follow: seat.drafts.is_some(), markov: seat.markov }
             };
             let resting = |lane: usize| Turn { lane, tok: 0, pos: parked[lane].into(), drafts: false, follow: false, markov: 0 };
@@ -352,7 +351,7 @@ impl LaneEngine for Engine {
                 return Err(Refused(why).into());
             }
         };
-        let drafts = policy(&widths);
+        let drafts = DraftBudget::new(&widths);
         if let Some(st) = &mut self.steer {
             match st.take_next_start(lane) {
                 SteerStart::Fixed(dose) => {
@@ -494,7 +493,9 @@ impl LaneEngine for Engine {
         let kept = picked.len().checked_sub(1).ok_or("a step without a token")?;
         seat.markov = kept as u64;
         if let Some(p) = &mut seat.drafts {
-            p.observe_acceptance(seat.last, kept);
+            // (the time of a step that lanes share is none of theirs alone)
+            let alone = matches!(self.planes, StepPlanes::Own { .. });
+            p.saw(seat.last, kept, alone.then(|| self.card.against_plain()));
         }
         Ok(())
     }

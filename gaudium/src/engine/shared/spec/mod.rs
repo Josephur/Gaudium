@@ -1,6 +1,7 @@
 //! Speculative decoding as every family configures and counts it. The graphs and the decode loops stay with the
 //! families; these are the types and the host rules they pass between each other.
 
+pub mod budget;
 pub mod info;
 pub mod lookup;
 pub mod method;
@@ -8,6 +9,7 @@ pub mod share;
 pub mod stats;
 pub mod width;
 
+pub use budget::{DraftBudget, StepCost};
 pub use info::{DirectDrafting, SpecInfo};
 pub use method::{OracleRequest, SpecConfig, SpecMethod, SPEC_MAX_ROWS};
 pub use share::{LaneShare, SharedWidth};

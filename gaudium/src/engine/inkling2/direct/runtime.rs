@@ -45,7 +45,7 @@ use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner
 use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_refusal::{left_something, preparation_failed};
 use crate::engine::shared::lease::Lease;
-use crate::engine::shared::spec::WidthPolicy;
+use crate::engine::shared::spec::DraftBudget;
 use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::verified::mtp_ctx_seen;
@@ -872,6 +872,8 @@ pub(crate) struct Engine {
     pub follow: bool,
     /// What the last step took, without preparing its programs.
     pub step_ms: f64,
+    /// The context chunks it read.
+    step_chunks: u64,
     /// The same of every step by its shape, for the choice of the next ones.
     pub(super) pace: Pace,
     /// Rows of the last step, of each lane that had a part in it.
@@ -1020,6 +1022,7 @@ impl Engine {
             markov: 0,
             follow: false,
             step_ms: 0.0,
+            step_chunks: 1,
             pace: Pace::default(),
             width: 0,
             readers: OneLane::default(),
@@ -1078,6 +1081,71 @@ impl Engine {
         }
         ms.sort_by(f64::total_cmp);
         Ok(ms[ms.len() / 2])
+    }
+
+    /// The median time of three widest prompt tiles at position `pos`, whatever the caches hold there (their
+    /// contents do not change what a tile launches or reads), then what the graphs of that tile take one by
+    /// one, summed by kind, and the steps of one row and of every draft count.
+    pub(crate) fn time_at(&mut self, pos: u64) -> Result<Vec<String>> {
+        let median = |ms: &mut Vec<f64>| {
+            ms.sort_by(f64::total_cmp);
+            ms[ms.len() / 2]
+        };
+        let max_ctx = self.model.plan.max_ctx;
+        let id = |row: u64| 1000 + (row * 7919 % 50_000) as i32;
+        let next = self.tile(pos, max_ctx, max_ctx, false, &id, &[])?.0;
+        let mut whole = vec![];
+        for _ in 0..3 {
+            let t = Instant::now();
+            self.tile(pos, max_ctx, max_ctx, false, &id, &[])?;
+            whole.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        let whole = median(&mut whole);
+        let mut kinds: BTreeMap<String, (usize, f64)> = BTreeMap::new();
+        for key in self.last_keys.clone() {
+            let mut ms = vec![];
+            for _ in 0..4 {
+                let t = Instant::now();
+                self.run_prompt(&[key], "a timed prompt graph")?;
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            // (the first may have prepared its programs)
+            ms.remove(0);
+            let kind = match key {
+                PromptKey::App(a, ..) => {
+                    let (k, app) = (prompt::kind(&self.model.d, a), self.model.d.apps[a]);
+                    format!("{} application{}, experts {:?}", if k.sliding { "sliding" } else { "global" }, if app.msgs { " with messages" } else { "" }, k.expert_fmt)
+                }
+                PromptKey::Embed(_) => "embedding".into(),
+                PromptKey::Steer(_) => "steering".into(),
+                PromptKey::Final(_) => "final mix".into(),
+                PromptKey::Head(_) => "head".into(),
+                PromptKey::Context(_) => "drafter context".into(),
+            };
+            let of = kinds.entry(kind).or_default();
+            *of = (of.0 + 1, of.1 + median(&mut ms));
+        }
+        let rows = next - pos;
+        let mut out = vec![format!(
+            "prompt tile at {pos}: {rows} rows over {} chunks, {whole:.2} ms, {:.1} tok/s; its graphs one by one {:.2} ms",
+            self.bucket(next - 1),
+            rows as f64 * 1e3 / whole,
+            kinds.values().map(|k| k.1).sum::<f64>()
+        )];
+        out.extend(kinds.into_iter().map(|(kind, (n, ms))| format!("prompt tile at {pos}: {n} x {kind}: {ms:.2} ms, {:.3} each", ms / n as f64)));
+        out.push(format!("step at {pos}: {:.2} ms", self.time_step(pos)?));
+        let most = self.drafts_at(pos) as u64;
+        for n in draft::COUNTS.into_iter().filter(|&n| n <= most) {
+            let mut ms = vec![];
+            for _ in 0..10 {
+                self.draft_step(1000, pos, n)?;
+                self.kept(1);
+                ms.push(self.step_ms);
+            }
+            ms.remove(0);
+            out.push(format!("step at {pos} with {n} drafts: {:.2} ms", median(&mut ms)));
+        }
+        Ok(out)
     }
 
     /// Runs the programs of the step at position `pos`, of a drafting step there and of the last prompt
@@ -2002,14 +2070,19 @@ impl Engine {
     /// A step of `rows` rows of each of `n` lanes over `nch` context chunks ran since `t`.
     fn took(&mut self, n: usize, nch: u64, rows: u64, t: Instant) {
         self.width = rows as u32;
-        self.step_ms = t.elapsed().as_secs_f64() * 1e3;
+        (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, nch);
         self.pace.took(n, nch, rows, self.step_ms);
     }
 
     /// The drafts of a step at `pos` that the lane (`at`; `None`: the only one) takes alone, `room` at
     /// most ([`Pace::drafts`]).
-    pub(super) fn choose(&self, at: Option<Place>, seen: Option<&WidthPolicy>, pos: u64, room: usize, left: usize) -> u64 {
+    pub(super) fn choose(&self, at: Option<Place>, seen: Option<&DraftBudget>, pos: u64, room: usize, left: usize) -> u64 {
         self.pace.drafts(seen, room as u64, left, &|n| self.own_ready(at, pos, n))
+    }
+
+    /// What a step like the last one takes, of one lane alone, and a plain one there.
+    pub(super) fn against_plain(&self) -> [f64; 2] {
+        self.pace.against(self.width.into(), self.step_chunks)
     }
 
     /// Of the step at position `pos` that ran last `rows` rows are part of the reply: the readers take
