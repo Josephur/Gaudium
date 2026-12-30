@@ -161,12 +161,12 @@ Rules:
 - **Numbers:** 0 differing tokens across tile widths once reduction grouping matches absolute positions.
 - **Source:** Direct-SCAL multi-width token parity verification (A), 2026-12-23.
 
-### [G2-016] 4-deep nested hardware loops and `TPC0_ECC_DERR` (#1321)
+### [G2-016] 4-deep hardware `loop` nesting with conditional latch jump triggers `TPC0_ECC_DERR` (#1321)
 - **Category:** tpc-isa
-- **State:** suspected
-- **Evidence:** D
+- **State:** verified
+- **Evidence:** A
 - **Date:** 2026-12-30
-- **Fact:** Suspected hardware-loop nesting hazard (4-deep nested loops) investigated after a `TPC0_ECC_DERR` (`DCORE0_TPC0_CFG`, wrapper 15) fault in `#1321`. No confirmed causal proof exists yet; silicon fault and indirect local-memory/predicate bugs remain under audit.
-- **What to do:** Do not treat 4-deep hardware loops as a confirmed root cause of `#1321` yet; avoid unnecessary 4-deep loop nests when flattening is free, and retest any ECC fault on a second card. Update this entry to `verified` or `disproved` once `#1321` is root-caused.
-- **Numbers:** Observed once at 64K `panel_rows=384` on one card; 0 independent causal reproductions confirmed.
-- **Source:** Issue `#1321` (open investigation, 2026-12-30).
+- **Fact:** A 4-deep hardware `loop` nest on Gaudi 2 containing a conditional `jmpr` inside an inner loop jumping directly to that loop's closing label deterministically triggers critical uncorrectable `TPC0_ECC_DERR` (`address: 0x0`, `Syndrome: 0x0`, `wrapper id 15`, `block id 0xc00b`) and resets the card, even when `libtpcsim` passes 100% bit-exact with 0 errors and `stale_s0 = none`.
+- **What to do:** Avoid 4-deep hardware `loop` nests (`tpc-clang` `loop` depth = 4, the hardware loop-stack depth limit), especially with conditional `jmpr` branches to loop-closing labels or branchy >200-bundle bodies inside nested loops. Always inspect disassembly loop nesting depth (keep `<= 3`, prefer `<= 2`) because `libtpcsim` does not model this silicon fault.
+- **Numbers:** Deterministically reproduced across 3 independent HL-225 cards on a 4-deep loop nest (outer 860 bundles, 765, 212, 20 bundles with `jmpr` to loop latch); flattening the path into specialized depth-2 loops (111 bundles, no latch `jmpr`) passed cleanly with 0 ECC faults across cards.
+- **Source:** Issue `#1321` multi-card silicon A/B proof (A), disassembly (C), and upstream `habanalabs` `gaudi2_handle_ecc_event` (B), 2026-12-30.

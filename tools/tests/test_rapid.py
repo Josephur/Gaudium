@@ -1692,17 +1692,17 @@ sys.stdin.readline()
             self.assertIn(e["state"], facts.STATES)
             self.assertIn(e["evidence"], facts.EVIDENCE)
             self.assertFalse(e["state"] == "verified" and e["evidence"] == "D", f"{e['id']} verified with evidence D")
-        # #1321 4-deep loop entry stays suspected, not verified.
+        # #1321 4-deep loop entry is verified with Tier-A multi-card proof.
         loop_entries = [e for e in entries if "#1321" in e["title"] or "#1321" in e["source"]]
-        self.assertTrue(loop_entries and all(e["state"] == "suspected" for e in loop_entries))
+        self.assertTrue(loop_entries and all(e["state"] == "verified" and e["evidence"] == "A" for e in loop_entries))
 
         # CLI reads, filters, and formats startup banner cleanly.
         full = run("facts")
         self.assertIn("[G2-001]", full)
         recent = run("facts", "--recent", "3")
         self.assertEqual(len(recent.strip().splitlines()), 3)
-        suspected = json.loads(run("facts", "--state", "suspected", "--json"))
-        self.assertTrue(suspected and all(e["state"] == "suspected" for e in suspected))
+        verified = json.loads(run("facts", "--state", "verified", "--json"))
+        self.assertEqual(len(verified), len(entries))
         banner = facts.startup_banner(doc, recent=3)
         self.assertIn(str(doc), banner)
         self.assertIn(entries[-1]["id"], banner)
@@ -1713,10 +1713,16 @@ sys.stdin.readline()
                   "--guidance", "Wait", "--numbers", "none", "--evidence", "D", "--source", "guess",
                   "--state", "verified", success=False)
         self.assertIn("evidence D", err)
+        sus = run("facts", "add", "--path", scratch, "--title", "Hypothesis", "--fact", "Maybe",
+                  "--guidance", "Verify first", "--numbers", "none", "--evidence", "D", "--source", "issue",
+                  "--state", "suspected", "--category", "tpc-isa", "--date", "2026-12-30")
+        self.assertIn("[G2-001]", sus)
+        suspected = json.loads(run("facts", "--path", scratch, "--state", "suspected", "--json"))
+        self.assertEqual([e["id"] for e in suspected], ["G2-001"])
         added = run("facts", "add", "--path", scratch, "--title", "Measured rule", "--fact", "Real fact",
                     "--guidance", "Do X", "--numbers", "+3.2%", "--evidence", "A", "--source", "run-1",
                     "--state", "verified", "--category", "scheduling", "--date", "2026-12-30")
-        self.assertIn("[G2-001]", added)
+        self.assertIn("[G2-002]", added)
 
         # Concurrent writes from 8 threads never corrupt or duplicate IDs.
         def write_one(i):
@@ -1737,8 +1743,8 @@ sys.stdin.readline()
             written = list(pool.map(write_one, range(24)))
         self.assertEqual(len(written), 24)
         parsed = facts.load_entries(scratch)
-        self.assertEqual(len(parsed), 25)
-        self.assertEqual([e["num"] for e in parsed], list(range(1, 26)))
+        self.assertEqual(len(parsed), 26)
+        self.assertEqual([e["num"] for e in parsed], list(range(1, 27)))
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
 
