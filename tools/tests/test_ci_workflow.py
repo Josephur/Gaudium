@@ -214,9 +214,10 @@ class WorkflowTests(unittest.TestCase):
     def test_a_quick_check_runs_after_another_failed(self):
         job = self.quick["jobs"]["quick"]
         every = [label(s) for s in job["steps"]]
-        self.assertEqual(every[-3:], [self.WHICH, "Page tests", "Tool tests"])
-        names = every[:-3]
-        commands = [s["run"] for s in job["steps"][1:-3]]
+        page_steps = ["Node for the page tests", "Page tests"]
+        self.assertEqual(every[-4:], [self.WHICH, *page_steps, "Tool tests"])
+        names = every[:-4]
+        commands = [s["run"] for s in job["steps"][1:-4]]
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
@@ -231,7 +232,7 @@ class WorkflowTests(unittest.TestCase):
                     for page in (True, False):
                         for tools in (True, False):
                             outputs = {"changed": {"page": "yes" if page else "", "tools": "yes" if tools else ""}}
-                            more = [self.WHICH] + ["Page tests"] * page + ["Tool tests"] * tools
+                            more = [self.WHICH] + page_steps * page + ["Tool tests"] * tools
                             self.assertEqual(run_steps(job, github, fails=failed, outputs=outputs), names + (more if pull else []))
             self.assertEqual(run_steps(job, github, fails=names[0]), names[:1])
             self.assertEqual(run_steps(job, github, cancel=names[1]), names[:2])
@@ -265,6 +266,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(set(re.search(r"for folder in (.+); do", steps["Tool tests"]["run"])[1].split()), folders)
         self.assertEqual((steps["Page tests"]["run"], steps["Page tests"]["working-directory"]), ("node --test test/", "ui"))
         self.assertEqual(steps["actions/checkout@v7"]["with"], {"fetch-depth": 2})
+        pinned = self.workflow["env"]["NODE_VERSION"]
+        self.assertEqual((steps["Node for the page tests"]["uses"], steps["Node for the page tests"]["with"]),
+                         (next(s["uses"] for s in self.jobs["build"]["steps"] if "setup-node" in s.get("uses", "")), {"node-version": pinned}))
 
     def test_the_rust_tests_that_the_own_suite_leaves_out_still_run(self):
         """Compared on one commit of main: the suite has all tests of the job `tests` but those inside the examples."""

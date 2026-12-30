@@ -61,6 +61,11 @@ jobs:
           files=$(git diff --name-only --no-renames HEAD^1 HEAD)
           if grep -qE '^ui/' <<< "$files"; then echo "page=yes" >> "$GITHUB_OUTPUT"; fi
           if grep -qE '^(tools|packaging|\.github)/|^docs/rapid\.md$' <<< "$files"; then echo "tools=yes" >> "$GITHUB_OUTPUT"; fi
+      - name: Node for the page tests
+        if: ${{ !cancelled() && steps.changed.outputs.page == 'yes' }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: "20.19.2"  # as in ci.yml: other versions read the folder below as one test file
       - name: Page tests
         if: ${{ !cancelled() && steps.changed.outputs.page == 'yes' }}
         working-directory: ui
