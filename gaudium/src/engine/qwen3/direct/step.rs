@@ -1066,10 +1066,10 @@ impl Lower<'_> {
         let small = self.v.shortlist && y.name == "blk_logits";
         let (cols, b, raw, c) = if small {
             let rows = self.v.layout.geom.draft_rows;
-            // (DSpine keeps FP8 rows of its own, DFlash2 reads the head of the load)
+            // (DSpine keeps rows of its own: FP8 ones, and BF16 ones beside an FP8 head. DFlash2 reads the head of the load)
             if (m, u64::from(k), cols, batches) != (rows, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
                 || (quant && (!matches!((n.name, w.name), ("blk_logits_gemm8", "ds_W_lmd_f8") | ("blk_logits_gemm", crate::engine::lm_head::FP8_NAME))))
-                || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
+                || (!quant && (n.name != "blk_logits_gemm" || !matches!(w.name, "W_lm" | crate::engine::shared::drafts::dspine::DS_LM)))
             {
                 return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
             }

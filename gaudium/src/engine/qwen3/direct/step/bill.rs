@@ -396,7 +396,7 @@ mod tests {
                 let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
                 lib.route_into(experts::Routes::new(routes));
                 let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
-                let mut seen = vec![];
+                let (mut seen, mut short) = (vec![], 0);
                 for (t, g) in gs.iter().filter(|(t, _)| [1, 8, 16, 64].contains(t)) {
                     let parts = lower(g, l.bind(slab, *t, false)?, &mut lib, dir, false)?;
                     if *t == 1 {
@@ -407,10 +407,19 @@ mod tests {
                     // (programs that route experts have a test of their own: their command pages are counted otherwise)
                     let parts: Vec<_> = parts.into_iter().filter(|p| p.routed() == 0).collect();
                     host::exact(&lib, &parts, &[slab, routes])?;
+                    // (the proposals of a block over the short list, from the head the drafter reads)
+                    if drafts && !l.seed && matches!(*t, 8 | 16) {
+                        let views = Views { shortlist: true, ..l.bind(slab, *t, false)? };
+                        let parts = lower(g, views, &mut lib, dir, false)?;
+                        assert!(parts.last().is_some_and(|p| p.is_readout()));
+                        host::exact(&lib, &parts.into_iter().filter(|p| p.routed() == 0).collect::<Vec<_>>(), &[slab, routes])?;
+                        short += 1;
+                    }
                     seen.push(*t);
                 }
                 eprintln!("{} channels, drafts={drafts}, {seen:?} rows: {} -> {} bytes", m.hidden, before.bytes, l.bytes);
                 assert!(seen.contains(&1) && seen.contains(&64) && (!drafts || seen.contains(&8)));
+                assert!(!drafts || l.seed || short > 0);
             }
         }
         Ok(())
