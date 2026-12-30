@@ -197,13 +197,13 @@ pub(super) fn append_commits(
             &[dlc, sd],
             &u32_params(&[0, 0]),
         );
-        let p = crate::synapse::ops::GemmParams::new(true, false);
+        let p = crate::graph::ops::GemmParams::new(true, false);
         gb.add_node(
             "batch_gemm",
             format!("{l}Supd"),
             &[vl.kq, dlc, sd],
             &[sn],
-            crate::synapse::ops::as_param_bytes(&p),
+            crate::graph::ops::as_param_bytes(&p),
         );
     }
 }

@@ -1,0 +1,308 @@
+//! What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it:
+//! the state of a core and when it reads the card's memory no more, and the windows, rows and words that it may touch.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+// The states of a core, as numbers in the order of `NcCore`.
+pub(crate) const OFF: u8 = 0;
+pub(crate) const READY: u8 = 1;
+pub(crate) const CONFIGURED: u8 = 2;
+pub(crate) const FAILED: u8 = 3;
+pub(crate) const LOST: u8 = 4;
+/// What is no state.
+pub(crate) const NO_STATE: u8 = 255;
+
+// What happens to a core, in the order of `NcEvent`.
+pub(crate) const VERIFIED: u8 = 0;
+pub(crate) const CONFIG_OK: u8 = 1;
+pub(crate) const ANSWER: u8 = 2;
+pub(crate) const TROUBLE: u8 = 3;
+pub(crate) const SILENT: u8 = 4;
+pub(crate) const STOP: u8 = 5;
+
+// What a core is asked for, in the order of `NcAsk`.
+pub(crate) const ASK_WORK: u8 = 2;
+
+/// `nc_core_step`. A core that has failed or that owes an answer never comes back into use, and no event makes a core
+/// that owes an answer look as if it read no memory.
+pub(crate) fn core_step(state: u8, event: u8) -> u8
+    ensures states { state ≤ 4 → event ≤ 5 → result ≤ 4 }
+    ensures failed_for_good { state ≡ 3 → event ≤ 5 → result ≡ 3 }
+    ensures lost_for_good { state ≡ 4 → event ≤ 5 → result ≡ 4 }
+    ensures off_until_verified { state ≡ 0 → event ≤ 5 → event ≢ 0 → result ≡ 0 }
+    ensures silence_is_lost { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 4 → result ≡ 4 }
+    ensures quiet_by_stop_or_trouble {
+        ((state ≡ 1) ⊎ (state ≡ 2)) → ((result ≡ 0) ⊎ (result ≡ 3)) → ((event ≡ 5) ⊎ (event ≡ 3))
+    }
+    ensures configured_by_answer { state ≢ 2 → result ≡ 2 → (state ≡ 1) × (event ≡ 1) }
+    ensures verified_is_ready { state ≡ 0 → event ≡ 0 → result ≡ 1 }
+    ensures configured { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 1 → result ≡ 2 }
+    ensures trouble_is_failed { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 3 → result ≡ 3 }
+    ensures a_stop_is_off { ((state ≡ 1) ⊎ (state ≡ 2)) → event ≡ 5 → result ≡ 0 }
+    ensures an_answer_changes_nothing { ((state ≡ 1) ⊎ (state ≡ 2)) → ((event ≡ 0) ⊎ (event ≡ 2)) → result ≡ state }
+    ensures none { ((4 < state) ⊎ (5 < event)) → result ≡ 255 }
+{
+    if state > LOST || event > STOP {
+        return NO_STATE;
+    }
+    if state == OFF {
+        return if event == VERIFIED { READY } else { OFF };
+    }
+    if state == READY || state == CONFIGURED {
+        if event == TROUBLE {
+            return FAILED;
+        }
+        if event == SILENT {
+            return LOST;
+        }
+        if event == STOP {
+            return OFF;
+        }
+        return if event == CONFIG_OK { CONFIGURED } else { state };
+    }
+    state
+}
+
+/// `nc_settle`: a core that owed an answer, looked at again.
+pub(crate) fn settle(state: u8, seen: bool) -> u8
+    ensures only_when_seen { state ≡ 4 → seen ≡ false → result ≡ 4 }
+    ensures seen_is_failed { state ≡ 4 → seen ≡ true → result ≡ 3 }
+    ensures others_stay { state ≢ 4 → result ≡ state }
+{
+    if state == LOST && seen { FAILED } else { state }
+}
+
+/// `nc_admits`: whether a core is sent a request of this kind.
+pub(crate) fn admits(state: u8, ask: u8) -> bool
+    ensures in_use { result ≡ true → (state ≡ 1) ⊎ (state ≡ 2) }
+    ensures work_when_configured { result ≡ true → ask ≡ 2 → state ≡ 2 }
+    ensures configured_takes_all { state ≡ 2 → ask ≤ 3 → result ≡ true }
+    ensures ready_takes_the_rest { state ≡ 1 → ask ≤ 3 → ask ≢ 2 → result ≡ true }
+{
+    ask <= 3 && (state == CONFIGURED || (state == READY && ask != ASK_WORK))
+}
+
+/// `nc_quiet`: whether a core reads the card's memory no more, so that the memory may be freed. No such core is sent
+/// anything (`admits`).
+pub(crate) fn quiet(state: u8) -> bool
+    ensures not_in_use { result ≡ true → (state ≢ 1) × (state ≢ 2) × (state ≢ 4) }
+    ensures known { result ≡ true → (state ≡ 0) ⊎ (state ≡ 3) }
+    ensures all { ((state ≡ 0) ⊎ (state ≡ 3)) → result ≡ true }
+{
+    state == OFF || state == FAILED
+}
+
+/// `a % b`, and `a` where `b` is 0.
+#[inline(always)]
+fn rest(a: u64, b: u64) -> u64
+    ensures within { 0 < b → result < b }
+    ensures exact { 0 < b → (a / b) * b + result ≡ a }
+    ensures plain { b ≡ 0 → result ≡ a }
+    ensures under { result ≤ a }
+{
+    if b == 0 { a } else { a % b }
+}
+
+/// `nc_piece_len`: how much of `left` bytes from `addr` on is copied before the end of the window of `span` bytes.
+pub(crate) fn piece_len(addr: u64, left: u64, span: u64) -> u64
+    ensures no_more { result ≤ left }
+    ensures one_window { 0 < span → addr % span + result ≤ span }
+    ensures progress { 0 < span → 0 < left → 0 < result }
+    ensures all_that_fits { 0 < span → result < left → addr % span + result ≡ span }
+{
+    let at = rest(addr, span);
+    let room = if at <= span { span - at } else { 0 };
+    if left < room { left } else { room }
+}
+
+/// `nc_row_off`: where row `row` of a buffer begins whose rows are `stride` bytes apart.
+pub(crate) fn row_off(row: u64, stride: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ row * stride }
+    ensures inside { (r : ℕ) → (rows : ℕ) → result ≡ Some r → row < rows → r + stride ≤ rows * stride }
+    ensures none { result ≡ None → 18446744073709551615 < row * stride }
+{
+    product(row, stride)
+}
+
+/// `nc_count_fits`: whether `n` items of `each` words fit in `room` words.
+pub(crate) fn count_fits(n: u64, each: u64, room: u64) -> bool
+    ensures fits { result ≡ true → (0 < each) × (n * each ≤ room) }
+    ensures short { result ≡ false → 0 < each → room < n * each }
+{
+    each > 0 && n <= room / each
+}
+
+pub(crate) const NO: u8 = 0;
+pub(crate) const YES: u8 = 1;
+/// A sum on the way does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+/// `nc_fresh`: whether the buffer that launch `step` wrote is still that launch's, of a ring of `ring` buffers written
+/// in turn, once `launched` launches are made (they are numbered from 0, so `step` is below `launched`, and a ring has
+/// at least one buffer). It is up to and with the launch before the one that writes the buffer again.
+pub(crate) fn fresh(step: u64, launched: u64, ring: u64) -> u8
+    ensures nobody_wrote_it { (l : ℕ) → result ≡ 1 → 0 < ring → step < l → l < launched → l % ring ≢ step % ring }
+    ensures stale { result ≡ 0 → step + ring < launched }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < step + ring }
+    ensures flag { result ≤ 2 }
+    ensures each { launched ≤ step + ring → step + ring ≤ 18446744073709551615 → result ≡ 1 }
+{
+    let Some(next) = sum(step, ring) else { return NO_NUMBER };
+    if launched <= next { YES } else { NO }
+}
+
+/// `nc_in_window`: whether `len` bytes from `addr` on lie in one window of `span` bytes.
+pub(crate) fn in_window(addr: u64, len: u64, span: u64) -> u8
+    ensures inside {
+        (w : ℕ) → result ≡ 1 → 0 < span → w * span ≤ addr → addr < w * span + span → addr + len ≤ w * span + span
+    }
+    ensures outside {
+        (w : ℕ) → result ≡ 0 → 0 < span → w * span ≤ addr → addr < w * span + span → w * span + span < addr + len
+    }
+    ensures rest_inside { result ≡ 1 → 0 < span → addr % span + len ≤ span }
+    ensures rest_outside { result ≡ 0 → 0 < span → span < addr % span + len }
+    ensures no_number { result ≡ 2 → 0 < span → 18446744073709551615 < addr % span + len }
+    ensures no_end { result ≡ 2 → 18446744073709551615 < addr + len }
+    ensures flag { result ≤ 2 }
+    ensures each { 0 < span → addr % span + len ≤ span → addr % span + len ≤ 18446744073709551615 → result ≡ 1 }
+{
+    let Some(end) = sum(rest(addr, span), len) else { return NO_NUMBER };
+    if end <= span { YES } else { NO }
+}
+
+/// `nc_window_room`: the bytes planned for a buffer of `len` bytes that must lie in one window.
+pub(crate) fn window_room(len: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ 2 * len }
+    ensures none { result ≡ None → 18446744073709551615 < 2 * len }
+{
+    sum(len, len)
+}
+
+/// `nc_window_place`: where that buffer lies in its room at `addr`: inside the room, and in one window if it is no
+/// longer than half of one.
+pub(crate) fn window_place(addr: u64, len: u64, span: u64) -> Option<u64>
+    ensures in_the_room { (r : ℕ) → result ≡ Some r → (addr ≤ r) × (r + len ≤ addr + 2 * len) }
+    ensures one_window { (r : ℕ) → result ≡ Some r → 0 < span → 2 * len ≤ span → r % span + len ≤ span }
+    ensures none { result ≡ None → 18446744073709551615 < addr + len }
+    ensures stays_where_it_lies_in_one { 0 < span → addr % span + len ≤ span → result ≡ Some addr }
+{
+    match in_window(addr, len, span) {
+        YES => Some(addr),
+        NO => sum(addr, len),
+        _ => None,
+    }
+}
+
+/// `rd_row_bytes`: a summary row of the radar.
+pub(crate) fn summary_row(heads: u64, width: u64, pad: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ heads * width + pad }
+    ensures none { result ≡ None → 18446744073709551615 < heads * width + pad }
+{
+    let Some(all) = product(heads, width) else { return None };
+    sum(all, pad)
+}
+
+/// `rd_q_row`: the row of a step's query block for query head `head` of K/V head `kv` and row `t` of the step. It is
+/// inside the block, and no other head or row has it.
+pub(crate) fn query_row(kv: u64, head: u64, t: u64, per_kv: u64, rows: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ (kv * per_kv + head) * rows + t }
+    ensures inside {
+        (r : ℕ) → (kvs : ℕ) → result ≡ Some r → kv < kvs → head < per_kv → t < rows → r < (kvs * per_kv) * rows
+    }
+    ensures after_the_heads_before {
+        (r : ℕ) → (h : ℕ) → (u : ℕ) → result ≡ Some r → u < rows → h < kv * per_kv + head → h * rows + u < r
+    }
+    ensures before_the_heads_after {
+        (r : ℕ) → (h : ℕ) → (u : ℕ) → result ≡ Some r → t < rows → kv * per_kv + head < h → r < h * rows + u
+    }
+    ensures none { result ≡ None → 0 < rows → 18446744073709551615 < (kv * per_kv + head) * rows + t }
+{
+    let Some(before) = product(kv, per_kv) else { return None };
+    let Some(heads) = sum(before, head) else { return None };
+    let Some(at) = product(heads, rows) else { return None };
+    sum(at, t)
+}
+
+/// `fr_obj_readable`: whether word `obj` of `word` bytes lies in a mapped block of `size` bytes.
+pub(crate) fn word_inside(obj: u64, word: u64, size: u64) -> u8
+    ensures inside { result ≡ 1 → obj * word + word ≤ size }
+    ensures outside { result ≡ 0 → size < obj * word + word }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < obj * word }
+    ensures flag { result ≤ 2 }
+    ensures each { obj * word + word ≤ size → size ≤ 18446744073709551615 → result ≡ 1 }
+{
+    let Some(off) = product(obj, word) else { return NO_NUMBER };
+    if off <= size && word <= size - off { YES } else { NO }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_core_step(state: u8, event: u8) -> u8 {
+    core_step(state, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_settle(state: u8, seen: bool) -> u8 {
+    settle(state, seen)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_admits(state: u8, ask: u8) -> bool {
+    admits(state, ask)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_quiet(state: u8) -> bool {
+    quiet(state)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_piece_len(addr: u64, left: u64, span: u64) -> u64 {
+    piece_len(addr, left, span)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_row_off(row: u64, stride: u64) -> Num {
+    num(row_off(row, stride))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_count_fits(n: u64, each: u64, room: u64) -> bool {
+    count_fits(n, each, room)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_fresh(step: u64, launched: u64, ring: u64) -> u8 {
+    fresh(step, launched, ring)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_in_window(addr: u64, len: u64, span: u64) -> u8 {
+    in_window(addr, len, span)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_window_room(len: u64) -> Num {
+    num(window_room(len))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_window_place(addr: u64, len: u64, span: u64) -> Num {
+    num(window_place(addr, len, span))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_summary_row(heads: u64, width: u64, pad: u64) -> Num {
+    num(summary_row(heads, width, pad))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_query_row(kv: u64, head: u64, t: u64, per_kv: u64, rows: u64) -> Num {
+    num(query_row(kv, head, t, per_kv, rows))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_nic_word_inside(obj: u64, word: u64, size: u64) -> u8 {
+    word_inside(obj, word, size)
+}

@@ -19,7 +19,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, live, orders, placement, plans, results, scope
+from rapid_lib import adapter, captures, facts, live, orders, placement, plans, results, scope
 
 
 def run(*args, success=True):
@@ -32,12 +32,12 @@ def run(*args, success=True):
 
 def elf(bits=32, symbol=b".text", code=b"Z"*64):
     n, width = (52,40) if bits == 32 else (64,64)
-    table = 192
+    names = b"\0"+symbol+b"\0"
+    table = (112 + len(code) + 15) & ~15
     data = bytearray(table+width*3)
     data[:7] = b"\x7fELF" + bytes([1 if bits == 32 else 2, 1, 1])
     struct.pack_into("<I" if bits==32 else "<Q",data,32 if bits==32 else 40,table)
     struct.pack_into("<HHH",data,n-6,width,3,1)
-    names = b"\0"+symbol+b"\0"
     for index, (start, content) in enumerate([(80,names),(112,code)],1):
         data[start:start+len(content)] = content
         offset = table+index*width
@@ -438,6 +438,14 @@ class RapidTest(unittest.TestCase):
         self.assertEqual(plans.machine_text(elf(32)),plans.machine_text(elf(64)))
         for bad in (b"",elf(symbol=b"else"),elf(code=b"Z"*31),elf()[:-1]):
             with self.assertRaises(ValueError):plans.machine_text(bad)
+        # #1380: 64 KiB .text refusal reports exact byte size and bytes over limit.
+        self.assertEqual(len(plans.machine_text(elf(code=b"Z"*65504))), 65504)
+        with self.assertRaisesRegex(ValueError, r"65,536 bytes.*trim at least 32 B"):
+            plans.machine_text(elf(code=b"Z"*65536))
+        with self.assertRaisesRegex(ValueError, r"66,432 bytes.*896 bytes over"):
+            plans.machine_text(elf(code=b"Z"*66432))
+        with self.assertRaisesRegex(ValueError, r"empty"):
+            plans.machine_text(elf(code=b""))
         src, obj = self.temp/"x.c",self.temp/"x.o"
         src.write_bytes(b"source")
         obj.write_bytes(elf())
@@ -1675,6 +1683,104 @@ sys.stdin.readline()
         final = top20.read_text()
         self.assertIn("`winner`", final)
         self.assertIn("**Total tries:** 4 (exact=1, duplicates=0, wrong=0, refused=3)", final)
+        self.assertEqual(list(self.temp.glob("*.tmp")), [])
+
+    def test_gaudi2_facts_doc_and_cli_concurrent_append(self):
+        import concurrent.futures
+        # Tracked docs/gaudi2-facts.md parses cleanly with required fields and enforces no verified evidence-D guesses.
+        doc = facts.default_path(TOOLS.parent)
+        self.assertTrue(doc.is_file())
+        entries = facts.load_entries(doc)
+        self.assertGreaterEqual(len(entries), 15)
+        ids = [e["num"] for e in entries]
+        self.assertEqual(ids, list(range(1, len(entries) + 1)))
+        for e in entries:
+            for field in ("category", "state", "evidence", "date", "fact", "what_to_do", "numbers", "source"):
+                self.assertTrue(e.get(field), f"{e['id']} missing {field}")
+            self.assertIn(e["state"], facts.STATES)
+            self.assertIn(e["evidence"], facts.EVIDENCE)
+            self.assertFalse(e["state"] == "verified" and e["evidence"] == "D", f"{e['id']} verified with evidence D")
+        # #1321 4-deep loop entry is verified with Tier-A multi-card proof.
+        loop_entries = [e for e in entries if "#1321" in e["title"] or "#1321" in e["source"]]
+        self.assertTrue(loop_entries and all(e["state"] == "verified" and e["evidence"] == "A" for e in loop_entries))
+
+        # CLI reads, filters, and formats startup banner cleanly.
+        full = run("facts")
+        self.assertIn("[G2-001]", full)
+        recent = run("facts", "--recent", "3")
+        self.assertEqual(len(recent.strip().splitlines()), 3)
+        verified = json.loads(run("facts", "--state", "verified", "--json"))
+        self.assertEqual(len(verified), len(entries))
+        banner = facts.startup_banner(doc, recent=3)
+        self.assertIn(str(doc), banner)
+        self.assertIn(entries[-1]["id"], banner)
+
+        # CLI add validates rules (rejecting verified + evidence D) and appends safely.
+        import stat
+        scratch = self.temp / "facts.md"
+        err = run("facts", "add", "--path", scratch, "--title", "Guess", "--fact", "Maybe",
+                  "--guidance", "Wait", "--numbers", "none", "--evidence", "D", "--source", "guess",
+                  "--state", "verified", success=False)
+        self.assertIn("evidence D", err)
+        sus = run("facts", "add", "--path", scratch, "--title", "Hypothesis", "--fact", "Maybe",
+                  "--guidance", "Verify first", "--numbers", "none", "--evidence", "D", "--source", "issue",
+                  "--state", "suspected", "--category", "tpc-isa", "--date", "2026-12-30")
+        self.assertIn("[G2-001]", sus)
+        self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o644)
+        scratch.chmod(0o640)
+        suspected = json.loads(run("facts", "--path", scratch, "--state", "suspected", "--json"))
+        self.assertEqual([e["id"] for e in suspected], ["G2-001"])
+        added = run("facts", "add", "--path", scratch, "--title", "Measured rule", "--fact", "Real fact",
+                    "--guidance", "Do X", "--numbers", "+3.2%", "--evidence", "A", "--source", "run-1",
+                    "--state", "verified", "--category", "scheduling", "--date", "2026-12-30")
+        self.assertIn("[G2-002]", added)
+        self.assertEqual(stat.S_IMODE(scratch.stat().st_mode), 0o640)
+        scratch.chmod(0o644)
+
+        # Concurrent writes from separate processes with distinct TMPDIR values serialize via destination-scoped lock.
+        cross = self.temp / "cross-tmpdir-facts.md"
+        cross.write_text("# Gaudi 2 (HL-225) Living Hardware Facts\n\n---\n", encoding="utf-8")
+        cross.chmod(0o644)
+        procs = []
+        for idx in range(4):
+            td = self.temp / f"tmp-{idx}"
+            td.mkdir()
+            env = {**os.environ, "TMPDIR": str(td)}
+            procs.append(subprocess.Popen(
+                [sys.executable, str(TOOLS / "rapid"), "facts", "add", "--path", str(cross),
+                 "--title", f"Cross proc {idx}", "--fact", f"Fact {idx}", "--guidance", f"Rule {idx}",
+                 "--numbers", f"{idx} ms", "--evidence", "A", "--source", f"issue #{idx + 1}",
+                 "--state", "verified", "--category", "hardware", "--date", "2026-12-30"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            ))
+        outs = [p.communicate() for p in procs]
+        for idx, (p, (out, err_out)) in enumerate(zip(procs, outs)):
+            self.assertEqual(p.returncode, 0, f"proc {idx} failed: {err_out}")
+        cross_entries = facts.load_entries(cross)
+        self.assertEqual([e["num"] for e in cross_entries], [1, 2, 3, 4])
+        self.assertEqual(stat.S_IMODE(cross.stat().st_mode), 0o644)
+
+        # Concurrent writes from 8 threads never corrupt or duplicate IDs.
+        def write_one(i):
+            return facts.append_entry(
+                scratch,
+                title=f"Concurrent fact {i}",
+                fact=f"Fact {i}",
+                guidance=f"Rule {i}",
+                numbers=f"{i} ms",
+                evidence="A",
+                source=f"run-{i}",
+                state="verified",
+                category="compiler",
+                when="2026-12-30",
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            written = list(pool.map(write_one, range(24)))
+        self.assertEqual(len(written), 24)
+        parsed = facts.load_entries(scratch)
+        self.assertEqual(len(parsed), 26)
+        self.assertEqual([e["num"] for e in parsed], list(range(1, 27)))
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
 

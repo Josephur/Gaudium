@@ -46,12 +46,6 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the\n\
          \x20                       language of the parts that exist in two. rattle (default), rust,\n\
          \x20                       or both = run each call in both, compare the answers, use Rust's\n\
-         \x20 GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)\n\
-         \x20 GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may\n\
-         \x20                       take before the log says [pin] STALL with the host's memory\n\
-         \x20                       figures, again at every further deadline (default: 60). Report\n\
-         \x20                       only: the engine goes on waiting. A pinned region of 1 GiB or\n\
-         \x20                       more, or with a slow piece, gets one [pin] line with its times\n\
          \x20 GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says\n\
          \x20                       so and goes on\n\
          \x20 GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use\n\
@@ -195,34 +189,13 @@ pub(super) fn print_tail() {
          \x20                       DFlash2 cycles.\n\
          \x20 GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and\n\
          \x20                       scale table while a Muse Glimmer --precision fp8 load uploads.\n\
-         \x20 GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before\n\
-         \x20                       /usr/lib/habanalabs/libSynapse.so and the loader's search path\n\
          Read when the engine is built, not when it runs:\n\
          \x20 GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the\n\
          \x20                       version (release builds set it; unset = the version alone).\n\
          \x20                       A native OpenRattle build also names OpenRattle there\n\
-         SDK environment variables:\n\
-         \x20 GC_KERNEL_PATH        Kernel libraries of the SDK's graph compiler, which only\n\
-         \x20                       --hpu-smoke uses. Set it to the SDK's libtpc_kernels.so\n\
-         \x20 HABANA_SCAL_BIN_PATH  --nic-firmware and --mme-firmware put their image directory\n\
-         \x20                       before what is there\n\
-         \x20 HABANA_SCAL_DEBUG_BIN_PATH\n\
-         \x20                       Must be unset for --mme-firmware and Direct-SCAL image checks\n\
-         SDK environment variables the engine sets only with --no-comm-layer (left as they are\n\
-         without it):\n\
-         \x20 ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)\n\
-         \x20 INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the\n\
-         \x20                       device acquire\n\
-         Retired SDK environment variable (formerly set by --check-placement, which is retired):\n\
-         \x20 DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse\n\
-         \x20                       graph recipes\n\
-         Measurement switches of the graph compiler (not for serving; each is part of the recipe\n\
-         fingerprints it touches):\n\
-         \x20 GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to\n\
-         \x20                       the graphs this process compiles (set for the compile, then\n\
-         \x20                       restored); GAUDIUM_GC_ONLY limits them to recipes whose name\n\
-         \x20                       starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE\n\
-         \x20                       prints each setting's previous value\n\
+         Retired with the vendor's runtime: a start that has one says so and goes on.\n\
+         \x20 GAUDIUM_SYNAPSE_LIB, GAUDIUM_ACQUIRE_RETRIES, GAUDIUM_PIN_STALL_S,\n\
+         \x20 GAUDIUM_GC_SET, GAUDIUM_GC_ONLY, GAUDIUM_GC_TRACE\n\
          \x20 GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,\n\
          \x20 GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has\n\
          \x20                       one says so and goes on. tools/rapid times the parts of a\n\
@@ -478,8 +451,7 @@ pub(super) fn print_tail() {
          \x20                       For active readouts use --q4-direct-plan token and put\n\
          \x20                       the requested Direct taps before --generate or --serve.\n\
          \x20                       Radar and mind reader add synchronous work. The observatory\n\
-         \x20                       reads asynchronously. No --nic-firmware or --no-comm-layer\n\
-         \x20                       on a standalone Direct owner.\n\
+         \x20                       reads asynchronously.\n\
          \x20 --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed\n\
          \x20                       (the default of the diagnostic options), fused, tpc-trains,\n\
          \x20                       independent or token (the default otherwise). The\n\
@@ -633,12 +605,15 @@ pub(super) fn print_tail() {
          \x20                       --nemochonk-net-fw. --nemochonk-verify-transport enables\n\
          \x20                       per-transfer 64-bit checksums. --precision chooses the weight\n\
          \x20                       formats of the load: bf16 (default; routed experts as in the\n\
-         \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts and FP8\n\
-         \x20                       draft head) or fp8 (also GAUDIUM_NEMO_DENSE=fp8 and\n\
-         \x20                       GAUDIUM_NEMO_MIXERS=fp8); attention and the experts' latent\n\
-         \x20                       projections are BF16 without GAUDIUM_NEMO_FULL_FP8=1, the target's\n\
-         \x20                       head without GAUDIUM_NEMO_TARGET_HEAD=fp8 and the drafter's layers\n\
-         \x20                       without GAUDIUM_NEMO_DRAFTER_LAYERS=fp8. A GAUDIUM_NEMO_* setting\n\
+         \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8\n\
+         \x20                       (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);\n\
+         \x20                       attention and the experts' latent projections are BF16 without\n\
+         \x20                       GAUDIUM_NEMO_FULL_FP8=1, the target's head without\n\
+         \x20                       GAUDIUM_NEMO_TARGET_HEAD=fp8, the drafter's layers without\n\
+         \x20                       GAUDIUM_NEMO_DRAFTER_LAYERS=fp8 and the drafter's head without\n\
+         \x20                       --draft-head. Cards, slots, context and free memory never\n\
+         \x20                       change a format: what does not fit is refused.\n\
+         \x20                       A GAUDIUM_NEMO_* setting\n\
          \x20                       that contradicts the word refuses the load before a card is\n\
          \x20                       opened; auto leaves the formats to those settings. With --serve,\n\
          \x20                       pass --nemochonk-direct-model <id> (repeatable) and\n\
@@ -665,24 +640,14 @@ pub(super) fn print_tail() {
          \x20                       and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set\n\
          \x20                       GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,\n\
          \x20                       GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,\n\
-         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the\n\
-         \x20                       full FP8 draft head. Per-part settings take precedence.\n\
-         \x20                       With --precision auto and no weight settings, one lane on\n\
-         \x20                       one or four cards uses V2 routed experts when geometry and\n\
-         \x20                       reports firmware allow it. Dense and shared weights, mixers\n\
-         \x20                       and the target head stay BF16. With MTP, one-lane hybrid\n\
-         \x20                       loads try grouped FP8 on one card only. On four cards, or\n\
-         \x20                       if groups do not fit, they try full FP8. Both fall back\n\
-         \x20                       to shared BF16 to preserve the requested context.\n\
-         \x20                       With two to four lanes on one card, Nano with MTP tries\n\
-         \x20                       V2 experts and the full FP8 draft head together when the\n\
-         \x20                       wide command area fits. Explicit formats take precedence.\n\
-         \x20                       GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,\n\
-         \x20                       and 0 keeps the shared head. Grouped tables are cached in\n\
+         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts (default 0:\n\
+         \x20                       the experts as in the file). Per-part settings take precedence.\n\
+         \x20                       GAUDIUM_DRAFT_SHORTLIST names the drafter's head as --draft-head\n\
+         \x20                       does: full-fp8, groups or 0 (default, the shared BF16 head).\n\
+         \x20                       Grouped tables are cached in\n\
          \x20                       <checkpoint>-gaudium-pc/draft-groups. The loaded formats\n\
          \x20                       line reports experts=fp8-v2 or experts=file. V2 can change\n\
-         \x20                       target tokens. Use --precision bf16 or\n\
-         \x20                       GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\
+         \x20                       target tokens.\n\
          \x20                       GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams\n\
          \x20                       lossless BF16 trunk weights. Mode 1 keeps expanding FFNs\n\
          \x20                       raw. Experimental speed also keeps matrices raw when\n\
@@ -910,20 +875,9 @@ pub(super) fn print_tail() {
          \x20                       sub-tiles reusing one compiled 1024-row program via eDMA slice staging,\n\
          \x20                       cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096\n\
          \x20                       fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=0|1 for opt-in full-T hoisting of\n\
-         \x20                       row-independent BF16 GEMMs out of the 1024-row split-mixer loop (default\n\
-         \x20                       0; requires GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1; executes Dense FFN directly\n\
-         \x20                       at full T with zero SplitLoop eDMA copies, hoists GDP in_proj/gdp_gate and\n\
-         \x20                       wo/wres_write around the 1024-row recurrence loop, and hoists Sparse MQA\n\
-         \x20                       qkv/indexer projs/idx_prep and wo/wres_write around the 1024-row DSA/KV\n\
-         \x20                       loop, reusing idle block_work with 0 extra stage HBM and bit-exact outputs),\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_ZERO_EDMA=0|1|gdp|auto for opt-in budget-gated\n\
-         \x20                       direct-offset 1024-row hoisted mixer chunks (default 0; requires both\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=1;\n\
-         \x20                       1 = full budget-gated GDP+Sparse across 8K..1M, gdp = GDP-only keeping\n\
-         \x20                       Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta\n\
-         \x20                       capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while\n\
-         \x20                       preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS and GAUDIUM_NEMO_PREFILL_ZERO_EDMA\n\
+         \x20                       are retired (active values refused before card open; unset to use\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1),\n\
          \x20                       GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last\n\
          \x20                       card drafts for one user while another user's step is still on its\n\
          \x20                       way, drafted steps of different users enter one last-card cycle\n\
@@ -1012,6 +966,9 @@ pub(super) fn print_tail() {
          \x20                       prompt tile with its engine and times, and prints the time of\n\
          \x20                       that step; --profile-at <pos> takes the step at another\n\
          \x20                       position (its result is meaningless, its work is not).\n\
+         \x20                       --time-at <pos,...> times the widest prompt tile at\n\
+         \x20                       each position, its graphs by kind and the steps by draft\n\
+         \x20                       count, without reading up to there.\n\
          \x20                       --score-last <n> scores the last n tokens of every prompt as\n\
          \x20                       its forced continuation and prints their mean NLL.\n\
          \x20                       --draft writes with the checkpoint's block drafter\n\
@@ -1020,6 +977,9 @@ pub(super) fn print_tail() {
          \x20                       tokens. --draft-k <list> names the draft counts a step\n\
          \x20                       chooses between by acceptance and time (1 to 7, default\n\
          \x20                       7,3,1; one count is fixed).\n\
+         \x20                       --draft-trace prints, behind every token of a greedy\n\
+         \x20                       reply, how many of a whole block's drafts would have\n\
+         \x20                       been kept, to compare rules for the draft count.\n\
          \x20                       --precision hybrid-moe-fp8 runs the experts in FP8 (default\n\
          \x20                       BF16).\n\
          \x20                       --plan-only prints the memory plan and packs every weight\n\
@@ -1193,6 +1153,10 @@ pub(super) fn print_tail() {
          \x20                       acceptance (mtp: every step then drafts the widest listed block;\n\
          \x20                       --parallel lanes: each lane at the narrowest or the widest\n\
          \x20                       listed in the replay form, else at the narrowest)\n\
+         \x20 --draft-tokens <n>    Draft tokens a step may use: auto (default), off, a number\n\
+         \x20                       such as 3, or max:3 (the engine chooses, never above 3). A\n\
+         \x20                       number runs in the narrowest loaded --draft-k step that\n\
+         \x20                       covers it. The output is unchanged. Needs --spec\n\
          \x20 --sweep-draft-k       Measurement: with several --draft-k widths, run every request once\n\
          \x20                       per listed width as a fixed-width run, then once with the width\n\
          \x20                       policy (one engine load for a whole width sweep)\n\
@@ -1218,9 +1182,11 @@ pub(super) fn print_tail() {
          \x20                       has it in FP8 only: name it with 1. DFlash2 and the assistant\n\
          \x20                       of Gemma 4 take FP8 beside either format.\n\
          \x20                       The verify stays as it is: the output is unchanged\n\
-         \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
-         \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
-         \x20                       GAUDIUM_DRAFT_HEAD_FP8)\n\
+         \x20 --draft-head <m>      The output layer the drafter scores with: bf16 (default), fp8, or for\n\
+         \x20                       NemoChonk also fp8-groups (only the best groups of similar\n\
+         \x20                       output rows are scored). Inkling 2 takes fp8 beside --draft-fp8 1\n\
+         \x20                       (or GAUDIUM_DRAFT_HEAD_FP8), NemoChonk beside any weights on any\n\
+         \x20                       number of cards. The output is unchanged\n\
          \x20 --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;\n\
          \x20                       default <draft dir>-gaudium-pc/act_scales_ds.txt)\n\
          \x20 --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one\n\
@@ -1344,7 +1310,7 @@ pub(super) fn print_tail() {
          \x20                       (applies to the --oracle-file options that follow it; with\n\
          \x20                       --tree the leaf of that depth carries the true token)\n\
          \x20 --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;\n\
-         \x20                       Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)\n\
+         \x20                       Direct compiles no Synapse recipes)\n\
          \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --build-cache         Retired. Direct engines compile no Synapse recipes.\n\
          \x20 --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.\n\

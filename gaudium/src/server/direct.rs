@@ -520,7 +520,7 @@ mod tests {
 }
 
 /// Single externally leased Direct model. The image tower runs in the SCAL owner's session, or
-/// on the host. The CPU decoder shares no Synapse runtime with that owner.
+/// on the host.
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -530,7 +530,7 @@ pub fn run_dspine_server(
         );
     }
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
-        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
+        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-tokens" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
         | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
         | "--embeddings" | "--embed-batch" | "--pooling" | "--turn-prefill"

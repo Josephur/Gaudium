@@ -6,7 +6,7 @@ use super::{
     resident::Result,
 };
 use crate::graph::GraphBuilder;
-use crate::synapse::recipe_cache::{sha256_hex, Sha256};
+use crate::sha256::{sha256_hex, Sha256};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},

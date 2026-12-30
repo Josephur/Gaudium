@@ -77,7 +77,6 @@ models, drafters, media and active NIC services.
 | `GET /gaudium/engine`, `POST /gaudium/engine` | yes | the engine's state; actions `start`, `park`, `release`, `hold`, `unhold` (section 8) |
 | `GET /gaudium/events` | yes | the live event stream (section 9) |
 | `GET /gaudium/live` | yes | the latest live snapshot (section 9) |
-| `GET /gaudium/waterfall[?since=n]` | yes | the launch waterfall frames since `n` (section 9) |
 | `GET /slots` | yes | one entry per lane of the resident model (`--parallel`) |
 | `POST /v1/streams/lookup` | yes | `{"ids"?: [...]}` → which of those reply ids are still running (a reloaded page asks) |
 | `GET /gaudium/requests` | yes | the recent requests, with `--debug-endpoints` only (404 otherwise) |
@@ -333,6 +332,7 @@ Extensions:
 | `timings_per_token` | streamed chunks carry `timings` (default: on when streaming) |
 | `return_progress` | a streamed request gets `prompt_progress` chunks during a long prefill |
 | `gaudium_method` | the speculative method label the request expects (section 7.4); a 400 when the loaded engine runs another one for this request. `"0"` runs the request without speculation (the plain K = 0 decode) on a model with a drafter, where `selectable` lists it. `"default"` or empty: whatever it runs |
+| `gaudium_draft_tokens` | how many draft tokens a step of this request may use (section 7.4): `"auto"` (the engine chooses), `"off"` or `0` (none), a number such as `3` (that many in every step with room for them) or `"max:3"` (the engine chooses, never above 3). Absent or null: the server's `--draft-tokens`, else `"auto"`. The reply is the same at every number. A number outside the drafter's range is a 400 that names the range |
 | `coupled`, `draft_trunc` | sampled speculative decoding: drafts follow the verify's noise (default `true`); drafts truncated to the sampler's support (default `true`) |
 | `gaudium_return_tokens` | the reply's `gaudium.tokens` lists the generated token ids (exactness checks between runs) |
 | `ignore_eos` | [continue past end tokens](reference.md#continuing-past-end-tokens) when true. Defaults to false. Null means unset. Incompatible with structured output and enabled tools. |
@@ -516,25 +516,55 @@ tokens on the Direct DFlash2 worker select `0`.
 
 Under `--serve`, `--draft-k` sets the widths of DSpine drafters. Omit it
 when serving only MTP, DFlash2 or assistant models. Server startup rejects
-a width list if no served model uses DSpine or a DFusion seed.
+a width list if no served model uses DSpine or a DFusion seed. It decides which steps a load prepares.
+How many drafts a request uses of them is `--draft-tokens` below.
 On a mixed server the other drafters keep their engine defaults. To compare
 explicit MTP widths on a model that supports them, use
 `--generate --spec mtp --draft-k` with `--compare-k0`.
 
+**The number of draft tokens** is the user's choice with every drafter: DSpine, DFlash2, MTP and the
+assistant checkpoints.
+
+| Where | How |
+|---|---|
+| Start | `--draft-tokens <n>` for every model with a drafter, `--draft-tokens <id>=<n>` for one (repeatable). A number that a served drafter cannot do ends the start with the allowed range |
+| Request | `gaudium_draft_tokens` on every endpoint that writes text |
+| Web page | "drafts" beside the message box and in Settings, Replies (`ui.md` 3.2) |
+
+`<n>` is `auto`, `off`, a number, or `max:` and a number. `auto` is the default: the engine picks the
+number of each step from how many drafts were right and how long the steps took. A plain number is used
+in every step, and `max:3` lets the engine pick up to 3. A step has fewer drafts than named only where
+no more fit: at the end of the reply or of the context, or where the drafter has none to offer.
+
+The range is 1 to the most drafts that the loaded drafter verifies in one step. The server reports it as
+`draft_tokens` in the `hello` event, in `engine_info`, in each model of `/gaudium/engine` and in the
+`meta` of each entry of `/v1/models`:
+`{"min":1,"max":15,"default":"auto","drafter":"dspine","widths":[7,15],"sampled":true}`. `widths` are the
+steps the load prepared. Another number runs in the next wider one, with only that many drafts counted, so
+no number needs a new program. (NemoChonk shortens the drafter's chain instead.) Where a prompt lookup beside
+the drafter may draft further than the drafter itself (NemoChonk with `GAUDIUM_DIRECT_PROMPT_LOOKUP` and
+`GAUDIUM_NEMO_LOOKUP_MAX`), `max` is the longer of the two and `lookup` names the lookup's: a number above
+`widths` then counts for the lookup, and the drafter gives all it has. Without a drafter `max` is 0 and `reason`
+says why. `sampled: false` marks a drafter that works at temperature 0 only.
+
+The reply is the same tokens at every number, greedy or with a seed. Several requests at once may each
+name their own. Their steps are shared, so a wide number of one request can slow the others, and a step
+of several requests may run without drafts where that is measured to be faster.
+A plain number is refused (400) when the request cannot use the drafter at all, with the reason. A number together
+with `gaudium_method: "0"` is refused too. The reply's `gaudium.draft_tokens` says what it was made with.
+
 The `hello` event names the labels the resident model runs (`methods.greedy`, `methods.sampled`,
 `methods.loaded`) and those that only run greedy (`methods.greedy_only`); each model entry's `meta`
 names its greedy and sampled labels. A request may ask for one with
-`gaudium_method`; the Web UI's method picker uses this (`ui.md` 3.1).
+`gaudium_method`; the Web UI's method picker uses this (`ui.md` 3.2).
 
 `methods.selectable` (in the `hello` event; `selectable` in `engine_info` and in each model of
 `/gaudium/engine`) is a JSON array of every method id a request may name, each id whole (an id
 may hold commas): the greedy label first, the sampled label when it differs, and `0` when the
 model has a drafter that its engine can leave out of one request. A request with
 `gaudium_method: "0"` then decodes without speculation, the K = 0 stream every speculative run
-is exact to, and its readout and stats report the method `0`. Every engine can do this when it
-serves one request at a time, and in lanes the Qwen3 / Qwen3.5 / Qwen3.8, Qwen4-MoE and Inkling 2
-engines can (each lane chooses for itself). Gemma 4 in lanes runs every lane of a step with its
-drafter or none: it does not list `0` and refuses it with a 400.
+is exact to, and its readout and stats report the method `0`. `gaudium_draft_tokens: "off"` does the
+same. Every engine can do this, alone or in lanes, where each lane chooses for itself.
 
 For models with [DFusion](dfusion.md), `GET /gaudium/dfusion` reports the current learning
 state. `POST /gaudium/dfusion` accepts owner controls. Both follow the usual API key rules.
@@ -813,11 +843,10 @@ handles unnamed events never sees it, and a client that listens for it can tell 
 
 | `type` | When | Content |
 |---|---|---|
-| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui` (`page`: the identity of the chat page's files, null without a Web UI), and `api` (the paths of `events`, `live`, `waterfall`, `engine`, `count_tokens`, protocol `version` 1) |
+| `hello` | connect, and every engine state change | the resident model, `n_ctx`, `vision`, `speculative`, `logprobs`, `precision`, `methods` (7.4), `engine_info`, `model_desc` (7.8), `build`, `state`, `ui` (`page`: the identity of the chat page's files, null without a Web UI), and `api` (the paths of `events`, `live`, `engine`, `count_tokens`, protocol `version` 1) |
 | `engine` | connect, and every state change | the same object as `GET /gaudium/engine` |
 | `request` | a request is queued, starts its prefill, ends or is cancelled | `job`, `phase` (`queued`, `prefill`, then at the end its finish reason: `stop`, `length`, `tool_calls`, `cancelled`, or `error`), `method`, `greedy`, `prompt_tokens`, `images`, `max_new`, `queued_ms`; at the end also `timings` and `details` (the reply's `gaudium` object) |
 | `live` | about every 400 ms while a request runs | `job`, `source`, `record`: `phase`, `method`, the request's rolling numbers (`gen_tokens`, `launches`, `decode_tok_s`, `ttft_ms`, `tok_per_launch`, `ms_per_launch`, `accept_rate`), `hbm` (GB per category: weights, KV, state, scratch, other) and the engine's level-0 `profile` (time split of a step and HBM traffic: `profiling.md`) |
-| `waterfall` | while a source fills the launch waterfall | the new frames (as `GET /gaudium/waterfall`) |
 | `telemetry` | every 2 s, with `--card-telemetry` | the card readings (8.2); the `engine` object carries the latest as `telemetry` |
 
 `GET /gaudium/live` answers the latest snapshot (the last `hello`, `engine`, `request` and `live`) in one

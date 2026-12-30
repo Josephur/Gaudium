@@ -1,29 +1,23 @@
-//! Standalone CLI utility commands (inspect, compare, tokenize, calibrate, pack, smoke, embed, self-check).
+//! Standalone CLI utility commands (inspect, compare, tokenize, calibrate, pack, embed, self-check).
 
-use std::collections::BTreeMap;
 use std::env;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process;
-use std::sync::Arc;
 
 use gaudium::core::budget::{advertised_served_ctx, SequenceBudget};
 use gaudium::core::hbm::{check_hbm_fit, usable_hbm_bytes, HbmLedgerGuard};
 use gaudium::core::kv_pool::{BlockPoolTracker, BLOCKS_PER_SLAB, BLOCK_BYTES};
-use gaudium::core::lifecycle::{DeviceGuard, ExpertSlotGuard, RecipeGuard, RequestGuard};
+use gaudium::core::lifecycle::{ExpertSlotGuard, RequestGuard};
 use gaudium::core::shapes::{validate_gdn, validate_gqa, validate_hidden};
 use gaudium::engine::fp8_graph::{MeasuresScales, WeightPrecision};
 use gaudium::engine::fp8_pack::{default_fp8_dir, ACT_TABLE_FILE};
 use gaudium::engine::qwen3::{Qwen3Config, KV_CHUNK};
 use gaudium::engine::{direct_target::DirectTarget, option_support::DirectEngine, GenEngine};
-use gaudium::fp8::{bf16_to_f32, f32_to_bf16_rne, load_act_sites, store_act_scales};
+use gaudium::fp8::{load_act_sites, store_act_scales};
 use gaudium::model_spec::ModelSpec;
 use gaudium::safetensors::SafetensorsStore;
-use gaudium::synapse::device::HpuDevice;
-use gaudium::synapse::ffi::{SynDataType, SynapseApi};
-use gaudium::synapse::graph::GraphBuilder;
-use gaudium::synapse::recipe_cache::RecipeCache;
-use gaudium::decisions::{DevEvent, HbmCat, ReqEvent};
+use gaudium::decisions::{HbmCat, ReqEvent};
 
 /// `gaudium --vision-suite <suite.json> [options] [-- <generate options>]`.
 pub(super) fn run_vision_suite(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
@@ -171,13 +165,11 @@ pub(super) fn inspect_model(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-
 pub(super) fn run_tokenize(dir: &Path, text: &str) -> Result<(), String> {
     let tok = gaudium::model_text::ModelText::open(dir)?.tokenizer()?;
     super::tokens::print_tokenization(&tok, text);
     Ok(())
 }
-
 
 /// FP8 calibration pass: prefill of every given prompt on the BF16 graphs, recording the amax of
 /// each GEMM input site, then one table of static power-of-two activation scales.
@@ -524,113 +516,7 @@ pub(super) fn run_fp8_pack(args: &[String], turn: &mut super::turn::Turn) -> Res
     Ok(())
 }
 
-/// Live hardware end-to-end smoke test on Intel Gaudi 2 (HL-225).
-pub(super) fn hpu_smoke() -> Result<(), String> {
-    let api = Arc::new(SynapseApi::load_default().map_err(|e| e.to_string())?);
-    let drv_ver = api.driver_version().map_err(|e| e.to_string())?;
-    let mut dev = HpuDevice::open_gaudi2(Arc::clone(&api)).map_err(|e| e.to_string())?;
-    let (free_b, total_b) = dev.memory_info().map_err(|e| e.to_string())?;
-
-    let n = 128usize;
-    let buf_bytes = (n * 2) as u64; // BF16
-    let mut gb = GraphBuilder::new("gaudium_smoke_add_bf16");
-    let ta = gb.add_persistent_tensor("a", SynDataType::Bf16, &[n as u64]);
-    let tb = gb.add_persistent_tensor("b", SynDataType::Bf16, &[n as u64]);
-    let tc = gb.add_persistent_tensor("out", SynDataType::Bf16, &[n as u64]);
-    gb.add_node("add_fwd_bf16", "add0", &[ta, tb], &[tc], &[]);
-
-    let cache = RecipeCache::from_env();
-    let mut recipe = gb
-        .compile(Arc::clone(&api), &cache, &drv_ver)
-        .map_err(|e| e.to_string())?;
-
-    let ws_plan = recipe.ws_size.max(4096);
-    let planned_total = 3 * buf_bytes + ws_plan;
-    dev.check_plan_fits(planned_total, 64 << 20)
-        .map_err(|e| e.to_string())?;
-
-    let addr_a = dev
-        .dmalloc(buf_bytes, HbmCat::CatOther, "smoke_a")
-        .map_err(|e| e.to_string())?;
-    let addr_b = dev
-        .dmalloc(buf_bytes, HbmCat::CatOther, "smoke_b")
-        .map_err(|e| e.to_string())?;
-    let addr_out = dev
-        .dmalloc(buf_bytes, HbmCat::CatOther, "smoke_out")
-        .map_err(|e| e.to_string())?;
-    dev.seal_with_shared_workspace(ws_plan)
-        .map_err(|e| e.to_string())?;
-
-    // Verify AllocGuard actively blocks post-seal allocations
-    if dev
-        .dmalloc(128, HbmCat::CatOther, "illegal_post_seal")
-        .is_ok()
-    {
-        return Err("AllocGuard failed to refuse post-seal dmalloc!".into());
-    }
-
-    recipe
-        .bind_shared_workspace(&dev)
-        .map_err(|e| e.to_string())?;
-
-    let host_a: Vec<u16> = (0..n).map(|i| f32_to_bf16_rne(i as f32)).collect();
-    let host_b: Vec<u16> = (0..n)
-        .map(|i| f32_to_bf16_rne(10.0 + (i as f32) * 0.5))
-        .collect();
-    let bytes_a: Vec<u8> = host_a.iter().flat_map(|x| x.to_le_bytes()).collect();
-    let bytes_b: Vec<u8> = host_b.iter().flat_map(|x| x.to_le_bytes()).collect();
-
-    dev.copy_h2d_sync(&bytes_a, addr_a)
-        .map_err(|e| e.to_string())?;
-    dev.copy_h2d_sync(&bytes_b, addr_b)
-        .map_err(|e| e.to_string())?;
-
-    let mut bindings = BTreeMap::new();
-    bindings.insert("a".to_owned(), addr_a);
-    bindings.insert("b".to_owned(), addr_b);
-    bindings.insert("out".to_owned(), addr_out);
-
-    let ev0 = dev.create_event(true).map_err(|e| e.to_string())?;
-    let ev1 = dev.create_event(true).map_err(|e| e.to_string())?;
-    ev0.record_compute(&dev).map_err(|e| e.to_string())?;
-    recipe
-        .launch_checked(&dev, &bindings)
-        .map_err(|e| e.to_string())?;
-    ev1.record_compute(&dev).map_err(|e| e.to_string())?;
-    ev1.synchronize().map_err(|e| e.to_string())?;
-    let ns = gaudium::synapse::device::DeviceEvent::elapsed_ns(&ev0, &ev1).unwrap_or(0);
-
-    let mut out_bytes = vec![0u8; bytes_a.len()];
-    dev.copy_d2h_sync(addr_out, &mut out_bytes)
-        .map_err(|e| e.to_string())?;
-
-    for i in 0..n {
-        let got_bits = u16::from_le_bytes([out_bytes[2 * i], out_bytes[2 * i + 1]]);
-        let got = bf16_to_f32(got_bits);
-        let expected = bf16_to_f32(f32_to_bf16_rne(
-            bf16_to_f32(host_a[i]) + bf16_to_f32(host_b[i]),
-        ));
-        if got != expected {
-            return Err(format!(
-                "mismatch at lane {i}: got {got}, expected {expected}"
-            ));
-        }
-    }
-
-    println!(
-        "GAUDI 2 HPU SMOKE PASS: driver={}, HBM={:.2}/{:.2} GiB free, recipe_ws={} B, cache_hit={}, device_time={:.1} us, 128/128 BF16 lanes bit-exact!",
-        drv_ver,
-        (free_b as f64) / (1u64 << 30) as f64,
-        (total_b as f64) / (1u64 << 30) as f64,
-        recipe.ws_size,
-        recipe.from_cache,
-        (ns as f64) / 1e3
-    );
-    Ok(())
-}
-
-
-/// Retired Synapse recipe-cache trim command.
+/// The retired command that trimmed the recipe cache.
 /// Parses its legacy flags so `--help` works and `--trim-cache` is only matched as a real flag,
 /// then refuses without running global front-option setup.
 pub(super) fn run_trim_cache(args: &[String], turn: &mut super::turn::Turn) -> Result<bool, String> {
@@ -782,7 +668,6 @@ pub(super) fn run_make_cert(args: &[String], turn: &mut super::turn::Turn) -> Re
     );
     Ok(())
 }
-
 
 pub(super) fn run_embed(args: &[String], turn: &mut super::turn::Turn) -> Result<(), String> {
     let mut stdout = std::io::stdout();
@@ -991,20 +876,8 @@ pub(super) fn run_embed_with(
     Ok(())
 }
 
-
 pub(super) fn run_core_self_check() {
     // Smoke-check the decision functions
-    let mut dev = DeviceGuard::new();
-    dev.transition(DevEvent::EvSynInit).expect("syn init");
-    dev.transition(DevEvent::EvDevAcquire).expect("acquire");
-    dev.transition(DevEvent::EvStreamsCreate).expect("streams");
-    dev.transition(DevEvent::EvSealAlloc).expect("seal");
-
-    let mut rec = RecipeGuard::new();
-    rec.compile();
-    rec.bind_workspace(256 << 20, 512 << 20, true)
-        .expect("workspace fits");
-
     let mut slot = ExpertSlotGuard::new();
     slot.begin_fill().expect("fill");
     slot.mark_loaded().expect("loaded");
@@ -1032,10 +905,8 @@ pub(super) fn run_core_self_check() {
 
     println!(
         "Gaudium decision functions OK:\n  \
-         Slice 1: dev={:?}, recipe={:?}, slot={:?}, req={:?}\n  \
+         Slice 1: slot={:?}, req={:?}\n  \
          Slice 2: pool={}/{}x{}MiB, hbm_margin={}GiB, served_ctx={}, seq_rem={}",
-        dev.state(),
-        rec.state(),
         slot.state(),
         req.state(),
         pool.allocated(),

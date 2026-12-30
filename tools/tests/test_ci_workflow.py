@@ -262,8 +262,11 @@ class WorkflowTests(unittest.TestCase):
         # the same tests as the full set runs, folder by folder
         steps = {label(s): s for s in self.quick["jobs"]["quick"]["steps"]}
         full = [s.get("run", "") for s in self.jobs["build"]["steps"]]
-        folders = {m for run in full for m in re.findall(r"unittest discover -s tools/(\w+) ", run)}
+        folders = {m for run in full for m in re.findall(r"unittest discover -s tools/([\w/]+) ", run)}
         self.assertEqual(set(re.search(r"for folder in (.+); do", steps["Tool tests"]["run"])[1].split()), folders)
+        # and no folder with tests is left out: the search does not enter a folder below that is no package
+        with_tests = {p.parent.relative_to(ROOT / "tools").as_posix() for p in (ROOT / "tools").rglob("test_*.py")}
+        self.assertEqual(folders, with_tests)
         # tests in tools/tests ask cargo about the crates with --offline
         for script in ("\n".join(full), steps["Tool tests"]["run"]):
             self.assertLess(script.index("cargo fetch --locked"), script.index("-s tools/tests" if "-s tools/tests" in script else "for folder in"))

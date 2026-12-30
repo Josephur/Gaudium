@@ -49,7 +49,7 @@ pub use v5::replay_v5_experts;
 pub use v5::head::replay_v5_readout;
 pub mod planner;
 
-use crate::synapse::recipe_cache::sha256_hex;
+use crate::sha256::sha256_hex;
 use g2cf_exec::arena::{Arena, Span, SRAM_BYTES};
 use g2cf_exec::packets::{self, Group, Job};
 use g2cf_mme_desc::{Gemm, Input, CMD_COMMIT, K, N, TILE_ROWS};

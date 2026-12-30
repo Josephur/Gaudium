@@ -26,14 +26,8 @@ pub(super) struct DirectFront {
     edit: usize,
     live_edit: usize,
     load: usize,
-    mme_buckets_v2: bool,
-    check_placement: bool,
+    retired: Option<&'static str>,
     breaker: Option<&'static str>,
-    nic_firmware: bool,
-    mme_firmware: bool,
-    flight_recorder: bool,
-    #[allow(dead_code)]
-    flight_recorder_nic: bool,
     observatory: bool,
     observatory_trace: bool,
     generation_first: bool,
@@ -114,16 +108,9 @@ impl DirectFront {
         self.observatory
     }
 
-    pub(super) fn has_nic_firmware(&self) -> bool {
-        self.nic_firmware
-    }
-
-    pub(super) fn has_mme_firmware(&self) -> bool {
-        self.mme_firmware
-    }
-
-    pub(super) fn has_flight_recorder(&self) -> bool {
-        self.flight_recorder
+    /// Whether `--no-comm-layer` is among them: `--doctor` then leaves out the links between cards.
+    pub(super) fn has_no_comm_layer(&self) -> bool {
+        self.comm_layer_off > 0
     }
 
     pub(super) fn has_park(&self) -> bool {
@@ -142,13 +129,7 @@ impl DirectFront {
 
     /// What a retired option among them, or one no engine serves, is refused with.
     fn retired(&self) -> Option<Retired> {
-        if self.mme_buckets_v2 {
-            Some(Retired::Now(super::direct::RETIRED_MME_BUCKETS_V2))
-        } else if self.check_placement {
-            Some(Retired::Now(super::direct::RETIRED_CHECK_PLACEMENT))
-        } else {
-            self.breaker.map(Retired::Breaker)
-        }
+        self.retired.map(Retired::Now).or(self.breaker.map(Retired::Breaker))
     }
 
     /// A retired option is refused by its own name before any other rule speaks of the options.
@@ -190,6 +171,31 @@ impl Retired {
     }
 }
 
+/// Takes an option that is gone, with its value, where the options stand at one: what it is refused with.
+fn take_retired(args: &mut Vec<String>) -> Option<&'static str> {
+    use super::direct as why;
+    const FLAGS: [(&str, bool, &str); 8] = [
+        ("--mme-buckets-v2", false, why::RETIRED_MME_BUCKETS_V2),
+        ("--check-placement", true, why::RETIRED_CHECK_PLACEMENT),
+        ("--nic-firmware", true, why::RETIRED_NIC_FIRMWARE),
+        ("--mme-firmware", true, why::RETIRED_MME_FIRMWARE),
+        ("--flight-recorder", true, why::RETIRED_FLIGHT_RECORDER),
+        ("--flight-recorder-sleep-us", true, why::RETIRED_FLIGHT_RECORDER),
+        ("--flight-recorder-mib", true, why::RETIRED_FLIGHT_RECORDER),
+        ("--flight-recorder-nic", false, why::RETIRED_FLIGHT_RECORDER),
+    ];
+    let (_, valued, why) = FLAGS.into_iter().find(|(flag, ..)| args.get(1).is_some_and(|arg| arg == flag))?;
+    drain_flag(args, valued);
+    Some(why)
+}
+
+/// Drops the option in front, and its value if it takes one. (One without its value is refused all
+/// the same, so the next option stays one.)
+fn drain_flag(args: &mut Vec<String>, valued: bool) {
+    let value = valued && args.get(2).is_some_and(|value| !value.starts_with("--"));
+    args.drain(1..2 + usize::from(value));
+}
+
 /// Takes `--circuit-breaker` or one of its settings, with its value, where the options stand at one.
 fn take_breaker(args: &mut Vec<String>) -> Option<&'static str> {
     const FLAGS: [(&str, bool); 6] = [
@@ -201,10 +207,14 @@ fn take_breaker(args: &mut Vec<String>) -> Option<&'static str> {
         ("--circuit-breaker-snapshot", true),
     ];
     let (flag, valued) = FLAGS.into_iter().find(|(flag, _)| args.get(1).is_some_and(|arg| arg == flag))?;
-    // (one without its value is refused all the same, so the next option stays one)
-    let value = valued && args.get(2).is_some_and(|value| !value.starts_with("--"));
-    args.drain(1..2 + usize::from(value));
+    drain_flag(args, valued);
     Some(flag)
+}
+
+/// `--busy-wait` still takes its number of microseconds, which no engine reads.
+fn busy_wait_value(value: Option<&String>) -> Result<(), String> {
+    let value = value.ok_or("--busy-wait needs a number of microseconds")?;
+    value.parse::<u64>().map(drop).map_err(|_| format!("--busy-wait expects microseconds, got '{value}'"))
 }
 
 /// The name the setup is told for a check that reads its arguments by place and opens the card as the Direct engines do.
@@ -219,7 +229,6 @@ pub(super) const DIRECT_CHECK: &str = "a check on the card";
 pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl FnOnce(Option<&str>, bool) + 'static)> {
     // taken from the front (before the mode) so every mode works with it and no later
     // argument, such as a prompt that reads like the flag, is ever taken for it
-    // `--no-comm-layer` and the `--flight-recorder` options, in any order
     let original_count = args.len();
     let mut direct_tap_args = 0;
     let mut capture_args = 0;
@@ -234,16 +243,9 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut direct_load_args = 0;
     let mut observatory = false;
     let mut observatory_trace = false;
-    let mut flight_recorder_nic = false;
-    let mut comm_layer_off = false;
-    let mut check_placement = false;
-    let mut busy_wait = None;
+    let mut retired = None;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut load_threads = None;
-    let mut flight = gaudium::synapse::flight_recorder::FrontOptions::default();
-    let mut nic_firmware = None;
-    let mut mme_buckets_v2 = false;
-    let mut mme_firmware = None;
     let mut patches = gaudium::weight_patch::Options::default();
     let mut nic_options = gaudium::nic::options::FrontOptions::default();
     let mut breaker = None;
@@ -269,16 +271,15 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             accept_thunk.push(digest);
             continue;
         }
-        if gaudium::synapse::comm_layer::take_flag(args) {
-            comm_layer_off = true;
-            comm_layer_args += before - args.len();
+        if args.get(1).is_some_and(|arg| arg == "--no-comm-layer") {
+            args.remove(1);
+            comm_layer_args += 1;
             continue;
         }
         let direct_tap = matches!(args.get(1).map(String::as_str),
             Some("--context-radar" | "--context-radar-layer" | "--mind-reader" | "--observatory" | "--observatory-trace"));
         let is_observatory = matches!(args.get(1).map(String::as_str), Some("--observatory" | "--observatory-trace"));
         let is_observatory_trace = matches!(args.get(1).map(String::as_str), Some("--observatory-trace"));
-        let is_recorder_nic = args.get(1).is_some_and(|a| a == gaudium::nic::options::RECORDER_FLAG);
         let captures = args.get(1).is_some_and(|a| {
             [gaudium::nic::options::CAPTURE_FLAG, gaudium::nic::options::CAPTURE_TENSORS_FLAG].contains(&a.as_str())
         });
@@ -310,9 +311,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 if is_observatory_trace {
                     observatory_trace = true;
                 }
-                if is_recorder_nic {
-                    flight_recorder_nic = true;
-                }
                 continue;
             }
             Ok(false) => {}
@@ -321,21 +319,22 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 process::exit(2);
             }
         }
+        if let Some(why) = take_retired(args) {
+            retired.get_or_insert(why);
+            continue;
+        }
         if let Some(flag) = take_breaker(args) {
             breaker.get_or_insert(flag);
             continue;
         }
-        match gaudium::synapse::wait_poll::take_flag(args) {
-            Ok(Some(us)) => {
-                busy_wait = Some(us);
-                busy_wait_args += before - args.len();
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
+        if args.get(1).is_some_and(|arg| arg == "--busy-wait") {
+            if let Err(e) = busy_wait_value(args.get(2)) {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
             }
+            args.drain(1..3);
+            busy_wait_args += 2;
+            continue;
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         match gaudium::engine::direct_load::packing::take_flag(args) {
@@ -345,52 +344,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                 continue;
             }
             Ok(None) => {}
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        match gaudium::nic::start::take_flag(args) {
-            Ok(Some(image)) => {
-                nic_firmware = Some(image);
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        if args.get(1).is_some_and(|arg| arg == "--mme-buckets-v2") {
-            mme_buckets_v2 = true;
-            args.remove(1);
-            continue;
-        }
-        match gaudium::mme::start::take_flag(args) {
-            Ok(Some(image)) => {
-                mme_firmware = Some(image);
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        match gaudium::synapse::placement::take_flag(args) {
-            Ok(Some(_)) => {
-                check_placement = true;
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        match flight.take_one(args) {
-            Ok(true) => continue,
-            Ok(false) => {}
             Err(e) => {
                 eprintln!("FAIL: {e}");
                 process::exit(2);
@@ -440,13 +393,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             process::exit(2);
         }
     };
-    let flight = match flight.finish() {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("FAIL: {e}");
-            process::exit(2);
-        }
-    };
     if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
         println!("gaudium {}", gaudium::version());
         return None;
@@ -466,13 +412,8 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         edit: edit_args,
         live_edit: live_edit_args,
         load: direct_load_args,
-        mme_buckets_v2,
-        check_placement,
+        retired,
         breaker,
-        nic_firmware: nic_firmware.is_some(),
-        mme_firmware: mme_firmware.is_some(),
-        flight_recorder: flight.is_some(),
-        flight_recorder_nic,
         observatory,
         observatory_trace,
         generation_first,
@@ -488,9 +429,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             eprintln!("FAIL: {}", retired.why(mode.unwrap_or_default()));
             process::exit(2);
         }
-        // Direct never stages compute firmware or unsupported legacy runtime overrides through the
-        // graph runtime. This guard applies equally to one-model and multi-model starts. The mock
-        // engine opens none.
+        // This guard applies equally to one-model and multi-model starts. The mock engine opens none.
         if live && matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite")) {
             let refused = if mode == Some("--serve") { refusal_serve } else { refusal_other };
             if let Some(e) = refused {
@@ -515,27 +454,11 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             eprintln!("FAIL: {e}");
             process::exit(2);
         }
-        if comm_layer_off {
-            if live && matches!(mode, Some("--serve" | "--generate")) {
-                eprintln!("{}", super::direct::DIRECT_NO_COMM_LAYER_NOTICE);
-            } else {
-                // before any mode loads the runtime library, while the process is single-threaded
-                if let Err(e) = gaudium::synapse::comm_layer::switch_off() {
-                    eprintln!("FAIL: {e}");
-                    process::exit(2);
-                }
-            }
+        if comm_layer_args > 0 && mode != Some("--doctor") {
+            eprintln!("{}", super::direct::DIRECT_NO_COMM_LAYER_NOTICE);
         }
-        if let Some(cfg) = flight {
-            gaudium::synapse::flight_recorder::configure(cfg);
-        }
-        if let Some(asked) = busy_wait {
-            if live && matches!(mode, Some("--serve" | "--generate")) {
-                eprintln!("{}", super::direct::DIRECT_BUSY_WAIT_NOTICE);
-            } else {
-                let budget = gaudium::synapse::wait_poll::configure(asked);
-                eprintln!("{}", gaudium::synapse::wait_poll::log_line(asked, budget));
-            }
+        if busy_wait_args > 0 {
+            eprintln!("{}", super::direct::DIRECT_BUSY_WAIT_NOTICE);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(n) = load_threads {
@@ -564,14 +487,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
                         }
                     }
                 }
-                if o.recorder && nic_firmware.is_none() {
-                    eprintln!(
-                        "FAIL: {} needs {} <image> (and --no-comm-layer)",
-                        gaudium::nic::options::RECORDER_FLAG,
-                        gaudium::nic::start::FLAG
-                    );
-                    process::exit(2);
-                }
                 gaudium::nic::options::configure(o)
             }
             Err(e) => {
@@ -580,21 +495,6 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             }
         }
         check_tap_files();
-        if let Some(image) = nic_firmware {
-            // after `--no-comm-layer` took effect, before any mode loads the runtime library
-            if let Err(e) = gaudium::nic::start::prepare(&image) {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
-        if let Some(image) = mme_firmware {
-            // SAFETY: called during single-threaded startup before any worker thread or
-            // `libSynapse.so` loads, and after `nic::start::prepare` so both SCAL patches compose.
-            if let Err(e) = unsafe { gaudium::mme::start::prepare(&image) } {
-                eprintln!("FAIL: {e}");
-                process::exit(2);
-            }
-        }
         if let Some(opts) = park {
             gaudium::prefix_park::configure(opts);
         }
@@ -603,10 +503,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
             gaudium::prompt_store::configure(cfg);
         }
         let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite" | DIRECT_CHECK));
-        let opens_or_probes = opens || matches!(
-            mode,
-            Some("--hpu-smoke" | "--doctor" | "--probe-copy" | "--probe-park-copy")
-        ) || mode.is_some_and(|m| m == gaudium::nic::selftest::FLAG || m == gaudium::mme::selftest::FLAG);
+        let opens_or_probes = opens || mode == Some("--doctor");
         // the last steps: for a line that has passed every other check, and in a process that still has one thread
         let ready = if own_card_args > 0 && !opens {
             Err(gaudium::own_card::no_card_command())
@@ -966,7 +863,7 @@ pub(super) fn check_direct_options(
     }
     for &name in flags {
         match name {
-            "--spec" | "--draft-model" | "--draft-k" | "--compare-k0" if verify => {}
+            "--spec" | "--draft-model" | "--draft-k" | "--draft-tokens" | "--compare-k0" if verify => {}
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}

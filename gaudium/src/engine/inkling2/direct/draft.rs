@@ -1,7 +1,7 @@
 //! The checkpoint's block drafter (`mtp.safetensors`) on Direct: its graphs, as [`mtp`] builds them,
 //! and where their tensors live.
 //!
-//! A drafting step is one submission of three graphs. The *block* drafts `block - 1` tokens behind
+//! A drafting step is one submission of three graphs, the last two of them one program. The *block* drafts `block - 1` tokens behind
 //! the last one and leaves all of them in the step's `ids`. The *check* is the decode step over those
 //! `block` rows: its picks are the tokens a step of one row makes, for as long as the drafts agree
 //! with them. The *context* turns four hidden states of the checked rows into the drafter's own keys
@@ -12,13 +12,13 @@
 //! every prompt, one that starts from kept rows too.
 
 use super::lower::{self, Lowered};
+use super::plan::Plan;
 use super::prompt::Slot;
 use crate::engine::inkling2::{
     ik_graph_ir, ik_linear,
     mtp::{self, MtpConfig, MtpGeom, MtpPacker, MtpTap, StMtp, MTP_FILE},
     IkDims,
 };
-use crate::engine::shared::spec::WidthPolicy;
 use crate::graph::{DataType as SynDataType, GraphBuilder};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::arena::Span;
@@ -30,15 +30,6 @@ type Result<T> = std::result::Result<T, String>;
 /// The draft counts of a load that is asked for none: checks of 8, 4 and 2 rows. A check step reads up
 /// to eight experts a row, so one of fewer rows is much cheaper.
 pub(super) const COUNTS: [u64; 3] = crate::engine::inkling2::DIRECT_MTP_WIDTHS;
-
-/// Chooses the drafts of a request's steps between `counts`, by the acceptance seen so far and
-/// what the load's steps took ([`super::pace::Pace::drafts`]). One count is a fixed one; between several, a plain step is a choice too.
-// TODO(proof #1217): every choice is one of counts, or 0.
-pub(super) fn policy(counts: &[u64]) -> Option<WidthPolicy> {
-    let plain = (counts.len() > 1).then_some(0);
-    let of: Vec<u64> = counts.iter().copied().chain(plain).collect();
-    (!counts.is_empty()).then(|| WidthPolicy::new(&of))
-}
 
 /// Rows of the unembedding one run of the fold multiplies: its products fit one completion window.
 pub(super) const FOLD_ROWS: u64 = 32768;
@@ -92,6 +83,12 @@ pub(super) fn block(g: &MtpGeom, nch: u64, rows: u64, lanes: usize) -> Result<Lo
 /// The context of `rows` rows.
 pub(super) fn context(g: &MtpGeom, rows: u64) -> Result<Lowered> {
     lowered(&mtp::build_ctx_graph_ir(g, rows, &[]))
+}
+
+/// The step of `rows` rows that a lane of load `p` takes alone over `nch` chunks, and the context of its rows
+/// behind it in the same program: as one of its own the context held up every step by a launch (#716).
+pub(super) fn step(g: &MtpGeom, d: &IkDims, p: &Plan, nch: u64, rows: u64) -> Result<Lowered> {
+    super::plan::lane_lower(d, p, nch, rows)?.then(context(g, rows)?)
 }
 
 /// The fold of `rows` rows of the unembedding with the recurrent head's output map.
@@ -208,6 +205,7 @@ pub(super) mod tests {
     use super::super::{pace::Pace, plan, reuse};
     use super::*;
     use crate::engine::direct_experts::pieces;
+    use crate::engine::shared::spec::DraftBudget;
     use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, IK_CHUNK};
 
     /// The Mini with its drafter.
@@ -226,22 +224,25 @@ pub(super) mod tests {
     /// makes more tokens a millisecond.
     #[test]
     fn a_request_chooses_its_drafts_by_acceptance_and_time() {
-        assert!(policy(&[]).is_none());
-        for (counts, kept, want) in [(&COUNTS[..], 7, 7), (&COUNTS[..], 2, 3), (&COUNTS[..], 0, 0), (&[7][..], 0, 7)] {
-            let (mut p, mut pace) = (policy(counts).unwrap(), Pace::default());
-            let choose = |p: &WidthPolicy, room| pace.drafts(Some(p), room, 1000, &|_| (true, 1));
-            for _ in 0..40 {
-                let k = choose(&p, 7);
-                assert!(k == 0 || counts.contains(&k));
-                p.observe_acceptance(k, kept.min(k as usize));
-            }
-            assert_eq!(choose(&p, 7), want, "{counts:?}, {kept} kept");
-            assert_eq!(choose(&p, 0), 0, "a step without room for a draft");
-            // a step that is not prepared must win its preparation back in the tokens left
-            pace = Pace::default();
-            let ready = |n: u64| (n == 0, 1);
-            if counts.len() > 1 && kept == 7 {
-                assert_eq!([20, 1000].map(|left| pace.drafts(Some(&p), 7, left, &ready)), [0, 7]);
+        assert!(DraftBudget::new(&[]).is_none());
+        for nch in [1, 48] {
+            for (counts, kept, want) in [(&COUNTS[..], 7, 7), (&COUNTS[..], 0, 0), (&[7][..], 0, 7)] {
+                let (mut b, mut pace) = (DraftBudget::new(counts).unwrap(), Pace::default());
+                let took = |k: u64| [12.0, 17.0, 21.0, 28.0][(k + 1).ilog2() as usize];
+                for _ in 0..40 {
+                    let k = pace.drafts(Some(&b), 7, 1000, &|_| (true, nch));
+                    assert!(k == 0 || counts.contains(&k));
+                    pace.took(1, nch, k + 1, took(k));
+                    b.saw(k, kept.min(k as usize), Some(pace.spent(k + 1, [nch; 2])));
+                }
+                // (a trial may fall on this very step)
+                b.saw(want, kept.min(want as usize), None);
+                assert_eq!(pace.drafts(Some(&b), 7, 1000, &|_| (true, nch)), want, "{counts:?}, {kept} kept, {nch} chunks");
+                assert_eq!(pace.drafts(Some(&b), 0, 1000, &|_| (true, nch)), 0, "a step without room for a draft");
+                // a step that is not prepared must win its preparation back in the tokens left
+                if counts.len() > 1 && kept == 7 {
+                    assert_eq!([4, 1000].map(|left| Pace::default().drafts(Some(&b), 7, left, &|n| (n == 0, 1))), [0, 7]);
+                }
             }
         }
     }

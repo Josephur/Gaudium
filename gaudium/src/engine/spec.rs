@@ -45,11 +45,9 @@ pub(crate) mod dflash2_tests;
 #[path = "spec_dspine_tests.rs"]
 pub(crate) mod dspine_tests;
 pub use crate::engine::shared::drafts::dspine;
-// --- mtptree: the MTP drafter and tree verify ---
+// --- the MTP drafter ---
 #[path = "mtp.rs"]
 pub mod mtp;
-#[path = "tree_step.rs"]
-pub mod tree_step;
 // --- step: checkpoint-free DeltaNet verify rows (`--gdn-verify replay`) ---
 #[path = "spec_replay.rs"]
 pub mod replay;

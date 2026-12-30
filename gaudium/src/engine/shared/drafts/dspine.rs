@@ -37,7 +37,7 @@ use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as Neu
 use crate::fp8::{bf16_to_f32, f32_to_bf16_rne};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::decisions::{
     ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, lane256, LookupMode,
@@ -949,7 +949,7 @@ pub(super) fn append_fp8_linear(
     site: &str,
     y_persistent: bool,
 ) -> TensorId {
-    use crate::synapse::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
+    use crate::graph::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
     let xq_name = format!("{pfx}{site}_xq8");
     let xq = match gb.find_tensor(&xq_name) {
         Some(id) => id,
@@ -1755,7 +1755,7 @@ pub(super) fn append_dv_map(
         format!("{name}_dvmap"),
         &[tab, flat],
         &[o2],
-        crate::synapse::ops::as_param_bytes(&crate::synapse::ops::GatherParams { axis: 1 }),
+        crate::graph::ops::as_param_bytes(&crate::graph::ops::GatherParams { axis: 1 }),
     );
     let out = gb.add_persistent_tensor(name, SynDataType::Int32, dims);
     gb.op_reshape(format!("{name}_rs_out"), o2, out);

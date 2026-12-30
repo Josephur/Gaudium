@@ -522,7 +522,7 @@ pub fn plan_from_dir(
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
     let spec = NemoChonkSpec::from_dir(model_dir).map_err(|e| e.to_string())?;
-    let (formats, _) = formats_for_cards(&spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
+    let formats = StageFormats::from_env(&spec)?;
     let spec = spec.with_scan(&formats, true)?;
     plan_from_spec(
         &spec,
@@ -657,8 +657,8 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.step.draft_fp8.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
     }
-    if cfg.step.draft_head_fp8.is_some() {
-        return Err("NemoChonk Direct takes no --draft-head; GAUDIUM_DRAFT_SHORTLIST_FULL_FP8 chooses the drafter head's format".into());
+    if cfg.step.draft_head.is_some() && cfg.spec.is_none() {
+        return Err("--draft-head names the head of a drafter, and this load has none (--draft-model <id>=mtp)".into());
     }
     if cfg.step.draft_fp8_act.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-act; it does not consume external drafter activation scale tables".into());
@@ -666,24 +666,7 @@ pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(Stag
     if cfg.step.draft_fp8_calibrate.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8-calibrate; it does not calibrate external drafter activation scales".into());
     }
-    formats_for_cards(spec, cfg.precision, cfg.cards.as_deref(), cfg.lanes)
-}
-
-/// The unloaded alias description and the load use the same placement inputs. In particular,
-/// no card list or no reports firmware leaves an automatic load in its file formats.
-pub(crate) fn formats_for_cards(
-    spec: &NemoChonkSpec,
-    precision: WeightPrecision,
-    cards: Option<&str>,
-    lanes: u64,
-) -> Result<(StageFormats, FormatSettings), String> {
-    let count = resolve_cards_list(cards).and_then(|v| parse_pci_list(&v)).map_or(0, |v| v.len());
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    let reports = false;
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV).is_some_and(|v| v == "1");
-    StageFormats::for_layout(spec, precision, FormatSettings::from_env(), count, lanes, reports, join)
+    StageFormats::of_load(spec, cfg.precision, FormatSettings::from_env().with_draft_head(cfg.step.draft_head, spec.vocab_size)?)
 }
 
 /// What [`admitted_formats`] refuses without the checkpoint's description, for the server to
@@ -744,16 +727,10 @@ pub fn plan_from_spec_with_formats_and_slot_h(
     transport_cfg: &TransportConfig,
     explicit_budgets: Option<Vec<CardBudget>>,
 ) -> Result<NemoChonkLaunchPlan, String> {
-    let (formats, settings) = formats_for_cards(spec, WeightPrecision::Auto, Some(pci_list), lanes as u64)?;
-    let mtp_layout = matches!(drafter, DrafterKind::BuiltInMtp { .. })
-        .then_some((parse_pci_list(pci_list)?.len(), lanes as u64));
-    let (plan, _, _) = formats.place_with_draft(spec, settings, mtp_layout, false, |formats| {
-        plan_load(
-            spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, include_vision, drafter,
-            kv_format, indexer_format, transport_cfg, explicit_budgets.clone(), formats,
-        )
-    })?;
-    Ok(plan)
+    plan_load(
+        spec, pci_list, max_ctx, lanes, tile_rows, prefill_slot_h, include_vision, drafter,
+        kv_format, indexer_format, transport_cfg, explicit_budgets, &StageFormats::from_env(spec)?,
+    )
 }
 
 /// [`plan_from_spec_with_formats_and_slot_h`] of a load in the weight formats `formats`
@@ -1367,8 +1344,6 @@ pub(crate) fn place_load(
         cfg.nemochonk_transport.kind,
         model_label,
         direct_nic.is_some(),
-        false,
-        false,
     )?;
     let lanes = cfg.lanes as usize;
     let plan_drafter = if use_builtin_mtp {
@@ -1403,50 +1378,34 @@ pub(crate) fn place_load(
         &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
-    let base_formats = formats;
     // The tiles and the plan of the load in the command area this thread plans with: the settings
     // of the tiles follow that area, so they are read again for each area that is tried.
-    let plan_load = |formats: StageFormats, settings: FormatSettings| -> Result<_, String> {
+    let plan_load = || -> Result<_, String> {
         let tile_policy = resolve_prefill_tile_policy()?;
         let slot_h = prefill_slot_h()?;
         let (tile_rows, narrow_why) =
             resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
-        let placed = formats.place_with_draft(
-            &nc_spec, settings, use_builtin_mtp.then_some((cards.len(), cfg.lanes)), launch, |formats| {
-                let scanned;
-                let spec = if *formats == base_formats {
-                    &nc_spec
-                } else {
-                    scanned = nc_spec.clone().with_scan(formats, true)?;
-                    &scanned
-                };
-                with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
-                    spec,
-                    &pci_list,
-                    cfg.max_ctx,
-                    lanes,
-                    rows,
-                    slot_h,
-                    (vision_max_patches > 0).then_some(vision_max_patches),
-                    plan_drafter,
-                    include_mtp,
-                    Some(kv_format),
-                    indexer_format,
-                    &cfg.nemochonk_transport,
-                    budgets.clone(),
-                    readers,
-                    formats,
-                ))
-            })?;
+        let placed = with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
+            &nc_spec,
+            &pci_list,
+            cfg.max_ctx,
+            lanes,
+            rows,
+            slot_h,
+            (vision_max_patches > 0).then_some(vision_max_patches),
+            plan_drafter,
+            include_mtp,
+            Some(kv_format),
+            indexer_format,
+            &cfg.nemochonk_transport,
+            budgets.clone(),
+            readers,
+            &formats,
+        ))?;
         Ok((tile_policy, narrow_why, placed))
     };
-    let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, ((tile_rows, plan), formats, settings)) } =
-        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, (formats, settings), launch, plan_load)?;
-    let nc_spec = if formats == base_formats {
-        nc_spec
-    } else {
-        nc_spec.with_scan(&formats, true)?
-    };
+    let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, (tile_rows, plan)) } =
+        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, &formats, launch, plan_load)?;
     let max_step_rows = plan.placement.stages.first().map_or(4, |s| s.step_rows);
     let cards = cards.len();
     Ok(Placed {
@@ -1530,7 +1489,7 @@ pub(crate) fn open_live_for_alias(
     }
     let reuse = cfg.prefix_slots > 0 || cfg.prompt_store.is_some();
     let host = if reuse && (cfg.host_cache.is_some() || cfg.prompt_store.is_some()) {
-        let mut hash = crate::synapse::recipe_cache::Sha256::new();
+        let mut hash = crate::sha256::Sha256::new();
         let index = if cfg.model_dir.join("consolidated.safetensors.index.json").is_file() {
             "consolidated.safetensors.index.json"
         } else {
@@ -2121,9 +2080,9 @@ mod tests {
             // no word and `bf16` are one plan, and `fp8-all` is `fp8`
             assert_eq!(weights(P::Auto), weights(P::Bf16));
             assert_eq!(weights(P::Fp8All), weights(P::Fp8));
-            // the FP8 mode adds the drafter's FP8 head beside the BF16 one; the dense blocks, the
-            // shared experts and the recurrent mixers' wide products are half of their bytes
-            assert!(weights(P::HybridMoeFp8) > weights(P::Bf16), "{lanes} lanes, {ctx}");
+            // the experts take as many bytes in either form; the dense blocks, the shared experts and
+            // the recurrent mixers' wide products are half of theirs
+            assert_eq!(weights(P::HybridMoeFp8), weights(P::Bf16), "{lanes} lanes, {ctx}");
             let saved = weights(P::HybridMoeFp8).saturating_sub(weights(P::Fp8));
             assert!((11_410_000_000..11_420_000_000).contains(&saved), "{lanes} lanes, {ctx}: {saved}");
             // every card of every plan holds its stage
@@ -2132,6 +2091,85 @@ mod tests {
                 assert!(p.placement.stages.iter().all(|s| s.total_hbm_bytes <= 96 << 30), "{word:?} {lanes} lanes, {ctx}");
             }
         }
+    }
+
+    /// A load is placed in the formats that were named, and in those of the file or BF16 where none was: with
+    /// every count of slots and cards, every context and every size of card alike, or it is refused with a reason.
+    // No number format is a function of slots, cards, context or free memory.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn no_layout_moves_a_format() {
+        use crate::engine::nemochonk::spec::tests::{make_index_json, FLASH_PARAMS, NANO_PARAMS};
+        use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+        use crate::engine::step_opts::DraftHead;
+        use WeightPrecision as P;
+        let root = std::env::temp_dir().join(format!("gaudium-nemo-named-{}", std::process::id()));
+        let own = || SpecConfig { method: SpecMethod::Mtp { tree: None, reference: Vec::new(), draft_vocab: 0 }, draft_k: vec![] };
+        let words = [(None, "file bf16 bf16"), (Some(P::Bf16), "file bf16 bf16"), (Some(P::HybridMoeFp8), "fp8-v2 bf16 bf16"), (Some(P::Fp8), "fp8-v2 fp8 fp8")];
+        let heads = [None, Some(DraftHead::Bf16), Some(DraftHead::Fp8), Some(DraftHead::Fp8Groups)];
+        let layouts = [
+            (1, 1, 32_768, 96), (1, 1, 262_144, 96), (1, 1, 1_048_576, 96), (1, 1, 262_144, 80), (1, 2, 131_072, 96), (1, 3, 32_768, 96),
+            (1, 4, 65_536, 96), (1, 8, 32_768, 96), (2, 1, 262_144, 96), (4, 1, 262_144, 96), (4, 1, 1_048_576, 96), (4, 1, 262_144, 72),
+            (4, 2, 262_144, 96), (4, 4, 262_144, 96), (4, 16, 65_536, 96),
+        ];
+        let mut asked = Vec::new();
+        for (name, params) in [("nano", NANO_PARAMS), ("flash", FLASH_PARAMS)] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let spec = NemoChonkSpec::from_params_json(params).unwrap();
+            std::fs::write(dir.join("params.json"), params).unwrap();
+            std::fs::write(dir.join("consolidated.safetensors.index.json"), make_index_json(&spec.all_tensors(), None)).unwrap();
+            asked.extend(layouts.iter().map(|&l| (name, dir.clone(), l)));
+        }
+        let place = |(name, dir, (cards, lanes, ctx, gib)): &(&str, std::path::PathBuf, (usize, u64, u64, u64))| {
+            let (mut wrong, mut placed) = (Vec::new(), 0);
+            let pcis = ["01:00.0", "02:00.0", "03:00.0", "04:00.0"][..*cards].join(",");
+            for (word, parts) in words {
+                for drafts in [false, true] {
+                    for head in heads.into_iter().filter(|h| drafts || h.is_none()) {
+                        let mut cfg = Qwen3Config::new(dir.clone(), "kernels".into());
+                        cfg.precision = word.unwrap_or(P::Auto);
+                        (cfg.cards, cfg.lanes, cfg.max_ctx) = (Some(pcis.clone()), *lanes, *ctx);
+                        cfg.spec = drafts.then(own);
+                        cfg.step.draft_head = head;
+                        let budgets = parse_pci_list(&pcis).unwrap().into_iter().map(|pci| {
+                            let mut b = CardBudget::test_hl225(pci);
+                            b.usable_hbm_bytes = b.usable_hbm_bytes.min(gib << 30);
+                            b
+                        }).collect();
+                        let what = format!("{name}, {cards} cards, {lanes} x {ctx}, {gib} GiB, {word:?}, drafts {drafts}, head {head:?}");
+                        match place_load(&cfg, None, name, false, Some(budgets)) {
+                            Err(e) if e.trim().is_empty() => wrong.push(format!("{what}: refused without a reason")),
+                            Err(_) => {}
+                            Ok(p) => {
+                                placed += 1;
+                                let got = p.formats.parts(p.nc_spec.vocab_size);
+                                let of = |part: &str| got.iter().find(|(n, _)| *n == part).unwrap().1.clone();
+                                let rest = ["attention", "latent", "target-head", "drafter-layers"].map(of);
+                                let ran = (["experts", "dense+shared", "recurrent"].map(of).join(" "), of("draft-head"), of("drafter-experts"));
+                                let want = (parts.to_owned(), head.map_or("bf16", DraftHead::word).to_owned(), "file".to_owned());
+                                if ran != want || rest != ["bf16"; 4] {
+                                    wrong.push(format!("{what}: runs {}", p.formats.describe(p.nc_spec.vocab_size)));
+                                }
+                                // (the workers resolve what they are told, not what their own layout suggests)
+                                let sent = FormatSettings::from_fields(p.settings.fields().map(String::from));
+                                assert_eq!(StageFormats::resolve(&p.nc_spec, sent.vars()), Ok(p.formats), "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+            (wrong, placed)
+        };
+        let seen: Vec<_> = std::thread::scope(|s| {
+            let all: Vec<_> = asked.iter().map(|a| s.spawn(|| place(a))).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        let wrong: Vec<_> = seen.iter().flat_map(|(w, _)| w.iter().map(String::as_str)).collect();
+        assert!(wrong.is_empty(), "{} loads run a format nobody named:\n{}", wrong.len(), wrong.join("\n"));
+        let placed: usize = seen.iter().map(|(_, n)| n).sum();
+        assert!(placed > 200, "{placed} loads placed");
     }
 
     #[test]

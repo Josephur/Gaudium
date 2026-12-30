@@ -1496,6 +1496,7 @@ fn mtp_fp8_drafter_layers_and_fp8_target_head_bind_all_modes_on_nano_and_flash()
             &spec,
             FormatVars {
                 full_fp8: Some("1"),
+                draft_head: Some("full-fp8"),
                 drafter_layers: Some("fp8"),
                 target_head: Some("fp8"),
                 ..FormatVars::default()
@@ -1705,6 +1706,7 @@ fn mtp_v2_fp8_cached_prime_and_draft3_single_dag_and_default_byte_identical() {
                 &spec,
                 FormatVars {
                     full_fp8: Some("1"),
+                    draft_head: Some("full-fp8"),
                     drafter_layers: dl_var,
                     target_head: th_var,
                     mtp_moe_v2: Some("0"),
@@ -1716,6 +1718,7 @@ fn mtp_v2_fp8_cached_prime_and_draft3_single_dag_and_default_byte_identical() {
                 &spec,
                 FormatVars {
                     full_fp8: Some("1"),
+                    draft_head: Some("full-fp8"),
                     drafter_layers: dl_var,
                     target_head: th_var,
                     mtp_moe_v2: Some("1"),

@@ -1209,18 +1209,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     }
     let (model_path, kernels_path) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model_path).map_err(|e| e.to_string())?;
-    let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
-        .is_some_and(|v| v == "1");
-    let (formats, settings) = StageFormats::for_layout(
-        &spec,
-        crate::engine::fp8_graph::WeightPrecision::Auto,
-        FormatSettings::from_env(),
-        1,
-        1,
-        reports,
-        join,
-    )?;
+    let (formats, settings) = super::formats_of(&spec)?;
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels_path)?;
     let mut s = Session::read(Path::new(root), Path::new(prompt), model_path, &spec)?;

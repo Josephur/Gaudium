@@ -2,14 +2,14 @@
 
 The engine's own firmware for the NIC queue-manager ARC cores of a Gaudi 2 (ARC HS4x, about 976 MHz,
 32 KiB of data memory each). One card has 24 of them; with a single card and no multi-card
-communication they are idle. The engine can load this image on them (`gaudium --nic-firmware`,
+communication they are idle. The engine can load this image on them (`gaudium --direct-nic`,
 `docs/nic-cores.md`) and give some of them work while a model generates:
 
 | ARC number | role | work |
 |---|---|---|
 | 45 | radar | sums the keys of a run of context positions into a summary; scores a decode step's queries against every summary (`docs/context-radar.md`) |
 | 46 | probes | multiplies rows of probe weights with hidden-state rows (`docs/mind-reader.md`) |
-| 47 | recorder | follows the compute sync manager's launch counters, one record per launch (`docs/flight-recorder.md`) |
+| 47 | recorder | follows the compute sync manager's launch counters, one record per launch (no part of the engine asks for them now) |
 | 48 | patcher | multiplies hidden-state rows with one steering direction per layer, runs the dose rule on the products and keeps each lane's dose in a control table in device memory (`docs/steering.md`) |
 | 49 | observer | reads retained Direct route slots or activation samples for the [inference observatory](../../docs/observatory.md) |
 | 68 | watchdog | counts the NaNs and infinities in rows of a step's buffer (asked by `--nic-selftest` only) |

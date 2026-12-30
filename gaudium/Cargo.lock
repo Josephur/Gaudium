@@ -44,8 +44,6 @@ name = "gaudium-base"
 version = "0.0.3"
 dependencies = [
  "g2cf-exec",
- "g2cf-mme-desc",
- "g2cf-proto",
  "gaudium-both",
  "gaudium-decisions",
  "gaudium-files",
@@ -63,9 +61,6 @@ dependencies = [
 name = "gaudium-card"
 version = "0.0.3"
 dependencies = [
- "g2cf-exec",
- "g2cf-mme-desc",
- "g2cf-proto",
  "gaudium-base",
 ]
 

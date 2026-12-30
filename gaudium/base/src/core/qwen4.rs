@@ -3,7 +3,7 @@
 
 use crate::decisions::{
     q4_active_ctx_rows, q4_attn_group, q4_dflash2_heads_valid, q4_dflash2_proj_dim,
-    q4_dflash2_tap_in_bounds, q4_drain_poison_next, q4_hc_dims_valid, q4_hc_fold_exact,
+    q4_dflash2_tap_in_bounds, q4_hc_dims_valid, q4_hc_fold_exact,
     q4_hc_stream_dim, q4_lanes_policy_ok, q4_moe_device_inter, q4_moe_shared_valid,
     q4_moe_wide_inter, q4_mtp_draft_vocab_ok, q4_mtp_drafts_fit, q4_mtp_gate_width,
     q4_mtp_layers_ok, q4_mtp_slack_rows, q4_ple_bounds_ok,
@@ -313,11 +313,6 @@ pub fn ple_slot_off(prefix_rows: u64, ple_dim: u64) -> Option<u64> {
     q4_ple_slot_off(prefix_rows, ple_dim)
 }
 
-/// Sticky stream drain poison transition (`gaudium/decisions/src/qwen4_lanes.rs`: `q4_drain_poison_next`).
-pub fn drain_poison_next(poisoned: bool, drain_ok: bool) -> bool {
-    q4_drain_poison_next(poisoned, drain_ok)
-}
-
 /// Verified active context row extent exposed to QSA step/prefill recipes
 /// (`gaudium/decisions/src/qwen4_lanes.rs`: `q4_active_ctx_rows`): `max(1, min(nch * chunk, lmax))`
 /// computed without `nch * chunk` overflow.
@@ -417,9 +412,5 @@ mod tests {
 
     #[test]
     fn q4_drain_poison_and_io_layout_basics() {
-        assert!(!drain_poison_next(false, true));
-        assert!(drain_poison_next(false, false));
-        assert!(drain_poison_next(true, true));
-        assert!(drain_poison_next(true, false));
     }
 }

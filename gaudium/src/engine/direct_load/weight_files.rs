@@ -228,7 +228,6 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         for (name, check, then) in [
             ("src/engine/shared/lease.rs", CLOSE, "GRANTED.store(true"),
-            ("card/src/synapse/device.rs", CLOSE, "(api.syn_initialize)()"),
             ("video/src/native/thunk.rs", CLOSE, "open(DEVICE_GAUDI2"),
             ("src/engine/muse_glimmer/direct/verify.rs", CLOSE, "DagSession::open"),
             ("src/engine/gemma4/direct/runtime.rs", SAME, "Card { session: &mut session, buffers"),

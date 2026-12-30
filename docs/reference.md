@@ -172,17 +172,6 @@ which takes no descriptor and no procfs. A child counts as there until its last 
 
 Captured helper output is limited to 16 MiB per stream in the native backend. A read failure or overflow stops and reaps the child. Worker sockets and redirected files do not use these capture buffers. The host link and process operations are outside the proof scope.
 
-## Host transfer checks
-
-Run `cargo test --locked -p gaudium-card --test stream_contract` in `gaudium/` to check the Rust intrinsics. For the native OpenRattle build, follow the [native build prerequisites](#native-openrattle-prerequisites) and run the following at the project root.
-
-```sh
-stream_check=$(tools/rattle/native stream-check)
-"$stream_check"
-```
-
-Both builds exercise the same copy routine on disjoint buffers around the 16 KiB cutoff, on all 4,096 source and destination alignments modulo 64, and on large transfers. The native build uses an assembly loop for whole lines. The guard bytes check for writes outside the destination. These are unproved host checks and do not measure DMA or device throughput.
-
 ## Isolated video decoder checks
 
 Run `cargo test --locked -p gaudium-video --features test-support --test decoder_process` from `gaudium/`. To run the same checks with native OpenRattle, use the repository root.
@@ -355,13 +344,16 @@ Usage:
   gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json
                                             (or a GGUF model's tokenizer metadata)
   gaudium --detokenize <model_dir> <ids>   Text of comma-separated token ids
-  gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test
   gaudium --doctor                          Check Gaudi 2 host readiness without opening the
                                             card (kernel >= 6.8 iommu=pt, wedged D-state
                                             /dev/accel/accel* holders, /dev/infiniband/uverbs*
                                             accessibility, NIC pcs_link_toggles, and host
                                             sysctl/THP summary; respects --no-comm-layer).
                                             Exit 0 clean, 2 warnings, 1 blocked
+  gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card
+                                            with the compiled kernels, checked bit for bit
+                                            against the host (docs/host-tuning.md). Needs no
+                                            model. Exit 1 also when it fails
   gaudium --nic-selftest <image>
                                             Check the engine's firmware on the card's NIC
                                             cores against the engine's own model of it, at
@@ -369,13 +361,6 @@ Usage:
                                             model is loaded; docs/nic-cores.md).
                                             --nic-selftest-worker is its internal second
                                             process
-  gaudium --mme-firmware <image> --mme-selftest
-                                            Check external MME Engine ARC firmware
-                                            (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:
-                                            MODE_PASSTHROUGH, MODE_INDEXED weight address
-                                            patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,
-                                            and clean restore (opens the card; no model is
-                                            loaded)
   gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
                                             stock SCAL with SRAM and HBM weights.
                                             Requires Linux x86-64, an exclusive lease,
@@ -418,16 +403,6 @@ Usage:
                                             Retired: a start that has one says so and goes
                                             on. No build records a <capture> of the Qwen4
                                             replays above any more. They read existing files.
-  gaudium --probe-copy [GiB]                Measure copies between the card and host memory
-                                            (both directions, through the pinned transfer ring
-                                            the host-RAM prefix cache uses; opens the card;
-                                            default: 2 GiB of device memory)
-  gaudium --probe-park-copy [GiB]           Check and measure copies inside device memory
-                                            (ordinary device-to-device copies and, with
-                                            --no-comm-layer first, the idle network DMA
-                                            engines that --prefix-park-copy edma uses; every
-                                            copy is read back and compared; opens the card;
-                                            default: 4 GiB of device memory)
   gaudium --apply-template <model_dir> <request.json|->
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF
@@ -506,18 +481,9 @@ Usage:
 
 Options for every mode (first, before the mode, in any order:
 gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
-  --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or
-                        --generate, which print a notice and do not start that layer;
-                        still applies to --doctor and card self-tests). Starts the
-                        SynapseAI runtime without its collective-communication
-                        (multi-card) layer, which Gaudium does not use, so the device
-                        memory that layer holds is free for the model. Sets
-                        ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in
-                        the process environment before the runtime is loaded and says so
-                        in the start log; values already there are replaced and the log
-                        names them. Opt-in (default: the layer starts and the environment
-                        is left as it is). Processes the engine starts (--vision-suite
-                        rows) inherit the setting
+  --no-comm-layer       Accepted and without effect, with a notice: the engines start no
+                        such layer. Before --doctor it leaves out the checks of the
+                        links between cards, which one card does not need
   --own-card-lock       For a machine without a card queue, where nothing else hands out
                         the card: this process takes a lock of its own on its one card
                         and keeps it until it ends. Without it a load that no queue
@@ -540,90 +506,16 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         process may use less one, at most 32). Each takes up to 16 MiB of
                         host memory. Overrides GAUDIUM_LOAD_THREADS for the command
                         and its Direct load workers
-  --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or
-                        --generate, which print a notice and do not wait through
-                        Synapse; still applies to legacy Synapse waits). Opt-in
-                        (default: 0, off). The stream and event waits of a step
-                        first poll the runtime's query call, which reads the counter
-                        the driver maps into the process and never sleeps, for up to
-                        <us> microseconds (at most 250000), then calls the blocking wait
-                        as without the option. The blocking wait returns at once when
-                        the work has finished and alone reports a stalled, failed or
-                        reset device; tokens stay as they are. The waiting thread keeps
-                        one host core busy while it polls, and a budget shorter than a
-                        decode step gains nothing. The runtime writes two error lines
-                        to its own log for every poll that finds the work unfinished:
-                        start the engine with LOG_LEVEL_SYN_API=5 and
-                        LOG_LEVEL_SYN_STREAM=5 in its environment (the runtime then
-                        logs only critical lines of these two components), or the
-                        option makes decode slower. Measured with that: 0.4 to 1.3 %
-                        more tokens per second on Qwen4-35B-A3B, 0.3 % on the plain
-                        K = 0 loop of Qwen3.8-27B, nothing on its enqueue-ahead and
-                        speculative loops (docs/measurements/busy-wait/). Teardown
-                        drains, transfer-ring drops and MoE expert-slot waits always
-                        block
-  --flight-recorder <file>
-                        Legacy Synapse device diagnostic, refused on Direct starts
-                        (#1133). Only the legacy Synapse device starts this host
-                        recorder thread; Direct engines do not. Omit it on Direct
-                        --serve, --generate, --embed, calibration and --vision-suite.
-                        Existing recordings can still be read with
-                        tools/flight_recorder.py (see docs/flight-recorder.md)
-  --flight-recorder-sleep-us <N>
-                        Legacy Synapse option paired with --flight-recorder <file>;
-                        refused on Direct starts (#1133). Microseconds between polling
-                        passes (default: 200; 0 polls without a pause; at most 1000000)
-  --flight-recorder-mib <N>
-                        Legacy Synapse option paired with --flight-recorder <file>;
-                        refused on Direct starts (#1133). Size of the record ring in
-                        MiB, 16 bytes per record (default: 256; from 1 to 16384)
-  --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct
-                        start takes: #1127). NIC core ARC 47 follows the counters of
-                        the compute sync manager's 16 signal sets about every 3 us
-                        (it only reads them) and keeps one record per launch: start,
-                        last progress, reset, the highest MME / TPC / EDMA counts and
-                        a time every 64 MME signals. The legacy Synapse device read
-                        those records into the launch waterfall (GET /gaudium/waterfall).
-                        Direct engines do not start either recorder (#1127, #1133;
-                        docs/flight-recorder.md)
+  --busy-wait <us>      Accepted and without effect, with a notice: it set how the vendor's
+                        runtime waited, and no engine uses that runtime
   --check-placement <dir>
                         Retired. Direct engines compile no Synapse graph recipes and
                         validate Direct memory layout automatically before device open
                         (historically set DUMP_POST_GRAPHS=<dir>)
-  --nic-firmware <image>
-                        For --nic-selftest only: serving and generation refuse it, and
-                        a Direct worker takes its NIC image from --direct-nic. Loads the
-                        engine's own firmware (firmware/nic-core, built separately) on
-                        the card's NIC cores for this process, for the features that
-                        compute on those idle cores. Needs --no-comm-layer (the
-                        communication layer waits for the stock NIC firmware). The image
-                        is checked (size, container, the engine's tag and interface
-                        version) and refused otherwise. Nothing installed is written:
-                        the engine links the stock images and copies <image> into a
-                        private directory, puts it first in HABANA_SCAL_BIN_PATH, and
-                        appends the NIC cluster's image name to the runtime
-                        configuration patch SCAL_CFG_OVERRIDE_PATH names (keeping the
-                        operations already in it; a patch that already changes that
-                        cluster is refused). The stock images are taken from
-                        ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The
-                        next process without the flag gets the stock firmware again.
-                        Tokens and speed stay as they are (docs/nic-cores.md)
-  --mme-firmware <image>
-                        For --mme-selftest only: serving and generation refuse it. Loads
-                        external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1
-                        on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.
-                        The image is checked (294,956-byte engine container, all-zero
-                        DCCM, valid HBM reset vector, G2M1 magic) and refused otherwise.
-                        Nothing installed is written: <image> is copied as eng_g2cf_mme.bin
-                        beside links to stock images in a private directory prepended to
-                        HABANA_SCAL_BIN_PATH, and three RFC 6902 operations for
-                        /gaudi2/cores/engine_clusters/1 are appended to
-                        SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and
-                        existing pool patches; conflicting edits on that cluster are
-                        refused). Both live cores must verify before any model loads.
-                        Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH
-                        on device teardown. A Direct worker runs on the images of its
-                        own profile (docs/g2cfirm.md)
+  --flight-recorder, --flight-recorder-sleep-us, --flight-recorder-mib,
+  --flight-recorder-nic, --nic-firmware, --mme-firmware, --hpu-smoke, --mme-selftest,
+  --probe-copy, --probe-park-copy
+                        Retired. Each is refused with what to use in its place
   --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.
   --observatory         Before --serve, publish a bounded Direct step stream to the
                         status API at /gaudium/observatory and /ui/observatory.html.
@@ -850,8 +742,8 @@ Serve options:
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
                         262144 per slot); an embedding model's input limit is not split
   --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
-                        and cache DSpine tables for Qwen. Serving ignores the legacy
-                        GAUDIUM_RECIPE_CACHE setting.
+                        and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is
+                        retired: it named the folder of compiled recipes.
   --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.
                         Edited weight views still use --cache-dir.
   --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.
@@ -1201,8 +1093,15 @@ Serve options:
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
-                        A request turns drafting off for itself with
-                        "gaudium_method":"0".
+  --draft-tokens <n>    Draft tokens a step may use when a request names no number:
+                        auto (default: the engine chooses), off, a number such as 3
+                        (that many in every step with room for them) or max:3 (the
+                        engine chooses, never above 3). <id>=<n> sets it for one
+                        model (repeatable). It holds for every drafter: DSpine,
+                        DFlash2, MTP and assistant. A number that a served drafter
+                        cannot do is refused at the start with the allowed range. A
+                        request sets its own with "gaudium_draft_tokens". The reply
+                        is the same at every number, only the speed changes.
   --draft-gate <p> / --draft-gate-cut <p> / --draft-block <N> / --draft-lookup <L> /
   --draft-lookup-match <N> / --draft-lookup-branch <off|cut|root> /
   --draft-lookup-branch-min <N> / --draft-lookup-branch-low <N> /
@@ -1304,6 +1203,8 @@ Serve options:
                         and beside those Qwen3.8-27B has it in FP8 only: name it with
                         1. GAUDIUM_DRAFT_FP8 sets it for every model of the
                         server with a drafter that does not name it itself
+  --draft-head <id=m>   The output layer model <id>'s drafter scores with: bf16 (default),
+                        fp8 or fp8-groups. For NemoChonk. The output is unchanged
   --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)
   --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices
                         Direct Muse Glimmer and Gemma 4 keep those of each
@@ -1564,12 +1465,6 @@ Engine environment variables:
   GAUDIUM_RATTLE        Only in a build with the feature rattle (tools/rattle/cargo): the
                         language of the parts that exist in two. rattle (default), rust,
                         or both = run each call in both, compare the answers, use Rust's
-  GAUDIUM_ACQUIRE_RETRIES  Attempts to acquire the card at start, 2 s apart (default: 10)
-  GAUDIUM_PIN_STALL_S   Seconds per started GiB a pin of host memory for the device may
-                        take before the log says [pin] STALL with the host's memory
-                        figures, again at every further deadline (default: 60). Report
-                        only: the engine goes on waiting. A pinned region of 1 GiB or
-                        more, or with a slow piece, gets one [pin] line with its times
   GAUDIUM_CIRCUIT_BREAKER_TEST_NAN  Retired with --circuit-breaker: a start that has it says
                         so and goes on
   GAUDIUM_PREFILL_LOGITS_DUMP  Retired: a start that has it says so and goes on. Use
@@ -1713,34 +1608,13 @@ Engine environment variables:
                         DFlash2 cycles.
   GAUDIUM_MG_FP8_TRACE Set (any value) to log each layer's FP8 weight exponents and
                         scale table while a Muse Glimmer --precision fp8 load uploads.
-  GAUDIUM_SYNAPSE_LIB   The SynapseAI library to load, tried before
-                        /usr/lib/habanalabs/libSynapse.so and the loader's search path
 Read when the engine is built, not when it runs:
   GAUDIUM_BUILD_COMMIT  The commit `gaudium --version` and the web page show after the
                         version (release builds set it; unset = the version alone).
                         A native OpenRattle build also names OpenRattle there
-SDK environment variables:
-  GC_KERNEL_PATH        Kernel libraries of the SDK's graph compiler, which only
-                        --hpu-smoke uses. Set it to the SDK's libtpc_kernels.so
-  HABANA_SCAL_BIN_PATH  --nic-firmware and --mme-firmware put their image directory
-                        before what is there
-  HABANA_SCAL_DEBUG_BIN_PATH
-                        Must be unset for --mme-firmware and Direct-SCAL image checks
-SDK environment variables the engine sets only with --no-comm-layer (left as they are
-without it):
-  ENABLE_EXPERIMENTAL_FLAGS  Set to true (the runtime takes INIT_HCCL_ON_ACQUIRE only with it)
-  INIT_HCCL_ON_ACQUIRE  Set to false: the runtime skips its communication layer at the
-                        device acquire
-Retired SDK environment variable (formerly set by --check-placement, which is retired):
-  DUMP_POST_GRAPHS      No longer set by the CLI; Direct engines compile no Synapse
-                        graph recipes
-Measurement switches of the graph compiler (not for serving; each is part of the recipe
-fingerprints it touches):
-  GAUDIUM_GC_SET        `NAME=value[,NAME=value..]`: graph-compiler settings applied to
-                        the graphs this process compiles (set for the compile, then
-                        restored); GAUDIUM_GC_ONLY limits them to recipes whose name
-                        starts with one of its `|`-separated prefixes; GAUDIUM_GC_TRACE
-                        prints each setting's previous value
+Retired with the vendor's runtime: a start that has one says so and goes on.
+  GAUDIUM_SYNAPSE_LIB, GAUDIUM_ACQUIRE_RETRIES, GAUDIUM_PIN_STALL_S,
+  GAUDIUM_GC_SET, GAUDIUM_GC_ONLY, GAUDIUM_GC_TRACE
   GAUDIUM_HALFPROBE_CHUNK, GAUDIUM_HALFPROBE_GC, GAUDIUM_HALFPROBE_NCH,
   GAUDIUM_HALFPROBE_SEQS_ATTN, GAUDIUM_HALFPROBE_SEQS_LIN  Retired: a start that has
                         one says so and goes on. tools/rapid times the parts of a
@@ -1996,8 +1870,7 @@ Generate options:
                         For active readouts use --q4-direct-plan token and put
                         the requested Direct taps before --generate or --serve.
                         Radar and mind reader add synchronous work. The observatory
-                        reads asynchronously. No --nic-firmware or --no-comm-layer
-                        on a standalone Direct owner.
+                        reads asynchronously.
   --q4-direct-plan <name>  With --q4-direct, choose the body schedule from windowed
                         (the default of the diagnostic options), fused, tpc-trains,
                         independent or token (the default otherwise). The
@@ -2151,12 +2024,15 @@ Generate options:
                         --nemochonk-net-fw. --nemochonk-verify-transport enables
                         per-transfer 64-bit checksums. --precision chooses the weight
                         formats of the load: bf16 (default; routed experts as in the
-                        file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts and FP8
-                        draft head) or fp8 (also GAUDIUM_NEMO_DENSE=fp8 and
-                        GAUDIUM_NEMO_MIXERS=fp8); attention and the experts' latent
-                        projections are BF16 without GAUDIUM_NEMO_FULL_FP8=1, the target's
-                        head without GAUDIUM_NEMO_TARGET_HEAD=fp8 and the drafter's layers
-                        without GAUDIUM_NEMO_DRAFTER_LAYERS=fp8. A GAUDIUM_NEMO_* setting
+                        file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8
+                        (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);
+                        attention and the experts' latent projections are BF16 without
+                        GAUDIUM_NEMO_FULL_FP8=1, the target's head without
+                        GAUDIUM_NEMO_TARGET_HEAD=fp8, the drafter's layers without
+                        GAUDIUM_NEMO_DRAFTER_LAYERS=fp8 and the drafter's head without
+                        --draft-head. Cards, slots, context and free memory never
+                        change a format: what does not fit is refused.
+                        A GAUDIUM_NEMO_* setting
                         that contradicts the word refuses the load before a card is
                         opened; auto leaves the formats to those settings. With --serve,
                         pass --nemochonk-direct-model <id> (repeatable) and
@@ -2183,24 +2059,14 @@ Generate options:
                         and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set
                         GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,
                         GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,
-                        GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the
-                        full FP8 draft head. Per-part settings take precedence.
-                        With --precision auto and no weight settings, one lane on
-                        one or four cards uses V2 routed experts when geometry and
-                        reports firmware allow it. Dense and shared weights, mixers
-                        and the target head stay BF16. With MTP, one-lane hybrid
-                        loads try grouped FP8 on one card only. On four cards, or
-                        if groups do not fit, they try full FP8. Both fall back
-                        to shared BF16 to preserve the requested context.
-                        With two to four lanes on one card, Nano with MTP tries
-                        V2 experts and the full FP8 draft head together when the
-                        wide command area fits. Explicit formats take precedence.
-                        GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,
-                        and 0 keeps the shared head. Grouped tables are cached in
+                        GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts (default 0:
+                        the experts as in the file). Per-part settings take precedence.
+                        GAUDIUM_DRAFT_SHORTLIST names the drafter's head as --draft-head
+                        does: full-fp8, groups or 0 (default, the shared BF16 head).
+                        Grouped tables are cached in
                         <checkpoint>-gaudium-pc/draft-groups. The loaded formats
                         line reports experts=fp8-v2 or experts=file. V2 can change
-                        target tokens. Use --precision bf16 or
-                        GAUDIUM_NEMO_MOE_V2=0 for file experts.
+                        target tokens.
                         GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams
                         lossless BF16 trunk weights. Mode 1 keeps expanding FFNs
                         raw. Experimental speed also keeps matrices raw when
@@ -2428,20 +2294,9 @@ Generate options:
                         sub-tiles reusing one compiled 1024-row program via eDMA slice staging,
                         cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096
                         fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),
-                        GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=0|1 for opt-in full-T hoisting of
-                        row-independent BF16 GEMMs out of the 1024-row split-mixer loop (default
-                        0; requires GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1; executes Dense FFN directly
-                        at full T with zero SplitLoop eDMA copies, hoists GDP in_proj/gdp_gate and
-                        wo/wres_write around the 1024-row recurrence loop, and hoists Sparse MQA
-                        qkv/indexer projs/idx_prep and wo/wres_write around the 1024-row DSA/KV
-                        loop, reusing idle block_work with 0 extra stage HBM and bit-exact outputs),
-                        GAUDIUM_NEMO_PREFILL_ZERO_EDMA=0|1|gdp|auto for opt-in budget-gated
-                        direct-offset 1024-row hoisted mixer chunks (default 0; requires both
-                        GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=1;
-                        1 = full budget-gated GDP+Sparse across 8K..1M, gdp = GDP-only keeping
-                        Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta
-                        capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while
-                        preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),
+                        GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS and GAUDIUM_NEMO_PREFILL_ZERO_EDMA
+                        are retired (active values refused before card open; unset to use
+                        GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1),
                         GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last
                         card drafts for one user while another user's step is still on its
                         way, drafted steps of different users enter one last-card cycle
@@ -2530,6 +2385,9 @@ Generate options:
                         prompt tile with its engine and times, and prints the time of
                         that step; --profile-at <pos> takes the step at another
                         position (its result is meaningless, its work is not).
+                        --time-at <pos,...> times the widest prompt tile at
+                        each position, its graphs by kind and the steps by draft
+                        count, without reading up to there.
                         --score-last <n> scores the last n tokens of every prompt as
                         its forced continuation and prints their mean NLL.
                         --draft writes with the checkpoint's block drafter
@@ -2538,6 +2396,9 @@ Generate options:
                         tokens. --draft-k <list> names the draft counts a step
                         chooses between by acceptance and time (1 to 7, default
                         7,3,1; one count is fixed).
+                        --draft-trace prints, behind every token of a greedy
+                        reply, how many of a whole block's drafts would have
+                        been kept, to compare rules for the draft count.
                         --precision hybrid-moe-fp8 runs the experts in FP8 (default
                         BF16).
                         --plan-only prints the memory plan and packs every weight
@@ -2711,6 +2572,10 @@ Generate options:
                         acceptance (mtp: every step then drafts the widest listed block;
                         --parallel lanes: each lane at the narrowest or the widest
                         listed in the replay form, else at the narrowest)
+  --draft-tokens <n>    Draft tokens a step may use: auto (default), off, a number
+                        such as 3, or max:3 (the engine chooses, never above 3). A
+                        number runs in the narrowest loaded --draft-k step that
+                        covers it. The output is unchanged. Needs --spec
   --sweep-draft-k       Measurement: with several --draft-k widths, run every request once
                         per listed width as a fixed-width run, then once with the width
                         policy (one engine load for a whole width sweep)
@@ -2736,9 +2601,11 @@ Generate options:
                         has it in FP8 only: name it with 1. DFlash2 and the assistant
                         of Gemma 4 take FP8 beside either format.
                         The verify stays as it is: the output is unchanged
-  --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:
-                        bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or
-                        GAUDIUM_DRAFT_HEAD_FP8)
+  --draft-head <m>      The output layer the drafter scores with: bf16 (default), fp8, or for
+                        NemoChonk also fp8-groups (only the best groups of similar
+                        output rows are scored). Inkling 2 takes fp8 beside --draft-fp8 1
+                        (or GAUDIUM_DRAFT_HEAD_FP8), NemoChonk beside any weights on any
+                        number of cards. The output is unchanged
   --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;
                         default <draft dir>-gaudium-pc/act_scales_ds.txt)
   --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one
@@ -2862,7 +2729,7 @@ Generate options:
                         (applies to the --oracle-file options that follow it; with
                         --tree the leaf of that depth carries the true token)
   --cache-dir <dir>     Staging directory for Direct edited weight views (--weight-patch;
-                        Direct compiles no Synapse recipes; legacy GAUDIUM_RECIPE_CACHE)
+                        Direct compiles no Synapse recipes)
   --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --build-cache         Retired. Direct engines compile no Synapse recipes.
   --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.

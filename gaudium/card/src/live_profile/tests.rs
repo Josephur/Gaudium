@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::json;
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 
 fn tiny_graph(t: u64, positions: u64) -> GraphBuilder {
     let mut gb = GraphBuilder::new("g_test");

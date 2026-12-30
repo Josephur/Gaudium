@@ -218,8 +218,8 @@ pub struct IdleFacts {
 
 /// The oldest waiting job has waited `--card-fair-max-wait`: no request starts until the card has
 /// gone back, which it does as soon as nothing runs, whatever the pause and the requests that wait.
-// TODO(proof #1217): max_wait_due only for a holder without hold, with a waiter, a max wait
-// set (> 0) and reached; then idle_releases is true iff nothing runs (active == 0) or a park is due.
+// Proved of its twin in `rattle/rt/src/safety/card_queue.rt`: due only for a holder without hold, with a waiter, a
+// max wait set (> 0) and reached. Then the card goes back exactly when no request runs.
 pub fn max_wait_due(st: CsState, f: &IdleFacts, l: &IdleLimits) -> bool {
     st == CsState::CsHeld && !f.hold && f.waiters > 0 && l.max_wait_s > 0 && f.waited_s >= l.max_wait_s
 }

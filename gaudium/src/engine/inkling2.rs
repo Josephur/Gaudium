@@ -41,9 +41,9 @@ use crate::engine::EngineConfig;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::ModelSpec;
 use crate::graph::GraphBuilder as NeutralGraph;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::DataType as SynDataType;
+use crate::graph::{GraphBuilder, TensorId};
+use crate::graph::ops::u32_params;
 
 pub use crate::engine::graph_shared::step_bucket;
 use crate::decisions::{
@@ -80,6 +80,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("mtp", &DIRECT_MTP_WIDTHS)],
         beside_widths: None,
+        lookup: None,
     };
 
 // The Direct-SCAL engine: the same model description lowered to SCAL programs (#425).

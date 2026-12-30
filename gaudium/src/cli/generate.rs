@@ -127,7 +127,7 @@ pub(super) fn run_generate_with(
     let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
     let mut draft_vocab_set = false;
     let mut draft_fp8: Option<bool> = None;
-    let mut draft_head_fp8: Option<bool> = None;
+    let mut draft_head = None;
     let mut draft_fp8_act: Option<PathBuf> = None;
     let mut draft_fp8_calibrate: Option<PathBuf> = None;
     let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
@@ -430,15 +430,9 @@ pub(super) fn run_generate_with(
             }
             "--draft-head" => {
                 let s = options.value()?;
-                draft_head_fp8 = Some(match s.trim().to_ascii_lowercase().as_str() {
-                    "bf16" | "0" | "false" | "off" => false,
-                    "fp8" | "1" | "true" | "on" => true,
-                    other => {
-                        return Err(format!(
-                            "invalid --draft-head '{other}' (expected bf16 or fp8)"
-                        ));
-                    }
-                });
+                draft_head = Some(gaudium::engine::step_opts::DraftHead::parse(&s).ok_or_else(|| {
+                    format!("invalid --draft-head '{s}' (expected bf16, fp8 or fp8-groups)")
+                })?);
             }
             "--draft-fp8-act" => {
                 draft_fp8_act = Some(options.path()?)
@@ -616,6 +610,10 @@ pub(super) fn run_generate_with(
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
+            }
+            "--draft-tokens" => {
+                params.draft_tokens = gaudium::engine::shared::spec::DraftTokens::parse(&options.value()?)
+                    .map_err(|e| format!("--draft-tokens: {e}"))?;
             }
             "--oracle-file" => {
                 options.repeatable();
@@ -1400,8 +1398,8 @@ pub(super) fn run_generate_with(
     if let Some(v) = draft_fp8 {
         cfg.step.draft_fp8 = Some(v);
     }
-    if let Some(v) = draft_head_fp8 {
-        cfg.step.draft_head_fp8 = Some(v);
+    if draft_head.is_some() {
+        cfg.step.draft_head = draft_head;
     }
     if draft_fp8_act.is_some() {
         cfg.step.draft_fp8_act = draft_fp8_act;
@@ -1620,6 +1618,20 @@ pub(super) fn run_generate_with(
         );
     }
 
+    {
+        use gaudium::engine::shared::spec::DraftTokens::{Auto, Fixed, Off, UpTo};
+        match params.draft_tokens {
+            Fixed(_) | UpTo(_) if cfg.spec.is_none() => {
+                return Err("--draft-tokens with a number needs --spec <method>".into())
+            }
+            Fixed(_) | UpTo(_) | Off if sweep_draft_k || width_sweep => {
+                return Err("--draft-tokens and --sweep-draft-k / --width-sweep both set the width of a step: use one".into())
+            }
+            Off => settings.iter_mut().for_each(|s| s.non_speculative = true),
+            Auto | Fixed(_) | UpTo(_) => {}
+        }
+    }
+
     // The requests, built on the host before anything is loaded. Every `--prompt-ids-file`
     // after the first is one more request served by the same loaded engine.
     let mut all_prompts: Vec<Vec<i32>> = vec![prompt_ids];
@@ -1806,6 +1818,7 @@ pub(super) fn run_generate_with(
             } else if wants_k0 {
                 let mut p0 = params.clone();
                 p0.non_speculative = true;
+                p0.draft_tokens = Default::default();
                 // the reference is the plain K=0 loop, also for a non-speculative engine (whose
                 // greedy requests otherwise decode enqueue-ahead)
                 p0.k0_plain = true;

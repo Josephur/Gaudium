@@ -25,7 +25,7 @@ pub use checkpoint::{export, inspect};
 /// `target`: with its tokenizer (a drafter has none).
 pub(crate) fn checkpoint_fingerprint(
     dir: &std::path::Path,
-    h: &mut crate::synapse::recipe_cache::Sha256,
+    h: &mut crate::sha256::Sha256,
     target: bool,
 ) -> std::io::Result<()> {
     checkpoint::fingerprint(dir, h, target)

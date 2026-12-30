@@ -538,7 +538,7 @@ pub struct Q3Source(String);
 impl Q3Source {
     /// Bump the layout version if the cast sites or their scale convention change.
     pub fn of(dir: &Path) -> std::io::Result<Self> {
-        let mut h = crate::synapse::recipe_cache::Sha256::new();
+        let mut h = crate::sha256::Sha256::new();
         h.update_str("qwen3-direct-bf16-to-fp8-sites-v1");
         crate::checkpoint_id::hash_checkpoint(&mut h, dir)?;
         Ok(Self(h.finalize_hex()))

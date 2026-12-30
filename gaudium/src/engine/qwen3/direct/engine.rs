@@ -9,6 +9,7 @@ use super::{
     Drafter, ModelSpec,
 };
 use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
+use crate::engine::shared::spec::DraftTokens;
 use crate::{
     engine::direct_calibrate::Calibration,
     engine::direct_close::{keep_closed, owner_ended, Teardown},
@@ -423,7 +424,7 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
         _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
     };
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -650,7 +651,7 @@ pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
 pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -682,7 +683,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
                 .into(),
         );
     }
-    if cfg.step.draft_head_fp8.is_some() {
+    if cfg.step.draft_head.is_some() {
         return Err(
             "Direct Qwen3 ties the drafter readout precision to the drafter and does not support --draft-head"
                 .into(),
@@ -1299,7 +1300,13 @@ pub(crate) fn request_widths(
     }
     let pin = p.force_draft_k.or(p.spec_k);
     // (a load without a drafter has no width to choose)
-    let plain = p.non_speculative || p.k0_plain || pin == Some(0) || choices.is_empty();
+    if choices.is_empty() {
+        p.draft_tokens.check(0)?;
+    }
+    if pin.is_some() && p.draft_tokens != DraftTokens::Auto {
+        return Err("a pinned Direct draft width beside a number of draft tokens".into());
+    }
+    let plain = p.non_speculative || p.k0_plain || pin == Some(0) || choices.is_empty() || p.draft_tokens == DraftTokens::Off;
     if pin.is_some_and(|k| k != 0 && (plain || !choices.contains(&k))) {
         return Err("request needs a loaded Direct draft width".into());
     }
@@ -1308,10 +1315,15 @@ pub(crate) fn request_widths(
     } else if let Some(k) = pin {
         vec![k]
     } else {
-        choices.to_vec()
+        p.draft_tokens.widths(choices)?
     };
     let used = budget.prompt_len() + budget.max_new();
-    allowed.retain(|&k| used.saturating_add(k) <= max_ctx);
+    let fits = |k: &u64| used.saturating_add(*k) <= max_ctx;
+    allowed.retain(fits);
+    if allowed.is_empty() && !plain && matches!(p.draft_tokens, DraftTokens::Fixed(_) | DraftTokens::UpTo(_)) {
+        // (near the end of the context only a narrower step has room: it has fewer drafts than were named)
+        allowed.extend(choices.iter().copied().filter(fits).max());
+    }
     if !plain && allowed.is_empty() {
         return Err("no Direct verify window fits the requested context, select K=0 or reserve the draft suffix".into());
     }
@@ -1342,8 +1354,9 @@ pub(crate) fn seed_request_widths(
     if !matches!(width, 7 | 15) {
         return Err("invalid Direct DFusion seed width".into());
     }
+    p.draft_tokens.check(width)?;
     let pin = p.force_draft_k.or(p.spec_k).filter(|&k| k != 0);
-    let plain = p.non_speculative || p.k0_plain || p.force_draft_k.or(p.spec_k) == Some(0);
+    let plain = p.non_speculative || p.k0_plain || p.force_draft_k.or(p.spec_k) == Some(0) || p.draft_tokens == DraftTokens::Off;
     let max_new = budget.max_new() as usize;
     if pin.is_some_and(|k| plain || k != width) {
         return Err("request needs the loaded Direct DFusion seed width".into());

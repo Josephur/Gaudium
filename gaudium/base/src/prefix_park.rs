@@ -7,7 +7,7 @@
 //! never costs a token of context.
 //!
 //! The options are taken from the front of the command line, before the mode, like
-//! `--no-comm-layer`: every mode works with them, and no later argument is ever taken for one.
+//! `--load-threads`: every mode works with them, and no later argument is ever taken for one.
 
 use std::sync::OnceLock;
 
@@ -25,11 +25,10 @@ const MAX_ROWS: u64 = 1 << 20;
 /// How a parked prefix is copied on the device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CopyPath {
-    /// Ordinary device-to-device copies of the runtime.
+    /// Ordinary device-to-device copies.
     #[default]
     D2d,
-    /// The card's idle network DMA engines (`synapse/net_edma.rs`); needs `--no-comm-layer`,
-    /// and falls back to [`CopyPath::D2d`] wherever it may not be used.
+    /// The card's idle network DMA engines. The Direct engines copy with their own programs and read neither value.
     Edma,
 }
 

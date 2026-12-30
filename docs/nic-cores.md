@@ -1,54 +1,34 @@
-# Work on the idle NIC cores (`--nic-firmware`)
-
-For Direct, use the staged profiles in the [inference observatory guide](observatory.md).
-The observer role on ARC 49 reads one bounded sample per decode step across all layers.
-The `--nic-firmware` flag below only serves `--nic-selftest`: serving and generation refuse it, and a Direct
-worker takes its NIC image from its own staged profile (`--direct-nic`).
+# Work on the idle NIC cores
 
 A Gaudi 2 has 24 NIC ports, each with its own small processor (an ARC core at about 976 MHz with 32 KiB of
-data memory). On one card that serves a model they do nothing. `--nic-firmware <image>` loads the engine's own
-firmware on them for the life of the process, so that features can compute on them beside the model:
-the context radar (`docs/context-radar.md`), the mind reader (`docs/mind-reader.md`) and the flight recorder's launch
-waterfall (`docs/flight-recorder.md`, `--flight-recorder-nic`). The watchdog's core (ARC 68) counts NaNs and
-infinities; only `--nic-selftest` still asks it, because `--circuit-breaker-nic` is retired.
-It is opt-in and off by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the same speed.
+data memory). On one card that serves a model they do nothing. The engine's own firmware lets features compute on them
+beside the model: the [context radar](context-radar.md), the [mind reader](mind-reader.md) and the
+[inference observatory](observatory.md), whose core (ARC 49) reads one bounded sample per decode step across all layers.
+It is opt-in and off by default. Without it nothing changes: stock firmware, no extra buffers, the same tokens and the
+same speed.
+
+A Direct engine takes the image from a staged profile (`--direct-nic <dir>`, `--q4-direct-nic <dir>` for Qwen4): see
+[Direct NIC profiles](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). `--nic-firmware`, which loaded an image
+through the vendor's runtime, is retired.
 
 ```
 gaudium --nic-selftest eng_gaudium_nic.bin
 ```
 
-| Option | Meaning |
-|---|---|
-| `--nic-firmware <image>` | load this image on the NIC cores (needs `--no-comm-layer`); taken before the mode, like `--no-comm-layer` |
-| `--nic-selftest <image>` | a mode: check this image on the card against the engine's model of it, and print what each request costs on a core. It opens the card as the Direct engines do, on a private staged profile, and takes none of the options here. `--nic-firmware <image> --nic-selftest` is the older form through the vendor's runtime |
+`--nic-selftest <image>` checks an image on the card against the engine's model of it, and prints what each request costs
+on a core. It opens the card as the Direct engines do, on a private staged profile, and needs no model.
 
 The image is built from `firmware/nic-core` (see its README: the build, and the two emulator checks an image
 must pass before it goes on a card). The repository holds no built image.
 
-## What the flag does
+## What is checked before a core gets work
 
-Before the runtime library is loaded:
+An image is refused unless it has the size and container header of an engine image, an all-zero data-memory part, and
+the tag this engine's firmware carries with its interface version. Nothing installed is written: the profile is a private
+directory with the stock images and ours, and the driver resets the cores when the process releases the device.
 
-1. **Checks the image**: the size and container header of an engine image, an all-zero data-memory part, and
-   the tag this engine's firmware carries with its interface version. Another file is refused.
-2. **Refuses without `--no-comm-layer`.** The runtime's communication layer sends a command to every NIC core
-   when the device is acquired and waits without limit for an answer only the stock firmware gives.
-3. **Makes a private directory** (under the system's temporary directory, removed by a later start once the
-   process is gone) with a link to every stock image and a copy of ours, and puts it first in
-   `HABANA_SCAL_BIN_PATH`. The stock images are taken from `ENGINES_FW_RELEASE_BUILD`, else
-   `/opt/habanalabs/engines_fw`.
-4. **Extends the runtime's configuration patch.** `SCAL_CFG_OVERRIDE_PATH` may already name a patch (RFC 6902);
-   its operations are kept and three are appended: two `test` operations (the cluster is still the NIC cluster
-   with the stock image name, else the acquire fails instead of patching something else) and the `replace` of
-   the cluster's image name. A patch that already changes that cluster is refused. The variable then names the
-   merged file.
-
-Nothing installed is written: not the stock images, not the driver. The runtime loads the image at the device
-acquire of this process only; the driver resets the cores when the process releases the device, and the next
-process without the flag gets the stock firmware.
-
-After the device is acquired the engine maps the data memory of the cores that have a role (the driver
-offers every engine core's data memory as a mappable block, as the runtime itself uses) and checks that its
+After the card is open the engine maps the data memory of the cores that have a role (the driver
+offers every engine core's data memory as a mappable block) and checks that its
 firmware runs there: the magic and interface version, the state, the ARC number and role, the start
 acknowledgement, a moving heartbeat and an answered ping. A core that does not check out is logged and left
 alone, and a feature that needs it refuses to load. When the device closes, the cores are told to put their
@@ -62,9 +42,8 @@ the release of the device.
 A core reaches device memory through address windows it points itself. The window registers hold an address
 only; the address-space id and the MMU setting of each window are in registers a core cannot write, and the
 driver sets them to the process's own. So a core can read and write what the process has mapped and nothing
-else, and the engine only ever names its own planned buffers to it. The flight recorder's core (ARC 47) also reads, and only
-reads, 48 counters of the compute sync manager (three per signal set, at fixed addresses), the one
-uncached load of the image. The image also has a role that reads hidden-state rows and writes a control table of
+else, and the engine only ever names its own planned buffers to it. The image also has a role on ARC 47 that
+reads, and only reads, 48 counters of the compute sync manager at fixed addresses. No part of the engine asks it for them now. A further role reads hidden-state rows and writes a control table of
 doses for activation steering; no engine gives a core that role now (`docs/steering.md`). The firmware checks every address and
 length again (the device address range, the window's end) and refuses anything else. A refusal, a fault or a
 missed answer takes a core out of use until the device is closed; the model goes on unaffected. Every model
@@ -73,8 +52,8 @@ checked afresh then: a core that went out of use costs the rest of that load onl
 
 ## What it costs
 
-Measured on the card (27B, FP8 weights, DSpine, 4096 context, the same prompts and seed; `--no-comm-layer` in
-every run):
+Measured on the card (27B, FP8 weights, DSpine, 4096 context, the same prompts and seed) with the retired
+`--nic-firmware` on the former graph runtime:
 
 | Run | Decode, prompt 1 | Decode, prompt 2 | Prefill | Tokens |
 |---|---|---|---|---|
@@ -92,8 +71,7 @@ row.
 
 ## What is verified
 
-`gaudium/decisions/src/nic_core.rs`: when the firmware is started (`nc_start`: never with the communication layer on,
-never an image without the engine's tag), when a feature runs for a model (`nc_feature_use`), a core's session
+`gaudium/decisions/src/nic_core.rs`: when a feature runs for a model (`nc_feature_use`), a core's session
 (`nc_core_step`, `nc_admits`: a core that failed or missed an answer is sent nothing more, and work goes
 only to a core that accepted its configuration; `nc_quiet`, `nc_settle`: device memory is not freed under a
 core that is in use or has a request unanswered, and only its answer or its halt ends that), how a run of
@@ -122,13 +100,13 @@ configuration was refused does no work for any feature.
 
 Not verified, tested instead: the firmware itself (C, checked by the scenario files under two emulators and by
 `--nic-selftest` on the card), that packed 8-bit keys and chunks of more than 1024 positions are sent only to an
-image that takes them, the runtime settings and the JSON patch, the mapping of device blocks, threads.
+image that takes them, the staged profile, the mapping of device blocks, threads.
 
 ## Limits
 
-- One card. The cores of a card used for multi-card communication are not idle; the flag needs the
-  communication layer off.
+- One card. The cores of a card used for multi-card communication are not idle, so a model whose cards exchange over their links
+  does not run these features.
 - The interplay with other users of the network engines has not been measured.
-- The image depends on facts of the 1.24 runtime and driver (the cluster's place in the runtime's
+- The image depends on facts of the 1.24 runtime and driver (the cluster's place in the scheduler's
   configuration, the start handshake, the window registers). The `test` operations and the engine's checks
   turn a change of those into a refused start, not into a wrong one.

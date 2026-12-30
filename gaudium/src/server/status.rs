@@ -210,10 +210,10 @@ impl AppState {
         // A load that settles its formats part by part says them itself, as its start will
         // (a load its start refuses never runs: the words of its precision stand in).
         let own_formats = m.spec.nemochonk.as_deref().and_then(|nc| {
-            use crate::engine::nemochonk::runtime::engine::formats_for_cards;
-            let cards = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.cards.as_deref());
+            use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
+            let head = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.draft_head);
             let formats = self.comparison.as_ref().and_then(|c| c.nemo_formats(&m.id))
-                .or_else(|| formats_for_cards(nc, configured, cards, m.ctx_budget.slots as u64).ok().map(|v| v.0))?;
+                .or_else(|| StageFormats::of_load(nc, configured, FormatSettings::from_env().with_draft_head(head, nc.vocab_size).ok()?).ok().map(|v| v.0))?;
             Some((formats.spec_flags(), formats.parts(m.spec.vocab).to_vec()))
         });
         let (flags, parts) = own_formats.unzip();
@@ -270,28 +270,14 @@ impl AppState {
             kv_dtype: kv_asked.unwrap_or(kv_default),
             fp8_values,
             indexer_kv_dtype: idx_asked.or(m.spec.indexer_kv_dtype),
-            drafter: self.planned_drafter(idx).map(|(dir, kind, mut ks)| {
-                let beside = self
-                    .cfg
-                    .per_model
-                    .iter()
-                    .find(|(id, _)| *id == m.id)
-                    .and_then(|(_, o)| o.draft_beside.as_deref());
-                let samples = crate::engine::direct_target::DirectTarget::planned_drafting(
-                    m.spec.family,
-                    kind,
-                    m.card_lanes(),
-                    beside,
-                    &mut ks,
-                );
-                ks.sort_unstable_by(|a, b| b.cmp(a));
+            drafter: planned_widths(&self.cfg, &m.id, m.spec.family, m.card_lanes()).map(|(dir, kind, ks, samples)| {
                 DrafterFacts {
                     kind: kind.to_string(),
                     draft_k: ks,
                     samples,
                     tree: None,
                     matrix: formats::served(&m.id).and_then(|(c, _)| c.draft_fp8).map(|fp8| {
-                        use crate::synapse::ffi::SynDataType::{Bf16, Fp8_143};
+                        use crate::graph::DataType::{Bf16, Fp8_143};
                         if fp8 { Fp8_143 } else { Bf16 }
                     }),
                     checkpoint: dir.as_deref().and_then(dir_name),
@@ -341,6 +327,13 @@ impl AppState {
         )
     }
 
+    /// The numbers of draft tokens a request of model `idx` may name ([`draft_tokens::range_json`]).
+    fn draft_range(&self, idx: usize, facts: &RunFacts) -> String {
+        let m = &self.models[idx];
+        let lookup = draft_tokens::lookup_of(m.spec.family, facts.drafter.as_ref());
+        draft_tokens::range_json(draft_tokens::default_of(&self.cfg, &m.id, facts.drafter.as_ref()), facts.drafter.as_ref(), lookup)
+    }
+
     pub(super) fn engine_info_json(&self, idx: usize, startup_s: Option<f64>) -> String {
         let m = &self.models[idx];
         let facts = self.run_facts(idx);
@@ -353,7 +346,7 @@ impl AppState {
             .unwrap_or_default();
         format!(
             "{{\"model\":{},\"precision\":{},\"n_ctx\":{},\"greedy\":{},\"sampled\":{},\
-             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"speculative\":{},\"build\":{}{startup_str},\
+             \"methods\":{},\"greedy_only\":[{}],\"selectable\":{},\"draft_tokens\":{},\"speculative\":{},\"build\":{}{startup_str},\
              \"context_budget\":{{\"total\":{},\"slots\":{},\"per_slot\":{}}},\"model_desc\":{desc}}}",
             jq(&m.id),
             jq(readout::precision_word(&facts)),
@@ -367,6 +360,7 @@ impl AppState {
                 .collect::<Vec<_>>()
                 .join(","),
             jq_list(&selectable),
+            self.draft_range(idx, &facts),
             facts.drafter.is_some(),
             jq(&format!("gaudium-rust {}", crate::version())),
             m.ctx_budget.total,
@@ -393,11 +387,11 @@ impl AppState {
         format!(
             "{{\"type\":\"hello\",\"backend\":\"engine\",\"model\":{},\"n_ctx\":{},\"vision\":{},\
              \"speculative\":{},\"logprobs\":{},\"precision\":{},\
-             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\
+             \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\"draft_tokens\":{},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
              \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"page\":{}}},\
-             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
+             \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
             m.max_ctx,
@@ -410,6 +404,7 @@ impl AppState {
             jq(&loaded),
             greedy_only.iter().map(|g| jq(g)).collect::<Vec<_>>().join(","),
             jq_list(&selectable),
+            self.draft_range(res_idx, &facts),
             jq(&format!("gaudium-rust {}", crate::version())),
             jq(state_str),
             self.ui_page_json(),
@@ -424,12 +419,12 @@ impl AppState {
 
     pub(super) fn engine_status_json(&self, include_type: bool) -> String {
         // per-model facts first: `run_facts` takes the slot lock itself
-        let per_model: Vec<(bool, &'static str, String, String, Vec<String>)> = (0..self.models.len())
+        let per_model: Vec<(bool, &'static str, String, String, Vec<String>, String)> = (0..self.models.len())
             .map(|i| {
                 let f = self.run_facts(i);
                 let (g, smp, _, _) = readout::method_set(f.drafter.as_ref());
                 let sel = readout::selectable_methods(f.drafter.as_ref());
-                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel)
+                (f.drafter.is_some(), readout::precision_word(&f), g, smp, sel, self.draft_range(i, &f))
             })
             .collect();
         let s = self.slot.lock().unwrap();
@@ -482,7 +477,7 @@ impl AppState {
             };
             let is_res = s.resident_idx == Some(i) && matches!(shown, Lifecycle::Ready(_));
             models_arr.push_str(&format!(
-                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{}}}",
+                "{{\"id\":{},\"state\":{},\"resident\":{},\"running\":{},\"waiting\":{},\"n_ctx\":{},\"switch_hold_s\":{},\"vision\":{},\"speculative\":{},\"precision\":{},\"greedy\":{},\"sampled\":{},\"selectable\":{},\"draft_tokens\":{}}}",
                 jq(&m.id),
                 jq(mstate),
                 is_res,
@@ -496,6 +491,7 @@ impl AppState {
                 jq(&per_model[i].2),
                 jq(&per_model[i].3),
                 jq_list(&per_model[i].4),
+                per_model[i].5,
             ));
         }
         models_arr.push(']');
@@ -584,17 +580,6 @@ impl AppState {
                 .unwrap_or_else(|| "null".into()),
         ));
         out
-    }
-
-    /// Hands the event stream the launch waterfall's new frames (once: the hub sends them to
-    /// every listener).
-    pub(super) fn publish_waterfall(&self) {
-        if crate::synapse::waterfall::pending() {
-            let w = crate::synapse::waterfall::drain();
-            if !w.frames.is_empty() {
-                self.hub.publish(readout::waterfall_json(&w, Some("waterfall")));
-            }
-        }
     }
 
     pub(super) fn live_snapshot_json(&self) -> String {
@@ -778,6 +763,9 @@ impl AppState {
         ));
         if let Some(d) = &facts.drafter {
             out.push_str(&format!(",\"drafter\":{}", jq(&d.kind)));
+        }
+        if !m.is_embedding {
+            out.push_str(&format!(",\"draft_tokens\":{}", self.draft_range(idx, &facts)));
         }
         out.push('}');
         if self.models.len() > 1 {

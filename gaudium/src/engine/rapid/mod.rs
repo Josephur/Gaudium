@@ -625,6 +625,17 @@ pub(super) fn check_kernels(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The formats that Rapid measures NemoChonk in: FP8 experts and BF16 elsewhere, as its guide lists them, for every
+/// layout alike. A session whose settings name a format of any part, or ask for joined BF16 experts, runs what they say.
+pub(super) fn formats_of(spec: &NemoChonkSpec) -> Result<(StageFormats, FormatSettings), String> {
+    use crate::engine::{fp8_graph::WeightPrecision, nemochonk::cards::stage_loader::BF16_JOIN_ENV};
+    let mut settings = FormatSettings::from_env();
+    if settings == FormatSettings::default() && std::env::var_os(BF16_JOIN_ENV).is_none_or(|v| v != "1") {
+        settings.moe_v2 = Some("1".into());
+    }
+    StageFormats::of_load(spec, WeightPrecision::Auto, settings)
+}
+
 fn command(args: &[String]) -> Result<(), String> {
     if args == ["kernels"] {
         for (file, pin) in program::pins() {
@@ -637,26 +648,8 @@ fn command(args: &[String]) -> Result<(), String> {
     };
     let (model, kernels) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
-    // The formats of this load as the engine's own launcher resolves them, with what it chooses
-    // by itself for the layout. An off-card check plans for the report firmware every Rapid job loads.
-    // TODO(proof #1217): coordinator and workers resolve one set of formats, the one the engine's launcher gives this layout.
-    let cards = text(&Path::new(root).join("session"), 256)?
-        .split_whitespace()
-        .nth(7)
-        .and_then(|c| c.parse::<usize>().ok())
-        .ok_or("invalid session. Regenerate with tools/rapid plan")?;
-    let reports = mode == "check" || g2cf_exec::runtime::dag_report_preflight().is_ok();
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
-        .is_some_and(|v| v == "1");
-    let (formats, settings) = StageFormats::for_layout(
-        &spec,
-        crate::engine::fp8_graph::WeightPrecision::Auto,
-        FormatSettings::from_env(),
-        cards,
-        1,
-        reports,
-        join,
-    )?;
+    // (coordinator and workers resolve one set of formats)
+    let (formats, settings) = formats_of(&spec)?;
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels)?;
     let mut run = Session::read(Path::new(root), Path::new(prompt), model, &spec)?;

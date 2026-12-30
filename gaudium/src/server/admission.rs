@@ -40,6 +40,9 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
     )))
 }
 
+/// Pinned host memory planned on each card for the transfers themselves.
+pub(super) const TRANSFER_BYTES: u64 = 256 << 20;
+
 /// Host memory that a loaded engine takes for its copies, beside the budget: bytes on each card, and the cards.
 pub(super) struct CopyMemory {
     ring: u64,
@@ -50,9 +53,8 @@ pub(super) struct CopyMemory {
 
 impl CopyMemory {
     pub(super) fn of(cfg: &ServerConfig) -> Self {
-        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
         Self {
-            ring: XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES),
+            ring: TRANSFER_BYTES,
             kept: crate::engine::direct_host::KEPT_BYTES,
             first_copies: crate::engine::qwen3::host_tier::first_copies_bytes(),
             cards: copying_cards(cfg),
@@ -139,12 +141,37 @@ pub(super) fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// The drafter of [`planned_drafter_of`] with the widths its load will have, and whether it drafts for
+/// sampled requests: a family has its own set, and a DSpine checkpoint none past its block unless an option
+/// lengthens the step.
+pub(super) fn planned_widths(
+    cfg: &ServerConfig,
+    id: &str,
+    family: ModelFamily,
+    lanes: usize,
+) -> Option<(Option<PathBuf>, &'static str, Vec<u64>, bool)> {
+    let (dir, kind, mut widths) = planned_drafter_of(cfg, id)?;
+    let beside = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_beside.as_deref());
+    let samples = crate::engine::direct_target::DirectTarget::planned_drafting(family, kind, lanes, beside, &mut widths);
+    let step = draft_step_of(cfg, id);
+    if let ("dspine", Some(dir), None | Some(0), None) = (kind, &dir, step.draft_lookup, step.draft_block) {
+        let block = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|t| crate::engine::qwen3::spec::dspine::DSpineCfg::from_json(&t).ok())
+            .map(|c| c.block);
+        widths = widths_within_block(&widths, block);
+    }
+    widths.sort_unstable_by(|a, b| b.cmp(a));
+    Some((dir, kind, widths, samples))
+}
+
 /// Validates cross-model drafter settings (`--draft-k`, `--draft-fp8`, `--draft-beside`)
 /// shared by server startup (`run_server_with`, `run_routed_server_inner`, `measure_first`).
 // TODO(proof #1217): invalid drafter settings are rejected by one shared check
 // before any first-load calibration or card open.
 pub(super) fn check_startup_drafters(cfg: &ServerConfig) -> Result<(), String> {
     check_draft_k_target(cfg)?;
+    super::draft_tokens::check_start(cfg)?;
     check_draft_format(cfg)?;
     check_second_drafter(cfg)?;
     Ok(())
@@ -163,7 +190,7 @@ pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
     {
         return Ok(());
     }
-    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint.".into())
+    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint. --draft-tokens sets the default number of draft tokens of every drafter.".into())
 }
 
 /// `--draft-beside` reaches only a load that hands over between two drafters.
@@ -596,10 +623,10 @@ pub(super) fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
 
 /// The lanes model `id` is served with: the one resolution that admission, the memory plan, the
 /// worker start and the advertised context share. A Direct alias gets the lanes asked for (its
-/// route refuses a lane count it cannot run, it never falls back); a Synapse model the lanes
+/// route refuses a lane count it cannot run, it never falls back); any other model the lanes
 /// [`served_lanes`] grants, one when its engine or drafter has no batched steps.
 // TODO(proof #1217): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
-// a Synapse model whose checkpoint reads.
+// a model without a Direct alias whose checkpoint reads.
 pub(super) fn resolved_lanes(cfg: &ServerConfig, id: &str) -> u64 {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let asked = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1);
@@ -894,6 +921,9 @@ pub(super) fn engine_config_of(
         qcfg.fp8_cache = opts.fp8_cache.clone();
         if opts.draft_fp8.is_some() {
             qcfg.step.draft_fp8 = opts.draft_fp8;
+        }
+        if opts.draft_head.is_some() {
+            qcfg.step.draft_head = opts.draft_head;
         }
         let form = opts.moe_form.unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;

@@ -234,7 +234,8 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         args.extend_from_slice(mode);
         let said = f.stderr(&args);
         assert!(
-            said.contains("--nic-firmware")
+            said.contains("--nic-firmware has been retired")
+                && said.contains("--nic-selftest")
                 && said.contains("--direct-nic")
                 && said.contains("--q4-direct-nic")
                 && said.contains("--steer"),
@@ -250,7 +251,7 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         args.extend_from_slice(mode);
         let said = f.stderr(&args);
         assert!(
-            said.contains("--mme-firmware")
+            said.contains("--mme-firmware has been retired")
                 && said.contains("GAUDIUM_DIRECT_ROUTED_PROFILE")
                 && said.contains("--direct-nic")
                 && said.contains("--q4-direct-nic"),
@@ -265,7 +266,7 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         (&["--prefix-park-gb", "1"][..], "--prefix-park-gb"),
         (&["--nic-firmware", "missing"][..], "--nic-firmware"),
         (&["--mme-firmware", "missing"][..], "GAUDIUM_DIRECT_ROUTED_PROFILE"),
-        (&["--flight-recorder", s(&missing_rec)][..], "--flight-recorder is not supported by Direct engines"),
+        (&["--flight-recorder", s(&missing_rec)][..], "--flight-recorder and its settings have been retired"),
     ] {
         let mut args = front.to_vec();
         args.extend_from_slice(&[
@@ -285,7 +286,7 @@ fn front_options_behave_consistently_across_one_and_several_models() {
     }
     assert!(!missing_rec.exists(), "missing-checkpoint run must not create flight-recorder file");
 
-    // #1133: `--flight-recorder` (with or without sleep/mib knobs) is refused by name on 1-model
+    // `--flight-recorder` is retired (with or without sleep/mib knobs): it is refused by name on 1-model
     // and 2-model `--serve`, `serve`, `--generate`, `run`, `--embed`, `--fp8-calibrate`, and
     // `--vision-suite`, before global setup creates any recording file or opens any card.
     let rec = f.0.join("fr.bin");
@@ -335,11 +336,10 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         args.extend_from_slice(mode);
         let said = f.stderr(&args);
         assert!(
-            said.contains("--flight-recorder is not supported by Direct engines")
-                && said.contains("#1133")
+            said.contains("--flight-recorder and its settings have been retired")
                 && said.contains("tools/flight_recorder.py")
                 && !said.contains("no config.json"),
-            "{label}: expected named #1133 --flight-recorder refusal, got: {said}"
+            "{label}: expected named --flight-recorder refusal, got: {said}"
         );
         assert!(!rec.exists(), "{label}: must not create recording file");
         assert!(
@@ -348,26 +348,42 @@ fn front_options_behave_consistently_across_one_and_several_models() {
         );
     }
 
-    // `--flight-recorder-nic` without `--flight-recorder` stays distinct from the #1133 host-recorder refusal.
-    let nic_said = f.stderr(&["--flight-recorder-nic", "--generate", "--model", s(&m1), "--prompt-ids", "1", "--max-new", "1"]);
-    assert!(
-        !nic_said.contains("#1133"),
-        "--flight-recorder-nic alone must not hit #1133 host-recorder refusal: {nic_said}"
-    );
-
-    // Paired recorder knobs without `--flight-recorder` still report their missing flag cleanly.
-    for knob in [["--flight-recorder-sleep-us", "0"], ["--flight-recorder-mib", "16"]] {
-        let mut args = knob.to_vec();
-        args.extend_from_slice(&gen);
-        let said = f.stderr(&args);
+    // Its settings alone get the same answer.
+    for knob in [
+        &["--flight-recorder-sleep-us", "0"][..],
+        &["--flight-recorder-mib", "16"],
+        &["--flight-recorder-nic"],
+    ] {
+        let said = f.stderr(&[knob, &gen[..]].concat());
         assert!(
-            said.contains("--flight-recorder <file>"),
-            "{knob:?}: expected paired flag error, got: {said}"
+            said.contains("--flight-recorder and its settings have been retired"),
+            "{knob:?}: expected the retired message, got: {said}"
         );
     }
 }
 
 /// Row 5: Qwen3 / Qwen3.6 / Qwen3.8 refusals name the exact rejected setting and the actual model family.
+/// Every line that worked with the vendor's runtime names what is there in its place, however many arguments it has.
+#[test]
+fn old_checks_of_the_card_name_their_replacement() {
+    let f = Scratch::new("old-checks");
+    for (args, expected) in [
+        (&["--no-comm-layer", "--nic-firmware", "image.bin", "--nic-selftest"][..], &["--nic-firmware has been retired", "--nic-selftest <image>"][..]),
+        (&["--nic-firmware", "image.bin", "--nic-selftest", "image.bin"], &["--nic-firmware has been retired", "--nic-selftest <image>"]),
+        (&["--nic-selftest"], &["--nic-selftest needs the image", "--nic-selftest <image>"]),
+        (&["--no-comm-layer", "--nic-selftest"], &["--nic-selftest needs the image", "--nic-selftest <image>"]),
+        (&["--hpu-smoke"], &["--hpu-smoke has been retired", "--doctor --on-card <kernel folder>"]),
+        (&["--flight-recorder", "file", "--hpu-smoke"], &["--hpu-smoke has been retired", "--doctor --on-card <kernel folder>"]),
+        (&["--mme-firmware", "image.bin", "--mme-selftest"], &["--mme-selftest has been retired", "--doctor --on-card <kernel folder>"]),
+        (&["--probe-copy"], &["--probe-copy has been retired", "The load of a model"]),
+        (&["--probe-copy", "1", "2"], &["--probe-copy has been retired", "The load of a model"]),
+        (&["--probe-park-copy", "4"], &["--probe-park-copy has been retired", "--prefix-park-gb"]),
+    ] {
+        let said = f.stderr(args);
+        assert!(expected.iter().all(|part| said.contains(part)) && !said.contains("unknown or incomplete"), "{args:?}: {said}");
+    }
+}
+
 #[test]
 fn qwen3_owner_refusals_name_setting_and_family() {
     let f = Scratch::new("qwen3-row5");
@@ -674,7 +690,7 @@ fn server_setup_prints_notices_and_configures_prefix_parking() {
             "{label}: missing --no-comm-layer notice at server setup: {said}"
         );
         assert!(
-            said.contains("--busy-wait has no effect: the Direct engines do not wait through Synapse"),
+            said.contains("--busy-wait has no effect: the Direct engines do not wait through the vendor's runtime"),
             "{label}: missing --busy-wait notice at server setup: {said}"
         );
         assert!(
