@@ -2190,6 +2190,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/rattle/rt/src/safety/`
 
+- `card_queue.rt`: Who has the card: the server as a member of the card queue, as `gaudium_decisions::card_share` decides it
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
 - `nic_core.rt`: What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it: the state of a core and when it reads the …
@@ -2273,6 +2274,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/rattle/src/safety/`
 
+- `card_queue.rs`: Who has the card, as `rt/src/safety/card_queue.rt` decides it
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says

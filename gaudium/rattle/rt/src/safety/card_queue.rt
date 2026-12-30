@@ -1,0 +1,312 @@
+//! Who has the card: the server as a member of the card queue, as `gaudium_decisions::card_share` decides it. The
+//! device is opened only behind a grant, the lock goes back only behind a release, and no idle rule takes the card
+//! from a request that runs.
+#![dialect(Rust)]
+
+// Where the server stands, as numbers in the order of `CsState`.
+pub(crate) const OFF: u8 = 0;
+pub(crate) const QUEUED: u8 = 1;
+pub(crate) const OPENING: u8 = 2;
+pub(crate) const HELD: u8 = 3;
+pub(crate) const YIELDING: u8 = 4;
+pub(crate) const STUCK: u8 = 5;
+/// What is no state.
+pub(crate) const NO_STATE: u8 = 255;
+
+// What happens to it, in the order of `CsEvent`.
+pub(crate) const WANT: u8 = 0;
+pub(crate) const GRANTED: u8 = 1;
+pub(crate) const REFUSED: u8 = 2;
+pub(crate) const CANCEL: u8 = 3;
+pub(crate) const LOADED: u8 = 4;
+pub(crate) const LOAD_FAILED: u8 = 5;
+pub(crate) const YIELD: u8 = 6;
+pub(crate) const RELEASED: u8 = 7;
+pub(crate) const RELEASE_STUCK: u8 = 8;
+pub(crate) const RECHECK: u8 = 9;
+pub(crate) const REOPEN: u8 = 10;
+
+/// `cs_step`.
+pub(crate) fn step(state: u8, event: u8) -> u8
+    ensures states { state ≤ 5 → event ≤ 10 → result ≤ 5 }
+    ensures none { ((5 < state) ⊎ (10 < event)) → result ≡ 255 }
+    ensures opens_behind_a_grant {
+        state ≢ 2 → result ≡ 2 → ((state ≡ 1) × (event ≡ 1)) ⊎ ((state ≡ 3) × (event ≡ 10))
+    }
+    ensures a_grant_opens { state ≡ 1 → event ≡ 1 → result ≡ 2 }
+    ensures a_switch_opens { state ≡ 3 → event ≡ 10 → result ≡ 2 }
+    ensures a_release_ends { state ≡ 4 → event ≡ 7 → result ≡ 0 }
+    ensures a_wish_queues { state ≡ 0 → event ≡ 0 → result ≡ 1 }
+    ensures ticket_only_by_a_wish { state ≢ 1 → result ≡ 1 → (state ≡ 0) × (event ≡ 0) }
+    ensures ticket_goes_with_an_answer { state ≡ 1 → event ≤ 10 → result ≢ 1 → (0 < event) × (event ≤ 3) }
+    ensures held_behind_a_load { state ≢ 3 → result ≡ 3 → (state ≡ 2) × (event ≡ 4) }
+    ensures lock_only_by_a_grant { state ≤ 1 → 2 ≤ result → result ≤ 5 → event ≡ 1 }
+    ensures lock_back_only_behind_a_release { 2 ≤ state → state ≤ 5 → result ≤ 1 → (state ≡ 4) × (event ≡ 7) }
+    ensures lock_goes_without_a_ticket { 2 ≤ state → state ≤ 5 → result ≢ 1 }
+    ensures late_grant_goes_back { state ≡ 0 → event ≡ 1 → result ≡ 4 }
+    ensures stuck_opens_nothing { state ≡ 5 → event ≤ 10 → (result ≡ 5) ⊎ (result ≡ 4) }
+{
+    if state > STUCK || event > REOPEN {
+        return NO_STATE;
+    }
+    if state == OFF {
+        return if event == WANT { QUEUED } else if event == GRANTED { YIELDING } else { OFF };
+    }
+    if state == QUEUED {
+        return if event == GRANTED { OPENING } else if event == CANCEL || event == REFUSED { OFF } else { QUEUED };
+    }
+    if state == OPENING {
+        return if event == LOADED { HELD } else if event == LOAD_FAILED { YIELDING } else { OPENING };
+    }
+    if state == HELD {
+        return if event == YIELD { YIELDING } else if event == REOPEN { OPENING } else { HELD };
+    }
+    if state == YIELDING {
+        return if event == RELEASED { OFF } else if event == RELEASE_STUCK { STUCK } else { YIELDING };
+    }
+    if event == RECHECK { YIELDING } else { STUCK }
+}
+
+/// `cs_holds_lock`.
+pub(crate) fn holds_lock(state: u8) -> bool
+    ensures those { result ≡ true → (2 ≤ state) × (state ≤ 5) }
+    ensures all_of_them { 2 ≤ state → state ≤ 5 → result ≡ true }
+{
+    state >= OPENING && state <= STUCK
+}
+
+/// `cs_unlocks`: whether this step gives the lock back.
+pub(crate) fn unlocks(state: u8, event: u8) -> bool
+    ensures only_behind_a_release { result ≡ true → (state ≡ 4) × (event ≡ 7) }
+    ensures behind_each { state ≡ 4 → event ≡ 7 → result ≡ true }
+{
+    let next = step(state, event);
+    holds_lock(state) && event <= REOPEN && !holds_lock(next)
+}
+
+/// `cs_starts_open`: whether this step is the one that opens the device.
+pub(crate) fn starts_open(state: u8, event: u8) -> bool
+    ensures by_a_grant_or_a_switch { result ≡ true → ((state ≡ 1) × (event ≡ 1)) ⊎ ((state ≡ 3) × (event ≡ 10)) }
+    ensures behind_a_grant { state ≡ 1 → event ≡ 1 → result ≡ true }
+    ensures behind_a_switch { state ≡ 3 → event ≡ 10 → result ≡ true }
+{
+    let next = step(state, event);
+    state != OPENING && next == OPENING
+}
+
+/// `cs_joins_queue` (`leaves` false) and `cs_leaves_queue`: whether this step takes a ticket, or gives it up.
+pub(crate) fn ticket_moves(state: u8, event: u8, leaves: bool) -> bool
+    ensures taken_off_the_card { result ≡ true → leaves ≡ false → (state ≡ 0) × (event ≡ 0) }
+    ensures given_up { result ≡ true → leaves ≡ true → (state ≡ 1) × (0 < event) × (event ≤ 3) }
+    ensures each_taken { state ≡ 0 → event ≡ 0 → leaves ≡ false → result ≡ true }
+    ensures each_given_up { state ≡ 1 → event ≡ 1 → leaves ≡ true → result ≡ true }
+{
+    let next = step(state, event);
+    if leaves { state == QUEUED && event <= REOPEN && next != QUEUED } else { state != QUEUED && next == QUEUED }
+}
+
+/// `cs_may_load` and `cs_may_reopen` (`again`): whether the engine may open the device now.
+pub(crate) fn may_open(state: u8, again: bool, parked: bool, stopping: bool, lost: bool, active: bool, in_release: bool) -> bool
+    ensures with_the_lock { result ≡ true → (2 ≤ state) × (state ≤ 3) }
+    ensures its_turn { result ≡ true → ((again ≡ false) × (state ≡ 2)) ⊎ ((again ≡ true) × (state ≡ 3)) }
+    ensures not_closing { result ≡ true → (parked ≡ false) × (stopping ≡ false) × (lost ≡ false) }
+    ensures nobody_on_the_device { result ≡ true → (active ≡ false) × (in_release ≡ false) }
+    ensures each {
+        ((again ≡ false) × (state ≡ 2)) ⊎ ((again ≡ true) × (state ≡ 3)) →
+        parked ≡ false → stopping ≡ false → lost ≡ false → active ≡ false → in_release ≡ false → result ≡ true
+    }
+{
+    let turn = if again { HELD } else { OPENING };
+    state == turn && !(parked || stopping || lost) && !(active || in_release)
+}
+
+/// `cs_may_unlock` of `ikl_queue_unlock_ok`: whether the lock may go back now, with the device seen free or not and a
+/// teardown that failed or not.
+pub(crate) fn may_unlock(state: u8, free: bool, failed: bool) -> bool
+    ensures engine_is_gone { result ≡ true → state ≡ 4 }
+    ensures device_is_free { result ≡ true → (free ≡ true) × (failed ≡ false) }
+    ensures each { state ≡ 4 → free ≡ true → failed ≡ false → result ≡ true }
+{
+    unlocks(state, RELEASED) && free && !failed
+}
+
+/// `cs_abandons_open`: whether a grant goes back that no load uses.
+pub(crate) fn abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, parked: bool, stopping: bool, lost: bool) -> bool
+    ensures never_under_a_load { result ≡ true → loading ≡ false }
+    ensures not_from_a_waiting_request {
+        result ≡ true → parked ≡ false → stopping ≡ false → lost ≡ false → (wanted ≡ 0) × (grace ≤ since)
+    }
+    ensures when_closing { loading ≡ false → ((parked ≡ true) ⊎ (stopping ≡ true) ⊎ (lost ≡ true)) → result ≡ true }
+{
+    !loading && (parked || stopping || lost || (wanted == 0 && grace <= since))
+}
+
+/// The limits of the idle rules, in seconds, as `IdleLimits` has them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Limits {
+    pub(crate) yield_s: u64,
+    pub(crate) pause_s: u64,
+    pub(crate) fair_s: u64,
+    pub(crate) release_s: u64,
+    pub(crate) max_wait_s: u64,
+}
+
+/// What the idle rules look at, as `IdleFacts` has it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Facts {
+    pub(crate) active: u64,
+    pub(crate) queued: u64,
+    pub(crate) hold: bool,
+    pub(crate) park: bool,
+    pub(crate) waiters: u64,
+    pub(crate) idle_s: u64,
+    pub(crate) waited_s: u64,
+}
+
+/// `cs_idle_action`: whether the idle rules give the card back, with `active` requests running and the fair pause
+/// `pause` once a waiter has waited `fair`.
+pub(crate) fn idle_gives_back(state: u8, active: u64, f: Facts, l: Limits, pause: u64, fair: u64) -> bool
+    ensures from_a_holder { result ≡ true → state ≡ 3 }
+    ensures never_under_a_request { result ≡ true → active ≡ 0 }
+    ensures never_on_hold { result ≡ true → f.hold ≡ true → f.park ≡ true }
+    ensures due {
+        result ≡ true → f.park ≡ false →
+        ((0 < f.waiters) × ((l.yield_s ≤ f.idle_s) ⊎ ((pause ≤ f.idle_s) × (0 < fair) × (fair ≤ f.waited_s)))) ⊎
+        ((0 < l.release_s) × (l.release_s ≤ f.idle_s))
+    }
+    ensures a_park_is_kept { state ≡ 3 → active ≡ 0 → f.park ≡ true → result ≡ true }
+    ensures a_waiter_gets_it {
+        state ≡ 3 → active ≡ 0 → f.hold ≡ false → 0 < f.waiters → l.yield_s ≤ f.idle_s → result ≡ true
+    }
+    ensures a_waiter_gets_it_after_the_pause {
+        state ≡ 3 → active ≡ 0 → f.hold ≡ false → 0 < f.waiters → 0 < fair → fair ≤ f.waited_s → pause ≤ f.idle_s → result ≡ true
+    }
+    ensures an_idle_card_goes_back {
+        state ≡ 3 → active ≡ 0 → f.hold ≡ false → 0 < l.release_s → l.release_s ≤ f.idle_s → result ≡ true
+    }
+{
+    if state != HELD || active > 0 {
+        return false;
+    }
+    if f.park {
+        return true;
+    }
+    if f.hold {
+        return false;
+    }
+    let after = if fair > 0 && fair <= f.waited_s && pause < l.yield_s { pause } else { l.yield_s };
+    (f.waiters > 0 && after <= f.idle_s) || (l.release_s > 0 && l.release_s <= f.idle_s)
+}
+
+/// `max_wait_due`: whether the oldest waiter has waited so long that no request starts before the card has gone back.
+pub(crate) fn max_wait_due(state: u8, f: Facts, l: Limits) -> bool
+    ensures only_then {
+        result ≡ true → (state ≡ 3) × (f.hold ≡ false) × (0 < f.waiters) × (0 < l.max_wait_s) × (l.max_wait_s ≤ f.waited_s)
+    }
+    ensures each {
+        state ≡ 3 → f.hold ≡ false → 0 < f.waiters → 0 < l.max_wait_s → l.max_wait_s ≤ f.waited_s → result ≡ true
+    }
+{
+    state == HELD && !f.hold && f.waiters > 0 && l.max_wait_s > 0 && f.waited_s >= l.max_wait_s
+}
+
+/// `idle_releases`: whether the card goes back now.
+pub(crate) fn idle_releases(state: u8, f: Facts, l: Limits) -> bool
+    ensures from_a_holder { result ≡ true → state ≡ 3 }
+    ensures never_under_a_request { result ≡ true → f.active ≡ 0 }
+    ensures never_on_hold { result ≡ true → f.hold ≡ true → f.park ≡ true }
+    ensures those_that_wait_come_first {
+        result ≡ true → 0 < f.queued → (0 < f.waiters) × (0 < l.max_wait_s) × (l.max_wait_s ≤ f.waited_s)
+    }
+    ensures nobody_waits_for_ever {
+        state ≡ 3 → f.hold ≡ false → 0 < f.waiters → 0 < l.max_wait_s → l.max_wait_s ≤ f.waited_s → f.active ≡ 0 →
+        result ≡ true
+    }
+{
+    if max_wait_due(state, f, l) {
+        return idle_gives_back(state, f.active, f, l, 0, 1);
+    }
+    let busy = if f.active > 0 { f.active } else { f.queued };
+    idle_gives_back(state, busy, f, l, l.pause_s, l.fair_s)
+}
+
+/// `router_can_switch`: whether another model may be loaded, with `active` requests on the old one and its process in
+/// `backend` (in the order of `BackendState`: parked 0, failed 5).
+pub(crate) fn may_switch(active: u64, backend: u8) -> bool
+    ensures nobody_on_it { result ≡ true → active ≡ 0 }
+    ensures card_released { result ≡ true → (backend ≡ 0) ⊎ (backend ≡ 5) }
+    ensures each { active ≡ 0 → ((backend ≡ 0) ⊎ (backend ≡ 5)) → result ≡ true }
+{
+    active == 0 && (backend == 0 || backend == 5)
+}
+
+/// `lane_can_admit`: whether a slot may start a request beside `busy` others.
+pub(crate) fn may_admit(busy: u64, most: u64, alone: bool, wants_alone: bool) -> bool
+    ensures a_slot_is_free { result ≡ true → busy < most }
+    ensures alone_is_alone { result ≡ true → (alone ≡ false) × (wants_alone ≡ true → busy ≡ 0) }
+    ensures each { alone ≡ false → busy < most → ((wants_alone ≡ false) ⊎ (busy ≡ 0)) → result ≡ true }
+{
+    !alone && busy < most && (!wants_alone || busy == 0)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_step(state: u8, event: u8) -> u8 {
+    step(state, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_holds_lock(state: u8) -> bool {
+    holds_lock(state)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_unlocks(state: u8, event: u8) -> bool {
+    unlocks(state, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_starts_open(state: u8, event: u8) -> bool {
+    starts_open(state, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_ticket_moves(state: u8, event: u8, leaves: bool) -> bool {
+    ticket_moves(state, event, leaves)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_may_open(state: u8, again: bool, parked: bool, stopping: bool, lost: bool, active: bool, in_release: bool) -> bool {
+    may_open(state, again, parked, stopping, lost, active, in_release)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_may_unlock(state: u8, free: bool, failed: bool) -> bool {
+    may_unlock(state, free, failed)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_abandons_open(loading: bool, wanted: u64, since: u64, grace: u64, parked: bool, stopping: bool, lost: bool) -> bool {
+    abandons_open(loading, wanted, since, grace, parked, stopping, lost)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_max_wait_due(state: u8, f: &Facts, l: &Limits) -> bool {
+    max_wait_due(state, *f, *l)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_idle_releases(state: u8, f: &Facts, l: &Limits) -> bool {
+    idle_releases(state, *f, *l)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_may_switch(active: u64, backend: u8) -> bool {
+    may_switch(active, backend)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_queue_may_admit(busy: u64, most: u64, alone: bool, wants_alone: bool) -> bool {
+    may_admit(busy, most, alone, wants_alone)
+}
