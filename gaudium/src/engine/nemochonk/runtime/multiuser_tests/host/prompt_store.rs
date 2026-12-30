@@ -1280,11 +1280,7 @@ fn a_failed_post_reply_save_does_not_publish_a_checkpoint_or_admit_the_next_requ
 
     let err = serve_lane_feed_with_prefix(&mut cluster, &mut NullDrafter, cfg, &mut feed, &mut prefix)
         .unwrap_err();
-    assert!(
-        err.contains("post-reply checkpoint export failed:")
-            && err.contains("injected prefix copy failure"),
-        "{err}"
-    );
+    assert_eq!(err, "post-reply checkpoint export failed: stage 2 failed to complete prefix copy");
     let reports = rx.try_iter().collect::<Vec<_>>();
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].generated_tokens, want);
