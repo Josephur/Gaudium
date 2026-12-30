@@ -26,7 +26,7 @@ pub fn gc_reuse_off(asked: bool, kept: u64) -> bool {
 
 /// Whether the bytes `[t, t + tn)` and `[h, h + hn)` share at least one byte.
 #[inline]
-pub fn gc_ranges_meet(t: u64, tn: u64, h: u64, hn: u64) -> bool {
+pub(crate) fn gc_ranges_meet(t: u64, tn: u64, h: u64, hn: u64) -> bool {
     ((((((tn) > (0_u64))) && (((hn) > (0_u64))))) && (((((t) < ((h).checked_add(hn).expect("a number past 64 bits")))) && (((h) < ((t).checked_add(tn).expect("a number past 64 bits")))))))
 }
 

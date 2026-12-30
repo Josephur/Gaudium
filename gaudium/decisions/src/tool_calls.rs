@@ -101,18 +101,7 @@ pub fn call_is_streaming(p: CallPhase) -> bool {
 }
 
 #[inline]
-pub fn call_phase_eq(a: CallPhase, b: CallPhase) -> bool {
-    match (a, b) {
-        (CallPhase::CpText, CallPhase::CpText) => true,
-        (CallPhase::CpBlock, CallPhase::CpBlock) => true,
-        (CallPhase::CpArgs, CallPhase::CpArgs) => true,
-        (CallPhase::CpStopped, CallPhase::CpStopped) => true,
-        (_, _) => false,
-    }
-}
-
-#[inline]
-pub fn call_limit_phase(reached: bool) -> CallPhase {
+pub(crate) fn call_limit_phase(reached: bool) -> CallPhase {
     match reached {
         true => CallPhase::CpStopped,
         false => CallPhase::CpText,
@@ -140,7 +129,7 @@ pub enum GenEnd {
 /// A stop string and the call limit end a generation by cancelling it, so they are read before the
 /// cancel flag; an end-of-sequence token that arrived anyway is a normal end.
 #[inline]
-pub fn gen_end(stop_string: bool, call_limit: bool, eos: bool, cancelled: bool) -> GenEnd {
+pub(crate) fn gen_end(stop_string: bool, call_limit: bool, eos: bool, cancelled: bool) -> GenEnd {
     match stop_string {
         true => GenEnd::GeStopString,
         false => match call_limit {
@@ -164,14 +153,6 @@ pub fn ge_is_cancelled(e: GenEnd) -> bool {
     }
 }
 
-#[inline]
-pub fn ge_is_stop_string(e: GenEnd) -> bool {
-    match e {
-        GenEnd::GeStopString => true,
-        _ => false,
-    }
-}
-
 /// The generation ended where the model ended it: an end-of-sequence token, or the call limit
 /// after a whole call. A generation cut by the length limit, a stop string or a cancel did not.
 /// (The server-side tool loop runs a round's calls only after such an end.)
@@ -190,7 +171,7 @@ pub fn ge_model_ended(e: GenEnd) -> bool {
 /// when a call the model finished reached it: a generation whose last call was repaired ends as the
 /// engine ended it (a cancel, the length limit, an end-of-sequence token).
 #[inline]
-pub fn gen_end_closed(stop_string: bool, stopped: bool, repaired: bool, eos: bool, cancelled: bool) -> GenEnd {
+pub(crate) fn gen_end_closed(stop_string: bool, stopped: bool, repaired: bool, eos: bool, cancelled: bool) -> GenEnd {
     gen_end(stop_string, ((stopped) && ((!(repaired)))), eos, cancelled)
 }
 
@@ -211,7 +192,7 @@ pub enum FinishReason {
 }
 
 #[inline]
-pub fn finish_pick(has_calls: bool, otherwise: FinishReason) -> FinishReason {
+pub(crate) fn finish_pick(has_calls: bool, otherwise: FinishReason) -> FinishReason {
     match has_calls {
         true => FinishReason::FrToolCalls,
         false => otherwise,
@@ -228,14 +209,6 @@ pub fn finish_reason(e: GenEnd, has_calls: bool) -> FinishReason {
     }
 }
 
-#[inline]
-pub fn fr_is_tool_calls(f: FinishReason) -> bool {
-    match f {
-        FinishReason::FrToolCalls => true,
-        _ => false,
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     SrEndTurn,
@@ -245,7 +218,7 @@ pub enum StopReason {
 }
 
 #[inline]
-pub fn stop_pick(has_calls: bool, otherwise: StopReason) -> StopReason {
+pub(crate) fn stop_pick(has_calls: bool, otherwise: StopReason) -> StopReason {
     match has_calls {
         true => StopReason::SrToolUse,
         false => otherwise,
@@ -259,22 +232,6 @@ pub fn stop_reason(e: GenEnd, has_calls: bool) -> StopReason {
         GenEnd::GeLength => StopReason::SrMaxTokens,
         GenEnd::GeStopString => stop_pick(has_calls, StopReason::SrStopSequence),
         _ => stop_pick(has_calls, StopReason::SrEndTurn),
-    }
-}
-
-#[inline]
-pub fn sr_is_tool_use(s: StopReason) -> bool {
-    match s {
-        StopReason::SrToolUse => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn sr_is_stop_sequence(s: StopReason) -> bool {
-    match s {
-        StopReason::SrStopSequence => true,
-        _ => false,
     }
 }
 
@@ -315,14 +272,6 @@ pub fn block_close_events(open: BlockKind) -> u64 {
 pub fn block_close(open: BlockKind) -> BlockKind {
     match open {
         _ => BlockKind::BkNone,
-    }
-}
-
-#[inline]
-pub fn block_is_tool(k: BlockKind) -> bool {
-    match k {
-        BlockKind::BkTool => true,
-        _ => false,
     }
 }
 
@@ -371,21 +320,5 @@ pub fn tool_force_place(forces: bool, reasoning_open: bool, can_place: bool) -> 
         false => ForcePlace::FpCannotWrite,
     },
     },
-    }
-}
-
-#[inline]
-pub fn force_is_placed(p: ForcePlace) -> bool {
-    match p {
-        ForcePlace::FpPlace => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn force_is_none(p: ForcePlace) -> bool {
-    match p {
-        ForcePlace::FpNone => true,
-        _ => false,
     }
 }

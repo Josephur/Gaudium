@@ -7,7 +7,7 @@
 /// Bytes this process can still take: what the host has available, and no more than its control
 /// group has left when the group has a limit.
 #[inline]
-pub fn hc_available(host_available: u64, has_limit: bool, limit: u64, in_use: u64) -> u64 {
+pub(crate) fn hc_available(host_available: u64, has_limit: bool, limit: u64, in_use: u64) -> u64 {
     match has_limit {
         true => (host_available).min((limit).saturating_sub(in_use)),
         false => host_available,
@@ -72,7 +72,7 @@ pub enum HcEntry {
 
 /// An entry with no rows is no entry.
 #[inline]
-pub fn hc_of_tiles(tiles: u64) -> HcEntry {
+pub(crate) fn hc_of_tiles(tiles: u64) -> HcEntry {
     match tiles {
         0_u64 => HcEntry::HcVacant,
         __rb_n0 @ 1_u64..=u64::MAX => { let p = __rb_n0 - 1_u64; HcEntry::HcHeld((1_u64).checked_add(p).expect("a number past 64 bits")) },
@@ -139,7 +139,7 @@ pub fn hc_begin_read(e: HcEntry) -> HcEntry {
 
 /// The restore finished.
 #[inline]
-pub fn hc_end_read(e: HcEntry) -> HcEntry {
+pub(crate) fn hc_end_read(e: HcEntry) -> HcEntry {
     match e {
         HcEntry::HcVacant => HcEntry::HcVacant,
         HcEntry::HcHeld(t) => HcEntry::HcHeld(t),
@@ -193,7 +193,7 @@ pub fn hc_busy(e: HcEntry) -> bool {
 /// May the rows of `tiles` whole tiles be copied out of the device as rows of the held prompt?
 /// Only rows a prefill wrote are: `held_rows` is the count of them.
 #[inline]
-pub fn hc_rows_saveable(tiles: u64, tile: u64, held_rows: u64) -> bool {
+pub(crate) fn hc_rows_saveable(tiles: u64, tile: u64, held_rows: u64) -> bool {
     (((tiles).checked_mul(tile).expect("a number past 64 bits")) <= (held_rows))
 }
 
@@ -248,7 +248,7 @@ pub enum HcRoom {
 }
 
 #[inline]
-pub fn hc_room_pick(can: bool, fits: bool) -> HcRoom {
+pub(crate) fn hc_room_pick(can: bool, fits: bool) -> HcRoom {
     match can {
         false => HcRoom::HcRefuse,
         true => match fits {
@@ -264,12 +264,12 @@ pub fn hc_room(need: u64, free: u64, evictable: u64) -> HcRoom {
 }
 
 #[inline]
-pub fn hc_clean_keep_upper(lo: u64, hi: u64, w0: u64, w1: u64) -> bool {
+pub(crate) fn hc_clean_keep_upper(lo: u64, hi: u64, w0: u64, w1: u64) -> bool {
     ((((hi).min(w0)).saturating_sub(lo)) < ((hi).saturating_sub((lo).max(w1))))
 }
 
 #[inline]
-pub fn hc_clean_lo_if(upper: bool, lo: u64, w1: u64) -> u64 {
+pub(crate) fn hc_clean_lo_if(upper: bool, lo: u64, w1: u64) -> u64 {
     match upper {
         true => (lo).max(w1),
         false => lo,
@@ -277,7 +277,7 @@ pub fn hc_clean_lo_if(upper: bool, lo: u64, w1: u64) -> u64 {
 }
 
 #[inline]
-pub fn hc_clean_hi_if(upper: bool, hi: u64, w0: u64) -> u64 {
+pub(crate) fn hc_clean_hi_if(upper: bool, hi: u64, w0: u64) -> u64 {
     match upper {
         true => hi,
         false => (hi).min(w0),
@@ -310,12 +310,12 @@ pub fn hc_written_hi(written_end: u64, tile: u64) -> u64 {
 /// them). The interval [lo, hi) the entry had is joined with them when the two touch or overlap;
 /// otherwise only the new tiles count (one interval is kept, and a gap is never bridged).
 #[inline]
-pub fn hc_clean_touch(lo: u64, hi: u64, a: u64, b: u64) -> bool {
+pub(crate) fn hc_clean_touch(lo: u64, hi: u64, a: u64, b: u64) -> bool {
     ((((a) <= (hi))) && (((lo) <= (b))))
 }
 
 #[inline]
-pub fn hc_clean_join_lo_if(touch: bool, lo: u64, a: u64) -> u64 {
+pub(crate) fn hc_clean_join_lo_if(touch: bool, lo: u64, a: u64) -> u64 {
     match touch {
         true => (lo).min(a),
         false => a,
@@ -323,7 +323,7 @@ pub fn hc_clean_join_lo_if(touch: bool, lo: u64, a: u64) -> u64 {
 }
 
 #[inline]
-pub fn hc_clean_join_hi_if(touch: bool, hi: u64, b: u64) -> u64 {
+pub(crate) fn hc_clean_join_hi_if(touch: bool, hi: u64, b: u64) -> u64 {
     match touch {
         true => (hi).max(b),
         false => b,
@@ -345,20 +345,6 @@ pub fn hc_clean_join_hi(lo: u64, hi: u64, a: u64, b: u64) -> u64 {
 #[inline]
 pub fn hc_tile_clean(linked: bool, t: u64, lo: u64, hi: u64) -> bool {
     ((linked) && (((((lo) <= (t))) && (((t) < (hi))))))
-}
-
-/// The save after a response runs while no request waits for the card.
-#[inline]
-pub fn hc_idle_may_run(waiting: u64) -> bool {
-    ((waiting) == (0_u64))
-}
-
-/// Does a save copy the drafter's rings again? An entry's image stays good for every position
-/// the entry had when the image was taken, so only an entry without one, or one that this save
-/// gave new rows or positions, needs it.
-#[inline]
-pub fn hc_ring_stale(has_image: bool, grew: bool) -> bool {
-    (((!(has_image))) || (grew))
 }
 
 /// May a ring image taken when its entry held `image_tiles` tiles serve a resume after
@@ -535,7 +521,7 @@ pub fn hc_state_may_leave(state_tiles: u64, last_tiles: u64) -> bool {
 
 /// May the server's idle work take the engine? Only a ready engine that no request is using.
 #[inline]
-pub fn hc_idle_may_take(active: u64, ready: bool) -> bool {
+pub(crate) fn hc_idle_may_take(active: u64, ready: bool) -> bool {
     ((ready) && (((active) == (0_u64))))
 }
 
@@ -549,7 +535,7 @@ pub enum HcLayout {
 }
 
 #[inline]
-pub fn hc_layout_pick(some: bool, tiled: bool, sized: bool) -> HcLayout {
+pub(crate) fn hc_layout_pick(some: bool, tiled: bool, sized: bool) -> HcLayout {
     match some {
         false => HcLayout::HcLayoutEmpty,
         true => match tiled {
@@ -572,16 +558,6 @@ pub fn hc_layout(caches: u64, chunks: u64, chunk_rows: u64, heads: u64, row_byte
     hc_layout_pick(((((caches) > (0_u64))) && (((((tile) > (0_u64))) && (((((chunks) > (0_u64))) && (((((heads) > (0_u64))) && (((row_bytes) > (0_u64)))))))))), (((({ let __a = chunk_rows; let __b = tile; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((({ let __a = tile; let __b = block; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64)))), ((cache_bytes) == ((((chunks).checked_mul(heads).expect("a number past 64 bits")).checked_mul(chunk_rows).expect("a number past 64 bits")).checked_mul(row_bytes).expect("a number past 64 bits"))))
 }
 
-#[inline]
-pub fn hc_layout_ok(l: HcLayout) -> bool {
-    match l {
-        HcLayout::HcLayoutOk => true,
-        HcLayout::HcLayoutEmpty => false,
-        HcLayout::HcLayoutTile => false,
-        HcLayout::HcLayoutSize => false,
-    }
-}
-
 /// Tiles a save to `upto` whole tiles adds to an entry that holds `have` of them.
 #[inline]
 pub fn hc_new_tiles(upto: u64, have: u64) -> u64 {
@@ -589,7 +565,7 @@ pub fn hc_new_tiles(upto: u64, have: u64) -> u64 {
 }
 
 #[inline]
-pub fn hc_ring_part(ring_copy: bool, ring_charge: u64) -> u64 {
+pub(crate) fn hc_ring_part(ring_copy: bool, ring_charge: u64) -> u64 {
     match ring_copy {
         true => ring_charge,
         false => 0_u64,
@@ -665,7 +641,7 @@ pub fn hc_saved_whole(complete: bool, ring_bytes: u64, has_image: bool, image_ti
 /// the start leave first (`hc_state_leaves_first`), so one stays while fewer than `cap` lie above
 /// it.
 #[inline]
-pub fn hc_state_stays(above: u64, cap: u64) -> bool {
+pub(crate) fn hc_state_stays(above: u64, cap: u64) -> bool {
     ((above) < (cap))
 }
 
@@ -685,13 +661,13 @@ pub fn hc_piece_len(tile: u64, row_bytes: u64) -> u64 {
 
 /// Bytes of one head's rows in one chunk.
 #[inline]
-pub fn hc_head_bytes(tiles_per_chunk: u64, tile: u64, row_bytes: u64) -> u64 {
+pub(crate) fn hc_head_bytes(tiles_per_chunk: u64, tile: u64, row_bytes: u64) -> u64 {
     (tiles_per_chunk).checked_mul(hc_piece_len(tile, row_bytes)).expect("a number past 64 bits")
 }
 
 /// Bytes of one chunk.
 #[inline]
-pub fn hc_chunk_bytes(heads: u64, tiles_per_chunk: u64, tile: u64, row_bytes: u64) -> u64 {
+pub(crate) fn hc_chunk_bytes(heads: u64, tiles_per_chunk: u64, tile: u64, row_bytes: u64) -> u64 {
     (heads).checked_mul(hc_head_bytes(tiles_per_chunk, tile, row_bytes)).expect("a number past 64 bits")
 }
 
@@ -731,7 +707,7 @@ pub fn hc_tile_slot(t: u64, tiles_per_chunk: u64) -> u64 {
 }
 
 #[inline]
-pub fn hc_tile_at(chunk: u64, slot: u64, tiles_per_chunk: u64) -> u64 {
+pub(crate) fn hc_tile_at(chunk: u64, slot: u64, tiles_per_chunk: u64) -> u64 {
     (slot).checked_add((chunk).checked_mul(tiles_per_chunk).expect("a number past 64 bits")).expect("a number past 64 bits")
 }
 
@@ -805,7 +781,7 @@ pub fn xf_buf_full(fill: u64, cap: u64) -> bool {
 }
 
 #[inline]
-pub fn xf_next_if(inside: bool, next: u64) -> u64 {
+pub(crate) fn xf_next_if(inside: bool, next: u64) -> u64 {
     match inside {
         true => next,
         false => 0_u64,

@@ -185,13 +185,13 @@ pub fn orient_mirror(i: u64, n: u64) -> u64 {
 
 /// First slot of the run.
 #[inline]
-pub fn vis_run_from(start: u64, lo: u64, shift: u64) -> u64 {
+pub(crate) fn vis_run_from(start: u64, lo: u64, shift: u64) -> u64 {
     (start).max((shift).checked_add(lo).expect("a number past 64 bits"))
 }
 
 /// End of the run (one past its last slot).
 #[inline]
-pub fn vis_run_to(start: u64, len: u64, hi: u64, shift: u64) -> u64 {
+pub(crate) fn vis_run_to(start: u64, len: u64, hi: u64, shift: u64) -> u64 {
     ((start).checked_add(len).expect("a number past 64 bits")).min((shift).checked_add(hi).expect("a number past 64 bits"))
 }
 
@@ -203,7 +203,7 @@ pub fn vis_run_rows(start: u64, len: u64, lo: u64, hi: u64, shift: u64) -> u64 {
 
 /// The run's first slot; an empty run sits at its end, so it never points past the tile.
 #[inline]
-pub fn vis_run_first(start: u64, len: u64, lo: u64, hi: u64, shift: u64) -> u64 {
+pub(crate) fn vis_run_first(start: u64, len: u64, lo: u64, hi: u64, shift: u64) -> u64 {
     (vis_run_from(start, lo, shift)).min(vis_run_to(start, len, hi, shift))
 }
 

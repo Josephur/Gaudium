@@ -78,8 +78,6 @@ load, every recipe reads the one matrix, so its speculative methods are checked 
 - the `K = 0` readout, the verify rows of every speculative step, the lanes' steps and a
   drafter's full-vocabulary readout (DFlash2 and the MTP head without a draft vocabulary) are
   built by one function;
-- a load whose recipes do not agree on the matrix is refused before its memory is planned (the
-  verified `lm_head_set_ok`);
 - drafter tables and draft vocabularies are built on the host from the checkpoint's BF16 matrix,
   as before. A draft is a guess, so they cannot change tokens.
 

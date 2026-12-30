@@ -53,7 +53,7 @@ pub fn mb_next(s: MbState, e: MbEvent) -> MbState {
 
 /// Reasoning text is reasoning when the request splits it out, else visible content.
 #[inline]
-pub fn mb_think_act(split: bool) -> MbAct {
+pub(crate) fn mb_think_act(split: bool) -> MbAct {
     match split {
         true => MbAct::MaReasoning,
         false => MbAct::MaContent,
@@ -72,67 +72,6 @@ pub fn mb_act(s: MbState, e: MbEvent, split: bool) -> MbAct {
         (MbState::MsOutside, MbEvent::MeWords) => MbAct::MaContent,
         (MbState::MsHeader, MbEvent::MeWords) => MbAct::MaName,
         (_, _) => MbAct::MaNone,
-    }
-}
-
-#[inline]
-pub fn mb_is_call(s: MbState) -> bool {
-    match s {
-        MbState::MsCall => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_words(e: MbEvent) -> bool {
-    match e {
-        MbEvent::MeWords => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_open_call(e: MbEvent) -> bool {
-    match e {
-        MbEvent::MeOpenCall => true,
-        _ => false,
-    }
-}
-
-/// The action reads (or drops) the open call.
-#[inline]
-pub fn mb_closes_call(a: MbAct) -> bool {
-    match a {
-        MbAct::MaReadCall => true,
-        MbAct::MaCutCall => true,
-        _ => false,
-    }
-}
-
-/// The action shows text to the client (as content, reasoning or a block name).
-#[inline]
-pub fn mb_shows(a: MbAct) -> bool {
-    match a {
-        MbAct::MaReasoning => true,
-        MbAct::MaContent => true,
-        MbAct::MaName => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_reasoning(a: MbAct) -> bool {
-    match a {
-        MbAct::MaReasoning => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_none(a: MbAct) -> bool {
-    match a {
-        MbAct::MaNone => true,
-        _ => false,
     }
 }
 
@@ -155,7 +94,7 @@ pub enum MbFresh {
 }
 
 #[inline]
-pub fn mb_fresh_of(e: MbEvent, next: MbState) -> MbFresh {
+pub(crate) fn mb_fresh_of(e: MbEvent, next: MbState) -> MbFresh {
     match (e, next) {
         (MbEvent::MeHeader, MbState::MsHeader) => MbFresh::MfName,
         (MbEvent::MeOpenCall, MbState::MsCall) => MbFresh::MfCall,
@@ -167,54 +106,6 @@ pub fn mb_fresh_of(e: MbEvent, next: MbState) -> MbFresh {
 #[inline]
 pub fn mb_fresh(s: MbState, e: MbEvent) -> MbFresh {
     mb_fresh_of(e, mb_next(s, e))
-}
-
-#[inline]
-pub fn mb_fresh_is_call(f: MbFresh) -> bool {
-    match f {
-        MbFresh::MfCall => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_fresh_is_name(f: MbFresh) -> bool {
-    match f {
-        MbFresh::MfName => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_header(s: MbState) -> bool {
-    match s {
-        MbState::MsHeader => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_header_ev(e: MbEvent) -> bool {
-    match e {
-        MbEvent::MeHeader => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_done(s: MbState) -> bool {
-    match s {
-        MbState::MsDone => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn mb_is_content(a: MbAct) -> bool {
-    match a {
-        MbAct::MaContent => true,
-        _ => false,
-    }
 }
 
 /// The tool-call content type opens a call only when the request offers tools; without tools the

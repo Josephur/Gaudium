@@ -49,7 +49,7 @@ pub enum ArLayerKind {
 }
 
 #[inline]
-pub fn ar_layer_kind_pick(is_packed: bool, is_bf16: bool) -> ArLayerKind {
+pub(crate) fn ar_layer_kind_pick(is_packed: bool, is_bf16: bool) -> ArLayerKind {
     match (is_packed, is_bf16) {
         (true, _) => ArLayerKind::ArLayerPacked,
         (false, true) => ArLayerKind::ArLayerBf16,
@@ -65,24 +65,6 @@ pub fn ar_layer_kind(b12: u64, b3: u64) -> ArLayerKind {
         let is_bf16 = ((((8_u64) <= (b12))) && (((8_u64) <= (b3))));
         ar_layer_kind_pick(is_packed, is_bf16)
     }
-    }
-}
-
-#[inline]
-pub fn ar_layer_kind_is_packed(k: ArLayerKind) -> bool {
-    match k {
-        ArLayerKind::ArLayerPacked => true,
-        ArLayerKind::ArLayerBf16 => false,
-        ArLayerKind::ArLayerInvalid => false,
-    }
-}
-
-#[inline]
-pub fn ar_layer_kind_is_bf16(k: ArLayerKind) -> bool {
-    match k {
-        ArLayerKind::ArLayerBf16 => true,
-        ArLayerKind::ArLayerPacked => false,
-        ArLayerKind::ArLayerInvalid => false,
     }
 }
 
@@ -193,17 +175,6 @@ pub fn ar_plan_fits(packed_bytes: u64, stage_bytes: u64, hot_bytes: u64, budget:
     Some(((ar_plan_total(packed_bytes, stage_bytes, hot_bytes)?) <= (budget)))
 }
 
-/// Hot BF16 expert slots per AutoRound layer that fit inside `budget` beyond `base_bytes`
-/// (packed weights + staging + non-AR layers), given `ar_layers` AutoRound layers, `ne` experts
-/// per layer of `eb` BF16 bytes each, at least `need` slots for one pass, and at most `cap` slots.
-#[inline]
-pub fn ar_hot_pick(ok: bool, s: u64) -> u64 {
-    match ok {
-        true => s,
-        false => 0_u64,
-    }
-}
-
 #[inline]
 fn ar_hot_pick_or_none(ok: bool, s: u64) -> Option<u64> {
     Some(match ok {
@@ -213,12 +184,12 @@ fn ar_hot_pick_or_none(ok: bool, s: u64) -> Option<u64> {
 }
 
 #[inline]
-pub fn ar_hot_room(ar_layers: u64, ne: u64, eb: u64, base_bytes: u64, budget: u64, cap: u64) -> Option<u64> {
+pub(crate) fn ar_hot_room(ar_layers: u64, ne: u64, eb: u64, base_bytes: u64, budget: u64, cap: u64) -> Option<u64> {
     Some(({ let __a = (budget).saturating_sub(base_bytes); let __b = (ar_layers).checked_mul(eb)?; if __b == 0_u64 { 0_u64 } else { __a / __b } }).min((ne).min(cap)))
 }
 
 #[inline]
-pub fn ar_hot_ok(ar_layers: u64, ne: u64, eb: u64, base_bytes: u64, budget: u64, need: u64, cap: u64, s: u64) -> Option<bool> {
+pub(crate) fn ar_hot_ok(ar_layers: u64, ne: u64, eb: u64, base_bytes: u64, budget: u64, need: u64, cap: u64, s: u64) -> Option<bool> {
     Some(((((((ar_layers) > (0_u64))) && (((eb) > (0_u64))))) && (((((((ne) <= (cap))) && (((need) <= (s))))) && (((((s) > (0_u64))) && ((((base_bytes).checked_add(((ar_layers).checked_mul(s)?).checked_mul(eb)?)?) <= (budget)))))))))
 }
 
