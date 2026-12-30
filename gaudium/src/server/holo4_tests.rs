@@ -122,7 +122,6 @@ fn check_export(dir: &Path, moe: bool) {
     for lanes in [1, 4] {
         assert!(engine::applies_penalties(spec.family, lanes));
         assert!(engine::has_logprob_readout(spec.family, lanes));
-        assert!(engine::spec_off_per_request(spec.family, lanes, false));
     }
     assert!(!formats::has_mtp_head(dir, spec.family));
     let mut cfg = Qwen3Config::new(dir.into(), PathBuf::new());

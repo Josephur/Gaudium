@@ -175,7 +175,7 @@ pub struct ServerConfig {
 /// Largest accepted `--switch-hold` duration in seconds (24 hours; avoids `Instant` overflow).
 pub const MAX_SWITCH_HOLD_SECS: u64 = 86_400;
 
-/// Token ids an own-MTP drafter reads out per draft (the old engine's measured default: the same
+/// Token ids an own-MTP drafter reads out per draft (a measured default: the same
 /// acceptance as the full vocabulary at about 1 ms less per launch).
 pub(super) const OWN_MTP_DRAFT_VOCAB: u64 = 98_304;
 

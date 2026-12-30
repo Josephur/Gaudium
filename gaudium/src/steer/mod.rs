@@ -683,30 +683,22 @@ pub struct ApplyStatus {
     pub why: &'static str,
 }
 
-/// The answer of every engine family and backend (`direct`: false for an engine that is not a
-/// Direct one, the mock of the tests). An exhaustive match over [`ModelFamily`] so a new family cannot
-/// compile without declaring both backends. Where the projection is not wired, `--steer`
-/// changes no token of the model; `/props`, the Web UI and per-request
-/// `gaudium_steer` say so truthfully.
-// TODO(rusty-bends-overhaul): `wired` is true iff the selected `(family, direct)` backend
-// actually applies the projection kernel to residuals in its decode and prefill steps.
-pub fn apply_status_for(family: ModelFamily, direct: bool) -> ApplyStatus {
+/// The answer of every engine family. An exhaustive match over [`ModelFamily`], so that a new family
+/// cannot compile without one. Where the projection is not wired, `--steer` changes no token of the
+/// model; `/props`, the Web UI and per-request `gaudium_steer` say so truthfully.
+// TODO(rusty-bends-overhaul): `wired` is true iff the family's engine applies the projection kernel
+// to residuals in its decode and prefill steps.
+pub fn apply_status_for(family: ModelFamily) -> ApplyStatus {
     const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: the tokens are not changed (#369)";
-    const DIRECT_ONLY: &str = "the projection kernel is wired on the Direct engines only; this engine does not change its tokens (#369)";
-    match (family, direct) {
-        // Gemma 4 runs on Direct only (`engine/gemma4/direct/`), which applies the projection.
-        (ModelFamily::Gemma4, _) => ApplyStatus { wired: true, why: "" },
-        // Qwen3 / Qwen3.5 / Qwen3.6, Qwen4-MoE, Muse Glimmer, and Inkling 2 apply the projection on Direct only.
-        (ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe, true) => ApplyStatus { wired: true, why: "" },
-        (ModelFamily::Qwen3 | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
-        (ModelFamily::Qwen4Moe, true) => ApplyStatus { wired: true, why: "" },
-        (ModelFamily::Qwen4Moe, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
-        (ModelFamily::MuseGlimmer, true) => ApplyStatus { wired: true, why: "" },
-        (ModelFamily::MuseGlimmer, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
-        (ModelFamily::Inkling2, true) => ApplyStatus { wired: true, why: "" },
-        (ModelFamily::Inkling2, false) => ApplyStatus { wired: false, why: DIRECT_ONLY },
-        // Not wired on either backend yet.
-        (ModelFamily::Gemma4Assistant | ModelFamily::Qwen3Moe | ModelFamily::NemoChonk, _) => ApplyStatus { wired: false, why: KERNEL },
+    match family {
+        ModelFamily::Gemma4
+        | ModelFamily::Qwen3
+        | ModelFamily::Qwen35Dense
+        | ModelFamily::Qwen35Moe
+        | ModelFamily::Qwen4Moe
+        | ModelFamily::MuseGlimmer
+        | ModelFamily::Inkling2 => ApplyStatus { wired: true, why: "" },
+        ModelFamily::Gemma4Assistant | ModelFamily::Qwen3Moe | ModelFamily::NemoChonk => ApplyStatus { wired: false, why: KERNEL },
     }
 }
 
@@ -995,31 +987,22 @@ pub(crate) mod tests {
     fn every_family_says_whether_its_step_applies_the_projection() {
         use ModelFamily::*;
         let cases = [
-            (Gemma4, true, true),
-            (Gemma4, false, true),
-            (Gemma4Assistant, true, false),
-            (Gemma4Assistant, false, false),
-            (Qwen3, true, true),
-            (Qwen3, false, false),
-            (Qwen35Dense, true, true),
-            (Qwen35Dense, false, false),
-            (Qwen35Moe, true, true),
-            (Qwen35Moe, false, false),
-            (Qwen3Moe, true, false),
-            (Qwen3Moe, false, false),
-            (Qwen4Moe, true, true),
-            (Qwen4Moe, false, false),
-            (Inkling2, true, true),
-            (Inkling2, false, false),
-            (MuseGlimmer, true, true),
-            (MuseGlimmer, false, false),
+            (Gemma4, true),
+            (Gemma4Assistant, false),
+            (Qwen3, true),
+            (Qwen35Dense, true),
+            (Qwen35Moe, true),
+            (Qwen3Moe, false),
+            (Qwen4Moe, true),
+            (Inkling2, true),
+            (MuseGlimmer, true),
         ];
-        for (f, direct, want_wired) in cases {
-            let s = apply_status_for(f, direct);
-            assert_eq!(s.wired, want_wired, "{f:?} direct={direct}");
-            assert!(s.wired || !s.why.is_empty(), "{f:?} direct={direct}");
+        for (f, want_wired) in cases {
+            let s = apply_status_for(f);
+            assert_eq!(s.wired, want_wired, "{f:?}");
+            assert!(s.wired || !s.why.is_empty(), "{f:?}");
             if s.wired {
-                assert!(s.why.is_empty(), "{f:?} direct={direct}");
+                assert!(s.why.is_empty(), "{f:?}");
             }
         }
     }

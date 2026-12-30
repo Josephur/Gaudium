@@ -236,43 +236,6 @@ impl Drop for Slots<'_> {
     }
 }
 
-/// [`MediaRuntime::decode_mp4_video`] on a decoder that gives its frames in the order of showing.
-fn decode_in_order<T: Clone>(
-    mut dec: Box<dyn MediaDecoder>,
-    track: &Mp4VideoTrack,
-    file: &[u8],
-    kept: &[usize],
-    take: &(dyn Fn(RgbImage) -> Result<T, String> + Sync),
-    stop: &dyn Fn() -> Option<String>,
-) -> Result<Vec<T>, String> {
-    let last = kept.iter().copied().max().unwrap_or(0);
-    let (mut shown, mut taken) = (0, std::collections::BTreeMap::new());
-    let mut drain = |dec: &mut dyn MediaDecoder| -> Result<usize, String> {
-        while let Some(f) = dec.pull_frame().map_err(|e| e.to_string())? {
-            let (w, h) = (f.surface.width, f.surface.height);
-            track.check_picture(w, h)?;
-            if kept.contains(&shown) {
-                taken.insert(shown, take(RgbImage::from_raw(w as usize, h as usize, f.into_rgb8()?)?)?);
-            }
-            shown += 1;
-        }
-        Ok(shown)
-    };
-    for i in 0..track.samples.len() {
-        if let Some(why) = stop() {
-            return Err(why);
-        }
-        let packet = track.extract_annex_b_sample(i, file, true).map_err(|e| e.to_string())?;
-        dec.push_packet(&packet).map_err(|e| e.to_string())?;
-        if drain(dec.as_mut())? > last {
-            break;
-        }
-    }
-    dec.flush().map_err(|e| e.to_string())?;
-    let shown = drain(dec.as_mut())?;
-    kept.iter().map(|k| taken.get(k).cloned().ok_or_else(|| format!("VDEC produced {shown} frames, missing frame {k}"))).collect()
-}
-
 /// Initialized media subsystem holding non-exclusive hardware probe state, optional
 /// dynamically loaded `libhvldec.so`, and the verified [`SplitMediaPool`].
 #[derive(Debug)]
@@ -281,9 +244,6 @@ pub struct MediaRuntime {
     pub probe: Option<HwMediaProbe>,
     pub hw_api: Option<Arc<HvldecApi>>,
     pub pool: SplitMediaPool,
-    /// Optional already-acquired Synapse `synDeviceId` shared with `libhvldec.so` so VDEC never
-    /// tears down the active serving context.
-    pub shared_syn_device_id: Option<u32>,
     /// Whether the native driver can use the decoder cores of a Direct worker's card.
     pub native: bool,
     /// The cores of the resident Direct worker's card, for the length of one request's decode.
@@ -300,7 +260,7 @@ impl MediaRuntime {
     pub fn for_tests(slots: u64) -> Self {
         let config = VdecConfig::default();
         let pool = SplitMediaPool::new(&config, 0, slots).unwrap();
-        Self { config, probe: None, hw_api: None, pool, shared_syn_device_id: None, native: false, lent: None, decoder_stands_in: false }
+        Self { config, probe: None, hw_api: None, pool, native: false, lent: None, decoder_stands_in: false }
     }
 
     /// Initializes hardware probe (non-exclusive control node only), dynamic `libhvldec.so`
@@ -327,17 +287,11 @@ impl MediaRuntime {
             probe,
             hw_api,
             pool,
-            shared_syn_device_id: None,
             native,
             lent: None,
             #[cfg(any(test, feature = "test-support"))]
             decoder_stands_in: false,
         })
-    }
-
-    /// Associates an already-acquired Synapse device id so hardware VDEC sessions reuse it.
-    pub fn set_shared_device_id(&mut self, device_id: Option<u32>) {
-        self.shared_syn_device_id = device_id;
     }
 
     /// Borrows the decoder cores of the card that the resident Direct worker has open.
@@ -349,7 +303,6 @@ impl MediaRuntime {
     /// Ends every use of the resident model's card.
     pub fn unbind(&mut self) {
         self.lent = None;
-        self.shared_syn_device_id = None;
     }
 
     /// Whether the borrowed card can decode no more: a core did not stop, or its owner closes it.
@@ -358,24 +311,23 @@ impl MediaRuntime {
     }
 
     pub fn is_bound(&self) -> bool {
-        self.lent.is_some() || self.shared_syn_device_id.is_some()
+        self.lent.is_some()
     }
 
-    /// Whether a model on this backend can have media decoded by the card, once it is resident:
-    /// a Direct worker's card by the native driver, a Synapse device by the vendor's library.
-    pub fn card_decodes_for(&self, direct: bool) -> bool {
+    /// Whether a model can have media decoded by its card, once it is resident.
+    pub fn card_decodes(&self) -> bool {
         #[cfg(any(test, feature = "test-support"))]
         if self.decoder_stands_in {
             return true;
         }
-        if direct { self.native } else { self.hw_api.is_some() }
+        self.native
     }
 
     /// Builds [`HvldecSessionOptions`] reflecting the active `--vdec-split` HBM budget.
     pub fn session_options(&self) -> HvldecSessionOptions {
         HvldecSessionOptions {
             use_host_ram: self.pool.hbm_bytes() == 0,
-            shared_syn_device_id: self.shared_syn_device_id,
+            shared_syn_device_id: None,
             jpeg_output_rgb: true,
         }
     }
@@ -504,9 +456,9 @@ impl MediaRuntime {
             }
     }
 
-    /// Whether a request for a model on this backend has to have the card for this file's video.
-    pub fn card_needed(&self, file: &[u8], direct: bool) -> bool {
-        self.card_decodes_for(direct) && demux_video(file).is_ok_and(|t| self.for_card(&t, file))
+    /// Whether a request has to have the card for this file's video.
+    pub fn card_needed(&self, file: &[u8]) -> bool {
+        self.card_decodes() && demux_video(file).is_ok_and(|t| self.for_card(&t, file))
     }
 
     /// Decodes the frames `kept` (places in the order of showing) of a video file, and
@@ -523,35 +475,29 @@ impl MediaRuntime {
         let track = demux_video(bytes).map_err(|e| e.to_string())?;
         let turned = |p| take(apply_orientation(p, track.orientation));
         let mut rt = this.lock().unwrap();
-        if !rt.is_bound() || !rt.for_card(&track, bytes) {
+        let Some(lent) = rt.lent.clone().filter(|_| rt.for_card(&track, bytes)) else {
             let hevc = rt.config.cpu_hevc;
             drop(rt);
             return Self::decode_on_processor(hevc, bytes, kept, take, gone);
-        }
+        };
         say_who(&track, "the card");
         rt.check_mp4_route(&track)?;
         let slots = (kept.len() as u64).clamp(1, rt.pool.capacity_slots().max(1));
         if !rt.pool.can_acquire_slots(slots) {
             return Err(format!("VDEC DPB slot pool exhausted: need {slots}, {} free", rt.pool.free_slots()));
         }
-        let lent = rt.lent.clone();
-        let library = if lent.is_none() { Some(rt.open_decoder(track.codec).map_err(|e| e.to_string())?) } else { None };
         rt.pool.acquire_slots(slots).map_err(|e| e.to_string())?;
         drop(rt);
         let _slots = Slots(this, slots);
         let started = Instant::now();
         let stop = || {
-            if lent.as_ref().is_some_and(|b| b.ending()) {
+            if lent.ending() {
                 Some("the card is being closed".to_string())
             } else {
                 given_up(started, gone)
             }
         };
-        match (&lent, library) {
-            (Some(b), _) => native::decode_track(b.device(), &track, bytes, kept, &turned, &stop),
-            (None, Some(dec)) => decode_in_order(dec, &track, bytes, kept, &turned, &stop),
-            (None, None) => Err("no decoder".into()),
-        }
+        native::decode_track(lent.device(), &track, bytes, kept, &turned, &stop)
     }
 
     /// [`Self::decode_mp4_video`] without a card. `hevc` is [`VdecConfig::cpu_hevc`].
@@ -720,13 +666,12 @@ mod tests {
     }
 
     #[test]
-    fn cpu_still_uses_one_slot_and_preserves_another_requests_binding() {
+    fn cpu_still_uses_one_slot() {
         let cfg = VdecConfig {
             mode: gaudium_base::verified::VdecMode::VdecModeCpu,
             ..Default::default()
         };
         let mut rt = MediaRuntime::init(&cfg, Some(0), 2).unwrap();
-        rt.set_shared_device_id(Some(23));
         rt.pool.acquire_slots(1).unwrap();
         let limits = DecodeLimits { max_pixels: 1024 };
         assert!(rt.decode_cpu_still(b"no pixels", &limits).is_err());
@@ -734,7 +679,6 @@ mod tests {
         let pixel = rt.decode_cpu_still(b"P6\n1 1\n255\nRGB", &limits).unwrap();
         assert_eq!(pixel.into_rgb8().unwrap(), b"RGB");
         assert_eq!(rt.pool.free_slots(), 1);
-        assert_eq!(rt.shared_syn_device_id, Some(23));
         rt.pool.release_slots(1).unwrap();
     }
 

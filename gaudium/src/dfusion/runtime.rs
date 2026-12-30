@@ -41,26 +41,9 @@ const DRIFT_SAMPLES: u64 = 512;
 const CHECKPOINT_EVERY: Duration = Duration::from_secs(30);
 const SHUTDOWN_TRAIN_BUDGET: Duration = Duration::from_millis(250);
 
-/// Shared by the live runtime and the device-free recipe builder.
-pub fn check_seed(cfg: &EngineConfig) -> Result<(), String> {
-    let spec = cfg.spec.as_ref().ok_or("DFusion needs a seed verifier")?;
-    if !matches!(spec.method, SpecMethod::DFusion) || cfg.lanes != 1 || cfg.embed_mode {
-        return Err("DFusion requires a single text lane for the seed verifier".into());
-    }
-    let m = crate::engine::model_spec(&cfg.model_dir)?;
-    if !matches!(m.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense) || !cfg.model_dir.is_dir()
-    {
-        return Err("DFusion seed training requires a dense Qwen3-family Wave checkpoint".into());
-    }
-    if spec.draft_k.len() != 1 || !matches!(spec.draft_k[0], 1 | 3 | 7 | 15) {
-        return Err("DFusion seed training needs one draft width (1, 3, 7 or 15)".into());
-    }
-    Ok(())
-}
-
 /// The caller must run DFusion through exactly the backend selected at load.
 /// A different family or width requires a separate verifier integration.
-pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backend, String> {
+pub fn admit(o: &mut Options, cfg: &EngineConfig) -> Result<Backend, String> {
     if cfg.lanes == 0
         || cfg.embed_mode
         || cfg.weight_patch.is_some()
@@ -70,7 +53,7 @@ pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backen
         return Err("DFusion requires stable, unpatched generation weights".into());
     }
     if cfg.lanes > 1 {
-        if direct && cfg.spec.is_none() {
+        if cfg.spec.is_none() {
             return super::direct::admit_lanes(o, cfg);
         }
         return Err("Parallel DFusion requires a Direct K=0 batch owner".into());
@@ -80,7 +63,7 @@ pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backen
         .as_ref()
         .ok_or("DFusion needs a seed verifier or a supported drafter checkpoint")?;
     match &spec.method {
-        SpecMethod::DSpine { .. } if direct => {
+        SpecMethod::DSpine { .. } => {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             {
                 use crate::engine::qwen3::direct::Drafter;
@@ -94,32 +77,9 @@ pub fn admit(o: &mut Options, cfg: &EngineConfig, direct: bool) -> Result<Backen
             #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
             Err("DFusion Direct DSpine requires Linux x86-64".into())
         }
-        SpecMethod::DFlash2 { .. } | SpecMethod::DFusion if direct => super::direct::admit(o, cfg),
-        SpecMethod::DFlash2 { draft_model } if !direct => {
-            let model = crate::engine::model_spec(&cfg.model_dir)?;
-            if cfg.lanes != 1 || !matches!(model.family, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense)
-                || !cfg.model_dir.is_dir() || !draft_model.is_dir()
-                || crate::gguf::dflash2::is_dflash_gguf(draft_model) {
-                return Err("DFusion DFlash2 requires one dense Qwen3-family Wave lane with Safetensors checkpoints".into());
-            }
-            // TODO(rusty-bends-overhaul): the DFlash2 hook owns precisely
-            // one anchor and seven proposals, without trailing lookup rows.
-            if spec.draft_k != [7] || cfg.step.draft_lookup.unwrap_or(0) != 0 {
-                return Err("DFusion DFlash2 requires K=7 without lookup rows".into());
-            }
-            let text = std::fs::read_to_string(draft_model.join("config.json"))
-                .map_err(|e| format!("DFusion draft configuration: {e}"))?;
-            crate::engine::qwen3::spec::dflash2::DFlash2Cfg::from_json(&text)?.check_target(&model)?;
-            o.set_width(&spec.draft_k)?;
-            Ok(Backend::DFlash2)
-        }
-        SpecMethod::DFusion if !direct => {
-            check_seed(cfg)?;
-            o.set_width(&spec.draft_k)?;
-            Ok(Backend::Seed)
-        }
+        SpecMethod::DFlash2 { .. } | SpecMethod::DFusion => super::direct::admit(o, cfg),
         _ => Err(
-            "DFusion needs a Direct seed, matching Direct DSpine or DFlash2, or a supported dense Wave verifier".into()
+            "DFusion needs a Direct seed, or a matching Direct DSpine or DFlash2".into()
         ),
     }
 }
@@ -509,33 +469,31 @@ impl Runtime {
     pub fn open(
         mut o: Options,
         cfg: &EngineConfig,
-        direct: bool,
         tok: Arc<Tokenizer>,
     ) -> Result<Self, String> {
-        let kind = admit(&mut o, cfg, direct)?;
-        Self::bind(o, cfg, direct, tok, kind, cfg.lanes > 1)
+        let kind = admit(&mut o, cfg)?;
+        Self::bind(o, cfg, tok, kind, cfg.lanes > 1)
     }
 
     fn bind(
         o: Options,
         cfg: &EngineConfig,
-        direct: bool,
         tok: Arc<Tokenizer>,
         kind: Backend,
         teacher_only: bool,
     ) -> Result<Self, String> {
-        let (binding, family) = Self::identity(cfg, direct, kind)?;
+        let (binding, family) = Self::identity(cfg, kind)?;
         let format = PromptFormat::for_model(&cfg.model_dir, family)?;
         Self::create_with_format(o, binding, tok, format, teacher_only, cfg.max_ctx)
     }
 
     /// What a load of `cfg` asks of a file, or why that load cannot take one.
-    pub(crate) fn fit(mut options: Options, cfg: &EngineConfig, direct: bool) -> Result<Fit, String> {
-        let kind = admit(&mut options, cfg, direct)?;
-        Ok(Fit { teacher_only: cfg.lanes > 1, binding: Self::identity(cfg, direct, kind)?.0, options })
+    pub(crate) fn fit(mut options: Options, cfg: &EngineConfig) -> Result<Fit, String> {
+        let kind = admit(&mut options, cfg)?;
+        Ok(Fit { teacher_only: cfg.lanes > 1, binding: Self::identity(cfg, kind)?.0, options })
     }
 
-    fn identity(cfg: &EngineConfig, direct: bool, kind: Backend) -> Result<(Binding, ModelFamily), String> {
+    fn identity(cfg: &EngineConfig, kind: Backend) -> Result<(Binding, ModelFamily), String> {
         let draft = match cfg.spec.as_ref().map(|s| &s.method) {
             Some(SpecMethod::DSpine { draft_model } | SpecMethod::DFlash2 { draft_model }) => {
                 Some(draft_model.as_path())
@@ -547,21 +505,12 @@ impl Runtime {
         let vocab = u32::try_from(model.vocab).map_err(|_| "DFusion vocabulary too large")?;
         // Bind the effective precision across CLI and server. DSpine's
         // descriptor has already required a matching draft precision.
-        let resolved = match cfg.precision.of_checkpoint(&model) {
-            // (the graph engine runs the rest of an FP8 release of Qwen4 in FP8 too)
-            WeightPrecision::HybridMoeFp8 if !direct && cfg.precision == WeightPrecision::Auto => WeightPrecision::Fp8All,
-            format => format,
-        };
+        let resolved = cfg.precision.of_checkpoint(&model);
         // The final field identifies an independent draft readout, if any.
-        let readout = if direct && kind != Backend::DSpine {
+        let readout = if kind != Backend::DSpine {
             // The Direct block layouts are fixed by the authenticated runner.
             // Preserve the original signature of existing Direct DSpine files.
             format!("Direct/{:?}/{}", model.family, kind.id())
-        } else if kind == Backend::DFlash2 {
-            let n = cfg
-                .step
-                .draft_rows(model.vocab, crate::engine::qwen3::spec::mtp::DV_TAIL)?;
-            format!("DFlash2/{n}")
         } else {
             "None".into()
         };

@@ -295,9 +295,7 @@ no decoder library is needed. If the model is loaded, a request's media is
 decoded as soon as the request arrives, while the model writes other
 replies; one request decodes at a time. The decoder keeps up to 2 GiB of pinned
 host memory for the next video until the model closes. Otherwise the request decodes in
-its turn, after the model is loaded. Other models lend their Synapse device
-to the vendor's decoder library, under the lock used for inference and
-release. The server checks that the decoded inputs still have the admitted
+its turn, after the model is loaded. The server checks that the decoded inputs still have the admitted
 prompt IDs and tower dimensions. With `--parallel`, a request that decodes
 in its turn returns the turn before joining the model's lanes.
 

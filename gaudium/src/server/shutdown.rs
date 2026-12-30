@@ -186,17 +186,20 @@ pub(super) fn run_server_with_selection(
     if let Some(p) = &cfg.a2ui_prompt {
         a2ui::use_prompt_file(p.clone());
     }
-    let media_rt = match crate::media::MediaRuntime::init(&cfg.vdec, Some(0), 32) {
+    let mut vdec = cfg.vdec;
+    if cfg.mock_engine.is_some() {
+        // (the mock engine opens no card whose decoder cores a request could borrow)
+        (vdec.mode, vdec.hbm_bps) = (crate::verified::VdecMode::VdecModeCpu, 0);
+    }
+    let media_rt = match crate::media::MediaRuntime::init(&vdec, Some(0), 32) {
         Ok(rt) => {
             eprintln!("[server] vdec: {}", rt.status_summary());
             rt
         }
         Err(e) => {
             eprintln!("[server] vdec init warning ({e}); using CPU media fallback");
-            let mut fallback = cfg.vdec;
-            fallback.mode = crate::verified::VdecMode::VdecModeCpu;
-            fallback.hbm_bps = 0;
-            crate::media::MediaRuntime::init(&fallback, Some(0), 32)
+            (vdec.mode, vdec.hbm_bps) = (crate::verified::VdecMode::VdecModeCpu, 0);
+            crate::media::MediaRuntime::init(&vdec, Some(0), 32)
                 .expect("CPU fallback MediaRuntime must initialize")
         }
     };
@@ -314,23 +317,17 @@ pub(super) fn run_server_with_selection(
                 eprintln!("{line}");
             }
         }
-        let mut vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
+        let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
-        let direct = comparison.as_ref().is_some_and(|c| c.direct_alias(&entry.id));
-        if direct {
-            crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
-        }
+        crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
         if crate::nic::options::get().steer_for(Some(&entry.id)).is_some() {
-            let apply = crate::steer::apply_status_for(spec.family, direct);
+            let apply = crate::steer::apply_status_for(spec.family);
             if !apply.wired {
                 eprintln!(
                     "[server] model '{}': --steer changes nothing on this engine ({})",
                     entry.id, apply.why
                 );
             }
-        }
-        if let Some(v) = vision.as_mut().filter(|_| !direct && spec.family == ModelFamily::Gemma4) {
-            v.spec.video = None;
         }
         if vision.is_none() && spec.has_vision && engine_runs_tower(spec.family) && cfg.vision {
             if let Some((_, kind, _)) =
@@ -626,8 +623,8 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
     }
 
     if cfg.turn_prefill {
-        for (i, m) in state.models.iter().enumerate().filter(|(_, m)| !m.is_embedding) {
-            eprintln!("{}", turn_prefill::told(m, state.is_direct(i)));
+        for m in state.models.iter().filter(|m| !m.is_embedding) {
+            eprintln!("{}", turn_prefill::told(m));
         }
         turn_prefill::spawn(Arc::clone(&state), crate::signals::term_requested).map_err(|e| format!("start the turn prefill: {e}"))?;
     }

@@ -423,7 +423,7 @@ impl Route {
 }
 
 // TODO(rusty-bends-overhaul): Resolve only named aliases, never a directory
-// or a family. A repeated or unknown selector cannot change a Wave owner.
+// or a family. A repeated or unknown selector cannot change another owner.
 #[cfg(test)]
 fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> Result<(), String> {
     select_families(models, [&[], requested, &[], &[], &[], &[]])
@@ -770,7 +770,7 @@ fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded:
     Ok(())
 }
 
-// No Wave precision override crosses into a fresh DSpine owner. Of the server's host memory the
+// No stale precision override crosses into a fresh DSpine owner. Of the server's host memory the
 // owner is told only what is left of the budget (`direct_host::tell`).
 // The worker derives drafter precision from this alias's own target and the drafter's table.
 fn configure_dspine(cfg: &mut Qwen3Config) {
@@ -1137,7 +1137,7 @@ pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Optio
     plan(cfg, id, capacity).map(|r| r.map(drop).map_err(Refusal::text))
 }
 
-/// The owner of model `id` alone; `None`: it runs on the old engine.
+/// The owner of model `id` alone; `None`: no Direct selection names it.
 fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectAliases<'a>>>> {
     let one = sel.families.each_ref().map(|family| {
         let (ids, h6, profile) = family.as_ref()?;
@@ -1148,7 +1148,7 @@ fn owner_of<'a>(sel: &'a Selection, id: &str) -> Option<PerFamily<Option<DirectA
 }
 
 /// The settings of a load of model `id` before its memory is planned: enough for the family's own check of
-/// the formats, and quick. `None`: it runs on the old engine.
+/// the formats, and quick. `None`: no Direct selection names it.
 pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Result<Qwen3Config, String>> {
     let sel = selection_snapshot()?;
     let one = owner_of(&sel, id)?;
@@ -2308,10 +2308,8 @@ fn run_routed_server_inner(
         for (id, cap) in capacities {
             cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
         }
-        // Only a model on the graph runtime can use the vendor's decoder library.
-        cfg.vdec.library &= cfg.models.iter().any(|m| {
-            !m.dir.join("model_index.json").is_file() && !routes.contains_key(&m.id)
-        });
+        // (the vendor's decoder library would open a Synapse device beside the Direct workers)
+        cfg.vdec.library = false;
         super::super::shutdown::run_server_with_selection(
             cfg, Some(super::Comparison::Aliases(routes)), Some(selection),
         )
@@ -2340,7 +2338,7 @@ mod tests {
     }
 
     #[test]
-    fn aliases_select_exactly_one_owner_and_leave_wave_available() {
+    fn aliases_select_exactly_one_owner() {
         let check = |ids: &[&str]| {
             selected(
                 ["q4", "q4-fp8", "q4-direct"].into_iter(),
@@ -2357,7 +2355,7 @@ mod tests {
     }
 
     #[test]
-    fn route_selection_leaves_wave_features_enabled_on_the_original_ids() {
+    fn route_selection_matches_only_selected_alias_ids() {
         use super::super::Comparison;
         let routes = Comparison::Aliases(Routes::from([(
             "q4-direct".to_owned(),
@@ -2367,10 +2365,9 @@ mod tests {
                 bytes: 1,
             },
         )]));
-        assert!(routes.direct_alias("q4-direct"));
+        assert!(routes.host_readout("q4-direct").is_some());
         for id in ["q4", "q4-fp8", "q38", "q38-fp8", "Q4-DIRECT"] {
-            assert!(!routes.selects(id));
-            assert!(!routes.direct_alias(id));
+            assert!(routes.host_readout(id).is_none(), "{id}");
         }
     }
 
@@ -2534,7 +2531,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_rejects_wave_features_before_replacing_an_owner() {
+    fn direct_rejects_unsupported_options_before_selecting_an_owner() {
         let cfg = || Qwen3Config::new("missing-model".into(), "missing-kernels".into());
         validate_options(&cfg()).unwrap();
         // no drafter: any context, with images
@@ -2732,7 +2729,7 @@ mod tests {
         }
         assert!(!has_taps(Qwen35Dense, 1, true, true));
         // (a load without them does not calibrate probes first)
-        assert_eq!([(true, true), (true, false), (false, true)].map(|(direct, taps)| super::super::probes_of(direct, taps).is_ok()), [true, false, false]);
+        assert_eq!([true, false].map(|taps| super::super::probes_of(taps).is_ok()), [true, false]);
         // several lanes
         let four: Vec<_> = [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2].into_iter().filter(|&f| has_taps(f, 4, false, true)).collect();
         assert_eq!(four, [Qwen35Dense, Qwen35Moe, Qwen4Moe, MuseGlimmer, Gemma4, Inkling2]);

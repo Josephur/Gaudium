@@ -70,7 +70,6 @@ pub mod observatory;
 pub mod own_card;
 pub mod prompt_capture;
 pub mod prompt_store;
-pub mod proto;
 pub mod sampler;
 pub mod sampler_penalty;
 pub mod server;
