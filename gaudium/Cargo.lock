@@ -47,9 +47,9 @@ dependencies = [
  "g2cf-mme-desc",
  "g2cf-proto",
  "gaudium-both",
+ "gaudium-decisions",
  "gaudium-files",
  "gaudium-rattle",
- "gaudium-snapshot",
 ]
 
 [[package]]
@@ -67,6 +67,14 @@ dependencies = [
  "g2cf-mme-desc",
  "g2cf-proto",
  "gaudium-base",
+]
+
+[[package]]
+name = "gaudium-decisions"
+version = "0.0.3"
+dependencies = [
+ "gaudium-both",
+ "gaudium-rattle",
 ]
 
 [[package]]
@@ -91,21 +99,13 @@ name = "gaudium-rattle"
 version = "0.0.3"
 
 [[package]]
-name = "gaudium-snapshot"
-version = "0.0.3"
-dependencies = [
- "gaudium-both",
- "gaudium-rattle",
-]
-
-[[package]]
 name = "gaudium-text"
 version = "0.0.3"
 dependencies = [
  "gaudium-both",
+ "gaudium-decisions",
  "gaudium-files",
  "gaudium-rattle",
- "gaudium-snapshot",
 ]
 
 [[package]]

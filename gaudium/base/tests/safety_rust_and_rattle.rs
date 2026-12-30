@@ -53,7 +53,7 @@ fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
         let written = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let text = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
-            if !text.is_some_and(|t| t.contains("rusty-bends: Nat overflow")) {
+            if !text.is_some_and(|t| t.contains("a number past 64 bits")) {
                 written(info)
             }
         }));

@@ -58,7 +58,7 @@ The crates below the engine, lowest first. A crate uses only those above it in t
 | Crate | Holds |
 |---|---|
 | `gaudium/both/` | Processes, signals, panics, and the choice between Rust and OpenRattle parts |
-| `gaudium/snapshot/` | Decision functions of numbers that every crate shares: memory, lanes, slots, cache rows, requests |
+| `gaudium/decisions/` | Decision functions of numbers that every crate shares, one file per topic: memory, lanes, slots, cache rows, requests |
 | `gaudium/files/` | JSON, base64, safetensors headers |
 | `gaudium/text/` | Tokenizers and grammars |
 | `gaudium/base/` | States and memory plans, host memory, neutral graph, TLS |
@@ -138,7 +138,7 @@ Where a proof is missing, state the invariant in one line at the decision and na
 // TODO(proof #1217): <invariant to prove>
 ```
 
-The decision functions in `gaudium/snapshot/` are ordinary code. You may relax a historical cap there or replace its caller with a shared helper. #1217 lists which of them have an OpenRattle proof, most critical first. Older marks `TODO(rusty-bends-overhaul)` mean the same issue.
+The decision functions in `gaudium/decisions/` are ordinary code. You may relax a historical cap there or replace its caller with a shared helper. #1217 lists which of them have an OpenRattle proof, most critical first. Older marks `TODO(rusty-bends-overhaul)` mean the same issue.
 
 ## 3b. Share implementations across models
 
