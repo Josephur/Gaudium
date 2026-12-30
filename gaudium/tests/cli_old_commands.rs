@@ -588,8 +588,8 @@ fn format_support_reasons_never_mention_old_engine() {
                 check("fp8_head", load_formats::fp8_head(&shape));
                 for k in [Kind::DFlash2, Kind::DSpine, Kind::Mtp] {
                     check("drafter", load_formats::drafter(&shape, k, true));
-                    for fp8 in [false, true] {
-                        if let Some(sup) = load_formats::draft_format(&shape, k, fp8) {
+                    for (fp8, w) in [false, true].into_iter().flat_map(|fp8| Weights::ALL.map(|w| (fp8, w))) {
+                        if let Some(sup) = load_formats::draft_format(&shape, k, fp8, w) {
                             check("draft_format", sup);
                         }
                     }

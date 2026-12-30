@@ -194,6 +194,8 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
                 use ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe};
                 matches!(f, MuseGlimmer | Qwen3 | Qwen35Dense | Qwen35Moe)
             }),
+            // (beside which weights: the check of the load)
+            Some((Some(_), "dspine", _)) => family.is_some_and(|f| matches!(f, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense)),
             Some((Some(_), "mtp", _)) => family == Some(ModelFamily::Gemma4),
             Some((None, "mtp", _)) => dir
                 .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
@@ -201,14 +203,9 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
             _ => false,
         };
         if !ok {
-            return Err(match (planned_drafter_of(cfg, id), family) {
-                (Some((_, "dspine", _)), _) => format!(
-                    "--draft-fp8 {id}: the DSpine drafter takes its format from the model, so it cannot be chosen. Leave the option out"
-                ),
-                _ => format!(
-                    "--draft-fp8 {id}: only the Inkling 2 MTP head, the DFlash2 drafter of a Muse Glimmer or Qwen3 model and the assistant of a Gemma 4 model have a choice of format"
-                ),
-            });
+            return Err(format!(
+                "--draft-fp8 {id}: only the Inkling 2 MTP head, the DFlash2 drafter of a Muse Glimmer or Qwen3 model, the DSpine drafter of a Qwen3 or Qwen3.8 model and the assistant of a Gemma 4 model have a choice of format"
+            ));
         }
     }
     Ok(())

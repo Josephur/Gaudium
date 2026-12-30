@@ -318,8 +318,8 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     let probe_own = options_of(&mut probe, id);
     probe_own.direct_family = probe_own.direct_family.or_else(|| direct::family_of(id));
     let kind = planned_drafter_of(&probe, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
-    // (a drafter with one format has no option for it)
-    let chosen = kind.is_some_and(|k| table::draft_format(&shape, k, true) == Some(Support::Built));
+    // (a drafter with one format has no option for it. FP8 stays named where it is not built: the load says why)
+    let chosen = kind.and_then(|k| table::draft_format(&shape, k, true, choice.weights)).is_some_and(|s| s == Support::Built || choice.draft_fp8 == Some(true));
     let o = options_of(&mut cfg, id);
     if !chosen {
         o.draft_fp8 = None;
@@ -638,6 +638,22 @@ fn entry_of(names: &[(String, Option<Choice>, Option<Weights>)], c: &Choice) -> 
         .or_else(|| find(&|(_, _, own)| *own == Some(Weights::Bf16)))
 }
 
+/// Whether the checkpoint of model `id` holds an MTP head to draft with.
+fn own_mtp(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> Result<bool, String> {
+    Ok(match &spec.nemochonk {
+        Some(nc) => nc.mtp.is_some(),
+        None => spec.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(cfg, id)?, spec.family),
+    })
+}
+
+/// The first part of `c`, whose drafter is a `kind`, that a family does not run, by the table.
+fn unbuilt(shape: &Shape, own_mtp: bool, kind: Option<Kind>, c: &Choice) -> Option<Support> {
+    let drafter = kind.map(|k| table::drafter(shape, k, own_mtp));
+    let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(shape, k, fp8, c.weights));
+    [Some(table::weights(shape, c.weights)), Some(table::cache(shape, c.cache, c.weights)), drafter, draft]
+        .into_iter().flatten().find(|s| *s != Support::Built)
+}
+
 impl Screen<'_> {
     fn kind_of(&self, d: &Drafter) -> Option<Kind> {
         let mut cfg = started(self.base, self.id);
@@ -654,11 +670,7 @@ impl Screen<'_> {
 
     /// The first part of `c` this family does not run, by the table.
     fn unbuilt(&self, c: &Choice) -> Option<Support> {
-        let kind = self.kind_of(&c.drafter);
-        let drafter = kind.map(|k| table::drafter(&self.shape, k, self.own_mtp));
-        let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&self.shape, k, fp8));
-        [Some(table::weights(&self.shape, c.weights)), Some(table::cache(&self.shape, c.cache, c.weights)), drafter, draft]
-            .into_iter().flatten().find(|s| *s != Support::Built)
+        unbuilt(&self.shape, self.own_mtp, self.kind_of(&c.drafter), c)
     }
 
     /// The served model a choice belongs to: one that runs it already, else the one whose own weights are
@@ -836,14 +848,11 @@ impl Screen<'_> {
             return State::NotPossible("No drafter is chosen.".into());
         };
         let next = Choice { draft_fp8: Some(fp8), ..self.choice.clone() };
-        if table::draft_format(&self.shape, kind, fp8).is_some() || self.choice.draft_fp8 == Some(fp8) {
+        if table::draft_format(&self.shape, kind, fp8, self.choice.weights).is_some() || self.choice.draft_fp8 == Some(fp8) {
             return self.first(vec![next]);
         }
         // the engine settles it: the other format is told apart by what decides it
-        match (self.choice.weights, fp8) {
-            (Weights::Fp8, true) => State::NotPossible("BF16, because the drafter's FP8 scale table is not on this machine.".into()),
-            _ => State::NotBuilt(447, format!("This drafter takes the format of the model's weights, {}.", self.choice.weights.label())),
-        }
+        State::NotBuilt(447, format!("This drafter takes the format of the model's weights, {}.", self.choice.weights.label()))
     }
 }
 
@@ -924,10 +933,7 @@ pub(super) fn describe_with_capacity(
         .unwrap_or_else(|| cap_of(base, id))
         .map_err(|e| format!("Direct alias {id}: {e}"))?;
     let screen = Screen {
-        base, id, shape, own_mtp: match &spec.nemochonk {
-            Some(nc) => nc.mtp.is_some(),
-            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?, shape.family),
-        },
+        base, id, shape, own_mtp: own_mtp(base, id, &spec)?,
         choice: asked.unwrap_or_else(|| set.choice.clone()),
         ctx: v.get("context").and_then(JsonValue::as_u64), capacities, drafters, names, asked: Default::default(),
     };
@@ -1036,6 +1042,20 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
 // TODO(rusty-bends-overhaul): a choice from here names no folder that this server did not find itself.
 pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBuf]) -> Result<Choice, String> {
     offered(parse(v)?, &drafters(cfg, id, &folders(cfg, id, roots)))
+}
+
+/// Refuses a choice with a part that the family of model `id` does not run, in the words of the table and
+/// before anything is planned: a plan of it could only be one of other formats.
+// TODO(rusty-bends-overhaul): no context is told for formats other than the ones that were asked for.
+pub(super) fn refuse_unbuilt(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(), String> {
+    let (spec, shape) = shape_of(cfg, id)?;
+    let next = with(cfg, id, choice)?;
+    let kind = (choice.drafter != Drafter::None).then(|| planned_drafter_of(&next, id)).flatten()
+        .and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
+    match unbuilt(&shape, own_mtp(cfg, id, &spec)?, kind, choice) {
+        Some(Support::NotYet(_, why) | Support::Never(why)) => Err(why.into()),
+        _ => Ok(()),
+    }
 }
 
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the
