@@ -1069,15 +1069,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let registry_may_add_text =
         managed_registry && (models.is_empty() || image_only) && mock_engine.is_none();
     if live {
-        let named = direct.ids.iter().any(|ids| !ids.is_empty());
         direct.serve(&models, standalone_q3, diagnostic_q4)?;
-        // Apply the standalone front-option guard only to routes that actually open a standalone
-        // Direct server (`ids` empty). Routed aliases run `run_routed_server`, where server-wide
-        // weight patches are validated per alias, while a single routed alias with NIC taps still
-        // requires its parsed profile before setup. A single alias that no option names takes no
-        // other global option than its explicit family selector does.
+        // Apply the standalone front-option guard to routes that open a standalone Direct server
+        // (`ids` empty), and the shared routed guard to every routed server (one model or several).
         // TODO(rusty-bends-overhaul): every standalone Direct server route checks standalone front
-        // controls before global setup, and routed aliases skip the standalone-only exclusion.
+        // controls before global setup, and every routed server route (one model or several) checks
+        // routed front controls consistently.
         for ((target, file), ids) in gaudium::engine::direct_target::FAMILIES
             .into_iter()
             .zip(&direct.h6)
@@ -1086,10 +1083,8 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             if file.is_some() {
                 if ids.is_empty() {
                     super::direct::check_controls(target.engine, turn.front(), q4_profile, stock_profile);
-                } else if models.len() == 1 && named {
-                    super::direct::check_tap_profile(target.engine, turn.front(), q4_profile, stock_profile);
-                } else if models.len() == 1 {
-                    super::direct::check_routed_controls(target.engine, turn.front(), 1, q4_profile, stock_profile);
+                } else {
+                    super::direct::check_routed_controls(target.engine, turn.front(), models.len(), q4_profile, stock_profile);
                 }
             }
         }

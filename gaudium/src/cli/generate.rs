@@ -1033,8 +1033,11 @@ pub(super) fn run_generate_with(
             return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
         }
     }
-    if q3 && (!profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0)) {
-        return Err("Direct Qwen3 does not profile Synapse steps or accept audio".into());
+    if q3 && !profile_windows.is_empty() {
+        return Err("Direct Qwen3 does not support --profile-steps (Direct engines compile no Synapse steps; use tools/rapid to measure step timings)".into());
+    }
+    if q3 && audio_max_tokens.is_some_and(|n| n != 0) {
+        return Err("Direct Qwen3 does not support --audio-max-tokens (audio input is unsupported)".into());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1062,7 +1065,7 @@ pub(super) fn run_generate_with(
     };
     if q4 {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err("Qwen4 direct comparisons require Linux x86-64".into());
+            return Err("Qwen4 Direct requires Linux x86-64".into());
         }
         if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());

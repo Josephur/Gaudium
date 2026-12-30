@@ -1400,9 +1400,9 @@ pub(super) fn print_tail() {
          \x20                       FP8 weights, bf16-fp8, its default there\n\
          \x20 --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8\n\
          \x20                       (default, group-128) or bf16\n\
-         \x20 --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force\n\
-         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (default:\n\
-         \x20                       <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)\n\
+         \x20 --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for\n\
+         \x20                       calibration-free analytical Cauchy-Schwarz V bounds (a file path\n\
+         \x20                       is refused pending #785; Direct engines read no K/V scale table)\n\
          \x20 --rope-scaling <s>    Positions past the context the model was trained on: auto\n\
          \x20                       (default) runs a request that fits that context with the model's\n\
          \x20                       own positions and a longer one with the YaRN extension its model\n\

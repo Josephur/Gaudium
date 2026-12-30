@@ -629,6 +629,14 @@ fn checked_table(path: &Path, spec: &ModelSpec, table: std::io::Result<ActSites>
         for s in ["h", "core", "h2", down] {
             let site = format!("L{l}_{s}");
             if !act.contains_key(&site) {
+                if spec.is_moe() && down == "ms" && s == "ms" && act.contains_key(&format!("L{l}_m")) {
+                    return Err(format!(
+                        "{} is not this model's activation-scale table: site {site} is missing (found L{l}_m from an older dense-expert table; {} sites, {} layers). Move this file away so the next start measures a new table, or run `gaudium --fp8-calibrate`",
+                        path.display(),
+                        act.len(),
+                        spec.n_layers
+                    ));
+                }
                 return Err(format!(
                     "{} is not this model's activation-scale table: site {site} is missing ({} sites, {} layers)",
                     path.display(),

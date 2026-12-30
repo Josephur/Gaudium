@@ -1804,11 +1804,11 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
     for (args, expected) in [
         (
             &["--mme-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "without global runtime options for firmware",
+            "--mme-firmware is not used by Direct engines",
         ),
         (
             &["--nic-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "without global runtime options for firmware",
+            "--nic-firmware is not used by Direct engines",
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
@@ -1832,7 +1832,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--prefix-park-gb", "1", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--prefix-park-gb",
         ),
         (
             &["--prompt-store", fr_str, "--vision-suite", "missing.json"][..],

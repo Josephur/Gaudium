@@ -653,9 +653,15 @@ fn resolve_lanes(
     images: Option<crate::verified::VisDevice>,
     tiles: bool,
 ) -> Result<(), String> {
-    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
-    if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() {
-        return Err("runs several lanes without MTP or embedding options".into());
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    if own.own_mtp {
+        if matches!(family, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe) {
+            return Err("cannot use checkpoint MTP on several lanes: Direct checkpoint MTP for Qwen is pending (#784)".into());
+        }
+        return Err("runs several lanes without MTP".into());
+    }
+    if own.pooling.is_some() || own.embed_batch.is_some() {
+        return Err("runs several lanes without embedding options".into());
     }
     if own.draft_model.is_some() && (!matches!(family, Qwen35Dense | Qwen4Moe | MuseGlimmer) || seeded) {
         return Err("runs several lanes at K=0: only those of the Qwen3 family, Qwen4 and Muse Glimmer take a drafter, and no DFusion seed beside it".into());
@@ -2714,7 +2720,12 @@ mod tests {
             assert_eq!(resolve_lanes(&mut own, family, seeded, None, true).is_ok(), runs);
         }
         let mut own = ModelRunOptions { own_mtp: true, ..Default::default() };
-        assert!(resolve_lanes(&mut own, Qwen35Dense, false, None, true).is_err());
+        for family in [ModelFamily::Qwen3, Qwen35Dense, ModelFamily::Qwen35Moe, Qwen4Moe] {
+            let err = resolve_lanes(&mut own, family, false, None, true).unwrap_err();
+            assert!(err.contains("#784"), "{family:?}: {err}");
+        }
+        let err = resolve_lanes(&mut own, MuseGlimmer, false, None, true).unwrap_err();
+        assert!(err.contains("without MTP"), "{err}");
     }
 
     /// Server-wide radar, reader and observatory options leave these aliases alone.

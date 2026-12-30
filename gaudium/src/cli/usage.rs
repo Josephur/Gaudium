@@ -1065,8 +1065,8 @@ pub(super) fn print_operator_reference() {
          \x20                       position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard\n\
          \x20                       INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8\n\
          \x20                       hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its\n\
-         \x20                       drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present\n\
-         \x20                       or falls back to analytical Cauchy-Schwarz bounds. A Direct\n\
+         \x20                       drafter. Direct engines compute FP8 K/V scales analytically and\n\
+         \x20                       read no K/V scale table. A Direct\n\
          \x20                       Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,\n\
          \x20                       on one lane or several, and no table. With FP8 weights its\n\
          \x20                       default is bf16-fp8: BF16 keys and FP8 values, which take a\n\
@@ -1083,9 +1083,9 @@ pub(super) fn print_operator_reference() {
          \x20 --indexer-cache <id=d>\n\
          \x20                       Sparse-attention indexer key cache of model <id> (NemoChonk Direct):\n\
          \x20                       fp8 (default, group-128) or bf16\n\
-         \x20 --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free\n\
-         \x20                       analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt\n\
-         \x20                       if present, else analytical)\n\
+         \x20 --kv-scales <id=file> K/V calibration of model <id>: 'auto' for calibration-free\n\
+         \x20                       analytical bounds (a file path is refused pending #785; Direct\n\
+         \x20                       engines read no K/V scale table)\n\
          \x20 --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:\n\
          \x20                       auto (default), off, yarn or yarn:FACTOR, as for --generate\n\
          \x20 --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)\n\

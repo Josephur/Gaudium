@@ -47,6 +47,16 @@ pub const RETIRED_PREFILL_WARM: &str =
 /// (the detector is there, its watch on a request went with the graph engines)
 pub const UNWATCHED: &str =
     "--circuit-breaker is not available: no Direct engine lets it watch a request yet. Omit it and its settings. A server ends a reply that repeats itself without it (--loop-guard)";
+pub const DIRECT_NIC_FIRMWARE: &str =
+    "--nic-firmware is not used by Direct engines: stage a profile and pass --direct-nic <dir> (or --q4-direct-nic <dir> for Qwen4) for --context-radar, --mind-reader and --observatory; --steer needs no firmware";
+pub const DIRECT_MME_FIRMWARE: &str =
+    "--mme-firmware is not used by Direct engines: verified MME firmware comes from the staged profile (--direct-nic <dir>, or --q4-direct-nic <dir> for Qwen4; see docs/g2cfirm.md)";
+pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
+    "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
+pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
+    "--no-comm-layer has no effect: the Direct engines do not start that layer";
+pub const DIRECT_BUSY_WAIT_NOTICE: &str =
+    "--busy-wait has no effect: the Direct engines do not wait through Synapse";
 
 impl Selection {
     pub fn check(&self, detected: DirectTarget) -> Result<(), String> {
@@ -336,9 +346,38 @@ fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
     !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
 }
 
+/// One shared lookup for global front options refused by Direct engines, used by both one-model
+/// and multi-model starts as well as early mode checks. `serve`: whether the command is `--serve`
+/// or `serve` (which accepts prefix parking).
+// TODO(rusty-bends-overhaul): one-model and multi-model Direct starts refuse the same front
+// options with the same message before reading checkpoints or opening a card.
+pub(super) fn front_refusal(front: &DirectFront, serve: bool) -> Option<&'static str> {
+    if let Some(e) = front.retired() {
+        return Some(e);
+    }
+    if front.has_nic_firmware() {
+        return Some(DIRECT_NIC_FIRMWARE);
+    }
+    if front.has_mme_firmware() {
+        return Some(DIRECT_MME_FIRMWARE);
+    }
+    if !serve && front.has_park() {
+        return Some(DIRECT_PREFIX_PARK_SERVE_ONLY);
+    }
+    None
+}
+
+/// Refuses any front option in [`front_refusal`] before mode setup or checkpoint reads.
+pub(super) fn refuse_front_for(front: &DirectFront, serve: bool) {
+    if let Some(e) = front_refusal(front, serve) {
+        eprintln!("FAIL: {e}");
+        std::process::exit(2);
+    }
+}
+
 fn refuse_front(front: &DirectFront) -> ! {
-    front.refuse_retired();
-    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    refuse_front_for(front, front.is_serve_first());
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store, --prefix-park-gb on --serve, and --load-threads)");
     std::process::exit(2);
 }
 

@@ -1289,8 +1289,8 @@ Serve options:
                         position), or k8v4 (opt-in calibration-free FP8-K + Walsh-Hadamard
                         INT4-V, 392 B/pos/head vs 512 fp8 / 1024 bf16). Dense Qwen3.5 / 3.8
                         hybrids, K=0, DSpine or DFlash2; its K=0 stream is the reference of its
-                        drafter. fp8 uses <model_dir>-gaudium-pc/kv_scales.txt when present
-                        or falls back to analytical Cauchy-Schwarz bounds. A Direct
+                        drafter. Direct engines compute FP8 K/V scales analytically and
+                        read no K/V scale table. A Direct
                         Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions a lane,
                         on one lane or several, and no table. With FP8 weights its
                         default is bf16-fp8: BF16 keys and FP8 values, which take a
@@ -1307,9 +1307,9 @@ Serve options:
   --indexer-cache <id=d>
                         Sparse-attention indexer key cache of model <id> (NemoChonk Direct):
                         fp8 (default, group-128) or bf16
-  --kv-scales <id=file> K/V calibration of model <id>: path or 'auto' for calibration-free
-                        analytical bounds (default: <model_dir>-gaudium-pc/kv_scales.txt
-                        if present, else analytical)
+  --kv-scales <id=file> K/V calibration of model <id>: 'auto' for calibration-free
+                        analytical bounds (a file path is refused pending #785; Direct
+                        engines read no K/V scale table)
   --rope-scaling <id=s>  Positions of model <id> past the context it was trained on:
                         auto (default), off, yarn or yarn:FACTOR, as for --generate
   --api-key <key>       Optional Bearer / X-Api-Key auth token (or GAUDIUM_API_KEY)
@@ -2897,9 +2897,9 @@ Generate options:
                         FP8 weights, bf16-fp8, its default there
   --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8
                         (default, group-128) or bf16
-  --kv-scales <file>    K/V calibration table path for --kv-cache fp8, or 'auto' to force
-                        calibration-free analytical Cauchy-Schwarz V bounds (default:
-                        <model_dir>-gaudium-pc/kv_scales.txt if present, else analytical)
+  --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for
+                        calibration-free analytical Cauchy-Schwarz V bounds (a file path
+                        is refused pending #785; Direct engines read no K/V scale table)
   --rope-scaling <s>    Positions past the context the model was trained on: auto
                         (default) runs a request that fits that context with the model's
                         own positions and a longer one with the YaRN extension its model
