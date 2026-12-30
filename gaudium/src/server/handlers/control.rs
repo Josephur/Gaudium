@@ -86,7 +86,6 @@ pub(in crate::server) fn handle_patch_control(state: &Arc<AppState>, req: &HttpR
         state.insight_off(idx).as_deref(),
         &m.id,
         m.spec.family,
-        state.is_direct(idx),
     ) {
         Ok(steer) => write_json(stream, 200, &format!("{{\"model\":{},\"steer\":{steer}}}", json::quote_json(&m.id))),
         Err(e) => write_error(stream, 400, "invalid_request_error", &e),

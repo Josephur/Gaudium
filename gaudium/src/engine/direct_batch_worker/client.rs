@@ -18,6 +18,8 @@ pub(super) struct Proxy {
     pub(super) ahead: Option<usize>,
     /// Whether the worker bound the shared taps.
     pub(super) tapped: bool,
+    /// Whether this connection was opened with decode tap capture enabled (decided once at start).
+    pub(super) capture: bool,
     /// Active steering control when `--steer` was loaded for this model.
     pub(super) steer: Option<Arc<crate::steer::Steering>>,
     /// The drafter it loaded.
@@ -265,6 +267,7 @@ where
         homes: LaneHomes::new(lanes as usize),
         ahead: None,
         tapped: ask.as_ref().is_some_and(|ask| ask.capture.is_none() || ask.has_readers()),
+        capture: ask.as_ref().is_some_and(|ask| ask.capture.is_some()),
         steer,
         drafter,
         images: Images { limits: ImageLimits::new(profile.short_name, cfg, vision.as_ref()), spec: vision, next: Vec::new(), report: None },
@@ -295,8 +298,9 @@ where
                 for n in &mut proxy.ledger {
                     *n = proxy.link.recv_u64()?;
                 }
-                if proxy.link.recv_u64()? != profile.version {
-                    return Ok(Err(format!("incompatible {} worker", profile.long_name)));
+                let got_version = proxy.link.recv_u64()?;
+                if let Err(why) = check_wire_version(profile, got_version) {
+                    return Ok(Err(why));
                 }
                 proxy.prefix = proxy.link.recv_prefix()?;
                 proxy.drafter = announced(proxy.drafter.take(), proxy.link.recv_widths()?);
@@ -594,133 +598,162 @@ impl GenEngine for Proxy {
             // Rows picked of a step whose tokens are still to come: a drafting step has several.
             // TODO(rusty-bends-overhaul): row i of a step is picked at output index generated + i.
             let mut picked = 0;
-            loop {
-                match self.link.code()? {
-                    OBSERVATION => self.feed.observed(taps::read_observation(&mut self.link.read)?),
-                    READOUT => {
-                        let tap = p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?;
-                        tap.push(readouts.read(&mut self.link, tap.base(), generated.len())?);
-                    }
-                    UNREAD => {
-                        let why = self.link.recv_text()?;
-                        p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?.no_readout(&why);
-                    }
-                    LAUNCH => {
-                        let launch = self.link.recv_launch()?;
-                        self.feed.launch(launch, generated.len())?;
-                    }
-                    LANE_DRAFTS => {
-                        if self.link.recv_u64()? != 0 {
-                            return Err(bad("invalid single lane"));
-                        }
-                        let drafts = self.link.recv_drafts()?;
-                        Feed::drafts(p, self.spec.vocab as usize, &generated, &drafts)?;
-                    }
-                    STEER_VERDICT => {
-                        let _lane = self.link.recv_u64()?;
-                        let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)?;
-                        if let Some((st, _, _, last_dose, last_mode, armed_slot, probing)) = steer_state.as_mut() {
-                            super::super::direct_steer::record_prompt_verdict(
-                                st,
-                                p.steer.as_ref(),
-                                p.insight.as_ref(),
-                                verdict,
-                            );
-                            *armed_slot = Some(verdict.armed);
-                            *probing = false;
-                            if !steer_live_overridden {
-                                *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
-                                *last_mode = if verdict.armed {
-                                    super::super::direct_steer::WIRE_MODE_AUTO_ARMED
-                                } else {
-                                    super::super::direct_steer::WIRE_MODE_AUTO_UNARMED
-                                };
+            // Decided once per request: capture-off runs the ordinary receive/answer loop without
+            // checking ROW_LOGPROB on every row and rejects unsolicited ROW_LOGPROB frames.
+            macro_rules! recv_generate_loop {
+                ($($lp_arm:tt)*) => {{
+                    loop {
+                        match self.link.code()? {
+                            OBSERVATION => self.feed.observed(taps::read_observation(&mut self.link.read)?),
+                            READOUT => {
+                                let tap = p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?;
+                                tap.push(readouts.read(&mut self.link, tap.base(), generated.len())?);
                             }
-                        } else if let Some(req) = &p.steer {
-                            req.set_verdict(verdict.armed);
-                        }
-                    }
-                    STEPPED => {
-                        stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
-                        if stopped {
-                            self.link.tag(STOP)?;
-                        } else if let Some((st, last_ver, _, last_dose, last_mode, armed_slot, probing)) = steer_state
-                            .as_mut()
-                            .filter(|_| super::super::direct_steer::follows_live_control(steer_ask.as_ref()))
-                        {
-                            let now = st.version();
-                            if now != *last_ver {
-                                *last_ver = now;
-                                let ctl = st.control();
-                                let leave_probe = *probing && !(ctl.enabled && ctl.mode == crate::steer::Mode::Auto);
-                                if leave_probe {
-                                    *probing = false;
+                            UNREAD => {
+                                let why = self.link.recv_text()?;
+                                p.insight.as_ref().ok_or_else(|| bad("unsolicited worker readout"))?.no_readout(&why);
+                            }
+                            LAUNCH => {
+                                let launch = self.link.recv_launch()?;
+                                self.feed.launch(launch, generated.len())?;
+                            }
+                            LANE_DRAFTS => {
+                                if self.link.recv_u64()? != 0 {
+                                    return Err(bad("invalid single lane"));
                                 }
-                                let next_dose = super::super::direct_steer::resolve_live_dose(st, *armed_slot);
-                                let next_mode = super::super::direct_steer::wire_mode_live(st, *armed_slot);
-                                if leave_probe || next_dose.to_bits() != last_dose.to_bits() || next_mode != *last_mode {
-                                    *last_dose = next_dose;
-                                    *last_mode = next_mode;
-                                    steer_live_overridden = true;
-                                    self.link.tag(GO_DOSE)?;
-                                    self.link.send_f32(next_dose)?;
-                                    self.link.tag(next_mode)?;
+                                let drafts = self.link.recv_drafts()?;
+                                Feed::drafts(p, self.spec.vocab as usize, &generated, &drafts)?;
+                            }
+                            STEER_VERDICT => {
+                                let _lane = self.link.recv_u64()?;
+                                let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)?;
+                                if let Some((st, _, _, last_dose, last_mode, armed_slot, probing)) = steer_state.as_mut() {
+                                    super::super::direct_steer::record_prompt_verdict(
+                                        st,
+                                        p.steer.as_ref(),
+                                        p.insight.as_ref(),
+                                        verdict,
+                                    );
+                                    *armed_slot = Some(verdict.armed);
+                                    *probing = false;
+                                    if !steer_live_overridden {
+                                        *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
+                                        *last_mode = if verdict.armed {
+                                            super::super::direct_steer::WIRE_MODE_AUTO_ARMED
+                                        } else {
+                                            super::super::direct_steer::WIRE_MODE_AUTO_UNARMED
+                                        };
+                                    }
+                                } else if let Some(req) = &p.steer {
+                                    req.set_verdict(verdict.armed);
+                                }
+                            }
+                            STEPPED => {
+                                stopped |= cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+                                if stopped {
+                                    self.link.tag(STOP)?;
+                                } else if let Some((st, last_ver, _, last_dose, last_mode, armed_slot, probing)) = steer_state
+                                    .as_mut()
+                                    .filter(|_| super::super::direct_steer::follows_live_control(steer_ask.as_ref()))
+                                {
+                                    let now = st.version();
+                                    if now != *last_ver {
+                                        *last_ver = now;
+                                        let ctl = st.control();
+                                        let leave_probe = *probing && !(ctl.enabled && ctl.mode == crate::steer::Mode::Auto);
+                                        if leave_probe {
+                                            *probing = false;
+                                        }
+                                        let next_dose = super::super::direct_steer::resolve_live_dose(st, *armed_slot);
+                                        let next_mode = super::super::direct_steer::wire_mode_live(st, *armed_slot);
+                                        if leave_probe || next_dose.to_bits() != last_dose.to_bits() || next_mode != *last_mode {
+                                            *last_dose = next_dose;
+                                            *last_mode = next_mode;
+                                            steer_live_overridden = true;
+                                            self.link.tag(GO_DOSE)?;
+                                            self.link.send_f32(next_dose)?;
+                                            self.link.tag(next_mode)?;
+                                        } else {
+                                            self.link.tag(GO)?;
+                                        }
+                                    } else {
+                                        self.link.tag(GO)?;
+                                    }
                                 } else {
                                     self.link.tag(GO)?;
                                 }
-                            } else {
-                                self.link.tag(GO)?;
+                                self.link.flush()?;
                             }
-                        } else {
-                            self.link.tag(GO)?;
+                            tag @ (ROW | LIST) => {
+                                if self.link.recv_u64()? != 0 {
+                                    return Err(bad("invalid single lane"));
+                                }
+                                picked += usize::from(control
+                                    .as_mut()
+                                    .ok_or_else(|| bad("unsolicited host pick"))?
+                                    .answer(
+                                        &mut self.link,
+                                        tag,
+                                        p,
+                                        self.spec.vocab,
+                                        (prompt.len() + generated.len() + picked) as u64,
+                                        self.profile.predicted_position,
+                                    )?);
+                            }
+                            $($lp_arm)*
+                            TOKEN => {
+                                let id = self.link.recv_i32()?;
+                                generated.push(id);
+                                picked = picked.saturating_sub(1);
+                                if !stopped {
+                                    on_token(id);
+                                }
+                            }
+                            DONE => {
+                                let mut report = self.link.recv_base_report(Some(generated))?;
+                                self.link.recv_acceptance(&mut report)?;
+                                self.link.recv_reuse(&mut report)?;
+                                self.prefix = self.link.recv_prefix()?;
+                                report.host_tier = self.prefix.and_then(|p| p.tier());
+                                self.images.report = self.link.recv_vision_report()?;
+                                return Ok(Ok(report));
+                            }
+                            REFUSED => {
+                                refused = true;
+                                return Ok(Err(self.link.recv_text()?));
+                            }
+                            ERROR => return Ok(Err(self.link.recv_text()?)),
+                            _ => {
+                                return Err(bad(format!(
+                                    "unexpected {} worker frame",
+                                    self.profile.long_name
+                                )))
+                            }
                         }
-                        self.link.flush()?;
                     }
-                    tag @ (ROW | LIST) => {
+                }};
+            }
+            if self.capture {
+                recv_generate_loop!(
+                    ROW_LOGPROB => {
                         if self.link.recv_u64()? != 0 {
                             return Err(bad("invalid single lane"));
                         }
                         picked += usize::from(control
                             .as_mut()
                             .ok_or_else(|| bad("unsolicited host pick"))?
-                            .answer(
+                            .answer_with_logprob(
                                 &mut self.link,
-                                tag,
+                                ROW_LOGPROB,
                                 p,
                                 self.spec.vocab,
                                 (prompt.len() + generated.len() + picked) as u64,
                                 self.profile.predicted_position,
                             )?);
                     }
-                    TOKEN => {
-                        let id = self.link.recv_i32()?;
-                        generated.push(id);
-                        picked = picked.saturating_sub(1);
-                        if !stopped {
-                            on_token(id);
-                        }
-                    }
-                    DONE => {
-                        let mut report = self.link.recv_base_report(Some(generated))?;
-                        self.link.recv_acceptance(&mut report)?;
-                        self.link.recv_reuse(&mut report)?;
-                        self.prefix = self.link.recv_prefix()?;
-                        report.host_tier = self.prefix.and_then(|p| p.tier());
-                        self.images.report = self.link.recv_vision_report()?;
-                        return Ok(Ok(report));
-                    }
-                    REFUSED => {
-                        refused = true;
-                        return Ok(Err(self.link.recv_text()?));
-                    }
-                    ERROR => return Ok(Err(self.link.recv_text()?)),
-                    _ => {
-                        return Err(bad(format!(
-                            "unexpected {} worker frame",
-                            self.profile.long_name
-                        )))
-                    }
-                }
+                )
+            } else {
+                recv_generate_loop!()
             }
         })();
         self.feed.end(run.as_ref().ok().and_then(|r| r.as_ref().ok()).map(|r| r.stopped_by_cancel));
@@ -1005,84 +1038,95 @@ impl GenEngine for Proxy {
                 let mut picked = vec![0u64; b];
                 let most = self.drafter.as_ref().and_then(|d| d.draft_k.iter().max()).map_or(1, |k| k + 1);
                 self.link.stay_awake(mask != 0);
-                let code = loop {
-                    let tag = self.link.code().map_err(|e| e.to_string())?;
-                    if tag == OBSERVATION {
-                        self.feed.observed(taps::read_observation(&mut self.link.read).map_err(|e| e.to_string())?);
-                        continue;
-                    }
-                    if tag == STEER_VERDICT {
-                        let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                        let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)
-                            .map_err(|e| e.to_string())?;
-                        if let Some(job) = active.get(lane).and_then(Option::as_ref) {
-                            if let Some(st) = &self.steer {
-                                super::super::direct_steer::record_prompt_verdict(
-                                    st,
-                                    job.params.steer.as_ref(),
-                                    job.params.insight.as_ref(),
-                                    verdict,
-                                );
-                            } else if let Some(req) = &job.params.steer {
-                                req.set_verdict(verdict.armed);
+                // Decided once per step: capture-off runs the ordinary receive/answer loop without
+                // testing ROW_LOGPROB on every row and treats unsolicited ROW_LOGPROB as unexpected.
+                macro_rules! recv_step_loop {
+                    ($is_row:expr, $answer:ident) => {{
+                        loop {
+                            let tag = self.link.code().map_err(|e| e.to_string())?;
+                            if tag == OBSERVATION {
+                                self.feed.observed(taps::read_observation(&mut self.link.read).map_err(|e| e.to_string())?);
+                                continue;
                             }
+                            if tag == STEER_VERDICT {
+                                let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                                let verdict = super::super::direct_steer::read_steer_verdict(&mut self.link.read)
+                                    .map_err(|e| e.to_string())?;
+                                if let Some(job) = active.get(lane).and_then(Option::as_ref) {
+                                    if let Some(st) = &self.steer {
+                                        super::super::direct_steer::record_prompt_verdict(
+                                            st,
+                                            job.params.steer.as_ref(),
+                                            job.params.insight.as_ref(),
+                                            verdict,
+                                        );
+                                    } else if let Some(req) = &job.params.steer {
+                                        req.set_verdict(verdict.armed);
+                                    }
+                                }
+                                if let (Some(st), Some(Some((_, _, last_dose, last_mode, armed_slot, probing)))) = (&self.steer, lane_steer.get_mut(lane)) {
+                                    *armed_slot = Some(verdict.armed);
+                                    *probing = false;
+                                    *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
+                                    *last_mode = if verdict.armed {
+                                        super::super::direct_steer::WIRE_MODE_AUTO_ARMED
+                                    } else {
+                                        super::super::direct_steer::WIRE_MODE_AUTO_UNARMED
+                                    };
+                                }
+                                continue;
+                            }
+                            if tag == LANE_READ {
+                                // TODO(rusty-bends-overhaul): cached <= rows <= the prompt of the request in that lane.
+                                let mut word = || self.link.recv_u64().map_err(|e| e.to_string());
+                                let (lane, rows, cached) = (word()? as usize, word()?, word()?);
+                                let job = active.get_mut(lane).and_then(Option::as_mut).filter(|_| cached <= rows && rows <= prompt_lens[lane]);
+                                (job.ok_or("prompt tokens of no request")?.out)(LaneOut::PromptRead { rows, cached });
+                                if std::mem::replace(&mut reused[lane], cached) != cached {
+                                    publish_views(&active, &prompt_lens, &generated, &reused, feed);
+                                }
+                                continue;
+                            }
+                            if tag == LANE_DRAFTS {
+                                let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                                let drafts = self.link.recv_drafts().map_err(|e| e.to_string())?;
+                                let job = active.get_mut(lane).and_then(Option::as_mut).ok_or("drafts of no request")?;
+                                if let Some(d) = direct_feed::shown(&job.params, self.spec.vocab as usize, generated[lane], &drafts).map_err(|e| e.to_string())? {
+                                    (job.out)(LaneOut::Drafts(d));
+                                }
+                                continue;
+                            }
+                            if !$is_row(tag) {
+                                break tag;
+                            }
+                            let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
+                            let job = active
+                                .get(lane)
+                                .and_then(Option::as_ref)
+                                .ok_or("inactive readout lane")?;
+                            if mask & (1u64 << lane) == 0 || picked[lane] >= most {
+                                return Err("unexpected host row".into());
+                            }
+                            let decided = controls[lane]
+                                .as_mut()
+                                .ok_or("missing host picker")?
+                                .$answer(
+                                    &mut self.link,
+                                    tag,
+                                    &job.params,
+                                    self.spec.vocab,
+                                    prompt_lens[lane] + generated[lane] + picked[lane],
+                                    self.profile.predicted_position,
+                                )
+                                .map_err(|e| e.to_string())?;
+                            picked[lane] += u64::from(decided);
                         }
-                        if let (Some(st), Some(Some((_, _, last_dose, last_mode, armed_slot, probing)))) = (&self.steer, lane_steer.get_mut(lane)) {
-                            *armed_slot = Some(verdict.armed);
-                            *probing = false;
-                            *last_dose = crate::steer::verdict_dose(&st.patch.rule, verdict.armed);
-                            *last_mode = if verdict.armed {
-                                super::super::direct_steer::WIRE_MODE_AUTO_ARMED
-                            } else {
-                                super::super::direct_steer::WIRE_MODE_AUTO_UNARMED
-                            };
-                        }
-                        continue;
-                    }
-                    if tag == LANE_READ {
-                        // TODO(rusty-bends-overhaul): cached <= rows <= the prompt of the request in that lane.
-                        let mut word = || self.link.recv_u64().map_err(|e| e.to_string());
-                        let (lane, rows, cached) = (word()? as usize, word()?, word()?);
-                        let job = active.get_mut(lane).and_then(Option::as_mut).filter(|_| cached <= rows && rows <= prompt_lens[lane]);
-                        (job.ok_or("prompt tokens of no request")?.out)(LaneOut::PromptRead { rows, cached });
-                        if std::mem::replace(&mut reused[lane], cached) != cached {
-                            publish_views(&active, &prompt_lens, &generated, &reused, feed);
-                        }
-                        continue;
-                    }
-                    if tag == LANE_DRAFTS {
-                        let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                        let drafts = self.link.recv_drafts().map_err(|e| e.to_string())?;
-                        let job = active.get_mut(lane).and_then(Option::as_mut).ok_or("drafts of no request")?;
-                        if let Some(d) = direct_feed::shown(&job.params, self.spec.vocab as usize, generated[lane], &drafts).map_err(|e| e.to_string())? {
-                            (job.out)(LaneOut::Drafts(d));
-                        }
-                        continue;
-                    }
-                    if !matches!(tag, ROW | LIST) {
-                        break tag;
-                    }
-                    let lane = self.link.recv_u64().map_err(|e| e.to_string())? as usize;
-                    let job = active
-                        .get(lane)
-                        .and_then(Option::as_ref)
-                        .ok_or("inactive readout lane")?;
-                    if mask & (1u64 << lane) == 0 || picked[lane] >= most {
-                        return Err("unexpected host row".into());
-                    }
-                    let decided = controls[lane]
-                        .as_mut()
-                        .ok_or("missing host picker")?
-                        .answer(
-                            &mut self.link,
-                            tag,
-                            &job.params,
-                            self.spec.vocab,
-                            prompt_lens[lane] + generated[lane] + picked[lane],
-                            self.profile.predicted_position,
-                        )
-                        .map_err(|e| e.to_string())?;
-                    picked[lane] += u64::from(decided);
+                    }};
+                }
+                let code = if self.capture {
+                    recv_step_loop!(|t| matches!(t, ROW | LIST | ROW_LOGPROB), answer_with_logprob)
+                } else {
+                    recv_step_loop!(|t| matches!(t, ROW | LIST), answer)
                 };
                 match code {
                     LANE_STEP_RESULT => {

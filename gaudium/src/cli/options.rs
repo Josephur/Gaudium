@@ -30,6 +30,7 @@ pub(super) struct DirectFront {
     observatory: bool,
     observatory_trace: bool,
     generation_first: bool,
+    own_card: bool,
 }
 
 impl DirectFront {
@@ -91,6 +92,12 @@ impl DirectFront {
     /// Whether `--observatory` or `--observatory-trace` is among them.
     pub(super) fn observatory(&self) -> bool {
         self.observatory
+    }
+
+    /// Whether this process holds the lock of the card itself (`--own-card-lock`). No engine is told of it, so it does
+    /// not count among the options that a Direct owner takes or refuses.
+    pub(super) fn own_card(&self) -> bool {
+        self.own_card
     }
 
     /// What a retired option among them, or one no engine serves, is refused with.
@@ -196,7 +203,13 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
     let mut breaker = None;
     let mut park = gaudium::prefix_park::FrontOptions::default();
     let mut prompts = gaudium::prompt_store::FrontOptions::default();
+    let mut own_card_args = 0;
     loop {
+        if args.get(1).is_some_and(|arg| arg == gaudium::own_card::FLAG) {
+            args.remove(1);
+            own_card_args += 1;
+            continue;
+        }
         if gaudium::synapse::comm_layer::take_flag(args) {
             comm_layer_off = true;
             continue;
@@ -368,7 +381,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         println!("gaudium {}", gaudium::version());
         return None;
     }
-    let front_count = original_count - args.len();
+    let front_count = original_count - args.len() - own_card_args;
     let front = DirectFront {
         count: front_count,
         taps: direct_tap_args,
@@ -387,6 +400,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         observatory,
         observatory_trace,
         generation_first,
+        own_card: own_card_args > 0,
     };
     let load_only = front.load_only();
     let retired = front.retired();
@@ -498,6 +512,23 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         if let Some(mut cfg) = prompts {
             cfg.ends = mode != Some("--serve");
             gaudium::prompt_store::configure(cfg);
+        }
+        let opens = matches!(mode, Some("--serve" | "--generate" | "--embed" | "--fp8-calibrate" | "--kv-calibrate" | "--vision-suite"));
+        // the last steps: for a line that has passed every other check, and in a process that still has one thread
+        let ready = if own_card_args > 0 && !opens {
+            Err(gaudium::own_card::no_card_command())
+        } else if opens && live {
+            // Install all process environment variables while single-threaded and before any vendor library is loaded;
+            // only then inspect the driver library (with signal dispositions saved and restored).
+            let card = if own_card_args > 0 { gaudium::own_card::take() } else { Ok(()) };
+            card.and_then(|()| gaudium::stock_config::supply())
+                .and_then(|()| if own_card_args > 0 { gaudium::own_card::check_driver_library() } else { Ok(()) })
+        } else {
+            Ok(())
+        };
+        if let Err(e) = ready {
+            eprintln!("FAIL: {e}");
+            process::exit(2);
         }
     };
     Some((front, setup))
@@ -807,9 +838,8 @@ pub(super) fn check_direct_options(
     diagnostic: Option<&str>,
     sample_check: bool,
 ) -> Result<(), String> {
-    let direct = flags.contains(&"--q4-direct");
-    let fusion = direct && flags.contains(&"--dfusion-file");
-    let verify = direct && (fusion || flags.contains(&"--spec"));
+    let fusion = flags.contains(&"--dfusion-file");
+    let verify = fusion || flags.contains(&"--spec");
     if verify {
         if !fusion && !flags.contains(&"--draft-model") {
             return Err("Direct Qwen4 speculation needs --spec dflash2 --draft-model DIR".into());
@@ -829,7 +859,7 @@ pub(super) fn check_direct_options(
     if let Some(name) = diagnostic.filter(|_| fp8 || ctx != KV_CHUNK || flags.iter().any(|f| images.contains(f))) {
         return Err(format!("{name} runs the diagnostic engine that reads one row a step: BF16 text at context {KV_CHUNK} only. Leave it out for FP8, a longer context or images"));
     }
-    let blocks = direct && diagnostic.is_none();
+    let blocks = diagnostic.is_none();
     let save = flags.contains(&"--q4-save-prefill");
     let resume = flags.contains(&"--q4-resume-prefill");
     if resume && (save || flags.contains(&"--q4-save-readout")) {
@@ -844,18 +874,15 @@ pub(super) fn check_direct_options(
             "--dfusion-file" if fusion => {}
             "--image" | "--image-raw" | "--vision-host" | "--vision-host-mb"
             | "--vision-max-patches" if blocks => {}
-            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" if direct => {}
+            "--q4-direct-g2r1" | "--q4-direct-plan" | "--q4-direct-nic" | "--q4-save-readout" => {}
             "--fp8-act" | "--fp8-cache" if blocks => {}
-            "--kv-cache" if direct => {}
+            "--kv-cache" | "--seed" | "--ple-tier" => {}
             // A repeat replays the first prompt and sampler. The separate
             // capture, forced-token and verification paths have their own state.
             "--repeat" if blocks && !verify && !sample_check
                 && !flags.contains(&"--force-tokens-file") && !flags.contains(&"--score-rows") => {}
-            "--prefix-cache" if direct && !save && !resume && !flags.contains(&"--q4-save-readout") => {}
-            "--seed" if direct || save || resume => {}
-            "--top-p" | "--top-k" | "--min-p" | "--sampling" if (direct || resume) && !save => {}
-            "--cache-dir" | "--no-cache" if (save || resume) && !direct => {}
-            "--ple-tier" if direct || save || resume => {}
+            "--prefix-cache" if !save && !resume && !flags.contains(&"--q4-save-readout") => {}
+            "--top-p" | "--top-k" | "--min-p" | "--sampling" if !save => {}
             "--q4-save-prefill"
             | "--q4-resume-prefill"
             | "--generate"
@@ -890,13 +917,12 @@ pub(super) fn check_direct_options(
     }
     if !temperature.is_finite()
         || temperature < 0.0
-        || (!direct && !resume && temperature != 0.0)
         || !(matches!(precision, WeightPrecision::Bf16 | WeightPrecision::Auto)
             || (blocks && fp8))
         || (ctx != KV_CHUNK && !(blocks && ctx.is_multiple_of(KV_CHUNK) && (KV_CHUNK..=1_048_576).contains(&ctx)))
     {
         return Err(
-            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576 (4096 for a Wave comparison), a finite nonnegative temperature and greedy saves".into(),
+            "Qwen4 Direct requires BF16 (or converted FP8 without a diagnostic option), a context that is a multiple of 4096 up to 1048576, a finite nonnegative temperature and greedy saves".into(),
         );
     }
     Ok(())

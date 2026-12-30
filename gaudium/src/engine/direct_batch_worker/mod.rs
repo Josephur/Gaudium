@@ -256,7 +256,30 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     both(served.map(drop), closed.map_err(|e| format!("Direct batch close: {e}"))).map_err(|e| e.to_string())
 }
 
-use super::direct_batch_pick::{Control, HostRows, LANE_DRAFTS, LIST, ROW};
+/// Human-readable representation of a worker wire version (`G4DRAW05`, or hex if non-ASCII).
+pub(super) fn format_wire_version(version: u64) -> String {
+    let bytes = version.to_le_bytes();
+    if bytes.iter().all(|b| b.is_ascii_graphic()) {
+        std::str::from_utf8(&bytes).unwrap_or_default().to_owned()
+    } else {
+        format!("0x{version:016x}")
+    }
+}
+
+/// Refuses a worker wire version mismatch with a clear message naming both sides.
+pub(super) fn check_wire_version(profile: WorkerProfile, got: u64) -> Reply<()> {
+    if got != profile.version {
+        return Err(format!(
+            "incompatible {} worker wire version: got {}, expected {}",
+            profile.long_name,
+            format_wire_version(got),
+            format_wire_version(profile.version),
+        ));
+    }
+    Ok(())
+}
+
+use super::direct_batch_pick::{Control, HostRows, LANE_DRAFTS, LIST, ROW, ROW_LOGPROB};
 use super::direct_audio::{AudioInput, Clip};
 use super::direct_feed::{self, Feed, Launch};
 use super::direct_image::ImageLimits;

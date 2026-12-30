@@ -826,6 +826,11 @@ impl Store {
         }
         // TODO(rusty-bends-overhaul): cancellation observed before publication leaves only an unfinished file, removed on drop.
         card.before_publish().map_err(Fault::Card)?;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if crate::panic_guard::memory_is_in_doubt() {
+            // (its sums were made of what is in memory, so nothing would tell later)
+            return Err(Fault::File("a fault signal may have damaged it".into()));
+        }
         fs::rename(&temp.0, &path).map_err(&fault)?;
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
         names.warm = None;
@@ -1518,6 +1523,44 @@ mod tests {
         assert!(reader.read(&mut buf).is_err());
         assert!(buf.iter().all(|&x| x == 42));
         assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// In a process of its own, which ends behind the fault.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    #[allow(unsafe_code)]
+    fn behind_a_fault_of_memory_no_prompt_gets_its_name() {
+        const CASE: &str = "GAUDIUM_TEST_PROMPT_BEHIND_A_FAULT";
+        let Ok(signal) = std::env::var(CASE) else {
+            for signal in ["11", "4"] {
+                let run = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                    .env(CASE, signal)
+                    .output()
+                    .unwrap();
+                assert!(String::from_utf8_lossy(&run.stdout).contains("1 passed"), "{signal}: {run:?}");
+            }
+            return;
+        };
+        extern "C" {
+            fn raise(signal: i32) -> i32;
+        }
+        crate::signals::install();
+        crate::panic_guard::install().unwrap();
+        let signal: i32 = signal.parse().unwrap();
+        let d = dir(&format!("behind-a-fault-{signal}"));
+        let s = store(&d, "BF16");
+        s.write(&[1, 2], [32, 0], &mut Fake { state: vec![1; 32], at: 0 }).unwrap();
+        // SAFETY: the guard parks the thread.
+        std::thread::spawn(move || unsafe { raise(signal) });
+        while !crate::signals::term_requested() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // (a panic of Rattle code damages no memory)
+        let written = s.write(&[2, 3], [32, 0], &mut Fake { state: vec![1; 32], at: 0 });
+        assert_eq!(written.is_ok(), signal == 4, "{signal}: {written:?}");
+        assert_eq!(fs::read_dir(&d).unwrap().count(), if signal == 4 { 2 } else { 1 });
         fs::remove_dir_all(d).unwrap();
     }
 

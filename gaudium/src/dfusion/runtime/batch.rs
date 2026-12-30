@@ -28,7 +28,7 @@ impl BatchTeacher {
             Some(tok) => tok,
             None => Arc::new(Tokenizer::from_model_dir(&cfg.model_dir).map_err(|e| e.to_string())?),
         };
-        let runtime = Runtime::bind(options, cfg, true, tok, backend, true)?;
+        let runtime = Runtime::bind(options, cfg, tok, backend, true)?;
         Ok(Some(Self {
             runtime,
             max_ctx: cfg.max_ctx,

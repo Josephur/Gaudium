@@ -397,7 +397,7 @@ pub(super) mod cases {
             (Some(Qwen3), Some("M-DFlash2"), 1, true),
             (Some(Qwen35Moe), Some("M-DFlash2"), 1, true),
             (Some(Qwen35Dense), Some("M-DSpine"), 1, false),
-            (None, Some("M-DSpine"), 1, true),
+            (None, Some("M-DSpine"), 1, false),
             (None, Some("M-DFlash2"), 1, false),
             (None, None, 1, false),
         ] {

@@ -57,9 +57,6 @@ fn apply(state: &AppState, idx: usize, selection: Selection) -> Result<String, (
     } else {
         selection
     };
-    if !state.is_direct(idx) {
-        return Err((400, "live weight patches are unavailable on this engine".into()));
-    }
     reload(state, idx, selection)
 }
 

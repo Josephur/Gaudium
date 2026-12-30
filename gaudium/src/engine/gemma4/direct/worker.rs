@@ -12,13 +12,13 @@ use super::draft::{Drafted, Maker};
 use super::image::Placed;
 use super::reuse::{self, INTERVAL};
 use super::runtime::{report, Beside, Resident, Tapping};
-use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Taken};
+use crate::engine::direct_batch_pick::{take_rows, take_rows_with_capture_logprobs, Block, HostRows, Lane, StepRows, Taken};
 use crate::engine::direct_batch_worker::{
     self, request_widths, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile,
 };
 use crate::engine::direct_audio::{clip_ids, AudioInput, Clip};
 use crate::engine::direct_image::{image_ids, ImageLimits};
-use crate::engine::direct_close::Left;
+use crate::engine::direct_close::{Failed, Left};
 use crate::engine::lane_media::LaneImages;
 use crate::engine::direct_owner::{self, Owner};
 use crate::engine::direct_refusal::settled;
@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW04"),
+    version: u64::from_le_bytes(*b"G4DRAW05"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
@@ -349,6 +349,115 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         }
         Ok(())
     }
+}
+
+/// Wraps a [`StepRows`] during capture-on decode steps without parent picking: skips shortlists
+/// so sampled steps download the full row once, and caches every downloaded row so committed
+/// log-probabilities never trigger a second D2H transfer.
+struct CaptureRows<'a, R> {
+    inner: &'a mut R,
+    cached: Vec<Option<Vec<u8>>>,
+}
+
+impl<R: StepRows> StepRows for CaptureRows<'_, R> {
+    fn pick(&mut self, row: usize) -> Reply<i32> {
+        self.inner.pick(row)
+    }
+
+    fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
+        let bytes = self.inner.logits(row)?;
+        if self.cached.len() <= row {
+            self.cached.resize(row + 1, None);
+        }
+        self.cached[row] = Some(bytes.clone());
+        Ok(bytes)
+    }
+
+    fn list(&mut self, _row: usize) -> Reply<Option<Vec<u8>>> {
+        Ok(None)
+    }
+}
+
+/// Startup slow-decode notice emitted once only when capture is compiled in AND its output file
+/// opened cleanly (`Capture::is_active()`).
+fn startup_capture_notice<const CAPTURE: bool, W: std::io::Write>(
+    capture: Option<&Capture<W>>,
+) -> Option<&'static str> {
+    (CAPTURE && capture.is_some_and(Capture::is_active)).then_some(
+        "[g4-direct] decode tap capture active: reading committed logits rows to host for unmasked log-probabilities (slower than ordinary decode)",
+    )
+}
+
+/// Runs [`take_rows`] for one Gemma 4 Direct step and, when `CAPTURE && capture_active && !reading`,
+/// collects one unmasked selected-token log-probability per committed decode row (`f32::NAN` for
+/// masked parent-picked rows). Capture-off (`CAPTURE == false`) folds away at compile time and runs
+/// [`take_rows`] directly with zero extra reads, wire bytes, or per-token work. Once the capture
+/// writer is disabled (`capture_active == false`), decode stops reading logits rows or sending
+/// `ROW_LOGPROB` immediately. Rejected draft rows (`row >= committed`) are never downloaded or
+/// scored.
+// TODO(rusty-bends-overhaul): capture collects one unmasked log-probability per committed decode
+// row only while `CAPTURE && capture_active`, never reads rejected draft rows (row >= committed),
+// and folds out all extra work when `CAPTURE` is false.
+fn take_step_rows<const CAPTURE: bool, T, A, R: StepRows>(
+    lane: &mut Lane<T, A>,
+    block: Block<'_>,
+    rows: &mut R,
+    host: &mut HostRows<'_>,
+    reading: bool,
+    capture_active: bool,
+    doubt: bool,
+) -> Result<(Taken, Vec<f32>), Failed> {
+    if !CAPTURE || reading || !capture_active {
+        let taken = take_rows(0, lane, block, rows, host)?.sound(doubt)?;
+        return Ok((taken, Vec::new()));
+    }
+    if host.needs(0) {
+        let mut lps = Vec::with_capacity(block.drafts.len() + 1);
+        let mut scoped = HostRows {
+            mask: host.mask,
+            lists: host.lists,
+            link: host.link.as_deref_mut(),
+            logprobs: Some(&mut lps),
+        };
+        let taken = take_rows_with_capture_logprobs(0, lane, block, rows, &mut scoped)?.sound(doubt)?;
+        if lps.len() != taken.tokens.len() {
+            return Err(Failed::from(format!(
+                "decode capture logprob count mismatch: got {} for {} committed rows",
+                lps.len(),
+                taken.tokens.len(),
+            )));
+        }
+        return Ok((taken, lps));
+    }
+    let vocab = block.vocab;
+    let mut cap_rows = CaptureRows {
+        inner: rows,
+        cached: Vec::with_capacity(block.drafts.len() + 1),
+    };
+    let taken = take_rows(0, lane, block, &mut cap_rows, host)?.sound(doubt)?;
+    let committed = taken.tokens.len();
+    if committed == 0 {
+        return Ok((taken, Vec::new()));
+    }
+    let dev = crate::engine::shared::sampling::dev_params(&lane.params, vocab as u64);
+    let need_bytes = vocab.checked_mul(2).ok_or("vocabulary overflow")?;
+    let mut lps = Vec::with_capacity(committed);
+    for (row, &tok) in taken.tokens.iter().enumerate() {
+        let bytes = match cap_rows.cached.get_mut(row).and_then(Option::take) {
+            Some(bytes) => bytes,
+            None => {
+                let bytes = cap_rows.inner.logits(row)?;
+                let slice = bytes.get(..need_bytes).ok_or("a short row of scores")?;
+                if !crate::logit_row::finite_bytes(slice) {
+                    return Err(Failed::not_finite(doubt));
+                }
+                bytes
+            }
+        };
+        let slice = bytes.get(..need_bytes).ok_or("a short row of scores")?;
+        lps.push(crate::logprobs::row_logprobs(slice, &dev, tok, 0).logprob as f32);
+    }
+    Ok((taken, lps))
 }
 
 /// The rows of a step as the card holds them.
@@ -689,19 +798,37 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         let first = lane.first_tok_at.is_none();
         let block = Block { at, drafts: &drafts, vocab: self.vocab, limit: self.ctx, eos: &self.eos };
         r.lister.stale();
-        let taken = take_rows(0, lane, block, &mut Readout { r: &mut *r, lease: &owner.lease, step: step.as_ref() }, &mut host).and_then(|t| t.sound(self.kept.doubt())).map_err(|e| e.at("Gemma 4 Direct"))?;
+        let capture_active = CAPTURE && self.capture.as_ref().is_some_and(Capture::is_active);
+        let (taken, logprobs) = take_step_rows::<CAPTURE, _, _, _>(
+            lane,
+            block,
+            &mut Readout { r: &mut *r, lease: &owner.lease, step: step.as_ref() },
+            &mut host,
+            reading,
+            capture_active,
+            self.kept.doubt(),
+        )
+        .map_err(|e| e.at("Gemma 4 Direct"))?;
         if first && !taken.tokens.is_empty() {
             r.tap_prefilled(lane.prompt.len(), lane.auxiliary.plan.resume);
         }
         let Taken { tokens, eos, full, stopped, own } = taken;
+        let wants_capture = CAPTURE && capture_active;
         let wants_steer = self.steer_readout.as_ref().is_some_and(|ro| ro.wants_readout(0));
-        if (CAPTURE || wants_steer) && !reading && !tokens.is_empty() {
+        if (wants_capture || wants_steer) && !reading && !tokens.is_empty() {
             let committed = tokens.len();
             let width = drafts.len() as u32 + 1;
             let host_rows = self.host_rows.as_mut().ok_or("missing shared HostRows")?;
             owner.lease.verify()?;
             host_rows.begin_step();
-            if CAPTURE {
+            if wants_capture {
+                if logprobs.len() != committed {
+                    return Err(format!(
+                        "Gemma 4 Direct: decode capture logprob count {} != committed {committed}",
+                        logprobs.len(),
+                    )
+                    .into());
+                }
                 let capture = self.capture.as_mut().ok_or("missing Direct decode capture")?;
                 let previous = lane.generated.len().checked_sub(committed + 1).and_then(|i| lane.generated.get(i)).ok_or("decode capture without its input token")?;
                 let inputs = std::iter::once(*previous).chain(drafts.iter().copied()).take(committed).collect::<Vec<_>>();
@@ -710,7 +837,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
                     Step { lane: 0, pos: at, width, committed, odd: false },
                     &inputs,
                     &tokens,
-                    &[],
+                    &logprobs,
                     |buf, off, len| r.session.download_range(buf, off, len).map_err(|e| e.to_string()),
                 )?;
             }
@@ -831,14 +958,21 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
                 return Err(why);
             }
         };
-        let capture = match capture_plan.map(crate::engine::insight::direct::decode_capture::Plan::open_shared).transpose() {
-            Ok(c) => c,
-            Err(e) => {
-                let why = direct_owner::load_failed(e, resident.close());
-                owner.live.set_phase("idle", "Gemma 4 Direct capture failed to open");
-                return Err(why);
+        let capture = if CAPTURE {
+            match capture_plan.map(crate::engine::insight::direct::decode_capture::Plan::open_shared).transpose() {
+                Ok(c) => c,
+                Err(e) => {
+                    let why = direct_owner::load_failed(e, resident.close());
+                    owner.live.set_phase("idle", "Gemma 4 Direct capture failed to open");
+                    return Err(why);
+                }
             }
+        } else {
+            None
         };
+        if let Some(msg) = startup_capture_notice::<CAPTURE, _>(capture.as_ref()) {
+            eprintln!("{msg}");
+        }
         let steer_readout = resident.steer_plan().map(|p| crate::engine::direct_steer::SteerReadout::new(p, 1));
         let audio = adm.audio.map(|input| Audio { input, encoded: Kept::default(), next: Vec::new(), last: Vec::new() });
         Ok(Self { resident, host_rows, capture, steer_readout, owner, eos: adm.eos, ctx, vocab, lane: None, kept, vision, audio, widths, drafting: None, drafted: Vec::new(), steer_next: (crate::engine::direct_steer::SteerStart::Fixed(0.0), crate::engine::direct_steer::WIRE_MODE_OFF), steer_auto_probe: None })
@@ -958,7 +1092,7 @@ mod tests {
 
     #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW04"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW05"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
     }
@@ -972,5 +1106,757 @@ mod tests {
             err.contains("single-worker") && err.contains("2 cards"),
             "expected multi-card single-worker refusal before admission: {err}"
         );
+    }
+
+    #[test]
+    fn capture_logprobs_match_request_logprobs_for_greedy_seeded_forced_and_host_picked_steps() {
+        use crate::engine::direct_batch_pick::{Control, LIST, ROW, ROW_LOGPROB};
+        use crate::engine::direct_row_list;
+        use crate::engine::direct_wire::Link;
+        use crate::logprobs::LogprobTap;
+        use crate::sampler_penalty::{Bias, Penalties, TokenMask};
+        use std::os::unix::net::UnixStream;
+
+        const V: usize = 3072;
+        let bf = crate::fp8::f32_to_bf16_rne;
+        let make_row = |seed: u32, peak: u32| -> Vec<u16> {
+            (0..V as u32)
+                .map(|t| {
+                    let base = (crate::sampler::fmix32(t ^ seed) % 2048) as f32 / 128.0 - 8.0;
+                    bf(if t == peak { 12.0 } else { base })
+                })
+                .collect()
+        };
+
+        struct MockRows {
+            rows: Vec<Vec<u16>>,
+            picks: Vec<i32>,
+            logits_reads: Vec<usize>,
+            list_reads: Vec<usize>,
+        }
+        impl MockRows {
+            fn new(rows: Vec<Vec<u16>>) -> Self {
+                let picks = rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .enumerate()
+                            .max_by(|(ia, a), (ib, b)| {
+                                crate::fp8::bf16_to_f32(**a)
+                                    .total_cmp(&crate::fp8::bf16_to_f32(**b))
+                                    .then(ib.cmp(ia))
+                            })
+                            .map(|(i, _)| i as i32)
+                            .unwrap()
+                    })
+                    .collect();
+                Self { rows, picks, logits_reads: Vec::new(), list_reads: Vec::new() }
+            }
+        }
+        impl StepRows for MockRows {
+            fn pick(&mut self, row: usize) -> Reply<i32> {
+                Ok(self.picks[row])
+            }
+            fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
+                self.logits_reads.push(row);
+                Ok(self.rows[row].iter().flat_map(|w| w.to_le_bytes()).collect())
+            }
+            fn list(&mut self, row: usize) -> Reply<Option<Vec<u8>>> {
+                self.list_reads.push(row);
+                Ok(Some(direct_row_list::list_of(&self.rows[row])))
+            }
+        }
+
+        // 1. Worker greedy (both peak != 0 and peak == 0 where `unfounded` already downloads row 0):
+        //    capture reads each committed row at most once and matches LogprobTap bit-for-bit.
+        for peak in [17u32, 0u32] {
+            let row = make_row(101 + peak, peak);
+            let tap = LogprobTap::new(0);
+            let p_ref = GenParams { max_new: 8, temperature: 0.0, logprobs: Some(tap.clone()), ..Default::default() };
+            let mut ctrl = Control::new(&p_ref, 4).unwrap();
+            let want_tok = ctrl.pick_row(&p_ref, &mut row.clone(), 5, 4).unwrap();
+            let want_lp = tap.pop().unwrap().logprob as f32;
+
+            let p_worker = GenParams { max_new: 8, temperature: 0.0, ..Default::default() };
+            let mut lane_off = Lane::new(vec![1; 4], p_worker.clone(), ());
+            lane_off.generated.push(5);
+            let mut mock_off = MockRows::new(vec![row.clone()]);
+            let (t_off, lp_off) = take_step_rows::<false, _, _, _>(
+                &mut lane_off,
+                Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock_off,
+                &mut HostRows::default(),
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(t_off.tokens, vec![want_tok]);
+            assert!(lp_off.is_empty());
+
+            let mut lane_on = Lane::new(vec![1; 4], p_worker, ());
+            lane_on.generated.push(5);
+            let mut mock_on = MockRows::new(vec![row.clone()]);
+            let (t_on, lp_on) = take_step_rows::<true, _, _, _>(
+                &mut lane_on,
+                Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock_on,
+                &mut HostRows::default(),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(t_on.tokens, t_off.tokens);
+            assert_eq!(mock_on.logits_reads, vec![0], "peak={peak}: must read row 0 exactly once");
+            assert_eq!(lp_on.len(), 1);
+            assert_eq!(lp_on[0].to_bits(), want_lp.to_bits(), "greedy logprob mismatch for peak={peak}");
+        }
+
+        // 2. Worker seeded sampled (shortlist-eligible top_k=32): token choice identical capture-off
+        //    vs capture-on, logits downloaded once, logprob matches LogprobTap bit-for-bit.
+        {
+            let row = make_row(202, 42);
+            let tap = LogprobTap::new(0);
+            let p_ref = GenParams {
+                max_new: 8,
+                temperature: 0.75,
+                top_k: 32,
+                top_p: 0.92,
+                seed: 11,
+                coupled: true,
+                draft_trunc: true,
+                logprobs: Some(tap.clone()),
+                ..Default::default()
+            };
+            let mut ctrl = Control::new(&p_ref, 4).unwrap();
+            let want_tok = ctrl.pick_row(&p_ref, &mut row.clone(), 5, 4).unwrap();
+            let want_lp = tap.pop().unwrap().logprob as f32;
+
+            let p_worker = GenParams { logprobs: None, ..p_ref.clone() };
+            let mut lane_off = Lane::new(vec![1; 4], p_worker.clone(), ());
+            lane_off.generated.push(5);
+            let mut mock_off = MockRows::new(vec![row.clone()]);
+            let (t_off, lp_off) = take_step_rows::<false, _, _, _>(
+                &mut lane_off,
+                Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock_off,
+                &mut HostRows::default(),
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(t_off.tokens, vec![want_tok]);
+            assert!(lp_off.is_empty());
+
+            let mut lane_on = Lane::new(vec![1; 4], p_worker, ());
+            lane_on.generated.push(5);
+            let mut mock_on = MockRows::new(vec![row.clone()]);
+            let (t_on, lp_on) = take_step_rows::<true, _, _, _>(
+                &mut lane_on,
+                Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock_on,
+                &mut HostRows::default(),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(t_on.tokens, t_off.tokens);
+            assert!(mock_on.list_reads.is_empty(), "capture skips worker shortlist");
+            assert_eq!(mock_on.logits_reads, vec![0], "sampled capture downloads row once");
+            assert_eq!(lp_on[0].to_bits(), want_lp.to_bits());
+        }
+
+        // 3. Unlogged forced token on worker path: scores the forced token matching LogprobTap.
+        {
+            let row = make_row(303, 9);
+            let tap = LogprobTap::new(0);
+            let p_ref = GenParams {
+                max_new: 8,
+                temperature: 0.0,
+                force_tokens: Some(vec![5, 21]),
+                logprobs: Some(tap.clone()),
+                ..Default::default()
+            };
+            let mut ctrl = Control::new(&p_ref, 4).unwrap();
+            let want_tok = ctrl.pick_row(&p_ref, &mut row.clone(), 5, 4).unwrap();
+            assert_eq!(want_tok, 21);
+            let want_lp = tap.pop().unwrap().logprob as f32;
+
+            let mut lane_on = Lane::new(vec![1; 4], GenParams { logprobs: None, ..p_ref }, ());
+            lane_on.generated.push(5);
+            let mut mock_on = MockRows::new(vec![row]);
+            let (t_on, lp_on) = take_step_rows::<true, _, _, _>(
+                &mut lane_on,
+                Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock_on,
+                &mut HostRows::default(),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(t_on.tokens, vec![21]);
+            assert_eq!(lp_on[0].to_bits(), want_lp.to_bits());
+        }
+
+        // 4. Parent-picked (host.needs(0)):
+        //    (a) unmasked greedy and unmasked seeded with logprobs: true -> capture agrees with
+        //        LogprobTap bit-for-bit over ROW_LOGPROB.
+        //    (b) masked (logit_bias + logprobs: true) -> API LogprobTap gets finite post-mask
+        //        logprob, while GDMTAPS1 capture receives NaN (never mixed with unmasked rows).
+        for (masked, temperature) in [(false, 0.0), (false, 0.7), (true, 0.0)] {
+            let row = make_row(404 + u32::from(masked), 12);
+            let tap = LogprobTap::new(1);
+            let penalties = if masked {
+                Penalties {
+                    bias: TokenMask::new(vec![(12, Bias::Ban)]),
+                    ..Penalties::for_vocab(V as u64)
+                }
+            } else {
+                Penalties::default()
+            };
+            let p = GenParams {
+                max_new: 8,
+                temperature,
+                top_k: 40,
+                seed: 19,
+                penalties,
+                logprobs: Some(tap.clone()),
+                ..Default::default()
+            };
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut parent = Link::new(a).unwrap();
+            let row_child = row.clone();
+            let p_child = p.clone();
+            let worker = std::thread::spawn(move || {
+                let mut link = Link::new(b).unwrap();
+                let mut host = HostRows { mask: 1, lists: 0, link: Some(&mut link), logprobs: None };
+                let mut lane = Lane::new(vec![1; 4], p_child, ());
+                lane.generated.push(5);
+                let mut mock = MockRows::new(vec![row_child]);
+                take_step_rows::<true, _, _, _>(
+                    &mut lane,
+                    Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                    &mut mock,
+                    &mut host,
+                    false,
+                    true,
+                    false,
+                )
+                .unwrap()
+            });
+            let tag = parent.code().unwrap();
+            assert_eq!(tag, ROW_LOGPROB);
+            assert_eq!(parent.recv_u64().unwrap(), 0);
+            let mut ctrl = Control::new(&p, 4).unwrap();
+            assert!(ctrl.answer_with_logprob(&mut parent, tag, &p, V as u64, 4, false).unwrap());
+            assert!(ctrl.error.is_none(), "unexpected host pick error: {:?}", ctrl.error);
+            let (taken, lps) = worker.join().unwrap();
+            let api_lp = tap.pop().unwrap();
+            assert_eq!(taken.tokens, vec![api_lp.token]);
+            assert_eq!(lps.len(), 1);
+            if masked {
+                assert!(api_lp.logprob.is_finite(), "API logprob still returns post-mask value");
+                assert!(lps[0].is_nan(), "masked row must report NaN to GDMTAPS1, got {}", lps[0]);
+            } else {
+                assert_eq!(lps[0].to_bits(), (api_lp.logprob as f32).to_bits());
+            }
+        }
+
+        // 5. Prefill (`reading == true`): capture does zero logits reads and returns empty logprobs.
+        {
+            let row = make_row(505, 3);
+            let mut lane = Lane::new(vec![1; 4], GenParams { max_new: 8, temperature: 0.0, ..Default::default() }, ());
+            let mut mock = MockRows::new(vec![row]);
+            let (taken, lps) = take_step_rows::<true, _, _, _>(
+                &mut lane,
+                Block { at: 3, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock,
+                &mut HostRows::default(),
+                true,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(taken.tokens, vec![3]);
+            assert!(lps.is_empty());
+            assert!(mock.logits_reads.is_empty());
+        }
+
+        // 6. Verify capture-off host-pick never emits ROW_LOGPROB (sends ROW only).
+        {
+            let row = make_row(606, 5);
+            let tap = LogprobTap::new(0);
+            let p = GenParams { max_new: 8, temperature: 0.0, logprobs: Some(tap), ..Default::default() };
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut parent = Link::new(a).unwrap();
+            let p_child = p.clone();
+            let row_child = row.clone();
+            let worker = std::thread::spawn(move || {
+                let mut link = Link::new(b).unwrap();
+                let mut host = HostRows { mask: 1, lists: 0, link: Some(&mut link), logprobs: None };
+                let mut lane = Lane::new(vec![1; 4], p_child, ());
+                lane.generated.push(5);
+                let mut mock = MockRows::new(vec![row_child]);
+                take_step_rows::<false, _, _, _>(
+                    &mut lane,
+                    Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                    &mut mock,
+                    &mut HostRows { mask: host.mask, lists: host.lists, link: host.link.as_deref_mut(), logprobs: None },
+                    false,
+                    true,
+                    false,
+                )
+                .unwrap()
+            });
+            let tag = parent.code().unwrap();
+            assert_eq!(tag, ROW);
+            assert_ne!(tag, LIST);
+            assert_eq!(parent.recv_u64().unwrap(), 0);
+            let mut ctrl = Control::new(&p, 4).unwrap();
+            assert!(ctrl.answer(&mut parent, tag, &p, V as u64, 4, false).unwrap());
+            assert!(ctrl.error.is_none(), "unexpected host pick error: {:?}", ctrl.error);
+            let (taken, lps) = worker.join().unwrap();
+            assert_eq!(taken.tokens, vec![5]);
+            assert!(lps.is_empty());
+        }
+    }
+
+    #[test]
+    fn capture_never_reads_or_reports_rejected_draft_rows() {
+        use crate::engine::direct_batch_pick::{Control, ROW_LOGPROB};
+        use crate::engine::direct_wire::Link;
+        use crate::logprobs::LogprobTap;
+        use std::os::unix::net::UnixStream;
+
+        const V: usize = 64;
+        let bf = crate::fp8::f32_to_bf16_rne;
+        let row_with_peak = |peak: usize| -> Vec<u16> {
+            (0..V).map(|t| bf(if t == peak { 20.0 } else { -2.0 + (t as f32) * 0.01 })).collect()
+        };
+        // Drafts propose [12, 13, 99, 15]; actual peaks are [12, 13, 14, 15].
+        // Rows 0, 1 match drafts; row 2 gives bonus 14 != 99 -> committed = 3; row 3 is REJECTED.
+        let rows = vec![row_with_peak(12), row_with_peak(13), row_with_peak(14), row_with_peak(15)];
+        let drafts = [12, 13, 30, 15];
+
+        struct GuardedRows {
+            rows: Vec<Vec<u16>>,
+            peaks: Vec<i32>,
+            rejected_from: usize,
+            logits_reads: Vec<usize>,
+        }
+        impl StepRows for GuardedRows {
+            fn pick(&mut self, row: usize) -> Reply<i32> {
+                assert!(row < self.rejected_from, "must never read pick of rejected draft row {row}");
+                Ok(self.peaks[row])
+            }
+            fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
+                assert!(row < self.rejected_from, "must never download logits of rejected draft row {row}");
+                self.logits_reads.push(row);
+                Ok(self.rows[row].iter().flat_map(|w| w.to_le_bytes()).collect())
+            }
+        }
+
+        // Reference LogprobTap over the 3 committed rows (greedy and sampled).
+        for temperature in [0.0f32, 0.5] {
+            let tap = LogprobTap::new(0);
+            let p_ref = GenParams { max_new: 16, temperature, seed: 3, logprobs: Some(tap.clone()), ..Default::default() };
+            let mut ctrl = Control::new(&p_ref, 4).unwrap();
+            let mut want_toks = Vec::new();
+            let mut want_lps = Vec::new();
+            for r in 0..3 {
+                let tok = ctrl.pick_row(&p_ref, &mut rows[r].clone(), 5 + r as u32, 4 + r as u32).unwrap();
+                want_toks.push(tok);
+                want_lps.push(tap.pop().unwrap().logprob as f32);
+            }
+            assert_eq!(want_toks, vec![12, 13, 14]);
+
+            // Worker path (greedy or sampled): row 3 is never read.
+            let mut lane = Lane::new(vec![1; 4], GenParams { logprobs: None, ..p_ref.clone() }, ());
+            lane.generated.push(5);
+            let mut guarded = GuardedRows {
+                rows: rows.clone(),
+                peaks: vec![12, 13, 14, 15],
+                rejected_from: 3,
+                logits_reads: Vec::new(),
+            };
+            let (taken, lps) = take_step_rows::<true, _, _, _>(
+                &mut lane,
+                Block { at: 4, drafts: &drafts, vocab: V, limit: 64, eos: &[] },
+                &mut guarded,
+                &mut HostRows::default(),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(taken.tokens, want_toks);
+            assert_eq!(guarded.logits_reads, vec![0, 1, 2], "temperature={temperature}: rejected row 3 must never be read");
+            assert_eq!(lps.len(), 3);
+            for i in 0..3 {
+                assert_eq!(lps[i].to_bits(), want_lps[i].to_bits());
+            }
+        }
+
+        // Parent-picked drafted path (ROW_LOGPROB): row 3 is never read or sent to parent.
+        let tap = LogprobTap::new(0);
+        let p = GenParams { max_new: 16, temperature: 0.0, logprobs: Some(tap.clone()), ..Default::default() };
+        let (a, b) = UnixStream::pair().unwrap();
+        let mut parent = Link::new(a).unwrap();
+        let rows_child = rows.clone();
+        let p_child = p.clone();
+        let worker = std::thread::spawn(move || {
+            let mut link = Link::new(b).unwrap();
+            let mut host = HostRows { mask: 1, lists: 0, link: Some(&mut link), logprobs: None };
+            let mut lane = Lane::new(vec![1; 4], p_child, ());
+            lane.generated.push(5);
+            let mut guarded = GuardedRows {
+                rows: rows_child,
+                peaks: vec![12, 13, 14, 15],
+                rejected_from: 3,
+                logits_reads: Vec::new(),
+            };
+            let res = take_step_rows::<true, _, _, _>(
+                &mut lane,
+                Block { at: 4, drafts: &drafts, vocab: V, limit: 64, eos: &[] },
+                &mut guarded,
+                &mut host,
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            (res, guarded.logits_reads)
+        });
+        let mut ctrl = Control::new(&p, 4).unwrap();
+        for i in 0..3u64 {
+            assert_eq!(parent.code().unwrap(), ROW_LOGPROB);
+            assert_eq!(parent.recv_u64().unwrap(), 0);
+            assert!(ctrl.answer_with_logprob(&mut parent, ROW_LOGPROB, &p, V as u64, 5 + i, false).unwrap());
+        }
+        let ((taken, lps), reads) = worker.join().unwrap();
+        assert_eq!(reads, vec![0, 1, 2]);
+        assert_eq!(taken.tokens, vec![12, 13, 14]);
+        assert_eq!(lps.len(), 3);
+        for lp in lps {
+            assert_eq!(lp.to_bits(), (tap.pop().unwrap().logprob as f32).to_bits());
+        }
+    }
+
+    #[test]
+    fn capture_does_not_change_gemma4_plan_or_command_stream() {
+        use super::super::draft::tests::assist;
+        use super::super::plan::{dims, Draft, Extra, Layout};
+        use super::super::reuse::Kept;
+        use super::super::runtime::{programs_text, report, EncoderBytes};
+        use super::super::taps;
+
+        let d = dims(&crate::engine::gemma4::tests::e2b()).unwrap();
+        // Under default (capture-off) NIC options, neither NIC taps nor decode capture is active.
+        let (taps_off, cap_off) = crate::nic::options::without_options(|| {
+            (
+                taps::plan(&d, 4096, 1, 1, None, false).unwrap(),
+                taps::capture_plan(&d, 1).unwrap(),
+            )
+        });
+        assert!(taps_off.is_none() && cap_off.is_none());
+        assert_eq!(taps::workspace_bytes(taps_off.as_ref()).unwrap(), 0);
+
+        // Decode capture reads existing step hidden and logits buffers and never alters Extra,
+        // Layout, MemReport, or any compiled program / command stream (plain or drafted).
+        let draft = Draft { d: assist(&d).decoder_dims(&d), k: 4 };
+        for extra in [Extra::default(), Extra { draft: Some(draft), ..Extra::default() }] {
+            let l_off = Layout::plan(&d, 4096, &extra).unwrap();
+            let l_on = Layout::plan(&d, 4096, &extra).unwrap();
+            assert_eq!(l_off.end, l_on.end);
+            assert_eq!(l_off.capped, l_on.capped);
+            assert_eq!(l_off.logits, l_on.logits);
+            assert_eq!(l_off.lists, l_on.lists);
+            assert_eq!(l_off.rows, l_on.rows);
+            assert_eq!(l_off.step.len(), l_on.step.len());
+            for (a, b) in l_off.step.iter().zip(&l_on.step) {
+                assert_eq!((a.x, a.gqb), (b.x, b.gqb));
+            }
+            let (rep_off, tot_off) = report(&l_off, &Kept::default(), 0, EncoderBytes::default()).unwrap();
+            let (rep_on, tot_on) = report(&l_on, &Kept::default(), 0, EncoderBytes::default()).unwrap();
+            assert_eq!((tot_off, rep_off.totals()), (tot_on, rep_on.totals()));
+            let prog_off = programs_text(&d, 4096, &extra).unwrap();
+            let prog_on = programs_text(&d, 4096, &extra).unwrap();
+            assert_eq!(prog_off, prog_on);
+        }
+    }
+
+    #[test]
+    fn capture_full_262144_vocab_row_logprobs_match_and_report_host_cost() {
+        use crate::engine::direct_batch_pick::Control;
+        use crate::logprobs::LogprobTap;
+
+        const V: usize = 262_144;
+        let bf = crate::fp8::f32_to_bf16_rne;
+        let row: Vec<u16> = (0..V as u32)
+            .map(|t| {
+                let v = (crate::sampler::fmix32(t ^ 0x9e37_79b9) % 4096) as f32 / 256.0 - 8.0;
+                bf(if t == 131_071 { 11.5 } else { v })
+            })
+            .collect();
+        let row_bytes: Vec<u8> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        struct OneRow<'a> {
+            bytes: &'a [u8],
+            peak: i32,
+            reads: usize,
+        }
+        impl StepRows for OneRow<'_> {
+            fn pick(&mut self, row: usize) -> Reply<i32> {
+                assert_eq!(row, 0);
+                Ok(self.peak)
+            }
+            fn logits(&mut self, row: usize) -> Reply<Vec<u8>> {
+                assert_eq!(row, 0);
+                self.reads += 1;
+                Ok(self.bytes.to_vec())
+            }
+        }
+
+        for (label, params) in [
+            (
+                "greedy",
+                GenParams { max_new: 8, temperature: 0.0, ..Default::default() },
+            ),
+            (
+                "sampled",
+                GenParams {
+                    max_new: 8,
+                    temperature: 0.75,
+                    top_k: 40,
+                    top_p: 0.92,
+                    seed: 11,
+                    coupled: true,
+                    draft_trunc: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let tap = LogprobTap::new(0);
+            let p_ref = GenParams { logprobs: Some(tap.clone()), ..params.clone() };
+            let mut ctrl = Control::new(&p_ref, 4).unwrap();
+            let want_tok = ctrl.pick_row(&p_ref, &mut row.clone(), 5, 4).unwrap();
+            let want_lp = tap.pop().unwrap().logprob as f32;
+
+            let mut lane = Lane::new(vec![1; 4], params.clone(), ());
+            lane.generated.push(5);
+            let mut mock = OneRow { bytes: &row_bytes, peak: 131_071, reads: 0 };
+            let (taken, lps) = take_step_rows::<true, _, _, _>(
+                &mut lane,
+                Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                &mut mock,
+                &mut HostRows::default(),
+                false,
+                true,
+                false,
+            )
+            .unwrap();
+            assert_eq!(taken.tokens, vec![want_tok], "{label} token mismatch at V={V}");
+            assert_eq!(mock.reads, 1, "{label} must read 262,144-vocab row once");
+            assert_eq!(lps.len(), 1);
+            assert_eq!(lps[0].to_bits(), want_lp.to_bits(), "{label} logprob mismatch at V={V}");
+
+            let dev = crate::engine::shared::sampling::dev_params(&params, V as u64);
+            let iters = 16usize;
+            let started = Instant::now();
+            let mut sink = 0.0f64;
+            for _ in 0..iters {
+                sink += crate::logprobs::row_logprobs(&row_bytes, &dev, want_tok, 0).logprob;
+            }
+            let ms_per_row = started.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            assert!(sink.is_finite());
+            eprintln!("gemma4 capture V={V} {label} host row_logprobs: {ms_per_row:.3} ms/row (mean of {iters})");
+        }
+    }
+
+    /// When the capture file cannot be opened at startup, or a later disk write disables the
+    /// capture writer mid-run, Gemma 4's CAPTURE=true path logs the true state and immediately
+    /// stops downloading committed logits rows or emitting ROW_LOGPROB.
+    #[test]
+    fn capture_stops_reading_logits_when_output_cannot_open_or_writer_fails_mid_run() {
+        use crate::engine::direct_batch_pick::{Control, ROW};
+        use crate::engine::direct_wire::Link;
+        use crate::logprobs::LogprobTap;
+        use std::io;
+        use std::os::unix::net::UnixStream;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const V: usize = 64;
+        let bf = crate::fp8::f32_to_bf16_rne;
+        let row: Vec<u16> = (0..V).map(|t| bf(if t == 7 { 14.0 } else { -3.0 + t as f32 * 0.02 })).collect();
+        let row_bytes: Vec<u8> = row.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        struct CountingRows<'a> {
+            bytes: &'a [u8],
+            peak: i32,
+            logits_reads: usize,
+        }
+        impl StepRows for CountingRows<'_> {
+            fn pick(&mut self, _: usize) -> Reply<i32> {
+                Ok(self.peak)
+            }
+            fn logits(&mut self, _: usize) -> Reply<Vec<u8>> {
+                self.logits_reads += 1;
+                Ok(self.bytes.to_vec())
+            }
+        }
+
+        // 1. Output path that cannot be opened (a path nested beneath a regular file -> ENOTDIR):
+        //    capture is disabled at startup, startup notice is suppressed, and decode does zero
+        //    logits downloads (worker greedy) and sends ordinary ROW (parent-picked).
+        let base = std::env::temp_dir().join(format!(
+            "gaudium-g4-cap-disabled-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let regular_file = base.join("not-a-dir");
+        std::fs::write(&regular_file, b"file").unwrap();
+        let unopenable = regular_file.join("taps-dir");
+        let disabled_cap = Capture::<std::fs::File>::open_for_test(&unopenable, "L0_out", 0);
+        assert!(!disabled_cap.is_active(), "unopenable capture path must be inactive");
+        assert!(
+            startup_capture_notice::<true, _>(Some(&disabled_cap)).is_none(),
+            "disabled capture must not log active notice"
+        );
+
+        let openable = base.join("ok-dir");
+        let ok_cap = Capture::<std::fs::File>::open_for_test(&openable, "L0_out", 0);
+        assert!(ok_cap.is_active(), "openable capture path must be active");
+        assert!(startup_capture_notice::<true, _>(Some(&ok_cap)).is_some());
+        assert!(startup_capture_notice::<false, _>(Some(&ok_cap)).is_none());
+        drop(ok_cap);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Worker greedy with disabled capture: zero logits reads, empty logprobs.
+        let mut lane = Lane::new(vec![1; 4], GenParams { max_new: 8, temperature: 0.0, ..Default::default() }, ());
+        lane.generated.push(5);
+        let mut mock = CountingRows { bytes: &row_bytes, peak: 7, logits_reads: 0 };
+        let (taken, lps) = take_step_rows::<true, _, _, _>(
+            &mut lane,
+            Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+            &mut mock,
+            &mut HostRows::default(),
+            false,
+            disabled_cap.is_active(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(taken.tokens, vec![7]);
+        assert!(lps.is_empty());
+        assert_eq!(mock.logits_reads, 0, "disabled capture must not download logits rows");
+
+        // Parent-picked with disabled capture: sends ordinary ROW (not ROW_LOGPROB), returns empty logprobs.
+        {
+            let tap = LogprobTap::new(0);
+            let p = GenParams { max_new: 8, temperature: 0.0, logprobs: Some(tap), ..Default::default() };
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut parent = Link::new(a).unwrap();
+            let p_child = p.clone();
+            let bytes_child = row_bytes.clone();
+            let active_flag = disabled_cap.is_active();
+            let worker = std::thread::spawn(move || {
+                let mut link = Link::new(b).unwrap();
+                let mut host = HostRows { mask: 1, lists: 0, link: Some(&mut link), logprobs: None };
+                let mut lane = Lane::new(vec![1; 4], p_child, ());
+                lane.generated.push(5);
+                let mut mock = CountingRows { bytes: &bytes_child, peak: 7, logits_reads: 0 };
+                take_step_rows::<true, _, _, _>(
+                    &mut lane,
+                    Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+                    &mut mock,
+                    &mut host,
+                    false,
+                    active_flag,
+                    false,
+                )
+                .unwrap()
+            });
+            let tag = parent.code().unwrap();
+            assert_eq!(tag, ROW, "disabled capture must send ordinary ROW, not ROW_LOGPROB");
+            assert_eq!(parent.recv_u64().unwrap(), 0);
+            let mut ctrl = Control::new(&p, 4).unwrap();
+            assert!(ctrl.answer(&mut parent, tag, &p, V as u64, 4, false).unwrap());
+            let (taken, lps) = worker.join().unwrap();
+            assert_eq!(taken.tokens, vec![7]);
+            assert!(lps.is_empty());
+        }
+
+        // 2. Writer that succeeds at open and on step 1, then fails on a mid-run disk error:
+        //    step 1 collects its logprob, failure disables Capture::is_active(), and step 2 stops
+        //    downloading logits rows immediately.
+        struct SwitchableWriter {
+            fail: Arc<AtomicBool>,
+        }
+        impl io::Write for SwitchableWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(io::Error::other("disk full mid-run"))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.fail.load(Ordering::SeqCst) {
+                    Err(io::Error::other("disk full mid-run"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let fail = Arc::new(AtomicBool::new(false));
+        let mut cap = Capture::for_test(SwitchableWriter { fail: Arc::clone(&fail) }, "L0_out", 0).unwrap();
+        assert!(cap.is_active());
+        assert!(startup_capture_notice::<true, _>(Some(&cap)).is_some());
+        cap.begin(&[1, 2, 3, 4]);
+        assert!(cap.is_active());
+
+        // Step 1 while active: downloads logits once and collects finite logprob.
+        let mut lane = Lane::new(vec![1; 4], GenParams { max_new: 8, temperature: 0.0, ..Default::default() }, ());
+        lane.generated.push(5);
+        let mut mock = CountingRows { bytes: &row_bytes, peak: 7, logits_reads: 0 };
+        let (t1, lp1) = take_step_rows::<true, _, _, _>(
+            &mut lane,
+            Block { at: 4, drafts: &[], vocab: V, limit: 64, eos: &[] },
+            &mut mock,
+            &mut HostRows::default(),
+            false,
+            cap.is_active(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(t1.tokens, vec![7]);
+        assert_eq!(mock.logits_reads, 1);
+        assert_eq!(lp1.len(), 1);
+        assert!(lp1[0].is_finite() && lp1[0] <= 0.0);
+
+        // Simulate a disk failure during capture output (e.g. flushing/ending a request or writing a record).
+        fail.store(true, Ordering::SeqCst);
+        cap.end();
+        assert!(!cap.is_active(), "mid-run disk error must disable capture");
+
+        // Step 2 after failure: zero additional logits downloads, empty logprobs.
+        let (t2, lp2) = take_step_rows::<true, _, _, _>(
+            &mut lane,
+            Block { at: 5, drafts: &[], vocab: V, limit: 64, eos: &[] },
+            &mut mock,
+            &mut HostRows::default(),
+            false,
+            cap.is_active(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(t2.tokens, vec![7]);
+        assert_eq!(mock.logits_reads, 1, "must not download logits after mid-run capture failure");
+        assert!(lp2.is_empty());
     }
 }

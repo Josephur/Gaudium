@@ -1,7 +1,7 @@
 //! Decodes a JPEG or MP4 file on the Gaudi 2 decoder cores and writes the raw NV12 frames, so that
 //! a software decoder's frames can be compared byte for byte.
 //!
-//! `vdec_check <lib|native> <file> <out.raw>` decodes one picture after the other.
+//! `vdec_check native <file> <out.raw>` decodes one picture after the other.
 //! `vdec_check track <file.mp4> <out.rgb>` decodes every frame the way the server does, on all cores
 //! of a card that a child process has open. Needs the card; one opener at a time. An error, or more than
 //! `VDEC_LIMIT` seconds (60), ends it in order: the cores finish, then the card is closed.
@@ -35,9 +35,7 @@ use std::time::Instant;
 
 use gaudium::media::native::{check_h264, decode_track, loan, takes_h264, NativeDecoder, NativeVdec};
 use gaudium::media::soft::{process, Decoder, Shown};
-use gaudium::media::{
-    demux_video, HvldecApi, HvldecDecoder, HvldecSessionOptions, MediaCodec, MediaDecoder, MediaFrame, MediaRuntime,
-};
+use gaudium::media::{demux_video, MediaCodec, MediaDecoder, MediaFrame, MediaRuntime};
 
 fn mask(default: u32) -> u32 {
     std::env::var("VDEC_CORES").map_or(default, |v| v.parse().expect("VDEC_CORES is a mask"))
@@ -550,7 +548,7 @@ fn main() {
     }
     // (the one child entry this program has work for is the decoder above)
     gaudium::child_program::serves_children();
-    let (backend, file, out) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+    let (file, out) = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["hold"] => return hold(),
         ["features"] => {
             let dev = NativeVdec::open(mask(1)).expect("card");
@@ -567,27 +565,17 @@ fn main() {
         ["flips", file, dir] => return flips(file, dir),
         ["fuzz", file, rounds, dir] => return fuzz(file, rounds.parse().expect("a number"), dir),
         ["track", file, out] => return track(file, out),
-        [backend, file, out] => (backend, file, out),
+        ["native", file, out] => (file, out),
         _ => {
-            eprintln!("usage: vdec_check <lib|native|track|damage> <file.jpg|file.mp4> <out.raw|rounds>");
+            eprintln!("usage: vdec_check <native|track|damage> <file.jpg|file.mp4> <out.raw|rounds>");
             std::process::exit(2);
         }
     };
     let mut out = std::io::BufWriter::new(std::fs::File::create(out).expect("output file"));
     let (codec, packets) = packets(file);
-    let mut dec: Box<dyn MediaDecoder> = match backend {
-        "lib" => {
-            let api = HvldecApi::load().map(Arc::new);
-            let opts = HvldecSessionOptions { use_host_ram: true, shared_syn_device_id: None, jpeg_output_rgb: false };
-            Box::new(HvldecDecoder::open(codec, api, opts).expect("library decoder"))
-        }
-        "native" => {
-            let dev = Arc::new(NativeVdec::open(mask(1)).expect("card"));
-            eprintln!("cores that answered: {:?}", dev.check_cores().expect("empty command buffer"));
-            Box::new(NativeDecoder::open(dev, codec).expect("native decoder"))
-        }
-        other => panic!("unknown backend {other}"),
-    };
+    let dev = Arc::new(NativeVdec::open(mask(1)).expect("card"));
+    eprintln!("cores that answered: {:?}", dev.check_cores().expect("empty command buffer"));
+    let mut dec = NativeDecoder::open(dev, codec).expect("native decoder");
     let t = Instant::now();
     let mut n = 0usize;
     let mut drain = |dec: &mut dyn MediaDecoder| {
@@ -598,10 +586,10 @@ fn main() {
     };
     for p in &packets {
         dec.push_packet(p).expect("push");
-        drain(dec.as_mut());
+        drain(&mut dec);
     }
     dec.flush().expect("flush");
-    drain(dec.as_mut());
+    drain(&mut dec);
     let ms = t.elapsed().as_secs_f64() * 1e3;
     eprintln!("{n} frames of {} packets in {ms:.1} ms ({:.2} ms per frame, copies and file writes included)", packets.len(), ms / n.max(1) as f64);
 }

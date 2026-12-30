@@ -428,8 +428,9 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 vdec.pool_bytes = gaudium::media::parse_vdec_pool_size(&s)?;
             }
             "--vdec-split" => {
-                let s = options.value()?;
-                vdec.hbm_bps = gaudium::media::parse_vdec_split(&s)?;
+                options.repeatable();
+                let _ = options.optional_text();
+                retired.get_or_insert(super::direct::RETIRED_VDEC_SPLIT);
             }
             "--fp8-act" => {
                 let raw = options.scoped_value()?;
@@ -1040,6 +1041,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             .map_or(gaudium::server::file_store::DEFAULT_MIN_RATE_BYTES, |k| k << 10),
     };
 
+    if turn.front().own_card() {
+        if card_queue_tool.is_some() {
+            return Err(format!("{} is for a machine without a card queue, so it does not go together with --card-queue", gaudium::own_card::FLAG));
+        }
+        gaudium::own_card::one_card(server_cards.is_some() || per_model.iter().any(|(_, o)| o.cards.is_some()))?;
+    }
     if card_queue_tool.is_some() && idle_park_given {
         return Err("--idle-park and --card-queue do not go together: with --card-queue the card is given back by --idle-yield and --idle-release".into());
     }

@@ -63,7 +63,7 @@ impl Images {
             Some(root) => nic_profile::check_worker_reports(root),
             None => g2cf_exec::runtime::dag_report_preflight(),
         }
-        .map_err(|e| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md): {e}"))?;
+        .map_err(|e| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md). That image is not in the released packages, so a machine that has only a package cannot run this model: {e}"))?;
         Ok(Self { nic })
     }
 

@@ -10,12 +10,12 @@ make -C kernels -j"$(nproc)" sim-run SIM_CASES="zero add_norm"   # runs only the
 build/kernels/sim_check build/kernels add_norm        # one case
 ```
 
-Each case of `kernels/sim/sim_check.cpp` instantiates its kernel through Gaudium's own glue
-library (`InstantiateTpcKernel` of `libgaudium_tpc.so`, as the graph compiler does: the same
-ELF, index space, access patterns and scalar parameters the engine gets), lays out host
-buffers as TPC tensor descriptors and runs the kernel with `tpc_tests::RunSimulation`. The
-simulator also checks the kernel's index-space access patterns. A case prints `pass` with the
-simulated cycle count, or what differed.
+`sim_check.cpp` uses two launch formats. Direct cases specify an object, an index space and
+scalar arguments. Other cases use the graph GUID launch fixtures under `kernels/sim/fixtures/`
+to construct the same descriptors that those graphs used. Both run with
+`tpc_tests::RunSimulation`, which also checks index-space access patterns. A case prints
+`pass` with the simulated cycle count, or what differed. The fixtures build only for
+`sim-run` and live under `build/kernels/sim/`. Run these tests from a source checkout.
 
 | Case | Kernel | Checks |
 |---|---|---|
@@ -92,8 +92,7 @@ compile check. Nothing of the SDK is cached or uploaded, and `sim_check` stays i
 
 ## Adding a case
 
-A case is a function in `sim_check.cpp` that fills host buffers, calls `simulate()` with the
-kernel's GUID, its inputs, outputs and node parameters, and compares the outputs with a
-reference written plainly in C++ (never copied from another stack). Set the kernel's
-`GAUDIUM_<KERNEL>_ELF` variable in `main` to its object, and add the
-kernel's object to the prerequisites of `sim-run` in `kernels/Makefile`.
+Add a case to `sim_check.cpp`. Fill host buffers, call `simulate()` with the kernel object,
+inputs, outputs, scalar words and explicit launch geometry, then compare with a C++
+reference. Add the object to the prerequisites of `sim-run` in
+`kernels/sim/simulator.mk`. Existing GUID cases set their fixture inputs in `main`.

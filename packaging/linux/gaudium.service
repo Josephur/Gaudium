@@ -1,7 +1,7 @@
 # gaudium.service: the Gaudium server as a system service. Installed by the .deb, .rpm and Arch packages, NOT enabled.
 #
 #   1. Build the kernels once with your Intel Gaudi SDK:   sudo gaudium-build-kernels
-#   2. Set GAUDIUM_H6, the model, and options:             sudo $EDITOR /etc/gaudium/gaudium.env
+#   2. Set the model and options:                          sudo $EDITOR /etc/gaudium/gaudium.env
 #   3. Start it, and at boot if you want:                  sudo systemctl enable --now gaudium
 #
 # Logs: journalctl -u gaudium. The runtime's own logs go to /var/log/gaudium.
@@ -20,13 +20,15 @@ StartLimitBurst=3
 [Service]
 Type=simple
 EnvironmentFile=/etc/gaudium/gaudium.env
-# the package's places; gaudium.env sets GAUDIUM_H6 and may override these
+# the package's places and its card lock, for a machine without a card queue; gaudium.env sets GAUDIUM_H6 and may
+# override these
+Environment=GAUDIUM_CARD_LOCK=--own-card-lock
 Environment=GAUDIUM_UI_DIR=/usr/share/gaudium/ui
 Environment=GAUDIUM_KERNELS=/var/lib/gaudium/kernels
 Environment=HABANA_LOGS=/var/log/gaudium
 CacheDirectory=gaudium
 LogsDirectory=gaudium
-ExecStart=/usr/bin/gaudium --serve $GAUDIUM_SERVE_ARGS
+ExecStart=/usr/bin/gaudium $GAUDIUM_CARD_LOCK --serve $GAUDIUM_SERVE_ARGS
 # the engine pins host memory for its transfers to the card
 LimitMEMLOCK=infinity
 LimitNOFILE=65536

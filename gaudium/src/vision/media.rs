@@ -628,12 +628,11 @@ pub(crate) fn needs_card_decode(
     refs: &[MediaPart],
     serve: &VisionServe,
     runtime: &std::sync::Mutex<crate::media::MediaRuntime>,
-    direct: bool,
 ) -> bool {
     use crate::{core::vdec::is_hw_route, media::inspect_jpeg_for_vdec};
     let allow_jpeg = {
         let rt = runtime.lock().unwrap();
-        if !rt.card_decodes_for(direct) {
+        if !rt.card_decodes() {
             return false;
         }
         crate::verified::vdec_mode_codec_allowed(
@@ -644,7 +643,7 @@ pub(crate) fn needs_card_decode(
     refs.iter().any(|item| match &item.source {
         Ok(MediaRef::Animation(url)) => {
             url.read(&serve.limits)
-                .is_ok_and(|bytes| crate::media::is_video_file(bytes) && runtime.lock().unwrap().card_needed(bytes, direct))
+                .is_ok_and(|bytes| crate::media::is_video_file(bytes) && runtime.lock().unwrap().card_needed(bytes))
         }
         Ok(MediaRef::Image(url)) if allow_jpeg => url
             .read(&serve.limits)

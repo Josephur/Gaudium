@@ -28,8 +28,7 @@
 //!
 //! Not read ahead: requests with `cache_prompt: false`, and chats that are steered: whose last request did not run without steering from start to end ([`Steer`]). The opening is
 //! read without steering, so a next request that is steered goes on from none of it
-//! (`prefix_cache::Reuse::Asked`). Nor do the graph engines with several lanes read ahead: only Direct ones
-//! find the lane of a conversation again ([`finds_the_lane`]). [`left_out`] says so when the server starts.
+//! (`prefix_cache::Reuse::Asked`). [`left_out`] says so when the server starts.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -277,20 +276,17 @@ impl TurnPrefill {
     }
 }
 
-/// Why nothing is read ahead for a model at all, or for which of its requests: a line for the log when
-/// the server starts. The model's chats find their lane again, and it is served with steering.
-fn left_out(id: &str, finds: bool, steered: bool) -> String {
-    if !finds {
-        return format!("[turn-prefill] {id}: nothing is read ahead, because it is served in several lanes and not by a Direct engine");
-    }
+/// For which requests of a model nothing is read ahead: a line for the log when the server starts.
+/// `steered`: it is served with steering.
+fn left_out(id: &str, steered: bool) -> String {
     let steering = if steered { " Chats that are steered are not." } else { "" };
     format!("[turn-prefill] {id}: the next turn is read ahead after a pause of {} ms.{steering}", PAUSE.as_millis())
 }
 
 /// [`left_out`] of a served model.
-pub(super) fn told(m: &RegisteredModel, direct: bool) -> String {
+pub(super) fn told(m: &RegisteredModel) -> String {
     let steered = crate::nic::options::get().steer_for(Some(&m.id)).is_some();
-    left_out(&m.id, finds_the_lane(m.lanes, direct), steered)
+    left_out(&m.id, steered)
 }
 
 /// The thread that reads ahead once the pause is over. It ends when `stopping` says so.
@@ -401,12 +397,6 @@ pub(super) fn opening_ids(a2ui: bool, m: &RegisteredModel, body: &JsonValue, med
     ids_with_media(m, &prompt, media.seen.as_ref(), &media.clips).ok()
 }
 
-/// Whether an engine reads the next turn of a conversation in the lane that holds it: there is one, or the
-/// engine is a Direct one, which looks for it.
-fn finds_the_lane(lanes: usize, direct: bool) -> bool {
-    lanes == 1 || direct
-}
-
 /// Whether a reply's next turn may be read ahead, before anything is rendered. `ended`: the reply ended
 /// whole (not cancelled or failed); `keeps`: its request lets later ones go on from it; `steer`: its
 /// steering.
@@ -445,7 +435,7 @@ pub(super) fn offer(
 ) {
     let m = &state.models[idx];
     // decided before anything is rendered (with the feature off, nothing is)
-    if !finds_the_lane(m.lanes, state.is_direct(idx)) || !may_offer(state.cfg.turn_prefill, ended, keeps, &steer) {
+    if !may_offer(state.cfg.turn_prefill, ended, keeps, &steer) {
         return;
     }
     let Ok(reply) = json::parse_json(&super::assistant_message_json(parser)) else {
@@ -807,10 +797,8 @@ mod tests {
 
     #[test]
     fn the_server_says_at_the_start_what_it_does_not_read_ahead() {
-        let steered = left_out("m", true, true);
+        let steered = left_out("m", true);
         assert!(steered.contains("m: the next turn is read ahead") && steered.ends_with("500 ms. Chats that are steered are not."), "{steered}");
-        assert!(left_out("m", true, false).ends_with("500 ms."));
-        assert!(left_out("m", false, true).ends_with("nothing is read ahead, because it is served in several lanes and not by a Direct engine"));
-        assert_eq!([(1, false), (1, true), (2, true), (2, false), (0, false)].map(|(lanes, direct)| finds_the_lane(lanes, direct)), [true, true, true, false, false]);
+        assert!(left_out("m", false).ends_with("500 ms."));
     }
 }
