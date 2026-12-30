@@ -344,7 +344,7 @@ mod tests {
                     include_str!("nemochonk/cards/direct_stage/live_worker.rs"),
                     "LiveReporter::for_active_device",
                     "DirectStageBackend::open_stage(",
-                    "serve_card_worker(",
+                    "serve_card_worker_with(",
                 ),
                 (
                     include_str!("nemochonk/cards/direct_stage/backend/open.rs"),

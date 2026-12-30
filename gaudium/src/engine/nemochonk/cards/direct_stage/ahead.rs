@@ -62,6 +62,10 @@ fn prepare_ahead_defaults_on_for_multi_stage_and_honors_explicit_switch() {
     assert_eq!(parse_wanted(None, 1), Ok(false));
     assert_eq!(parse_wanted(None, 2), Ok(true));
     assert_eq!(parse_wanted(None, 4), Ok(true));
+    #[cfg(unix)]
+    let raw_bad = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+    #[cfg(not(unix))]
+    let raw_bad = std::ffi::OsString::from("bad");
     for stages in [1, 2, 4] {
         assert_eq!(parse_wanted(Some("0"), stages), Ok(false));
         assert_eq!(parse_wanted(Some("false"), stages), Ok(false));
@@ -70,7 +74,7 @@ fn prepare_ahead_defaults_on_for_multi_stage_and_honors_explicit_switch() {
         let err = parse_wanted(Some("auto"), stages).unwrap_err();
         assert!(err.contains(PREPARE_AHEAD_ENV) && err.contains("0 or 1"), "{err}");
         let non_utf8 = parse_env(
-            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
+            Err(std::env::VarError::NotUnicode(raw_bad.clone())),
             stages,
         )
         .unwrap_err();

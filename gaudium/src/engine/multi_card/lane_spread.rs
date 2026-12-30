@@ -284,12 +284,16 @@ mod tests {
         assert_eq!(LaneSpread::parse_for_stages(None, 1), Ok(LaneSpread::Off));
         assert_eq!(LaneSpread::parse_for_stages(None, 2), Ok(LaneSpread::On));
         assert_eq!(LaneSpread::parse_for_stages(None, 4), Ok(LaneSpread::On));
+        #[cfg(unix)]
+        let raw_bad = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+        #[cfg(not(unix))]
+        let raw_bad = std::ffi::OsString::from("bad");
         for stages in [1, 2, 4] {
             assert_eq!(LaneSpread::parse_for_stages(Some("0"), stages), Ok(LaneSpread::Off));
             assert_eq!(LaneSpread::parse_for_stages(Some("1"), stages), Ok(LaneSpread::On));
             assert!(LaneSpread::parse_for_stages(Some("auto"), stages).is_err());
             let non_utf8 = LaneSpread::parse_env(
-                Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
+                Err(std::env::VarError::NotUnicode(raw_bad.clone())),
                 stages,
             )
             .unwrap_err();

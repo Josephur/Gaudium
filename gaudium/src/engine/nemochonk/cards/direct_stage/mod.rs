@@ -94,7 +94,7 @@ use super::transport::{
     TransportConfig, TransportKind,
 };
 use super::worker::{
-    fd_pass, read_open_spec, serve_card_worker, write_open_spec, write_reply, CardCluster,
+    fd_pass, read_open_spec, serve_card_worker_with, write_open_spec, write_reply, CardCluster,
     CardStageBackend, DraftSampleSpec, NoBreak, Scores, StepOutput, TileBreak, WorkerHandle, WorkerOpenSpec, WorkerReply, CACHE_FMT_BF16,
     CACHE_FMT_DEFAULT, CACHE_FMT_FP8, CARD_WORKER_FLAG,
 };

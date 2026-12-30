@@ -1481,8 +1481,8 @@ pub(crate) fn open_live_for_alias(
     }
     let prefill_buckets = prefill_buckets_from_env()?;
     // Before any card opens: the cards read the same variables and refuse the same values.
-    let lane_spread_raw = std::env::var(LANE_SPREAD_ENV).ok();
-    let _ = LaneSpread::parse(lane_spread_raw.as_deref())?;
+    let _ = LaneSpread::from_env_for_stages(1)?;
+    let lane_spread_explicit = std::env::var_os(LANE_SPREAD_ENV).is_some();
     let _ = crate::engine::nemochonk::cards::direct_stage::prepare_ahead_for_stages(1)?;
     let switch = |name: &str| scheduler_switch(name, std::env::var_os(name).as_deref());
     let draft_batching = switch(BATCHED_DRAFT_ENV)?;
@@ -1495,7 +1495,7 @@ pub(crate) fn open_live_for_alias(
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
         area: _area, wide_copy, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
     } = place_load(cfg, direct_nic, model_label, true, None)?;
-    let lane_spread = LaneSpread::parse_for_stages(lane_spread_raw.as_deref(), cards)?;
+    let lane_spread = LaneSpread::from_env_for_stages(cards)?;
     let prepare_ahead = crate::engine::nemochonk::cards::direct_stage::prepare_ahead_for_stages(cards)?;
     let wave_pack = wave_pack_for_stages(cards)?;
     let lanes = cfg.lanes as usize;
@@ -1644,7 +1644,7 @@ pub(crate) fn open_live_for_alias(
     }
     sched.prefix_checkpoints = prefix_checkpoints;
     sched.fair_prefill = fair_prefill;
-    if lane_spread.is_on() && (lanes > 1 || lane_spread_raw.is_some()) {
+    if lane_spread.is_on() && (lanes > 1 || lane_spread_explicit) {
         eprintln!(
             "NemoChonk: {LANE_SPREAD_ENV}=1, drafts run past a step that waits for the card before, drafted steps of different users enter one last-card cycle apart"
         );

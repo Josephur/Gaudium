@@ -5,7 +5,7 @@ pub use crate::engine::multi_card::worker::{
     build_chain_rings, CACHE_FMT_BF16, CACHE_FMT_DEFAULT, CACHE_FMT_FP8, CardCluster,
     CardStageBackend, ClusterMember, ClusterStepResult, ClusterTileResult,
     configure_worker_command_with_flag, DraftRequest, DraftSampleSpec, fd_pass, LaneNote, NoBreak, Outcome, pump_card, read_cmd,
-    read_open_spec, read_reply, Scores, serve_card_worker, StepOutput, TileBreak, WorkerCmd, WorkerHandle,
+    read_open_spec, read_reply, Scores, serve_card_worker, serve_card_worker_with, StepOutput, TileBreak, WorkerCmd, WorkerHandle,
     WorkerOpenSpec, WorkerReply, write_cmd, write_open_spec, write_reply,
 };
 pub(crate) use crate::engine::multi_card::worker::pump_card_peer;

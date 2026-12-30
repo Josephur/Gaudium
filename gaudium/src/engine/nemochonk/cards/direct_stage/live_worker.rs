@@ -39,6 +39,17 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
         return Err(err);
     }
+    let lane_spread = match crate::engine::multi_card::lane_spread::LaneSpread::from_env_for_stages(open.world_size) {
+        Ok(spread) => spread,
+        Err(err) => {
+            let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
+            return Err(err);
+        }
+    };
+    if let Err(err) = ahead::wanted_for_stages(open.world_size) {
+        let _ = write_reply(&mut sock, &WorkerReply::Error(err.clone()));
+        return Err(err);
+    }
     validate_lookup_rows(lookup_max, open.max_step_rows)?;
     // Fail closed BEFORE touching any card if a multi-card worker was asked for a transport
     // that is not linked on this build (never silently downgrade to HostMemory — AGENTS.md §3b).
@@ -284,7 +295,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     };
 
     if open.world_size == 1 {
-        serve_card_worker(&mut sock, &open, &live_tag, backend, SingleCardTransport::new())
+        serve_card_worker_with(&mut sock, &open, &live_tag, backend, SingleCardTransport::new(), lane_spread)
     } else {
         let io = SharedCardMemoryIo::new(shared);
         let transport = HostMemoryTransport::new(
@@ -297,7 +308,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         )
         .with_step_rings(step_tx, step_rx)
         .with_integrity_check(verify_transport);
-        serve_card_worker(&mut sock, &open, &live_tag, backend, transport)
+        serve_card_worker_with(&mut sock, &open, &live_tag, backend, transport, lane_spread)
     }
 }
 
@@ -414,6 +425,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let want_dsa_contig_kv = dsa_contig_kv_from_env()?;
     crate::engine::nemochonk::experts::activation::from_env()?;
     crate::engine::nemochonk::runtime::engine::wave_pack_from_env()?;
+    let _ = crate::engine::multi_card::lane_spread::LaneSpread::from_env_for_stages(1)?;
+    let _ = ahead::wanted_for_stages(1)?;
     validate_lookup_rows(lookup_max_from_env()?, launch.max_step_rows)?;
     let _ = Coefficients::verify(H6_VERSION, &launch.h6_bytes)
         .map_err(|e| format!("verify H6: {e}"))?;
