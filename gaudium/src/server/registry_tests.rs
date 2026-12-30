@@ -2392,6 +2392,7 @@ mod direct_binding {
     /// also those that nobody named (#1203).
     #[test]
     fn no_choice_of_slots_or_images_moves_a_format() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
         use crate::server::{direct, formats, room};
         if alone_with(&[(ALONE_KEY, "room-formats")]).is_some() {
             return;
@@ -2414,15 +2415,19 @@ mod direct_binding {
         for (id, _) in &cfg.per_model {
             let loads = |more: String| {
                 let next = room::on_screen(&cfg, id, &json::parse_json(&more).unwrap()).unwrap();
-                formats::current(&next, id).map(|(choice, _)| formats::json_of(&choice))
+                // (the load as it is planned: the plan of several cards or slots could choose what its options leave open)
+                let cards = [1, 2, 3, 4].map(|n| (["01:00.0", "02:00.0", "03:00.0", "04:00.0"][n - 1], n as u32 - 1, Some(TEST_CARD_BYTES)));
+                with_test_probes(TestFixture::from_cards(&cards, Ok(Some("/dev/accel/accel_controlD0".into()))), || {
+                    formats::loaded_as(&next, id, None).map(|a| formats::json_of(&a.choice)).map_err(|e| e.text().to_string())
+                })
             };
             let start = loads("{}".into()).unwrap();
             for slots in 1..=8 {
                 for images in ["null", r#""on""#, r#""host""#, r#""off""#] {
                     match loads(format!(r#"{{"slots":{slots},"images":{images}}}"#)) {
-                        Some(now) => assert_eq!(now, start, "{id}, {slots} slots, images {images}"),
+                        Ok(now) => assert_eq!(now, start, "{id}, {slots} slots, images {images}"),
                         // (a load that is refused moves nothing, but the slots alone are refused by the memory only)
-                        None => assert_ne!(images, "null", "{id}, {slots} slots"),
+                        Err(why) => assert_ne!(images, "null", "{id}, {slots} slots: {why}"),
                     }
                 }
             }
