@@ -598,7 +598,7 @@ fn allowed(drafts: &[i32], best: usize, widths: &[u64], left: usize) -> usize {
         _ if left < 2 => 1,
         &[k] => k as usize + 1,
         _ if drafts.is_empty() => 2,
-        _ => best,
+        _ => best.min(widths.iter().max().map_or(1, |&k| k as usize + 1)),
     }
 }
 
@@ -1471,6 +1471,8 @@ impl LaneEngine for Lanes<'_, '_> {
         for ((ask, widths), most) in asks.iter().zip(&widths).zip(most) {
             let drafts = &turns[ask.lane].next.tokens;
             let mut input = verify_block(ask.last, drafts, widths, ask.left, most)?;
+            // (rows behind the number of drafts the request takes are no rows of it)
+            input.truncate(ask.params.draft_tokens.most().saturating_add(1));
             // (a lane whose drafter has not run yet repeats its last token)
             ask.preview(if drafts.is_empty() { &[] } else { &input })?;
             used.push(input.len());

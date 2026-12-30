@@ -3246,6 +3246,8 @@ impl Runner<'_> {
         let mut previous = 0;
         let mut next = vec![];
         let mut decode = None;
+        // The drafts of a step that may count.
+        let most = p.draft_tokens.most();
         let mut tested = [0u64; 15];
         let mut accepted = [0u64; 15];
 
@@ -3576,7 +3578,7 @@ impl Runner<'_> {
                         report.stopped_by_cancel = true;
                         break;
                     }
-                    if i > first && votes[i - 1] != ids[i] {
+                    if i > first && (votes[i - 1] != ids[i] || (!prefill && i > most)) {
                         break;
                     }
                     // (a row without a finite score is refused below)
@@ -3757,13 +3759,14 @@ impl Runner<'_> {
                     step_start = now;
                 } else {
                     report.launches += 1;
+                    let drafted = (w - 1).min(most);
                     self.live
-                        .step(committed as u64, w as u64 - 1, committed as u64 - 1);
+                        .step(committed as u64, drafted as u64, committed as u64 - 1);
                     if w > 1 {
                         let a = committed - 1;
-                        report.drafted += w as u64 - 1;
+                        report.drafted += drafted as u64;
                         report.draft_accepted += a as u64;
-                        for x in &mut tested[..w - 1] {
+                        for x in &mut tested[..drafted] {
                             *x += 1
                         }
                         for x in &mut accepted[..a] {
@@ -3807,9 +3810,10 @@ impl Runner<'_> {
                     Ok(vec![anchor])
                 } else {
                     // Teacher-forced prefill and host sampling can override the
-                    // graph's greedy accept. Replace the complete handoff before
-                    // running the drafter. Replay uses step parity, not position.
-                    if needs_logits || device_sample {
+                    // graph's greedy accept, and so can the number of drafts the request
+                    // takes. Replace the complete handoff before running the drafter.
+                    // Replay uses step parity, not position.
+                    if needs_logits || device_sample || p.draft_tokens.cuts(t as usize - 1) {
                         let uploading = owner.measure();
                         owner.put("tokens", &votes)?;
                         owner.put("a_out", &[previous])?;

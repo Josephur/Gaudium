@@ -17,7 +17,7 @@ use super::batch::BatchLaneServer;
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, Stepped, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"MGBDRAW1"),
+    version: u64::from_le_bytes(*b"MGBDRAW2"),
     worker_arg: "--mg-direct-worker",
     long_name: "Muse Glimmer Direct batch",
     short_name: "Muse Glimmer",
@@ -184,7 +184,7 @@ const VERIFYING: u8 = 30;
 const STEER_DOSE: u8 = 31;
 const STEER_AUTO: u8 = 32;
 const STEER_VERDICT: u8 = 33;
-const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERJ");
+const VERSION: u64 = u64::from_le_bytes(*b"MGOWNERK");
 /// Longest error text a DFusion refusal may carry.
 const MAX_FAIL_TEXT: usize = 1024;
 const H6_PATH: &str = "/proc/self/fd/1";
@@ -377,6 +377,7 @@ impl Link {
         self.tag(p.reuse().word())?;
         self.send_width(p.spec_k)?;
         self.send_width(p.force_draft_k)?;
+        self.send_draft_tokens(p)?;
         for word in Together::words(p.together) {
             self.send_u64(word)?;
         }
@@ -401,6 +402,7 @@ impl Link {
         p.set_reuse(self.code()?)?;
         p.spec_k = self.recv_width()?;
         p.force_draft_k = self.recv_width()?;
+        p.draft_tokens = self.recv_draft_tokens()?;
         let who = [self.recv_u64()?, self.recv_u64()?];
         p.together = Together::of_words(who).map_err(bad)?;
         if !flag(self.code()?)? {

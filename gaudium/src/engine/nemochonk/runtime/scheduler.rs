@@ -44,6 +44,7 @@ use crate::engine::nemochonk::cards::worker::{
 use crate::engine::nemochonk::vision::pixtral_image_positions;
 use crate::engine::shared::prefix_cache::{pixel_digest, PrefixStats};
 use crate::engine::shared::spec::lookup::{prompt_lookup_min, SuffixLookup};
+use crate::engine::shared::spec::DraftTokens;
 use crate::engine::shared::fork_record::ForkRecord;
 use crate::engine::{
     FeedHead, GenParams, GenReport, LaneDone, LaneFeed, LaneJob, LaneOut, LaneSteps, LaneView,
@@ -778,6 +779,10 @@ fn verify_draft_room(anchor: u64, max_ctx: u64) -> u64 {
 /// [`verify_draft_room`], and the request's own width.
 // TODO(rusty-bends-overhaul): never more than `verify_draft_room(anchor, max_ctx)`, so K=0 and every drafter score a
 // position in the same format.
+fn drafts_wanted(p: &GenParams) -> bool {
+    !p.non_speculative && p.spec_k != Some(0) && p.draft_tokens != DraftTokens::Off
+}
+
 fn draft_width_limit(remaining: usize, anchor: u64, max_ctx: u64, pinned: Option<u64>) -> usize {
     let to_usize = |v: u64| usize::try_from(v).unwrap_or(usize::MAX);
     remaining.saturating_sub(1)
@@ -1011,13 +1016,19 @@ impl ActiveLane {
     }
 
     fn spec_enabled(&self) -> bool {
-        !self.job.params.non_speculative && self.job.params.spec_k != Some(0)
+        drafts_wanted(&self.job.params)
+    }
+
+    /// The request names the number of its drafts, so no pace decides whether they are made.
+    fn fixed_drafts(&self) -> bool {
+        let p = &self.job.params;
+        p.spec_k.or(p.force_draft_k).is_some() || matches!(p.draft_tokens, DraftTokens::Fixed(_))
     }
 
     fn draft_capacity(&self, max_ctx: u64) -> usize {
         let remaining = self.max_tokens().saturating_sub(self.emitted_tokens.len());
         let pinned = self.job.params.spec_k.or(self.job.params.force_draft_k);
-        draft_width_limit(remaining, self.committed_pos, max_ctx, pinned)
+        draft_width_limit(remaining, self.committed_pos, max_ctx, pinned).min(self.job.params.draft_tokens.most())
     }
 
     fn eos_tokens(&self, default_eos: Option<i32>) -> Vec<i32> {
@@ -1926,13 +1937,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                             (job.out)(LaneOut::PromptCached(reused as u64));
                         }
                         let req_spec_on =
-                            !job.params.non_speculative && job.params.spec_k != Some(0);
+                            drafts_wanted(&job.params);
                         let req_max_k = if cfg.builtin_mtp_depth > 0 {
                             cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max)
                         } else {
                             drafter.kind().max_draft_k()
                         };
-                        let pace_widths = [req_max_k as u64];
+                        let pace_widths = [req_max_k.min(job.params.draft_tokens.most()) as u64];
                         pace.begins(
                             lane_idx,
                             if req_spec_on && req_max_k > 0 { &pace_widths } else { &[] },
@@ -2283,13 +2294,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                         (job.out)(LaneOut::PromptCached(reused as u64));
                     }
                     let req_spec_on =
-                        !job.params.non_speculative && job.params.spec_k != Some(0);
+                        drafts_wanted(&job.params);
                     let req_max_k = if cfg.builtin_mtp_depth > 0 {
                         cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max)
                     } else {
                         drafter.kind().max_draft_k()
                     };
-                    let pace_widths = [req_max_k as u64];
+                    let pace_widths = [req_max_k.min(job.params.draft_tokens.most()) as u64];
                     pace.begins(
                         lane_idx,
                         if req_spec_on && req_max_k > 0 { &pace_widths } else { &[] },
@@ -2672,7 +2683,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     let width = next.pending_drafts.as_ref().map_or_else(
                         || if !next.spec_enabled() { 0 } else if cfg.builtin_mtp_depth > 0 {
                             cfg.builtin_mtp_depth.max(cfg.prompt_lookup_max).min(next.draft_capacity(cfg.max_ctx))
-                        } else { drafter.kind().max_draft_k() },
+                        } else { drafter.kind().max_draft_k().min(next.job.params.draft_tokens.most()) },
                         Vec::len,
                     );
                     ready.len() >= cap || ready.rows().saturating_add(1).saturating_add(width) > row_limit
@@ -2852,13 +2863,12 @@ pub(crate) fn serve_lane_feed_with_vision(
                     //  1) If K=0 / non_speculative -> empty drafts.
                     //  2) Already-fetched `pending_drafts` from an in-flight `MtpDraft` proceed.
                     //  3) Try the host suffix before pacing neural drafts, even on the first step.
-                    //  4) Otherwise ask the shared `LanePace` (unless draft width is explicitly
-                    //     pinned via `spec_k`/`force_draft_k`): when measured drafted steps cost
+                    //  4) Otherwise ask the shared `LanePace` (unless the request names the number of
+                    //     its drafts, `ActiveLane::fixed_drafts`): when measured drafted steps cost
                     //     more time per token than K=0, `LanePace` returns `Way::Step` and pauses
                     //     drafting until the next trial, producing identical tokens.
                     let has_drafter = cfg.builtin_mtp_depth > 0
                         || drafter.kind() != DrafterKind::None;
-                    let pinned_k = active.job.params.spec_k.or(active.job.params.force_draft_k);
                     let available = active.draft_capacity(cfg.max_ctx);
                     active.lookup_step = false;
                     let drafts = if !active.spec_enabled() || !has_drafter || available == 0 {
@@ -2885,7 +2895,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         active.lookup_step = true;
                         active.draft_started_at = None;
                         tokens
-                    } else if pinned_k.is_none()
+                    } else if !active.fixed_drafts()
                         && cfg.adaptive_depth
                         && pace.way(std::iter::once(lane_idx), false, true) == Way::Step
                     {
@@ -2928,7 +2938,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             lane: lane_idx,
                             anchor_pos: active.committed_pos,
                             anchor_token,
-                            remaining_tokens: rem_tok,
+                            remaining_tokens: rem_tok.min(active.job.params.draft_tokens.most().saturating_add(1)),
                             remaining_ctx: rem_ctx,
                             eos_tokens: &eos,
                         };

@@ -39,6 +39,8 @@ pub struct Qwen3GenParams {
     /// [step] Measurement: verify exactly this many drafts in every launch of the request (one
     /// of the engine's `--draft-k` widths) instead of letting the width policy choose.
     pub force_draft_k: Option<u64>,
+    /// How many draft tokens a step of the request may use.
+    pub draft_tokens: crate::engine::shared::spec::DraftTokens,
     /// [step] Run the `K = 0` decode of this request as the plain loop (one host round trip per
     /// token) even where the enqueue-ahead loop applies: the reference of `--compare-k0`.
     pub k0_plain: bool,
@@ -132,6 +134,7 @@ impl Default for Qwen3GenParams {
             non_speculative: false,
             spec_k: None,
             force_draft_k: None,
+            draft_tokens: Default::default(),
             k0_plain: false,
             cache_prompt: true,
             read_ahead: false,

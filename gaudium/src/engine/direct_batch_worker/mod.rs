@@ -41,7 +41,7 @@ pub(crate) type Stepped = Result<BatchLaneStepResult, Failed>;
 // the load drafts, and has no steering, ghost draft or insight callback the
 // worker would drop.
 pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: bool) -> Option<&'static str> {
-    if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some()) {
+    if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some() || p.draft_tokens.check(0).is_err()) {
         Some("speculative decoding (only K=0)")
     } else if (p.steer.is_some() && !steered) || (p.ghost.is_some() && !drafts) || (p.insight.is_some() && !tapped && !steered) {
         Some("steering, ghost drafts or insight taps")
@@ -50,11 +50,11 @@ pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: 
     }
 }
 
-/// The draft widths a request runs on a load that has `loaded`: all of them, the one it pins, or
-/// none. A pinned width the load does not have is refused.
+/// The draft widths a request runs on a load that has `loaded`: all of them, those for the number of
+/// drafts it names, the one it pins, or none. What the load does not have is refused.
 // TODO(rusty-bends-overhaul): every returned width is a loaded one.
 pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
-    if loaded.is_empty() || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
+    if (loaded.is_empty() && p.draft_tokens.check(0).is_ok()) || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
         return Ok(Vec::new());
     }
     super::option_support::pinned_widths(loaded, p)

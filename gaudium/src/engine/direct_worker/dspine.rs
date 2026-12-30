@@ -8,7 +8,7 @@ use crate::{
     synapse::ffi::SynDataType,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
-use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{DraftTokens, SpecInfo, SpecConfig, SpecMethod};
 use std::{collections::VecDeque, path::PathBuf};
 
 const MAX_CTX: usize = 1_048_576;
@@ -748,6 +748,7 @@ impl Remote {
             if !matches!(pin, 0 | u64::MAX) && !kind.supports(pin) {
                 return Err(bad("invalid Direct block width"));
             }
+            let draft_tokens = DraftTokens::of_word(w.recv()?).ok_or_else(|| bad("an unknown number of draft tokens"))?;
             if w.flag()? {
                 let home = w.count(crate::engine::multi_card::rotation::MAX_CARDS)?;
                 sampler.together = Some(crate::engine::multi_card::Together { home, goes_on: w.flag()?, number: w.recv()? });
@@ -772,7 +773,9 @@ impl Remote {
                 extra_eos_ids,
                 insight,
                 non_speculative: pin == 0,
-                spec_k: kind.supports(pin).then_some(pin),
+                // (a worker that knows the number of drafts finds the width itself)
+                spec_k: (kind.supports(pin) && draft_tokens == DraftTokens::Auto).then_some(pin),
+                draft_tokens,
                 ..sampler
             };
             // The SCAL thread performs the synchronous grouped send. There
@@ -862,8 +865,13 @@ impl Client {
                     if p.spec_k.or(p.force_draft_k).is_some_and(|k| k != 0) {
                         return Err("this model is loaded without a drafter: it runs at K=0".into());
                     }
+                    p.draft_tokens.check(0)?;
                     widths.clear();
-                } else if self.seed {
+                } else if !widths.is_empty() && p.draft_tokens != DraftTokens::Auto {
+                    // (a load of one width, or of the learned head, has no other)
+                    widths = p.draft_tokens.widths(&self.widths)?;
+                }
+                if self.seed && !self.widths.is_empty() {
                     if !p.dfusion.as_ref().is_some_and(|tap| tap.active) {
                         widths.clear();
                     } else if !widths.is_empty() {
@@ -1035,6 +1043,7 @@ impl Client {
         w.tag((p.insight.is_some() && !suppress_insight) as u8)?;
         w.send(base)?;
         w.send(pin)?;
+        w.send(p.draft_tokens.word())?;
         w.tag(p.together.is_some() as u8)?;
         if let Some(t) = p.together {
             w.send(t.home as u64)?;
@@ -1053,6 +1062,8 @@ impl Client {
         let mut pending_row = None;
         let mut step = 0;
         let mut total_drafted = 0;
+        // The drafts of a block that may count.
+        let most = p.draft_tokens.most();
         let mut preview_width = None;
         let mut received_lattice = false;
         // The chain this parent supplied for the seed step now in flight.
@@ -1231,7 +1242,7 @@ impl Client {
                     {
                         return Err(bad("invalid Direct preview"));
                     }
-                    tap.preview_inputs(&inputs, (limit - pos) as u64);
+                    tap.preview_inputs(&inputs[..inputs.len().min(most.saturating_add(1))], (limit - pos) as u64);
                     preview_width = Some(k);
                 }
                 SHORTLIST
@@ -1361,6 +1372,7 @@ impl Client {
                         return Err(bad("Direct preview disagrees with verified width"));
                     }
                     if !self.kind.valid_block(pos, expected, drafted, emitted)
+                        || pos > 0 && ids.len() > most.saturating_add(1)
                         || pos + ids.len() > limit
                         || ids.iter().any(|&i| i < 0 || i as usize >= w.vocab())
                         || rows && picked.len() != ids.len()
@@ -1437,8 +1449,9 @@ impl Client {
                     // Publish after its probes and token callbacks, before the
                     // next launch can replace the pending Radar map.
                     if pos != 0 {
-                        total_drafted += drafted;
-                        live.step(emitted, drafted, emitted - 1);
+                        let counted = drafted.min(most as u64);
+                        total_drafted += counted;
+                        live.step(emitted, counted, emitted - 1);
                     }
                     send_ack(w, control(), &self.steer, &mut steer_state)?;
                 }
@@ -1500,8 +1513,13 @@ fn dflash_widths_at(
     // A host-picked request (penalties, logit_bias, a grammar) keeps the drafter, and so does one
     // that asks for log probabilities: the parent picks and scores each verified row in order
     // with the request's picker, and the block stops at the first draft that differs from its pick.
+    let named = p.draft_tokens != DraftTokens::Auto;
+    if named && pin.is_some() {
+        return Err("a pinned Direct DFlash2 width beside a number of draft tokens".into());
+    }
     let plain = p.force_tokens.is_some()
         || p.non_speculative
+        || p.draft_tokens == DraftTokens::Off
         || p.k0_plain
         || pin == Some(0);
     if pin.is_some_and(|k| k != 0 && (plain || !Kind::DFlash2.supports(k))) {
@@ -1520,7 +1538,7 @@ fn dflash_widths_at(
     } else if let Some(k) = pin {
         vec![k]
     } else {
-        vec![1, 3, 7]
+        p.draft_tokens.widths(&crate::engine::qwen4::DIRECT_DFLASH2_WIDTHS)?
     };
     Ok((widths, budget.max_new() as usize))
 }

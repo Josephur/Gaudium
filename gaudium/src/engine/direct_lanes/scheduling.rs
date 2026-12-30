@@ -845,7 +845,10 @@ impl LaneLoop {
                 if steps.is_empty() || steps.len() > asks.len() {
                     return Err("a verify step of other lanes".into());
                 }
-                asks.iter().zip(&steps).try_for_each(|(ask, step)| ask.preview(&step.input))?;
+                asks.iter().zip(&mut steps).try_for_each(|(ask, step)| {
+                    step.limit(ask.params.draft_tokens);
+                    ask.preview(&step.input)
+                })?;
             }
             // TODO(rusty-bends-overhaul): the steps come in the order of the lanes that asked, and a lane
             // only ends behind its own.

@@ -656,8 +656,10 @@ impl Drafts {
                 let sc = &l.lanes[ask.lane].draft.select_sc;
                 let guesses = sampled.as_ref().filter(|p| sample::guesses(p));
                 let raw = if own.is_some() { &raw } else { l.tables_of(&raw, ask.lane)? };
-                let of = chosen(raw, sc, (last[ask.lane], at[ask.lane]), &sure, side, guesses)?;
+                let mut of = chosen(raw, sc, (last[ask.lane], at[ask.lane]), &sure, side, guesses)?;
                 // TODO(rusty-bends-overhaul): a lane drafts no token behind the last one of its reply.
+                // (rows behind the number of drafts the request takes stand beside its chain: they only guess)
+                of.limit(ask.params.draft_tokens.most());
                 ks[ask.lane] = of.chain.min(ask.left - 1);
                 rows[ask.lane] = of;
             }

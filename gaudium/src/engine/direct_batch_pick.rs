@@ -757,7 +757,9 @@ pub(super) fn take_rows_with_capture_logprobs<T, A>(
 
 fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>, step: Block<'_>, rows: &mut dyn StepRows, host: &mut HostRows<'_>) -> Result<Taken, Failed> {
     let mut out = Taken::default();
-    for row in 0..=step.drafts.len() {
+    // TODO(rusty-bends-overhaul): no row behind the number of drafts the request names gives a token.
+    let drafts = lane.params.draft_tokens.keep(step.drafts);
+    for row in 0..=drafts.len() {
         let forced = lane.params.force_tokens.as_ref().and_then(|f| f.get(lane.generated.len())).copied();
         let mut picks = Picks::default();
         picks.add(i, lane, step.at + row, host)?;
@@ -793,7 +795,7 @@ fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>,
         out.tokens.push(tok);
         out.eos = lane.params.stop_on_eos && (step.eos.contains(&tok) || lane.params.extra_eos_ids.contains(&tok));
         out.full = lane.generated.len() as u64 >= lane.params.max_new || lane.prompt.len() + lane.generated.len() >= step.limit;
-        if out.eos || out.full || step.drafts.get(row) != Some(&tok) {
+        if out.eos || out.full || drafts.get(row) != Some(&tok) {
             break;
         }
     }

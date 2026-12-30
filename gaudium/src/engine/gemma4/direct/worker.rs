@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW05"),
+    version: u64::from_le_bytes(*b"G4DRAW06"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
@@ -773,7 +773,9 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             r.verify_steer_step(verify_rows)?;
         }
         part(Phase::Readout);
-        let drafts: Vec<i32> = step.as_ref().map_or(vec![], |s: &Drafted| s.drafts.iter().map(|&d| d as i32).collect());
+        let rows = step.as_ref().map_or(1, |s: &Drafted| s.drafts.len() + 1);
+        // (the step may have more drafts than the request takes: those count as if they were not there)
+        let drafts: Vec<i32> = step.as_ref().map_or(vec![], |s| lane.params.draft_tokens.keep(&s.drafts).iter().map(|&d| d as i32).collect());
         self.drafted.extend(&drafts);
         let first = lane.first_tok_at.is_none();
         let block = Block { at, drafts: &drafts, vocab: self.vocab, limit: self.ctx, eos: &self.eos };
@@ -803,7 +805,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
                 )
                 .into());
             }
-            let width = drafts.len() as u32 + 1;
+            let width = rows as u32;
             let previous = lane.generated.len().checked_sub(committed + 1).and_then(|i| lane.generated.get(i)).ok_or("decode capture without its input token")?;
             let inputs = std::iter::once(*previous).chain(drafts.iter().copied()).take(committed).collect::<Vec<_>>();
             owner.lease.verify()?;
@@ -819,10 +821,9 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             let (k, accepted) = (drafts.len(), tokens.len() - 1);
             own.stats.verified_launch(k, accepted);
             if let Some(policy) = &mut own.policy {
-                policy.observe(own.last, k as u64, accepted, own.took_ms);
+                policy.observe(own.last, rows as u64 - 1, accepted, own.took_ms);
             }
-            let rows = tokens.len() as u32;
-            r.committed(at as u32, k as u32 + 1, rows).map_err(|e| format!("Direct taps: {e}"))?;
+            r.committed(at as u32, rows as u32, tokens.len() as u32).map_err(|e| format!("Direct taps: {e}"))?;
         }
         lane.pos = at + tokens.len().max(1);
         owner.drafted(drafts.len());
@@ -1035,7 +1036,7 @@ mod tests {
 
     #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW05"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW06"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
     }
