@@ -474,3 +474,29 @@ fn rows_are_selected_by_model_or_model_and_method() {
     assert!(selected(&only, "b", "mtp-tree"));
     assert!(!selected(&only, "b", "k0"));
 }
+
+#[test]
+fn own_card_lock_refuses_cards_in_manifest_rows() {
+    let mut suite = tracked_suite();
+    let row = suite.models[0].clone();
+    let method = row.methods[0].clone();
+    let mut opts = SuiteOptions {
+        models_dir: Some(PathBuf::from("/nonexistent-models")),
+        own_card: true,
+        ..Default::default()
+    };
+    let row_dir = Path::new("/tmp/gaudium-vs-own-card");
+    assert!(child_command(&suite, &opts, &row, &method, row_dir).is_ok());
+
+    let mut row_with_cards = row.clone();
+    row_with_cards.args.extend(["--cards".into(), "01:00.0,02:00.0".into()]);
+    let err = child_command(&suite, &opts, &row_with_cards, &method, row_dir).unwrap_err();
+    assert!(err.contains("does not go together with --cards"), "{err}");
+
+    suite.args.extend(["--cards".into(), "01:00.0".into()]);
+    let err = child_command(&suite, &opts, &row, &method, row_dir).unwrap_err();
+    assert!(err.contains("does not go together with --cards"), "{err}");
+
+    opts.own_card = false;
+    assert!(child_command(&suite, &opts, &row, &method, row_dir).is_ok());
+}

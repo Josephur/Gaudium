@@ -495,8 +495,11 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         let ready = if own_card_args > 0 && !opens {
             Err(gaudium::own_card::no_card_command())
         } else if opens && live {
+            // Install all process environment variables while single-threaded and before any vendor library is loaded;
+            // only then inspect the driver library (with signal dispositions saved and restored).
             let card = if own_card_args > 0 { gaudium::own_card::take() } else { Ok(()) };
             card.and_then(|()| gaudium::stock_config::supply())
+                .and_then(|()| if own_card_args > 0 { gaudium::own_card::check_driver_library() } else { Ok(()) })
         } else {
             Ok(())
         };

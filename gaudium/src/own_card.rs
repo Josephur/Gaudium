@@ -112,15 +112,21 @@ fn free(mut ask: impl FnMut() -> Result<CardState, String>, mut pause: impl FnMu
     }
 }
 
-/// Asks the SDK whether it knows the driver library of this machine, before anything is told that the card is there. A
-/// machine with a queue is one of ours and its load says the same; elsewhere the build is new more often than not.
-/// Every other trouble with the library is left to the load, which names it.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn driver_library() -> Result<(), String> {
-    match g2cf_exec::runtime::collective::nic_card::load_verified_api() {
-        Err(e) => unknown_library(&e.to_string()).map_or(Ok(()), Err),
-        Ok(_) => Ok(()),
+/// Asks the SDK whether it knows the driver library of this machine, before anything opens the card.
+/// Call this only after every environment variable of this start (`take`, `stock_config::supply`) has been installed,
+/// because `load_verified_api` loads the vendor libraries via `dlopen`. Signal dispositions are saved and restored
+/// around the call so the vendor logger never leaves its crash handler installed in the parent process.
+pub fn check_driver_library() -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let because = |e: String| format!("{FLAG}: {e}");
+        crate::signals::kept(|| match g2cf_exec::runtime::collective::nic_card::load_verified_api() {
+            Err(e) => unknown_library(&e.to_string()).map_or(Ok(()), Err),
+            Ok(_) => Ok(()),
+        })
+        .map_err(because)?;
     }
+    Ok(())
 }
 
 /// What the SDK's refusal `why` of a library means for the person at the machine, if it is one.
@@ -156,8 +162,6 @@ fn take_at(site: &Path) -> Result<(), String> {
     let place = place(&control).map_err(because)?;
     let card = lock(&place).map_err(because)?;
     free(|| card_state(&control), std::thread::sleep, RELEASE).map_err(because)?;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    driver_library().map_err(because)?;
     let dir = PrivateDir::new(PREFIX).map_err(|e| because(format!("a directory for the grant: {e}")))?;
     let owner = format!("own/{}", std::process::id());
     write_grant(dir.path(), &owner).map_err(|e| because(format!("write the grant: {e}")))?;

@@ -43,6 +43,7 @@ fn the_option_takes_the_card_or_says_why_not() {
         (&GENERATE, &queue, 2, "this machine has a card queue (GAUDI_LIVE_DIR is set)"),
         (&["--generate", "--cards", "01:00.0", "--model", "m", "--kernels", "k", "--prompt", "hi"], &[], 1, "does not go together with --cards"),
         (&["--serve", "--model", "m", "--kernels", "k", "--cards", "01:00.0"], &[], 1, "does not go together with --cards"),
+        (&["--vision-suite", "missing.json", "--", "--cards", "01:00.0"], &[], 2, "does not go together with --cards"),
         (&["--serve", "--model", "m", "--kernels", "k", "--card-queue", "tool"], &[], 1, "does not go together with --card-queue"),
         (&["--inspect-model", "no-model"], &[], 2, "goes in front of a command that opens the card"),
     ];
