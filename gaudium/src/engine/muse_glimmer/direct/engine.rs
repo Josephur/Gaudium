@@ -754,15 +754,14 @@ pub(super) fn mode_of(cfg: &EngineConfig) -> Reply<(Mode, Option<PathBuf>)> {
 
 /// The formats a load of `cfg` runs. Its admission, its memory plan and what it shows take them from
 /// here, and its worker is told them.
-// TODO(proof #1217): a load gets the values `--kv-cache` names or none at all; lanes without
-// pages attend over BF16 values.
+// TODO(proof #1217): a load gets the formats `--precision` and `--kv-cache` name, or is refused.
 pub(crate) fn formats_of(cfg: &EngineConfig) -> Reply<Formats> {
-    formats_with(cfg, cfg.lanes > 1)
-}
-
-/// [`formats_of`] a load whose lanes, also a single one, attend as [`super::batch`] has them.
-pub(super) fn batch_formats_of(cfg: &EngineConfig) -> Reply<Formats> {
-    formats_with(cfg, true)
+    let weights = weight_mode(cfg).unwrap_or(WeightMode::Bf16);
+    match (cfg.kv_dtype, cfg.kv_fp8_values) {
+        (KvDtype::KvBf16, asked) => Ok(Formats::resolve(weights, asked)),
+        (KvDtype::KvFp8, None) => Ok(Formats { weights, cache: super::layout::Numbers::Fp8 }),
+        _ => Err("Direct Muse Glimmer --kv-cache takes bf16, bf16-fp8 or fp8".into()),
+    }
 }
 
 /// The weights a load of `cfg` runs: those asked for, else FP8 for an FP8 checkpoint, whose scales are
@@ -774,19 +773,6 @@ fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
         WeightPrecision::Auto if own() => Some(WeightMode::Fp8),
         asked => WeightMode::from_precision(asked),
     }
-}
-
-// TODO(proof #1217): explicit FP8 caches use pages. Only unasked short lanes can default to single-shot BF16.
-fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
-    // (the caches of lanes too short for pages are in pages too, once a format is named that needs them)
-    let _ = batch;
-    let weights = weight_mode(cfg).unwrap_or(WeightMode::Bf16);
-    let formats = match (cfg.kv_dtype, cfg.kv_fp8_values) {
-        (KvDtype::KvBf16, asked) => Formats::resolve(weights, asked),
-        (KvDtype::KvFp8, None) => Formats { weights, cache: super::layout::Numbers::Fp8 },
-        _ => return Err("Direct Muse Glimmer --kv-cache takes bf16, bf16-fp8 or fp8".into()),
-    };
-    Ok(formats)
 }
 
 pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
@@ -2765,7 +2751,6 @@ mod tests {
                 };
                 let (spec, bytes) = of(&c);
                 assert_eq!(crate::engine::planned_fp8_values(spec.clone(), c.kv_fp8_values), want && word != Some("fp8"), "{what}");
-                assert_eq!(batch_formats_of(&c).unwrap(), Formats::of(&spec), "{what}");
                 let mut worker = c.clone();
                 (worker.kv_dtype, worker.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
                 assert_eq!((worker.kv_dtype, worker.kv_fp8_values, of(&worker).1), (c.kv_dtype, (word != Some("fp8")).then_some(want), bytes), "{what}");
