@@ -107,6 +107,8 @@ Use order, kernel or changes to generate lists for code experiments."""
         if name == "run":
             a.add_argument("--new-session", action="store_true", help="always load the model again. Without it a site adapter may add this batch to your queued or running session with the same settings")
             a.add_argument("--engine", help="immutable engine revision selected before queuing")
+            a.add_argument("--build", dest="builder", choices=adapter.BUILDERS, default="auto",
+                           help="runner builder: auto (native OpenRattle when configured, else cargo), native, or cargo")
             a.add_argument("--out", help="new directory for --prepare-only evidence instead of the site session store")
             a.add_argument("--prepare-only", action="store_true", help="do the queue host preflight, then stop before requesting a grant")
             a.add_argument("--prompt", choices=("a","b","ab","stream"), help="real prompt, b is the holdout. Use ab to join both for a longer run. "
@@ -123,7 +125,13 @@ Use order, kernel or changes to generate lists for code experiments."""
         a = cmds.add_parser(name, help=help_text)
         a.add_argument("--engine", help="committed revision (site pin if installed, otherwise HEAD)")
         if name in ("build","kernels"):
-            a.add_argument("--cache", help="runner cache directory")
+            a.add_argument("--cache", help="runner cache directory (native crate cache also accepts GAUDIUM_RAPID_NATIVE_CACHE)")
+            a.add_argument("--build", dest="builder", choices=adapter.BUILDERS, default="auto",
+                           help="runner builder: auto (native OpenRattle when RATTLE_HOME and --sdk/GAUDIUM_RAPID_SDK are set, else cargo), native, or cargo")
+            a.add_argument("--sdk", help="prebuilt G2CFirm OpenRattle SDK directory for native builds (or set GAUDIUM_RAPID_SDK)")
+        if name == "build":
+            a.add_argument("--target", choices=adapter.TARGETS, default="rapid-stage",
+                           help="runner binary to build (default: rapid-stage)")
         if name == "kernel":
             a.add_argument("target", help="original filename, for example gdp_gate_gaudi2.o")
             a.add_argument("sources", nargs="+", help="one or more alternative .c implementations")
@@ -208,9 +216,13 @@ def main():
         tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
         defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools()/"rapid-site").is_file() else {}
         rev = adapter.revision(tree, args.engine or defaults.get("engine","HEAD"))
-        adapter.compatible(tree, rev)
+        target = getattr(args, "target", "rapid-stage")
+        adapter.compatible(tree, rev, target=target)
+        env_sdk = os.environ.get(adapter.SDK_ENV, "").strip() or None
+        env_native_cache = os.environ.get(adapter.NATIVE_CACHE_ENV, "").strip() or None
         if args.cmd == "doctor":
-            print(f"Compatible NemoChonk Direct V2 engine {rev}. The build uses the committed files only.")
+            mode, _ = adapter.resolve_builder(tree, rev, target=target, sdk=env_sdk or defaults.get("sdk"))
+            print(f"Compatible NemoChonk Direct V2 engine {rev} (builder: {mode}). The build uses the committed files only.")
             print("Separate queued grant and matched model and kernel checks are still required.")
             return 0
         if args.cmd in ("kernel","changes"):
@@ -219,7 +231,13 @@ def main():
             build(args, tree, rev, helper if helper.is_file() else None)
             return 0
         default_cache = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "gaudium/rapid"
-        exe = adapter.build(tree, rev, args.cache or defaults.get("cache") or default_cache)
+        exe = adapter.build(
+            tree, rev, args.cache or defaults.get("cache") or default_cache,
+            target=target,
+            builder=args.builder,
+            sdk=args.sdk or env_sdk or defaults.get("sdk"),
+            native_cache=env_native_cache or defaults.get("native_cache"),
+        )
         if args.cmd == "kernels":
             print(subprocess.check_output([str(exe), "kernels"]).decode(),end="")
         else:

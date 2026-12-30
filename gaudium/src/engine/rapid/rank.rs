@@ -316,7 +316,7 @@ impl Rank {
                     return Err("worker round out of sequence".into());
                 }
                 let dir = group::slot(&self.root, n);
-                let pinned = |file, max, pin| {
+                let pinned = |file, max, pin: &str| {
                     let raw = text(&dir.join(file), max)?;
                     if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != pin {
                         return Err(format!("round {file} changed in transit"));
@@ -328,7 +328,7 @@ impl Rank {
                     pin => Some(group::baseline(&pinned("baseline", MAX_BASELINE, pin)?)?),
                 };
                 let (control, trials) =
-                    group::batch(&pinned("plan", 262144, pin)?, base, self.cards)?;
+                    group::batch(&pinned("plan", 262144, *pin)?, base, self.cards)?;
                 for t in &trials {
                     t.depth(self.cards)?;
                     if let Some(hash) = &t.orders {

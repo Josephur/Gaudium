@@ -750,7 +750,7 @@ fn command(args: &[String]) -> Result<(), String> {
     .unwrap_or_else(|_| Err("panic during replay".into()))
     .map_err(|e| run.refuse(e));
     let why = match &result {
-        Ok(why) => why,
+        Ok(why) => *why,
         Err(_) if run.available().is_err() => "stop",
         Err(_) => "error",
     };

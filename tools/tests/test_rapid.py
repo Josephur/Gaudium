@@ -155,23 +155,113 @@ class RapidTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError,"older than this tool: its engine has no feature rapid-stage"): check(tree,old)
         with self.subTest(cache="warm"):
             # Seed a valid cache entry for the old engine without building it.
-            compiler = subprocess.check_output(["rustc", "-vV"])
-            digest = hashlib.sha256(old.encode() + compiler + Path(adapter.__file__).read_bytes())
-            for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_BUILD_TARGET"):
-                digest.update(f"{key}={os.environ.get(key, '')}\n".encode())
+            digest = adapter.cache_key(old, target="rapid-stage", mode="cargo")
             dest = self.temp / "cache"
-            entry = dest / digest.hexdigest()
+            entry = dest / digest
             entry.mkdir(parents=True)
             binary = b"cached runner"
             (entry / "rapid-stage").write_bytes(binary)
             (entry / "sha256").write_text(hashlib.sha256(binary).hexdigest())
             with self.assertRaisesRegex(ValueError, "its engine has no feature rapid-stage"):
-                adapter.build(tree, old, dest)
+                adapter.build(tree, old, dest, builder="cargo")
         adapter.compatible(tree,commit({adapter.MANIFEST:b"[features]\nrapid-family = []\nrapid-stage = []\n"}))
         with self.assertRaisesRegex(ValueError,r"is not the one of this tool \(mod\.rs\)"):
             adapter.compatible(tree,commit({adapter.RUNNER/"mod.rs":runner[adapter.RUNNER/"mod.rs"]+b"// changed\n"}))
         (tree/adapter.RUNNER/"mod.rs").write_bytes(runner[adapter.RUNNER/"mod.rs"]); (tree/adapter.RUNNER/"rank.rs").unlink()
         with self.assertRaisesRegex(ValueError,r"is not the one of this tool \(rank\.rs\)"): adapter.compatible(tree,commit({}))
+
+    def test_adapter_supports_native_openrattle_and_cargo_fallback(self):
+        tree = self.temp / "engine"
+        tree.mkdir()
+        adapter.git(tree, "init", "-q")
+
+        def commit(files):
+            for name, text in files.items():
+                path = tree / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(text)
+            adapter.git(tree, "add", "-A")
+            adapter.git(tree, "-c", "user.name=t", "-c", "user.email=t@localhost",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "t")
+            return adapter.revision(tree, "HEAD")
+
+        stage_files = {adapter.RUNNER / path.name: path.read_bytes() for path in adapter.RUST.glob("*.rs")}
+        family_file = {adapter.FAMILY_RUNNER: (adapter.ROOT / adapter.FAMILY_RUNNER).read_bytes()}
+        manifest = {adapter.MANIFEST: b"[features]\nrapid-family = []\nrapid-stage = []\n"}
+        old_rev = commit({**manifest, **stage_files, **family_file})
+        driver_src = (
+            "#!/usr/bin/env python3\n"
+            "import hashlib, json, os, sys\n"
+            "from pathlib import Path\n"
+            'PROGRAMS = {"rapid-stage": [], "rapid-family": []}\n'
+            "target = sys.argv[1]\n"
+            "out = Path(os.environ['CARGO_TARGET_DIR']) / 'openrattle' / target\n"
+            "out.parent.mkdir(parents=True, exist_ok=True)\n"
+            "blob = f'native:{target}:{os.environ.get(\"GAUDIUM_BUILD_COMMIT\", \"\")}'.encode()\n"
+            "out.write_bytes(blob)\n"
+            "out.chmod(0o755)\n"
+            "out.with_suffix('.json').write_text(json.dumps({\n"
+            "    'program': target, 'binary_sha256': hashlib.sha256(blob).hexdigest()}))\n"
+            "with open(os.environ['STUB_LOG'], 'a') as log:\n"
+            "    log.write(' '.join(sys.argv[1:]) + '\\n')\n"
+            "print(out)\n"
+        ).encode()
+        new_rev = commit({adapter.NATIVE_DRIVER: driver_src})
+        sdk = self.temp / "sdk"
+        sdk.mkdir()
+        (sdk / "sdk.json").write_text('{"source_sha256":"s"}\n')
+        rattle_home = self.temp / "rattle"
+        rattle_home.mkdir()
+        stub_log = self.temp / "native.log"
+        info = {"source": "a", "compiler": "b", "stdlib": "c", "processor": "x86-64-v3",
+                "std_crates": "std", "sdk_json": "d", "cc": "cc 1", "cc_sha256": "e"}
+
+        # Without RATTLE_HOME or SDK, auto falls back to cargo; explicit native refuses.
+        with patch.dict(os.environ, {"RATTLE_HOME": "", adapter.SDK_ENV: ""}):
+            self.assertEqual(adapter.resolve_builder(tree, new_rev, builder="auto"), ("cargo", None))
+            with self.assertRaisesRegex(ValueError, "RATTLE_HOME and --sdk"):
+                adapter.resolve_builder(tree, new_rev, builder="native")
+        with patch.dict(os.environ, {"RATTLE_HOME": str(rattle_home), adapter.SDK_ENV: str(sdk)}):
+            # Older commit without native target falls back in auto, fails in explicit native.
+            self.assertEqual(adapter.resolve_builder(tree, old_rev, builder="auto"), ("cargo", None))
+            with self.assertRaisesRegex(ValueError, "does not support native OpenRattle builds"):
+                adapter.resolve_builder(tree, old_rev, builder="native")
+            # Newer commit uses native in auto and explicit native, cargo in explicit cargo.
+            self.assertEqual(adapter.resolve_builder(tree, new_rev, builder="auto"), ("native", sdk.resolve()))
+            self.assertEqual(adapter.resolve_builder(tree, new_rev, target="rapid-family", builder="native"),
+                             ("native", sdk.resolve()))
+            self.assertEqual(adapter.resolve_builder(tree, new_rev, builder="cargo"), ("cargo", None))
+
+        # Cache key distinguishes builder mode, target, revision, toolchain and flags.
+        k_stage = adapter.cache_key(new_rev, target="rapid-stage", mode="native", native_info=info)
+        k_family = adapter.cache_key(new_rev, target="rapid-family", mode="native", native_info=info)
+        k_cargo = adapter.cache_key(new_rev, target="rapid-stage", mode="cargo")
+        k_other_cc = adapter.cache_key(new_rev, target="rapid-stage", mode="native",
+                                       native_info={**info, "cc_sha256": "other"})
+        self.assertEqual(len({k_stage, k_family, k_cargo, k_other_cc}), 4)
+
+        # Native build writes executable + manifest, hits cache on repeat, and rebuilds if manifest is damaged.
+        dest = self.temp / "runner-cache"
+        with patch.dict(os.environ, {"RATTLE_HOME": str(rattle_home), adapter.SDK_ENV: str(sdk),
+                                     "STUB_LOG": str(stub_log)}), \
+             patch.object(adapter, "_native_toolchain_info", return_value=info):
+            for target in adapter.TARGETS:
+                exe = adapter.build(tree, new_rev, dest, target=target, builder="auto")
+                self.assertEqual(exe.name, target)
+                self.assertTrue(exe.with_suffix(".json").is_file())
+                again = adapter.build(tree, new_rev, dest, target=target, builder="native")
+                self.assertEqual(again, exe)
+            self.assertEqual(len(stub_log.read_text().splitlines()), 2)
+            # Damaging the manifest forces a clean rebuild rather than trusting a partial cache entry.
+            exe.with_suffix(".json").write_text('{"program":"wrong"}')
+            adapter.build(tree, new_rev, dest, target="rapid-family", builder="native")
+            self.assertEqual(len(stub_log.read_text().splitlines()), 3)
+
+        # Help exposes --build, --sdk and --target on build and --build on run.
+        build_help = run("build", "--help")
+        for flag in ("--build", "--sdk", "--target"):
+            self.assertIn(flag, build_help)
+        self.assertIn("--build", run("run", "--help"))
 
     def test_a_removed_engine_switch_is_not_offered(self):
         with self.assertRaisesRegex(ValueError,"unknown field 'merge'"):

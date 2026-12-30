@@ -102,7 +102,19 @@ def check_native(args):
             run(f"Run {program}", command, env, timeout=180)
             if program == "decoder-check":
                 run("Run the linked engine decoder check", [binary, "--engine", engine], env, timeout=180)
-    print("Native OpenRattle host check passed (seven contracts and engine smoke checks)", flush=True)
+        if args.rapid:
+            for program in ("rapid-stage", "rapid-family"):
+                binary = build_program(program, env, "--sdk", sdk, *cache_options)
+                run(f"Run {program} --version", [binary, "--version"], env, timeout=60)
+                run(f"Run {program} --help", [binary, "--help"], env, timeout=60)
+                if program == "rapid-stage":
+                    listing = run("Run rapid-stage kernels", [binary, "kernels"], env,
+                                  stdout=subprocess.PIPE, timeout=60)
+                    if not listing.strip():
+                        raise CheckError("rapid-stage kernels produced no entries")
+    summary = ("seven contracts, engine and Rapid smoke checks" if args.rapid
+               else "seven contracts and engine smoke checks")
+    print(f"Native OpenRattle host check passed ({summary})", flush=True)
 
 
 def main():
@@ -115,8 +127,10 @@ def main():
     parser.add_argument("--target-dir", type=Path, help="output directory (default: CARGO_TARGET_DIR or gaudium/target)")
     parser.add_argument("--cache", type=Path, metavar="DIR",
                         help="use a trusted crate cache and compare the executable with a clean build")
+    parser.add_argument("--rapid", action="store_true",
+                        help="also build and smoke-check rapid-stage and rapid-family")
     args = parser.parse_args()
-    if args.source_only and any((args.sdk, args.sdk_source, args.target_dir, args.cache)):
+    if args.source_only and any((args.sdk, args.sdk_source, args.target_dir, args.cache, args.rapid)):
         parser.error("--source-only cannot be combined with native build options")
     if not args.source_only and not (args.sdk or args.sdk_source):
         parser.error("provide --sdk or --sdk-source for a native build")
