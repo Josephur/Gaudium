@@ -429,7 +429,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         let mut lane = Lane::new(a.prompt, a.params, drafts);
         (lane.pos, lane.started, lane.reused) = (at, started, [at, from.lcp as usize]);
         self.engine.follow = lane.auxiliary.is_some();
-        self.engine.readers.begin(lane.params.insight.clone(), lane.prompt.len()).map_err(taps_failed)?;
+        self.engine.readers.begin(lane.params.insight.clone(), lane.prompt.len(), self.prompts.in_place(from.resume)).map_err(taps_failed)?;
         if CAPTURE {
             if let Some(capture) = self.capture.as_mut() {
                 capture.begin(&lane.prompt);
@@ -568,6 +568,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                             st.params.reuse(),
                             &|| lease.verify().map_err(|e| e.to_string()),
                         )?;
+                        self.engine.readers.again(self.prompts.in_place(from.resume)).map_err(taps_failed)?;
                         let at = from.resume as usize;
                         (st.pos, st.reused) = (at, [at, from.lcp as usize]);
                         self.engine.owner.live.set_cached(from.resume);

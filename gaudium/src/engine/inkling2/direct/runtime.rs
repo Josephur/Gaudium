@@ -1285,7 +1285,7 @@ impl Engine {
             if o.lanes > 1 {
                 self.lane_taps = Some(taps::bind_lanes(plan, &self.model, &self.bufs, self.hbm, &o.model_dir, session, arcs)?);
             } else {
-                self.readers = OneLane::new(taps::bind(plan, &self.model, &self.bufs, self.hbm, &o.model_dir, session, arcs)?);
+                self.readers = OneLane::beside_programs(taps::bind(plan, &self.model, &self.bufs, self.hbm, &o.model_dir, session, arcs)?);
             }
         }
         self.owner.live.set_phase("loading", "uploading Inkling 2 weights");
@@ -1673,7 +1673,8 @@ impl Engine {
         for k in keys {
             seq.extend(&self.prompt.get(k).ok_or_else(|| format!("{what}: {k:?} is not prepared"))?.programs);
         }
-        run(session, &seq, "ik2 prompt tile").map_err(|e| e.at(what))
+        let ran = self.readers.tile(|| run(session, &seq, "ik2 prompt tile")).map_err(|e| format!("step taps: {e}"))?;
+        ran.map_err(|e| e.at(what))
     }
 
     /// Reads `ids` from position 0 in prompt tiles and returns the arg-max after the last one,
@@ -1743,6 +1744,7 @@ impl Engine {
         let (hbm, base) = (self.hbm, self.hbm.address());
         let (ids_at, cursor_at) = (self.rows.ids.address() - base, self.rows.cursor.address() - base);
         let session = self.session.as_mut().expect("an open engine has a session");
+        self.readers.before_tile(session, pos).map_err(|e| format!("step taps: {e}"))?;
         session.upload_range(hbm, ids_at, &tile_ids).map_err(|e| format!("write tile ids: {e}"))?;
         // TODO(proof #1217): the second half of a tile starts t / 2 rows behind its first.
         let mut cursors = [0u8; plan::CURSORS as usize];
