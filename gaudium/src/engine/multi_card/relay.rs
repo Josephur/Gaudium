@@ -542,7 +542,7 @@ impl Relay {
                 return Ok(None);
             }
             if ends {
-                eprintln!("[gaudium] card {}: another user waits, it reads alone behind block {} of {blocks}", self.board.card(), block + 1);
+                crate::log_behind!("[gaudium] card {}: another user waits, it reads alone behind block {} of {blocks}", self.board.card(), block + 1);
                 return Ok(Some(Read::Here(at - first)));
             }
         }
@@ -556,7 +556,7 @@ impl Relay {
         }
         let ms = |d: Duration| d.as_secs_f64() * 1e3;
         let (all, t) = (start.elapsed(), self.spent);
-        eprintln!(
+        crate::log_behind!(
             "[gaudium] {} card {} of {}: read {own} of {blocks} blocks of {rows} rows from row {first} in {:.1} ms, {:.1} ms a block of the prompt; waited {:.1}, handed on {:.1} MB in {:.1}, brought in {:.1} MB in {:.1}; {} arrivals it stood waiting for took {:.2} ms each",
             self.what, self.board.card(), rotation.cards(), ms(all), ms(all) / blocks as f64, ms(t.waited), t.bytes[0] as f64 / 1e6, ms(t.out), t.bytes[1] as f64 / 1e6, ms(t.back),
             t.trips, ms(t.trip) / f64::from(t.trips.max(1))

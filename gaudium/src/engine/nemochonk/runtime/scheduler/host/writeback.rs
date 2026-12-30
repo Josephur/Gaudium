@@ -176,7 +176,7 @@ impl Writer {
                 }
                 let snapshot = *s;
                 drop(s);
-                eprintln!(
+                crate::log_behind!(
                     "[gaudium] NemoChonk writeback {result:?}, queue_depth={} dropped_writes={} coalesced_writes={} flush_ms={elapsed:.2}",
                     snapshot.queue_depth, snapshot.dropped_writes, snapshot.coalesced_writes
                 );

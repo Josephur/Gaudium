@@ -1,11 +1,10 @@
 //! The groups an attention core over a long K/V cache is split into: `QK_g -> softmax_g -> PV_g`, so the MME
-//! multiplies one group of chunks while the TPCs sweep another. With them the prefill options of a request file.
+//! multiplies one group of chunks while the TPCs sweep another.
 
 use crate::synapse::ffi::SynDataType;
 use crate::synapse::graph::TensorId;
 
 pub use crate::engine::shared::kv::TILE_MAX;
-pub use crate::engine::shared::prefill_opts::PrefillOpts;
 
 /// Sizes of the chunk groups of an `nch`-chunk attention core split into at most `groups`.
 pub fn chunk_groups(nch: u64, groups: u64) -> Vec<u64> {
@@ -44,23 +43,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn options_parse_and_reject() {
-        assert_eq!(PrefillOpts::parse("").unwrap(), PrefillOpts::default());
-        let o = PrefillOpts::parse("tile=256, groups=8,s16=1,profile").unwrap();
-        assert_eq!(
-            (o.tile, o.groups, o.s16, o.profile),
-            (256, 8, Some(1), true)
-        );
-        let p = PrefillOpts::parse("stats,plain").unwrap();
-        assert!(p.stats && !p.mme && !p.fastexp && p.tile == 256);
-        assert!(PrefillOpts::parse("tile=100").is_err());
-        assert_eq!(PrefillOpts::parse("tile=2048").unwrap().tile, 2048);
-        assert!(PrefillOpts::parse("tile=4096").is_err());
-        assert!(PrefillOpts::parse("s16=3").is_err());
-        assert!(PrefillOpts::parse("warp=9").is_err());
-    }
-
-    #[test]
     fn chunk_groups_cover_every_chunk_once() {
         assert_eq!(chunk_groups(1, 16), vec![1]);
         assert_eq!(chunk_groups(8, 16), vec![1; 8]);
@@ -75,13 +57,5 @@ mod tests {
                 assert!(v.len() as u64 <= g);
             }
         }
-    }
-
-    #[test]
-    fn wave_option_parses_and_plain_turns_it_off() {
-        assert!(PrefillOpts::default().wave);
-        assert!(!PrefillOpts::parse("wave=0").unwrap().wave);
-        assert!(!PrefillOpts::parse("plain").unwrap().wave);
-        assert!(PrefillOpts::parse("plain,wave=1").unwrap().wave);
     }
 }

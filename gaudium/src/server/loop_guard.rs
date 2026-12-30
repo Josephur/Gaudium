@@ -29,8 +29,7 @@
 //! The decisions are verified (`verified/loop_guard.bend`, `cb_loop_need` of
 //! `verified/circuit_breaker.bend`, `gen_end_guarded` of `verified/tool_calls.bend`). The search
 //! (the history window and one run per period) is host code, tested here against a plain
-//! reference. `--circuit-breaker` (`circuit_breaker.rs`) is a different thing: an opt-in engine
-//! watchdog that fails a request, also for a NaN; this guard needs no engine support.
+//! reference. This guard needs no engine support.
 
 use std::collections::VecDeque;
 

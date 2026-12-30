@@ -512,7 +512,7 @@ impl LaneEngine for Engine {
         seat.drafts = None;
         let (read, wrote) = (std::mem::take(&mut seat.read), std::mem::take(&mut seat.wrote));
         if [read, wrote].iter().any(|p| p.made + p.gone > 0) {
-            eprintln!("[ik2-direct] lane {lane}, {} prompt tokens: programs for its prompt {read}; for its reply {wrote}", seat.prompt);
+            crate::log_behind!("[ik2-direct] lane {lane}, {} prompt tokens: programs for its prompt {read}; for its reply {wrote}", seat.prompt);
         }
         if let Some(p) = &mut self.pictures {
             p.ended(lane);

@@ -228,7 +228,7 @@ impl XferRing {
         let mut whole = true;
         if res.is_ok() {
             let t1 = Instant::now();
-            let slice = STOP_CHECK_BYTES * (self.save_threads / COPY_THREADS).max(1);
+            let slice = STOP_CHECK_BYTES * (self.threads / COPY_THREADS).max(1);
             let mut from = 0usize;
             while from < jobs.len() {
                 if stop() {
@@ -242,7 +242,7 @@ impl XferRing {
                 }
                 // SAFETY: the transfers into the ring buffer are complete; the host ranges are
                 // the caller's (`d2h`'s contract).
-                unsafe { run_jobs(&jobs[from..to], self.save_threads, true) };
+                unsafe { run_jobs(&jobs[from..to], self.threads, true) };
                 from = to;
             }
             stats.copy_s += t1.elapsed().as_secs_f64();

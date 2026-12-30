@@ -77,7 +77,7 @@ fn serial(
         }
         let mut frame = vec![0; n];
         if let Err(e) = reader.read_exact(&mut frame) {
-            eprintln!("[gaudium] prompt frame unavailable: {e}");
+            crate::log_behind!("[gaudium] prompt frame unavailable: {e}");
             return Ok(Transfer::Damaged);
         }
         if cancel.load(Ordering::Relaxed) {
@@ -124,7 +124,7 @@ fn pipeline(
                         return;
                     }
                     if let Err(e) = input.read_exact(&mut map.as_mut_slice()[..len]) {
-                        eprintln!("[gaudium] prompt frame unavailable: {e}");
+                        crate::log_behind!("[gaudium] prompt frame unavailable: {e}");
                         return;
                     }
                     if filled.send((rank, offset, size, len, map)).is_err() {

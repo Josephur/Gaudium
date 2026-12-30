@@ -770,6 +770,7 @@ impl Tokenizer {
 
         Ok(Self {
             byte_fallback: false,
+            cuts: None,
             nfc: false,
             pretok: Pretok::TekkenV15,
             ignore_merges: true,

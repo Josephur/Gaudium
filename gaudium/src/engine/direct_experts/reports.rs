@@ -87,7 +87,7 @@ impl Counters {
         if self.0 && left < SPARE {
             s.report(false)?;
             self.0 = false;
-            eprintln!("[gaudium] Direct-SCAL: {left} reports of the matrix engines are left in this session: the host reads their counters from here on, until the model is loaded again");
+            crate::log_behind!("[gaudium] Direct-SCAL: {left} reports of the matrix engines are left in this session: the host reads their counters from here on, until the model is loaded again");
         }
         Ok(())
     }

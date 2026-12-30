@@ -157,6 +157,7 @@ fn invalid_explicit_choices_cannot_override_the_checkpoint() {
         (&["--generate", "--q4-step-prefill"], "retired"),
         (&["--generate", "--request-reset", "full"], "--request-reset has been retired"),
         (&["--generate", "--prefill-warm", "16"], "--prefill-warm has been retired"),
+        (&["--generate", "--prefill", "tile=512"], "--prefill has been retired"),
     ] {
         let msg = c.reject(args, &[]);
         assert!(msg.contains(why), "{args:?} {msg}");
@@ -1811,7 +1812,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
-            "--circuit-breaker is not available",
+            "--circuit-breaker has been retired: the logits of every request are checked for NaN and infinity without it. Omit",
         ),
         (
             &["--busy-wait", "100", "--vision-suite", "missing.json"][..],

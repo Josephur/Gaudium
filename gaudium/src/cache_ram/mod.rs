@@ -276,7 +276,7 @@ impl HostCache {
             Ok(map) => Some(Seg { map, sum: None }),
             Err(e) => {
                 let _ = self.ledger.free_blocks(charge);
-                eprintln!("[cache-ram] {e}");
+                crate::log_behind!("[cache-ram] {e}");
                 None
             }
         }
@@ -392,7 +392,7 @@ impl HostCache {
         let i = e.states.iter().position(|s| s.0 == tiles).expect("state");
         let seg = e.states.remove(i).1;
         if self.verbose {
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] entry {id} gives up its position at row {}, {:.2} GiB (room for {:.2} GiB)",
                 pc_boundary(tiles, e.tile),
                 seg.charged() as f64 / (1u64 << 30) as f64,
@@ -419,7 +419,7 @@ impl HostCache {
         let Some((id, _)) = victim else { return false };
         if self.verbose {
             let e = &self.entries[&id];
-            eprintln!(
+            crate::log_behind!(
                 "[cache-ram] evicted entry {id}: {} rows, {:.2} GiB (room for {:.2} GiB)",
                 pc_boundary(hc_tiles(e.life), e.tile),
                 e.bytes() as f64 / (1u64 << 30) as f64,

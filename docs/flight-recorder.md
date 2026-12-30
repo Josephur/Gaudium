@@ -1,5 +1,12 @@
 # Flight recorder (`--flight-recorder`)
 
+> **Not available now.** The recorder read the counters of the graph engines' launches, which are removed. A
+> start with `--flight-recorder` or `--flight-recorder-nic` and one model is refused
+> ([#1133](https://github.com/Josephur/Gaudium/issues/1133), [#1127](https://github.com/Josephur/Gaudium/issues/1127)).
+> A server with several models takes the option but records nothing
+> ([#1135](https://github.com/Josephur/Gaudium/issues/1135)). `tools/flight_recorder.py` still reads old
+> files. [Rapid](rapid.md) measures the steps of a Direct engine. The text below describes the recorder as it was built.
+
 An opt-in diagnostic that records the card's progress **inside** each launch: which engine
 classes are signalling, how far a launch has got, and the gaps between launches. It is off by
 default and is meant for diagnosis, not for serving: where a decode step's time goes per layer
@@ -119,7 +126,7 @@ dialog and the live readout draw them. Two sources fill it, both opt-in:
   counter of each of the 16 signal sets; every pass steps each set through the verified machine
   `fw_sm3_step` and frames a launch when it ends. Resolution is the recorder's pass time (about 0.2 ms with
   the default sleep).
-- **A NIC core** (`--flight-recorder-nic`, needs `--nic-firmware`, `docs/nic-cores.md`): the core with ARC
+- **A NIC core** (`--flight-recorder-nic`, needs `--nic-firmware`, `docs/nic-cores.md`, which no Direct start takes yet: #1127): the core with ARC
   number 47 reads the same 48 counters itself, a pass about every 3 us, runs the same machine in its
   firmware, and keeps one 32-word record per launch (its newest 128 in its own data memory). The engine
   asks for the new records every 5 ms; a record the core overwrote before the engine read it is counted as
@@ -127,7 +134,6 @@ dialog and the live readout draw them. Two sources fill it, both opt-in:
   and no device memory; no host core is kept busy. When it records, the host's frames are left out.
 
 ```
-gaudium --no-comm-layer --nic-firmware eng_gaudium_nic.bin --flight-recorder-nic --serve ...
 gaudium --flight-recorder /var/tmp/fr.bin --serve ...      # the same waterfall from the host's reads
 ```
 

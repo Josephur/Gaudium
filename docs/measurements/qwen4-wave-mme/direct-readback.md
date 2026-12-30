@@ -264,7 +264,7 @@ used all three widths in each pass.
 
 These are CLI medians for the adaptive arm on the last five prompts
 of the second pass. AL counts decoded tokens per cycle. The bandwidth
-estimate uses the [active bytes per width](../../../tools/bench/q4_wave_gate.py).
+estimate uses the [active bytes per width](../../../tools/bench/q4_direct_pair.py).
 The readback helper runs only in Direct-SCAL.
 
 | Weights | Decode tok/s | Wall tok/s | ms/cycle | AL | TTFT ms | Prefill tok/s | Plan GiB | Est. GB/cycle | Est. GB/s | Peak |

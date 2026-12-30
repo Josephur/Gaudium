@@ -53,7 +53,6 @@ fn pinned_caps(digest: &str) -> Option<u32> {
 pub struct Started {
     pub image: PathBuf,
     pub sha256: String,
-    pub buckets_requested: bool,
     pub dir: PathBuf,
     pub patch: PathBuf,
     /// [`OVERRIDE_ENV`] and [`BIN_PATH_ENV`] as the process had them before [`prepare`] ran.
@@ -207,15 +206,6 @@ pub fn bin_path(dir: &Path, previous: Option<&str>) -> String {
 /// Caller must ensure no other threads are running (call from single-threaded startup before
 /// `libSynapse.so` loads, and after `nic::start::prepare` when both flags are given).
 pub unsafe fn prepare(image: &Path) -> Result<&'static Started, String> {
-    // SAFETY: identical startup requirements, with the default V1 routing policy.
-    unsafe { prepare_with_buckets(image, false) }
-}
-
-/// Stages the same firmware and requests experimental V2 routing for eligible decode steps.
-///
-/// # Safety
-/// Same single-threaded startup requirements as [`prepare`].
-pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Result<&'static Started, String> {
     if std::env::var_os("HABANA_SCAL_DEBUG_BIN_PATH").is_some() {
         return Err(format!("{FLAG}: unset HABANA_SCAL_DEBUG_BIN_PATH before staging firmware"));
     }
@@ -275,11 +265,7 @@ pub unsafe fn prepare_with_buckets(image: &Path, buckets_requested: bool) -> Res
         ),
         None => eprintln!("[gaudium] {FLAG}: {OVERRIDE_ENV} = the MME cluster's image name"),
     }
-    if buckets_requested && pinned_caps(&sha256).is_none() {
-        eprintln!("[gaudium] --mme-buckets-v2: V1 image, retaining V1 routing");
-    }
     let _ = STARTED.set(Started {
-        buckets_requested,
         image: image.to_path_buf(),
         sha256,
         dir,

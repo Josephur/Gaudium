@@ -725,7 +725,7 @@ impl AppState {
         self.publish_engine_event();
         self.turns.wake();
         if had_engine && self.cfg.verbose {
-            eprintln!("[server] card released ({reason})");
+            crate::log_behind!("[server] card released ({reason})");
         }
         Ok(())
     }

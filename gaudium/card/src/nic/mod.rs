@@ -9,10 +9,7 @@
 //! - [`options`], [`insight`], [`radar`]: the context radar (`--context-radar`) and the tap a
 //!   request receives its readouts through.
 //! - [`probes`]: the mind reader (`--mind-reader`): linear probes on each token's hidden state.
-//! - [`watchdog`]: the circuit breaker's scan for NaNs and infinities (`--circuit-breaker-nic`).
 //! - [`recorder`]: the flight recorder on a NIC core (`--flight-recorder-nic`).
-//! - [`steer`]: activation steering (`--steer`): the patcher core's readings, dose rule and
-//!   control table.
 //! - [`selftest`]: `--nic-selftest`, the cores checked against the model on the card.
 
 pub mod cores;
@@ -26,5 +23,4 @@ pub mod recorder;
 pub mod selftest;
 pub mod start;
 pub mod twin;
-pub mod watchdog;
 pub mod wire;

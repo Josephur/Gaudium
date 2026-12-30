@@ -3,11 +3,14 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use gaudium::json::{parse_json, JsonValue};
+use std::fs::OpenOptions;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[path = "support/server_addr.rs"]
@@ -79,6 +82,12 @@ impl Site {
     fn serve_behind(&self, front: &[&str], managed: bool, args: &[&str]) -> Server {
         static NEXT_LOG: AtomicUsize = AtomicUsize::new(0);
         let log = self.0.join(format!("log-{}", NEXT_LOG.fetch_add(1, Ordering::Relaxed)));
+        let to = std::fs::File::create(&log).unwrap();
+        self.serve_logging(front, managed, args, log, to)
+    }
+
+    /// As [`Self::serve_behind`], with the server's messages written to `to`, which `log` can be read from.
+    fn serve_logging(&self, front: &[&str], managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
         let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
         for name in ["GAUDIUM_MODEL", "GAUDIUM_H6", "GAUDIUM_KERNELS", "GAUDIUM_FP8_ACT", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_CARDS", "IG_PCI"] {
             run.env_remove(name);
@@ -91,7 +100,7 @@ impl Site {
             .args(["--serve", "--host", "127.0.0.1", "--port", "0", "--lazy", "--kernels", "missing"])
             .args(args)
             .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
+            .stderr(to)
             .spawn()
             .unwrap();
         Server { child, log, addr: None }
@@ -260,6 +269,91 @@ fn a_text_model_of_the_registry_runs_on_the_direct_owner_of_its_checkpoint() {
     let mut last = site.serve(true, &args);
     assert!(last.up(), "{}", last.log());
     assert_eq!(last.ids(), ["a", "b", "late"]);
+}
+
+/// A log like a file on a disk that stalls: while it is stalled, a write to it waits.
+struct StallingLog {
+    fifo: PathBuf,
+    stalled: Arc<Mutex<bool>>,
+}
+
+impl StallingLog {
+    const NONBLOCK: i32 = 0o4000;
+
+    /// The log, the server's end of it, and the file that holds what arrived.
+    fn new(site: &Site) -> (Self, std::fs::File, PathBuf) {
+        let (fifo, arrived) = (site.0.join("fifo"), site.0.join("arrived"));
+        assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let mut from = OpenOptions::new().read(true).custom_flags(Self::NONBLOCK).open(&fifo).unwrap();
+        let to = OpenOptions::new().write(true).open(&fifo).unwrap();
+        let mut kept = std::fs::File::create(&arrived).unwrap();
+        let stalled = Arc::new(Mutex::new(false));
+        let held = Arc::downgrade(&stalled);
+        std::thread::spawn(move || {
+            let mut bytes = [0; 4096];
+            while let Some(stalled) = held.upgrade() {
+                let none = match stalled.lock().unwrap() {
+                    still if *still => true,
+                    _reading => match from.read(&mut bytes) {
+                        Ok(n) => kept.write_all(&bytes[..n]).map(|()| n == 0).unwrap(),
+                        Err(_) => true,
+                    },
+                };
+                drop(stalled);
+                if none {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            }
+        });
+        (Self { fifo, stalled }, to, arrived)
+    }
+
+    /// From here on a write waits, until [`Self::goes_on`].
+    fn stall(&self) {
+        *self.stalled.lock().unwrap() = true;
+        let mut fill = OpenOptions::new().write(true).custom_flags(Self::NONBLOCK).open(&self.fifo).unwrap();
+        while fill.write(b"\n").is_ok() {}
+    }
+
+    fn goes_on(&self) {
+        *self.stalled.lock().unwrap() = false;
+    }
+}
+
+/// #1082: a line of the log that waited for the disk held the end of a reply back, by seconds.
+#[test]
+fn a_reply_does_not_wait_for_a_log_that_stalls() {
+    let site = Site::new("stalled-log");
+    let (dir, h6) = (site.model("q3", QWEN3), site.at("h6"));
+    let model = format!("a={dir}");
+    let (log, to, arrived) = StallingLog::new(&site);
+    let args = ["--mock-engine", "--mock-speed", "10000", "--verbose", "--h6", &h6, "--model", &model, "--max-ctx", "16384", "--parallel", "2"];
+    let mut server = site.serve_logging(&[], false, &args, arrived, to);
+    assert!(server.up(), "{}", server.log());
+    let body = r#"{"model":"a","prompt":"hi","max_tokens":8,"stream":true}"#;
+    // (the first request loads the model)
+    assert!(server.send("/v1/completions", Some(body)).0, "{}", server.log());
+
+    log.stall();
+    let (server, (said, replies)) = (&server, std::sync::mpsc::channel());
+    std::thread::scope(|s| {
+        for _ in 0..2 {
+            let said = said.clone();
+            s.spawn(move || said.send(server.send("/v1/completions", Some(body))));
+        }
+        let ended: Vec<_> = (0..2).map(|_| replies.recv_timeout(Duration::from_secs(20))).collect();
+        log.goes_on();
+        for reply in ended {
+            let (ok, reply) = reply.expect("the reply waited for the log");
+            assert!(ok && reply.contains("[DONE]"), "{reply}");
+        }
+    });
+    // and nothing it said is lost
+    let end = Instant::now() + Duration::from_secs(20);
+    while (1..=3).any(|n| !server.log().contains(&format!("request {n} (cmpl-gaudium-{n}): token callback"))) {
+        assert!(Instant::now() < end, "{}", server.log());
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// `tools/steer/dimmer.py` against a server: it makes a reading from the prompt rows the server captures,

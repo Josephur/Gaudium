@@ -36,10 +36,9 @@ impl Followers {
         if found.is_some() {
             let mut stats = host.persistence.lock().unwrap_or_else(|e| e.into_inner());
             stats.coalesced_waiters += 1;
-            eprintln!(
-                "[gaudium] NemoChonk coalesced_waiters={} rows={row}",
-                stats.coalesced_waiters
-            );
+            let waiters = stats.coalesced_waiters;
+            drop(stats);
+            crate::log_behind!("[gaudium] NemoChonk coalesced_waiters={waiters} rows={row}");
         }
         found
     }

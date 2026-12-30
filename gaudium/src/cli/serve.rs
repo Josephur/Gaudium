@@ -1237,10 +1237,6 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     if let Some(limit) = stop_limit {
         gaudium::engine::direct_left::set_stop_limit(limit);
     }
-    if !profile.is_empty() {
-        // Install the profiler template before the device opens.
-        gaudium::synapse::profiler::setup_env()?;
-    }
     let mut cfg = ServerConfig {
         dfusion,
         host,

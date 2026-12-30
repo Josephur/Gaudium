@@ -8,9 +8,8 @@
 //! server changes without a reload, the host's reference of the projection, and the one place
 //! that says for which families and backends the projection is wired into the decode step
 //! ([`apply_status_for`]).
-//! The readings and the dose rule run on a NIC core (`nic::steer`, the patcher of
-//! `firmware/nic-core`); an engine family only names its layers' output rows
-//! (`engine::insight::TapModel`).
+//! The projection is a kernel of the decode step (`engine::direct_steer`), which also reads the
+//! prompt's row for mode auto's verdict.
 //!
 //! A patch file is made from hidden states captured on the card (`--tap-capture`): per layer the
 //! unit direction `r` (the difference of two prompt sets' mean hidden states, with the second
@@ -331,18 +330,6 @@ impl SteerPatch {
         Ok(patch)
     }
 
-    /// The buffer a patcher core is given, after its control table: one direction row per layer,
-    /// then one per prompt reading.
-    pub fn weight_bytes(&self) -> Vec<u8> {
-        let rows = self.layers.iter().map(|l| &l.dir).chain(self.prompt.iter().map(|p| &p.dir));
-        rows.flat_map(|d| d.weights.iter().map(|&w| w as u8)).collect()
-    }
-
-    /// The direction rows of that buffer.
-    pub fn rows(&self) -> u64 {
-        (self.layers.len() + self.prompt.len()) as u64
-    }
-
     /// Which prompt reading a prompt of these tokens takes (the longest ending that matches),
     /// `None`: the trigger layer's own reading, of the prompt's last token.
     pub fn reading_of(&self, prompt_ids: &[i32]) -> Option<usize> {
@@ -428,11 +415,6 @@ impl SteerPatch {
             ramp: (self.rule.ramp * f64::from(fw::ALPHA_ONE)).round().clamp(0.0, 2.0 * f64::from(fw::ALPHA_LIMIT)) as u32,
             hold: self.rule.hold.unwrap_or(fw::HOLD_FOREVER),
         }
-    }
-
-    /// The layer numbers, in the order of the direction rows.
-    pub fn layer_numbers(&self) -> Vec<u64> {
-        self.layers.iter().map(|l| l.layer).collect()
     }
 }
 
@@ -620,18 +602,6 @@ impl Control {
         }
         Ok(c)
     }
-
-    /// What a lane of the patcher is told for this control: the firmware's mode, and the dose of
-    /// mode manual.
-    // TODO(rusty-bends-overhaul): a control that is off always gives mode OFF with dose 0 (the
-    // control table then holds 0 for the lane), and a dose is only ever given in mode MANUAL.
-    pub fn lane(&self) -> (u32, i32) {
-        match (self.enabled, self.mode) {
-            (false, _) => (fw::SM_OFF, 0),
-            (true, Mode::Manual) => (fw::SM_MANUAL, dose_fixed(self.alpha)),
-            (true, Mode::Auto) => (fw::SM_AUTO, 0),
-        }
-    }
 }
 
 /// A patch this process has read, with its live control. Engines and the server share it: the
@@ -640,7 +610,7 @@ impl Control {
 pub struct Steering {
     pub patch: SteerPatch,
     control: Mutex<Control>,
-    /// Changes of the control so far (what the patcher's thread compares to see one).
+    /// Changes of the control so far (what a lane loop compares to see one).
     version: AtomicU64,
 }
 
@@ -713,16 +683,16 @@ pub struct ApplyStatus {
     pub why: &'static str,
 }
 
-/// The answer of every engine family and backend (`direct`: true for Direct-SCAL workers, false
-/// for stock graph engines). An exhaustive match over [`ModelFamily`] so a new family cannot
-/// compile without declaring both backends. Where the projection is not wired, a load with
-/// `--steer` reads and reports only and no token changes; `/props`, the Web UI and per-request
+/// The answer of every engine family and backend (`direct`: false for an engine that is not a
+/// Direct one, the mock of the tests). An exhaustive match over [`ModelFamily`] so a new family cannot
+/// compile without declaring both backends. Where the projection is not wired, `--steer`
+/// changes no token of the model; `/props`, the Web UI and per-request
 /// `gaudium_steer` say so truthfully.
 // TODO(rusty-bends-overhaul): `wired` is true iff the selected `(family, direct)` backend
 // actually applies the projection kernel to residuals in its decode and prefill steps.
 pub fn apply_status_for(family: ModelFamily, direct: bool) -> ApplyStatus {
-    const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: steering reads and reports, the tokens are not changed (#369)";
-    const DIRECT_ONLY: &str = "the projection kernel is wired on the Direct engine only; this stock engine only reads and reports, so tokens are not changed (#369)";
+    const KERNEL: &str = "the projection kernel is not in this engine's decode step yet: the tokens are not changed (#369)";
+    const DIRECT_ONLY: &str = "the projection kernel is wired on the Direct engines only; this engine does not change its tokens (#369)";
     match (family, direct) {
         // Gemma 4 runs on Direct only (`engine/gemma4/direct/`), which applies the projection.
         (ModelFamily::Gemma4, _) => ApplyStatus { wired: true, why: "" },
@@ -781,13 +751,12 @@ pub(crate) mod tests {
     fn a_patch_file_is_read_back() {
         let p = SteerPatch::parse(&file(24, &[14, 30, 28], ",\"trigger_layer\":30,\"base_label\":\"harmless\",\"target_label\":\"refusal\"")).unwrap();
         assert_eq!((p.hidden, p.x_base, p.layers.len(), p.trigger), (24, 128, 3, 1));
-        assert_eq!(p.layer_numbers(), vec![14, 30, 28]);
+        assert_eq!(p.layers.iter().map(|l| l.layer).collect::<Vec<_>>(), [14, 30, 28]);
         assert_eq!((p.name.as_str(), p.title.as_str(), p.target_label.as_str()), ("dimmer", "Refusal dimmer", "refusal"));
         // the direction is made a unit vector; its byte form keeps it
         let n: f32 = p.layers[0].dir.direction.iter().map(|x| x * x).sum::<f32>().sqrt();
         assert!((n - 1.0).abs() < 1e-5);
         assert!(p.layers.iter().all(|l| l.dir.quant_cos > 0.99 && l.dir.weights.len() == 24));
-        assert_eq!(p.weight_bytes().len(), 72);
         // the threshold is the midpoint unless named; the rule latches at dose 1 by default
         assert_eq!(p.layers[1].dir.threshold, 6.0);
         assert_eq!(p.rule, RuleSpec { alpha: 1.0, release: 6.0, ramp: 0.0, hold: None });
@@ -826,17 +795,14 @@ pub(crate) mod tests {
     fn a_prompt_takes_the_reading_of_its_ending() {
         let plain = SteerPatch::parse(&file(24, &[3, 9], "")).unwrap();
         assert!(plain.prompt.is_empty());
-        assert_eq!((plain.reading_of(&[1, 2, 3]), plain.verdict_row(None, 3), plain.rows()), (None, 2, 2));
+        assert_eq!((plain.reading_of(&[1, 2, 3]), plain.verdict_row(None, 3)), (None, 2));
         let p = SteerPatch::parse(&file(24, &[3, 9], &readings(24, &[(&[7, 8], 0), (&[5, 7, 8], 1)]))).unwrap();
         // the longest ending that matches; none: the trigger layer's own, of the last token
         assert_eq!(p.reading_of(&[1, 7, 8]), Some(0));
         assert_eq!(p.reading_of(&[1, 5, 7, 8]), Some(1));
         assert_eq!((p.reading_of(&[7, 8, 1]), p.reading_of(&[8]), p.reading_of(&[])), (None, None, None));
         assert_eq!((p.verdict_row(None, 4), p.verdict_row(Some(0), 4), p.verdict_row(Some(1), 4)), (3, 3, 2));
-        // the readings' direction rows follow the layers', and each threshold is in its own unit
-        let w = p.weight_bytes();
-        assert_eq!((p.rows(), w.len()), (4, 4 * 24));
-        assert_eq!(&w[3 * 24..], p.prompt[1].dir.weights.iter().map(|&x| x as u8).collect::<Vec<u8>>());
+        // each threshold is in its reading's own unit
         let thr = p.reads_fixed();
         assert!((p.prompt_reading(Some(1), thr[1]) - 11.0).abs() < 0.01, "{}", p.prompt_reading(Some(1), thr[1]));
         assert_eq!((thr[2], thr[3]), (0, 0));
@@ -935,32 +901,28 @@ pub(crate) mod tests {
         let s = Steering::new(SteerPatch::parse(&file(24, &[3], "")).unwrap());
         let c = s.control();
         assert_eq!(c, Control { enabled: false, mode: Mode::Auto, alpha: 1.0 });
-        assert_eq!(c.lane(), (fw::SM_OFF, 0));
         assert_eq!(s.version(), 0);
         // on, in the rule's hands
         let c = s.set(&Ask { enabled: Some(true), ..Ask::default() }).unwrap();
-        assert_eq!(c.lane(), (fw::SM_AUTO, 0));
-        assert_eq!(s.version(), 1);
+        assert_eq!((s.version(), c), (1, Control { enabled: true, mode: Mode::Auto, alpha: 1.0 }));
         // the same again is no change
         s.set(&Ask { enabled: Some(true), ..Ask::default() }).unwrap();
         assert_eq!(s.version(), 1);
         // manual, with a dose
         let c = s.set(&Ask { mode: Some(Mode::Manual), alpha: Some(0.5), ..Ask::default() }).unwrap();
-        assert_eq!(c.lane(), (fw::SM_MANUAL, 128));
+        assert_eq!(c, Control { enabled: true, mode: Mode::Manual, alpha: 0.5 });
         // a dose outside the patch's range is refused and changes nothing
         let v = s.version();
         for a in [1.6, -0.51, f64::NAN, f64::INFINITY] {
             assert!(s.set(&Ask { alpha: Some(a), enabled: Some(false), ..Ask::default() }).is_err(), "{a}");
         }
         assert_eq!((s.version(), s.control()), (v, c));
-        // off is off in every mode, whatever the dose
+        // off keeps the mode and the dose
         let c = s.set(&Ask { enabled: Some(false), ..Ask::default() }).unwrap();
-        assert_eq!(c.lane(), (fw::SM_OFF, 0));
-        assert_eq!(c.alpha, 0.5);
+        assert_eq!(c, Control { enabled: false, mode: Mode::Manual, alpha: 0.5 });
         // a request's own ask leaves the live control as it is
         let mine = s.control().with(&Ask { enabled: Some(true), mode: Some(Mode::Auto), alpha: None }, &s.patch).unwrap();
-        assert_eq!(mine.lane(), (fw::SM_AUTO, 0));
-        assert!(!s.control().enabled);
+        assert_eq!((mine.enabled, mine.mode, s.control().enabled), (true, Mode::Auto, false));
     }
 
     #[test]

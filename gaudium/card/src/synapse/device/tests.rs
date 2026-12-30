@@ -423,16 +423,6 @@ pub fn mock_device(api: Arc<SynapseApi>, extra_stream: usize) -> HpuDevice {
 }
 
 #[test]
-fn hbm_arena_suballocates_aligned_and_checks_bounds() {
-    let mut arena = HbmArena::new(0x1000_0000, 8192);
-    let (a0, o0) = arena.suballoc(100, 128).unwrap();
-    assert_eq!((a0, o0), (0x1000_0000, 0));
-    let (a1, o1) = arena.suballoc(4096, 4096).unwrap();
-    assert_eq!((a1, o1), (0x1000_1000, 4096));
-    assert!(arena.suballoc(1, 128).is_err()); // 4096 + 4096 == 8192 full!
-}
-
-#[test]
 fn pinned_buf_leak_for_teardown_keeps_slices_sound_and_skips_free() {
     MOCK.with(|m| *m.borrow_mut() = MockLog::default());
     let api = mock_api();
