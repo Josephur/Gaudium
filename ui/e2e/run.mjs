@@ -301,6 +301,12 @@ async function main() {
       await page.idle();
     });
 
+    // waits at most 10 s until the page has sent more than `n` of what `list` collects
+    const captured = async (list, n, what) => {
+      for (let t = 0; t < 100 && list.length <= n; t++) await sleep(100);
+      ok(list.length > n, `no ${what}`);
+    };
+
     await check('every chat request names the local day on which its chat began', async () => {
       ok(sent.length >= 8, `only ${sent.length} chat requests seen`);
       const other = sent.filter((b) => ![firstDay, today()].includes(b.gaudium_date)).map((b) => b.gaudium_date);
@@ -314,8 +320,7 @@ async function main() {
       // what the page sends for `act`, and what it counts beside it, name `day`
       const names = async (day, what, act) => {
         const seen = async (list, n, kind) => {
-          for (let t = 0; t < 100 && list.length <= n; t++) await sleep(100);
-          ok(list.length > n, `no ${kind} for ${what}`);
+          await captured(list, n, `${kind} for ${what}`);
           eq(list.at(-1).gaudium_date, day, `the day of the ${kind} for ${what}`);
         };
         const n = sent.length, c = counted.length;
@@ -358,7 +363,7 @@ async function main() {
       await pick('1');
       await page.eval(`document.querySelector('.dlg-close').click()`);
       eq(await page.eval(`document.querySelector('.composer .draft-pick').value`), '1', 'the message box follows the settings');
-      const ask = async (text) => { const n = sent.length; await page.send_message(text); while (sent.length === n) await sleep(50); await page.idle(); return sent.at(-1).gaudium_draft_tokens; };
+      const ask = async (text) => { const n = sent.length; await page.send_message(text); await captured(sent, n, `request for "${text}"`); await page.idle(); return sent.at(-1).gaudium_draft_tokens; };
       eq(await ask('One draft.'), '1', 'the number sent');
       await pick('');
       eq(await ask('As the engine likes.'), undefined, 'nothing sent for the default');
