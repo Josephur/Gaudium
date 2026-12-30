@@ -2,6 +2,7 @@
 //!
 //! The private Rapid binary uses the engine's normal Direct worker per rank.
 mod group;
+mod live;
 mod rank;
 use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
 use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
@@ -23,7 +24,7 @@ use program::{hex, Pool};
 use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn read_limit(path: &Path, max: usize) -> Result<Vec<u8>, String> {
+pub(super) fn read_limit(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::new();
     std::fs::File::open(path)
         .and_then(|f| f.take(max as u64 + 1).read_to_end(&mut bytes))
@@ -34,11 +35,11 @@ fn read_limit(path: &Path, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn text(path: &Path, max: usize) -> Result<String, String> {
+pub(super) fn text(path: &Path, max: usize) -> Result<String, String> {
     String::from_utf8(read_limit(path, max)?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-const MAX_BASELINE: usize = 4096;
+pub(super) const MAX_BASELINE: usize = 4096;
 
 /// Extra scratch to try, in MiB, until programs with chained experts fit.
 const CHAIN_MIB: [u64; 5] = [512, 1024, 1536, 2048, 3072];
@@ -52,7 +53,7 @@ fn optional(path: &Path, max: usize) -> Result<Option<String>, String> {
     }
 }
 
-fn now() -> u64 {
+pub(super) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -60,7 +61,11 @@ fn now() -> u64 {
 }
 
 /// How the engine cuts prompts into tiles on this load, from its own resolvers.
-fn tile_rule(spec: &NemoChonkSpec, cards: usize, context: u64) -> Result<SchedulerConfig, String> {
+pub(super) fn tile_rule(
+    spec: &NemoChonkSpec,
+    cards: usize,
+    context: u64,
+) -> Result<SchedulerConfig, String> {
     let policy = resolve_prefill_tile_policy()?;
     let options = PrefillOptions::from_env()?;
     let rows = arena_tile_rows(policy, spec, cards, context, 1, options)?;
@@ -91,29 +96,34 @@ struct Batch {
     capture: Option<String>,
 }
 
-struct Session {
-    root: PathBuf,
-    cards: usize,
-    rounds: usize,
-    samples: usize,
-    wait: u64,
-    reserve: Option<u64>,
-    context: u64,
-    kv: KvCacheFormat,
-    deadline: u64,
-    tokens: Vec<i32>,
+pub(super) struct Session {
+    pub(super) root: PathBuf,
+    pub(super) cards: usize,
+    pub(super) rounds: usize,
+    pub(super) samples: usize,
+    pub(super) wait: u64,
+    pub(super) reserve: Option<u64>,
+    pub(super) context: u64,
+    pub(super) kv: KvCacheFormat,
+    pub(super) deadline: u64,
+    pub(super) tokens: Vec<i32>,
     pool: Pool,
-    references: group::References,
-    queue: PathBuf,
-    tiles: SchedulerConfig,
+    pub(super) references: group::References,
+    pub(super) queue: PathBuf,
+    pub(super) tiles: SchedulerConfig,
     /// Why this load cannot chain experts, once its arenas are planned.
-    chain: Result<(), String>,
+    pub(super) chain: Result<(), String>,
     /// The settings line of the loaded engine, empty before.
-    settings: String,
+    pub(super) settings: String,
 }
 
 impl Session {
-    fn read(dir: &Path, prompt: &Path, model: &Path, spec: &NemoChonkSpec) -> Result<Self, String> {
+    pub(super) fn read(
+        dir: &Path,
+        prompt: &Path,
+        model: &Path,
+        spec: &NemoChonkSpec,
+    ) -> Result<Self, String> {
         let args = text(&dir.join("session"), 256)?;
         let fields: Vec<_> = args.split_whitespace().collect();
         let ["rapid2", rounds, samples, wait, reserve, context, kv, cards] = fields.as_slice()
@@ -139,10 +149,14 @@ impl Session {
         } else {
             Some(parse(reserve)?)
         };
+        let live_mode = rounds == 0;
+        let wait_max = if live_mode { 900 } else { 120 };
         if !(1..=group::MAX_CARDS).contains(&cards)
-            || !(1..=group::MAX_ROUNDS).contains(&rounds)
+            || (live_mode && cards != 1)
+            || (!live_mode && !(1..=group::MAX_ROUNDS).contains(&rounds))
             || !(2..=20).contains(&samples)
-            || wait > 120
+            || (live_mode && wait == 0)
+            || wait > wait_max
             || !(1024..=plan::MAX_CONTEXT as u64).contains(&context)
             || !context.is_multiple_of(1024)
         {
@@ -245,19 +259,25 @@ impl Session {
     }
 
     // TODO(proof #1217): a refused or expired queue grant cannot start another experiment.
-    fn gate(&self, event: &str) -> Result<(), String> {
+    pub(super) fn gate_code(&self, event: &str) -> Result<i32, String> {
         let status = gaudium_base::process::Command::new(&self.queue)
             .arg(event)
             .status()
             .map_err(|e| format!("queue {event}: {e}"))?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(format!("queue {event} returned {status}. Draining"))
+        Ok(status.code().unwrap_or(-1))
+    }
+
+    pub(super) fn gate(&self, event: &str) -> Result<(), String> {
+        match self.gate_code(event)? {
+            0 => Ok(()),
+            code => Err(format!("queue {event} returned exit {code}. Draining")),
         }
     }
 
-    fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, String>) -> Result<T, String> {
+    pub(super) fn attempt<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
         self.available()?;
         self.gate("begin")?;
         let result = f(self);
@@ -269,7 +289,7 @@ impl Session {
         }
     }
 
-    fn available(&self) -> Result<(), String> {
+    pub(super) fn available(&self) -> Result<(), String> {
         if crate::signals::term_requested()
             || now() >= self.deadline
             || self.root.join("STOP").exists()
@@ -329,7 +349,7 @@ impl group::Rounds for Replay<'_> {
 }
 
 thread_local! {
-    static HANDED: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+    pub(super) static HANDED: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
 }
 
 /// What the start of a worker group passes to every worker: the bundle and the session reserve.
@@ -345,7 +365,7 @@ pub(super) fn handed() -> Result<(String, u64), String> {
 }
 
 /// Best effort: a closed log must not keep the cards from draining.
-fn event(line: &str) {
+pub(super) fn event(line: &str) {
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "RAPID\t{line}").and_then(|()| out.flush());
 }
@@ -465,7 +485,7 @@ fn format_words(f: &StageFormats, vocab: u64) -> Vec<(&'static str, String)> {
 }
 
 // TODO(proof #1217): every rank agrees on the same complete block partition and meets its own budget before the first open.
-fn preflight(
+pub(super) fn preflight(
     spec: &NemoChonkSpec,
     formats: &StageFormats,
     run: &Session,
@@ -580,7 +600,7 @@ pub(super) fn check_worker(open: &WorkerOpenSpec, a: &StageArenaPlan) -> Result<
     Ok(())
 }
 
-fn check_kernels(dir: &Path) -> Result<(), String> {
+pub(super) fn check_kernels(dir: &Path) -> Result<(), String> {
     for (file, pin) in program::pins() {
         let raw = read_limit(&dir.join(file), 2 << 20)?;
         let image = Object::elf(&raw, ".text").map_err(|e| e.to_string())?;
@@ -605,6 +625,17 @@ fn check_kernels(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The formats that Rapid measures NemoChonk in: FP8 experts and BF16 elsewhere, as its guide lists them, for every
+/// layout alike. A session whose settings name a format of any part, or ask for joined BF16 experts, runs what they say.
+pub(super) fn formats_of(spec: &NemoChonkSpec) -> Result<(StageFormats, FormatSettings), String> {
+    use crate::engine::{fp8_graph::WeightPrecision, nemochonk::cards::stage_loader::BF16_JOIN_ENV};
+    let mut settings = FormatSettings::from_env();
+    if settings == FormatSettings::default() && std::env::var_os(BF16_JOIN_ENV).is_none_or(|v| v != "1") {
+        settings.moe_v2 = Some("1".into());
+    }
+    StageFormats::of_load(spec, WeightPrecision::Auto, settings)
+}
+
 fn command(args: &[String]) -> Result<(), String> {
     if args == ["kernels"] {
         for (file, pin) in program::pins() {
@@ -617,10 +648,8 @@ fn command(args: &[String]) -> Result<(), String> {
     };
     let (model, kernels) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
-    // The formats of this load as the engine's own launcher resolves them: what the settings name.
-    // Coordinator and workers resolve one set of formats, the one the settings name.
-    let (formats, settings) =
-        StageFormats::of_load(&spec, crate::engine::fp8_graph::WeightPrecision::Auto, FormatSettings::from_env())?;
+    // (coordinator and workers resolve one set of formats)
+    let (formats, settings) = formats_of(&spec)?;
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels)?;
     let mut run = Session::read(Path::new(root), Path::new(prompt), model, &spec)?;
@@ -652,11 +681,12 @@ fn command(args: &[String]) -> Result<(), String> {
         return Err("missing grant or deadline".into());
     };
     if mode != "run"
+        || run.rounds == 0
         || std::env::var("GAUDI_CARD_OWNER")
             .unwrap_or_default()
             .is_empty()
     {
-        return Err("no queued grant. Use tools/rapid run".into());
+        return Err("no queued grant (or live session passed to run). Use tools/rapid run or live".into());
     }
     run.deadline = end.parse().map_err(|_| "invalid grant deadline")?;
     run.queue = PathBuf::from(hook);
@@ -759,6 +789,29 @@ fn command(args: &[String]) -> Result<(), String> {
     }
 }
 
+fn finish_card_worker(
+    result: Result<(), String>,
+    restore: Result<(), &'static str>,
+) -> Result<(), String> {
+    if let Err(error) = restore {
+        return Err(match result {
+            Ok(()) => error.to_owned(),
+            Err(first) => format!("{first} ({error})"),
+        });
+    }
+    result
+}
+
+/// Runs the card worker subprocess with signal handlers and SDK signal restoration, without
+/// treating a cgroup `SIGTERM` received during an otherwise clean `WorkerCmd::Close` drain as a
+/// worker failure (#1347).
+fn run_card_worker(run: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    crate::signals::register_direct()?;
+    crate::signals::install();
+    let result = run();
+    finish_card_worker(result, g2cf_exec::runtime::signal_restore_status())
+}
+
 pub fn run() -> Result<(), String> {
     // (this runner's own binary starts its card workers from itself)
     crate::child_program::serves_children();
@@ -774,16 +827,18 @@ pub fn run() -> Result<(), String> {
                 return Err("no grant for a card worker".into());
             }
             // The coordinator tells a worker that failed from one that still closes by this.
-            crate::signals::run_direct_command(|| serve_live_card_worker(&args[1..]))
+            run_card_worker(|| serve_live_card_worker(&args[1..]))
                 .inspect_err(|_| crate::engine::direct_left::tell_fault())
         }
         Some("run") => crate::signals::run_direct_command(|| command(&args)),
+        Some("live") => crate::signals::run_direct_command(|| live::run(&args)),
         _ => command(&args),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::finish_card_worker;
     use crate::engine::multi_card::worker::{read_cmd, read_reply, write_cmd, write_reply, WorkerCmd, WorkerReply};
 
     #[test]
@@ -894,5 +949,22 @@ mod tests {
         assert!(matches!(read_reply(&mut read).unwrap(), WorkerReply::Rapid(msg, scores) if msg == "done" && scores == [1.5, -2.0]));
         assert!(matches!(read_reply(&mut read).unwrap(), WorkerReply::Ack));
         assert!(read.is_empty());
+    }
+
+    #[test]
+    fn card_worker_exit_keeps_clean_drain_after_sigterm() {
+        assert_eq!(finish_card_worker(Ok(()), Ok(())), Ok(()));
+        assert_eq!(
+            finish_card_worker(Ok(()), Err("signal restore failed")),
+            Err("signal restore failed".into())
+        );
+        assert_eq!(
+            finish_card_worker(Err("drain failed".into()), Ok(())),
+            Err("drain failed".into())
+        );
+        assert_eq!(
+            finish_card_worker(Err("drain failed".into()), Err("signal restore failed")),
+            Err("drain failed (signal restore failed)".into())
+        );
     }
 }

@@ -71,7 +71,7 @@ the self-tests. Direct inference takes the process-local profiles below.
 
 ```sh
 gaudium --mme-firmware "$MME" --mme-selftest
-gaudium --no-comm-layer --nic-firmware "$NIC" --nic-selftest
+gaudium --nic-selftest "$NIC"
 ```
 
 Check the authenticated roles and device health after each exit.

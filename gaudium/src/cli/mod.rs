@@ -41,7 +41,7 @@ const BY_PLACE: [(&str, usize, usize); 12] = [
     ("--apply-template", 2, 2),
     ("--doctor", 0, 0),
     ("--hpu-smoke", 0, 0),
-    (gaudium::nic::selftest::FLAG, 0, 0),
+    (gaudium::nic::selftest::FLAG, 0, 1),
     (gaudium::mme::selftest::FLAG, 0, 0),
     ("--probe-copy", 0, 1),
     ("--probe-park-copy", 0, 1),
@@ -166,7 +166,9 @@ pub(crate) fn run() {
         }
         process::exit(2);
     }
-    turn.begin_by_place(mode);
+    // (with an argument, this one opens the card as the Direct engines do)
+    let direct = mode == Some(gaudium::nic::selftest::FLAG) && args.len() == 3;
+    turn.begin_by_place(if direct { Some(options::DIRECT_CHECK) } else { mode });
     if mode == Some("--inspect-model") {
         if let Err(e) = inspect_model(Path::new(&args[2])) {
             eprintln!("FAIL: {e}");
@@ -266,6 +268,14 @@ pub(crate) fn run() {
     }
     if args.len() == 2 && args[1] == gaudium::nic::selftest::FLAG {
         if let Err(e) = gaudium::nic::selftest::run() {
+            eprintln!("NIC SELFTEST FAIL: {e}");
+            process::exit(1);
+        }
+        return;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if direct {
+        if let Err(e) = gaudium::signals::run_direct_command(|| gaudium::engine::insight::nic_selftest::run(&args[2])) {
             eprintln!("NIC SELFTEST FAIL: {e}");
             process::exit(1);
         }

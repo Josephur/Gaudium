@@ -137,11 +137,13 @@ pub(super) fn print_operator_reference() {
          \x20                                           accessibility, NIC pcs_link_toggles, and host\n\
          \x20                                           sysctl/THP summary; respects --no-comm-layer).\n\
          \x20                                           Exit 0 clean, 2 warnings, 1 blocked\n\
-         \x20 gaudium --no-comm-layer --nic-firmware <image> --nic-selftest\n\
+         \x20 gaudium --nic-selftest <image>\n\
          \x20                                           Check the engine's firmware on the card's NIC\n\
          \x20                                           cores against the engine's own model of it, at\n\
          \x20                                           the shapes of a real model (opens the card; no\n\
-         \x20                                           model is loaded; docs/nic-cores.md)\n\
+         \x20                                           model is loaded; docs/nic-cores.md).\n\
+         \x20                                           --nic-selftest-worker is its internal second\n\
+         \x20                                           process\n\
          \x20 gaudium --mme-firmware <image> --mme-selftest\n\
          \x20                                           Check external MME Engine ARC firmware\n\
          \x20                                           (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:\n\
