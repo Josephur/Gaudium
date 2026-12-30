@@ -55,6 +55,7 @@ mod cases {
         for (bf16_values, flag, label) in [(false, "bf16-fp8", "BF16 keys, FP8 values"), (true, "bf16", "BF16")] {
             let state = Arc::get_mut(&mut h.state).unwrap();
             state.models[0].spec.bf16_values = bf16_values;
+            state.cfg.per_model[0].1.kv_fp8_values = (!bf16_values).then_some(true);
             assert!(!state.models[0].dir.exists());
             let slots = json::parse_json(&state.slots_json()).unwrap();
             assert_eq!((s(&slots, &["0", "precision"]), s(&slots, &["0", "kv_cache"])), ("fp8", flag));

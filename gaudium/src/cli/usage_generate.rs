@@ -271,10 +271,6 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_DIRECT_PROMPT_LOOKUP  0 = disable lossless host suffix prompt lookup\n\
          \x20                       in Direct speculative decoding. Default 5 (minimum suffix\n\
          \x20                       match length; 4..=32 = custom minimum; token-identical).\n\
-         \x20 GAUDIUM_DIRECT_FP8_VALUES  0 = Muse Glimmer with FP8 weights keeps BF16 attention\n\
-         \x20                       probabilities and V caches. Default on: both are FP8 for prompt\n\
-         \x20                       tiles, single tokens, drafted blocks and long-context lanes.\n\
-         \x20                       --kv-cache bf16 or bf16-fp8 wins over it.\n\
          \x20 GAUDIUM_DIRECT_CSTAT  0 = store one maximum and one sum vector per row in the\n\
          \x20                       softmax statistics of 512-row prompt attention. Default on:\n\
          \x20                       three vectors per 64-row block, which the folds read instead\n\
@@ -1213,13 +1209,11 @@ pub(super) fn print_tail() {
          \x20                       share of the tokens outside English text and code); the subset\n\
          \x20                       reads fewer bytes per block. Drafts are guesses: the output is\n\
          \x20                       unchanged, only acceptance and the step time can move\n\
-         \x20 --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8). DSpine /\n\
-         \x20                       Inkling 2 MTP: on by default when the drafter's activation-scale\n\
-         \x20                       table exists. --mg-direct DFlash2: the target's format by default.\n\
-         \x20                       --q3-direct DSpine: BF16 beside a BF16 model. Beside an FP8 one\n\
-         \x20                       Qwen3.8-27B takes FP8 only, the other sizes take either.\n\
-         \x20                       --q3-direct DFlash2 and the --g4-direct assistant: BF16 by\n\
-         \x20                       default, FP8 beside either format.\n\
+         \x20 --draft-fp8 <0|1>     Drafter layers as FP8 weight GEMMs (or GAUDIUM_DRAFT_FP8): 0, the\n\
+         \x20                       default whatever the model's weights are, keeps them in BF16.\n\
+         \x20                       DSpine in FP8 needs FP8 weights, and beside those Qwen3.8-27B\n\
+         \x20                       has it in FP8 only: name it with 1. DFlash2 and the assistant\n\
+         \x20                       of Gemma 4 take FP8 beside either format.\n\
          \x20                       The verify stays as it is: the output is unchanged\n\
          \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
          \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
@@ -1370,7 +1364,6 @@ pub(super) fn print_tail() {
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
          \x20                       BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).\n\
-         \x20                       A Gemma 4 model given --fp8-act runs FP8 under auto\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
          \x20                       Qwen4, auto/ram/nvme load in the background after ready with\n\
@@ -1391,18 +1384,18 @@ pub(super) fn print_tail() {
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
          \x20                       checkpoint in a folder of its own there\n\
-         \x20 --kv-cache <d>        K/V cache: bf16 (default), fp8 (FP8 q / K / V / P, half the K/V\n\
+         \x20 --kv-cache <d>        K/V cache: bf16 (default, whatever the weights are), fp8 (FP8 q / K / V / P, half the K/V\n\
          \x20                       bytes), or bf16-fp8 (BF16 keys and FP8 values). k8v4 is not\n\
          \x20                       supported on Direct engines yet (#447).\n\
          \x20                       A Direct Qwen3 or Qwen3.8 owner takes fp8 from 8192 positions,\n\
-         \x20                       without a table, and keeps its 512-row prompt tiles. With\n\
-         \x20                       FP8 weights its default is bf16-fp8: BF16 keys and FP8 values.\n\
+         \x20                       without a table, and keeps its 512-row prompt tiles, or\n\
+         \x20                       bf16-fp8 with FP8 weights.\n\
          \x20                       Qwen3.6 with experts and Qwen4 Direct take bf16-fp8 where it\n\
          \x20                       is given, and no fp8\n\
          \x20                       Gemma 4 Direct takes fp8 for its global layers, without a table;\n\
          \x20                       its sliding rings stay BF16\n\
          \x20                       Muse Glimmer Direct keeps BF16 keys and takes bf16 or, with\n\
-         \x20                       FP8 weights, bf16-fp8, its default there\n\
+         \x20                       FP8 weights, bf16-fp8\n\
          \x20 --indexer-cache <d>   Sparse-attention indexer key cache (NemoChonk Direct): fp8\n\
          \x20                       (default, group-128) or bf16\n\
          \x20 --kv-scales <file>    K/V calibration setting for --kv-cache fp8: 'auto' for\n\

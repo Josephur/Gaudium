@@ -86,6 +86,12 @@ pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn 
     start_with_grant(cfg, h6, nic, None)
 }
 
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    direct_batch_worker::told(PROFILE, cfg, &super::admitted_spec(cfg)?)
+}
+
 /// The child side of [`start_with_grant`] (`gaudium --g4-direct-worker`).
 pub fn serve_worker() -> Reply<()> {
     direct_batch_worker::serve_worker_in(PROFILE, |o, serve| {

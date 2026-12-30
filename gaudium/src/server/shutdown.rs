@@ -209,7 +209,7 @@ pub(super) fn run_server_with_selection(
     for entry in &cfg.models {
         // a checkpoint directory or a GGUF file: its text resources from one place
         let text = ModelText::open(&entry.dir).map_err(|e| format!("model '{}': {e}", entry.id))?;
-        let mut spec = text
+        let spec = text
             .spec()
             .map_err(|e| format!("model description of '{}': {e}", entry.id))?;
         spec.validate()
@@ -319,7 +319,6 @@ pub(super) fn run_server_with_selection(
         }
         let vision = vision_serve_of(&cfg, &entry.id, &entry.dir, max_ctx)
             .map_err(|e| format!("vision input of '{}': {e}", entry.id))?;
-        crate::engine::settle_values(&mut spec, || engine_config_of(&cfg, &entry.id, &entry.dir, max_ctx).0);
         if crate::nic::options::get().steer_for(Some(&entry.id)).is_some() {
             let apply = crate::steer::apply_status_for(spec.family);
             if !apply.wired {

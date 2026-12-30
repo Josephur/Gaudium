@@ -192,7 +192,7 @@ pub struct ModelRunOptions {
     pub draft_model: Option<PathBuf>,
     /// A second drafter beside it (`--draft-beside <id=dir>`, Direct Gemma 4 on one lane).
     pub draft_beside: Option<PathBuf>,
-    /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: the engine's default).
+    /// Drafter weights as FP8 or BF16 (`--draft-fp8 <id=0|1>`; `None`: BF16).
     pub draft_fp8: Option<bool>,
     /// Lookup rows after this model's draft block instead of the server's
     /// (`--draft-lookup <id=L>`; 0: none, and no wider step in its device-memory plan).
