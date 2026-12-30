@@ -1,7 +1,5 @@
 //! Chat completions with several choices: how many are allowed, their seeds, and when the request ends.
 
-use crate::List;
-
 /// May a request ask for `n` choices, with at most `max` allowed? (The command line's bound
 /// `--max-choices` is checked by the same rule against the largest bound the server takes.)
 #[inline]
@@ -37,7 +35,7 @@ pub fn ch_seed_top() -> u64 {
 /// the top seed and `fits` says whether `i` is within it: past the top it wraps to 0. It never adds
 /// past the top, so the emitted Rust cannot overflow.
 #[inline]
-pub fn ch_seed_from(seed: u64, i: u64, room: u64, fits: bool) -> u64 {
+pub(crate) fn ch_seed_from(seed: u64, i: u64, room: u64, fits: bool) -> u64 {
     match fits {
         true => (seed).checked_add(i).expect("a number past 64 bits"),
         false => ((i).saturating_sub(room)).saturating_sub(1_u64),
@@ -89,46 +87,9 @@ pub fn ch_done(g: ChGroup) -> bool {
 }
 
 #[inline]
-pub fn ch_ended(g: ChGroup) -> u64 {
-    match g {
-        ChGroup::ChGroup(r, e, c) => e,
-    }
-}
-
-#[inline]
 pub fn ch_cancelled(g: ChGroup) -> bool {
     match g {
         ChGroup::ChGroup(r, e, c) => c,
-    }
-}
-
-/// The number of generations the group waits for: the count it was started with.
-#[inline]
-pub fn ch_expected(g: ChGroup) -> u64 {
-    match g {
-        ChGroup::ChGroup(r, e, c) => r,
-    }
-}
-
-/// The group after the events `evs`, in order: what the caller's `ch_step` calls, one per event it
-/// delivers to the group, make of `g`.
-#[inline]
-pub fn ch_steps(evs: List<ChEvent>, g: ChGroup) -> ChGroup {
-    match evs {
-        List::Nil => g,
-        List::Con(ev, __rb_box0) => { let rest = *__rb_box0; ch_steps(rest, ch_step(g, ev)) },
-    }
-}
-
-/// How many of the events `evs` are ends of a generation.
-#[inline]
-pub fn ch_ends_in(evs: List<ChEvent>) -> u64 {
-    match evs {
-        List::Nil => 0_u64,
-        List::Con(ev, __rb_box0) => { let rest = *__rb_box0; match ev {
-        ChEvent::ChRunEnded => (1_u64).checked_add(ch_ends_in(rest.clone())).expect("a number past 64 bits"),
-        ChEvent::ChCancelAll => ch_ends_in(rest.clone()),
-    } },
     }
 }
 

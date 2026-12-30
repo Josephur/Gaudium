@@ -119,7 +119,7 @@ pub fn recipe_bind_ws(s: RecipeState, fits_shared: bool, alloc_sealed: bool) -> 
 }
 
 #[inline]
-pub fn recipe_bind_shared_ws_if(ws_fits: bool) -> RecipeState {
+pub(crate) fn recipe_bind_shared_ws_if(ws_fits: bool) -> RecipeState {
     match ws_fits {
         true => RecipeState::RecWsBound,
         false => RecipeState::RecWsFailed,
@@ -201,7 +201,7 @@ pub fn slot_set_retire_epoch(s: SlotState, epoch: u64) -> SlotState {
 }
 
 #[inline]
-pub fn slot_quiesce_if(ep: u64, done: bool) -> SlotState {
+pub(crate) fn slot_quiesce_if(ep: u64, done: bool) -> SlotState {
     match done {
         true => SlotState::SlotFree,
         false => SlotState::SlotRetiringEpoch(ep),
@@ -241,7 +241,7 @@ pub fn slot_is_writable(s: SlotState) -> bool {
 /// slots (`quiet`: the device is parked at this layer's gate, or idle with every launch synchronized). Every
 /// other slot stays as it is (the caller treats an unchanged state as a refusal).
 #[inline]
-pub fn slot_take_ready(needed: bool, quiet: bool) -> SlotState {
+pub(crate) fn slot_take_ready(needed: bool, quiet: bool) -> SlotState {
     match needed {
         true => SlotState::SlotReady,
         false => match quiet {
@@ -257,15 +257,6 @@ pub fn slot_take(s: SlotState, needed: bool, quiet: bool) -> SlotState {
         SlotState::SlotFree => SlotState::SlotFilling,
         SlotState::SlotReady => slot_take_ready(needed, quiet),
         other => other,
-    }
-}
-
-#[inline]
-pub fn slot_free_or_ready(s: SlotState) -> bool {
-    match s {
-        SlotState::SlotFree => true,
-        SlotState::SlotReady => true,
-        _ => false,
     }
 }
 
@@ -301,21 +292,6 @@ pub fn req_is_terminal(s: ReqState) -> bool {
         ReqState::ReqCancelled => true,
         ReqState::ReqFailed => true,
         _ => false,
-    }
-}
-
-#[inline]
-pub fn req_eq(a: ReqState, b: ReqState) -> bool {
-    match (a, b) {
-        (ReqState::ReqQueued, ReqState::ReqQueued) => true,
-        (ReqState::ReqPrefilling, ReqState::ReqPrefilling) => true,
-        (ReqState::ReqDecoding, ReqState::ReqDecoding) => true,
-        (ReqState::ReqPreempted, ReqState::ReqPreempted) => true,
-        (ReqState::ReqDoneStop, ReqState::ReqDoneStop) => true,
-        (ReqState::ReqDoneLength, ReqState::ReqDoneLength) => true,
-        (ReqState::ReqCancelled, ReqState::ReqCancelled) => true,
-        (ReqState::ReqFailed, ReqState::ReqFailed) => true,
-        (_, _) => false,
     }
 }
 
@@ -383,46 +359,8 @@ pub fn router_can_switch(outgoing_active: u64, outgoing_state: BackendState) -> 
     ((((outgoing_active) == (0_u64))) && (be_is_card_released(outgoing_state)))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LiveWrite {
-    LwInline,
-    LwWake,
-    LwDefer,
-}
-
-/// Who writes the record after a status change:
-///   LwInline  the caller writes it (a reporter without a writer thread)
-///   LwWake    the writer thread is woken and writes it
-///   LwDefer   the writer thread's next periodic write covers it
 #[inline]
-pub fn live_write_route(has_writer: bool, force: bool) -> LiveWrite {
-    match has_writer {
-        true => match force {
-        true => LiveWrite::LwWake,
-        false => LiveWrite::LwDefer,
-    },
-        false => LiveWrite::LwInline,
-    }
-}
-
-#[inline]
-pub fn lw_is_inline(r: LiveWrite) -> bool {
-    match r {
-        LiveWrite::LwInline => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn lw_is_defer(r: LiveWrite) -> bool {
-    match r {
-        LiveWrite::LwDefer => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn live_holder_own_note(owner_is_me: bool, stuck: bool) -> bool {
+pub(crate) fn live_holder_own_note(owner_is_me: bool, stuck: bool) -> bool {
     match owner_is_me {
         true => (!(stuck)),
         false => false,

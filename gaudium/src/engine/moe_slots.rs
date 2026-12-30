@@ -176,7 +176,7 @@ impl SlotPlan {
 /// a spilled layer whose slots are not the plan's one spilled count, which every reader of its
 /// slots (the staged prefill recipe, the staging indices, the fills) assumes.
 // TODO(proof #1217): slot_totals walks every layer 0..n once, and
-// ms_alloc_ok(slot_totals(p)) == !ms_is_refused(p) for every plan (#202 item 4)
+// its totals are refused exactly when the plan is, for every plan (#202 item 4)
 fn slot_totals(plan: MsPlan, n: u64, ne: u64) -> Result<(u64, u64), String> {
     let ms = MoeSlots {
         plan,
