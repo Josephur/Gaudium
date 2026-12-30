@@ -776,9 +776,7 @@ fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded:
     Ok(())
 }
 
-// No stale precision override crosses into a fresh DSpine owner. Of the server's host memory the
-// owner is told only what is left of the budget (`direct_host::tell`).
-// The worker derives drafter precision from this alias's own target and the drafter's table.
+// Of the server's host memory the owner is told only what is left of the budget (`direct_host::tell`).
 fn configure_dspine(cfg: &mut Qwen3Config) {
     cfg.prefix_slots = cfg.prefix_slots.min(1);
     cfg.prefix_ram_reservation = Some(0);
@@ -789,8 +787,8 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
 /// lookup rows and drafter steering no Direct engine takes are refused before
 /// ([`check_direct_server_step`]).
 fn configure_block(cfg: &mut Qwen3Config) {
-    // (the format of a DSpine drafter follows its files, that of DFlash2 the alias)
-    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. })) {
+    // (GAUDIUM_DRAFT_FP8 speaks for the drafters of a server: a model without one has nothing to name)
+    if cfg.spec.is_none() {
         cfg.step.draft_fp8 = None;
     }
     if let Some(spec) = cfg.spec.as_mut().filter(|_| cfg.lanes > 1) {
