@@ -191,6 +191,14 @@ impl VerifiedArcs {
         }
         Ok(())
     }
+
+    /// As [`Self::take`] for the radar and the probes. Whether the watchdog's core was confirmed in its role too.
+    pub(super) fn take_with_watchdog(&self) -> std::result::Result<bool, String> {
+        let (mask, release) = (self.observed.get(), self.release.get());
+        self.take(true, true, false)?;
+        let role = release.and_then(|r| r.role(fw::ARC_WATCHDOG).ok());
+        Ok(mask & (1 << (fw::ARC_WATCHDOG - fw::ARC_RADAR)) != 0 && role == Some(fw::ROLE_WATCHDOG))
+    }
 }
 
 #[cfg(test)]
