@@ -2828,6 +2828,44 @@ fn budget(b: Budget) -> Result<u64, String> {
     }
     Ok(total)
 }
+enum WorkerWait {
+    SkippedStop,
+    Exited(gaudium_base::process::ExitStatus),
+}
+
+/// Spawn the Direct worker child and supervise it so parent-only stop signals (SIGTERM/SIGINT)
+/// are forwarded via `bundle/STOP` + `stop_child` (waiting until the child catches SIGTERM so
+/// startup is never killed abruptly, retrying while live), and the child is always reaped before returning.
+// TODO(proof #1217): coordinator forwards stop via STOP + stop_child and reaps its worker before returning.
+fn run_coordinated_worker(
+    mut cmd: gaudium_base::process::Command,
+    stop_file: &Path,
+    stop_requested: impl Fn() -> bool,
+) -> Result<WorkerWait, String> {
+    if stop_requested() || stop_file.exists() {
+        let _ = fs::write(stop_file, b"");
+        return Ok(WorkerWait::SkippedStop);
+    }
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut stop_written = false;
+    let mut signalled = false;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            return Ok(WorkerWait::Exited(status));
+        }
+        if stop_requested() || stop_file.exists() {
+            if !stop_written {
+                let _ = fs::write(stop_file, b"");
+                stop_written = true;
+            }
+            if !signalled {
+                signalled = crate::signals::stop_child(&mut child);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+}
+
 pub fn command() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let [mode, dir, model, kernels, prompt, rest @ ..] = args.as_slice() else {
@@ -2838,20 +2876,35 @@ pub fn command() -> Result<(), String> {
         if rest.len() != want {
             return Err("missing grant".into());
         }
-        let status =
-            gaudium_base::process::Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
-                .arg("--rapid-direct-worker")
-                .args(&args[1..])
-                .arg(std::process::id().to_string())
-                .status()
-                .map_err(|e| e.to_string())?;
-        if !status.success() {
-            return Err(format!("Direct worker exited {status}"));
+        let mut cmd = gaudium_base::process::Command::new(
+            std::env::current_exe().map_err(|e| e.to_string())?,
+        );
+        cmd.arg("--rapid-direct-worker")
+            .args(&args[1..])
+            .arg(std::process::id().to_string());
+        let stop_file = Path::new(dir).join("STOP");
+        match run_coordinated_worker(cmd, &stop_file, crate::signals::term_requested)? {
+            WorkerWait::SkippedStop => {
+                event("closing\tstop");
+                println!("RAPID\tclosed");
+                return Ok(());
+            }
+            WorkerWait::Exited(status) => {
+                if !status.success() {
+                    return Err(format!("Direct worker exited {status}"));
+                }
+                println!("RAPID\tclosed");
+                return Ok(());
+            }
         }
-        println!("RAPID\tclosed");
-        return Ok(());
     }
     let root = PathBuf::from(dir);
+    if mode == "--rapid-direct-worker"
+        && (crate::signals::term_requested() || root.join("STOP").exists())
+    {
+        event("closing\tstop");
+        return Ok(());
+    }
     let family = read(Path::new("files/family"), 64)?.trim().to_string();
     let (check, run) = adapter(&family)?;
     let settings = read(&root.join("session"), 256)?;
@@ -2921,6 +2974,10 @@ pub fn command() -> Result<(), String> {
             s.queue = queue.into();
             s.available()?;
             s.gate("check")?;
+            if crate::signals::term_requested() || s.root.join("STOP").exists() {
+                event("closing\tstop");
+                return Ok(());
+            }
         }
         ("--rapid-direct-worker", [device, sock, ledger, queue, coeff, pid]) => {
             if !live_mode {
@@ -2941,6 +2998,10 @@ pub fn command() -> Result<(), String> {
             if live_wire::gate_from_code("check", s.gate_code("check")?)? == live_wire::Gate::Yield
             {
                 event("closing\tyield");
+                return Ok(());
+            }
+            if crate::signals::term_requested() || s.root.join("STOP").exists() {
+                event("closing\tstop");
                 return Ok(());
             }
             live_sock = Some(PathBuf::from(sock));
@@ -2988,6 +3049,10 @@ pub fn command() -> Result<(), String> {
     );
     if mode == "check" {
         println!("RAPID\tchecked\t{count}");
+        return Ok(());
+    }
+    if crate::signals::term_requested() || c.session.root.join("STOP").exists() {
+        c.closing("stop");
         return Ok(());
     }
     if matches!(c.family.as_str(), "muse" | "qwen3" | "qwen4") {
@@ -4495,5 +4560,137 @@ mod tests {
         }
         assert!(ACTIVE.take().is_none());
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn coordinator_forwards_parent_term_drains_and_reaps_child() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let dir = session().root;
+        let stop_file = dir.join("STOP");
+        let ready_file = dir.join("ready.pid");
+        let drained_file = dir.join("drained");
+        let mut cmd = gaudium_base::process::Command::new("/bin/bash");
+        cmd.arg("-c").arg(
+            r#"set -eu
+got_term=0
+trap 'got_term=1' TERM
+printf '%s\n' "$$" > "$1"
+while (( ! got_term )); do sleep 0.02; done
+test -f "$2"
+sleep 0.06
+printf 'ok\n' > "$3"
+exit 0"#,
+        )
+        .arg("_")
+        .arg(&ready_file)
+        .arg(&stop_file)
+        .arg(&drained_file);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_check = Arc::clone(&stop_flag);
+        let stop_path = stop_file.clone();
+        let coord = std::thread::spawn(move || {
+            run_coordinated_worker(cmd, &stop_path, move || stop_check.load(Ordering::Relaxed))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready_file.is_file(), "child did not reach ready state");
+        let child_pid: i32 = fs::read_to_string(&ready_file).unwrap().trim().parse().unwrap();
+
+        let t0 = Instant::now();
+        stop_flag.store(true, Ordering::Relaxed);
+        let wait = coord.join().unwrap().unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "coordinator took too long after stop: {:?}",
+            t0.elapsed()
+        );
+        match wait {
+            WorkerWait::Exited(st) => assert!(st.success(), "unexpected child status: {st}"),
+            WorkerWait::SkippedStop => panic!("expected spawned child to drain and exit"),
+        }
+        assert!(stop_file.is_file(), "coordinator must create STOP file");
+        assert!(
+            drained_file.is_file(),
+            "child must finish draining before coordinator returns"
+        );
+        // Verify child is completely reaped (not alive and not zombie).
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "child {child_pid} must be reaped before coordinator returns"
+        );
+
+        // Parent stop during startup (BEFORE child installs its SIGTERM handler):
+        // stop_child must wait until the child catches SIGTERM rather than killing it abruptly,
+        // while STOP is written immediately and the child exits cleanly after installing its handler.
+        let startup_dir = session().root;
+        let startup_stop = startup_dir.join("STOP");
+        let startup_started = startup_dir.join("started");
+        let startup_drained = startup_dir.join("drained");
+        let mut startup_cmd = gaudium_base::process::Command::new("/bin/bash");
+        startup_cmd
+            .arg("-c")
+            .arg(
+                r#"set -eu
+printf '%s\n' "$$" > "$1"
+sleep 0.12
+got_term=0
+trap 'got_term=1' TERM
+while (( ! got_term )); do sleep 0.02; done
+test -f "$2"
+printf 'ok\n' > "$3"
+exit 0"#,
+            )
+            .arg("_")
+            .arg(&startup_started)
+            .arg(&startup_stop)
+            .arg(&startup_drained);
+        let startup_flag = Arc::new(AtomicBool::new(false));
+        let startup_check = Arc::clone(&startup_flag);
+        let startup_stop_c = startup_stop.clone();
+        let startup_coord = std::thread::spawn(move || {
+            run_coordinated_worker(startup_cmd, &startup_stop_c, move || {
+                startup_check.load(Ordering::Relaxed)
+            })
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !startup_started.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(startup_started.is_file(), "startup child never started");
+        let startup_pid: i32 = fs::read_to_string(&startup_started)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        // Flip stop flag immediately during startup, before the child installs its TERM trap.
+        startup_flag.store(true, Ordering::Relaxed);
+        let startup_wait = startup_coord.join().unwrap().unwrap();
+        match startup_wait {
+            WorkerWait::Exited(st) => assert!(
+                st.success(),
+                "stop_child must not kill child before trap install: {st}"
+            ),
+            WorkerWait::SkippedStop => panic!("expected startup child to run and drain cleanly"),
+        }
+        assert!(startup_stop.is_file());
+        assert!(startup_drained.is_file());
+        assert!(!Path::new(&format!("/proc/{startup_pid}")).exists());
+        fs::remove_dir_all(&startup_dir).unwrap();
+
+        // Pre-spawn stop skips launching any worker at all.
+        let skipped_cmd = gaudium_base::process::Command::new("/bin/false");
+        let skipped = run_coordinated_worker(skipped_cmd, &stop_file, || true).unwrap();
+        assert!(matches!(skipped, WorkerWait::SkippedStop));
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
