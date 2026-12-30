@@ -707,18 +707,19 @@ let events = null;
 
 // ------------------------------------------------------------------------------------------------- an old page
 const PAGE = ownPage();
-let written = { text: '', files: 0 };   // what the message box holds
+let attached = 0;   // files in the message box
+const typed = () => { const box = document.querySelector('#composer-input'); return box ? box.value : ''; };
 // The page is loaded again with the open chat and the text of the message box. What cannot be kept is named first.
 async function reloadPage() {
   if (S().streaming) return;
   const again = async () => {
-    keepForReload(S(), written.text);
+    keepForReload(S(), typed());
     try { await saveNow(); } catch (e) { toast(`Could not save the chat, the page stays: ${e.message}`); return; }
     location.reload();
   };
-  const s = S();
-  const textKept = keepForReload(s, written.text);
-  const loss = lossText({ textKept, text: written.text, files: written.files, editing: !!document.querySelector('.msg textarea') });
+  const text = typed();
+  const textKept = keepForReload(S(), text);
+  const loss = lossText({ textKept, text, files: attached, editing: !!document.querySelector('.msg textarea') });
   takeKept();   // (kept again when the reload really comes)
   if (loss) set({ confirm: { title: 'Reload the page?', body: loss, confirm: 'Reload', onConfirm: again } });
   else again();
@@ -1005,7 +1006,7 @@ export function App() {
       <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
         greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
-        toolCount=${toolCount} notify=${toast} onWritten=${(w) => { written = w; }} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
+        toolCount=${toolCount} notify=${toast} onFiles=${(n) => { attached = n; }} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
       </div>
     </main>

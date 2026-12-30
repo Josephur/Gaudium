@@ -1,7 +1,7 @@
 // The message box: text, attachments (button, paste, drop), microphone recording (models with audio input), thinking / effort /
 // method, send and stop, and the context ring around the send button (docs/ui.md 10).
 import { html, cx } from './h.js';
-import { useState, useRef, useEffect } from 'preact/hooks';
+import { useState, useRef, useEffect, useLayoutEffect } from 'preact/hooks';
 import { Icon } from './icons.js';
 import { Attachment } from './message.js';
 import { readAttachment, textAttachment, VIDEO_TYPES } from '../lib/attachments.js';
@@ -109,7 +109,7 @@ function CtxPanel({ ring, used, draft, onCompact, onSettings, onClose }) {
   </div>`;
 }
 
-export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, thinkingWhy, onWritten }) {
+export function Composer({ settings, defaultMethodName, setSetting, busy, onSend, onStop, methods, efforts, vision, audio, video, limits, toolCount, notify, focusKey, draftKey, ring, countDraft, onCompact, openContextSettings, greedyOnlyList, methodPlan, docked, modelName, engineStatus, steer, onToggleSteer, thinkingWhy, onFiles }) {
   const [text, setText] = useState(() => { try { return sessionStorage.getItem('gaudium-ui.draft.' + draftKey) || ''; } catch { return ''; } });
   const [atts, setAtts] = useState([]);
   const [drag, setDrag] = useState(false);
@@ -143,7 +143,7 @@ export function Composer({ settings, defaultMethodName, setSetting, busy, onSend
   useEffect(() => { if (ta.current) ta.current.focus(); }, [focusKey]);
   useEffect(() => { try { const d = sessionStorage.getItem('gaudium-ui.draft.' + draftKey); setText(d || ''); } catch { setText(''); } setAtts([]); }, [draftKey]);
   useEffect(size, [text]);
-  useEffect(() => { if (onWritten) onWritten({ text, files: atts.length }); }, [text, atts]);
+  useLayoutEffect(() => { if (onFiles) onFiles(atts.length); }, [atts]);
   useEffect(() => { if (docked) size(); }, [docked]);
   const saveDraft = (t) => { try { sessionStorage.setItem('gaudium-ui.draft.' + draftKey, t); } catch { /* no storage */ } };
   const add = async (files) => {
