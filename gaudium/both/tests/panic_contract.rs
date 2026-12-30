@@ -60,6 +60,37 @@ unsafe extern "C" {
     fn pause() -> i32;
     /// C's `div_t`, whose two integers come back in one register.
     fn div(number: i32, by: i32) -> u64;
+    fn mprotect(at: *mut std::ffi::c_void, n: usize, prot: i32) -> i32;
+    fn getcontext(to: *mut Context) -> i32;
+    fn makecontext(of: *mut Context, run: unsafe extern "C" fn() -> i32, arguments: i32, ...);
+    fn setcontext(to: *const Context) -> i32;
+}
+
+/// Room for glibc's `ucontext_t` (968 bytes). Its stack begins at byte 16 and has its size at byte 32.
+#[repr(C, align(16))]
+struct Context([usize; 128]);
+
+/// Goes on in C code whose stack is full: Rattle's own check of the stack never sees it. The first push faults, with
+/// the stack pointer where the handler could not run either.
+fn full_c_stack() -> ! {
+    let mut there = Box::new(Context([0; 128]));
+    // SAFETY: a new mapping as the stack of a context that runs `pause`. `makecontext` writes to it, then it is closed.
+    unsafe {
+        let stack = mmap(std::ptr::null_mut(), 1 << 16, 3, 0x22, -1, 0);
+        assert_ne!(stack as usize, usize::MAX);
+        assert_eq!(getcontext(&mut *there), 0);
+        (there.0[1], there.0[2], there.0[4]) = (0, stack as usize, 1 << 16);
+        makecontext(&mut *there, pause, 0);
+        assert_eq!(mprotect(stack, 1 << 16, 0), 0);
+        setcontext(&*there);
+    }
+    unreachable!()
+}
+
+fn read_nothing() -> ! {
+    // SAFETY: raises SIGSEGV, since nothing is mapped there.
+    unsafe { std::hint::black_box(std::ptr::null::<u8>()).read_volatile() };
+    unreachable!()
 }
 
 const SYS_TGKILL: std::ffi::c_long = 234;
@@ -97,7 +128,7 @@ fn send_tgkill(tid: i32, sig: i32) {
 extern "C" fn foreign_handler(_: i32) {}
 
 fn take_the_handlers() {
-    for sig in [1, 3, 4, 5, 6, 7, 8, 15] {
+    for sig in [1, 3, 4, 5, 6, 7, 8, 11, 15] {
         // SAFETY: test-only no-op handler, immediately replaced by `signals::reassert`.
         unsafe {
             let handler = std::mem::transmute::<extern "C" fn(i32), usize>(foreign_handler);
@@ -246,6 +277,8 @@ fn trigger_panic(kind: &str) -> ! {
             std::hint::black_box(unsafe { div(std::hint::black_box(7), std::hint::black_box(0)) });
             unreachable!()
         }
+        "null" => read_nothing(),
+        "full-c-stack" => full_c_stack(),
         "cut-file" => {
             let path = std::env::temp_dir().join(format!("gaudium-cut-{}", std::process::id()));
             let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
@@ -300,14 +333,15 @@ fn role_direct_owner(dir: &Path, kind: &str) {
     } else {
         kind.to_owned()
     };
-    std::thread::spawn(move || {
+    // (as the engine starts its threads)
+    let _worker = threads::spawn_os(std::thread::Builder::new(), move || {
         // SAFETY: `gettid` takes no arguments.
         tid_clone.store(unsafe { gettid() } as u32, SeqCst);
         while !q_clone.load(SeqCst) {
             std::thread::yield_now();
         }
         trigger_panic(&panic_kind);
-    });
+    }).unwrap();
     let start = Instant::now();
     while !signals::term_requested() {
         card.submit();
@@ -446,6 +480,10 @@ fn role_parent_with_worker(dir: &Path, kind: &str) {
         "main-panic" => {
             let _ = (worker, sock, note);
             panic!("mock main thread panic");
+        }
+        "main-full-c-stack" => {
+            let _ = (worker, sock, note);
+            full_c_stack();
         }
         "watch-second-open-child" => {
             let _ = (worker, sock, note);
@@ -1082,8 +1120,8 @@ fn role_resilience(dir: &Path, kind: &str) {
             }
             card.drain_unmap_close(Duration::from_millis(10));
         }
-        "raise-ill" | "raise-trap" => {
-            let sig = if kind == "raise-ill" { 4 } else { 5 };
+        "raise-ill" | "raise-trap" | "raise-segv" => {
+            let sig = match kind { "raise-ill" => 4, "raise-trap" => 5, _ => 11 };
             let mut card = MockCard::open(dir);
             card.submit();
             let ran_after = Arc::new(AtomicBool::new(false));
@@ -1114,6 +1152,39 @@ fn role_resilience(dir: &Path, kind: &str) {
             let hit = panic_guard::first_hit().expect("expected hit for raise");
             assert_eq!((hit.signal, hit.thread, hit.own), (sig, tid, true));
             card.drain_unmap_close(Duration::from_millis(10));
+        }
+        "twice-null-panic" | "twice-panic-null" | "twice-panic-panic" => {
+            let mut card = MockCard::open(dir);
+            card.submit();
+            let start = Instant::now();
+            for what in kind.split('-').skip(1) {
+                let what = if what == "panic" { "panic-msg" } else { "null" };
+                let tid = Arc::new(AtomicU32::new(0));
+                let its = Arc::clone(&tid);
+                std::thread::spawn(move || {
+                    its.store(panic_guard::current_tid() as u32, SeqCst);
+                    trigger_panic(what);
+                });
+                while !panic_guard::is_parked(tid.load(SeqCst) as i32) {
+                    assert!(start.elapsed() < Duration::from_secs(10));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+            card.drain_unmap_close(Duration::from_millis(10));
+        }
+        // the stack of the handler goes with its thread
+        "own-stacks" => {
+            let maps = || fs::read_to_string("/proc/self/maps").unwrap().lines().count();
+            let threads = |n| (0..n).for_each(|_| {
+                threads::spawn_os(std::thread::Builder::new(), || ()).unwrap().join().unwrap();
+            });
+            threads(5);
+            let before = maps();
+            threads(200);
+            assert!(maps() < before + 100, "{before} mappings became {}", maps());
+            let mut card = MockCard::open(dir);
+            card.submit();
+            card.drain_unmap_close(Duration::ZERO);
         }
         "many-80" => {
             let n = 80usize;
@@ -1577,6 +1648,8 @@ fn test_worker_thread_panics() {
         ("abort", "SIGABRT", "SIGABRT"),
         ("divide", ", at address 0x", "SIGFPE"),
         ("cut-file", "SIGBUS: ", "SIGBUS"),
+        ("null", ", at address 0x0000000000000000)", "SIGSEGV"),
+        ("full-c-stack", ", at address 0x", "SIGSEGV"),
     ] {
         let dir = CaseDir::new(kind);
         let (code, err, took) = run_case("direct-owner", kind, dir.path());
@@ -1593,16 +1666,18 @@ fn test_worker_thread_panics() {
 }
 
 fn test_main_thread_panic() {
-    let dir = CaseDir::new("main-panic");
-    let (code, err, took) = run_case("parent-worker", "main-panic", dir.path());
-    assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "main-panic: code={code:?}\n{err}");
-    assert!(err.contains("mock main thread panic"), "main-panic stderr:\n{err}");
-    assert!(
-        err.contains("the parked thread is the program's first"),
-        "main-panic stderr:\n{err}"
-    );
-    assert_clean_card_trace("main-panic", dir.path());
-    println!("  ok main-thread panic drained child worker (code {EXIT_NOT_IN_ORDER}, {took:?})");
+    for (kind, word) in [("main-panic", "mock main thread panic"), ("main-full-c-stack", "SIGSEGV: ")] {
+        let dir = CaseDir::new(kind);
+        let (code, err, took) = run_case("parent-worker", kind, dir.path());
+        assert_eq!(code, Some(EXIT_NOT_IN_ORDER), "{kind}: code={code:?}\n{err}");
+        assert!(err.contains(word), "{kind} stderr:\n{err}");
+        assert!(
+            err.contains("the parked thread is the program's first"),
+            "{kind} stderr:\n{err}"
+        );
+        assert_clean_card_trace(kind, dir.path());
+        println!("  ok {kind} drained child worker (code {EXIT_NOT_IN_ORDER}, {took:?})");
+    }
 }
 
 fn test_child_worker_panic() {
@@ -1805,10 +1880,15 @@ fn test_second_panic_in_handler() {
 fn test_guard_resilience_and_scale() {
     for (kind, expect_code) in [
         ("many-80", EXIT_CODE),
+        ("twice-null-panic", EXIT_NOT_IN_ORDER),
+        ("twice-panic-null", EXIT_NOT_IN_ORDER),
+        ("twice-panic-panic", EXIT_CODE),
+        ("own-stacks", 0),
         ("foreign-ill", EXIT_CODE),
         ("foreign-term", 0),
         ("raise-ill", EXIT_CODE),
         ("raise-trap", EXIT_CODE),
+        ("raise-segv", EXIT_CODE),
         ("pre-tid-sync-fault", EXIT_CODE),
         ("wait-all-grew-used-len", EXIT_CODE),
         ("wait-all-reused-slot", EXIT_CODE),
@@ -1816,6 +1896,9 @@ fn test_guard_resilience_and_scale() {
         let dir = CaseDir::new(kind);
         let (code, err, took) = run_case("resilience", kind, dir.path());
         assert_eq!(code, Some(expect_code), "{kind}: code={code:?} took={took:?}\n{err}");
+        if kind.starts_with("twice-") {
+            assert_eq!(err.contains("another thread faulted"), expect_code == EXIT_NOT_IN_ORDER, "{kind}:\n{err}");
+        }
         if kind.starts_with("raise-") {
             assert!(
                 err.contains("That thread stays parked"),
@@ -2096,6 +2179,7 @@ fn test_external_signals() {
         ("ext-ill-pid", 4, EXIT_CODE, "hit=Some((4, false)) outside=0 asked=true"),
         ("ext-bus", 7, EXIT_CODE, "hit=Some((7, false)) outside=0 asked=true"),
         ("ext-fpe", 8, EXIT_CODE, "hit=Some((8, false)) outside=0 asked=true"),
+        ("ext-segv", 11, EXIT_CODE, "hit=Some((11, false)) outside=0 asked=true"),
         ("ext-term-during-panic", 15, EXIT_NOT_IN_ORDER, "outside=1"),
     ] {
         let dir = CaseDir::new(kind);

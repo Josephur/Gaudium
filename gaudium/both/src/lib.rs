@@ -43,6 +43,10 @@ pub use trial::{trial_panic, TRIAL_PANICS};
 /// has to drain and close it. In a native OpenRattle build, records card ownership and refuses behind a panic.
 /// An error: the card must not be taken.
 pub fn before_a_card() -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if !panic_guard::own_stack() {
+        return Err("no memory for the stack of the panic guard: this process takes no card".into());
+    }
     #[cfg(feature = "rattle")]
     both::close_for_a_card()?;
     #[cfg(all(not(feature = "rattle"), target_os = "linux", target_arch = "x86_64"))]
