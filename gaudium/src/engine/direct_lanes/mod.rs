@@ -257,7 +257,7 @@ impl Ask<'_> {
             return Ok(());
         }
         self.previews.told.set(told | lane);
-        match input.get(1..) {
+        match input.get(1..).map(|drafts| self.params.draft_tokens.keep(drafts)) {
             None | Some([]) => Ok(()),
             Some(drafts) => (self.previews.show.borrow_mut())(self.lane, drafts).map_err(|e| format!("lane {} previews: {e}", self.lane).into()),
         }
@@ -282,6 +282,17 @@ pub(super) struct Verified {
     pub input: Vec<i32>,
     /// The card's greedy token behind each row.
     pub greedy: Vec<i32>,
+}
+
+impl Verified {
+    /// Leaves out what is behind the drafts that a request takes. The rows lie on the card as they were
+    /// read, and the lane goes on behind the last one whose token it takes, as behind a wrong draft.
+    // TODO(proof #1217): one row more than drafts is left, and no more drafts than were named.
+    fn limit(&mut self, wish: super::shared::spec::DraftTokens) {
+        let rows = wish.most().saturating_add(1);
+        self.input.truncate(rows);
+        self.greedy.truncate(rows);
+    }
 }
 
 /// What the lane loop asks of a batched engine: a family's card engine, or a host model in tests.

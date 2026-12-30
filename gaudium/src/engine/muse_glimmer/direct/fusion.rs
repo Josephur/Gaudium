@@ -18,6 +18,7 @@ use super::layout::Drafter;
 use super::{Result, DRAFT_K, MAX_CTX, ROWS, VOCAB};
 use crate::dfusion::Tap;
 use crate::engine::draft_rows::{Rows, Verdict};
+use crate::engine::shared::spec::DraftTokens;
 use crate::live_profile::{during, part, Phase};
 use std::{
     sync::atomic::{AtomicBool, Ordering},
@@ -138,9 +139,12 @@ pub(super) fn route(mode: Mode, non_speculative: bool, forced: bool, pace: Optio
 /// A request's width pins must name the one width this engine verifies.
 pub(super) fn check_width(
     route: Route,
+    drafts: bool,
+    wish: DraftTokens,
     spec_k: Option<u64>,
     force_draft_k: Option<u64>,
 ) -> std::result::Result<(), String> {
+    wish.check(if drafts { WIDTH } else { 0 })?;
     if route == Route::K0 {
         return Ok(());
     }
@@ -373,6 +377,8 @@ pub(super) struct Plan<'a> {
     /// The target token after the last prompt row (prefill readout).
     pub(super) first: u32,
     pub(super) max_new: usize,
+    /// The most drafts of a block that count.
+    pub(super) most: usize,
     pub(super) stops: &'a Stops,
     pub(super) cancel: &'a AtomicBool,
 }
@@ -556,7 +562,7 @@ pub(super) fn decode<T: Target>(
         }
 
         let known = std::mem::take(&mut sure);
-        let block = if let Some(answer) = seed {
+        let mut block = if let Some(answer) = seed {
             check_block(&answer, anchor as i32).map_err(Fail::Host)?;
             Rows::chain(answer.map(|t| t as u32))
         } else if let Some(prop) = lookup
@@ -592,6 +598,7 @@ pub(super) fn decode<T: Target>(
                 }
             }
         };
+        block.limit(plan.most);
         fusion.verifying(&block.tokens[..=block.chain].iter().map(|&t| t as i32).collect::<Vec<_>>());
         let t1 = Instant::now();
         part(Phase::Verify);
@@ -639,7 +646,8 @@ pub(super) fn decode<T: Target>(
                 alive = emit.push(said.own);
             }
         }
-        sure = said.sure;
+        // (a DFusion head refines a chain of the drafter's own)
+        sure = if plan.pace.is_none() { said.sure } else { Vec::new() };
         let emitted = out.generated.len() - before;
         if let Some(lk) = lookup.as_mut() {
             for &tok in &out.generated[before..] {
@@ -915,6 +923,20 @@ mod tests {
         stops: &Stops,
         cancel_after: Option<usize>,
     ) -> std::result::Result<Outcome, Fail> {
+        run_most(toy, head, source, pace, max_new, stops, cancel_after, usize::MAX)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_most(
+        toy: &mut Toy,
+        head: &mut Head,
+        source: Source,
+        pace: Option<Pace>,
+        max_new: usize,
+        stops: &Stops,
+        cancel_after: Option<usize>,
+        most: usize,
+    ) -> std::result::Result<Outcome, Fail> {
         let prompt = head.prompt.as_slice();
         // Prefill: the toy holds every prompt row; the readout is the first token.
         let mut pre = Toy::new(&prompt[..prompt.len() - 1]);
@@ -928,6 +950,7 @@ mod tests {
             prompt_history: None,
             first,
             max_new,
+            most,
             stops,
             cancel: &cancel,
         };
@@ -1140,6 +1163,27 @@ mod tests {
             if noise == 1 {
                 // each guess is wrong and each second choice right: from the second pass on two tokens in place of one
                 assert_eq!(blocks, [96, 49]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_named_number_shortens_the_chain_and_never_changes_a_reply() {
+        let prompt = [21u32, 22, 23];
+        let want = Toy::reference(&prompt, 97);
+        for (noise, side) in [(1u32, false), (3, false), (0, false), (1, true), (3, true)] {
+            for most in 1..=DRAFT_K {
+                let mut toy = Toy::new(&prompt);
+                (toy.draft_noise, toy.side) = (noise, side);
+                let mut head = Head::new(&prompt, 0);
+                let out = run_most(&mut toy, &mut head, Source::Assistant, None, 97, &Stops::default(), None, most).unwrap();
+                assert_eq!(out.generated, want, "noise {noise}, side rows {side}, at most {most}");
+                assert!(toy.verifies.iter().all(|(_, b)| b.chain <= most), "at most {most}");
+                assert!(head.shown.iter().all(|s| s.len() <= most + 1), "at most {most}");
+                assert!(out.accepted <= out.blocks * most as u64);
+                if noise == 0 {
+                    assert_eq!(out.blocks, 96u64.div_ceil(most as u64 + 1), "every draft is right, at most {most}");
+                }
             }
         }
     }
@@ -1480,6 +1524,7 @@ mod tests {
                 prompt_history: None,
                 first,
                 max_new: 19,
+                most: usize::MAX,
                 stops: &stops,
                 cancel: &cancel,
             };
@@ -1545,13 +1590,13 @@ mod tests {
         assert!(!Mode::Plain.has_block() && Mode::Seed.has_block() && Mode::Assistant.has_block());
         assert!(!Mode::Seed.has_drafter() && Mode::Assistant.has_drafter());
 
-        assert!(check_width(Route::K0, Some(3), Some(4)).is_ok());
+        assert!(check_width(Route::K0, true, DraftTokens::Auto, Some(3), Some(4)).is_ok());
         for r in [Route::Seed(ACTIVE), Route::Assistant(None)] {
-            assert!(check_width(r, None, None).is_ok());
-            assert!(check_width(r, Some(15), Some(15)).is_ok());
-            assert!(check_width(r, Some(7), None).is_err());
-            assert!(check_width(r, None, Some(0)).is_err());
-            assert!(check_width(r, Some(15), Some(16)).is_err());
+            assert!(check_width(r, true, DraftTokens::Auto, None, None).is_ok());
+            assert!(check_width(r, true, DraftTokens::Auto, Some(15), Some(15)).is_ok());
+            assert!(check_width(r, true, DraftTokens::Auto, Some(7), None).is_err());
+            assert!(check_width(r, true, DraftTokens::Auto, None, Some(0)).is_err());
+            assert!(check_width(r, true, DraftTokens::Auto, Some(15), Some(16)).is_err());
         }
     }
 
@@ -1737,6 +1782,7 @@ mod tests {
                 prompt_history: None,
                 first,
                 max_new: 50,
+                most: usize::MAX,
                 stops: &stops,
                 cancel: &cancel,
             };
@@ -1810,6 +1856,7 @@ mod tests {
             prompt_history: Some(&history),
             first,
             max_new: 24,
+            most: usize::MAX,
             stops: &stops,
             cancel: &cancel,
         };

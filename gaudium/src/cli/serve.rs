@@ -92,6 +92,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut http_head = gaudium::server::HeadLimits::default();
     let mut per_model: Vec<(String, ModelRunOptions)> = Vec::new();
     let mut draft_k: Vec<u64> = Vec::new();
+    let mut draft_tokens = None;
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
@@ -481,6 +482,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .map(|s| s.trim().parse::<u64>())
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
+            }
+            // the default number of draft tokens, of one model or of all
+            "--draft-tokens" => {
+                use gaudium::engine::shared::spec::DraftTokens;
+                let raw = options.scoped_value()?;
+                let read = |s: &str| DraftTokens::parse(s).map_err(|e| format!("--draft-tokens: {e}"));
+                if raw.contains('=') {
+                    let (opts, n) = model_opt(&mut per_model, &raw, "--draft-tokens")?;
+                    opts.draft_tokens = Some(read(&n.to_string_lossy())?);
+                } else {
+                    draft_tokens = Some(read(&raw)?);
+                }
             }
             // one model's own lookup rows
             "--draft-lookup" if options.peek_value().is_some_and(|v| v.contains('=')) => {
@@ -1253,6 +1266,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         xray,
         per_model,
         draft_k,
+        draft_tokens,
         draft_step,
         vision,
         vision_max_patches,

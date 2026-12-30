@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"IK2DRAFT"),
+    version: u64::from_le_bytes(*b"IK2DRAF2"),
     worker_arg: "--ik2-direct-worker",
     long_name: "Inkling 2 Direct",
     short_name: "Inkling 2",
@@ -617,15 +617,18 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                 }
             }
         }
+        // (the step may have more drafts than the request takes)
+        let kept = st.params.draft_tokens.keep(&drafts).len();
         if !drafts.is_empty() && !tokens.is_empty() {
-            st.drafts.step(drafts.len(), tokens.len() - 1);
+            st.drafts.step(kept, tokens.len() - 1);
             self.engine.kept(tokens.len());
         }
         if let Some(p) = st.auxiliary.as_mut().filter(|_| !reading && !tokens.is_empty()) {
             p.observe_acceptance(drafts.len() as u64, tokens.len() - 1);
         }
-        self.engine.owner.drafted(drafts.len());
+        self.engine.owner.drafted(kept);
         self.drafted = drafts;
+        self.drafted.truncate(kept);
         st.pos = at + tokens.len().max(1);
         self.engine.owner.advanced(0, st.pos, st.started.elapsed());
         let tokens = tokens.into_iter().map(|t| (0, t)).collect();
@@ -885,7 +888,7 @@ pub fn serve_worker() -> Reply<()> {
 
 #[test]
 fn the_worker_profile_is_its_own() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAFT"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAF2"));
     assert_eq!(PROFILE.worker_arg, "--ik2-direct-worker");
     assert!(PROFILE.environment == Environment::Routed && PROFILE.dense_conversion);
 }

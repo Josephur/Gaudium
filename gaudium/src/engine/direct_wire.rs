@@ -275,8 +275,16 @@ impl Link {
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 
-/// Drafting: the width a request pins, and what became of its drafts.
+/// Drafting: the number of drafts a request names, the width it pins, and what became of its drafts.
 impl Link {
+    pub(super) fn send_draft_tokens(&mut self, p: &GenParams) -> io::Result<()> {
+        self.send_u64(p.draft_tokens.word())
+    }
+
+    pub(super) fn recv_draft_tokens(&mut self) -> io::Result<super::shared::spec::DraftTokens> {
+        super::shared::spec::DraftTokens::of_word(self.recv_u64()?).ok_or_else(|| bad("an unknown number of draft tokens"))
+    }
+
     pub(super) fn send_width(&mut self, k: Option<u64>) -> io::Result<()> {
         self.send_u64(k.unwrap_or(u64::MAX))
     }
