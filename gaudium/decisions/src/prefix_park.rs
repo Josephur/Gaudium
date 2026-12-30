@@ -23,7 +23,7 @@
 /// Bytes of a slot's K/V rows: `runs` runs (one per cache and head) of `cap_tiles` tiles, a
 /// tile's rows of one run being `piece` bytes.
 #[inline]
-pub fn pk_kv_bytes(runs: u64, cap_tiles: u64, piece: u64) -> u64 {
+pub(crate) fn pk_kv_bytes(runs: u64, cap_tiles: u64, piece: u64) -> u64 {
     ((runs).checked_mul(cap_tiles).expect("a number past 64 bits")).checked_mul(piece).expect("a number past 64 bits")
 }
 
@@ -47,7 +47,7 @@ pub fn pk_slot_bytes(runs: u64, cap_tiles: u64, piece: u64, state: u64, ring: u6
 
 /// The place of tile `t` of run `run` among a slot's pieces.
 #[inline]
-pub fn pk_piece_idx(run: u64, t: u64, cap_tiles: u64) -> u64 {
+pub(crate) fn pk_piece_idx(run: u64, t: u64, cap_tiles: u64) -> u64 {
     ((run).checked_mul(cap_tiles).expect("a number past 64 bits")).checked_add(t).expect("a number past 64 bits")
 }
 
@@ -110,12 +110,12 @@ pub fn pk_may_plan_layout(lanes: u64, kept_positions: u64, uniform_rows: bool) -
 /// tiles), `shared_rows` being the rows the two prompts share? Then the slot is the same
 /// conversation, further on.
 #[inline]
-pub fn pk_subsumes(shared_rows: u64, entry_tiles: u64, tile: u64) -> bool {
+pub(crate) fn pk_subsumes(shared_rows: u64, entry_tiles: u64, tile: u64) -> bool {
     ((entry_tiles) <= ({ let __a = shared_rows; let __b = tile; if __b == 0_u64 { 0_u64 } else { __a / __b } }))
 }
 
 #[inline]
-pub fn pk_save_from(subsumed: bool, entry_tiles: u64) -> u64 {
+pub(crate) fn pk_save_from(subsumed: bool, entry_tiles: u64) -> u64 {
     match subsumed {
         true => entry_tiles,
         false => 0_u64,
@@ -123,7 +123,7 @@ pub fn pk_save_from(subsumed: bool, entry_tiles: u64) -> u64 {
 }
 
 #[inline]
-pub fn pk_save_within(fits: bool, first: u64) -> u64 {
+pub(crate) fn pk_save_within(fits: bool, first: u64) -> u64 {
     match fits {
         true => first,
         false => 0_u64,
@@ -144,7 +144,7 @@ pub fn pk_save_first(readable: bool, shared_rows: u64, entry_tiles: u64, tile: u
 /// Is this slot a better one to take than the best so far? A free slot before any used one, and
 /// among used ones the one read or written longest ago (`used`: its last use, a counter).
 #[inline]
-pub fn pk_victim_better(free: bool, used: u64, best_free: bool, best_used: u64) -> bool {
+pub(crate) fn pk_victim_better(free: bool, used: u64, best_free: bool, best_used: u64) -> bool {
     match (free, best_free) {
         (true, true) => false,
         (true, false) => true,
@@ -253,22 +253,6 @@ pub fn pk_may_read(life: PkLife) -> bool {
 pub fn pk_is_free(life: PkLife) -> bool {
     match life {
         PkLife::PkFree => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn pk_is_begin_write(ev: PkEv) -> bool {
-    match ev {
-        PkEv::PkBeginWrite => true,
-        _ => false,
-    }
-}
-
-#[inline]
-pub fn pk_is_write_ok(ev: PkEv) -> bool {
-    match ev {
-        PkEv::PkWriteOk => true,
         _ => false,
     }
 }

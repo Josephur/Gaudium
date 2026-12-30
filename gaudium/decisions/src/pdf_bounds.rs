@@ -96,13 +96,13 @@ pub fn pdf_budget_fits(used: u64, n: u64, max: u64) -> bool {
 
 /// The bytes spent after a decode of `n` bytes.
 #[inline]
-pub fn pdf_budget_take(used: u64, n: u64) -> u64 {
+pub(crate) fn pdf_budget_take(used: u64, n: u64) -> u64 {
     (used).checked_add(n).expect("a number past 64 bits")
 }
 
 /// The spend after a charge of `n` that fits (`fits`) or is refused.
 #[inline]
-pub fn pdf_budget_settle(fits: bool, used: u64, n: u64) -> u64 {
+pub(crate) fn pdf_budget_settle(fits: bool, used: u64, n: u64) -> u64 {
     match fits {
         true => pdf_budget_take(used, n),
         false => used,

@@ -50,11 +50,3 @@ pub fn rd_kv_chunk(c: u64, per: u64) -> u64 {
 pub fn rd_row0(c: u64, per: u64, tokens: u64) -> u64 {
     ({ let __a = c; let __b = per; if __b == 0_u64 { __a } else { __a % __b } }).checked_mul(tokens).expect("a number past 64 bits")
 }
-
-/// Summaries kept for the next request: the chunks that lie whole inside the common token prefix
-/// `lcp` of the two contexts and before the first image position of either (`first_image`), and
-/// were summarised (`done`).
-#[inline]
-pub fn rd_keep(lcp: u64, first_image: u64, done: u64, tokens: u64) -> u64 {
-    (done).min({ let __a = (lcp).min(first_image); let __b = tokens; if __b == 0_u64 { 0_u64 } else { __a / __b } })
-}

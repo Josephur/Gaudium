@@ -10,15 +10,6 @@ pub enum VisDevice {
     VisHost,
 }
 
-/// HBM bytes planned for a vision tower buffer of `planned` bytes under `dev`.
-#[inline]
-pub fn vis_hbm_bytes(dev: VisDevice, planned: u64) -> u64 {
-    match dev {
-        VisDevice::VisCard => planned,
-        VisDevice::VisHost => 0_u64,
-    }
-}
-
 /// Host working memory (bytes) required for one image encode of `n_patches` patches:
 /// linear per-patch activations (`n_patches * per_patch_bytes`) plus fixed scratch
 /// (`fixed_bytes`), rounded up to `page_align` for huge-page slab mapping, plus output
@@ -148,27 +139,5 @@ pub fn vis_host_slab_layout(nh_bytes: u64, rope_bytes: u64, strip_bytes: u64, me
 pub fn vis_host_slab_mapped(s: VisHostSlab) -> u64 {
     match s {
         VisHostSlab::VisHostSlab(_, _, _, _, _, _, _, _, _, _, _, _, _, _, mapped_bytes) => mapped_bytes,
-    }
-}
-
-/// Specification predicates over a `VisHostSlab` (zero checked-growth ops).
-#[inline]
-pub fn vis_host_slab_covers(s: VisHostSlab, nh: u64, rp: u64, st: u64, mg: u64) -> bool {
-    match s {
-        VisHostSlab::VisHostSlab(_, _, _, _, _, _, _, _, _, sz_nh, sz_rope, sz_strip, sz_merge, _, _) => ((((nh) <= (sz_nh))) && (((((rp) <= (sz_rope))) && (((((st) <= (sz_strip))) && (((mg) <= (sz_merge)))))))),
-    }
-}
-
-#[inline]
-pub fn vis_host_slab_disjoint(s: VisHostSlab) -> bool {
-    match s {
-        VisHostSlab::VisHostSlab(ox, on, oq, ok, ov, oc, os, ost, omg, snh, srp, sst, smg, raw, mapped) => ((((((ox) <= (on))) && (((snh) <= ((on).saturating_sub(ox)))))) && (((((((on) <= (oq))) && (((snh) <= ((oq).saturating_sub(on)))))) && (((((((oq) <= (ok))) && (((snh) <= ((ok).saturating_sub(oq)))))) && (((((((ok) <= (ov))) && (((snh) <= ((ov).saturating_sub(ok)))))) && (((((((ov) <= (oc))) && (((snh) <= ((oc).saturating_sub(ov)))))) && (((((((oc) <= (os))) && (((srp) <= ((os).saturating_sub(oc)))))) && (((((((os) <= (ost))) && (((srp) <= ((ost).saturating_sub(os)))))) && (((((((ost) <= (omg))) && (((sst) <= ((omg).saturating_sub(ost)))))) && (((((((omg) <= (raw))) && (((smg) <= ((raw).saturating_sub(omg)))))) && (((raw) <= (mapped)))))))))))))))))))),
-    }
-}
-
-#[inline]
-pub fn vis_host_slab_aligned_ok(s: VisHostSlab, align: u64, page_align: u64) -> bool {
-    match s {
-        VisHostSlab::VisHostSlab(ox, on, oq, ok, ov, oc, os, ost, omg, snh, srp, sst, smg, _, mapped) => (((({ let __a = ox; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = on; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = oq; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = ok; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = ov; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = oc; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = os; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = ost; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = omg; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = snh; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = srp; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = sst; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((((({ let __a = smg; let __b = align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64))) && ((({ let __a = mapped; let __b = page_align; if __b == 0_u64 { __a } else { __a % __b } }) == (0_u64)))))))))))))))))))))))))))),
     }
 }

@@ -16,12 +16,12 @@ pub enum HpIommuVerdict {
 
 /// True when kernel version (major, minor) is at least (req_major, req_minor).
 #[inline]
-pub fn hp_version_ge(major: u64, minor: u64, req_major: u64, req_minor: u64) -> bool {
+pub(crate) fn hp_version_ge(major: u64, minor: u64, req_major: u64, req_minor: u64) -> bool {
     ((((req_major) < (major))) || (((((major) == (req_major))) && (((req_minor) <= (minor))))))
 }
 
 #[inline]
-pub fn hp_iommu_check_if(ge: bool, domain: HpIommuDomain, cmdline_pt: bool) -> HpIommuVerdict {
+pub(crate) fn hp_iommu_check_if(ge: bool, domain: HpIommuDomain, cmdline_pt: bool) -> HpIommuVerdict {
     match ge {
         false => HpIommuVerdict::HpIommuOk,
         true => match domain {
@@ -130,7 +130,7 @@ pub enum HpPcsVerdict {
 }
 
 #[inline]
-pub fn hp_pcs_threshold(over: bool) -> HpPcsVerdict {
+pub(crate) fn hp_pcs_threshold(over: bool) -> HpPcsVerdict {
     match over {
         true => HpPcsVerdict::HpPcsFlapping,
         false => HpPcsVerdict::HpPcsStable,
@@ -166,7 +166,7 @@ pub enum HpOverall {
 }
 
 #[inline]
-pub fn hp_overall_if(block: bool, warn: bool) -> HpOverall {
+pub(crate) fn hp_overall_if(block: bool, warn: bool) -> HpOverall {
     match block {
         true => HpOverall::HpBlock,
         false => match warn {
