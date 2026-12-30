@@ -21,7 +21,7 @@ DRIVER = Path(__file__).resolve()
 ENGINE = DRIVER.parents[2] / "gaudium"
 # Dependency order. The last crate is the entry point. Use the original Rust
 # edition for shared sources and the file's dialect for OpenRattle sources.
-SNAPSHOT = ("gaudium_snapshot", "snapshot/src/openrattle.rs")
+SNAPSHOT = ("gaudium_snapshot", "snapshot/src/lib.rs")
 FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = "both/src/process/spawn_x86_64.S"

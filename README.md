@@ -113,8 +113,6 @@ The engine builds its own command lists for the card and launches them through t
 
 Assembly is used where a measurement showed that it is faster. The
 [project layout](AGENTS.md#project-layout) in the contributor guide says where each kind of work belongs.
-Earlier decision logic was proved in Bend 2 (`gaudium/verified/`, `rusty-bends-build/`). That work is
-paused, and the default build uses a checked-in copy of its functions.
 
 ## Releases
 
@@ -140,8 +138,7 @@ You need:
   Install it from [Intel's package repository](https://vault.habana.ai/) (`habanalabs-dkms`,
   `habanalabs-firmware`, `habanalabs-graph`, `habanalabs-tools`; tested with 1.24). Its license
   does not allow redistribution, so Gaudium does not include any of it.
-- Rust (stable). [Bend 2](https://github.com/bendlang/bend) and Lean are needed only for the optional
-  `rusty-bends` feature, which is paused.
+- Rust (stable).
 
 ```bash
 # Kernels (on the Gaudi host, needs the Intel Gaudi SDK)
@@ -167,7 +164,7 @@ processor it needs, see the [native OpenRattle build and host prerequisites](doc
 ```bash
 gaudium --help-all                  # every flag and environment variable
 gaudium --version                   # the version
-gaudium                             # verified-core self-check
+gaudium                             # self-check of the decision functions
 gaudium --hpu-smoke                 # small live test on the card
 gaudium --serve --model <model_dir> --kernels <kernel_build_dir> --ui-dir ui \
         --h6 <h6_file> --max-ctx 32768   # API + Web UI on port 8090
@@ -188,12 +185,10 @@ and replays the same captures in a WebGL 2 viewer.
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md) (the project rules: verified-first logic, exactness, memory
-planning, repo hygiene) and [`BEND_GUIDE.md`](BEND_GUIDE.md) before changing code. Every
-change lands through a pull request.
+Read [`AGENTS.md`](AGENTS.md) (the project rules: proofs, exactness, memory planning, repo
+hygiene) before changing code. Every change lands through a pull request.
 
 ## License
 
-Gaudium is released under the [MIT License](LICENSE). The copy of `rusty-bends-build` is
-Apache-2.0, like RustyBends. Third-party libraries bundled with the Web UI are listed in
+Gaudium is released under the [MIT License](LICENSE). Third-party libraries bundled with the Web UI are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

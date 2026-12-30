@@ -42,6 +42,5 @@ pub use gaudium_both::panic_guard;
 ))]
 pub use gaudium_both::{trial_panic, TRIAL_PANICS};
 pub use gaudium_files::{base64, json, safetensors};
-#[cfg(not(feature = "rusty-bends"))]
 pub use gaudium_snapshot::snapshot_hooks;
 pub use gaudium_snapshot::verified;
