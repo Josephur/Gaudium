@@ -2163,6 +2163,39 @@ fn drafting_lanes_reply_as_lanes_without_drafts() {
     assert_eq!(lanes.busy(), 0);
 }
 
+/// Each lane takes the number of drafts its own request names, whatever the step verifies and whatever the
+/// lanes beside it name, and its reply is the one without drafts.
+#[test]
+fn lanes_of_one_step_take_each_its_own_number_of_drafts() {
+    use crate::engine::shared::spec::DraftTokens::{Auto, Fixed, Off, UpTo};
+    for (wide, together, mixed) in [(7, 1, 0), (3, 2, 0), (7, 4, 0), (3, 2, 3), (15, 4, 0)] {
+        for wishes in [[Fixed(1), Fixed(2), Fixed(3), Auto], [Off, UpTo(1), Fixed(3), UpTo(3)], [Fixed(2); 4], [Fixed(3), Off, Auto, Fixed(1)]] {
+            let mut card = MockCard { whole: true, drafts: wide, together, mixed, ..MockCard::new(4, 4096, true) };
+            let mut lanes = LaneLoop::new(&card);
+            let asks = (0..4).map(|i| {
+                let mut a = admit(i, 40 + 600 * i, 2 + i as u32, 60);
+                a.params.draft_tokens = wishes[i];
+                a
+            });
+            let want: Vec<_> = asks.clone().map(|a| alone(1, &a.prompt, 60)).collect();
+            let mut reports = lanes.step(&mut card, asks.collect(), &[], Default::default()).unwrap().dones;
+            while reports.len() < 4 {
+                reports.extend(lanes.step(&mut card, vec![], &[], Default::default()).unwrap().dones);
+            }
+            reports.sort_by_key(|r| r.0);
+            for ((i, r), want) in reports.iter().zip(&want) {
+                assert_eq!(r.generated_tokens, *want, "{} of {wide} drafts, lane {i} of {wishes:?}", wishes[*i as usize]);
+                let most = wishes[*i as usize].most() as u64;
+                assert!(r.draft_accepted <= r.launches.saturating_mul(most) && r.drafted <= r.launches.saturating_mul(most), "lane {i} of {wishes:?}");
+                assert!(r.accept_per_pos.len() <= wishes[*i as usize].most());
+                if matches!(wishes[*i as usize], Fixed(_)) && mixed == 0 {
+                    assert!(r.draft_accepted > 0, "lane {i} of {wishes:?} never drafted");
+                }
+            }
+        }
+    }
+}
+
 /// The same end ID in two requests sharing a step only stops the one that opted in.
 #[test]
 fn ignore_eos_is_per_lane_even_inside_a_verified_block() {

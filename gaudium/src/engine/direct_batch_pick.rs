@@ -805,6 +805,7 @@ fn take_rows_mode<const CAPTURE_LP: bool, T, A>(i: usize, lane: &mut Lane<T, A>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::shared::spec::DraftTokens;
     use crate::sampler_penalty::{Bias, Penalties, TokenMask};
     use std::os::unix::net::UnixStream;
 
@@ -895,6 +896,16 @@ mod tests {
             assert_eq!((&t.tokens[..], &l.generated[2..]), (want, want), "{drafts:?}");
             assert_eq!((t.eos, t.own, t.stopped), (want.last() == Some(&17), true, None));
             assert_eq!(t.full, max_new == 4 || limit == 8);
+        }
+        // No more drafts count than the request names, and the row behind the last one is the model's own token.
+        for (n, want) in [(1, &[12, 13][..]), (2, &[12, 13, 14]), (3, &[12, 13, 14, 15]), (9, &[12, 13, 14, 15])] {
+            for wish in [DraftTokens::Fixed(n), DraftTokens::UpTo(n)] {
+                let mut l = lane(100);
+                l.params.draft_tokens = wish;
+                let step = Block { at: 6, drafts: &[12, 13, 14], vocab: 50, limit: 100, eos: &[17] };
+                let t = take_rows(0, &mut l, step, &mut Card((12..=15).collect()), &mut HostRows::default()).unwrap();
+                assert_eq!((&t.tokens[..], &l.generated[2..], t.full, t.eos), (want, want, false, false), "{wish}");
+            }
         }
         // The same rule for Gemma and Inkling single owners at a block boundary
         // and at an accepted draft inside a block. The budget still ends the step.

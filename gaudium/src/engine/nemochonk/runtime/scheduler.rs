@@ -7761,6 +7761,29 @@ mod tests {
             rep
         };
 
+        // A number past the drafter's depth ends the request with the range, and the pipeline goes on.
+        for n in [4, 16] {
+            let mut c = make_cluster(1, Arc::new(Mutex::new(Vec::new())));
+            let cfg = SchedulerConfig::for_cluster(1, 1_048_576, 1_024, 1).with_builtin_mtp(3, 0);
+            let said = Arc::new(Mutex::new(None));
+            let to = Arc::clone(&said);
+            let job = LaneJob {
+                id: 1,
+                prompt: vec![3; 40],
+                params: GenParams { max_new: 4, draft_tokens: DraftTokens::Fixed(n), ..GenParams::default() },
+                images: None,
+                audio: None,
+                cancel: Arc::new(AtomicBool::new(false)),
+                out: Box::new(move |o| {
+                    if let LaneOut::Done(d) = o {
+                        *to.lock().unwrap() = Some(d.report);
+                    }
+                }),
+            };
+            serve_single_with_prefix(&mut c, &mut NullDrafter, cfg, job, &mut PrefixTracker::new(1, 1_024)).unwrap();
+            assert!(said.lock().unwrap().take().unwrap().unwrap_err().contains("1 to 3"));
+        }
+
         let test_lengths = [
             1usize, 7, 63, 64, 65, 511, 512, 1_009, 1_024, 8_181, 8_192, 32_506, 32_768,
         ];

@@ -923,6 +923,20 @@ mod tests {
         stops: &Stops,
         cancel_after: Option<usize>,
     ) -> std::result::Result<Outcome, Fail> {
+        run_most(toy, head, source, pace, max_new, stops, cancel_after, usize::MAX)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_most(
+        toy: &mut Toy,
+        head: &mut Head,
+        source: Source,
+        pace: Option<Pace>,
+        max_new: usize,
+        stops: &Stops,
+        cancel_after: Option<usize>,
+        most: usize,
+    ) -> std::result::Result<Outcome, Fail> {
         let prompt = head.prompt.as_slice();
         // Prefill: the toy holds every prompt row; the readout is the first token.
         let mut pre = Toy::new(&prompt[..prompt.len() - 1]);
@@ -936,7 +950,7 @@ mod tests {
             prompt_history: None,
             first,
             max_new,
-            most: usize::MAX,
+            most,
             stops,
             cancel: &cancel,
         };
@@ -1149,6 +1163,27 @@ mod tests {
             if noise == 1 {
                 // each guess is wrong and each second choice right: from the second pass on two tokens in place of one
                 assert_eq!(blocks, [96, 49]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_named_number_shortens_the_chain_and_never_changes_a_reply() {
+        let prompt = [21u32, 22, 23];
+        let want = Toy::reference(&prompt, 97);
+        for (noise, side) in [(1u32, false), (3, false), (0, false), (1, true), (3, true)] {
+            for most in 1..=DRAFT_K {
+                let mut toy = Toy::new(&prompt);
+                (toy.draft_noise, toy.side) = (noise, side);
+                let mut head = Head::new(&prompt, 0);
+                let out = run_most(&mut toy, &mut head, Source::Assistant, None, 97, &Stops::default(), None, most).unwrap();
+                assert_eq!(out.generated, want, "noise {noise}, side rows {side}, at most {most}");
+                assert!(toy.verifies.iter().all(|(_, b)| b.chain <= most), "at most {most}");
+                assert!(head.shown.iter().all(|s| s.len() <= most + 1), "at most {most}");
+                assert!(out.accepted <= out.blocks * most as u64);
+                if noise == 0 {
+                    assert_eq!(out.blocks, 96u64.div_ceil(most as u64 + 1), "every draft is right, at most {most}");
+                }
             }
         }
     }
