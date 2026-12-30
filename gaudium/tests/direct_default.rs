@@ -2380,11 +2380,13 @@ fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() 
         }
     }
     // a selector that does not fit the checkpoint is refused before the options take effect
+    let store = c.0.join("store");
+    let store_front = ["--prompt-store", store.to_str().unwrap()];
     for (flag, why) in [
         ("--g4-direct", "conflicts with the checkpoint"),
         ("--ik2-direct", "no FP8 activation scale collector"),
     ] {
-        let msg = c.reject(&[&front[..], &["--fp8-calibrate", flag, "file"]].concat(), &[]);
-        assert!(msg.contains(why) && !took_effect(&msg), "{flag} {msg}");
+        let msg = c.reject(&[&store_front[..], &["--fp8-calibrate", flag, "file"]].concat(), &[]);
+        assert!(msg.contains(why) && !store.exists(), "{flag} {msg}");
     }
 }
