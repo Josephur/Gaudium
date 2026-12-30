@@ -1,0 +1,242 @@
+//! The number of draft tokens that a request names, as `engine/shared/spec/length.rs` decides it: whether the drafter
+//! can do it, which of the loaded widths its steps may have, and how many drafts of a step count.
+//!
+//! A wish is one of the four kinds below with a number, which counts for `FIXED` and `UP_TO` alone. The loaded
+//! widths come in any order and may repeat. No function changes a number that it refuses.
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+// The kinds of a wish, in the order of `DraftTokens`.
+/// The engine chooses: every loaded width, every draft.
+pub(crate) const AUTO: u8 = 0;
+/// No drafts.
+pub(crate) const OFF: u8 = 1;
+/// This many in every step that has room for them.
+pub(crate) const FIXED: u8 = 2;
+/// The engine chooses, and never more than this.
+pub(crate) const UP_TO: u8 = 3;
+
+// What becomes of a wish.
+pub(crate) const TAKEN: u8 = 0;
+/// A number, and no drafter is loaded.
+pub(crate) const NO_DRAFTER: u8 = 1;
+/// The number is 0 or more than the drafter's maximum.
+pub(crate) const OUT_OF_RANGE: u8 = 2;
+/// The kind is none of the four.
+pub(crate) const NO_WISH: u8 = 3;
+
+/// Whether a drafter that verifies at most `most` drafts can do it (0: there is no drafter).
+pub(crate) fn check(kind: u8, n: u64, most: u64) -> u8
+    ensures flag { result ≤ 3 }
+    ensures without_a_number { kind ≤ 1 → result ≡ 0 }
+    ensures only_in_range { result ≡ 0 → 2 ≤ kind → (kind ≤ 3) × (0 < n) × (n ≤ most) }
+    ensures all_in_range { 2 ≤ kind → kind ≤ 3 → 0 < n → n ≤ most → result ≡ 0 }
+    ensures above_is_refused { 2 ≤ kind → most < n → 0 < result }
+    ensures no_drafter { result ≡ 1 → (2 ≤ kind) × (kind ≤ 3) × (most ≡ 0) }
+    ensures no_drafter_first { 2 ≤ kind → kind ≤ 3 → most ≡ 0 → result ≡ 1 }
+    ensures out_of_range { result ≡ 2 → (2 ≤ kind) × (kind ≤ 3) × (0 < most) × ((n ≡ 0) ⊎ (most < n)) }
+    ensures no_wish { (result ≡ 3 → 3 < kind) × (3 < kind → result ≡ 3) }
+{
+    if kind > UP_TO {
+        return NO_WISH;
+    }
+    if kind == AUTO || kind == OFF {
+        return TAKEN;
+    }
+    if most == 0 {
+        return NO_DRAFTER;
+    }
+    if n == 0 || n > most { OUT_OF_RANGE } else { TAKEN }
+}
+
+/// The widest of the loaded widths, 0 without one: the drafter's maximum.
+pub(crate) fn widest(loaded: &[u64]) -> u64
+    ensures none_wider { (at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → k ≤ result }
+    ensures no_more_than_loaded { (most : ℕ) → ((at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → k ≤ most) → result ≤ most }
+{
+    let mut most = 0u64;
+    let mut i = 0;
+    while i < loaded.len() {
+        if loaded[i] > most {
+            most = loaded[i];
+        }
+        i += 1;
+    }
+    most
+}
+
+/// The narrowest loaded width that covers a number, and where it stands among them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Cover {
+    pub(crate) found: bool,
+    pub(crate) at: usize,
+    pub(crate) width: u64,
+}
+
+/// The narrowest of the `loaded` widths with room for `n` drafts.
+pub(crate) fn cover(loaded: &[u64], n: u64) -> Cover
+    ensures loaded_one { result.found ≡ true → get_elem? loaded.now result.at ≡ Some result.width }
+    ensures covers { result.found ≡ true → n ≤ result.width }
+    ensures narrowest { result.found ≡ true → (at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → n ≤ k → result.width ≤ k }
+    ensures none { result.found ≡ false → (at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → k < n }
+{
+    let mut best = Cover { found: false, at: 0, width: 0 };
+    let mut i = 0;
+    while i < loaded.len() {
+        let k = loaded[i];
+        if k >= n && (!best.found || k < best.width) {
+            best = Cover { found: true, at: i, width: k };
+        }
+        i += 1;
+    }
+    best
+}
+
+/// Whether a step of loaded width `k` serves a wish whose covering width is `cover`.
+pub(crate) fn serves(kind: u8, n: u64, cover: u64, k: u64) -> bool
+    ensures auto_changes_nothing { kind ≡ 0 → result ≡ true }
+    ensures off_has_none { kind ≡ 1 → result ≡ false }
+    ensures fixed_only { kind ≡ 2 → result ≡ true → k ≡ cover }
+    ensures up_to_only { kind ≡ 3 → result ≡ true → (k ≡ cover) ⊎ (k < n) }
+    ensures the_cover { 2 ≤ kind → kind ≤ 3 → k ≡ cover → result ≡ true }
+    ensures up_to_narrower { kind ≡ 3 → k < n → result ≡ true }
+    ensures no_wish { 3 < kind → result ≡ false }
+{
+    match kind {
+        AUTO => true,
+        FIXED => k == cover,
+        UP_TO => k == cover || k < n,
+        _ => false,
+    }
+}
+
+/// `out[i]` says whether a step of width `loaded[i]` serves the wish, for as many as there is room.
+fn mark(kind: u8, n: u64, cover: u64, loaded: &[u64], out: &mut [bool])
+    ensures as_many { length out.new ≡ length out.old }
+    ensures each {
+        (at : ℕ) → (k : ℕ) → (runs : _) →
+        get_elem? loaded.now at ≡ Some k → get_elem? out.new at ≡ Some runs →
+        (kind ≡ 0 → runs ≡ true) ×
+        (kind ≡ 1 → runs ≡ false) ×
+        (kind ≡ 2 → runs ≡ true → k ≡ cover) ×
+        (kind ≡ 3 → runs ≡ true → (k ≡ cover) ⊎ (k < n)) ×
+        (2 ≤ kind → kind ≤ 3 → k ≡ cover → runs ≡ true) ×
+        (kind ≡ 3 → k < n → runs ≡ true)
+    }
+{
+    let mut i = 0;
+    while i < loaded.len() && i < out.len() {
+        out[i] = serves(kind, n, cover, loaded[i]);
+        i += 1;
+    }
+}
+
+/// What a wish becomes with the loaded widths: `TAKEN`, or why not. For a number that is taken, `width` is the
+/// narrowest width that covers it, and `at` its place among the loaded ones. Both are 0 otherwise.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Chosen {
+    pub(crate) code: u8,
+    pub(crate) at: usize,
+    pub(crate) width: u64,
+}
+
+/// The widths that a request's steps may have: `out[i]` says whether `loaded[i]` is one of them. A wish that is
+/// refused leaves `out` as it is.
+pub(crate) fn choose(kind: u8, n: u64, loaded: &[u64], out: &mut [bool]) -> Chosen
+    ensures flag { result.code ≤ 3 }
+    ensures without_a_number { kind ≤ 1 → result.code ≡ 0 }
+    ensures as_many { length out.new ≡ length out.old }
+    ensures cover_is_loaded { result.code ≡ 0 → 2 ≤ kind → get_elem? loaded.now result.at ≡ Some result.width }
+    ensures cover_has_room { result.code ≡ 0 → 2 ≤ kind → (0 < n) × (n ≤ result.width) }
+    ensures cover_is_narrowest {
+        result.code ≡ 0 → 2 ≤ kind → (at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → n ≤ k → result.width ≤ k
+    }
+    ensures each_width {
+        result.code ≡ 0 → (at : ℕ) → (k : ℕ) → (runs : _) →
+        get_elem? loaded.now at ≡ Some k → get_elem? out.new at ≡ Some runs →
+        (kind ≡ 0 → runs ≡ true) ×
+        (kind ≡ 1 → runs ≡ false) ×
+        (kind ≡ 2 → runs ≡ true → k ≡ result.width) ×
+        (kind ≡ 3 → runs ≡ true → (k ≡ result.width) ⊎ (k < n)) ×
+        (2 ≤ kind → kind ≤ 3 → k ≡ result.width → runs ≡ true) ×
+        (kind ≡ 3 → k < n → runs ≡ true)
+    }
+    ensures above_is_refused {
+        2 ≤ kind → ((at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → k < n) → 0 < result.code
+    }
+    ensures none_is_refused { 2 ≤ kind → n ≡ 0 → 0 < result.code }
+    ensures refused_only_so {
+        0 < result.code → kind ≤ 3 →
+        (2 ≤ kind) × (0 < n → (at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → k < n)
+    }
+    ensures no_drafter { result.code ≡ 1 → (at : ℕ) → (k : ℕ) → get_elem? loaded.now at ≡ Some k → k ≡ 0 }
+    ensures untouched { 0 < result.code → out.new ≡ out.old }
+{
+    let code = check(kind, n, widest(loaded));
+    if code != TAKEN {
+        return Chosen { code, at: 0, width: 0 };
+    }
+    if kind == AUTO || kind == OFF {
+        mark(kind, n, 0, loaded, out);
+        return Chosen { code: TAKEN, at: 0, width: 0 };
+    }
+    let narrowest = cover(loaded, n);
+    if !narrowest.found {
+        // (never: `check` took the number, so the widest covers it)
+        return Chosen { code: OUT_OF_RANGE, at: 0, width: 0 };
+    }
+    mark(kind, n, narrowest.width, loaded, out);
+    Chosen { code: TAKEN, at: narrowest.at, width: narrowest.width }
+}
+
+/// The most drafts of a step that may count.
+pub(crate) fn most(kind: u8, n: u64) -> u64
+    ensures auto_has_no_limit { kind ≡ 0 → result ≡ 18446744073709551615 }
+    ensures off_has_none { kind ≡ 1 → result ≡ 0 }
+    ensures the_number { 2 ≤ kind → kind ≤ 3 → result ≡ n }
+    ensures no_wish { 3 < kind → result ≡ 0 }
+{
+    match kind {
+        AUTO => u64::MAX,
+        FIXED | UP_TO => n,
+        _ => 0,
+    }
+}
+
+/// How many of the `drafts` drafts at hand count.
+pub(crate) fn kept(kind: u8, n: u64, drafts: u64) -> u64
+    ensures no_more_than_at_hand { result ≤ drafts }
+    ensures no_more_than_named { 2 ≤ kind → result ≤ n }
+    ensures no_more_than_the_step_has { (width : ℕ) → drafts ≤ width → result ≤ width }
+    ensures no_more_than_the_cover { 2 ≤ kind → (width : ℕ) → n ≤ width → result ≤ width }
+    ensures off_keeps_none { kind ≡ 1 → result ≡ 0 }
+    ensures auto_changes_nothing { kind ≡ 0 → result ≡ drafts }
+    ensures all_up_to_the_number { 2 ≤ kind → kind ≤ 3 → drafts ≤ n → result ≡ drafts }
+    ensures the_number_of_more { 2 ≤ kind → kind ≤ 3 → n ≤ drafts → result ≡ n }
+{
+    let most = most(kind, n);
+    if drafts < most { drafts } else { most }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_tokens_check(kind: u8, n: u64, most: u64) -> u8 {
+    check(kind, n, most)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_tokens_choose(kind: u8, n: u64, loaded: &[u64], out: &mut [bool], chosen: &mut Chosen) {
+    *chosen = choose(kind, n, loaded, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_tokens_most(kind: u8, n: u64) -> u64 {
+    most(kind, n)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_tokens_kept(kind: u8, n: u64, drafts: u64) -> u64 {
+    kept(kind, n, drafts)
+}

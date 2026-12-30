@@ -131,6 +131,7 @@ fn engine_rule(from: &[String], to: &[String]) -> Option<&'static str> {
             }
             "engine::direct_lanes::retention::rattle" => "gaudium_rattle::retention",
             "engine::direct_prefix::rattle" => "gaudium_rattle::direct_prefix",
+            "engine::shared::spec::length::rattle" => "gaudium_rattle::safety::draft_tokens",
             "server::jinja::rattle" => "gaudium_rattle::server_text::jinja",
             "server::outparse::rattle" => "gaudium_rattle::server_text::outparse",
             _ => return Some("raw OpenRattle dependency outside its host bridge"),
@@ -733,6 +734,53 @@ fn direct_prefix_reaches_openrattle_only_through_its_own_bridge() {
     assert_eq!(bad.len(), expected.len(), "{bad:#?}");
     for expected in &expected {
         assert!(bad.iter().any(|e| e.ends_with(expected.as_str())), "{expected}: {bad:#?}");
+    }
+}
+
+#[test]
+fn draft_tokens_reach_openrattle_only_through_their_own_bridge() {
+    let tree = fixture(
+        "src/lib.rs",
+        &[(
+            "src/lib.rs",
+            r#"
+        mod engine {
+            mod shared {
+                mod spec {
+                    mod length {
+                        mod rattle {
+                            use gaudium_rattle::safety::draft_tokens as rt;
+                            use gaudium_rattle::safety::lanes;
+                            use gaudium_rattle::safety as every;
+                            pub fn wish(_: rt::Wish) { rt::widths(); }
+                        }
+                        use rattle::wish;
+                        use gaudium_rattle::safety::draft_tokens::Wish;
+                    }
+                    mod width {
+                        mod rattle { use gaudium_rattle::safety::draft_tokens::cover; }
+                    }
+                }
+            }
+            mod direct_lanes { use gaudium_rattle::safety::draft_tokens::kept; }
+            mod gemma4 { use gaudium_rattle::safety::draft_tokens::widths; }
+        }
+    "#,
+        )],
+    );
+    let bad = engine_violations(&tree, false);
+    let (raw, topic) = ("raw OpenRattle dependency outside its host bridge", "OpenRattle bridge depends on a different topic");
+    let expected = [
+        format!("[engine::shared::spec::length::rattle] -> gaudium_rattle::safety::lanes: {topic}"),
+        format!("[engine::shared::spec::length::rattle] -> gaudium_rattle::safety: {topic}"),
+        format!("[engine::shared::spec::length] -> gaudium_rattle::safety::draft_tokens::Wish: {raw}"),
+        format!("[engine::shared::spec::width::rattle] -> gaudium_rattle::safety::draft_tokens::cover: {raw}"),
+        format!("[engine::direct_lanes] -> gaudium_rattle::safety::draft_tokens::kept: {raw}"),
+        format!("[engine::gemma4] -> gaudium_rattle::safety::draft_tokens::widths: {raw}"),
+    ];
+    assert_eq!(bad.len(), expected.len(), "{bad:#?}");
+    for expected in &expected {
+        assert!(bad.iter().any(|e| e.ends_with(expected)), "missing {expected} in {bad:#?}");
     }
 }
 
