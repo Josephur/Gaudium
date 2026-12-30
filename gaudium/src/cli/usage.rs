@@ -1076,7 +1076,7 @@ pub(super) fn print_operator_reference() {
          \x20                       one. The output is unchanged. DSpine in FP8 needs FP8 weights,\n\
          \x20                       and beside those Qwen3.8-27B has it in FP8 only: name it with\n\
          \x20                       1. GAUDIUM_DRAFT_FP8 sets it for every model of the\n\
-         \x20                       server but the Direct Qwen3 ones, which ignore the variable\n\
+         \x20                       server with a drafter that does not name it itself\n\
          \x20 --fp8-act <id=file>   FP8 activation-scale table for FP8 model <id> (repeatable)\n\
          \x20 --fp8-cache <id=dir>  Cache directory for model <id>'s quantised FP8 matrices\n\
          \x20                       Direct Muse Glimmer and Gemma 4 keep those of each\n\
