@@ -41,15 +41,6 @@ pub fn pc_request_may_reuse(wanted: bool, rows_zeroed: bool, supported: bool) ->
     ((wanted) && ((((!(rows_zeroed))) && (supported))))
 }
 
-/// May the drafter of an engine resume from held state? `rows_by_tile`: every context row it keeps
-/// (none counts) is positional and was written by the prefill tile of its position, from that tile
-/// and tokens inside the rows a resumed prompt shares, so the rows below a tile boundary are the ones a cold prefill writes. `other_state`: it
-/// keeps request state that neither the prefill tiles nor the start of decode write again.
-#[inline]
-pub fn pc_draft_may_resume(rows_by_tile: bool, other_state: bool) -> bool {
-    ((rows_by_tile) && ((!(other_state))))
-}
-
 /// One device slot for the recurrent state of the model after `tiles` whole prefill tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PcSlot {
@@ -62,16 +53,6 @@ pub enum PcSlot {
 #[inline]
 pub fn pc_begin_write(s: PcSlot, tiles: u64) -> PcSlot {
     PcSlot::PcWriting(tiles)
-}
-
-/// The tile that wrote the slot has finished on the device.
-#[inline]
-pub fn pc_commit(s: PcSlot) -> PcSlot {
-    match s {
-        PcSlot::PcEmpty => PcSlot::PcEmpty,
-        PcSlot::PcWriting(t) => PcSlot::PcHeld(t),
-        PcSlot::PcHeld(t) => PcSlot::PcHeld(t),
-    }
 }
 
 /// The request ended before the tile that writes the slot finished.
@@ -121,7 +102,7 @@ pub fn pc_boundary(tiles: u64, tile: u64) -> u64 {
 }
 
 #[inline]
-pub fn pc_retain_if(t: u64, ok: bool) -> PcSlot {
+pub(crate) fn pc_retain_if(t: u64, ok: bool) -> PcSlot {
     match ok {
         true => PcSlot::PcHeld(t),
         false => PcSlot::PcEmpty,
@@ -194,7 +175,7 @@ pub fn pc_cost(rank: u64, seq_now: u64, seq_used: u64) -> u64 {
 /// position the running request resumes from, 3 = not available (being written, or the resume
 /// slot when the tile that would write it is the tile that reads it).
 #[inline]
-pub fn pc_victim_class_held(is_resume: bool, same_tile: bool) -> u64 {
+pub(crate) fn pc_victim_class_held(is_resume: bool, same_tile: bool) -> u64 {
     match is_resume {
         false => 1_u64,
         true => match same_tile {
@@ -238,12 +219,12 @@ pub fn pc_may_take(new_cost: u64, class: u64, cost: u64) -> bool {
 
 /// Do `slots` slots of `slot_bytes` fit beside `base` planned bytes in `usable` bytes?
 #[inline]
-pub fn pc_plan_fits(slots: u64, slot_bytes: u64, base: u64, usable: u64) -> bool {
+pub(crate) fn pc_plan_fits(slots: u64, slot_bytes: u64, base: u64, usable: u64) -> bool {
     (((base).checked_add((slots).checked_mul(slot_bytes).expect("a number past 64 bits")).expect("a number past 64 bits")) <= (usable))
 }
 
 #[inline]
-pub fn pc_grant_pick(slots: u64, ok: bool) -> u64 {
+pub(crate) fn pc_grant_pick(slots: u64, ok: bool) -> u64 {
     match ok {
         true => slots,
         false => 0_u64,
@@ -280,7 +261,7 @@ pub fn pc_ring_flo(prev_from: u64, resume: u64) -> u64 {
 /// `written_end` (exclusive) into a ring of `ring_rows` rows: writing position p overwrites
 /// position p - ring_rows.
 #[inline]
-pub fn pc_ring_from(prev_from: u64, resume: u64, written_end: u64, ring_rows: u64) -> u64 {
+pub(crate) fn pc_ring_from(prev_from: u64, resume: u64, written_end: u64, ring_rows: u64) -> u64 {
     (pc_ring_flo(prev_from, resume)).max((written_end).saturating_sub(ring_rows))
 }
 
@@ -295,7 +276,7 @@ pub fn pc_prefill_rows(prompt_len: u64, resume: u64) -> u64 {
 }
 
 #[inline]
-pub fn pc_commit_done_if(t: u64, finished: bool) -> PcSlot {
+pub(crate) fn pc_commit_done_if(t: u64, finished: bool) -> PcSlot {
     match finished {
         true => PcSlot::PcHeld(t),
         false => PcSlot::PcWriting(t),

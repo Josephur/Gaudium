@@ -47,7 +47,7 @@ pub fn lg_is_cut(st: LgState) -> bool {
 }
 
 #[inline]
-pub fn lg_step_watch(trips: bool) -> LgState {
+pub(crate) fn lg_step_watch(trips: bool) -> LgState {
     match trips {
         true => LgState::LgCut,
         false => LgState::LgWatch,
