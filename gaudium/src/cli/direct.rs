@@ -300,9 +300,10 @@ fn wrong_h6(file: &Path, mock: bool) -> Option<String> {
 /// Explicit and inferred standalone loads have identical tap requirements. The parsed front
 /// decides them, so an explicit selector is refused before any global option takes effect.
 pub fn check_controls(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
-    if !front.standalone() || !takes_steering(engine, front) {
+    if !front.standalone() {
         refuse_front(front);
     }
+    check_steering(engine, front);
     check_tap_profile(engine, front, q4_profile, stock_profile);
 }
 
@@ -318,8 +319,11 @@ pub fn check_routed_controls(
     if model_count <= 1 {
         check_tap_profile(engine, front, q4_profile, stock_profile);
     }
-    if !front.routed() || (model_count <= 1 && !takes_steering(engine, front)) {
+    if !front.routed() {
         refuse_front(front);
+    }
+    if model_count <= 1 {
+        check_steering(engine, front);
     }
 }
 
@@ -343,15 +347,29 @@ pub fn check_restored_controls(
     }
 }
 
-fn takes_steering(engine: DirectEngine, front: &DirectFront) -> bool {
-    use DirectEngine::*;
-    !front.steers() || matches!(engine, Qwen3 | Gemma4 | MuseGlimmer)
+/// Refuses `--steer` for a sole Direct model whose engine does not wire steering according to
+/// [`gaudium::steer::apply_status_for_direct`] (the same source of truth used by multi-model
+/// servers and `/props`).
+pub(super) fn check_steering(engine: DirectEngine, front: &DirectFront) {
+    if !front.steers() {
+        return;
+    }
+    let status = gaudium::steer::apply_status_for_direct(engine);
+    if !status.wired {
+        eprintln!(
+            "FAIL: {} is not supported on {}: {}",
+            gaudium::nic::options::STEER_FLAG,
+            engine.label(),
+            status.why
+        );
+        std::process::exit(2);
+    }
 }
 
 fn refuse_front(front: &DirectFront) -> ! {
     // (a server has refused a retired option before it reads its Direct ones)
     front.refuse_retired("--generate");
-    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on Qwen3, Gemma 4 and Muse Glimmer, --prompt-store and --load-threads)");
+    eprintln!("FAIL: Direct requires --generate first or --serve first without global runtime options except supported Direct controls (NIC taps, --tap-capture, --steer on supported Direct models, --prompt-store and --load-threads)");
     std::process::exit(2);
 }
 
