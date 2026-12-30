@@ -40,7 +40,8 @@ struct BudgetInfo {
     total_pages: usize,
     control_cmd_pages: usize,
     code_slots_left: usize,
-    host_bytes: usize,
+    host_bytes_max: usize,
+    host_bytes_total: usize,
 }
 
 impl BudgetInfo {
@@ -52,18 +53,24 @@ impl BudgetInfo {
                 .parse()
                 .map_err(|_| "malformed budget counter".into())
         };
+        let free_pages = next(&mut parts)?;
+        let total_pages = next(&mut parts)?;
+        let control_cmd_pages = next(&mut parts)?;
+        let code_slots_left = next(&mut parts)?;
+        let host_bytes = next(&mut parts)?;
         Ok(Self {
-            free_pages: next(&mut parts)?,
-            total_pages: next(&mut parts)?,
-            control_cmd_pages: next(&mut parts)?,
-            code_slots_left: next(&mut parts)?,
-            host_bytes: next(&mut parts)?,
+            free_pages,
+            total_pages,
+            control_cmd_pages,
+            code_slots_left,
+            host_bytes_max: host_bytes,
+            host_bytes_total: host_bytes,
         })
     }
 
     /// Combine per-rank budgets conservatively across a multi-card group: tightest free headroom
-    /// (`min`) and largest control/host footprint (`max`).
-    // TODO(proof #1217): a multi-rank budget never overstates any single card's free pages or code slots.
+    /// (`min`), largest per-rank control/host footprint (`max`), and summed whole-session host pool.
+    // TODO(proof #1217): a multi-rank budget never overstates any single card's free pages or code slots, and never understates per-rank max or whole-session total host pool bytes.
     fn aggregate(replies: &[String]) -> Result<Self, String> {
         let mut iter = replies.iter();
         let mut acc = Self::parse(iter.next().ok_or("missing budget reply")?)?;
@@ -73,7 +80,8 @@ impl BudgetInfo {
             acc.total_pages = acc.total_pages.min(other.total_pages);
             acc.control_cmd_pages = acc.control_cmd_pages.max(other.control_cmd_pages);
             acc.code_slots_left = acc.code_slots_left.min(other.code_slots_left);
-            acc.host_bytes = acc.host_bytes.max(other.host_bytes);
+            acc.host_bytes_max = acc.host_bytes_max.max(other.host_bytes_max);
+            acc.host_bytes_total = acc.host_bytes_total.saturating_add(other.host_bytes_total);
         }
         Ok(acc)
     }
@@ -171,7 +179,11 @@ impl LiveState {
             ),
             (
                 "host_pool_bytes".into(),
-                JsonValue::Int(self.budget.host_bytes as i64),
+                JsonValue::Int(self.budget.host_bytes_total as i64),
+            ),
+            (
+                "host_pool_bytes_max_rank".into(),
+                JsonValue::Int(self.budget.host_bytes_max as i64),
             ),
             ("context".into(), JsonValue::Int(s.context as i64)),
             ("settings".into(), JsonValue::Str(s.settings.clone())),
@@ -634,105 +646,129 @@ fn fetch_budget(b: &mut replay::Cluster, op: &str) -> Result<BudgetInfo, String>
     BudgetInfo::aggregate(&b.send(op)?)
 }
 
+struct PreparedWorkload {
+    line: String,
+    control: Trial,
+    samples: usize,
+    control_every: usize,
+    prompt_label: String,
+    pending_tokens: Option<Vec<i32>>,
+}
+
+/// Validate a live `workload` request transactionally without mutating `s.tokens` or active state.
+fn prepare_workload_with<F>(
+    s: &Session,
+    req: &JsonValue,
+    vocab_size: u64,
+    encode_prompt: F,
+) -> Result<PreparedWorkload, String>
+where
+    F: FnOnce(&Path) -> Result<Vec<i32>, String>,
+{
+    let (line, samples, control_every, prompt_path) = build_control_line(req, s.cards)?;
+    let control = Trial::parse(&line)?;
+    if control.phase == Phase::Prefill {
+        control.depth(s.cards)?;
+    }
+    if control.chain {
+        if let Err(e) = &s.chain {
+            return Err(format!(
+                "workload chains experts, which this load has no room for: {e}. Raise --reserve-mib or leave chain out"
+            ));
+        }
+    }
+    let (pending_tokens, prompt_label) = if let Some(path_str) = prompt_path {
+        let p = Path::new(&path_str);
+        let encoded = encode_prompt(p)?;
+        if encoded.is_empty()
+            || encoded
+                .iter()
+                .any(|&i| i < 0 || i as u64 >= vocab_size)
+        {
+            return Err("empty prompt or out-of-vocabulary token".into());
+        }
+        let label = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom")
+            .to_owned();
+        (Some(encoded), label)
+    } else {
+        (None, "session".to_owned())
+    };
+    let candidate_len = pending_tokens
+        .as_deref()
+        .map_or(s.tokens.len(), <[i32]>::len);
+    control.check_input(candidate_len, s.context)?;
+    Ok(PreparedWorkload {
+        line,
+        control,
+        samples,
+        control_every,
+        prompt_label,
+        pending_tokens,
+    })
+}
+
 fn handle_workload(
     s: &mut Session,
     b: &mut replay::Cluster,
     st: &mut LiveState,
     req: &JsonValue,
 ) -> Result<(JsonValue, bool), String> {
-    let (line, samples, control_every, prompt_path) = match build_control_line(req, s.cards) {
+    let prepared = match prepare_workload_with(s, req, st.vocab_size, |p| {
+        let raw = text(p, 16 << 20)?;
+        let tok = crate::tokenizer::Tokenizer::from_model_dir(&st.model_dir)
+            .map_err(|e| e.to_string())?;
+        Ok(tok.encode(&raw, false))
+    }) {
         Ok(v) => v,
         Err(e) => {
             return Ok((
                 refused_json("workload", "workload", "refused", &e, Some(st.budget.code_slots_left)),
                 false,
-            ))
-        }
-    };
-    let control = Trial::parse(&line)?;
-    if control.chain {
-        if let Err(e) = &s.chain {
-            let reason = format!(
-                "workload chains experts, which this load has no room for: {e}. Raise --reserve-mib or leave chain out"
-            );
-            return Ok((
-                refused_json("workload", "workload", "refused", &reason, Some(st.budget.code_slots_left)),
-                false,
             ));
         }
-    }
-    let prompt_label = if let Some(path_str) = prompt_path {
-        let p = Path::new(&path_str);
-        let tok = crate::tokenizer::Tokenizer::from_model_dir(&st.model_dir)
-            .map_err(|e| e.to_string())?;
-        let raw = match text(p, 16 << 20) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok((
-                    refused_json("workload", "workload", "refused", &e, Some(st.budget.code_slots_left)),
-                    false,
-                ));
-            }
-        };
-        let encoded = tok.encode(&raw, false);
-        if encoded.is_empty()
-            || encoded
-                .iter()
-                .any(|&i| i < 0 || i as u64 >= st.vocab_size)
-        {
-            return Ok((
-                refused_json(
-                    "workload",
-                    "workload",
-                    "refused",
-                    "empty prompt or out-of-vocabulary token",
-                    Some(st.budget.code_slots_left),
-                ),
-                false,
-            ));
-        }
-        s.tokens = encoded;
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("custom")
-            .to_owned()
-    } else {
-        "session".to_owned()
     };
-    if let Err(e) = control.check_input(s.tokens.len(), s.context) {
-        return Ok((
-            refused_json("workload", "workload", "refused", &e, Some(st.budget.code_slots_left)),
-            false,
-        ));
-    }
-    let plan_path = s.root.join("live-control.plan");
-    let pin = write_atomic(&plan_path, &format!("{line}\n"))?;
     if gate(s, "begin")? == Gate::Yield {
         return Ok((
             refused_json("workload", "workload", "yielding", "queue requested card", Some(st.budget.code_slots_left)),
             true,
         ));
     }
+    let PreparedWorkload {
+        line,
+        control,
+        samples,
+        control_every,
+        prompt_label,
+        pending_tokens,
+    } = prepared;
+    let plan_path = s.root.join("live-control.plan");
+    let pin = write_atomic(&plan_path, &format!("{line}\n"))?;
     b.barrier(&format!("live_workload {} {pin}", plan_path.display()))?;
     let fill_start = Instant::now();
     let mut yielded = false;
     let total_tiles = control.prefix.div_ceil(MAX_ROWS);
     let mut done_tiles = 0usize;
-    for (i, block) in s.tokens[..control.prefix].chunks(MAX_ROWS).enumerate() {
-        if crate::signals::term_requested() || s.root.join("STOP").exists() {
-            let _ = gate(s, "end");
-            return Err("stop requested during prefix fill".into());
-        }
-        b.tile(i * MAX_ROWS, block)?;
-        done_tiles += 1;
-        if done_tiles % PREFIX_FILL_SLICE_TILES == 0 && done_tiles < total_tiles {
-            if gate(s, "end")? == Gate::Yield || gate(s, "check")? == Gate::Yield {
-                yielded = true;
-                break;
+    {
+        let active_tokens: &[i32] = pending_tokens.as_deref().unwrap_or(&s.tokens);
+        for (i, block) in active_tokens[..control.prefix].chunks(MAX_ROWS).enumerate() {
+            if crate::signals::term_requested() || s.root.join("STOP").exists() {
+                let _ = gate(s, "end");
+                return Err("stop requested during prefix fill".into());
             }
-            if gate(s, "begin")? == Gate::Yield {
-                yielded = true;
-                break;
+            b.tile(i * MAX_ROWS, block)?;
+            done_tiles += 1;
+            if done_tiles % PREFIX_FILL_SLICE_TILES == 0 && done_tiles < total_tiles {
+                if gate(s, "end")? == Gate::Yield || gate(s, "check")? == Gate::Yield {
+                    yielded = true;
+                    break;
+                }
+                if gate(s, "begin")? == Gate::Yield {
+                    yielded = true;
+                    break;
+                }
             }
         }
     }
@@ -746,18 +782,30 @@ fn handle_workload(
     st.last_prefix_fill_us = fill_us;
     st.total_prefix_fill_us = st.total_prefix_fill_us.saturating_add(fill_us);
     b.barrier("live_save")?;
+    let prev_tokens = pending_tokens.map(|t| std::mem::replace(&mut s.tokens, t));
     // Unscored warm-up + graph/kernel capture, then scored control baseline.
-    let prime = run_arm(s, b, &control, 0, samples, None, None, None, 0, true, true)?;
-    if !prime.exact {
-        let _ = gate(s, "end");
-        return Err(format!("control warm-up failed ({})", prime.status));
-    }
+    let prime = match run_arm(s, b, &control, 0, samples, None, None, None, 0, true, true) {
+        Ok(p) if p.exact => p,
+        Ok(p) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            let _ = gate(s, "end");
+            return Err(format!("control warm-up failed ({})", p.status));
+        }
+        Err(e) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            return Err(e);
+        }
+    };
     st.workload_index += 1;
     prime.trace.save(&s.root, st.workload_index)?;
     let graphs_tsv = s.root.join(format!("graphs-{:03}.tsv", st.workload_index));
     let kernels_tsv = s.root.join(format!("kernels-{:03}.tsv", st.workload_index));
     let reference = (prime.tokens, prime.bits);
-    let scored = run_arm(
+    let scored = match run_arm(
         s,
         b,
         &control,
@@ -769,11 +817,22 @@ fn handle_workload(
         0,
         true,
         false,
-    )?;
-    if !scored.exact {
-        let _ = gate(s, "end");
-        return Err(format!("control baseline failed ({})", scored.status));
-    }
+    ) {
+        Ok(sc) if sc.exact => sc,
+        Ok(sc) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            let _ = gate(s, "end");
+            return Err(format!("control baseline failed ({})", sc.status));
+        }
+        Err(e) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            return Err(e);
+        }
+    };
     st.budget = fetch_budget(b, "live_mark_cmd")?;
     let yield_after = gate(s, "end")? == Gate::Yield;
     st.controls += 1;
@@ -1448,9 +1507,10 @@ mod tests {
                 b.total_pages,
                 b.control_cmd_pages,
                 b.code_slots_left,
-                b.host_bytes
+                b.host_bytes_max,
+                b.host_bytes_total
             ),
-            (30000, 32768, 4000, 1673, 1048576)
+            (30000, 32768, 4000, 1673, 1048576, 1048576)
         );
         assert!(BudgetInfo::parse("30000 32768").is_err());
         let replies = vec![
@@ -1466,9 +1526,17 @@ mod tests {
                 total_pages: 30000,
                 control_cmd_pages: 5500,
                 code_slots_left: 1200,
-                host_bytes: 2097152,
+                host_bytes_max: 2097152,
+                host_bytes_total: 1048576 + 2097152 + 524288,
             }
         );
+        let pair = BudgetInfo::aggregate(&[
+            "30000 32768 4000 1673 2097152".to_owned(),
+            "30000 32768 4000 1673 2097152".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(pair.host_bytes_max, 2097152);
+        assert_eq!(pair.host_bytes_total, 4194304);
         assert!(BudgetInfo::aggregate(&[]).is_err());
     }
 
@@ -1525,5 +1593,98 @@ mod tests {
         assert_eq!(rep.get("id").and_then(JsonValue::as_str), Some("k1"));
         assert_eq!(rep.get("status").and_then(JsonValue::as_str), Some("code-budget-full"));
         assert_eq!(rep.get("code_slots_left").and_then(JsonValue::as_i64), Some(0));
+    }
+
+    #[test]
+    fn refused_workload_is_transactional_and_preserves_active_tokens() {
+        let initial_tokens: Vec<i32> = (0..2048).map(|i| (i % 97) + 1).collect();
+        let s = Session {
+            root: PathBuf::from("/tmp"),
+            rounds: 0,
+            samples: 3,
+            wait: 60,
+            reserve: None,
+            context: 8192,
+            kv: KvCacheFormat::Bf16,
+            cards: 4,
+            tokens: initial_tokens.clone(),
+            pool: Pool::default(),
+            references: group::References::default(),
+            queue: PathBuf::new(),
+            deadline: u64::MAX,
+            tiles: SchedulerConfig::for_cluster(1, 8192, 1024, 4),
+            chain: Err("no scratch".into()),
+            settings: String::new(),
+        };
+        // Simulate an active workload already running on s.tokens (prefix=0, rows=1024).
+        let active_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"samples":3,"control_every":5}"#,
+        )
+        .unwrap();
+        let active = prepare_workload_with(&s, &active_req, 1000, |_| unreachable!()).unwrap();
+        let active_wl = Workload {
+            control: active.control,
+            samples: active.samples,
+            control_every: active.control_every,
+            prompt_label: active.prompt_label,
+            expected_tokens: vec![1],
+            expected_bits: vec![0],
+            control_sig: "sig0".into(),
+            control_med_ns: 100_000_000,
+            control_compute_ns: 99_000_000,
+            control_drift_pct: 0.0,
+            since_control: 0,
+            signatures: Signatures::default(),
+            graphs_tsv: PathBuf::from("graphs-001.tsv"),
+            kernels_tsv: PathBuf::from("kernels-001.tsv"),
+        };
+
+        // 1. Short --prompt-path is refused without mutating s.tokens.
+        let short_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"prompt_path":"/tmp/short.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Ok(vec![5; 16])).is_err());
+        assert_eq!(s.tokens, initial_tokens);
+
+        // 2. Empty prompt, OOV token, missing file, bad chain, bad pipeline, and >context all refuse without mutation.
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Ok(vec![])).is_err());
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Ok(vec![1000; 2048])).is_err());
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Err("missing prompt".into())).is_err());
+        let bad_chain = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"chain":true,"prompt_path":"/tmp/long.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &bad_chain, 1000, |_| Ok(vec![9; 2048])).is_err());
+        let bad_pipe = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":4096,"tile":1024,"pipeline":5,"prompt_path":"/tmp/long.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &bad_pipe, 1000, |_| Ok(vec![9; 4096])).is_err());
+        let over_ctx = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":7680,"rows":1024,"prompt_path":"/tmp/long.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &over_ctx, 1000, |_| Ok(vec![9; 9000])).is_err());
+        assert_eq!(s.tokens, initial_tokens);
+
+        // 3. Old active workload's control & try indexing still succeed against intact s.tokens.
+        active_wl.control.check_input(s.tokens.len(), s.context).unwrap();
+        let active_slice = &s.tokens[active_wl.control.prefix..active_wl.control.prefix + active_wl.control.rows];
+        assert_eq!(active_slice.len(), 1024);
+        assert_eq!(active_slice, &initial_tokens[..1024]);
+        let try_req = parse_json(r#"{"cmd":"try","id":"after-refusal","priority":{"matrix":64}}"#).unwrap();
+        let parsed = parse_try_request(&try_req, &active_wl, s.cards).unwrap();
+        parsed.trial.check_input(s.tokens.len(), s.context).unwrap();
+
+        // 4. Valid --prompt-path prepares pending_tokens without mutating s.tokens until commit.
+        let ok_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"prompt_path":"/tmp/valid.txt"}"#,
+        )
+        .unwrap();
+        let ok_prep = prepare_workload_with(&s, &ok_req, 1000, |_| Ok(vec![42; 1500])).unwrap();
+        assert_eq!(ok_prep.prompt_label, "valid.txt");
+        assert_eq!(ok_prep.pending_tokens.as_deref(), Some(&vec![42; 1500][..]));
+        assert_eq!(s.tokens, initial_tokens);
     }
 }

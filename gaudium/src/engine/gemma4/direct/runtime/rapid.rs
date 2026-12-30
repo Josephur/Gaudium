@@ -392,6 +392,9 @@ impl rapid_family::Resident for Adapter<'_> {
         }
         Ok(())
     }
+    fn heartbeat(&self, detail: &str) {
+        self.owner.live.set_phase("ready", detail);
+    }
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String> {
         match (decode, ids) {
             (true, &[id]) => {

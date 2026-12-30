@@ -67,6 +67,8 @@ pub(crate) trait Resident {
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String>;
     fn scores(&mut self) -> Result<Vec<f32>, String>;
     fn end_sample(&self, _status: &str) {}
+    /// Refresh an adapter-owned live dashboard reporter while idle between live commands.
+    fn heartbeat(&self, _detail: &str) {}
 
     // Token replay: the context is filled in blocks of 4,096 positions from position zero. Most
     // of a block is read with one `extend`, always from a multiple of 4,096. The decode step
@@ -1634,8 +1636,8 @@ fn run_family_arm(
     if let Err(err) = a.rebind(prefix, rows) {
         ACTIVE.take();
         return match err {
-            RebindError::Refused(cause) if !control => Ok(FamilyArmRun::Refused(cause.to_string())),
-            other => Err(format!("Rapid live {id} rebind: {}", other.cause())),
+            RebindError::Refused(cause) => Ok(FamilyArmRun::Refused(cause.to_string())),
+            RebindError::Fatal(cause) => Err(format!("Rapid live {id} rebind: {cause}")),
         };
     }
     let mut timings = Vec::new();
@@ -1698,7 +1700,7 @@ fn run_family_arm(
             break;
         }
         let bits: Vec<u32> = logits.into_iter().map(f32::to_bits).collect();
-        if control && expected_bits.is_none() {
+        if i == 0 && control && expected_bits.is_none() {
             if !bits
                 .windows(2)
                 .any(|v| f32::from_bits(v[0]) != f32::from_bits(v[1]))
@@ -1706,7 +1708,7 @@ fn run_family_arm(
                 ACTIVE.take();
                 return Err("missing, nonfinite or constant control logits".into());
             }
-        } else if let Some(exp) = expected_bits {
+        } else if let Some(exp) = expected_bits.or(if i > 0 { Some(&out_bits) } else { None }) {
             if *exp != bits {
                 status = "wrong-logits".into();
             }
@@ -1882,7 +1884,7 @@ fn handle_family_workload(
                 ))
             }
         };
-    let prompt_label = if let Some(path_str) = prompt_path {
+    let (pending_tokens, prompt_label) = if let Some(path_str) = prompt_path {
         let p = Path::new(&path_str);
         let raw = match read(p, 16 << 20) {
             Ok(r) => r,
@@ -1893,8 +1895,21 @@ fn handle_family_workload(
                 ))
             }
         };
-        let tok = crate::tokenizer::Tokenizer::from_model_dir(&c.model)
-            .map_err(|e| e.to_string())?;
+        let tok = match crate::tokenizer::Tokenizer::from_model_dir(&c.model) {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok((
+                    live_wire::refused_json(
+                        "workload",
+                        "workload",
+                        "refused",
+                        &e.to_string(),
+                        None,
+                    ),
+                    false,
+                ))
+            }
+        };
         let encoded = tok.encode(&raw, false);
         if encoded.is_empty() || encoded.iter().any(|&i| i < 0) {
             return Ok((
@@ -1916,19 +1931,21 @@ fn handle_family_workload(
                 ));
             }
         }
-        st.tokens = encoded;
-        p.file_name()
+        let label = p
+            .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("custom")
-            .to_owned()
+            .to_owned();
+        (Some(encoded), label)
     } else {
-        "session".to_owned()
+        (None, "session".to_owned())
     };
-    if prefix + rows > st.tokens.len() {
+    let candidate_tokens: &[i32] = pending_tokens.as_deref().unwrap_or(&st.tokens);
+    if prefix + rows > candidate_tokens.len() {
         let reason = format!(
             "need {} tokens, prompt has {}. Reduce --prefix or --rows, or pass --prompt-path",
             prefix + rows,
-            st.tokens.len()
+            candidate_tokens.len()
         );
         return Ok((
             live_wire::refused_json("workload", "workload", "refused", &reason, None),
@@ -1952,7 +1969,7 @@ fn handle_family_workload(
     let baseline = match run_family_arm(
         c,
         a,
-        &st.tokens,
+        candidate_tokens,
         phase,
         prefix,
         rows,
@@ -1974,8 +1991,10 @@ fn handle_family_workload(
             return Err(format!("control baseline failed ({})", m.status));
         }
         FamilyArmRun::Refused(why) => {
-            let _ = c.session.gate_code("end");
-            return Err(format!("control baseline refused: {why}"));
+            let yield_after = family_gate(c, "end")? == live_wire::Gate::Yield;
+            let rep = live_wire::refused_json("workload", "workload", "refused", &why, None);
+            st.append_ledger(&rep);
+            return Ok((rep, yield_after));
         }
     };
     let mut control_pages = None;
@@ -1998,6 +2017,9 @@ fn handle_family_workload(
     st.controls += 1;
     let mut signatures = live_wire::Signatures::default();
     signatures.insert(baseline.signature.clone(), "control".into());
+    if let Some(tokens) = pending_tokens {
+        st.tokens = tokens;
+    }
     st.workload = Some(FamilyWorkload {
         phase,
         prefix,
@@ -2484,6 +2506,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
         event("note\tqwen4-table\tram");
     }
     c.live.set_phase("ready", "weights resident");
+    a.heartbeat("weights resident");
     let (listener, mut guard) = live_wire::SocketGuard::bind(sock_path)?;
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("chmod {}: {e}", sock_path.display()))?;
@@ -2532,6 +2555,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
         if last_telemetry.elapsed() >= Duration::from_secs(live_wire::IDLE_TELEMETRY_SECS) {
             last_telemetry = Instant::now();
             c.live.set_phase("ready", "Rapid live waiting");
+            a.heartbeat("Rapid live waiting");
         }
         match listener.accept() {
             Ok((mut stream, _)) => {
@@ -2566,6 +2590,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
                         let (reply, yield_after) = handle_family_workload(c, a, &mut st, &req)?;
                         live_wire::write_line_json(&mut stream, &reply);
                         c.live.set_phase("ready", "Rapid live waiting");
+                        a.heartbeat("Rapid live waiting");
                         last_telemetry = Instant::now();
                         if yield_after {
                             return Ok("yield");
@@ -2576,6 +2601,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
                         let (reply, yield_after) = handle_family_control(c, a, &mut st)?;
                         live_wire::write_line_json(&mut stream, &reply);
                         c.live.set_phase("ready", "Rapid live waiting");
+                        a.heartbeat("Rapid live waiting");
                         last_telemetry = Instant::now();
                         if yield_after {
                             return Ok("yield");
@@ -2586,6 +2612,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
                         let (reply, yield_after) = handle_family_try(c, a, &mut st, &req)?;
                         live_wire::write_line_json(&mut stream, &reply);
                         c.live.set_phase("ready", "Rapid live waiting");
+                        a.heartbeat("Rapid live waiting");
                         last_telemetry = Instant::now();
                         if yield_after {
                             return Ok("yield");
@@ -2655,6 +2682,7 @@ fn rounds(c: &Config, a: &mut impl Resident) -> Result<&'static str, String> {
         event("note\tqwen4-table\tram");
     }
     c.live.set_phase("ready", "weights resident");
+    a.heartbeat("weights resident");
     let planned = (1..=c.session.rounds)
         .map(|n| c.batch(n))
         .collect::<Result<_, _>>()?;
@@ -4099,6 +4127,7 @@ mod tests {
         struct MockLive {
             mode: i32,
             staged: Option<i32>,
+            last_forward_tokens: Vec<i32>,
         }
         impl Resident for MockLive {
             fn retire(&mut self) -> Result<(), String> {
@@ -4107,7 +4136,10 @@ mod tests {
             fn control_pages(&self) -> Option<usize> {
                 Some(512)
             }
-            fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
+            fn rebind(&mut self, _: usize, rows: usize) -> Result<(), RebindError> {
+                if rows == 64 {
+                    return Err(RebindError::Refused("out of command pages".into()));
+                }
                 let w0 = ACTIVE.with_borrow(|a| a.as_ref().unwrap().weights.0[0]);
                 self.mode = w0;
                 if w0 == -77 {
@@ -4136,7 +4168,8 @@ mod tests {
                 self.staged = Some(id);
                 Ok(())
             }
-            fn forward(&mut self, _: &[i32], _: usize, _: bool) -> Result<(), String> {
+            fn forward(&mut self, ids: &[i32], _: usize, _: bool) -> Result<(), String> {
+                self.last_forward_tokens = ids.to_vec();
                 Ok(())
             }
             fn scores(&mut self) -> Result<Vec<f32>, String> {
@@ -4154,12 +4187,25 @@ mod tests {
         let root = s.root.clone();
         let sock = root.join("live.sock");
         let ledger = root.join("ledger.jsonl");
+        let model_dir = root.join("mock_model");
+        fs::create_dir_all(&model_dir).unwrap();
+        fs::write(
+            model_dir.join("tokenizer.json"),
+            crate::tokenizer::test_tokenizer_json(&[]),
+        )
+        .unwrap();
+        let short_prompt = root.join("short.txt");
+        fs::write(&short_prompt, "ab").unwrap();
+        let empty_prompt = root.join("empty.txt");
+        fs::write(&empty_prompt, "").unwrap();
+        let long_prompt = root.join("long.txt");
+        fs::write(&long_prompt, "a".repeat(128)).unwrap();
         let c = Config {
             session: s,
             closing: Default::default(),
             start: Instant::now(),
             parent: 1,
-            model: PathBuf::new(),
+            model: model_dir,
             kernels: PathBuf::new(),
             h6: PathBuf::new(),
             context: 4096,
@@ -4195,9 +4241,10 @@ mod tests {
             let mut mock = MockLive {
                 mode: 0,
                 staged: None,
+                last_forward_tokens: Vec::new(),
             };
             let res = screen(&c, &mut mock);
-            (res, mock.staged)
+            (res, mock.staged, mock.last_forward_tokens)
         });
 
         let ready_path = root_client.join("ready.json");
@@ -4293,7 +4340,43 @@ mod tests {
             Some(true)
         );
 
-        // Switch to decode workload and verify stage_decode_token runs.
+        // Refused workload changes (short prompt, empty prompt, missing file, rebind refusal)
+        // must be transactional: active tokens and workload remain intact for control/try.
+        for bad_wl in [
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"prompt_path":"{}"}}"#,
+                short_prompt.display()
+            ),
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"prompt_path":"{}"}}"#,
+                empty_prompt.display()
+            ),
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":32,"prompt_path":"{}"}}"#,
+                root_client.join("no-such-prompt.txt").display()
+            ),
+            format!(
+                r#"{{"cmd":"workload","phase":"prefill","prefix":0,"rows":64,"prompt_path":"{}"}}"#,
+                long_prompt.display()
+            ),
+        ] {
+            let r = rpc(&sock_client, &bad_wl);
+            assert_eq!(r.get("ok").and_then(JsonValue::as_bool), Some(false), "{bad_wl}");
+            assert_eq!(r.get("status").and_then(JsonValue::as_str), Some("refused"), "{bad_wl}");
+            assert_eq!(r.get("session_alive").and_then(JsonValue::as_bool), Some(true), "{bad_wl}");
+        }
+        // Subsequent control and try on the previous active prefill workload must succeed cleanly.
+        let ctrl_after_refusal = rpc(&sock_client, r#"{"cmd":"control"}"#);
+        assert_eq!(ctrl_after_refusal.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(ctrl_after_refusal.get("exact").and_then(JsonValue::as_bool), Some(true));
+        let try_after_refusal = rpc(
+            &sock_client,
+            r#"{"cmd":"try","id":"after-refused-wl","priority":{"depth":1}}"#,
+        );
+        assert_eq!(try_after_refusal.get("ok").and_then(JsonValue::as_bool), Some(true));
+        assert_eq!(try_after_refusal.get("exact").and_then(JsonValue::as_bool), Some(true));
+
+        // Switch to decode workload and verify stage_decode_token runs with intact original tokens.
         let dec_wl = rpc(
             &sock_client,
             r#"{"cmd":"workload","phase":"decode","prefix":32,"rows":1,"samples":2,"control_every":2}"#,
@@ -4308,13 +4391,109 @@ mod tests {
         assert_eq!(stop.get("ok").and_then(JsonValue::as_bool), Some(true));
         assert_eq!(stop.get("status").and_then(JsonValue::as_str), Some("stopping"));
 
-        let (res, staged) = handle.join().unwrap();
+        let (res, staged, last_forward) = handle.join().unwrap();
         assert_eq!(res, Ok(()));
         assert_eq!(staged, Some(7));
+        assert_eq!(last_forward, vec![7]);
         assert!(!sock.exists());
         assert!(!ready_path.exists());
         let ledger_lines = fs::read_to_string(&ledger).unwrap().lines().count();
         assert!(ledger_lines >= 8, "expected ledger entries, got {ledger_lines}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn first_control_rejects_drift_between_warmup_and_timed_samples() {
+        struct FlakyControl {
+            calls: usize,
+        }
+        impl Resident for FlakyControl {
+            fn retire(&mut self) -> Result<(), String> {
+                Ok(())
+            }
+            fn control_pages(&self) -> Option<usize> {
+                Some(512)
+            }
+            fn rebind(&mut self, _: usize, _: usize) -> Result<(), RebindError> {
+                let shape = "M128;V0,0";
+                ACTIVE.with_borrow_mut(|a| {
+                    a.as_mut().unwrap().issued.push(Graph {
+                        key: hash(shape.as_bytes()),
+                        shape: shape.into(),
+                        order: vec![0, 1],
+                    });
+                });
+                Ok(())
+            }
+            fn reset(&mut self, _: &[i32]) -> Result<(), String> {
+                Ok(())
+            }
+            fn forward(&mut self, _: &[i32], _: usize, _: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn scores(&mut self) -> Result<Vec<f32>, String> {
+                self.calls += 1;
+                if self.calls == 1 {
+                    Ok(vec![1.0, 2.0])
+                } else {
+                    Ok(vec![2.0, 1.0])
+                }
+            }
+        }
+
+        let mut s = session();
+        s.rounds = 0;
+        s.wait = 60;
+        let root = s.root.clone();
+        let c = Config {
+            session: s,
+            closing: Default::default(),
+            start: Instant::now(),
+            parent: 1,
+            model: PathBuf::new(),
+            kernels: PathBuf::new(),
+            h6: PathBuf::new(),
+            context: 4096,
+            pci: "test-pci".into(),
+            family: "gemma4".into(),
+            live: crate::live_report::LiveReporter::disabled(),
+            usable: 95 << 30,
+            tokens: vec![7; 64],
+            budget: Budget::default(),
+            live_sock: None,
+            live_ledger: None,
+        };
+        let mut flaky = FlakyControl { calls: 0 };
+        let empty_sel = BTreeSet::new();
+        let empty_cat = Catalog::new();
+        let run = run_family_arm(
+            &c,
+            &mut flaky,
+            &c.tokens,
+            Phase::Prefill,
+            0,
+            32,
+            plan::Weights::default(),
+            plan::Orders::new(),
+            "control",
+            2,
+            true,
+            None,
+            None,
+            None,
+            &empty_sel,
+            &empty_cat,
+            true,
+        )
+        .unwrap();
+        match run {
+            FamilyArmRun::Measured(m) => {
+                assert!(!m.exact);
+                assert_eq!(m.status, "wrong-logits");
+            }
+            FamilyArmRun::Refused(why) => panic!("unexpected refusal: {why}"),
+        }
+        assert!(ACTIVE.take().is_none());
         fs::remove_dir_all(&root).unwrap();
     }
 }
