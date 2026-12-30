@@ -1066,7 +1066,6 @@ pub fn serve_direct_worker(arg: &str) -> Option<i32> {
 pub(crate) fn run_direct_worker(entry: fn() -> Result<(), String>) -> i32 {
     crate::signals::install();
     let _log = crate::log_behind::starts();
-    #[cfg(any(feature = "rattle", feature = "openrattle-native"))]
     crate::panic_guard::this_is_a_worker();
     direct_owner::tell_stoppable();
     let Err(e) = entry() else { return 0 };

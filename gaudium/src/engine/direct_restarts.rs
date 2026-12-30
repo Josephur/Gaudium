@@ -34,7 +34,7 @@ impl Restarts {
     }
 
     /// Those kept in a file, which count across the starts of the server (`None`: nothing does).
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub(crate) fn across_starts() -> Option<Self> {
         FILE.get().map(|f| Self::File(f.clone()))
     }

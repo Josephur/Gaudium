@@ -28,7 +28,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     };
     let mut sock = UnixStream::connect(sock_path)
         .map_err(|e| format!("connect card-worker socket {sock_path}: {e}"))?;
-    #[cfg(all(any(feature = "rattle", feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     crate::panic_guard::this_is_a_worker_on(std::os::fd::AsFd::as_fd(&sock));
     let _ = sock.set_read_timeout(Some(Duration::from_secs(600)));
     let _ = sock.set_write_timeout(Some(Duration::from_secs(600)));

@@ -132,8 +132,9 @@ a worker that needs longer is then killed. If the log says that the worker still
 end, look at that process before you start the server again: until it has left, a new one cannot open the
 card.
 
-**A build with Rattle** (feature `rattle`, off by default) has two more exit codes. When a part written in
-Rattle panics, its thread stays parked and the server stops as above. Requests under way are cut.
+**After a fault signal** (SIGILL, SIGTRAP, SIGABRT: a processor instruction that is not there, `abort()`, a panic of
+Rattle code, or the signal from outside) the server has two more exit codes. The thread that caused it stays parked; the
+server stops as above, and requests under way are cut. This holds for every build for Linux on x86-64.
 
 | Code | Meaning | May it be started again by itself? |
 |---|---|---|
@@ -145,6 +146,23 @@ within 30 minutes. Without that option nothing counts them, and the code is 71. 
 `RestartPreventExitStatus=71`; other service managers need the same rule. In both cases the process ends only once no
 worker is left, however long that takes, and it never ends a worker. When it cannot ask a worker to close the card any
 more, it ends the connection, and the worker drains and closes the card by itself. Do not kill either of them.
+
+A worker that gets such a signal closes the card and ends with the same two codes; its server goes on. That card stays
+closed for the server until the server is started again, also behind code 70. From the signal on `GET /health` answers 503
+with the reason `worker_failed` (`card_closed` once a request has met it), and the model is shown as `failed`.
+
+**When a process keeps the card.** A process that cannot close its card does not end, not even at the limit of its stop:
+to end it with work under way can reset the card. This happens when the thread that drives the card is itself the parked
+one, or waits for it. The log then says every minute `NOT IN ORDER`, why, the number of the process and its card
+(`/dev/accel/accel<N>`), and a server's `/health` is 503. What to do:
+
+1. Let nothing else open that card: no second server, no test, no tool that runs work on it.
+2. Wait at least as long as `--stop-limit`. A process that only needs longer closes the card and ends by itself.
+3. If it is still there, see with the vendor's monitoring tool that the card does no work, ahead of the next step: a service
+   manager kills by itself what is left at its own stop limit (`TimeoutStopSec`, 360 s in the packaged unit).
+4. Stop the server (SIGTERM, `systemctl stop`), then end the process that the log names with SIGKILL if it is still there.
+   The card may reset itself now.
+5. Wait until the process is gone and the monitoring tool shows the card as well, without new ECC errors. Only then start the server.
 
 ## 3. Chat completions
 

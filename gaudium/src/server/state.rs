@@ -496,6 +496,27 @@ pub(super) struct EngineSlot {
     pub(super) teardown_failed: Option<String>,
 }
 
+impl EngineSlot {
+    /// Where the engine stands, for whoever asks the server how it is. A model whose worker has
+    /// failed is not ready, whether idle, tearing down mid-request, or waiting for `teardown_failed`
+    /// to be recorded.
+    pub(super) fn shown(&self) -> Lifecycle {
+        if self.teardown_failed.is_none() && self.worker_failed() {
+            return Lifecycle::Failed(WORKER_FAILED.into());
+        }
+        self.lifecycle.clone()
+    }
+
+    // TODO(rusty-bends-overhaul): `worker_failed` holds whenever any Direct worker of this server
+    // has failed, regardless of lifecycle state transitions during teardown.
+    pub(super) fn worker_failed(&self) -> bool {
+        crate::engine::direct_left::one_failed()
+    }
+}
+
+/// What a person has to know while a worker has failed and nothing has closed it yet.
+pub(super) const WORKER_FAILED: &str = "the worker of the model has failed and may still hold the card; let nothing else open the card and read the log";
+
 pub(super) struct EventHubState {
     pub(super) seq: u64,
     pub(super) ring: VecDeque<(u64, String)>,
