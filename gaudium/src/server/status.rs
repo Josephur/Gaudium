@@ -396,7 +396,7 @@ impl AppState {
              \"methods\":{{\"greedy\":{},\"sampled\":{},\"loaded\":{},\"greedy_only\":[{}],\"selectable\":{}}},\
              \"engine_info\":{info},\"model_desc\":{desc},\
              \"build\":{},\"supports_inject\":false,\"mock_card\":false,\
-             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null}},\
+             \"state\":{},\"ui\":{{\"root\":\"gaudium\",\"gaudium\":\"/\",\"llama\":null,\"page\":{}}},\
              \"api\":{{\"events\":\"/gaudium/events\",\"live\":\"/gaudium/live\",\"observatory\":\"/gaudium/observatory\",\"waterfall\":\"/gaudium/waterfall\",\"engine\":\"/gaudium/engine\",\
              \"count_tokens\":\"/gaudium/count_tokens\",\"version\":1}}}}",
             jq(&m.id),
@@ -412,7 +412,14 @@ impl AppState {
             jq_list(&selectable),
             jq(&format!("gaudium-rust {}", crate::version())),
             jq(state_str),
+            self.ui_page_json(),
         )
+    }
+
+    /// The identity of the chat page this server serves, `null` without one.
+    fn ui_page_json(&self) -> String {
+        let id = self.cfg.ui_dir.as_deref().and_then(|root| self.ui_page.id(root));
+        id.map_or("null".to_string(), |id| jq(&id))
     }
 
     pub(super) fn engine_status_json(&self, include_type: bool) -> String {

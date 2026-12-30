@@ -40,7 +40,7 @@ impl Wait {
     }
 
     /// Calls `ready` until it finds something or the wait is older than [`AWAKE`].
-    // TODO(rusty-bends-overhaul): one wait looks for at most `AWAKE`, however often it comes back,
+    // TODO(proof #1217): one wait looks for at most `AWAKE`, however often it comes back,
     // and a side that is not awake never looks.
     fn look<T>(&mut self, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
         if !self.awake {

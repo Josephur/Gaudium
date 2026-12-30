@@ -27,7 +27,7 @@ spec.loader.exec_module(native_record)
 
 VERSION = subprocess.run([ROOT / "packaging/crate-version.sh"], check=True, capture_output=True, text=True).stdout.strip()
 NAME = f"gaudium-{VERSION}-linux-x86_64"
-ORDINARY_ONLY = {"rustc", "bend", "lean"}
+ORDINARY_ONLY = {"rustc"}
 
 
 def build_record(binary, commit):

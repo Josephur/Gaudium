@@ -202,7 +202,7 @@ impl G4Assist {
         }
         // a drafter pass sees the `window + 1` most recent validated keys of the ring, which also
         // holds up to `max_rows - 1` rows beyond the cursor
-        if !crate::verified::g4l_ring_ok(d.ring, d.window, max_rows, true, G4_MAX_RING) {
+        if !crate::decisions::g4l_ring_ok(d.ring, d.window, max_rows, true, G4_MAX_RING) {
             return Err(format!(
                 "Gemma 4 drafter {}: a ring of {} slots is too small for the window {} beside {max_rows} verify rows",
                 self.dir.display(),
@@ -215,7 +215,7 @@ impl G4Assist {
 
     /// The drafter's layers as a decoder beside the target: none has keys of its own, and the
     /// head shapes, window, ring and rotary tables are the target's.
-    // TODO(rusty-bends-overhaul): every layer of these dims is shared, so no pass writes a cache.
+    // TODO(proof #1217): every layer of these dims is shared, so no pass writes a cache.
     pub(crate) fn decoder_dims(&self, target: &G4Dims) -> G4Dims {
         G4Dims {
             hid: self.hid,

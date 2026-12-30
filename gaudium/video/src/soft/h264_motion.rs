@@ -8,7 +8,7 @@
 
 use super::{Plane, Sample};
 
-// TODO(rusty-bends-overhaul): clip_coord(c, len) returns an index strictly less than len for every len > 0, ensuring no plane read accesses outside 0..width or 0..height.
+// TODO(proof #1217): clip_coord(c, len) returns an index strictly less than len for every len > 0, ensuring no plane read accesses outside 0..width or 0..height.
 #[inline]
 fn clip_coord(c: i64, len: usize) -> usize {
     if c <= 0 {

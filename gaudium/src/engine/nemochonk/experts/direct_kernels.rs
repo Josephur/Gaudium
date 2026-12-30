@@ -225,7 +225,7 @@ pub(crate) const MXFP4_FAST_NORMAL_FLAG: u32 = 1 << 30;
 /// if all `K` products are `-0.0`, `(+0.0) + (-0.0) = +0.0` in RNE. For `±Inf`/`NaN`, both `±0.0`
 /// yield `qNaN`. Downstream consumers (`nc_relu2`, `ik_w4_comb`/`direct_mcomb_pieces`, `ga_rmsnorm`)
 /// never distinguish `±0.0` either.
-// TODO(rusty-bends-overhaul): MXFP4_MME_ZERO_FLAG is only passed to mxfp4_deq* when bit 30
+// TODO(proof #1217): MXFP4_MME_ZERO_FLAG is only passed to mxfp4_deq* when bit 30
 // (all scales in [2, 252]) is also set and the unpacked BF16 buffer is consumed solely by MME BF16 GEMM.
 pub(crate) const MXFP4_MME_ZERO_FLAG: u32 = 1 << 31;
 

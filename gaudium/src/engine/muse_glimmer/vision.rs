@@ -93,7 +93,7 @@ pub fn vision_spec(spec: &ModelSpec) -> Option<VisionSpec> {
 /// HF `smart_resize` for Glimmer: integer grid of `patch*merge` cells closest to the
 /// source aspect with at most as many cells as `max_pixels` holds (the processor's own maximum,
 /// or less for a smaller tower). Returns pixel `(height, width)`.
-// TODO(rusty-bends-overhaul): height * width <= max(max_pixels, one cell) for every image.
+// TODO(proof #1217): height * width <= max(max_pixels, one cell) for every image.
 pub fn glimmer_target_size(
     width: usize,
     height: usize,
@@ -568,7 +568,7 @@ pub struct GlimmerVision {
 impl GlimmerVision {
     /// The host memory [`Self::load`] takes: the packed weights stay, and beside them it needs the copy
     /// of the matrix it packs.
-    // TODO(rusty-bends-overhaul): `keeps` is the sum over every matrix and norm the tower holds.
+    // TODO(proof #1217): `keeps` is the sum over every matrix and norm the tower holds.
     fn stage() -> Stage {
         let n = |v: usize| v as u64;
         let (h, inter, tower) = (n(V_HIDDEN), n(V_INTER), n(V_LAYERS));
@@ -622,7 +622,7 @@ impl GlimmerVision {
 
     /// Encode one tower input (a still image or one video temporal patch) into
     /// BF16 decoder embedding rows `[n_tokens][6656]`.
-    // TODO(rusty-bends-overhaul): prove encoded row count equals grid_tokens(grid_h, grid_w, 2).
+    // TODO(proof #1217): prove encoded row count equals grid_tokens(grid_h, grid_w, 2).
     pub fn encode(
         &self,
         img: &PreparedImage,

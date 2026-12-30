@@ -25,7 +25,7 @@ pub(in crate::engine) struct StagePairs {
 
 impl StagePairs {
     /// Command pages of the programs [`LaneStage::prepare`] makes of these pairs.
-    // TODO(rusty-bends-overhaul): never below the pages the copies take, one a transfer.
+    // TODO(proof #1217): never below the pages the copies take, one a transfer.
     pub(in crate::engine) fn pages(&self) -> Result<usize> {
         let sum = |lists: &[Vec<(Span, Span)>]| lists.iter().map(|list| copy_pages(list, self.within)).sum::<Result<usize>>();
         Ok(sum(&self.save)? + sum(&self.load)? + 2 * (sum(&self.chunks)? + copy_pages(&self.spared, self.within)?))
@@ -96,7 +96,7 @@ impl StageCopies {
 }
 
 /// `(src, dst)` pieces of at most [`STAGE_COPY`] bytes, `save`: staging to lane, else back.
-// TODO(rusty-bends-overhaul): the pieces of a pair tile it exactly, in order, src and dst alike.
+// TODO(proof #1217): the pieces of a pair tile it exactly, in order, src and dst alike.
 pub(in crate::engine) fn stage_pieces(pairs: &[(Span, Span)], save: bool) -> Result<Vec<(Span, Span)>> {
     let mut out = Vec::new();
     for &(staging, lane) in pairs {
@@ -262,7 +262,7 @@ impl LaneStage {
 
     /// Copies the first `rows` rows of place `from` to place `to`, which no step writes to, and the state
     /// (in form 0) between the slots `state`: through the staging, and the lane whose rows it held gets them back.
-    // TODO(rusty-bends-overhaul): the rows lie inside the caches of both places, and the staging holds
+    // TODO(proof #1217): the rows lie inside the caches of both places, and the staging holds
     // no lane's rows afterwards.
     pub(in crate::engine) fn park(&mut self, session: &mut DagSession, from: usize, to: usize, rows: usize, state: Option<[usize; 2]>) -> Result<()> {
         let most = |copies: &[StageCopies], p: usize| copies.get(p).map_or(0, |c| c.chunks.len() * self.chunk_rows);
@@ -313,7 +313,7 @@ impl LaneStage {
     }
 
     /// The lane whose rows the staging holds gets them back, and it holds none.
-    // TODO(rusty-bends-overhaul): afterwards nothing reads the staging's rows before a stage loads them.
+    // TODO(proof #1217): afterwards nothing reads the staging's rows before a stage loads them.
     pub(in crate::engine) fn leave(&mut self, session: &mut DagSession) -> Result<()> {
         let held = self.held.0.take();
         run_all(session, held.into_iter().flat_map(|(lane, rows)| self.save[lane].programs(rows, self.chunk_rows, Some(self.form))).collect())
@@ -355,7 +355,7 @@ pub(super) struct StageMoves {
 
 impl Staging {
     /// The staging caches are to hold lane `lane`'s rows `0..rows` for its next tile.
-    // TODO(rusty-bends-overhaul): after `stage(lane, rows)` the staging caches hold exactly lane
+    // TODO(proof #1217): after `stage(lane, rows)` the staging caches hold exactly lane
     // `lane`'s rows 0..rows, and every lane whose held rows they lost has them in its own caches.
     pub(super) fn stage(&mut self, lane: usize, rows: usize) -> std::result::Result<StageMoves, String> {
         match self.0 {

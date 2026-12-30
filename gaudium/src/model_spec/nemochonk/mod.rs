@@ -108,7 +108,7 @@ impl From<&str> for SpecError {
 // Overflow-checked arithmetic helpers
 // ---------------------------------------------------------------------------
 
-// TODO(rusty-bends-overhaul): prove checked_mul/checked_add/shape_bytes never wrap on any
+// TODO(proof #1217): prove checked_mul/checked_add/shape_bytes never wrap on any
 // accepted NemoChonkSpec dimension, lane count, or context length up to max_position_embeddings.
 #[inline]
 fn cmul(a: u64, b: u64, what: &str) -> Result<u64, SpecError> {

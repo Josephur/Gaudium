@@ -115,7 +115,7 @@ fn ok(pass: bool) -> Result<(), PacketError> {
     if pass { Ok(()) } else { Err(PacketError::Job) }
 }
 
-// TODO(rusty-bends-overhaul): prove df_topk1's VLM buffer CODE[256] is never exceeded
+// TODO(proof #1217): prove df_topk1's VLM buffer CODE[256] is never exceeded
 // (2 * ceil(VB / CH) <= 256) and every point (c, t) writes inside pv/pi {64, CH, T}.
 fn topk1_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [logits, pv, pi] = t else { return Err(PacketError::Job) };
@@ -141,7 +141,7 @@ fn topk1_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(
         && disjoint(pv, pi))
 }
 
-// TODO(rusty-bends-overhaul): prove df_topk2 reads CH <= 64 chunk lists per row and
+// TODO(proof #1217): prove df_topk2 reads CH <= 64 chunk lists per row and
 // writes exact top-16 ids/vals {16, T} with disjoint inputs and outputs.
 fn topk2_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [pv, pi, ids, vals] = t else { return Err(PacketError::Job) };
@@ -170,7 +170,7 @@ fn topk2_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(
         && disjoint(ids, vals))
 }
 
-// TODO(rusty-bends-overhaul): prove df_score indexes pred/succ only with in-vocab token IDs
+// TODO(proof #1217): prove df_score indexes pred/succ only with in-vocab token IDs
 // (ensured by masking padded logits below all real logits) and writes scores {16, 16, T-1}.
 fn score_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [cand, unary, hproj, pred, succ, ids_blk, scores] = t else {

@@ -531,7 +531,7 @@ pub fn opening_in_rust(data: &[u8]) -> u8 {
 
 /// The next marker of the segments at or behind `pos`, by the language that `GAUDIUM_RATTLE` names. (The restart
 /// markers inside the entropy-coded data are searched by `find_marker` in Rust alone.)
-// TODO(rusty-bends-overhaul): the position behind a found marker is at most the length of the file, and the search
+// TODO(proof #1217): the position behind a found marker is at most the length of the file, and the search
 // ends on every input (`gr_jpeg_marker` in gaudium/rattle/rt/src/media/jpeg.rt proves both of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn marker_at(data: &[u8], pos: usize) -> Option<(u8, usize)> {
@@ -551,7 +551,7 @@ pub fn marker_in_rattle(data: &[u8], pos: usize) -> Option<(u8, usize)> {
 /// The body of the marker segment whose 2-byte length is at `pos`, by the language that `GAUDIUM_RATTLE` names.
 /// `loose`: a length below 2 reads as an empty segment, as the reference decoder treats the segments it only
 /// skips or inspects.
-// TODO(rusty-bends-overhaul): an accepted body is `pos + 2..end` with `end` at most the length of the file
+// TODO(proof #1217): an accepted body is `pos + 2..end` with `end` at most the length of the file
 // (`gr_jpeg_segment` in gaudium/rattle/rt/src/media/jpeg.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn segment_at(data: &[u8], pos: usize, loose: bool) -> Result<std::ops::Range<usize>, &'static str> {
@@ -584,7 +584,7 @@ pub fn segment_in_rattle(data: &[u8], pos: usize, loose: bool) -> Result<std::op
 }
 
 /// What the body of a frame header says, by the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): an accepted frame is 1 to 65,500 pixels on each side with 1, 3 or 4 components whose
+// TODO(proof #1217): an accepted frame is 1 to 65,500 pixels on each side with 1, 3 or 4 components whose
 // sampling factors are 1 to 4 and divide the largest, so no size derived from them overflows (`gr_jpeg_frame` in
 // gaudium/rattle/rt/src/media/jpeg.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]

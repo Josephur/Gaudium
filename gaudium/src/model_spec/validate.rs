@@ -10,7 +10,7 @@ use crate::core::shapes::{validate_gdn, validate_gqa, validate_hidden, validate_
 use super::types::{ModelFamily, ModelSpec, SpecError};
 
 impl ModelSpec {
-    /// Validates all kernel-baked dimensions against the verified Bend 2 guards (`core::shapes`,
+    /// Validates all kernel-baked dimensions against the guards of the decision crate (`core::shapes`,
     /// `core::gemma4` & `core::qwen4`).
     pub fn validate(&self) -> Result<(), SpecError> {
         match self.family {
@@ -144,7 +144,7 @@ impl ModelSpec {
                     .map_err(|e| SpecError::InvalidDims(format!("{e:?}")))?;
             }
             ModelFamily::Inkling2 => {
-                // the family has a shape guard of its own (`verified/inkling2.bend`)
+                // the family has a shape guard of its own (`gaudium/decisions/src/inkling2.rs`)
                 let ik = self.inkling2.as_ref().ok_or_else(|| {
                     SpecError::InvalidDims("Inkling 2 spec without its geometry".into())
                 })?;
@@ -152,12 +152,12 @@ impl ModelSpec {
                     .map_err(SpecError::InvalidDims)?;
             }
             ModelFamily::MuseGlimmer => {
-                // TODO(rusty-bends-overhaul): prove Muse Glimmer shape, SWA/NoPE layer schedule,
-                // and projector/vision geometry invariants when re-enabling Bend.
+                // TODO(proof #1217): prove Muse Glimmer shape, SWA/NoPE layer schedule,
+                // and projector/vision geometry invariants.
                 let mg = self.muse_glimmer.as_ref().ok_or_else(|| {
                     SpecError::InvalidDims("Muse Glimmer spec without its geometry".into())
                 })?;
-                // TODO(rusty-bends-overhaul): extend verified hidden_dims_valid beyond the legacy
+                // TODO(proof #1217): extend verified hidden_dims_valid beyond the legacy
                 // 6144 hidden cap and 128-aligned vocab cap (Muse Glimmer 1.5 uses hidden=6656,
                 // vocab=202048 which is 64-aligned).
                 if self.hidden == 0 || !self.hidden.is_multiple_of(256) {

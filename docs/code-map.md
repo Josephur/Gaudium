@@ -113,6 +113,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `turn_prefill.rs`: Turn prefill (`--turn-prefill`): after a reply, the server reads the opening of the conversation's next turn ahead while the card is idle
 - `turn_queue.rs`: Fair card-turn queue, switch-hold scheduling, wait tickets, and parallel lane driver
 - `typed_markers.rs`: Control markers inside message data stay text
+- `ui_page.rs`: The identity of the chat page: a digest of the files it consists of
 - `wait_stages.rs`: Where a request's time went before the engine took it, and where it went after that beside reading and writing: one log line each when that was long
 - `weight_control.rs`: Turns the edited weights of a model on and off (`POST /gaudium/patch`)
 
@@ -1414,10 +1415,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ## Other single parts of the engine crate
 
-### `gaudium/`
-
-- `build.rs`: Tells Cargo which target the engine is built for
-
 ### `gaudium/src/`
 
 - `checkpoint_id.rs`: The identity of a checkpoint folder, for files that hold what its weights computed or became: saved prompts and packed weights
@@ -1443,7 +1440,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/core/`
 
 - `inkling2.rs`: Inkling 2 geometry: the schedule of layer applications, block-state counts, ring sizes and the shape guard
-- `mod.rs`: Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`)
+- `mod.rs`: Wrappers around the decision crate (`gaudium/decisions/src/`)
 
 ### `gaudium/src/nic/`
 
@@ -1858,6 +1855,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `migrate.js`: Stored-conversation schema and its migrations (IndexedDB "gaudium-ui" and the export files)
 - `model.js`: What the model is, and the optional sections of one request (docs/server.md 7.8)
 - `net.js`: Every request of the page to its own server goes through `request`: one place says what a failure means, in plain words (no DOM; tested in ui/test/net.test.mjs)
+- `oldpage.js`: A page left open over an update of the server keeps running its old code
 - `pcm-capture.worklet.js`: The microphone's samples, as they arrive (an AudioWorklet: runs on the audio thread)
 - `profile.js`: What the readout says about the card's memory traffic and the time of a step, from the `profile` block of a live record (docs/profiling.md)
 - `settings.js`: UI settings, kept in localStorage (per browser)
@@ -1898,6 +1896,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `icons.js`: Inline icons (24-unit stroke paths), so the bundle needs no icon font
 - `insight.js`: The panels of the NIC-core features, beside the chat (docs/context-radar.md)
 - `message.js`: One message: the user's bubble, or the assistant's turn (reasoning, answer, tool calls, the readout, actions, branches)
+- `oldpage.js`: The notice of a page that is older than the one the server has now (lib/oldpage.js)
 - `readout.js`: The engine readout: what only Gaudium can show, live while a reply streams and kept with the message afterwards
 - `setup.js`: The model screen: pick a model, its formats and features, and load it
 - `sidebar.js`: The conversations rail: new chat, search, the list (grouped by age), rename / delete, import / export, links
@@ -2067,7 +2066,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `host_vit_kernels.rs`: CPU-only contract for the host-vision 6x16 BF16 and F32 microkernels in both frontends
 - `kernel_read_back.rs`: Names every pinned kernel that both loads and stores one of its operands
 - `lane_step_feed.rs`: Every lane engine reports each request's decode launches (`LaneOut::Step`, #315)
-- `law_comments.rs`: Every new law names the wrong body it rules out (`AGENTS.md` section 3a)
 - `mem_report.rs`: Every model family reports its device-memory plan through `engine/mem_report.rs` (`AGENTS.md` section 8)
 - `model_reuse.rs`: Catch large copied engine blocks, including copies in newly added families
 - `nemochonk_spec_ownership.rs`: Narrow ownership and re-export equivalence regression checks for `model_spec::nemochonk`
@@ -2410,17 +2408,94 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `linux.rs`: The Linux x86-64 process boundary
 - `spawn_x86_64.S`: Direct Linux x86-64 clone3 / clone + vfork + pidfd spawn boundary
 
-## Decision functions copied from the paused Bend proofs (`gaudium/snapshot/`)
+## Decision functions of numbers that every crate shares, one file per topic: memory, lanes, slots, cache rows, requests (`gaudium/decisions/`)
 
-### `gaudium/snapshot/`
+### `gaudium/decisions/src/`
 
-- `build.rs`: Puts the decision functions where the crate includes them from
-
-### `gaudium/snapshot/src/`
-
-- `lib.rs`: The verified decisions of the engine, the one place where every crate takes them from: plain functions of numbers, from the committed snapshot …
-- `openrattle.rs`: Native entry for the same frozen source Cargo stages via its build script
-- `snapshot_hooks.rs`: The decisions of `crate::decisions` that a load makes while it plans its memory, and that exist in Rattle too (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` …
+- `a2ui.rs`: Whether a reply may use the agent-to-user-interface format, and where its instructions go in the conversation
+- `attn_groups.rs`: How the K/V chunks of one attention step are cut into groups
+- `audio_frames.rs`: How many samples, feature frames and soft tokens an audio clip has
+- `card_share.rs`: The server as a member of the card queue: when it waits for, opens, keeps and returns the card
+- `choices.rs`: Chat completions with several choices: how many are allowed, their seeds, and when the request ends
+- `circuit_breaker.rs`: When a reply is ended because its logits are no numbers or because it repeats itself
+- `draft_lookup.rs`: The rows of a block drafter's step: prompt lookup rows, valid rows, the accept cap and the verify area
+- `draft_taps.rs`: The rows of a drafter's tap buffers that hold no row of the prompt
+- `effort.rs`: How a request's reasoning effort meets the levels that a chat template accepts
+- `file_store.rs`: The bytes and ids of the server's file store: quota, uploads, holds and deletes
+- `flight_recorder.rs`: The flight recorder: which offsets it may read and write, and the size of its ring
+- `flight_waterfall.rs`: The launch waterfall of the flight recorder: which launch is active, and which engine an entry is counted for
+- `fp8_fuse.rs`: When the fused FP8 decode kernels may replace the separate operations
+- `gemma4_audio.rs`: Shapes and row positions of the Gemma 4 audio encoder
+- `gemma4_bounds.rs`: Gemma 4 dimension checks, the channel order of its tensors, and the pinning of host memory
+- `gemma4_lanes.rs`: Gemma 4 with several lanes: what is allowed, the K/V source of a layer, and the size of the sliding ring
+- `gemma4_vision.rs`: Gemma 4 image input: resized sizes, soft tokens against the budget, and rows of the tower
+- `gguf_bounds.rs`: Every length, count, size and offset that the GGUF reader takes from a file
+- `ghost.rs`: Whether a request gets ghost drafts, and which of the shown drafts a step kept
+- `grammar.rs`: Constrained replies: which tokens may be picked or emitted, and the budgets of the grammar compiler
+- `graph_reuse.rs`: Which buffers a graph's own tensors may share
+- `hbm_budget.rs`: Whether a load fits in the card's memory, and the ledger of what each category uses
+- `heap_meter.rs`: Which counter a freed or resized heap block is charged to
+- `host_cache.rs`: The prompt cache in host memory: what is saved, read, evicted and restored, and how copies are packed
+- `host_preflight.rs`: Whether the host is ready before the card is opened
+- `host_vision.rs`: The vision tower on the host processor: placement, working memory and admission
+- `inkling2.rs`: Inkling 2: the schedule of its looped layers, residual states, rings, dimension checks and row sizes
+- `inkling2_fp8.rs`: Inkling 2 with FP8 weights, FP8 K/V cache and FP8 drafter: rows, lanes and the choice of layers
+- `inkling2_hbm.rs`: Inkling 2: the bytes of a tensor and of a whole plan, without overflow
+- `inkling2_lanes.rs`: Inkling 2 with several lanes: memory per lane, admission, and when the card may be handed on
+- `inkling2_mmproj.rs`: Which projector file beside an Inkling 2 GGUF model is used
+- `inkling2_mtp.rs`: The Inkling 2 block drafter: which context rows a block reads and where they lie in the ring
+- `inkling2_mtpfile.rs`: Which drafter file beside an Inkling 2 GGUF model is used, and whether its tables hold every row
+- `inkling2_routed.rs`: Inkling 2 with routed experts: when to use it, and where codes and scales of packed experts lie
+- `inkling2_vision.rs`: Inkling 2 image input: the tile grid, the tower's sizes and the rows for the prefill
+- `insight_taps.rs`: Which part of the card's memory a radar or probe tap may read, and how the lanes share a cache
+- `kv_cache.rs`: The K/V cache in BF16 or FP8: bytes per row, scale rows, and which caches take the chosen format
+- `kv_pool.rs`: The pool of host blocks for K/V rows, and when a prefix may be reused
+- `lane_turns.rs`: Whose turn it is between the prefill of one lane and the decode steps of the others
+- `lanes.rs`: Several requests in one engine: the life of a lane, routing, admission, step batches and what fits in memory
+- `lib.rs`: The decision functions of the engine, the one place where every crate takes them from: plain functions of numbers, one file per topic
+- `lifecycle.rs`: The states of the device, a compiled recipe, a request and a cache slot, and which step each allows
+- `lm_head.rs`: Which format the readout matrix gets, or why a load is refused
+- `logprobs.rs`: Log probabilities of tokens: how many alternatives are allowed and where their rows lie
+- `loop_guard.rs`: When the server cuts a reply that repeats itself
+- `mcp_proxy.rs`: The MCP proxy: which addresses, redirects, headers and sizes pass
+- `message_blocks.rs`: Reading a reply that is written as typed message blocks
+- `mme_indirect.rs`: Our firmware on the MME cores: when it may start, the state of a core, and the memory window it may touch
+- `mme_wave.rs`: Routed experts in waves on the MME engines: slots, table size and which shapes are eligible
+- `model_list.rs`: Which models one page of the model list holds
+- `model_text.rs`: Where a model's tokenizer, chat template and token names come from, and the bounds of its vocabulary
+- `moe_autoround.rs`: Experts with 2, 3 or 4 bits: which shapes are valid, their bytes, and how many keep full precision
+- `moe_pack.rs`: The packed tier of routed experts: which layers are packed and how a pass expands them
+- `moe_slots.rs`: The slot cache of routed experts: which layers give up slots and where a pass finds an expert
+- `net_edma.rs`: Copies on the network DMA engines: when they may open, submit and free, and which ranges are allowed
+- `nic_core.rs`: Work on the network cores: when their firmware starts and which addresses, lengths and rows a core gets
+- `pdf_bounds.rs`: Every offset, length, count, depth and byte budget that the PDF reader takes from a document
+- `prefix_park.rs`: Prompts parked in device memory: where a slot lies, which position is kept, and the life of a slot
+- `prefix_reuse.rs`: Reusing the rows of an earlier prompt: how far two prompts agree, which slot is taken and which is dropped
+- `prompt_tokens.rs`: Whether a token id from a client is inside the vocabulary
+- `qwen35_gguf.rs`: Where the drafter head of a Qwen3.5 or 3.8 GGUF model comes from
+- `qwen4.rs`: Qwen4: dimension checks, expert groups, the lookup table, sparse attention and drafter geometry
+- `qwen4_lanes.rs`: Qwen4 with several lanes: admission, offsets of the lookup table and the rows in use
+- `radar.rs`: Context radar: how the context is cut into chunks, where their key rows lie, and which summaries are kept
+- `recipe_launch.rs`: Whether the addresses bound to a launch are valid
+- `recipe_prepare.rs`: When a recipe may be prepared while the card is idle
+- `response_store.rs`: The store of past responses: what is kept, added and dropped
+- `route_auth.rs`: Whether a request without a key may reach a route
+- `sampler_penalty.rs`: Penalties and token bias: which token ids count and whether a request leaves anything to choose
+- `server_names.rs`: Whether the host names in a request are names of this server
+- `server_tools.rs`: Tools that the server runs itself: admission, routing, the call budget and what happens to a result
+- `step_eager.rs`: Which decode steps are prepared at load
+- `tensor_bounds.rs`: Alignment, tensor shapes, the lane order of packed rows and the bounds of a draft tree
+- `think_budget.rs`: How a thinking budget caps the reasoning part of a reply
+- `tls_cert.rs`: Which certificate files one run writes and how long they are valid
+- `tls_listener.rs`: HTTPS: whether it starts, which protocol a connection speaks and what plain HTTP gets
+- `token_budget.rs`: How many tokens a prompt and a reply may have
+- `tool_calls.rs`: Tool calls: the choice policy, the life of a streamed call and why a reply ended
+- `turn_prefill.rs`: Whether the start of the next turn is prefilled while the card is idle
+- `vdec.rs`: The video decoder: which codec runs where, its memory plan and its slots
+- `vision_budget.rs`: Images and video in a request: allowed sources, sizes, pixel budgets and frames
+- `vision_suite.rs`: Whether one model and drafting method passed the vision suite
+- `wait_poll.rs`: How long a wait polls before it sleeps
+- `with_rattle.rs`: The decisions that a load makes while it plans its memory, and that exist in Rattle too (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` and `snapshot_slots.rt`)
 
 ## JSON, base64, safetensors headers (`gaudium/files/`)
 
@@ -2497,29 +2572,29 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/base/src/core/`
 
-- `a2ui.rs`: Rust Shell wrappers for the A2UI negotiation decisions of `verified/a2ui.bend`
+- `a2ui.rs`: Wrappers for the A2UI negotiation decisions of `gaudium/decisions/src/a2ui.rs`
 - `batch.rs`: The lifecycle of a request batch (`/v1/messages/batches`, `/v1/batches`): the batch's phase and each request's state, with the counts kept in step
-- `budget.rs`: Rust Shell wrappers for token/context budget arithmetic & sampler compatibility lattice
+- `budget.rs`: Wrappers for token/context budget arithmetic & sampler compatibility lattice
 - `card_share.rs`: The server as a member of the card queue (`docs/card-sharing.md`): its membership state and its idle rules
-- `cert.rs`: Rust Shell wrappers for the certificate-setup decisions of `verified/tls_cert.bend` (`gaudium --make-cert`)
+- `cert.rs`: Wrappers for the certificate-setup decisions of `gaudium/decisions/src/tls_cert.rs` (`gaudium --make-cert`)
 - `chunks.rs`: The K/V chunk counts a context has recipes for
-- `effort.rs`: Rust Shell wrapper for the reasoning-effort decisions of `verified/effort.bend`
-- `gemma4.rs`: Rust Shell wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal dimension guards, RoPE tables, and atomic chunked host-memory pinning
-- `hbm.rs`: Rust Shell wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting
-- `kv_cache.rs`: K/V cache element type and the FP8 scale table of the trunk's attention: the Rust shell of `verified/kv_cache.bend`
-- `kv_pool.rs`: Rust Shell wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules
+- `effort.rs`: Wrapper for the reasoning-effort decisions of `gaudium/decisions/src/effort.rs`
+- `gemma4.rs`: Wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal dimension guards, RoPE tables, and atomic chunked host-memory pinning
+- `hbm.rs`: Wrappers for HBM pre-allocation planning & 5-category byte-exact ledger accounting
+- `kv_cache.rs`: K/V cache element type and the FP8 scale table of the trunk's attention: the wrapper of `gaudium/decisions/src/kv_cache.rs`
+- `kv_pool.rs`: Wrappers for KV-cache / host-RAM block pool accounting & prefix reuse rules
 - `lanes.rs`: Lanes of one loaded engine (`--parallel N`): several requests at once, each in a lane of its own (its own K/V rows, recurrent state and prefix table), decoded …
-- `lifecycle.rs`: Rust Shell wrappers for HPU device, Synapse recipe, MoE expert slot, request, multi-lane gate, and single-resident model router lifecycles
-- `listener.rs`: Rust Shell wrappers for the HTTPS listener decisions of `verified/tls_listener.bend`
-- `mod.rs`: Safe Rust Shell wrappers around the build-time verified Bend 2 core (`verified/*.bend`)
-- `proxy.rs`: Rust Shell wrappers for the MCP proxy decisions of `verified/mcp_proxy.bend`
-- `qwen4.rs`: Safe Rust Shell wrappers around the verified Qwen4-MoE, general MoE shared-expert, host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds …
-- `server_names.rs`: Rust Shell wrappers for the Host check of `verified/server_names.bend`
-- `shapes.rs`: Rust Shell wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, draft-tree bounds, and lane state-block …
-- `think_budget.rs`: Rust Shell wrapper for the thinking budget of `verified/think_budget.bend`
-- `tool_calls.rs`: Rust Shell wrappers for the tool-calling decisions of `verified/tool_calls.bend`
-- `vdec.rs`: Rust Shell wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing, and DPB/frame slot pool accounting
-- `vision.rs`: Rust shell wrappers for vision input admission, budgets and frame arithmetic
+- `lifecycle.rs`: Wrappers for HPU device, Synapse recipe, MoE expert slot, request, multi-lane gate, and single-resident model router lifecycles
+- `listener.rs`: Wrappers for the HTTPS listener decisions of `gaudium/decisions/src/tls_listener.rs`
+- `mod.rs`: Wrappers around the decision crate (`gaudium/decisions/src/`)
+- `proxy.rs`: Wrappers for the MCP proxy decisions of `gaudium/decisions/src/mcp_proxy.rs`
+- `qwen4.rs`: Wrappers around the verified Qwen4-MoE, general MoE shared-expert, host-backed N-gram PLE, Qwen Sparse Attention (QSA), and DFlash2 bounds …
+- `server_names.rs`: Wrappers for the Host check of `gaudium/decisions/src/server_names.rs`
+- `shapes.rs`: Wrappers for tensor alignment, channel permutation, kernel-baked dimension validation, ViT patch grids, draft-tree bounds, and lane state-block relocation
+- `think_budget.rs`: Wrapper for the thinking budget of `gaudium/decisions/src/think_budget.rs`
+- `tool_calls.rs`: Wrappers for the tool-calling decisions of `gaudium/decisions/src/tool_calls.rs`
+- `vdec.rs`: Wrappers for Gaudi 2 VDEC split buffer planning, codec/hardware routing, and DPB/frame slot pool accounting
+- `vision.rs`: Wrappers for vision input admission, budgets and frame arithmetic
 
 ### `gaudium/base/src/graph/`
 

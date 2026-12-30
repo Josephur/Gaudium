@@ -6,13 +6,13 @@
 //! and passes the answer back as it arrives (Streamable HTTP: JSON or an event stream).
 //!
 //! A route that fetches a URL named by the request is a forwarder inside the operator's
-//! network, so every decision about a request is taken by the verified core
-//! (`verified/mcp_proxy.bend`, through `core::proxy`): whether the proxy is offered, whether a
+//! network, so every decision about a request is taken by the decision crate
+//! (`gaudium/decisions/src/mcp_proxy.rs`, through `core::proxy`): whether the proxy is offered, whether a
 //! request runs, whether a target and each address it resolves to may be connected to,
 //! redirects, headers, and the size and time caps. This module is the shell around those
 //! decisions: text parsing, name lookup, sockets, TLS and the HTTP exchange with the target.
 //!
-//! A request must also name this server (`verified/server_names.bend`, through
+//! A request must also name this server (`gaudium/decisions/src/server_names.rs`, through
 //! `core::server_names`): its `Host`, and every host a front end names for it, is an address or
 //! one of the server's own names (`localhost`, `--server-name`, the names of the HTTPS
 //! certificate). A page of another site that points its own name at this server's address (DNS
@@ -143,7 +143,7 @@ pub(super) struct McpProxy {
     tls: Result<TlsClient, String>,
     resolver: Resolver,
     /// The server's own names a request's hosts are compared with (`localhost` first), as shown
-    /// and as the verified core compares them.
+    /// and as the decision crate compares them.
     server_names: Vec<String>,
     own_names: OwnNames,
     proxied: AtomicU64,

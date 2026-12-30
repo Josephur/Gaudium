@@ -131,7 +131,7 @@ pub(crate) fn plan_unified_stage_writing(
     Ok(plan)
 }
 
-// TODO(rusty-bends-overhaul): all pieces of an optional attention wave keep its reach, and EDMA order is unchanged.
+// TODO(proof #1217): all pieces of an optional attention wave keep its reach, and EDMA order is unchanged.
 pub(in crate::engine::nemochonk::cards) fn prefill(
     p: &Packed,
     launcher: &dyn PinnedLauncher,
@@ -308,7 +308,7 @@ impl Packed {
         }
     }
 
-    // TODO(rusty-bends-overhaul): one ordered list owns both expert and unpack banks and releases every partial program on failure.
+    // TODO(proof #1217): one ordered list owns both expert and unpack banks and releases every partial program on failure.
     pub(in crate::engine::nemochonk::cards) fn prepare_wide(
         &self,
         session: &mut DagSession,

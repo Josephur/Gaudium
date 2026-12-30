@@ -1,6 +1,6 @@
 // Draws the observatory on a flat canvas where WebGL is missing.
 import { at, banks, buses } from './geometry.js';
-import { cellBytes, expertCount, topCells } from './trace.js';
+import { cellBytes, expertCount, sheetLevels, topCells } from './trace.js';
 
 // Browsers with WebGL disabled still get the same projected layers,
 // selection and camera. Repaint only on data, interaction or resize.
@@ -16,6 +16,7 @@ export function fallback(canvas) {
     ctx.clearRect(0,0,cam.w,cam.h);
     ctx.lineJoin = 'round';
     const state = scene.chipDisplay ?? scene.chipGoal;
+    const sheets = scene.chip ? null : sheetLevels(f);
     if (scene.chip && state) {
       for (const bus of buses) {
         const b = state.banks[bus.bank];
@@ -43,10 +44,12 @@ export function fallback(canvas) {
         level = b.level * (p.id === 2 && state.coreLevels ? state.coreLevels[p.unitIndex ?? 0] : 1);
         if (b.warn) color = [255, 130, 56];
       }
+      const sheet = sheets?.[p.id];
+      if (sheet === null) color = [255, 130, 56];
       const rgb = color.join(' ');
       const fillAlpha = scene.chip
         ? (p.id < 0 ? .18 : (.08 + .42 * level + (p.selected ? .14 : 0)))
-        : (p.selected ? .38 : .06);
+        : (p.selected ? .38 : sheets ? .04 + .17 * (sheet ?? 1)**2 : .06);
       ctx.fillStyle = 'rgb('+rgb+' / '+fillAlpha.toFixed(2)+')';
       ctx.strokeStyle = ctx.shadowColor = 'rgb('+rgb+')';
       ctx.globalAlpha = scene.chip && p.id >= 0 ? (.32 + .68 * level) : 1;

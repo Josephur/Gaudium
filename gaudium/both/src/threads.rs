@@ -107,7 +107,7 @@ impl<T> Wait<T> for ScopedJoinHandle<'_, T> {
 
 /// Encodes a thread name for Linux `PR_SET_NAME`: at most 15 bytes before a guaranteed NUL,
 /// stopping early at any interior NUL byte.
-// TODO(rusty-bends-overhaul): the returned 16-byte buffer always has a NUL terminator at index <= 15.
+// TODO(proof #1217): the returned 16-byte buffer always has a NUL terminator at index <= 15.
 #[cfg(any(
     test,
     all(
@@ -131,7 +131,7 @@ fn comm_bytes(name: &str) -> [u8; 16] {
 /// Sets Linux's kernel thread name (`/proc/self/task/<tid>/comm`) from
 /// `std::thread::current().name()`. OpenRattle's `std::thread::Builder::name` stores
 /// the name on the userspace `Thread` without calling `prctl(PR_SET_NAME)`.
-// TODO(rusty-bends-overhaul): the buffer passed to PR_SET_NAME is always 16 bytes, contains no
+// TODO(proof #1217): the buffer passed to PR_SET_NAME is always 16 bytes, contains no
 // interior NUL before its terminator, and ends with NUL.
 #[cfg(all(
     feature = "openrattle-native",
@@ -372,7 +372,7 @@ mod tracked {
 
     /// The worker is the only writer. The waiter reads only after observed completion (or atomic
     /// handoff on an unjoined handle drop in an unwinding build).
-    // TODO(rusty-bends-overhaul): `ANSWER_RUNNING -> ANSWER_DROPPED/ANSWER_DONE` ensures at most
+    // TODO(proof #1217): `ANSWER_RUNNING -> ANSWER_DROPPED/ANSWER_DONE` ensures at most
     // one side accesses `slot` after publication, and unjoined scoped values drop before `scope`
     // returns.
     struct Answer<T> {
@@ -553,7 +553,7 @@ mod tracked {
     /// Sends to a worker's bounded queue, and sleeps while that is full. The worker wakes it when it
     /// takes a message, drops the queue, ends or parks. A stop alone gives no message up: a worker
     /// that still runs makes room or ends, and its owner needs the last message to have it end.
-    // TODO(rusty-bends-overhaul): no wake is lost. The tracker's count is read first, then the
+    // TODO(proof #1217): no wake is lost. The tracker's count is read first, then the
     // sender asks for room, then it looks at the queue and at the worker. Whatever changes either
     // does so before it adds to the count: the sender saw the change, or its sleep ends at once.
     pub fn send_to<T, R>(
@@ -656,7 +656,7 @@ mod tracked {
             unjoined: &unjoined,
             env: PhantomData,
         });
-        // TODO(rusty-bends-overhaul): no scoped borrow leaves this call while a helper can
+        // TODO(proof #1217): no scoped borrow leaves this call while a helper can
         // still access it, whether the caller waited explicitly or dropped a handle.
         let parked = wait
             .0

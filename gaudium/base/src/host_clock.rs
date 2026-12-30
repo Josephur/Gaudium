@@ -48,7 +48,7 @@ mod clamp {
 
     const SIZE: u32 = std::mem::size_of::<SchedAttr>() as u32;
 
-    // TODO(rusty-bends-overhaul): the call changes the lower clamp of the calling thread and nothing
+    // TODO(proof #1217): the call changes the lower clamp of the calling thread and nothing
     // else: not its policy, not its priority, not another process.
     #[allow(unsafe_code)]
     pub(super) fn ask() -> bool {

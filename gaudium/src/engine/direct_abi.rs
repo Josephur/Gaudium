@@ -73,7 +73,7 @@ pub(crate) fn fixed(dims: &[u32]) -> bool {
 }
 
 /// `dims` with its extent dimension (see [`extent`]) set from a view of `bytes` bytes of `el`.
-// TODO(rusty-bends-overhaul): a resolved operand is dense, holds exactly the view's bytes, and its
+// TODO(proof #1217): a resolved operand is dense, holds exactly the view's bytes, and its
 // extent is positive and no larger than the signature allows.
 pub(crate) fn resolve(dims: &[u32], el: Element, bytes: u64) -> Option<Vec<u32>> {
     let fixed = dims
@@ -102,7 +102,7 @@ pub(crate) const HALVES: u32 = 1 << 30 | 2;
 
 /// The tensor of an operand of signature dimensions `dims` in `span`: dense, or the blocks of
 /// products with diagonal halves (see [`HALVES`]).
-// TODO(rusty-bends-overhaul): a tensor addresses no element outside its span, and the blocks of
+// TODO(proof #1217): a tensor addresses no element outside its span, and the blocks of
 // halves are exactly the elements that `Fp32Gemm::with_diagonal_halves` stores.
 pub(crate) fn tensor(dims: &[u32], el: Element, span: Span) -> Option<Tensor> {
     let &[half, rows, heads, HALVES, products] = dims else {
@@ -136,7 +136,7 @@ pub(crate) fn dims_match(sig: &[u32], dims: &[u32]) -> bool {
 }
 
 impl Sig {
-    // TODO(rusty-bends-overhaul): every touched byte belongs to an exact
+    // TODO(proof #1217): every touched byte belongs to an exact
     // operand and no write aliases another live input or output.
     pub(crate) fn validate(
         &self,
@@ -275,7 +275,7 @@ pub(crate) const ONE: IndexSpace = IndexSpace {
     first_tpc: 0,
 };
 
-// TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
+// TODO(proof #1217): Whole boxes cover every point once in a single SDK round.
 pub(crate) const fn grid([x, y]: [u32; 2], width: u32) -> IndexSpace {
     assert!(x > 0 && y > 0 && width > 0 && x.is_multiple_of(width) && x / width <= 24 / y);
     IndexSpace {
@@ -285,7 +285,7 @@ pub(crate) const fn grid([x, y]: [u32; 2], width: u32) -> IndexSpace {
     }
 }
 
-// TODO(rusty-bends-overhaul): Whole boxes cover every point once in a single SDK round.
+// TODO(proof #1217): Whole boxes cover every point once in a single SDK round.
 pub(crate) const fn boxes([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
     assert!(w > 0 && h > 0 && x.is_multiple_of(w) && y.is_multiple_of(h));
     assert!((x / w) * (y / h) <= 24);
@@ -301,7 +301,7 @@ pub(crate) const CORES: u32 = 24;
 
 /// Boxes whose last one per axis may be smaller, so a count that 24 does not divide still uses
 /// (nearly) every core.
-// TODO(rusty-bends-overhaul): the boxes cover every point once, at most one box per core. Only
+// TODO(proof #1217): the boxes cover every point once, at most one box per core. Only
 // for kernels whose points depend on no other point of their box. Where boxes write into a cache line in
 // common, as those that give a few bytes a slot do, each writes only its own bytes of it.
 pub(crate) const fn split([x, y]: [u32; 2], [w, h]: [u32; 2]) -> IndexSpace {
@@ -362,7 +362,7 @@ impl Pinned {
     }
 
     /// The program with its object replaced by the build `builds` has for it, if any.
-    // TODO(rusty-bends-overhaul): a build replaces the file and its digest together, never the
+    // TODO(proof #1217): a build replaces the file and its digest together, never the
     // operands, scalars, index space or validation.
     pub(crate) fn rebuilt(mut self, builds: &[Build]) -> Self {
         if let Some(&(_, file, text)) = builds.iter().find(|b| b.0 == self.file) {
@@ -515,7 +515,7 @@ impl Texts {
 
     /// The slot of a pinned launch, whose calls bring their own scalars. `words`: the slot words it
     /// writes, for a program that publishes routes.
-    // TODO(rusty-bends-overhaul): two launches share a slot only with one text, one check, one
+    // TODO(proof #1217): two launches share a slot only with one text, one check, one
     // index space and one published extent.
     pub(crate) fn load_pinned(&mut self, p: Pinned, words: Option<U32Slice>, path: &Path) -> Result<Slot> {
         if let Some(slot) = self.slot(p, words) {
@@ -688,7 +688,7 @@ impl TableTexts {
     }
 
     /// The kernels that an earlier [`Self::stage`] of these files put on the card, as `handles`.
-    // TODO(rusty-bends-overhaul): every handle is of the kernel in its place of the table, or a launch refuses it.
+    // TODO(proof #1217): every handle is of the kernel in its place of the table, or a launch refuses it.
     pub(crate) fn staged(&self, handles: Vec<StagedKernel>) -> Result<TableKernels<'_>> {
         if handles.len() != self.defs.len() {
             return Err("staged kernels of another table".into());

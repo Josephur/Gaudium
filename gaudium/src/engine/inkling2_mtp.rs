@@ -36,7 +36,7 @@ use std::borrow::Cow;
 #[path = "inkling2_mtp_gguf.rs"]
 pub mod gguf;
 use crate::model_spec::checked_layers;
-use crate::verified::{
+use crate::decisions::{
     ikf_decide_mtp_head, mtp_draft_count, mtp_ring_ok, mtp_ring_slots, mtp_w_cols, mtp_w_rows, IkHeadDecision,
     IkMtpHeadPrec, MtpW,
 };
@@ -216,7 +216,7 @@ const MTP_DIM_MAX: u64 = 1 << 20;
 const MTP_HEADS_MAX: u64 = 1 << 12;
 
 /// Why a drafter's sizes are past the caps, if they are.
-// TODO(rusty-bends-overhaul): None => every mtp_w_rows * mtp_w_cols * 2 fits u64.
+// TODO(proof #1217): None => every mtp_w_rows * mtp_w_cols * 2 fits u64.
 fn mtp_size_refusal(c: &MtpConfig) -> Option<String> {
     let dims = [("hidden_size", c.hid), ("intermediate_size", c.ff), ("markov_rank", c.rank)];
     if let Some((k, v)) = dims.into_iter().find(|&(_, v)| v > MTP_DIM_MAX) {
@@ -281,7 +281,7 @@ pub struct MtpGeom {
 impl MtpGeom {
     /// Whether a row of a state of `slots` values holds every head. A product that heads share sums over
     /// one page of keys at most, and a ring is one product: the heads of a longer one keep their own rows.
-    // TODO(rusty-bends-overhaul): the values of a layer are written and read in the same one of the two orders.
+    // TODO(proof #1217): the values of a layer are written and read in the same one of the two orders.
     fn heads_in_a_row(&self, slots: u64) -> bool {
         self.wide && slots <= PAGE
     }
@@ -712,7 +712,7 @@ fn append_layer(
 /// step that checks fewer needs no more. The drafts there are stay the same. Of `lanes` streams each has
 /// its own words, states and drafts, named with its place (`s0_ids`); the rows of the other tensors are
 /// the streams' behind one another, so the matrix products read their weights once for all.
-// TODO(rusty-bends-overhaul): 1 <= drafts < block, and draft i depends on none behind it.
+// TODO(proof #1217): 1 <= drafts < block, and draft i depends on none behind it.
 pub fn build_short_block_graph(
     g: &MtpGeom,
     nch: u64,

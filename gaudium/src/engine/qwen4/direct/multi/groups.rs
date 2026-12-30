@@ -41,11 +41,11 @@ const SOFTMAX: (&str, [u8; 48]) = ("qsa_sp_softmaxn_gaudi2.o", abi::pin("4e7176d
 const OUT: (&str, [u8; 48]) = ("qsa_sp_outp_gaudi2.o", abi::pin("6b1e196d52fb7efff38e64621c2b60beff23bf23f49de6e143d943c54bdadb86ef257f1de957857eff543cb122f2a6c1"));
 
 /// Slots of a row's keys: every block it can pick and its own open one, in whole pages of 128.
-// TODO(rusty-bends-overhaul): PACKED holds a block more than a row can pick.
+// TODO(proof #1217): PACKED holds a block more than a row can pick.
 const PACKED: u64 = ((BUDGET / RATIO + 1) * RATIO).next_multiple_of(128);
 /// Slots of a row's values: a group of eight for every block it can pick and one for its own open
 /// block, in whole pages of 128 and whole steps of 384 of the softmax (`qsa_sum.h`).
-// TODO(rusty-bends-overhaul): SLOTS / 8 > BUDGET / RATIO, and SLOTS is a multiple of 384.
+// TODO(proof #1217): SLOTS / 8 > BUDGET / RATIO, and SLOTS is a multiple of 384.
 const SLOTS: u64 = ((BUDGET / RATIO + 1) * 8).next_multiple_of(384);
 const WIDTH: u64 = 256;
 const QUERIES: u64 = 8;
@@ -102,7 +102,7 @@ impl Shape {
 }
 
 /// The selection of `gaudium_qsa_select` with the counts behind its words.
-// TODO(rusty-bends-overhaul): the short text only for rows it can search.
+// TODO(proof #1217): the short text only for rows it can search.
 fn select_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([scores, _, _, mask, bits, _], &[0, 0, blocks]) = (a, s) else { return Err(PacketError::Job) };
     let ([all, rows, ..], [_, groups, ..], [_, words, ..]) = (scores.size, mask.size, bits.size);
@@ -121,7 +121,7 @@ fn short_select_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Re
 const SELECT_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Output(I32), Output(I32), Output(I32)];
 
 /// The copy: the words of `gaudium_qsa_gather` and the position up to which rows take groups.
-// TODO(rusty-bends-overhaul): the values have a group for every block a row can pick and its open one,
+// TODO(proof #1217): the values have a group for every block a row can pick and its open one,
 // and a row at or behind that position has more blocks than it picks. A half of a group nobody picked
 // is not written: it holds what an earlier narrow step left there, finite BF16, times 0 ([`Values`]).
 fn copy_fits<const CODES: bool>(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
@@ -149,8 +149,8 @@ const COPY_CODES_OPS: &[Operand] = &[Input(Bf16), Input(Bf16), Input(Fp8_143), I
 const COPY_OPS: &[Operand] = &[Input(Bf16), Input(Bf16), Input(Bf16), Input(I32), Input(I32), Input(I32), Output(Bf16), Output(Bf16), Output(Bf16), Output(I32)];
 
 /// The softmax over the packed scores, with the same last word.
-// TODO(rusty-bends-overhaul): no probability depends on a word of the map that the copy did not write.
-// TODO(rusty-bends-overhaul): every head of every row is one point, and a probability is written for
+// TODO(proof #1217): no probability depends on a word of the map that the copy did not write.
+// TODO(proof #1217): every head of every row is one point, and a probability is written for
 // every slot of the values.
 fn softmax_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let &[rows, 0, blocks, until] = s else { return Err(PacketError::Job) };
@@ -164,7 +164,7 @@ fn softmax_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<
 const SOFTMAX_OPS: &[Operand] = &[Input(F32), Input(I32), Input(I32), Output(Bf16), Output(F32)];
 
 /// The output of the attention from the sums of both heads.
-// TODO(rusty-bends-overhaul): every head of every row reads its own eighth of rows and half of columns
+// TODO(proof #1217): every head of every row reads its own eighth of rows and half of columns
 // of the sums, and no two heads the same.
 fn out_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> std::result::Result<(), PacketError> {
     let &[rows, 0, 0] = s else { return Err(PacketError::Job) };
@@ -197,7 +197,7 @@ fn lane_of(layer: &str) -> Result<&str> {
 /// Has the narrow `steps` of a load take groups up to position `until`. Their values lie in one place
 /// for all of them, behind the rest of every one: nothing else that such a step writes lies there
 /// ([`Values`]). Returns the bytes of scratch the widest needs then.
-// TODO(rusty-bends-overhaul): no step of `steps` writes anything but the values of its groups there.
+// TODO(proof #1217): no step of `steps` writes anything but the values of its groups there.
 pub(in super::super) fn take(steps: &mut [&mut RowsPlan], until: u64) -> Result<u64> {
     for p in &mut *steps {
         p.group(until)?;
@@ -296,7 +296,7 @@ impl Clean {
 
     /// The pieces to clear before a step whose values end at `end`, if it has groups at `at`.
     /// `loans`: how often the scratch was lent until now.
-    // TODO(rusty-bends-overhaul): a step finds in the place of its values only zeros and what the
+    // TODO(proof #1217): a step finds in the place of its values only zeros and what the
     // copies of narrow steps wrote there since. Every other step and every loan soils it.
     pub(super) fn before(&mut self, at: Option<u64>, end: u64, loans: u64) -> Result<std::ops::Range<usize>> {
         if std::mem::replace(&mut self.loans, loans) != loans {
@@ -356,7 +356,7 @@ impl Values {
     /// The last step is over. `finite`: whether the scores of all its rows are. A value the copy takes is
     /// one its row picked, and a sum with one that is not finite is not finite, whatever its weight, nor is
     /// any score of that row then.
-    // TODO(rusty-bends-overhaul): no step finds a value here that is not finite: behind a step that copied
+    // TODO(proof #1217): no step finds a value here that is not finite: behind a step that copied
     // one, and behind one whose scores nobody looked at, the place is cleared first.
     pub(super) fn read(&mut self, finite: bool) {
         self.unread = false;
@@ -371,7 +371,7 @@ impl Values {
 }
 
 /// The copies that clear `area` from the zeros at `zero`.
-// TODO(rusty-bends-overhaul): they write every byte of `area` once and nothing else.
+// TODO(proof #1217): they write every byte of `area` once and nothing else.
 fn pieces(area: Span, zero: Span) -> Result<Vec<g2cf_exec::packets::dag::EdmaTransfer>> {
     if zero.bytes() < PIECE || area.overlaps(zero) {
         return Err("no zeros to clear the place of the values with".into());
@@ -390,7 +390,7 @@ fn pieces(area: Span, zero: Span) -> Result<Vec<g2cf_exec::packets::dag::EdmaTra
 /// lane that meet in none of them may take the same. Those of two lanes never do: the copy leaves
 /// what it does not write, and a number that is not finite spoils a sum even times 0. So the rows of
 /// one lane stay out of the sums of another in a step, and between two steps [`Values::read`] sees to it.
-// TODO(rusty-bends-overhaul): two attentions with one number are of one lane, and have no section in
+// TODO(proof #1217): two attentions with one number are of one lane, and have no section in
 // common, nor one between the sections of the other.
 pub(in super::super) fn turns(p: &RowsPlan) -> Result<Vec<usize>> {
     let [model, scratch, id_lines, storage] = step_spans(p, ROUTE_ARENA)?;
@@ -423,7 +423,7 @@ pub(in super::super) fn turns(p: &RowsPlan) -> Result<Vec<usize>> {
 
 impl Bound<'_> {
     /// What the node `n` of the gathered path becomes in a plan that takes groups; `None`: itself.
-    // TODO(rusty-bends-overhaul): the activations it replaces are the only ones that change, and
+    // TODO(proof #1217): the activations it replaces are the only ones that change, and
     // the ones in their place lie behind every other activation of the step.
     pub(super) fn grouped(&self, n: &NodeIoView<'_>) -> Result<Option<Vec<Work>>> {
         let picks = n.name.strip_suffix("_qsa_select");

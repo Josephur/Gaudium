@@ -15,7 +15,7 @@
 //! still be running keeps its ring, and tells the device not to free device memory
 //! ([`NetEdma::may_free`]): the device release then tears the context down in one step.
 //!
-//! Every decision is the verified core's (`verified/net_edma.bend`): whether the transport may
+//! Every decision is the decision crate's (`gaudium/decisions/src/net_edma.rs`): whether the transport may
 //! be opened, whether a range may be copied this way and how it is cut into commands, where a
 //! command lies in the ring (also after the ring wraps), how many commands one submission holds,
 //! when a submission is complete, and the life of the transport. This file holds the library
@@ -29,7 +29,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::sync::atomic::{fence, Ordering};
 use std::time::{Duration, Instant};
 
-use crate::verified::{
+use crate::decisions::{
     ne_apart, ne_batch_cmds, ne_batch_room, ne_batch_target, ne_cmd_off, ne_cmd_slot, ne_count_done,
     ne_count_over, ne_geometry_ok, ne_is_dead, ne_may_free, ne_may_open, ne_may_submit, ne_next_gen,
     ne_outside_pool, ne_piece, ne_range_ok, ne_ring_slots, ne_signals_ok, ne_step,

@@ -22,7 +22,7 @@ pub(crate) const SCAL_OVERHEAD: u64 = (32 << 20) + 2 * 4096;
 pub(crate) const TEST_CARD_BYTES: u64 = 102_273_908_736;
 
 /// The combined global and shared budget on a card stating `card` user bytes.
-// TODO(rusty-bends-overhaul): limit(card) + SCAL_OVERHEAD == card when card >= SCAL_OVERHEAD, else 0.
+// TODO(proof #1217): limit(card) + SCAL_OVERHEAD == card when card >= SCAL_OVERHEAD, else 0.
 pub(crate) fn limit_of(card: u64) -> u64 {
     card.saturating_sub(SCAL_OVERHEAD)
 }
@@ -193,7 +193,7 @@ pub(crate) fn snapshot_test_probes() -> Option<TestFixture> {
 
 /// Resolves every requested PCI address in `requested`, probing its stated user DRAM (bytes)
 /// on its own control node and refusing any duplicate, missing, or unreadable card.
-// TODO(rusty-bends-overhaul): output length equals requested length in exact requested order,
+// TODO(proof #1217): output length equals requested length in exact requested order,
 // every DRAM size is nonzero, and no missing or unreadable selected card is skipped.
 pub(crate) fn resolve_pci_cards_dram_with(
     requested: &[PciAddr],
@@ -225,7 +225,7 @@ pub(crate) fn resolve_pci_cards_dram_with(
 /// - `Placement::Default`: resolves the single process control node. Returns `Ok(None)` only
 ///   when the host has no card and none was named; refuses an ambiguous multi-card host or a
 ///   control node whose driver does not answer.
-// TODO(rusty-bends-overhaul): explicit PCI selection never reads the global control node,
+// TODO(proof #1217): explicit PCI selection never reads the global control node,
 // refuses any missing or unreadable card, and returns the minimum DRAM when spanning cards.
 pub(crate) fn resolve_card_dram_with(
     placement: Placement<'_>,
@@ -263,7 +263,7 @@ pub(crate) fn resolve_card_dram_with(
 /// by `user_cap` when set. On a cardless host (`Placement::Default` with no control node), returns
 /// `Ok(user_cap)` (`Ok(None)` when unconfigured) so offline planning stays possible; live worker
 /// startup and required physical checks must use [`resolve_limit_with`] / [`verify_worker_card`].
-// TODO(rusty-bends-overhaul): a user cap only tightens the resolved physical card limit
+// TODO(proof #1217): a user cap only tightens the resolved physical card limit
 // (never raises it above `limit_of(dram)`) and never masks a missing or ambiguous card error.
 pub(crate) fn resolve_limit_opt_with(
     placement: Placement<'_>,
@@ -279,7 +279,7 @@ pub(crate) fn resolve_limit_opt_with(
 /// Required usable Direct-SCAL HBM budget (bytes) for `placement`, tightened by `user_cap`.
 /// Always requires a physical card reporting nonzero DRAM; `user_cap` can only tighten a real
 /// card's budget and can never mask a missing card.
-// TODO(rusty-bends-overhaul): returns Ok only when a physical card reported nonzero DRAM, and
+// TODO(proof #1217): returns Ok only when a physical card reported nonzero DRAM, and
 // the returned budget never exceeds `limit_of(dram)` or `user_cap`.
 pub(crate) fn resolve_limit_with(
     placement: Placement<'_>,
@@ -318,7 +318,7 @@ pub(crate) fn resolve_pci_cards_dram(requested: &[PciAddr]) -> Result<Vec<(CardD
 /// Refuses invalid, duplicate, empty, missing, or unreadable cards. In host tests without
 /// [`with_test_probes`], validates syntax/duplicates and returns `(Vec::new(), TEST_CARD_BYTES)`
 /// without touching `/sys/class/accel`.
-// TODO(rusty-bends-overhaul): every card in `list` is resolved with nonzero DRAM and returned
+// TODO(proof #1217): every card in `list` is resolved with nonzero DRAM and returned
 // in order, and `min_dram` is the minimum across all resolved cards.
 pub(crate) fn pci_placement_for(list: &str) -> Result<(Vec<CardDeviceInfo>, u64), String> {
     let parsed = pci::parse_pci_list(list)?;
@@ -354,7 +354,7 @@ pub(crate) fn pci_placement_for(list: &str) -> Result<(Vec<CardDeviceInfo>, u64)
 /// bypasses `GAUDIUM_CARD_LAUNCH` (`seat::program`). In-process loads open only this process's
 /// default card (`probe::control_node`), so planning against `cfg.cards` would disagree with the
 /// card actually opened.
-// TODO(rusty-bends-overhaul): no in-process Direct load plans against `cfg.cards` while opening
+// TODO(proof #1217): no in-process Direct load plans against `cfg.cards` while opening
 // the process's default control node.
 pub(crate) fn check_in_process_placement(cfg: &EngineConfig) -> Result<(), String> {
     if let Some(list) = cfg.cards.as_deref() {
@@ -371,7 +371,7 @@ pub(crate) fn check_in_process_placement(cfg: &EngineConfig) -> Result<(), Strin
 /// (`cfg.card_at`) has been assigned. Single-worker paths open only one card; without a replica
 /// orchestrator (`seat::on_each`), extra selected cards would be silently dropped while capacity
 /// planning still sees the whole list.
-// TODO(rusty-bends-overhaul): no single-worker launch with `card_at == None` silently drops
+// TODO(proof #1217): no single-worker launch with `card_at == None` silently drops
 // extra cards from `cfg.cards`.
 pub(crate) fn check_single_worker_placement(cfg: &EngineConfig) -> Result<(), String> {
     if cfg.card_at.is_some() {
@@ -488,7 +488,7 @@ pub(crate) fn limit_for(cfg: &EngineConfig) -> Result<u64, String> {
 /// worker sees a physical card reporting nonzero HBM, and tightens any inherited parent
 /// `hbm_limit_bytes` cap against that physical card's budget. Never lets an inherited cap mask a
 /// missing, unreadable, or ambiguous card after open-frame decoding clears `cfg.cards`.
-// TODO(rusty-bends-overhaul): live worker startup fails closed before device open if no physical
+// TODO(proof #1217): live worker startup fails closed before device open if no physical
 // card is visible, and any retained cap is <= `limit_of(physical_dram)`.
 pub(crate) fn verify_worker_card(cfg: &mut EngineConfig) -> Result<u64, String> {
     let limit = limit_for(cfg)?;
@@ -510,7 +510,7 @@ pub(crate) const NO_CARD: &str = "the card's HBM size is unknown: no card is on 
 /// `session`, just opened, if it is on the card whose memory [`check_free`] asked for. The driver's
 /// library opens the first card that is free, which on a machine with several need not be the one
 /// `GAUDIUM_CARD_CONTROL` names. Every Direct session of an engine passes here before its first use.
-// TODO(rusty-bends-overhaul): no engine runs on a card that is not the named one.
+// TODO(proof #1217): no engine runs on a card that is not the named one.
 pub(crate) fn on_its_card<S>(session: S) -> Result<S, String> {
     probe::control_node().map_err(|why| format!("the driver opened another card than the one this load was checked for: {why}"))?;
     Ok(session)
@@ -538,7 +538,7 @@ impl Refusal {
 
 /// Refuses `what`, whose finished plan has `bytes`, where a load may plan only `usable` bytes. The kept
 /// prompt positions gave way when the plan was made (`direct_prefix::fit_kept`).
-// TODO(rusty-bends-overhaul): a plan passes here exactly when [`check_free`] lets the load plan it.
+// TODO(proof #1217): a plan passes here exactly when [`check_free`] lets the load plan it.
 pub(crate) fn check_plan(what: &str, bytes: u64, usable: Option<u64>) -> Result<(), String> {
     let Some(usable) = usable.filter(|&n| n < bytes) else { return Ok(()) };
     Err(format!(
@@ -558,7 +558,7 @@ pub(crate) fn no_room(why: impl std::fmt::Display) -> String {
 
 /// Whether a plan failed for its size ([`no_room`]). Any other failure is of the options or the
 /// checkpoint, which a smaller load would not cure.
-// TODO(rusty-bends-overhaul): true exactly for the errors that hold one made by `no_room`.
+// TODO(proof #1217): true exactly for the errors that hold one made by `no_room`.
 pub(crate) fn is_no_room(why: &str) -> bool {
     why.contains(NO_ROOM)
 }
@@ -568,7 +568,7 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// With the configured shared pool set aside, this many driver bytes must be free for an open.
-// TODO(rusty-bends-overhaul): global demand fits exactly when the driver's free count pays for it
+// TODO(proof #1217): global demand fits exactly when the driver's free count pays for it
 // beside the full shared pool, binary pool and allocator allowance.
 pub(crate) fn required_free(reservation: &DagReservation, profile: DagProfile) -> u64 {
     reservation.need.global_hbm + profile.limits().hbm_shared + SCAL_OVERHEAD
@@ -614,7 +614,7 @@ impl Checks {
 
 /// Whether this process was refused the memory of its session before it opened the card, and never got
 /// further. Each check comes right before an open, so behind one that passed the card may be open.
-// TODO(rusty-bends-overhaul): a process that opened a card, or may have, never counts as refused here.
+// TODO(proof #1217): a process that opened a card, or may have, never counts as refused here.
 pub(crate) fn refused_before_open() -> bool {
     CHECKS.never_opened()
 }
@@ -654,7 +654,7 @@ fn room_for(planned: u64, required: u64) -> Result<(), String> {
 
 /// Reads the free count until it holds the plan, `looks` waits have passed or `stop` says so.
 /// Returns the waits taken and the count that was enough (`None`: the driver gives no count).
-// TODO(rusty-bends-overhaul): takes at most `looks` waits, and returns Ok only on a count that passes check_free_of.
+// TODO(proof #1217): takes at most `looks` waits, and returns Ok only on a count that passes check_free_of.
 fn wait_free(
     required: u64,
     looks: u32,
@@ -679,7 +679,7 @@ fn wait_free(
     }
 }
 
-// TODO(rusty-bends-overhaul): with a driver count, Ok iff required <= free.
+// TODO(proof #1217): with a driver count, Ok iff required <= free.
 fn check_free_of(required: u64, free: Option<u64>) -> Result<(), String> {
     match free {
         Some(free) if required > free => Err(format!(

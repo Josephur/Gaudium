@@ -7,7 +7,7 @@ use crate::json::{parse_json, quote_json};
 use crate::tokenizer::Tokenizer;
 use std::{fs::File, io::Write, path::Path};
 
-// TODO(rusty-bends-overhaul): an input ID must fit the target vocabulary
+// TODO(proof #1217): an input ID must fit the target vocabulary
 // before narrowing. Only a runner with a tokenizer can admit text.
 pub(in crate::engine) fn prompt(
     line: &str,
@@ -124,7 +124,7 @@ impl<'a> Replies<'a> {
         self.pending.iter().all(Option::is_none)
     }
 
-    // TODO(rusty-bends-overhaul): one active request per slot, completed
+    // TODO(proof #1217): one active request per slot, completed
     // exactly once. Keep only a permitted prompt tail for its own reply.
     pub(in crate::engine) fn assign(
         &mut self,
@@ -150,7 +150,7 @@ impl<'a> Replies<'a> {
         lane: usize,
         report: &GenReport,
     ) -> Result<String, String> {
-        // TODO(rusty-bends-overhaul): no cancelled lane can be recorded as a finished answer.
+        // TODO(proof #1217): no cancelled lane can be recorded as a finished answer.
         if report.stopped_by_cancel {
             return Err("stop requested during Direct batch".into());
         }

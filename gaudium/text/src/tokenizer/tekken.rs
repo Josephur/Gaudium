@@ -632,7 +632,7 @@ impl Tokenizer {
     }
 
     /// Parses a Tekken v15 `tekken.json` document.
-    // TODO(rusty-bends-overhaul): every special token occupies 0..num_special_tokens with unique
+    // TODO(proof #1217): every special token occupies 0..num_special_tokens with unique
     // text, every regular token occupies num_special_tokens..vocab_size with unique bytes and
     // contiguous ranks 0..inner_vocab_size, and byte_id[0..256] maps to num_special_tokens + b.
     pub fn from_tekken_str(text: &str) -> Result<Self, TokenizerError> {

@@ -18,7 +18,7 @@ pub(crate) fn crc32c(crc: u32, data: &[u8]) -> u32 {
         static SSE42: OnceLock<bool> = OnceLock::new();
         // SAFETY: CPUID leaf 1 is available on x86-64. Only bit 20 of ECX enables CRC32.
         if *SSE42.get_or_init(|| unsafe { gaudium_prompt_has_sse42() != 0 }) {
-            // TODO(rusty-bends-overhaul): CRC32 runs only with SSE4.2 and reads exactly data.len() bytes.
+            // TODO(proof #1217): CRC32 runs only with SSE4.2 and reads exactly data.len() bytes.
             // SAFETY: the slice lives through the call. The leaf accepts unaligned input.
             return unsafe { gaudium_prompt_crc32c_sse42(crc, data.as_ptr(), data.len()) };
         }

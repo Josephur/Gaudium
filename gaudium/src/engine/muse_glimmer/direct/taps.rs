@@ -108,7 +108,7 @@ pub(super) fn retain_for(readers: Option<&DirectPlan>, capture: Option<&decode_c
     }))
 }
 
-// TODO(rusty-bends-overhaul): every view is a kept plane of the step
+// TODO(proof #1217): every view is a kept plane of the step
 // program of that width, or the leading chunks of one full-attention
 // layer's key cache up to the served context rounded to a chunk.
 pub(super) fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {

@@ -43,9 +43,9 @@ enum Refused {
     TooLarge,
 }
 
-// TODO(rusty-bends-overhaul): every lane has its own slots followed by one position per shelf, without count overflow.
-// TODO(rusty-bends-overhaul): each cache of a shelf covers all requested rows rounded up to whole chunks of this cache.
-// TODO(rusty-bends-overhaul): all state copies and all caches of every shelf fit in the packed size.
+// TODO(proof #1217): every lane has its own slots followed by one position per shelf, without count overflow.
+// TODO(proof #1217): each cache of a shelf covers all requested rows rounded up to whole chunks of this cache.
+// TODO(proof #1217): all state copies and all caches of every shelf fit in the packed size.
 fn sized_in_rust(keep: LaneKeep, lanes: u64, state_bytes: u64, chunk_rows: u64, chunk_bytes: &[u64]) -> Result<Sized, Refused> {
     if chunk_rows == 0 {
         return Err(Refused::NoRows);
@@ -104,12 +104,12 @@ impl Retention {
     }
 
     /// Named layouts reserve the copies before their addresses are known.
-    // TODO(rusty-bends-overhaul): one complete state per position, in lane then shelf order.
+    // TODO(proof #1217): one complete state per position, in lane then shelf order.
     pub(crate) fn state_sizes(&self) -> impl ExactSizeIterator<Item = u64> {
         std::iter::repeat_n(self.state_bytes, self.places)
     }
 
-    // TODO(rusty-bends-overhaul): take receives each size in order, stopping on error.
+    // TODO(proof #1217): take receives each size in order, stopping on error.
     pub(crate) fn states<E>(&self, take: impl FnMut(u64) -> Result<Span, E>) -> Result<Vec<Span>, E> {
         self.state_sizes().map(take).collect()
     }

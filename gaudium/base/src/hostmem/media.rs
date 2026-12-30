@@ -11,7 +11,7 @@ pub struct MediaHeld(u64);
 
 impl MediaHeld {
     /// It holds `bytes` now.
-    // TODO(rusty-bends-overhaul): the process total is the sum over the holders that live.
+    // TODO(proof #1217): the process total is the sum over the holders that live.
     pub fn set(&mut self, bytes: u64) {
         MEDIA.fetch_add(bytes.wrapping_sub(self.0), Ordering::Relaxed);
         self.0 = bytes;

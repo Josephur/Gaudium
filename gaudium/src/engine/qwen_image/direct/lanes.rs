@@ -17,7 +17,7 @@ pub(super) fn pair_enabled(lanes: usize, value: Option<&std::ffi::OsStr>) -> Res
     }
 }
 
-// TODO(rusty-bends-overhaul): pair each eligible batch row at most once, retaining both the physical lane and compact gain index.
+// TODO(proof #1217): pair each eligible batch row at most once, retaining both the physical lane and compact gain index.
 fn pairs(
     indices: &[usize],
     mixed: bool,
@@ -49,7 +49,7 @@ enum Step {
     Paired(Option<Observation>),
 }
 
-// TODO(rusty-bends-overhaul): an interrupted pair publishes neither result. Replay only live members from the unchanged source latent.
+// TODO(proof #1217): an interrupted pair publishes neither result. Replay only live members from the unchanged source latent.
 fn stage_pair(
     ready: &mut [Step],
     pair: [(usize, usize); 2],
@@ -75,7 +75,7 @@ pub(crate) struct ImageJob {
     pub done: Box<dyn FnOnce(Result<Vec<u8>>) + Send>,
 }
 
-// TODO(rusty-bends-overhaul): every admitted lane has a KV bank, a target and one row within the timestep tile.
+// TODO(proof #1217): every admitted lane has a KV bank, a target and one row within the timestep tile.
 pub(super) fn count(n: u64, direct: bool) -> Result<usize> {
     if !(1..=MAX_LANES).contains(&n) || (n > 1 && !direct) {
         return Err(format!(
@@ -85,7 +85,7 @@ pub(super) fn count(n: u64, direct: bool) -> Result<usize> {
     Ok(n as usize)
 }
 
-// TODO(rusty-bends-overhaul): charge all simultaneous prefixes, references and workspaces before the single owner opens.
+// TODO(proof #1217): charge all simultaneous prefixes, references and workspaces before the single owner opens.
 fn host_sum(mut bytes: impl Iterator<Item = u64>) -> Result<u64> {
     bytes.try_fold(0u64, |sum, b| {
         sum.checked_add(b)
@@ -128,7 +128,7 @@ impl<'a> Rounds<'a> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): the reported count includes each admitted, unreleased image lane exactly once.
+    // TODO(proof #1217): the reported count includes each admitted, unreleased image lane exactly once.
     fn admit(&mut self, i: usize, prompt: usize) -> Result<()> {
         self.table.admit(i, false).map_err(err)?;
         self.live.begin_lane(i, prompt as u64, "flow", self.table.busy() as usize);
@@ -147,7 +147,7 @@ impl<'a> Rounds<'a> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): compact rows once before projection. A mid-round cancellation never renumbers later rows.
+    // TODO(proof #1217): compact rows once before projection. A mid-round cancellation never renumbers later rows.
     fn advance(
         &mut self,
         mut apply: impl FnMut(usize, Action) -> Result<Option<bool>>,

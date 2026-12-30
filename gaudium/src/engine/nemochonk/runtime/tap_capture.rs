@@ -161,7 +161,7 @@ impl TapCaptureWriter {
 
     /// Appends one step's accepted BF16 hidden-state rows for every local captured block.
     /// Each slice in `bf16_by_block` must have length `n_acc * hidden_dim * 2` bytes.
-    // TODO(rusty-bends-overhaul): every recorded step validates exact byte length `n_acc * hidden_dim * 2`
+    // TODO(proof #1217): every recorded step validates exact byte length `n_acc * hidden_dim * 2`
     // before writing, keeping the GDMTAPS1 framing strictly parseable.
     pub fn record_step(
         &mut self,

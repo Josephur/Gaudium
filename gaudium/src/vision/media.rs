@@ -11,7 +11,7 @@
 //!   pad run of its own with its time written in front (`<1.5 seconds>`), so a video is a
 //!   sequence of tower inputs that are laid out like images.
 //!
-//! Decisions (limits, budgets, frame counts and indices) come from the verified core
+//! Decisions (limits, budgets, frame counts and indices) come from the decision crate
 //! (`core::vision`). What stays here is byte and text handling, and the float formulas of the
 //! reference processors, which the tests pin to reference results.
 
@@ -95,7 +95,7 @@ impl MediaPart {
     /// it refuses the request, where the client can correct it; an image or a video that is only too
     /// large is left out there too. Any other part is left out: refusing it would refuse every later
     /// turn of the conversation.
-    // TODO(rusty-bends-overhaul): a part outside the last user message never refuses the request.
+    // TODO(proof #1217): a part outside the last user message never refuses the request.
     pub(crate) fn unusable(&self, name: &str, why: Refusal) -> Result<LeftOut, String> {
         match why {
             Refusal::TooLarge(e) if !self.current || !self.is_audio() => Ok(LeftOut::too_large(name, self.kind, &e)),
@@ -143,7 +143,7 @@ impl std::fmt::Debug for DataUrl {
 
 impl DataUrl {
     /// The file, under the limits of [`inline_bytes`].
-    // TODO(rusty-bends-overhaul): no file over the limit is handed out, whether read now or before.
+    // TODO(proof #1217): no file over the limit is handed out, whether read now or before.
     pub(crate) fn read(&self, limits: &MediaLimits) -> Result<&[u8], Refusal> {
         let file = match self.0.file.get() {
             Some(file) => file,
@@ -471,7 +471,7 @@ pub fn sample_frames(total: usize, src_fps: f64, v: &VideoSpec) -> Result<Vec<us
         return Err("the model's video settings keep no frame of this video".into());
     }
     if v.spread == FrameSpread::PartStarts {
-        // TODO(rusty-bends-overhaul): the indices do not decrease and stay below `total`.
+        // TODO(proof #1217): the indices do not decrease and stay below `total`.
         return Ok((0..n).map(|i| video_frame_index((i as u64).saturating_mul(total as u64) / n as u64, total)).collect());
     }
     let stop = (total - 1) as f64;
@@ -635,9 +635,9 @@ pub(crate) fn needs_card_decode(
         if !rt.card_decodes() {
             return false;
         }
-        crate::verified::vdec_mode_codec_allowed(
+        crate::decisions::vdec_mode_codec_allowed(
             rt.config.mode,
-            crate::verified::VdecCodec::VdecCodecJpegBaseline,
+            crate::decisions::VdecCodec::VdecCodecJpegBaseline,
         )
     };
     refs.iter().any(|item| match &item.source {
@@ -977,7 +977,7 @@ fn size_part<'a>(
 
 /// Leaves out the oldest parts until the rest fit the request's embedding rows. A video is sized
 /// by the rows the parts before it leave, as in a request where everything fits.
-// TODO(rusty-bends-overhaul): the kept parts are a suffix (of the parts that fit alone), their
+// TODO(proof #1217): the kept parts are a suffix (of the parts that fit alone), their
 // tokens sum to <= max_tokens, and nothing is left out when all of them fit.
 fn keep_newest(
     parts: &mut [Part],

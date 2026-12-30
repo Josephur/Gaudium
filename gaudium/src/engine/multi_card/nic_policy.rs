@@ -206,10 +206,10 @@ pub struct NicPolicyDecision {
 ///   - Any [`FeatureAsk::ServerDefault`] feature is disabled and listed in `options_off`.
 ///   - Non-NIC counterparts (`flight_recorder_host`, `steering_tpc_only`,
 ///     `prefix_park_d2d`) are unaffected.
-// TODO(rusty-bends-overhaul): on network hops, no NIC-core or network-eDMA feature is
+// TODO(proof #1217): on network hops, no NIC-core or network-eDMA feature is
 // silently enabled or silently dropped; explicit asks fail closed before any card open, and
 // server-wide defaults produce an explicit `Unavailable` entry for logs and `/props`.
-// TODO(rusty-bends-overhaul): only a validated host-memory hop leaves the NIC image free on multiple cards.
+// TODO(proof #1217): only a validated host-memory hop leaves the NIC image free on multiple cards.
 pub fn check_nic_core_features(
     world_size: usize,
     transport: TransportKind,

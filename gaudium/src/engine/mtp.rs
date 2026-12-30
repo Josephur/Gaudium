@@ -51,7 +51,7 @@ use crate::tree::TreeShape;
 /// A fine-tune can retain the base model's MTP layer count while shipping only the
 /// target. Check the fusion, norms and attention common to both expert layouts.
 /// The packer still checks each tensor's shape and dtype.
-// TODO(rusty-bends-overhaul): an absent MTP fusion or layer cannot be used as a drafter.
+// TODO(proof #1217): an absent MTP fusion or layer cannot be used as a drafter.
 pub(crate) fn check_head(has: impl Fn(&str) -> bool) -> Result<(), String> {
     for name in [
         "mtp.fc.weight",
@@ -76,7 +76,7 @@ pub(crate) fn check_head(has: impl Fn(&str) -> bool) -> Result<(), String> {
 
 /// An index can rule out a head without opening shards. For a positive answer,
 /// verify the actual headers with the same reader as the load, without copying weights.
-// TODO(rusty-bends-overhaul): an index alone cannot establish that the MTP tensors are present.
+// TODO(proof #1217): an index alone cannot establish that the MTP tensors are present.
 pub(crate) fn check_checkpoint(dir: &std::path::Path) -> Result<(), String> {
     let index = dir.join("model.safetensors.index.json");
     match std::fs::read(&index) {

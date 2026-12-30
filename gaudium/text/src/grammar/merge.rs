@@ -79,7 +79,7 @@ pub struct Expand<'a> {
 impl Expand<'_> {
     /// The plain schemas `s` is an `anyOf` of (no `allOf`, `anyOf`, `oneOf` or `$ref` at their
     /// top). Empty: no value meets `s`.
-    // TODO(rusty-bends-overhaul): the expansion is at most MAX_ALIVE schemas, each charged before it is built.
+    // TODO(proof #1217): the expansion is at most MAX_ALIVE schemas, each charged before it is built.
     pub fn expand(&mut self, s: &JsonValue) -> Result<Vec<JsonValue>, String> {
         let mut out = Vec::new();
         for conj in self.dnf(s, 0)? {
@@ -535,7 +535,7 @@ fn merge_into(a: &mut Obj, b: Obj, path: &str) -> Result<bool, String> {
 }
 
 /// Refuses a `oneOf` whose branches can not be told apart from the schemas alone.
-// TODO(rusty-bends-overhaul): a oneOf compiles only when its branches are proved pairwise disjoint.
+// TODO(proof #1217): a oneOf compiles only when its branches are proved pairwise disjoint.
 pub fn check_one_of(root: &JsonValue, list: &[JsonValue], path: &str) -> Result<(), String> {
     let mut steps = 0u32;
     for i in 0..list.len() {
@@ -725,7 +725,7 @@ fn matches(path: &str, kw: &'static str, ps: &[&str], t: &str, dfas: &mut Dfas) 
 /// Whether the literal `v` meets the keywords of `s` beside its `enum` / `const` (`lit`).
 /// `dfas` belongs to `s`. `Err`: a keyword this check can not judge on `v` (the schema is refused rather than the
 /// keyword left unenforced), or a malformed one.
-// TODO(rusty-bends-overhaul): a literal is kept only when every keyword beside it is checked to hold.
+// TODO(proof #1217): a literal is kept only when every keyword beside it is checked to hold.
 pub fn literal_fits(path: &str, lit: &str, v: &JsonValue, s: &JsonValue, dfas: &mut Dfas) -> Result<bool, String> {
     let Some(o) = s.as_object() else {
         return Ok(true);

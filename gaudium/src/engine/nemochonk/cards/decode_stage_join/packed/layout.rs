@@ -100,7 +100,7 @@ impl PackedProgramKey {
 
     /// Validates all structural, disjoint-lane, row-budget, border-capacity, and context-bucket
     /// invariants before planning, compiling, or launching hardware.
-    // TODO(rusty-bends-overhaul): every slice satisfies `lane < arena.lanes`, all lanes are
+    // TODO(proof #1217): every slice satisfies `lane < arena.lanes`, all lanes are
     // strictly pairwise disjoint (no duplicate lanes), `row_offset` tiles `0..total_rows`
     // contiguously with `row_count >= 1`, `total_rows <= PACKED_MAX_ROWS.min(max_step_rows)`,
     // `border_row_offset + total_rows <= arena.border_rows` on multi-card stages, and every
@@ -350,7 +350,7 @@ impl PackedCtrlLayout {
 
     /// Validates EVERY slice's dynamic cursor, token IDs, and GDP conv slots, then packs the
     /// complete control slab for ONE host->card PDMA upload.
-    // TODO(rusty-bends-overhaul): for every slice `m`, `start_pos + row_count <= ctx_bucket <= max_ctx`,
+    // TODO(proof #1217): for every slice `m`, `start_pos + row_count <= ctx_bucket <= max_ctx`,
     // every rank-0 input token lies in `0..vocab_size`, every `conv_slot < 2 * conv_side_m`, and
     // no slice writes outside its own cache-line-isolated slab slots.
     #[allow(clippy::too_many_arguments)]

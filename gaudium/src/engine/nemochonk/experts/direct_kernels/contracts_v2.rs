@@ -1,7 +1,7 @@
 //! What a launch must hold: the kernels of the second expert path.
 use super::*;
 
-// TODO(rusty-bends-overhaul): the wave reads only declared slots and every source and bank line fits signed indexing.
+// TODO(proof #1217): the wave reads only declared slots and every source and bank line fits signed indexing.
 pub(super) fn validate_v2_copy<const W2: bool>(
     t: &[Tensor],
     scalars: &[u32],
@@ -110,7 +110,7 @@ pub(super) fn validate_v2_deq_fp8_w2(
 }
 
 /// `v2_split_2row`: walks 2D `{lane: g_stride, blk: ceil(M_out / g_stride)}`.
-// TODO(rusty-bends-overhaul): h_shift <= 6 (H <= 64) matches 7-bit used field in v2_act_ops_gaudi2.c.
+// TODO(proof #1217): h_shift <= 6 (H <= 64) matches 7-bit used field in v2_act_ops_gaudi2.c.
 pub(super) fn validate_v2_split_2row(
     t: &[Tensor],
     scalars: &[u32],
@@ -141,7 +141,7 @@ pub(super) fn validate_v2_split_2row(
 }
 
 /// `v2_relu2_split`: walks 2D `{lane: g_stride, blk: ceil(M_this / g_stride)}`.
-// TODO(rusty-bends-overhaul): h_shift <= 6 (H <= 64) matches 7-bit used field in v2_act_ops_gaudi2.c.
+// TODO(proof #1217): h_shift <= 6 (H <= 64) matches 7-bit used field in v2_act_ops_gaudi2.c.
 pub(super) fn validate_v2_relu2_split(
     t: &[Tensor],
     scalars: &[u32],
@@ -221,7 +221,7 @@ pub(super) fn validate_v2_comb_2row(
 }
 
 /// `v2_route_plan`: walks 1D `{1}`, enforcing exact worst-case slot-capacity proof before launch.
-// TODO(rusty-bends-overhaul): n_slots <= 2048 matches V2_MAX_SLOTS in v2_route_plan_gaudi2.c (14 KiB SLM <= 16 KiB) and m_tot = n_slots * H keeps all pooled tensor views <= i32::MAX bytes.
+// TODO(proof #1217): n_slots <= 2048 matches V2_MAX_SLOTS in v2_route_plan_gaudi2.c (14 KiB SLM <= 16 KiB) and m_tot = n_slots * H keeps all pooled tensor views <= i32::MAX bytes.
 pub(super) fn validate_v2_route_plan(
     t: &[Tensor],
     scalars: &[u32],
@@ -291,7 +291,7 @@ pub(super) fn validate_v2_plan_count(
 }
 
 /// `v2_plan_place`: walks 1D `{G}`, enforcing exact worst-case slot-capacity proof before launch.
-// TODO(rusty-bends-overhaul): n_slots <= 2048 matches V2_MAX_SLOTS in v2_route_plan_gaudi2.c (14 KiB SLM <= 16 KiB), t_per_g and s_per_g fit u16, and all pooled tensor views fit signed 32-bit indexing.
+// TODO(proof #1217): n_slots <= 2048 matches V2_MAX_SLOTS in v2_route_plan_gaudi2.c (14 KiB SLM <= 16 KiB), t_per_g and s_per_g fit u16, and all pooled tensor views fit signed 32-bit indexing.
 pub(super) fn validate_v2_plan_place(
     t: &[Tensor],
     scalars: &[u32],

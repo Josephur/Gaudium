@@ -6,7 +6,7 @@ use crate::engine::direct_schedule::reissue;
 use g2cf_exec::packets::dag::{Node, Operation};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
-// TODO(rusty-bends-overhaul): a ready queue contains only nodes with every predecessor placed. Renumbering preserves all edges.
+// TODO(proof #1217): a ready queue contains only nodes with every predecessor placed. Renumbering preserves all edges.
 pub(super) fn large_first(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     let mut scores = vec![(0u8, 0u64); nodes.len()];
     let mut next = vec![Vec::new(); nodes.len()];
@@ -64,7 +64,7 @@ pub(super) fn large_first(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
 
 // The packed arena starts at the first SRAM allocation. A joined expert
 // unpack can supply several offset B panels in one bank.
-// TODO(rusty-bends-overhaul): every B panel in the same unpack bank maps to the same slot.
+// TODO(proof #1217): every B panel in the same unpack bank maps to the same slot.
 fn unpack_slot(address: u64) -> Option<bool> {
     use crate::engine::lbf16::stream::MAX_SRAM_BANK_BYTES;
     use crate::engine::nemochonk::sparse::DSA_SRAM_ARENA_BYTES;
@@ -112,7 +112,7 @@ pub(super) fn bank_pipe(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     reissue(nodes, &order)
 }
 
-// TODO(rusty-bends-overhaul): a fill advances by at most one opposite-bank interval, never before its last reader. All other nodes retain listed order.
+// TODO(proof #1217): a fill advances by at most one opposite-bank interval, never before its last reader. All other nodes retain listed order.
 fn bank_order<'a>(
     fills: &[Option<bool>],
     sizes: &[u64],

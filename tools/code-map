@@ -27,8 +27,6 @@ LEFT_OUT = re.compile(r"^(third_party|ui/vendor|kernels/sim/fixtures|docs/measur
 # A test file stands beside what it tests, so the map does not list it. The whole-engine tests are listed.
 TEST = re.compile(r"(^|/)(tests?/|[^/]*_tests?\.|tests?\.rs$|test_[^/]*\.py$|[^/]*\.test\.mjs$|\w*_tests/)")
 WHOLE_ENGINE_TESTS = re.compile(r"^gaudium/tests/[^/]*\.rs$")
-# Paused work and the text it generated (AGENTS.md section 3).
-PAUSED = ("rusty-bends-build/", "gaudium/verified/", "gaudium/snapshot/src/verified_snapshot.rs")
 SOURCES = {".rs", ".rt", ".py", ".js", ".mjs", ".c", ".h", ".s", ".S", ".cpp", ".sh"}
 
 
@@ -143,7 +141,7 @@ def survey(root=ROOT):
     table = rows(layout(root))
     problems, homeless, groups = [], {}, {title: {} for title, _ in table}
     for name in files(root):
-        if name == MAP or name.startswith(PAUSED):
+        if name == MAP:
             continue
         with open(root / name, errors="replace") as f:
             text = f.read() if Path(name).suffix in SOURCES | {".md", ""} else ""

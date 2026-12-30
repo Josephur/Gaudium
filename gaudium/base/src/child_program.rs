@@ -59,7 +59,7 @@ pub fn answered(args: &[String]) -> bool {
 /// the same build. The program is checked for the contract before it is stored, so a failed attempt
 /// leaves recovery in the same process open. Once verified and stored, a second name, or a name for a
 /// program that serves its own children, is refused.
-// TODO(rusty-bends-overhaul): CHOICE stores Named(p) only after p answers CONTRACT; once stored, one
+// TODO(proof #1217): CHOICE stores Named(p) only after p answers CONTRACT; once stored, one
 // process starts every child from that one program.
 pub fn set(path: impl Into<PathBuf>) -> Result<(), String> {
     let path = usable(path.into())?;
@@ -121,7 +121,7 @@ fn unnamed() -> String {
 
 /// The program of this process's children, asked for the contract if it comes from [`ENV`] and has
 /// not been verified yet.
-// TODO(rusty-bends-overhaul): a program that neither serves its children nor named a checked one starts no child.
+// TODO(proof #1217): a program that neither serves its children nor named a checked one starts no child.
 fn resolved() -> Result<Option<PathBuf>, String> {
     match &*choice() {
         Some(Choice::Own) => return Ok(None),

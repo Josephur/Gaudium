@@ -10,7 +10,7 @@ use crate::core::hbm::{check_hbm_fit, usable_hbm_bytes};
 use crate::synapse::ffi::{
     syn_check, SynDeviceId, SynDmaDir, SynStreamHandle, SynapseApi, SynapseError, SYN_SUCCESS,
 };
-use crate::verified::{DevEvent, HbmCat};
+use crate::decisions::{DevEvent, HbmCat};
 
 use super::{HbmAllocRecord, HpuDevice};
 

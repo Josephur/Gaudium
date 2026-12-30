@@ -37,7 +37,7 @@ pub(crate) type Stepped = Result<BatchLaneStepResult, Failed>;
 // widths and forced tokens, and the readouts of a `tapped` load's requests.
 // A load that does not draft (`drafts`) and other host callbacks refuse the
 // request before a header is sent or a lane is occupied.
-// TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 unless
+// TODO(proof #1217): every admitted batch request decodes K=0 unless
 // the load drafts, and has no steering, ghost draft or insight callback the
 // worker would drop.
 pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: bool) -> Option<&'static str> {
@@ -52,7 +52,7 @@ pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: 
 
 /// The draft widths a request runs on a load that has `loaded`: all of them, the one it pins, or
 /// none. A pinned width the load does not have is refused.
-// TODO(rusty-bends-overhaul): every returned width is a loaded one.
+// TODO(proof #1217): every returned width is a loaded one.
 pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
     if loaded.is_empty() || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
         return Ok(Vec::new());
@@ -62,14 +62,14 @@ pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
 
 /// The draft widths of the drafter that `cfg.spec` names, for the worker's own plan: `drafting` also holds
 /// those of the drafter beside it, which the worker finds itself.
-// TODO(rusty-bends-overhaul): a worker plans the drafters, and so the buffers, that its parent planned.
+// TODO(proof #1217): a worker plans the drafters, and so the buffers, that its parent planned.
 fn own_widths<'a>(cfg: &'a EngineConfig, drafting: &'a SpecInfo) -> &'a [u64] {
     cfg.spec.as_ref().filter(|_| cfg.draft_beside.is_some()).map_or(&drafting.draft_k, |s| &s.draft_k)
 }
 
 /// The drafting of a load whose worker says which draft widths it `loaded` (`None`: all it was asked
 /// for). Without any it does not draft.
-// TODO(rusty-bends-overhaul): a load announces no draft width that no step of it verifies.
+// TODO(proof #1217): a load announces no draft width that no step of it verifies.
 fn announced(drafter: Option<SpecInfo>, loaded: Option<Vec<u64>>) -> Option<SpecInfo> {
     match loaded {
         Some(draft_k) => drafter.filter(|_| !draft_k.is_empty()).map(|d| SpecInfo { draft_k, ..d }),
@@ -81,7 +81,7 @@ fn announced(drafter: Option<SpecInfo>, loaded: Option<Vec<u64>>) -> Option<Spec
 /// row for a reply, or a setting the link cannot carry. `widths`: the draft widths the lanes are
 /// loaded with. `tapped`: whether they run the step taps. (What its images and clips must be:
 /// [`Proxy::admit_media`].)
-// TODO(rusty-bends-overhaul): an admitted request has 1 <= prompt length < max_ctx.
+// TODO(proof #1217): an admitted request has 1 <= prompt length < max_ctx.
 pub(crate) fn lane_refusal(
     short: &str,
     prompt_len: usize,
@@ -288,7 +288,7 @@ use super::lane_reuse::LaneHomes;
 use super::listed_pick;
 use super::rope::RopeScaling;
 use super::shared::spec::SpecInfo;
-use crate::verified::VisDevice;
+use crate::decisions::VisDevice;
 
 mod client;
 mod protocol;

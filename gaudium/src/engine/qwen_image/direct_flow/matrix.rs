@@ -14,7 +14,7 @@ const JOIN: usize = 8;
 const SOFTMAX: usize = 9;
 const WIDE: usize = 10;
 
-// TODO(rusty-bends-overhaul): every padded key has one destination in each head, and every query has exactly one real source.
+// TODO(proof #1217): every padded key has one destination in each head, and every query has exactly one real source.
 pub(super) const PACK: TableKernel = TableKernel {
     file: "image_split_gaudi2.o",
     pin: pin("f840550c452850e37fde4bf4c074d502eef02bb12955b82b13069709985ffe8390a35859aa7ccb25387bd7737e126d5f"),
@@ -29,7 +29,7 @@ pub(super) const PACK: TableKernel = TableKernel {
     }
 };
 
-// TODO(rusty-bends-overhaul): the join is a bijection between head and token order, with no rounding.
+// TODO(proof #1217): the join is a bijection between head and token order, with no rounding.
 pub(super) const MERGE: TableKernel = TableKernel {
     file: "image_join_gaudi2.o",
     pin: pin("87b008b8522fbcc03433229d48a5ee5b61bc95e06cdab6460e8dd4e621715b048e464de50f7c7ca6456a9fcdaceb2500"),
@@ -49,7 +49,7 @@ pub(super) struct Plan {
     block: u32,
 }
 
-// TODO(rusty-bends-overhaul): all three score and probability slots fit the selected memory and each rewrite covers the entire slot.
+// TODO(proof #1217): all three score and probability slots fit the selected memory and each rewrite covers the entire slot.
 impl Plan {
     pub(super) fn new(q: usize, valid: usize) -> Option<Self> {
         if q == 0 || !q.is_multiple_of(H as usize) || valid <= q || valid > MAX_KEYS_WIDE as usize {
@@ -89,7 +89,7 @@ impl Plan {
         }
     }
 
-    // TODO(rusty-bends-overhaul): live rows precede packed rows, mixed heads and joined rows in separate checked views of the existing workspace.
+    // TODO(proof #1217): live rows precede packed rows, mixed heads and joined rows in separate checked views of the existing workspace.
     fn graph(
         self,
         b: &Bind<'_, '_>,

@@ -102,7 +102,7 @@ impl ResidentState {
         }
     }
 
-    // TODO(rusty-bends-overhaul): prove hold_remaining is Some(>0) iff ready.is_some() and now < hold_until.
+    // TODO(proof #1217): prove hold_remaining is Some(>0) iff ready.is_some() and now < hold_until.
     pub(super) fn hold_remaining(&self, now: Instant) -> Option<Duration> {
         let _ = self.ready?;
         let until = self.hold_until?;
@@ -126,7 +126,7 @@ pub(super) fn waiter_due(w: &TurnWaiter, now: Instant, lim: TurnLimits) -> bool 
 }
 
 /// The waiter that gets the card next, honoring any active anti-thrash switch hold.
-// TODO(rusty-bends-overhaul): prove that while hold_remaining(now).is_some() for ready == Some(r),
+// TODO(proof #1217): prove that while hold_remaining(now).is_some() for ready == Some(r),
 // only waiters with w.model == r can be selected (in arrival order), never a different model,
 // and once now >= hold_until, standard verified turn_rank resumes without starving non-resident waiters.
 pub(super) fn next_turn_with_hold(
@@ -229,7 +229,7 @@ impl TurnQueue {
 
     /// Closes (`true`) or opens the gate that stops every turn from starting while the card is to
     /// go back between two requests.
-    // TODO(rusty-bends-overhaul): while the gate is closed no waiter is granted a turn and blocks()
+    // TODO(proof #1217): while the gate is closed no waiter is granted a turn and blocks()
     // is true; opening it grants the next turn by the unchanged turn rules.
     pub(super) fn set_gate(&self, closed: bool) {
         let mut st = self.mu.lock().unwrap();
@@ -520,7 +520,7 @@ pub(super) fn drive_lanes(state: Arc<AppState>, idx: usize) {
             state.publish_engine_event();
             // The requests that came while the engine closed had no part in it. Where the card is well
             // the model is loaded again for them, as for one that comes a moment later.
-            // TODO(rusty-bends-overhaul): every load follows a session that ended a request of its own, so
+            // TODO(proof #1217): every load follows a session that ended a request of its own, so
             // no request is loaded for twice without one more failing.
             if taken && state.slot.lock().unwrap().teardown_failed.is_none() {
                 state.lanes.engine_gone(idx);
@@ -553,11 +553,11 @@ pub(super) fn drive_lanes(state: Arc<AppState>, idx: usize) {
             );
         }
         state.publish_engine_event();
-        match crate::verified::ln_session_after(res.is_ok(), yielded, ended) {
+        match crate::decisions::ln_session_after(res.is_ok(), yielded, ended) {
             // the waiter that is due takes the card; this session's requests wait for its next turn
-            crate::verified::SessionAfter::SaAgain => continue,
+            crate::decisions::SessionAfter::SaAgain => continue,
             // the engine stopped before its feed ended the session: what still waits fails
-            crate::verified::SessionAfter::SaFail => {
+            crate::decisions::SessionAfter::SaFail => {
                 let why = res
                     .err()
                     .unwrap_or_else(|| "the lane session ended".to_string());
@@ -565,7 +565,7 @@ pub(super) fn drive_lanes(state: Arc<AppState>, idx: usize) {
                 state.publish_engine_event();
                 return;
             }
-            crate::verified::SessionAfter::SaDone => {
+            crate::decisions::SessionAfter::SaDone => {
                 // the session's connections ended while it held the card: the host-RAM tier's
                 // save of every lane gets its idle time now
                 state.idle_work();

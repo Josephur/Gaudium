@@ -23,7 +23,7 @@ use crate::synapse::device::HpuDevice;
 use crate::synapse::ffi::{SynDataType, SynapseApi};
 use crate::synapse::graph::{CompiledRecipe, GraphBuilder};
 use crate::synapse::recipe_cache::RecipeCache;
-use crate::verified::{self as v, HbmCat};
+use crate::decisions::{self as v, HbmCat};
 
 /// Command-line mode flag.
 pub const FLAG: &str = "--mme-selftest";
@@ -52,7 +52,7 @@ const BF16_BYTES: [u64; 3] = [
     (N_DIM * M_ROWS * 2) as u64,
 ];
 
-// TODO(rusty-bends-overhaul): Each shared allocation covers both sequential GEMM shapes.
+// TODO(proof #1217): Each shared allocation covers both sequential GEMM shapes.
 fn shared_bytes(v2: bool) -> [u64; 3] {
     let [a, b, c] = BF16_BYTES;
     if v2 {

@@ -64,7 +64,7 @@ pub(super) mod cases {
     fn every_choice_returns_the_generation_it_reads() {
         let h = harness();
         let n = 5usize;
-        let runs = crate::verified::ch_runs(n as u64, true) as usize;
+        let runs = crate::decisions::ch_runs(n as u64, true) as usize;
         for _ in 0..runs {
             h.script("hm</think>\n\nRun {seed}.");
         }
@@ -650,6 +650,28 @@ pub(super) mod cases {
         let hello = json::parse_json(&h.state.hello_json()).unwrap();
         assert_eq!(s(&hello, &["ui", "gaudium"]), "/");
         assert!(matches!(at(&hello, &["ui", "llama"]), JsonValue::Null));
+        assert!(matches!(at(&hello, &["ui", "page"]), JsonValue::Null), "no Web UI, no page");
+    }
+
+    /// The page carries the identity the hello names, so that one left open over an update sees that it is old.
+    #[test]
+    fn the_page_and_the_hello_name_the_same_identity() {
+        let dir = std::env::temp_dir().join(format!("gaudium-page-identity-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("js")).unwrap();
+        std::fs::write(dir.join("index.html"), "<head><meta name=\"gaudium-page\" content=\"\"></head>").unwrap();
+        std::fs::write(dir.join("js").join("app.js"), "export {};").unwrap();
+        let ui = dir.clone();
+        let h = configured_harness(move |cfg| cfg.ui_dir = Some(ui));
+        let hello = json::parse_json(&h.state.hello_json()).unwrap();
+        let id = s(&hello, &["ui", "page"]).to_string();
+        assert_eq!(id.len(), 16);
+        for path in ["/", "/index.html", "/ui/"] {
+            let (status, _, body) =
+                plain_exchange(&h.state, &format!("GET {path} HTTP/1.1\r\nHost: localhost"), "");
+            assert_eq!(status, 200, "{path}");
+            assert!(body.contains(&format!("content=\"{id}\"")), "{path}: {body}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

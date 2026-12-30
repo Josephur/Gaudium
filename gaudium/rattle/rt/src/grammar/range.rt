@@ -228,7 +228,7 @@ fn bound(v: Value, key: u8) -> Result<Option<i128>, RangeWrong> {
     }
 }
 
-// TODO(rusty-bends-overhaul): a range that is accepted holds a value, a multiple of its step if it has one, and its
+// TODO(proof #1217): a range that is accepted holds a value, a multiple of its step if it has one, and its
 // ends, its step's remainder and its places stay inside what the automaton follows.
 fn bounds(l: &Limits) -> Result<Bounds, RangeWrong>
     ensures inside {
@@ -314,7 +314,7 @@ pub extern "C" fn gr_grammar_range(limits: &Limits, out: &mut Ranged) {
 
 /// As `Range::holds`: the number lies in the range and on its step. `false` for a range that `gr_grammar_range`
 /// never gives.
-// TODO(rusty-bends-overhaul): true only for a number between the ends that is a multiple of the step.
+// TODO(proof #1217): true only for a number between the ends that is a multiple of the step.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_grammar_holds(range: &Range, v: &Value) -> bool {
     let Some(x) = scaled(*v) else { return false };

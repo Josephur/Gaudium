@@ -151,7 +151,7 @@ impl TreeShape {
         Ok(())
     }
 
-    /// Validates caterpillar adapter bounds against the Bend 2 verified `validate_draft_tree`.
+    /// Validates caterpillar adapter bounds with `validate_draft_tree` of the decision crate.
     pub fn validate_caterpillar(
         &self,
         max_nodes: u64,
