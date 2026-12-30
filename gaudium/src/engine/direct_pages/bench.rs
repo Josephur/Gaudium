@@ -363,10 +363,11 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                 let pages = if ring { 1 } else { 2 };
                 let units = 2 * pages as u64;
                 let (part, stats) = (h.take(units * pu)?, h.take(units * su)?);
+                let places = [h.take(SLOT)?, h.take(SLOT)?];
                 let mut sums = |joined: bool| -> Result<Vec<u8>, Error> {
                     let dag = session.prepare_tiled_windows_reusing(&[], |b| {
                         let mut nodes = Vec::new();
-                        let mut pipe = RowPipeline::new(&kernels, rows as u32, DIM, scores, probs)?;
+                        let mut pipe = RowPipeline::new(&kernels, rows as u32, DIM, scores, probs)?.with_places(&places)?;
                         let cursor = line_at.subspan(0, 4)?;
                         let mask = |page: usize| if ring {
                             RowMask::Ring { cursor, block_t: block as u32, t0: 0, window: 2048, ring: keys as u32 }

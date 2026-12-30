@@ -692,6 +692,21 @@ fn joined_pages(room: u64, heads: usize, pages: usize) -> usize {
     if heads != PAIR || room < heads as u64 { 0 } else { ((room / heads as u64) as usize).min(pages) }
 }
 
+/// The launches of a run, each as its first unit, its heads and its pages: joined ones while there is a place of its own for the
+/// scores of each (`places`, of `room` units), else one for each unit.
+///
+/// A program may write scores again only with a write that covers all that was read there. The scores of a joined launch are read
+/// at once and written head by head, so no launch may take the place of an earlier one.
+// TODO(proof #1217): the launches cover every unit once, in order; a joined one fits into its place, and there are at most `places`.
+fn launches(room: u64, places: usize, heads: usize, pages: usize) -> Vec<(usize, usize, usize)> {
+    // (all launches of one size: a slot of probabilities is written again as a whole)
+    let joined = (1..=joined_pages(room, heads, pages)).rev().find(|n| pages.is_multiple_of(*n)).unwrap_or(0);
+    if joined == 0 || pages.div_ceil(joined) > places {
+        return (0..heads * pages).map(|u| (u, 1, 1)).collect();
+    }
+    (0..pages).step_by(joined).map(|p| (p * heads, heads, joined)).collect()
+}
+
 /// Queries-as-rows pipeline over `N` score slots and `N` probability slots, taken in turns.
 ///
 /// Issue order: `Q K^T[i] -> P V[i - N + 1] -> softmax[i]`. The matrix engine works through its
@@ -709,6 +724,10 @@ pub(crate) struct RowPipeline<'a, 'k, const N: usize = 2> {
     next: usize,
     held: std::collections::VecDeque<(Vec<Operation>, usize, usize)>,
     fp8: bool,
+    /// Places for the scores of joined launches, one for each, that no launch has taken yet.
+    places: std::collections::VecDeque<Span>,
+    /// The units of a launch, once there was one: a slot of probabilities is written again in the same size.
+    units: Option<u32>,
 }
 
 impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
@@ -741,7 +760,21 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
             next: 0,
             held: Default::default(),
             fp8: kernels.fp8,
+            places: Default::default(),
+            units: None,
         })
+    }
+
+    /// With `places` for the scores of joined launches ([`Self::run`]), all of one size.
+    // TODO(proof #1217): the places are pairwise disjoint and overlap no slot.
+    pub(crate) fn with_places(mut self, places: &[Span]) -> Result<Self, Error> {
+        let slots = [self.score_slots, self.prob_slots].concat();
+        let apart = places.iter().enumerate().all(|(i, p)| slots.iter().chain(&places[..i]).all(|o| !o.overlaps(*p)));
+        if !apart || places.iter().any(|p| p.bytes() != places[0].bytes()) {
+            return Err("the scores of joined launches need disjoint places of one size".into());
+        }
+        self.places = places.iter().copied().collect();
+        Ok(self)
     }
 
     fn release(&mut self, nodes: &mut Vec<Node>) -> Option<usize> {
@@ -816,16 +849,9 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
             return Err(format!("a run of {pages} pages and {heads} heads has {} key pages", r.keys.len()).into());
         }
         let unit = matrix_bytes(self.rows, r.key_rows, 2);
-        let slot = self.score_slots.iter().chain(&self.prob_slots).map(|s| s.bytes()).min().unwrap_or(0);
-        let joined = joined_pages(slot / unit, heads, pages);
+        let room = self.prob_slots.iter().chain(self.places.front()).map(|s| s.bytes()).min().unwrap_or(0) / unit;
         let (part, stat) = (matrix_bytes(self.rows, 256, 4), matrix_bytes(self.rows, 128, 4));
-        // (first unit, heads and pages of each launch)
-        let launches: Vec<(usize, usize, usize)> = if joined == 0 {
-            (0..heads * pages).map(|u| (u, 1, 1)).collect()
-        } else {
-            (0..pages).step_by(joined).map(|p| (p * heads, heads, joined.min(pages - p))).collect()
-        };
-        for (i, (first, h, n)) in launches.into_iter().enumerate() {
+        for (i, (first, h, n)) in launches(room, self.places.len(), heads, pages).into_iter().enumerate() {
             let (page, head, units) = (first / heads, first % heads, h * n);
             let one = RowRun {
                 queries: &r.queries[head..head + h],
@@ -853,7 +879,17 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
         let one_sc = matrix_bytes(self.rows, u.key_rows, 2);
         let el: u64 = if self.fp8 { 1 } else { 2 };
         let one_pr = matrix_bytes(self.rows, u.key_rows, el);
-        let sc = self.score_slots[slot].subspan(0, u64::from(units) * one_sc)?;
+        let before = *self.units.get_or_insert(units);
+        if before != units {
+            return Err(format!("a program of row attention launches {before} units and then {units}").into());
+        }
+        // (a place of its own has no earlier reader to wait for)
+        let (scores, reader) = if units == 1 {
+            (self.score_slots[slot], self.last_sm[slot])
+        } else {
+            (self.places.pop_front().ok_or("a joined launch of row attention has no place for its scores")?, None)
+        };
+        let sc = scores.subspan(0, u64::from(units) * one_sc)?;
         let pr = self.prob_slots[slot].subspan(0, u64::from(units) * one_pr)?;
         let stats_out = u.stats.subspan(0, u64::from(units) * 64 * 2 * u64::from(self.rows) * 4)?;
 
@@ -881,7 +917,7 @@ impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
             sm_after.push(nodes.len());
             nodes.push(Node {
                 op: Operation::Gemm(qk),
-                after: self.last_sm[slot].into_iter().collect(),
+                after: reader.into_iter().collect(),
             });
         }
 
@@ -974,6 +1010,29 @@ mod tests {
             let s = softmax_box(rows, groups);
             assert!(s[0] >= 2 && s[0] % 2 == 0 && s[0] <= rows, "softmax ({rows},{groups}) -> {s:?}");
         }
+    }
+
+    #[test]
+    fn a_run_is_joined_only_where_every_launch_has_a_place_for_its_scores() {
+        for room in [1u64, 2, 3, 4, 8, 16] {
+            for places in [0usize, 1, 2, 4] {
+                for heads in [1usize, 2] {
+                    for pages in 1..=4usize {
+                        let all = launches(room, places, heads, pages);
+                        // every unit once, in order
+                        let units: Vec<usize> = all.iter().flat_map(|&(first, h, n)| first..first + h * n).collect();
+                        assert_eq!(units, (0..heads * pages).collect::<Vec<_>>(), "{room} {places} {heads} {pages}");
+                        let joined = all.iter().filter(|(_, h, n)| h * n > 1).count();
+                        assert!(joined == 0 || joined == all.len() && joined <= places, "{room} {places} {heads} {pages}");
+                        assert!(all.iter().all(|(_, h, n)| (h * n) as u64 <= room.max(1)));
+                    }
+                }
+            }
+        }
+        assert_eq!(launches(8, 1, 2, 4), [(0, 2, 4)]);
+        assert_eq!(launches(4, 3, 2, 3), [(0, 2, 1), (2, 2, 1), (4, 2, 1)]);
+        assert_eq!(launches(8, 0, 2, 4).len(), 8);
+        assert_eq!(launches(2, 4, 2, 4), [(0, 2, 1), (2, 2, 1), (4, 2, 1), (6, 2, 1)]);
     }
 
     #[test]

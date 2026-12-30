@@ -2016,7 +2016,7 @@ fn append_decode_swa_nodes(
     idx_in_group: usize,
 ) -> Result<()> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
     for (v, layout) in &views.lanes {
         let (ls, pg) = (&layout.layers[layer], &layout.pages);
         pipe.run(b, nodes, &RowRun {
@@ -2215,7 +2215,7 @@ fn decode_chunk_nodes(
     first: bool,
 ) -> Result<Vec<Node>> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
     let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
     for (v, layout) in &views.lanes {
         let pg = &layout.pages;
@@ -2395,7 +2395,7 @@ fn prepare_decode_quad_dag(
     let queries = v.head_queries()?;
     let what = format!("decode_quad(t={},l={},c0={})", v.t, layer, c0);
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
+        let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
         let mut nodes = Vec::with_capacity(DECODE_QUAD_CHUNKS * (PF_PAGES * N_KV_HEADS as usize * 3 + 1));
         let mut prev_combine: Option<usize> = None;
         let emit_combine = |nodes: &mut Vec<Node>, prev: &mut Option<usize>, slot_i: usize| -> Result<()> {
@@ -4001,7 +4001,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA
     // scores/probs/part[0]/stats[0] [39..47.75M) = 50,069,504 B <= 50,329,600 B stock SRAM.
     let lbf16_sram = if layout.lbf16.is_some() {
-        2 * LBF16_BANK_BYTES + 4 * ds + swp + sws
+        2 * LBF16_BANK_BYTES + (4 + layout.pages.row_scores.len() as u64) * ds + swp + sws
     } else {
         0
     };
@@ -4055,6 +4055,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_probs = [take_lb(ds)?, take_lb(ds)?];
         layout.pages.decode_swa_part[0] = take_lb(swp)?;
         layout.pages.decode_swa_stats[0] = take_lb(sws)?;
+        layout.pages.row_scores = [take_lb(ds)?, take_lb(ds)?, take_lb(ds)?, take_lb(ds)?];
         let mut full_off = 0u64;
         let mut take_full = |len: u64| -> Result<Span> {
             let sp = sram.span().subspan(full_off, len)?;
@@ -4077,6 +4078,7 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
         layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
         layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
+        layout.pages.row_scores = [take_dec(ds)?, take_dec(ds)?, take_dec(ds)?, take_dec(ds)?];
     }
     Ok(sram)
 }

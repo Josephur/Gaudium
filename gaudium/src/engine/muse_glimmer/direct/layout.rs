@@ -447,6 +447,9 @@ pub(super) struct PagesScratch {
     pub(super) stage_v: Span,
     /// Decode ping-pong BF16 scores `[256 x 4096]` each (SRAM `[0..4 MiB)`).
     pub(super) decode_scores: [Span; PF_SLOTS],
+    /// The scores of the joined launches of a one-row step, one place for each launch of a program: no slot can be written again
+    /// head by head once a launch has read it as a whole.
+    pub(super) row_scores: [Span; DECODE_QUAD_SLOTS],
     /// Decode ping-pong BF16 probabilities `[256 x 4096]` each (SRAM `[4..8 MiB)`).
     pub(super) decode_probs: [Span; PF_SLOTS],
     /// Decode single-assignment chunk PV256 partials `[256, 256, 8]` F32 x 4 (SRAM `[8..16 MiB)`).
@@ -1251,7 +1254,7 @@ impl ModelLayout {
             let dec_stats_bytes = PF_PAGES as u64 * nkv * b_rows * 128 * 4;
             let dec_acc_bytes = nkv * b_rows * dh * 4;
             let pf_acc_bytes = units * pm * dh * 4;
-            PagesScratch {
+            let mut pages = PagesScratch {
                 group_cursors: a.alloc(u64::from(MAX_CHUNKS) * CACHE_LINE)?,
                 stage_cursor: a.alloc(CACHE_LINE)?,
                 stage_k: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
@@ -1260,6 +1263,8 @@ impl ModelLayout {
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                 ],
+                // (set below)
+                row_scores: [pf_ao_flat; DECODE_QUAD_SLOTS],
                 decode_probs: [
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
@@ -1306,7 +1311,13 @@ impl ModelLayout {
                 ],
                 pf_swa_part_b: a.alloc(units * pm * 256 * 4)?,
                 pf_swa_stats_b: a.alloc(units * pm * 128 * 4)?,
+            };
+            // (a writing step runs beside no prompt program, so its scores may lie where those have theirs)
+            let place = pages.pf_slots.first::<1>()[0][0];
+            for (i, scores) in pages.row_scores.iter_mut().enumerate() {
+                *scores = place.subspan(i as u64 * PagesScratch::DECODE_SLOT_BYTES, PagesScratch::DECODE_SLOT_BYTES)?;
             }
+            pages
         };
         let pf_o_buf = a.alloc(bf16_bytes(h * pr))?;
         let pf_mlp_gate = a.alloc(bf16_bytes(inter * pr))?;

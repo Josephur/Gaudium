@@ -1716,7 +1716,7 @@ impl Build<'_, '_> {
         }
         let (l0, n) = groups[gi];
         marks.push((nodes.len(), format!("layer {l} ring units of lanes {l0}..{}", l0 + n)));
-        let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
+        let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?.with_places(&slots.places)?;
         for lane in l0..l0 + n {
             let (_, v) = layout.lane_cache(l, lane)?;
             let (partial, stats) = pg.units(l0, n, 0, lane)?;
@@ -1762,7 +1762,7 @@ impl Build<'_, '_> {
     ) -> Result<Vec<Node>> {
         let layout = self.layout;
         let pg = layout.paged().ok_or("paged program on a single-shot layout")?;
-        let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?;
+        let mut pipe = RowPipeline::new(rk, ROWS_Q, HEAD_DIM, slots.scores, slots.probs)?.with_places(&slots.places)?;
         let mut nodes = Vec::with_capacity(3 * (LANE_UNITS * u64::from(n)) as usize + 1);
         for page in 0..PF_PAGES as u32 {
             for lane in l0..l0 + n {
@@ -1815,14 +1815,27 @@ impl Build<'_, '_> {
 struct RowSlots {
     scores: [Span; 2],
     probs: [Span; 2],
+    /// A place for the scores of each launch of a program, behind the slots: one for each page of a lane.
+    places: [Span; LANE_LAUNCHES],
+}
+
+/// The launches of the widest program of the lanes: a page or a ring of a lane each.
+const LANE_LAUNCHES: usize = max(LANES_PER_RING_PROGRAM as usize, LANES_PER_CHUNK_PROGRAM as usize * PF_PAGES);
+
+const fn max(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
 }
 
 impl RowSlots {
-    // TODO(proof #1217): the four slots are disjoint and inside the SRAM buffer.
+    // TODO(proof #1217): the slots and the places are disjoint and inside the SRAM buffer.
     fn carve(sram: Span) -> Result<Self> {
         let slot = u64::from(PF_PAGE) * u64::from(ROWS_Q) * u64::from(N_KV_HEADS) * 2;
         let at = |i: u64| sram.subspan(i * slot, slot);
-        Ok(Self { scores: [at(0)?, at(1)?], probs: [at(2)?, at(3)?] })
+        let mut places = [at(4)?; LANE_LAUNCHES];
+        for (i, place) in places.iter_mut().enumerate() {
+            *place = at(4 + i as u64)?;
+        }
+        Ok(Self { scores: [at(0)?, at(1)?], probs: [at(2)?, at(3)?], places })
     }
 
     fn reuse(&self) -> Vec<Span> {
@@ -3883,7 +3896,8 @@ mod tests {
         Fp32Gemm::new(16, PF_PAGE, 256, BLayout::Kn, bf(sc, PF_PAGE), bf(v, 256),
             Fp32Matrix::new(part.address(), part.bytes(), 256)).unwrap();
         let slots = RowSlots::carve(take(ZERO_TILE)).unwrap();
-        let r = slots.reuse();
+        let r = [slots.reuse(), slots.places.to_vec()].concat();
+        assert_eq!(slots.places.len(), 16);
         assert!(r.iter().enumerate().all(|(i, a)| r[..i].iter().all(|b| !a.overlaps(*b))));
         assert!(r.iter().all(|s| s.bytes() == u64::from(N_KV_HEADS) * 16 * 4096 * 2));
     }
