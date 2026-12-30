@@ -9,6 +9,7 @@ pub(crate) fn usable(total: u64, driver_base: u64, spare: u64) -> Option<u64>
     ensures within { (r : ℕ) → result ≡ Some r → r ≤ total }
     ensures exact { (r : ℕ) → result ≡ Some r → driver_base + spare ≤ total → r + (driver_base + spare) ≡ total }
     ensures nothing { (r : ℕ) → result ≡ Some r → total ≤ driver_base + spare → r ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < driver_base + spare }
 {
     let Some(taken) = sum(driver_base, spare) else { return None };
     Some(if taken <= total { total - taken } else { 0 })
@@ -33,6 +34,7 @@ pub(crate) fn fit(planned: u64, usable: u64) -> Fit
 /// `ln_plan_bytes`: `n` lanes beside what they share.
 pub(crate) fn plan_bytes(n: u64, lane_bytes: u64, shared: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ shared + n * lane_bytes }
+    ensures none { result ≡ None → 18446744073709551615 < shared + n * lane_bytes }
 {
     let Some(lanes) = product(n, lane_bytes) else { return None };
     sum(shared, lanes)
@@ -48,6 +50,7 @@ pub(crate) fn plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> u8
     ensures fits { result ≡ 1 → shared + n * lane_bytes ≤ usable }
     ensures short { result ≡ 0 → usable < shared + n * lane_bytes }
     ensures flag { result ≤ 2 }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < shared + n * lane_bytes }
 {
     match plan_bytes(n, lane_bytes, shared) {
         Some(bytes) => if bytes <= usable { FITS } else { SHORT },
@@ -78,6 +81,7 @@ pub(crate) fn host_budget_fits(budget: u64, pinned: u64, available: u64) -> bool
 /// `hbm_ledger_total`: the five kinds of bytes of the ledger together.
 pub(crate) fn ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ weights + kv + checkpoints + scratch + other }
+    ensures none { result ≡ None → 18446744073709551615 < weights + kv + checkpoints + scratch + other }
 {
     let Some(a) = sum(scratch, other) else { return None };
     let Some(b) = sum(checkpoints, a) else { return None };
@@ -91,6 +95,7 @@ pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
     ensures near { (r : ℕ) → result ≡ Some r → 0 < align → r < x + align }
     ensures whole { (r : ℕ) → result ≡ Some r → 0 < align → r % align ≡ 0 }
     ensures plain { (r : ℕ) → result ≡ Some r → align ≡ 0 → r ≡ x }
+    ensures none { result ≡ None → (0 < align) × (18446744073709551615 < x + align) }
 {
     if align == 0 {
         return Some(x);
@@ -105,6 +110,7 @@ pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
 /// `kv_row_bytes`: a row of `heads` heads of `width` elements of `elem` bytes.
 pub(crate) fn kv_row_bytes(heads: u64, width: u64, elem: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ heads * width * elem }
+    ensures none { result ≡ None → 0 < elem → 18446744073709551615 < heads * width * elem }
 {
     let Some(elements) = product(heads, width) else { return None };
     product(elements, elem)
@@ -122,6 +128,7 @@ pub(crate) fn range_inside(off: u64, len: u64, bytes: u64) -> bool
 pub(crate) fn piece_len(done: u64, len: u64, piece: u64) -> u64
     ensures no_more { result ≤ piece }
     ensures inside { done ≤ len → done + result ≤ len }
+    ensures all_that_fits { result < piece → done ≤ len → done + result ≡ len }
 {
     let left = if done <= len { len - done } else { 0 };
     if piece < left { piece } else { left }

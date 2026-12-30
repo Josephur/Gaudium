@@ -2,6 +2,9 @@
 //! itself is a loop, and what the guard of a request does about either. One step at a time as the Rust functions
 //! (`cb_*` of `gaudium_base::decisions`), the guard as a whole table, and a reply as a whole run.
 #![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
 use super::{num, product, Num};
 
 pub(crate) const FINITE: u8 = 0;
@@ -28,6 +31,12 @@ pub(crate) fn kind_of(bits: u64) -> u8
 /// `first_bad`: where the first logit of a row is that is no number, or the length of the row.
 pub(crate) fn first_bad(row: &[u16]) -> usize
     ensures inside { result ≤ length row.now }
+    ensures finite_before {
+        (at : ℕ) → (bits : ℕ) → at < result → get_elem? row.now at ≡ Some bits → (bits / 128) % 256 < 255
+    }
+    ensures bad_there {
+        (bits : ℕ) → result < length row.now → get_elem? row.now result ≡ Some bits → (bits / 128) % 256 ≡ 255
+    }
 {
     let mut i = 0;
     while i < row.len() {
@@ -45,6 +54,8 @@ pub(crate) fn loop_need(period: u64, cycles: u64, span: u64) -> Option<u64>
     ensures off { cycles ≡ 0 → result ≡ Some 0 }
     ensures periods { (r : ℕ) → result ≡ Some r → 0 < cycles → cycles * period ≤ r }
     ensures tokens { (r : ℕ) → result ≡ Some r → 0 < cycles → span ≤ r }
+    ensures none { result ≡ None → 18446744073709551615 < cycles * period }
+    ensures no_more { (r : ℕ) → result ≡ Some r → 0 < cycles → (r ≡ cycles * period) ⊎ (r ≡ span) }
 {
     if cycles == 0 {
         return Some(0);
@@ -139,6 +150,7 @@ pub(crate) fn guard_step(kind: u8, value: u64, ev: u8, max_nudges: u64) -> Guard
 /// `cb_ring_slot`: where snapshot `seq` goes in a ring of `cap`.
 pub(crate) fn ring_slot(seq: u64, cap: u64) -> u64
     ensures inside { 0 < cap → result < cap }
+    ensures in_turn { 0 < cap → (seq / cap) * cap + result ≡ seq }
 {
     if cap == 0 { seq } else { seq % cap }
 }

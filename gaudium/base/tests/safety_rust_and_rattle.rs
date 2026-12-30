@@ -7,7 +7,7 @@ use gaudium_base::both::{self, Dice, Part, Same};
 use gaudium_base::prefix_park::plan::{self, SlotAsk};
 use gaudium_base::decisions as v;
 use gaudium_rattle::safety::{circuit_breaker as cb, prefix_park as park, snapshot_mem as mem, snapshot_slots as slots};
-use std::panic::{catch_unwind, UnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, UnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The answers that the cases must reach, each many times: a test of refusals alone would show little.
@@ -46,19 +46,26 @@ fn near(d: &mut Dice, x: u64) -> u64 {
 }
 
 /// What Rust answers, or none where it ends the process over a number that does not fit 64 bits. That panic alone
-/// is not written: any other is.
+/// counts as none and is not written. Any other goes on and fails the test.
 fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
+    fn no_number(why: &(dyn std::any::Any + Send)) -> bool {
+        let text = why.downcast_ref::<String>().map(String::as_str).or_else(|| why.downcast_ref::<&str>().copied());
+        text == Some("a number past 64 bits")
+    }
     static QUIET: std::sync::Once = std::sync::Once::new();
     QUIET.call_once(|| {
         let written = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let text = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
-            if !text.is_some_and(|t| t.contains("a number past 64 bits")) {
+            if !no_number(info.payload()) {
                 written(info)
             }
         }));
     });
-    let answer = catch_unwind(f).ok();
+    let answer = match catch_unwind(f) {
+        Ok(answer) => Some(answer),
+        Err(why) if no_number(&*why) => None,
+        Err(why) => resume_unwind(why),
+    };
     reached(9, answer.is_none());
     answer
 }
