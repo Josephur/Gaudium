@@ -56,7 +56,7 @@ pub const NEMOCHONK_TILE_ROWS: u32 = 1_024;
 const PREFILL_ROWS_ENV: &str = "GAUDIUM_NEMO_PREFILL_ROWS";
 
 /// The tile width asked for under either name.
-// TODO(rusty-bends-overhaul): two names that ask for different widths are refused, neither is dropped.
+// TODO(proof #1217): two names that ask for different widths are refused, neither is dropped.
 fn tile_word(tile: Option<String>, rows: Option<String>) -> Result<Option<String>, String> {
     let asked = |v: Option<String>| v.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
     match (asked(tile), asked(rows)) {
@@ -117,7 +117,7 @@ pub const PREFILL_POOL_PIN_ENV: &str = "GAUDIUM_NEMO_PREFILL_POOL_PIN";
 pub const POOL_PIN_DECODE_RESERVE_PAGES: u64 = 2_048;
 
 /// Parses [`PREFILL_POOL_PIN_ENV`], failing closed on any value outside `{0, 1}`.
-// TODO(rusty-bends-overhaul): returns only Ok(false) for unset/empty/"0" and Ok(true) for "1".
+// TODO(proof #1217): returns only Ok(false) for unset/empty/"0" and Ok(true) for "1".
 pub fn parse_prefill_pool_pin(raw: Option<&str>) -> Result<bool, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(false);
@@ -159,7 +159,7 @@ impl PrefillTilePolicy {
 }
 
 /// Parses [`PREFILL_TILE_ENV`], failing closed on any value outside `{1024, 2048, 4096, 8192, auto}`.
-// TODO(rusty-bends-overhaul): returns only Auto or Fixed(1024 | 2048 | 4096 | 8192).
+// TODO(proof #1217): returns only Auto or Fixed(1024 | 2048 | 4096 | 8192).
 pub fn parse_prefill_tile_policy(raw: Option<&str>) -> Result<PrefillTilePolicy, String> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(PrefillTilePolicy::Fixed(NEMOCHONK_TILE_ROWS));
@@ -186,7 +186,7 @@ pub fn resolve_prefill_tile_policy() -> Result<PrefillTilePolicy, String> {
 
 /// [`parse_prefill_tile_policy`] for a process with `tiles`: where a stage keeps two widths
 /// resident and no width was asked for, the engine chooses it ([`two_width_rows`]).
-// TODO(rusty-bends-overhaul): a width that was asked for is the policy; Auto without being asked
+// TODO(proof #1217): a width that was asked for is the policy; Auto without being asked
 // only where two widths are resident.
 fn tile_policy_of(raw: Option<&str>, tiles: crate::engine::nemochonk::cards::prefill_cache::TileOptions) -> Result<PrefillTilePolicy, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
@@ -206,7 +206,7 @@ pub(crate) fn prefill_slot_h() -> Result<u32, String> {
 /// A load's tile width and what `plan` makes of it. A width the engine chose itself
 /// ([`narrow_tiles_instead`]) that the load has no plan for, by its memory or its formats, gives
 /// way to tiles of 1,024 rows, with a line in the log if `log`; any other width fails with its numbers.
-// TODO(rusty-bends-overhaul): the launch and the check before it plan the same width for one load.
+// TODO(proof #1217): the launch and the check before it plan the same width for one load.
 pub(crate) fn with_admitted_tiles<T>(
     policy: PrefillTilePolicy,
     tile_rows: u32,
@@ -228,7 +228,7 @@ pub(crate) fn with_admitted_tiles<T>(
 
 /// Parses [`PREFILL_TILE_ENV`] as a fixed tile width (`1024`, `2048`, `4096`, `8192`).
 /// Note: callers that also support `auto` should use [`parse_prefill_tile_policy`].
-// TODO(rusty-bends-overhaul): returns only 1024, 2048, 4096 or 8192 (multiples of 1024 and <= V2_MAX_WIDE_MOE_ROWS).
+// TODO(proof #1217): returns only 1024, 2048, 4096 or 8192 (multiples of 1024 and <= V2_MAX_WIDE_MOE_ROWS).
 pub fn parse_prefill_tile_rows(raw: Option<&str>) -> Result<u32, String> {
     match parse_prefill_tile_policy(raw)? {
         PrefillTilePolicy::Fixed(n) => Ok(n),
@@ -253,7 +253,7 @@ pub fn resolve_prefill_tile_rows() -> Result<u32, String> {
 /// - Multi-card (`world_size >= 2`, e.g., 4-card Flash): `1,024` for `<= 32K` (avoids 4-stage
 ///   pipeline fill/drain bubble on `8K–32K`), `2,048` for `> 32K` when admitted within multi-bucket
 ///   zero-eviction command-page headroom.
-// TODO(rusty-bends-overhaul): always returns 1024 on world_size <= 1 and a value in {1024, 2048}
+// TODO(proof #1217): always returns 1024 on world_size <= 1 and a value in {1024, 2048}
 // strictly <= min(max_tile_rows, AUTO_MAX_PREFILL_TILE_ROWS) on world_size >= 2.
 pub fn adaptive_prompt_tile_rows(
     prompt_remain: usize,
@@ -271,7 +271,7 @@ pub fn adaptive_prompt_tile_rows(
 ///   unlocks `2,048` (and `4,096` when admitted by single-active-bucket fit) on both 1-card Nano
 ///   (`< 2K -> 1,024`, `2K..4K -> 2,048`, `>= 4K -> 4,096` clamped to `max_tile_rows`) and
 ///   multi-card Flash (`<= 32K -> 1,024`, `32K..64K -> 2,048`, `> 64K -> 4,096` clamped to `max_tile_rows`).
-// TODO(rusty-bends-overhaul): always returns a value in {1024, 2048, 4096, 8192} <= max_tile_rows
+// TODO(proof #1217): always returns a value in {1024, 2048, 4096, 8192} <= max_tile_rows
 // (and <= AUTO_MAX_PREFILL_TILE_ROWS when !pool_pin, or 1024 on world_size <= 1 when !pool_pin).
 pub fn adaptive_prompt_tile_rows_with_pool_pin(
     prompt_remain: usize,
@@ -321,7 +321,7 @@ pub fn adaptive_prompt_tile_rows_with_pool_pin(
 /// on multi-card clusters picks `2,048` only when `2 * prefill_cache + ALL stage wide_moe_cache
 /// + AUTO_CACHE_RESERVE_PAGES <= 32,766` across every stage (preventing bucket-transition /
 /// `want_last_row_head` `wide_moe_cache` eviction thrashing).
-// TODO(rusty-bends-overhaul): Auto returns only 1024 (world_size <= 1) or a width in {1024, 2048}
+// TODO(proof #1217): Auto returns only 1024 (world_size <= 1) or a width in {1024, 2048}
 // whose 2*prefill_p + all_moe_p + AUTO_CACHE_RESERVE_PAGES <= MAX_STOCK_SHARED_BYTES / 4096.
 pub fn resolve_arena_tile_rows_for_spec(
     policy: PrefillTilePolicy,
@@ -350,7 +350,7 @@ pub(crate) fn resolve_arena_tile_choice(
 
 /// [`resolve_arena_tile_rows_for_spec`] under `options`. With the pool pin the programs of one
 /// context length are resident, else those of two, and the widths above 2,048 are not considered.
-// TODO(rusty-bends-overhaul): Auto selects a width only if on every stage the prompt programs it
+// TODO(proof #1217): Auto selects a width only if on every stage the prompt programs it
 // keeps, all experts and the reserve stay within the pages of the stage's session; Fixed only one its settings admit.
 pub(crate) fn arena_tile_rows(
     policy: PrefillTilePolicy,
@@ -374,7 +374,7 @@ const TWO_WIDTH_RESERVE_PAGES: u64 = 16_384;
 /// [`TWO_WIDTH_RESERVE_PAGES`], the pages of every stage's session. No context length decides.
 /// Wider tiles gained nothing on the card (211 ms per 1,024 rows at 8,192 against 213 to 216).
 /// With no such width the load runs tiles of 1,024 rows, and the reason is returned for the log.
-// TODO(rusty-bends-overhaul): a width above 1,024 rows is returned only if both widths and the
+// TODO(proof #1217): a width above 1,024 rows is returned only if both widths and the
 // reserve fit the pages of every stage; otherwise 1,024 rows with the pages that were missing.
 fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usize, options: PrefillOptions) -> Result<(u32, Option<String>), String> {
     let (n, pool, users) = (spec.blocks.len(), options.tiles.pool_pages, lanes.max(1) as u64);
@@ -405,7 +405,7 @@ fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usiz
 /// Whether a load whose plan with tiles of `rows` did not fit its cards is planned again with
 /// tiles of 1,024 rows: an automatic load in the wide command area, where the engine chose the
 /// width. A width that was asked for, and a load elsewhere, fail with their numbers as before.
-// TODO(rusty-bends-overhaul): only a width the engine chose itself is ever replaced by a narrower one.
+// TODO(proof #1217): only a width the engine chose itself is ever replaced by a narrower one.
 fn narrow_tiles_instead(policy: PrefillTilePolicy, rows: u32, tiles: crate::engine::nemochonk::cards::prefill_cache::TileOptions) -> bool {
     policy.is_auto() && rows > NEMOCHONK_TILE_ROWS && tiles.two_resident()
 }
@@ -452,7 +452,7 @@ pub(crate) fn arena_tile_choice(
 
 /// Whether a stage whose session has `pool` command pages holds the prompt program of a tile wider
 /// than 1,024 rows beside the experts it keeps and the decode reserve; if not, that reserve.
-// TODO(rusty-bends-overhaul): a tile wider than 1,024 rows is admitted only if this holds for the
+// TODO(proof #1217): a tile wider than 1,024 rows is admitted only if this holds for the
 // pages of the session each stage opens.
 fn wide_tile_room(p: crate::engine::nemochonk::cards::prefill_cache::StagePages, tile_rows: u32, pool: u64) -> Result<(), u64> {
     // (tiles above 4,096 rows run with the pool pin, which keeps all experts resident)
@@ -466,7 +466,7 @@ fn wide_tile_room(p: crate::engine::nemochonk::cards::prefill_cache::StagePages,
 }
 
 /// Protocol ceiling. Every requested width must also pass per-stage placement and arena checks.
-// TODO(rusty-bends-overhaul): only 1..=16 lanes fitting every stage can reach live launch.
+// TODO(proof #1217): only 1..=16 lanes fitting every stage can reach live launch.
 pub const NEMOCHONK_MAX_LANES: usize = 16;
 /// Maximum context length per lane supported by NemoChonk (1,048,576 tokens).
 pub const NEMOCHONK_MAX_CTX: u64 = 1_048_576;
@@ -541,13 +541,13 @@ pub fn plan_from_dir(
 ///
 /// Both BF16 (default, `1,024 B/tok`) and FP8 group-128 (`528 B/tok`) attention K/V caches are
 /// supported on live Direct-SCAL workers.
-// TODO(rusty-bends-overhaul): only KvBf16 and KvFp8 (with kv_fp8_values == false) are admitted.
+// TODO(proof #1217): only KvBf16 and KvFp8 (with kv_fp8_values == false) are admitted.
 pub fn resolve_kv_format(
-    kv_dtype: crate::verified::KvDtype,
+    kv_dtype: crate::decisions::KvDtype,
     kv_fp8_values: bool,
 ) -> Result<crate::engine::nemochonk::spec::KvCacheFormat, String> {
     use crate::engine::nemochonk::spec::KvCacheFormat;
-    use crate::verified::KvDtype;
+    use crate::decisions::KvDtype;
     if kv_fp8_values {
         return Err(
             "NemoChonk Direct supports --kv-cache bf16 (default) or --kv-cache fp8, not mixed BF16 keys with FP8 values"
@@ -566,12 +566,12 @@ pub fn resolve_kv_format(
 
 /// Resolves an optional CLI/server `--indexer-cache` selection into the NemoChonk sparse-attention
 /// indexer key cache format (`None` keeps the default FP8 group-128 format).
-// TODO(rusty-bends-overhaul): only None, KvFp8, and KvBf16 are admitted for NemoChonk indexer keys.
+// TODO(proof #1217): only None, KvFp8, and KvBf16 are admitted for NemoChonk indexer keys.
 pub fn resolve_indexer_format(
-    indexer_kv_dtype: Option<crate::verified::KvDtype>,
+    indexer_kv_dtype: Option<crate::decisions::KvDtype>,
 ) -> Result<Option<crate::engine::nemochonk::spec::IndexerCacheFormat>, String> {
     use crate::engine::nemochonk::spec::IndexerCacheFormat;
-    use crate::verified::KvDtype;
+    use crate::decisions::KvDtype;
     match indexer_kv_dtype {
         None => Ok(None),
         Some(KvDtype::KvFp8) => Ok(Some(IndexerCacheFormat::Fp8Group128)),
@@ -645,14 +645,14 @@ pub fn plan_from_spec_with_kv(
 /// again: what `--precision` and this process's `GAUDIUM_NEMO_*` settings ask for together, or
 /// the refusal of a load that would not run what it was asked. Reads the checkpoint's description
 /// only; no card is opened.
-// TODO(rusty-bends-overhaul): the server's plan, the parent's placement, every card worker and the
+// TODO(proof #1217): the server's plan, the parent's placement, every card worker and the
 // model's description all have the formats this returns for the load's configuration.
 pub fn admitted_formats(cfg: &Qwen3Config, spec: &NemoChonkSpec) -> Result<(StageFormats, FormatSettings), String> {
     admitted_words(cfg.precision, cfg.lm_head)?;
     if cfg.fp8_calibrate || cfg.fp8_act.is_some() || cfg.fp8_cache.is_some() || cfg.kv_calibrate || cfg.kv_scales.is_some() {
         return Err("NemoChonk Direct does not consume external FP8 calibration, scales or caches".into());
     }
-    // TODO(rusty-bends-overhaul): no explicit drafter precision or calibration flag is silently
+    // TODO(proof #1217): no explicit drafter precision or calibration flag is silently
     // dropped on NemoChonk Direct.
     if cfg.step.draft_fp8.is_some() {
         return Err("NemoChonk Direct takes no --draft-fp8; GAUDIUM_NEMO_DRAFTER_LAYERS chooses the drafter's format".into());
@@ -879,7 +879,7 @@ pub(crate) fn plan_with_readers(
     }
     // On large tiles (`tile_rows > 1024`), verify pre-open command-page pool fit (`STOCK_SHARED_PAGES = 32,766`)
     // so no stage can exhaust DagSession's 128 MiB command pool mid-prompt (e.g. 1-card Nano at T=4096 + 1M).
-    // TODO(rusty-bends-overhaul): every admitted (stage, max_ctx, tile_rows, prefill_slot_h) keeps
+    // TODO(proof #1217): every admitted (stage, max_ctx, tile_rows, prefill_slot_h) keeps
     // its cached prefill program + active wide-MoE reserve strictly below MAX_STOCK_SHARED_BYTES / 4096.
     if tile_rows > NEMOCHONK_TILE_ROWS {
         for s in &placement.stages {
@@ -1071,7 +1071,7 @@ pub(crate) fn lookup_max_from_env() -> Result<usize, String> {
     parse_lookup_max(std::env::var_os(LOOKUP_MAX_ENV).as_deref(), direct)
 }
 
-// TODO(rusty-bends-overhaul): the anchor and all lookup candidates fit every admitted verify buffer.
+// TODO(proof #1217): the anchor and all lookup candidates fit every admitted verify buffer.
 pub(crate) fn validate_lookup_rows(width: usize, rows: u32) -> Result<(), String> {
     if width > 15 || width >= rows as usize {
         return Err(format!("{LOOKUP_MAX_ENV}={width} plus the anchor must fit {rows} verify rows (maximum 15 drafts)"));
@@ -1123,7 +1123,7 @@ pub(crate) fn wide_tiles_measured(
     Ok(formats.wide_tiles_measured(kv == crate::engine::nemochonk::spec::KvCacheFormat::Bf16, load))
 }
 
-// TODO(rusty-bends-overhaul): only draft batching defaults on and only literal 0 or 1 can override it.
+// TODO(proof #1217): only draft batching defaults on and only literal 0 or 1 can override it.
 fn scheduler_switch(name: &str, value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
     match value {
         None => Ok(name == BATCHED_DRAFT_ENV),
@@ -1136,7 +1136,7 @@ fn scheduler_switch(name: &str, value: Option<&std::ffi::OsStr>) -> Result<bool,
 /// Whether this load's writing steps of several users share one program. Resolved from the load's own
 /// formats, the same way in placement, scheduler and worker. The shared program reads its weights as
 /// they are, so it cannot run the lossless ones. With an FP8 target head it runs when asked for.
-// TODO(rusty-bends-overhaul): no packed step reads a compressed weight, and an explicit wish is kept
+// TODO(proof #1217): no packed step reads a compressed weight, and an explicit wish is kept
 // or refused before a card is opened.
 fn packed_step(raw: Option<&str>, formats: &StageFormats) -> Result<bool, String> {
     let reads_plain = !formats.lbf16_trunk && !formats.lbf16_head;
@@ -1176,7 +1176,7 @@ fn packed_steps_follow_the_formats_of_the_load() {
     }
 }
 
-// TODO(rusty-bends-overhaul): both placement and launch reserve every row of an enabled group.
+// TODO(proof #1217): both placement and launch reserve every row of an enabled group.
 fn step_rows(lanes: usize, single: u32, packed: bool, lookup_max: usize) -> u32 {
     let single = single.max(1 + lookup_max as u32);
     if lanes > 1 && packed { single.max(PACKED_MAX_ROWS) } else { single }
@@ -1185,7 +1185,7 @@ fn step_rows(lanes: usize, single: u32, packed: bool, lookup_max: usize) -> u32 
 /// Verify rows reserved for a load across pre-open placement, server routing, and live worker
 /// launch: built-in MTP reserves 8 verify rows even when `GAUDIUM_NEMO_LOOKUP_MAX=0`, while other
 /// loads reserve `max(4, drafter.max_draft_k() + 1)` before prompt-lookup and packed-step floors.
-// TODO(rusty-bends-overhaul): pre-open placement, server routing, and live worker launch compute
+// TODO(proof #1217): pre-open placement, server routing, and live worker launch compute
 // `max_step_rows` through this single rule.
 pub(crate) fn launch_step_rows(
     lanes: usize,
@@ -1247,7 +1247,7 @@ pub(crate) struct Admission {
 
 /// Admits a load of `cfg` or refuses it with the reason: the first step of [`place_load`], and the
 /// check of a start that has not asked a card for its memory yet.
-// TODO(rusty-bends-overhaul): a load refused here is refused by its launch, for the same reason.
+// TODO(proof #1217): a load refused here is refused by its launch, for the same reason.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn admit_load(cfg: &Qwen3Config) -> Result<Admission, String> {
     let pci_list = resolve_cards_list(cfg.cards.as_deref())?;
@@ -1335,7 +1335,7 @@ impl Placed {
 /// profile with more room for commands is made where one is chosen, and what gives way is logged; without
 /// it this is the plan of a start that only asks. `budgets`: the memory of each card, where the cards are
 /// not asked for it themselves.
-// TODO(rusty-bends-overhaul): the placement a start is told before it opens a card is the one its launch makes.
+// TODO(proof #1217): the placement a start is told before it opens a card is the one its launch makes.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn place_load(
     cfg: &Qwen3Config,
@@ -1362,7 +1362,7 @@ pub(crate) fn place_load(
         DrafterKind::None
     };
     let vision_max_patches = cfg.vision_max_patches;
-    if vision_max_patches > 0 && cfg.vision_device == crate::verified::VisDevice::VisHost {
+    if vision_max_patches > 0 && cfg.vision_device == crate::decisions::VisDevice::VisHost {
         return Err("NemoChonk Direct encodes images on the card only".into());
     }
     let loaded_vision = if vision_max_patches > 0 {
@@ -1458,7 +1458,7 @@ pub(crate) fn open_live_for_alias(
     direct_nic: Option<&Path>,
     model_label: &str,
 ) -> Result<Box<dyn GenEngine>, String> {
-    // TODO(rusty-bends-overhaul): a single-card queue lease never reaches a multi-card NemoChonk launch.
+    // TODO(proof #1217): a single-card queue lease never reaches a multi-card NemoChonk launch.
     if grant.is_some() && parse_pci_list(&resolve_cards_list(cfg.cards.as_deref())?)?.len() > 1 {
         return Err("a model on several cards (--cards, GAUDIUM_CARDS or IG_PCI) cannot wait in the card queue, which grants one card".into());
     }
@@ -1567,19 +1567,19 @@ pub(crate) fn open_live_for_alias(
     let mut model_spec = ModelSpec::from_nemochonk_spec(nc_spec);
     (model_spec.fp8_weights, model_spec.fp8_moe_experts) = formats.spec_flags();
     model_spec.kv_dtype = match kv_format {
-        crate::engine::nemochonk::spec::KvCacheFormat::Bf16 => crate::verified::KvDtype::KvBf16,
+        crate::engine::nemochonk::spec::KvCacheFormat::Bf16 => crate::decisions::KvDtype::KvBf16,
         crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
         | crate::engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0 => {
-            crate::verified::KvDtype::KvFp8
+            crate::decisions::KvDtype::KvFp8
         }
     };
     if let Some(idx) = indexer_format {
         model_spec.indexer_kv_dtype = Some(match idx {
             crate::engine::nemochonk::spec::IndexerCacheFormat::Bf16 => {
-                crate::verified::KvDtype::KvBf16
+                crate::decisions::KvDtype::KvBf16
             }
             crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128 => {
-                crate::verified::KvDtype::KvFp8
+                crate::decisions::KvDtype::KvFp8
             }
         });
     }

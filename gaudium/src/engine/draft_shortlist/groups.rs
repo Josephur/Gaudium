@@ -52,7 +52,7 @@ impl GroupShape {
     }
 
     /// Tiles that hold any grouping of `vocab` rows: a group leaves at most 15 rows of its last tile empty.
-    // TODO(rusty-bends-overhaul): sum over groups of ceil(rows / 16) + fixed / 16 <= max_tiles(vocab).
+    // TODO(proof #1217): sum over groups of ceil(rows / 16) + fixed / 16 <= max_tiles(vocab).
     pub fn max_tiles(&self, vocab: usize) -> Result<usize, String> {
         let list = TILE * 64;
         if !self.groups.is_multiple_of(256)
@@ -113,7 +113,7 @@ impl GroupsPlan {
     }
 
     /// `(offset, bytes)` of every table, in the order of [`PackedGroups::parts`].
-    // TODO(rusty-bends-overhaul): the parts are disjoint, 4 KiB aligned and end at or before `total_bytes`.
+    // TODO(proof #1217): the parts are disjoint, 4 KiB aligned and end at or before `total_bytes`.
     pub fn parts(&self) -> [(u64, u64); 6] {
         let (k, d, t) = (self.shape.groups as u64, u64::from(self.dim), u64::from(self.tiles));
         let mut at = 0;
@@ -238,7 +238,7 @@ fn mean_row(raw: &[u8], dim: usize, threads: usize) -> Result<Vec<f32>, String> 
 
 /// Sorts the rows of a BF16 matrix into `groups` groups of similar direction (away from the mean row). The same matrix gives
 /// the same groups on every host.
-// TODO(rusty-bends-overhaul): every row gets one group below `groups`; the result depends on `raw` and `groups` alone.
+// TODO(proof #1217): every row gets one group below `groups`; the result depends on `raw` and `groups` alone.
 #[cfg(test)]
 fn group_rows(raw: &[u8], dim: usize, mean: &[f32], groups: usize) -> Result<Vec<u32>, String> {
     group_rows_with_threads(raw, dim, mean, groups, host_vision_threads().min(16))
@@ -345,7 +345,7 @@ pub struct RecentTiles(Vec<u32>);
 
 impl RecentTiles {
     /// Adds the next tokens of the text. Tokens of the fixed tiles are scored anyway and take no place.
-    // TODO(rusty-bends-overhaul): at most `shape.recent / 16` tiles, each once, none of them fixed and all of them in `tile_of`.
+    // TODO(proof #1217): at most `shape.recent / 16` tiles, each once, none of them fixed and all of them in `tile_of`.
     pub fn record(&mut self, tokens: &[i32], tile_of: &[u32], shape: GroupShape) {
         let (room, fixed) = (shape.recent / TILE, (shape.fixed / TILE) as u32);
         let mut seen = std::collections::HashSet::with_capacity(room);
@@ -376,7 +376,7 @@ const fn entry(g: usize) -> usize {
 
 /// Conservative checked upper bound on host RAM required while running [`pack_with_threads`]
 /// (covering sketch/exact grouping scratch and final [`PackedGroups`] output buffers).
-// TODO(rusty-bends-overhaul): never below peak anonymous host allocations inside `groups::pack_with_threads`.
+// TODO(proof #1217): never below peak anonymous host allocations inside `groups::pack_with_threads`.
 pub fn pack_host_scratch_bytes(vocab: usize, plan: &GroupsPlan) -> Result<u64, String> {
     let v = vocab as u64;
     let d = u64::from(plan.dim);
@@ -413,7 +413,7 @@ pub fn pack_host_scratch_bytes(vocab: usize, plan: &GroupsPlan) -> Result<u64, S
 
 /// Sorts and packs the rows of a BF16 output matrix `[vocab][dim]`. `order` names every token once, the most common first;
 /// its first rows are the fixed ones.
-// TODO(rusty-bends-overhaul): every token of `order` is stored in exactly one row, and that row's tile lies in the fixed part
+// TODO(proof #1217): every token of `order` is stored in exactly one row, and that row's tile lies in the fixed part
 // or in the table entry of its group.
 pub fn pack(raw: &[u8], plan: &GroupsPlan, order: &[i32]) -> Result<PackedGroups, String> {
     pack_with_threads(raw, plan, order, host_vision_threads().min(16))
@@ -534,7 +534,7 @@ fn outputs_apart(t: &[Tensor], inputs: usize) -> bool {
     (inputs..t.len()).all(|o| (0..o).all(|i| !t[o].buffer.overlaps(t[i].buffer)))
 }
 
-// TODO(rusty-bends-overhaul): the three validators accept exactly the shapes the kernels index: bits [1][4][64], a list of
+// TODO(proof #1217): the three validators accept exactly the shapes the kernels index: bits [1][4][64], a list of
 // 64 n <= 512 tiles, V = 16 (fixed + recent + listed) scores, and no output on another operand.
 fn validate_pick(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let ([raw, scale, counts, bits], &[budget]) = (t, scalars) else { return Err(PacketError::Job) };

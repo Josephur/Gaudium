@@ -57,7 +57,7 @@ impl PartialEq for Leaves {
 
 /// The leaf at `pos` behind the white space, and the leaves behind it that the library reads ahead in the same
 /// call: `want` of them at most. A name or a string may have `room` bytes.
-// TODO(rusty-bends-overhaul): no more leaves are read than the library counted and had room for (`gr_pdf_leaves`
+// TODO(proof #1217): no more leaves are read than the library counted and had room for (`gr_pdf_leaves`
 // proves `result <= length leaves` of the Rattle text), and the bytes of a long first leaf are those it counted.
 pub fn leaves(d: &[u8], pos: usize, room: u64, want: usize) -> Leaves {
     let mut all = Leaves::NONE;

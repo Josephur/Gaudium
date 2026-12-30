@@ -61,7 +61,7 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     decode_in_rust(text)
 }
 
-// TODO(rusty-bends-overhaul): decode(encode(d)) = d, and a whole group read at once gives the bytes its
+// TODO(proof #1217): decode(encode(d)) = d, and a whole group read at once gives the bytes its
 // four characters give one by one.
 #[doc(hidden)]
 pub fn decode_in_rust(text: &str) -> Option<Vec<u8>> {

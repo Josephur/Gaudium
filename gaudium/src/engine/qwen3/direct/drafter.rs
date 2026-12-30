@@ -49,7 +49,7 @@ impl Drafter {
         }
     }
     /// The proposals a verify step may check, widest first.
-    // TODO(rusty-bends-overhaul): the widest width is the whole block, and a width and its anchor
+    // TODO(proof #1217): the widest width is the whole block, and a width and its anchor
     // are the rows of a verify program.
     pub fn widths(&self) -> &'static [u64] {
         match self {
@@ -92,7 +92,7 @@ impl Drafter {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a ring retains the draft window, three
+    // TODO(proof #1217): a ring retains the draft window, three
     // 512-row prefix marks, a pending prompt tile and the softmax guard.
     /// Plans its caches for the programs of a served context `n` (any whole number of pages: the
     /// memory plan decides whether it fits, the load whether paged attention reaches it).

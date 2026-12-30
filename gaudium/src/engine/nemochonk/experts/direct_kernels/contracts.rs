@@ -3,7 +3,7 @@ use super::*;
 
 /// Enforces `direct_df_embed_gaudi2.c`: 1D index space over `rows` (`grid == [rows, 1, 1, 1, 1]`),
 /// matching `token_ids {rows}` and `out {dim, rows}` with `dim % 128 == 0`.
-// TODO(rusty-bends-overhaul): every direct_df_embed launch covers rows 0..rows exactly once with no OOB writes.
+// TODO(proof #1217): every direct_df_embed launch covers rows 0..rows exactly once with no OOB writes.
 pub(super) fn validate_embed(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     structural::<2>(t, scalars, space)?;
     let [emb, ids, out] = t else {
@@ -27,7 +27,7 @@ pub(super) fn validate_embed(t: &[Tensor], scalars: &[u32], space: &IndexSpace) 
 
 /// Enforces `direct_df_add_gaudi2.c`: flat 1D operands `{n}` (`n % 128 == 0`) and 1D index space
 /// `grid == [n / 128, 1, 1, 1, 1]`.
-// TODO(rusty-bends-overhaul): every direct_df_add launch covers all n/128 BF16 vectors in 1D with no skipped rows.
+// TODO(proof #1217): every direct_df_add launch covers all n/128 BF16 vectors in 1D with no skipped rows.
 pub(super) fn validate_bf16_add(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     structural::<2>(t, scalars, space)?;
     let [a, b, out] = t else {
@@ -49,7 +49,7 @@ pub(super) fn validate_bf16_add(t: &[Tensor], scalars: &[u32], space: &IndexSpac
 /// Structural contract enforced on every staged launch of a NemoChonk kernel:
 /// dense cache-line-aligned operands, outputs disjoint from every other operand,
 /// index space rooted at the origin covering 1..=24 TPC cores.
-// TODO(rusty-bends-overhaul): every admitted launch reads/writes only within its dense aligned
+// TODO(proof #1217): every admitted launch reads/writes only within its dense aligned
 // spans, has no output aliasing any other operand, and partitions into 1..=24 valid TPC boxes.
 pub(super) fn structural<const INPUTS: usize>(
     t: &[Tensor],
@@ -76,7 +76,7 @@ pub(super) fn structural<const INPUTS: usize>(
 /// Exact per-kernel index-space & tensor-dimension contracts matching each `.c` file's walked
 /// `get_index_space_offset()` / `get_index_space_size()` axes so any grid/shape mismatch is
 /// rejected at bind time before touching hardware.
-// TODO(rusty-bends-overhaul): every admitted launch covers its exact output domain once with zero OOB reads/writes.
+// TODO(proof #1217): every admitted launch covers its exact output domain once with zero OOB reads/writes.
 
 #[inline]
 pub(super) fn require(cond: bool) -> Result<(), PacketError> {
@@ -109,7 +109,7 @@ pub(super) fn validate_deq<const INPUTS: usize, const P_IDX: usize>(
     let tp = tiles / p;
     let expect_g0 = if q_sel >= 0 { tp } else { tiles };
     let expect_p_out = if q_sel >= 0 { 1 } else { p };
-    // TODO(rusty-bends-overhaul): two indexed slots may occupy adjacent N-column ranges of one SRAM row.
+    // TODO(proof #1217): two indexed slots may occupy adjacent N-column ranges of one SRAM row.
     require(tp <= i32::MAX as u32 / 512 && nblk <= i32::MAX as u32 / 32)?;
     // kernel mode: mxfp4_deq_gaudi2.c: paired = get_dim_size(out, 0) == 512 * tp
     // kernel mode: mxfp4_deq_gaudi2.c: 256 * (tt % tp + (paired ? u * tp : 0))
@@ -124,7 +124,7 @@ pub(super) fn validate_deq<const INPUTS: usize, const P_IDX: usize>(
             && space.grid == [expect_g0, u, nblk, 1, 1]
             && out.size[0] == tp * if paired { 512 } else { 256 }
             // The indexed kernel walks K from scales, with a fixed SRAM capacity per slot.
-            // TODO(rusty-bends-overhaul): enlarging the slot pitch cannot change the grid or any active coordinate.
+            // TODO(proof #1217): enlarging the slot pitch cannot change the grid or any active coordinate.
             && (out.size[1] == nblk * 32
                 || (INPUTS == 4 && q_sel >= 0
                     && crate::engine::lbf16::stream::is_sram_span(out.buffer)
@@ -324,7 +324,7 @@ pub(super) fn validate_nc_relu2(t: &[Tensor], scalars: &[u32], space: &IndexSpac
     structural::<1>(t, scalars, space)?;
     let n = t[0].size[0];
     let rows = t[0].size[1];
-    // TODO(rusty-bends-overhaul): copy only the diagonal of complete pairs of four-row slots.
+    // TODO(proof #1217): copy only the diagonal of complete pairs of four-row slots.
     // kernel mode: nc_relu2_gaudi2.c: if (get_dim_size(x, 0) == 2 * width)
     if t[0].size != t[1].size {
         let width = t[1].size[0];
@@ -593,7 +593,7 @@ pub(super) fn validate_nc_relu2_p2(
 
 /// `nc_bf16_to_fp8_row`: dynamic per-row BF16 `[K, T]` -> FP8-143 `[K, T]` + power-of-two FP32
 /// `row_scale [64, T]`, walking 1D `{T}` with `K % 128 == 0` and 0 scalars.
-// TODO(rusty-bends-overhaul): every admitted nc_bf16_to_fp8_row launch has aligned non-overlapping
+// TODO(proof #1217): every admitted nc_bf16_to_fp8_row launch has aligned non-overlapping
 // outputs, `K > 0 && K % 128 == 0`, `rows > 0`, `[64, rows]` row scales, 0 scalars, and covers
 // rows `0..rows` exactly once across 1..=24 TPC cores.
 pub(super) fn validate_nc_bf16_to_fp8_row(
@@ -622,7 +622,7 @@ pub(super) fn validate_nc_bf16_to_fp8_row(
 /// `nc_fp8_descale_bf16`: single-pass `bf16(f32(raw[n, r]) * f32(weight_scale[n]) * row_scale[0, r])`
 /// for `raw [N, T]` BF16, `weight_scale [N]` BF16, `row_scale [64, T]` FP32 -> `out [N, T]` BF16,
 /// walking 2D `{N / 128, T}` with `N % 128 == 0` and 0 scalars.
-// TODO(rusty-bends-overhaul): every admitted nc_fp8_descale_bf16 launch has aligned non-overlapping
+// TODO(proof #1217): every admitted nc_fp8_descale_bf16 launch has aligned non-overlapping
 // output, `N > 0 && N % 128 == 0`, `rows > 0`, `[N]` weight scales, `[64, rows]` row scales, 0
 // scalars, and covers `[N / 128, rows]` exactly once across 1..=24 TPC cores.
 pub(super) fn validate_nc_fp8_descale_bf16(

@@ -77,7 +77,7 @@ pub(crate) const COMBINE_TEXT: &str = "82720268f6f68894b58c7081af2c11ebfbf282be4
 pub(crate) struct Rows(u32);
 
 impl Rows {
-    // TODO(rusty-bends-overhaul): At most two disjoint 64-word slices cover each layer.
+    // TODO(proof #1217): At most two disjoint 64-word slices cover each layer.
     pub(crate) fn new(rows: u32) -> Result<Self, String> {
         if !matches!(rows, 1..=MAX_ROWS) {
             return Err(format!(
@@ -135,7 +135,7 @@ impl Rows {
 
     // One point per slot. (Sixteen boxes do not divide the slots of five to seven rows, so those take
     // as many as there are cores for.)
-    // TODO(rusty-bends-overhaul): every slot of every number of rows is in one of at most 24 boxes.
+    // TODO(proof #1217): every slot of every number of rows is in one of at most 24 boxes.
     fn slot_space(self) -> IndexSpace {
         let boxes = if matches!(self.0, 5..=7) { CORES } else { 16 };
         split([self.slots(), 1], [self.slots().div_ceil(boxes), 1])
@@ -170,7 +170,7 @@ pub(super) struct Traffic {
 
 #[cfg(test)]
 impl Plan {
-    // TODO(rusty-bends-overhaul): A row with an ID outside 0..256 publishes
+    // TODO(proof #1217): A row with an ID outside 0..256 publishes
     // no position, no count and one refused word in each projection.
     pub(super) fn new(rows: Rows, ids: &[i32]) -> Result<Self, String> {
         let (t, slots) = (rows.get() as usize, rows.slots() as usize);
@@ -206,7 +206,7 @@ impl Plan {
         Ok(plan)
     }
 
-    // TODO(rusty-bends-overhaul): Each assignment owns exactly one position
+    // TODO(proof #1217): Each assignment owns exactly one position
     // and each position has at most one owner. Slots fill from row zero in
     // assignment order, hold one expert and form a prefix. Both projections
     // see the same words and every unused word is zero.
@@ -305,7 +305,7 @@ fn planned(rid: &Tensor) -> Result<Rows, PacketError> {
     Rows::new(rid.size[0] / TOP).map_err(|_| PacketError::Job)
 }
 
-// TODO(rusty-bends-overhaul): One point stores exactly its slice behind the
+// TODO(proof #1217): One point stores exactly its slice behind the
 // read-only prefix of its aligned view, and complete pos and count tensors.
 pub(super) fn validate_plan(
     args: &[Tensor],
@@ -326,7 +326,7 @@ pub(super) fn validate_plan(
 }
 
 /// [`validate_plan`] with the list of the words behind its operands.
-// TODO(rusty-bends-overhaul): the list has as many words as the publication and starts at its first one.
+// TODO(proof #1217): the list has as many words as the publication and starts at its first one.
 fn validate_plan_listed(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let Some((list, args)) = args.split_last() else {
         return Err(PacketError::Job);
@@ -347,7 +347,7 @@ type Validate = fn(&[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>;
 
 /// The operands of the publisher of one row: those of [`validate_plan`], the row, a copy of it for every route and, for FP8
 /// banks, the scale of each.
-// TODO(rusty-bends-overhaul): the one row has exactly eight slots of its own, all written by the point that publishes them.
+// TODO(proof #1217): the one row has exactly eight slots of its own, all written by the point that publishes them.
 fn validate_one_row(args: &[Tensor], scalars: &[u32], space: &IndexSpace, fp8: bool) -> Result<(), PacketError> {
     let [plan @ .., x, xg, xs] = args else {
         return Err(PacketError::Job);
@@ -443,7 +443,7 @@ pub(crate) fn publishes(file: &str) -> bool {
 }
 
 /// Whether the publisher `file` is one for `rows`.
-// TODO(rusty-bends-overhaul): every number of rows has one publisher for each form of its operands, or none.
+// TODO(proof #1217): every number of rows has one publisher for each form of its operands, or none.
 pub(super) fn publishes_for(file: &str, rows: Rows) -> bool {
     match rows.0 {
         1 => matches!(file, ONE_ROW | ONE_ROW_FP8),
@@ -503,7 +503,7 @@ pub(super) fn copied(rows: Rows) -> Option<U32Slice> {
     rows.twice().then_some(U32Slice { output: 1, ..rows.slice() })
 }
 
-// TODO(rusty-bends-overhaul): the copy writes as many words as the list has, from its word coordinate on.
+// TODO(proof #1217): the copy writes as many words as the list has, from its word coordinate on.
 fn validate_copy(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let ([list, words], [offset]) = (args, scalars) else { return Err(PacketError::Job) };
     let n = list.size[0];
@@ -568,7 +568,7 @@ impl Rows {
     // One point per 128 hidden values and row: sixteen boxes in all where the rows divide them, else
     // boxes of one row, as many as there are cores for. A box writes whole cache lines of its own. (One row
     // has eight: the FP8 combine takes two points at a time.)
-    // TODO(rusty-bends-overhaul): every value of every number of rows is in one point of at most 24 boxes.
+    // TODO(proof #1217): every value of every number of rows is in one point of at most 24 boxes.
     fn hidden_space(self) -> IndexSpace {
         const WIDE: u32 = H / 128;
         let wide = if self.0 == 1 { 2 } else if WIDE.is_multiple_of(self.0) { self.0 } else { WIDE.div_ceil(CORES / self.0) };
@@ -576,7 +576,7 @@ impl Rows {
     }
 }
 
-// TODO(rusty-bends-overhaul): every position of the FP8 gather owns one code
+// TODO(proof #1217): every position of the FP8 gather owns one code
 // row of H bytes and one FP32 row scale, at the slot-major index of the BF16 path.
 fn validate_gather_fp8(
     args: &[Tensor],
@@ -593,7 +593,7 @@ fn validate_gather_fp8(
     dense(xs, &[1, rows.positions()], 4)
 }
 
-// TODO(rusty-bends-overhaul): slot b reads its expert from published word
+// TODO(proof #1217): slot b reads its expert from published word
 // `word0 + b` of the W12 interval and never past the published view.
 fn validate_swiglu_fp8(
     args: &[Tensor],
@@ -614,7 +614,7 @@ fn validate_swiglu_fp8(
 
 /// The operands of the FP8 SwiGLU over `slots` slots of `height` rows, whose experts are `words`
 /// published words from coordinate `word0` on.
-// TODO(rusty-bends-overhaul): every slot has a complete gate, up and activation plane of the same
+// TODO(proof #1217): every slot has a complete gate, up and activation plane of the same
 // height, one input and one output scale a row, one count and one expert word.
 pub(super) fn swiglu_fp8_views(
     args: &[Tensor],
@@ -774,7 +774,7 @@ enum Step {
     Compact(CompactTrain),
 }
 
-// TODO(rusty-bends-overhaul): Both trains read adjacent halves of the one
+// TODO(proof #1217): Both trains read adjacent halves of the one
 // published interval in slot order, and that interval starts at the
 // firmware cursor of the first W12 descriptor.
 #[cfg(test)]
@@ -787,7 +787,7 @@ fn lower(
     lower_with_lines(rows, l, storage, cursor, None)
 }
 
-// TODO(rusty-bends-overhaul): the publisher and the copy of its words write to the exact physical starts of the
+// TODO(proof #1217): the publisher and the copy of its words write to the exact physical starts of the
 // two Compact trains and nowhere else in the storage.
 fn lower_with_lines(
     rows: Rows,
@@ -859,7 +859,7 @@ fn lower_with_lines(
     // section with older ones. The FP8 SwiGLU reads the experts from a second, aligned copy of the
     // words that the publisher gives, and those of one row from the route ids. The copy for the second
     // train reads the same list.
-    // TODO(rusty-bends-overhaul): the expert that the SwiGLU reads for a slot is the one of its word in the W12 train.
+    // TODO(proof #1217): the expert that the SwiGLU reads for a slot is the one of its word in the W12 train.
     let mut experts = view(l.rid, &[TOP * t])?;
     let mut steps = if t == 1 {
         // (one row has no other whose routes it could take)

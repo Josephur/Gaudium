@@ -15,7 +15,7 @@
 //! the table by slot are right without a graph or kernel change. The causal order stays the
 //! slot order. Anything that computes rotary angles itself must use `PromptLayout::position`.
 
-use crate::verified::{vis_run_emb_off, vis_run_rows, vis_run_tile_row};
+use crate::decisions::{vis_run_emb_off, vis_run_rows, vis_run_tile_row};
 use crate::vision::VisionSpec;
 
 /// One image's run of image-pad tokens in the prompt.
@@ -94,7 +94,7 @@ impl PromptLayout {
     /// first tile row as a prompt row, rows)`: the rows `[first, first + rows)` take the
     /// embeddings `[row, row + rows)`. Rows whose token would lie before slot 0 do not exist,
     /// so a span at slot 0 loses its first `shift` rows. Where each run lands is the verified
-    /// `vis_run_*` arithmetic (`verified/vision_budget.bend`: inside the tile, inside the image).
+    /// `vis_run_*` arithmetic (`gaudium/decisions/src/vision_budget.rs`: inside the tile, inside the image).
     pub fn overlaps_shifted(
         &self,
         lo: usize,
@@ -432,7 +432,7 @@ mod tests {
     fn image_runs_take_exactly_the_tiles_image_tokens() {
         // every small span x tile x shift: a run's tile row and embedding row name the same
         // prompt slot, and the run covers every slot both the tile's tokens and the image hold
-        use crate::verified::{vis_run_emb_off, vis_run_rows, vis_run_tile_row};
+        use crate::decisions::{vis_run_emb_off, vis_run_rows, vis_run_tile_row};
         for start in 0..9u64 {
             for len in 0..9u64 {
                 for lo in 0..9u64 {

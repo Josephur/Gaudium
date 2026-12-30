@@ -3,7 +3,7 @@ use super::*;
 
 /// Splits a compacted live `w1` code pool `U8 [256, d_lat/2, total_w1_tiles]` into two contiguous
 /// halves `(codes_lo, tiles_lo, codes_hi, tiles_hi)` each `<= i32::MAX` bytes and 128B aligned.
-// TODO(rusty-bends-overhaul): tiles_lo + tiles_hi == total_w1_tiles when total_w1_tiles >= 2,
+// TODO(proof #1217): tiles_lo + tiles_hi == total_w1_tiles when total_w1_tiles >= 2,
 // both halves are 128-byte aligned and <= i32::MAX bytes.
 pub(crate) fn split_mxfp4_live_w1_codes(
     codes: Span,
@@ -42,7 +42,7 @@ pub(crate) fn split_mxfp4_live_w1_codes(
 
 /// Splits a compacted live `w2` code pool `U8 [256, total_w2_pairs, nt2]` along `nt2` into two
 /// contiguous halves `(codes_lo, nt_lo, codes_hi, nt_hi)` each `<= i32::MAX` bytes and 128B aligned.
-// TODO(rusty-bends-overhaul): nt_lo + nt_hi == nt2 when nt2 >= 2, both halves are 128-byte aligned
+// TODO(proof #1217): nt_lo + nt_hi == nt2 when nt2 >= 2, both halves are 128-byte aligned
 // and <= i32::MAX bytes.
 pub(crate) fn split_mxfp4_live_w2_codes(
     codes: Span,
@@ -85,7 +85,7 @@ pub(crate) fn split_mxfp4_live_w2_codes(
 /// so each `Element::U8` TPC tensor stays strictly below Gaudi 2's 2 GiB (`i32::MAX`) coordinate
 /// limit (e.g. Flash 422B `2.625 GiB` -> two `1.3125 GiB` views, zero HBM layout change).
 /// For `experts == 1`, binds `codes_hi = codes_lo` with `e_lo = 1` (unreachable in kernel).
-// TODO(rusty-bends-overhaul): codes_lo covers experts 0..e_lo and codes_hi covers e_lo..E,
+// TODO(proof #1217): codes_lo covers experts 0..e_lo and codes_hi covers e_lo..E,
 // both 128-byte aligned and <= i32::MAX bytes; e_lo + e_hi == E when E >= 2.
 pub(crate) fn split_mxfp4_codes(
     codes: Span,
@@ -133,7 +133,7 @@ pub(crate) fn split_mxfp4_codes(
 
 /// Splits a 5D index-space grid into 1..=24 non-empty boxes for Gaudi 2's 24 TPC cores,
 /// dividing the largest dimensions first.
-// TODO(rusty-bends-overhaul): returned IndexSpace covers `grid` exactly with 1..=24 boxes.
+// TODO(proof #1217): returned IndexSpace covers `grid` exactly with 1..=24 boxes.
 pub(crate) fn split_grid(grid: [u32; 5]) -> Result<IndexSpace, String> {
     if grid.contains(&0) {
         return Err(format!("empty TPC index space {grid:?}"));
@@ -157,7 +157,7 @@ pub(crate) fn split_grid(grid: [u32; 5]) -> Result<IndexSpace, String> {
 
 /// Optimal 24-core balanced partition of a 3D grid `[n0, n1, n2, 1, 1]`, minimizing worst-case
 /// per-core work `ceil(n0/p0) * ceil(n1/p1) * ceil(n2/p2)` subject to `actual_boxes <= 24`.
-// TODO(rusty-bends-overhaul): returned IndexSpace covers `[n0, n1, n2]` exactly with 1..=24 boxes.
+// TODO(proof #1217): returned IndexSpace covers `[n0, n1, n2]` exactly with 1..=24 boxes.
 pub(crate) fn space_3d_balanced(n0: u32, n1: u32, n2: u32) -> Result<IndexSpace, String> {
     if n0 == 0 || n1 == 0 || n2 == 0 {
         return Err(format!("empty 3D TPC index space [{n0}, {n1}, {n2}]"));
@@ -211,7 +211,7 @@ pub(crate) fn space_2d(n0: u32, n1: u32) -> Result<IndexSpace, String> {
 /// 24-core strided-lane 2D grid `[g_stride, ceil(m / g_stride), 1, 1, 1]` with `box_size =
 /// [1, ceil(m / g_stride), 1, 1, 1]`, giving each TPC core one interleaved lane `c, c+24, ...`
 /// so sparse/empty slots distribute evenly across all 24 cores.
-// TODO(rusty-bends-overhaul): returned IndexSpace covers `[g_stride, ceil(m/g_stride)]` with `g_stride <= 24` boxes.
+// TODO(proof #1217): returned IndexSpace covers `[g_stride, ceil(m/g_stride)]` with `g_stride <= 24` boxes.
 pub(crate) fn space_interleaved_24(m: u32) -> Result<(u32, IndexSpace), String> {
     if m == 0 {
         return Err("empty interleaved TPC index space".into());

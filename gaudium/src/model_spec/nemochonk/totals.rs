@@ -71,7 +71,7 @@ impl NemoChonkSpec {
 
     /// Exact total byte count across every tensor in the checkpoint (matches
     /// `consolidated.safetensors.index.json` `metadata.total_size`).
-    // TODO(rusty-bends-overhaul): prove total_weight_bytes equals sum over all_tensors().bytes().
+    // TODO(proof #1217): prove total_weight_bytes equals sum over all_tensors().bytes().
     pub fn total_weight_bytes(&self) -> Result<u64, SpecError> {
         let t = self.trunk_weight_bytes()?;
         let m = self.mtp_weight_bytes()?;

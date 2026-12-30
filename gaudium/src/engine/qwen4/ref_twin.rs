@@ -487,7 +487,7 @@ impl<'a> Qwen4RefTwin<'a> {
         };
         let h = spec.hidden;
         let s = q4.hc_count;
-        let rw = crate::verified::q4_hc_stream_dim(s, h)
+        let rw = crate::decisions::q4_hc_stream_dim(s, h)
             .ok_or_else(|| format!("Qwen4 HC stream dim overflow: hc_count={s}, hidden={h}"))?;
         let lr = q4.hc_lowrank;
         let v = spec.vocab;
@@ -663,9 +663,9 @@ impl<'a> Qwen4RefTwin<'a> {
 
     /// A fresh sequence.
     pub fn new_state(&self) -> Qwen4RefState {
-        let rw = crate::verified::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
+        let rw = crate::decisions::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
             .expect("ModelSpec::validate already checked Qwen4 HC dims") as usize;
-        let ple_rows = crate::verified::q4_ple_conv_state_len(
+        let ple_rows = crate::decisions::q4_ple_conv_state_len(
             self.q4.ple_conv_kernel_size,
             self.q4.ngram_size,
         )
@@ -868,7 +868,7 @@ impl<'a> Qwen4RefTwin<'a> {
     fn ple(&self, w: &PleW, hist: &mut [f32], emb: &[f32], x: &mut [Vec<f32>]) {
         let h = self.spec.hidden as usize;
         let s = self.q4.hc_count as usize;
-        let rw = crate::verified::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
+        let rw = crate::decisions::q4_hc_stream_dim(self.q4.hc_count, self.spec.hidden)
             .expect("ModelSpec::validate already checked Qwen4 HC dims") as usize;
         let pe = self.q4.ple_embed_dim as usize;
         let k = self.q4.ple_conv_kernel_size as usize;
@@ -1952,11 +1952,11 @@ mod tests {
         let mut ctx1_batched = PleContext::new(ple.config());
         ctx1_batched.advance(&prompt1);
 
-        let batch_bytes = crate::verified::q4_ple_batch_bytes(w0 + w1, ple_dim).unwrap() as usize;
+        let batch_bytes = crate::decisions::q4_ple_batch_bytes(w0 + w1, ple_dim).unwrap() as usize;
         let off0 = crate::core::qwen4::ple_slot_off(0, ple_dim).unwrap() as usize;
         let off1 = crate::core::qwen4::ple_slot_off(w0, ple_dim).unwrap() as usize;
-        let bytes0 = crate::verified::q4_ple_batch_bytes(w0, ple_dim).unwrap() as usize;
-        let bytes1 = crate::verified::q4_ple_batch_bytes(w1, ple_dim).unwrap() as usize;
+        let bytes0 = crate::decisions::q4_ple_batch_bytes(w0, ple_dim).unwrap() as usize;
+        let bytes1 = crate::decisions::q4_ple_batch_bytes(w1, ple_dim).unwrap() as usize;
         let mut packed = vec![0u8; batch_bytes];
         ple.lookup_bf16_bytes(&ctx0_batched, &drafts0, &mut packed[off0..off0 + bytes0]).unwrap();
         ple.lookup_bf16_bytes(&ctx1_batched, &drafts1, &mut packed[off1..off1 + bytes1]).unwrap();
@@ -1968,8 +1968,8 @@ mod tests {
         assert_eq!(&packed[off0..off0 + bytes0], &solo0[..]);
         assert_eq!(&packed[off1..off1 + bytes1], &solo1[..]);
 
-        let adv0 = crate::verified::q4_ple_advance(a0, w0).unwrap() as usize;
-        let adv1 = crate::verified::q4_ple_advance(a1, w1).unwrap() as usize;
+        let adv0 = crate::decisions::q4_ple_advance(a0, w0).unwrap() as usize;
+        let adv1 = crate::decisions::q4_ple_advance(a1, w1).unwrap() as usize;
         ctx0_batched.advance(&drafts0[..adv0]);
         ctx1_batched.advance(&drafts1[..adv1]);
 

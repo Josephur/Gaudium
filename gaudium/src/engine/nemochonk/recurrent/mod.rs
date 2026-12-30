@@ -66,7 +66,7 @@ pub const MAX_STACK: u32 = 1024;
 pub const HBM_ALIGN: u64 = 128;
 
 /// Splits a head-major span into two equal, 128B-aligned disjoint head halves `[0..H/2)` and `[H/2..H)`.
-// TODO(rusty-bends-overhaul): half == s.bytes()/2 is a positive multiple of HBM_ALIGN (128B),
+// TODO(proof #1217): half == s.bytes()/2 is a positive multiple of HBM_ALIGN (128B),
 // and the two returned spans partition s contiguously without overlap.
 pub(crate) fn split_span_halves(s: Span) -> Result<[Span; 2]> {
     let total = s.bytes();
@@ -94,14 +94,14 @@ pub struct GdpGeometry {
     pub norm_eps: f32,
 }
 
-// TODO(rusty-bends-overhaul): two 64-channel heads fill each BF16 vector and all head gates fit one FP32 vector.
+// TODO(proof #1217): two 64-channel heads fill each BF16 vector and all head gates fit one FP32 vector.
 fn valid_heads(h: u32) -> bool {
     (2..=64).contains(&h) && h.is_multiple_of(2)
 }
 
 impl GdpGeometry {
     /// Validates a [`GdpConfig`] against the Direct GDP kernel contracts before opening a card.
-    // TODO(rusty-bends-overhaul): prove validated GdpGeometry guarantees `heads` in `2..=64` even
+    // TODO(proof #1217): prove validated GdpGeometry guarantees `heads` in `2..=64` even
     // (supporting full 24/40 heads and 2/4-card head-sharded 6/10/12/20), `conv_channels == 704 * heads`,
     // and every derived byte count fits u64.
     pub fn from_config(cfg: &GdpConfig, norm_eps: f64) -> Result<Self> {
@@ -163,7 +163,7 @@ impl GdpGeometry {
 
     /// Local geometry and the first global head of a contiguous shard. Each
     /// projection and each convolution tap uses the same range of heads.
-    // TODO(rusty-bends-overhaul): equal shards cover each full head once and never split a vector pair.
+    // TODO(proof #1217): equal shards cover each full head once and never split a vector pair.
     pub fn head_shard(self, rank: u32, ranks: u32) -> Result<(Self, u32)> {
         if rank >= ranks || !self.heads.is_multiple_of(ranks) || !valid_heads(self.heads / ranks) {
             return Err(format!(
@@ -191,7 +191,7 @@ impl GdpGeometry {
 
     /// Use 16-chunk waves unless the final wave would require a partial
     /// eight-matrix group above 256. This can happen on a head shard.
-    // TODO(rusty-bends-overhaul): every wave and tail has at most 256 matrices or a multiple of eight up to MAX_STACK.
+    // TODO(proof #1217): every wave and tail has at most 256 matrices or a multiple of eight up to MAX_STACK.
     pub(crate) fn wave_rows(self, chunks: u32) -> u32 {
         const WAVE: u32 = 16;
         let tail = (chunks % WAVE) * self.heads;
@@ -225,7 +225,7 @@ impl GdpLayerStateBytes {
     /// Computes exact per-lane bytes for one GDP block.
     /// `state_slots = 2` supports exact draft rollback; `1` suffices for `K = 0`.
     /// `max_draft_rows = 0` uses 1 conv slot (`K = 0`); `r > 0` uses a 2-sided `2 * r` ring.
-    // TODO(rusty-bends-overhaul): prove total_bytes == sum of aligned sub-buffers and
+    // TODO(proof #1217): prove total_bytes == sum of aligned sub-buffers and
     // prefix_snapshot_bytes covers the complete minimal state at any 16-token chunk boundary.
     pub const fn compute(heads: u32, state_slots: u32, max_draft_rows: u32) -> Self {
         let h = heads as u64;
@@ -301,7 +301,7 @@ pub(crate) fn gdp_step_access(step: &GdpStep) -> Access {
 /// Derives transitively-reduced dataflow predecessor lists for a slice of [`GdpStep`]s using
 /// shared [`direct_order::bounded_predecessors`], automatically overlapping independent MME
 /// `DenseF32` batches and TPC kernels while keeping every node within [`direct_order::MAX_WAITS`].
-// TODO(rusty-bends-overhaul): prove `gdp_dag_predecessors` preserves every RAW/WAW/WAR dataflow
+// TODO(proof #1217): prove `gdp_dag_predecessors` preserves every RAW/WAW/WAR dataflow
 // edge over `gdp_step_access` spans (plus explicit `control` edges) and bounds every node's
 // wait list to `<= direct_order::MAX_WAITS` (`64`).
 pub fn gdp_dag_predecessors(
@@ -376,7 +376,7 @@ pub(crate) struct GdpTileWork {
 impl GdpTile {
     /// Plans a wide-prompt tile of `rows` tokens (must be a positive multiple of 16 with
     /// `heads * (rows / 16)` accepted by `DenseF32Batch`).
-    // TODO(rusty-bends-overhaul): prove `chunks >= 1`, `rows == 16 * chunks`, and `heads * chunks`
+    // TODO(proof #1217): prove `chunks >= 1`, `rows == 16 * chunks`, and `heads * chunks`
     // satisfies `DenseF32Batch::bind` count rules (`1..=256` or multiple of 8 up to 1024).
     pub fn new(geom: GdpGeometry, rows: u32) -> Result<Self> {
         if rows == 0 || !rows.is_multiple_of(GDP_CHUNK_TOKENS) {
@@ -421,7 +421,7 @@ impl GdpTile {
 
     /// Returns true iff 2-group head ping-pong is active for this tile (`H` divisible by 4 so
     /// each half `H/2` satisfies `valid_heads(H/2)` with zero TPC kernel edits).
-    // TODO(rusty-bends-overhaul): when true, H/2 is even in 2..=32 (valid for DenseF32Batch and
+    // TODO(proof #1217): when true, H/2 is even in 2..=32 (valid for DenseF32Batch and
     // gdp_rows/gdp_next contracts) and every per-head buffer splits evenly on 256B boundaries.
     pub const fn uses_head_pingpong(self) -> bool {
         self.pingpong && self.heads.is_multiple_of(4) && (self.heads / 2) >= 2 && (self.heads / 2) <= 64
@@ -448,7 +448,7 @@ impl GdpTile {
     }
 
     /// Scratch bytes needed by [`Self::lower`].
-    // TODO(rusty-bends-overhaul): prove work_bytes() equals the exact sum of disjoint spans carved
+    // TODO(proof #1217): prove work_bytes() equals the exact sum of disjoint spans carved
     // by work() with 128-byte alignment.
     pub const fn work_bytes(self) -> u64 {
         let h = self.heads as u64;
@@ -489,7 +489,7 @@ impl GdpTile {
 
     /// Returns the shared scratch spans rewritten across waves (or across chunks within a non-apart
     /// tile) when `ab` and `d` are allocated disjoint per wave.
-    // TODO(rusty-bends-overhaul): when uses_head_pingpong() is true, z and states are registered
+    // TODO(proof #1217): when uses_head_pingpong() is true, z and states are registered
     // as their exact disjoint half-spans so every chunk read/write matches a reuse span exactly.
     pub(crate) fn shared_reuse_spans(self, w: &GdpTileWork, multi_wave: bool) -> Result<Vec<Span>> {
         let h = self.heads;
@@ -522,7 +522,7 @@ impl GdpTile {
     }
 
     /// Lowers the tile to an ordered sequence of `DenseF32Batch::strict()` products and TPC launches.
-    // TODO(rusty-bends-overhaul): every step reads only inputs or buffers produced by strictly
+    // TODO(proof #1217): every step reads only inputs or buffers produced by strictly
     // earlier steps, and no chunk writes a state buffer still live for another chunk.
     pub fn lower(self, layer: &GdpTileLayer, work: Span) -> Result<Vec<GdpStep>> {
         let w = self.work(work)?;
@@ -582,7 +582,7 @@ impl GdpTile {
             // interleave MME and TPC queues across chunks j = 0..n:
             //   MME queue: MME2(0,A), MME2(0,B), MME3(0,A), MME3(0,B), MME2(1,A), MME2(1,B), ...
             //   TPC queue: rows(0,A), rows(0,B), next(0,A), next(0,B), rows(1,A), rows(1,B), ...
-            // TODO(rusty-bends-overhaul): Half A and Half B touch strictly disjoint head half-spans
+            // TODO(proof #1217): Half A and Half B touch strictly disjoint head half-spans
             // on every buffer (kq, wc, ek, bt, v, ab, d, z, from, to); within each half, chunk j+1
             // waits on chunk j's gdp_next so zs=1 and between=2 remain strictly WAR/RAW hazard-free.
             let hh = h / 2;

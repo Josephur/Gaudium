@@ -10,7 +10,7 @@ pub(crate) fn opt_out(cell: &'static OnceLock<bool>, name: &str) -> bool {
 }
 
 /// Partition `span` into `count` equal contiguous slices and return slice `index`.
-// TODO(rusty-bends-overhaul): index < count and count divides span.bytes() implies
+// TODO(proof #1217): index < count and count divides span.bytes() implies
 // index * stride + stride <= span.bytes() with no overlap across distinct indices.
 pub(crate) fn part(span: Span, count: u64, index: u64) -> Result<Span, Error> {
     if count == 0 || index >= count || !span.bytes().is_multiple_of(count) {
@@ -44,7 +44,7 @@ impl PageGrid {
     }
 
     /// Pages that hold at least one key visible to a tile of `t` rows starting at `pos`.
-    // TODO(rusty-bends-overhaul): pos + t <= max_context implies 1 <= reach <= max_context / page_keys.
+    // TODO(proof #1217): pos + t <= max_context implies 1 <= reach <= max_context / page_keys.
     pub(crate) fn reach(self, pos: u32, t: u32) -> Result<u64, Error> {
         let end = u64::from(pos) + u64::from(t);
         if t == 0 || end > self.max_context {

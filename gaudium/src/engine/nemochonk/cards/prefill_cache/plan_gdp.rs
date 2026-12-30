@@ -88,7 +88,7 @@ pub(super) fn emit_gdp_mixer(
     // Sub-chunk GDP mixers at <= PREFILL_MIXER_CHUNK_ROWS (1,024) so large-tile MoE prefill
     // (2,048 / 4,096) keeps GDP scratch & DAG sizes identical to T=1,024 while threading
     // recurrent state parity and conv slots contiguously across chunks (bit-exact).
-    // TODO(rusty-bends-overhaul): sub-chunks partition 0..sub_rows contiguously in multiples of
+    // TODO(proof #1217): sub-chunks partition 0..sub_rows contiguously in multiples of
     // GDP_CHUNK_TOKENS with exact state_parity & conv_slot handoff between consecutive chunks.
     let mut chunk_state_parity = key.state_parity;
     let mut chunk_conv_slot_in = key.conv_slot_in;
@@ -150,7 +150,7 @@ pub(super) struct WaveRows {
 }
 
 impl WaveRows {
-    // TODO(rusty-bends-overhaul): every part holds the same rows of its buffer.
+    // TODO(proof #1217): every part holds the same rows of its buffer.
     fn slice(&self, geom: GdpGeometry, off: u32, rows: u32) -> Result<Self, String> {
         let cut = |s: Span, row_bytes: u32| {
             s.subspan(u64::from(off) * u64::from(row_bytes), u64::from(rows) * u64::from(row_bytes)).map_err(|e| e.to_string())
@@ -289,7 +289,7 @@ pub(super) fn emit_gdp_mixer_chunk(
         .head_pingpong(gdp_pingpong && ctrl.mask.is_none());
     // A padded tile may finish in any wave. Keep wave exits in scratch and select one
     // after the mixer. GDP_LAST leaves its two pending slots untouched on full waves.
-    // TODO(rusty-bends-overhaul): every wave starts on an even local chunk and only one
+    // TODO(proof #1217): every wave starts on an even local chunk and only one
     // partial wave writes pending K/P. Later scratch-only waves cannot change its exit.
     let mut commits = Vec::new();
     let exits = if let Some(mask) = ctrl.mask {
@@ -424,7 +424,7 @@ pub(super) fn emit_gdp_mixer_chunk(
         let mut tw_i = base_tw;
         // GDP_LAST reads the full intermediate state stack. Rewriting one chunk
         // cannot cover that view, so later waves need disjoint stacks like AB and D.
-        // TODO(rusty-bends-overhaul): no later wave writes a subset of an earlier read.
+        // TODO(proof #1217): no later wave writes a subset of an earlier read.
         if wi > 0 && end.is_some() {
             tw_i.states = sc.alloc(base_tw.states.bytes())?;
         }
@@ -446,7 +446,7 @@ pub(super) fn emit_gdp_mixer_chunk(
         for sp in shared {
             push_unique(&mut reuse, &mut seen, sp);
         }
-        // TODO(rusty-bends-overhaul): when 2-group head ping-pong is active, register state
+        // TODO(proof #1217): when 2-group head ping-pong is active, register state
         // buffers as their exact disjoint half-spans so every MME2/gdp_next access matches
         // a reuse span exactly with zero partial-reuse overlap.
         let states: &[Span] = if exits.is_none() { &[s_slot0, s_slot_end, s_state_tmp] } else { &[] };

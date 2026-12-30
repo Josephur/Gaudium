@@ -187,7 +187,7 @@ static OPTIONS: OnceLock<Options> = OnceLock::new();
 /// Turns parking on for the engines this process loads that can use it. Called once from
 /// `main`.
 pub fn configure(opts: Options) {
-    // TODO(rusty-bends-overhaul): no prompt is parked in a slot whose life is stepped otherwise than the proved one.
+    // TODO(proof #1217): no prompt is parked in a slot whose life is stepped otherwise than the proved one.
     #[cfg(feature = "rattle")]
     if let Err(e) = plan::proved() {
         eprintln!("FAIL: {FLAG_GB}: {e}");

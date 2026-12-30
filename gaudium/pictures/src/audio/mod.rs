@@ -1,11 +1,11 @@
 //! Audio input of the Gemma 4 E sizes: WAV decoding, resampling to the model's rate, and the
 //! frontend's log-mel features and soft-token count (what the model's processor does before its
-//! audio encoder). The counts are the verified core's (`verified/audio_frames.bend`).
+//! audio encoder). The counts are the decision crate's (`gaudium/decisions/src/audio_frames.rs`).
 
 pub mod features;
 pub mod wav;
 
-use gaudium_base::verified::{af_frame_real, af_samples, af_tokens};
+use gaudium_base::decisions::{af_frame_real, af_samples, af_tokens};
 
 /// The model's sample rate.
 pub const RATE: u32 = 16_000;

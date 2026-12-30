@@ -36,7 +36,7 @@ fn pooled(kind: PoolingType, len: usize) -> Range<usize> {
 }
 
 /// The mean of the pooled rows of one text, which may come from several tiles.
-// TODO(rusty-bends-overhaul): every pooled row of a text is added once, and no other row is.
+// TODO(proof #1217): every pooled row of a text is added once, and no other row is.
 struct Pool {
     rows: Range<usize>,
     sum: Vec<f64>,
@@ -77,7 +77,7 @@ impl Pool {
 const READ_ALONG: usize = 4;
 
 /// The reads that bring the rows `wanted`, which lie in order: near ones share a read.
-// TODO(rusty-bends-overhaul): every wanted range lies within one read, and the reads are in order.
+// TODO(proof #1217): every wanted range lies within one read, and the reads are in order.
 fn reads(wanted: &[Range<usize>]) -> Vec<Range<usize>> {
     let mut out: Vec<Range<usize>> = vec![];
     for r in wanted {
@@ -97,7 +97,7 @@ fn pack_width(rows: usize) -> u32 {
 /// The ordinary tiles of a text read alone, as `(first row, rows, width, paired)`. `tall`: the
 /// load has 512-row tiles; else two tiles of 256 rows run together where they fit one page. `images`:
 /// the text holds image rows, which the programs of a pair cannot place.
-// TODO(rusty-bends-overhaul): the tiles cover the text once in order, and no tile passes the
+// TODO(proof #1217): the tiles cover the text once in order, and no tile passes the
 // next multiple of its width.
 fn tiles(len: usize, tall: bool, images: bool) -> Vec<(usize, usize, usize, bool)> {
     let (mut pos, mut out) = (0, vec![]);
@@ -158,7 +158,7 @@ impl Runner<'_> {
         }
         let kind = job.opts.pooling.unwrap_or(load.model.pooling);
         let hidden = self.layout.geom.hidden as usize;
-        // TODO(rusty-bends-overhaul): invalid `embed_batch` is refused, never clamped; valid sizes
+        // TODO(proof #1217): invalid `embed_batch` is refused, never clamped; valid sizes
         // above `PACK_ROWS` pack tiles at `PACK_ROWS` and read longer texts alone, as documented.
         let cap = (pack::normalize_embed_batch(load.cfg.embed_batch)? as usize).min(PACK_ROWS as usize);
         let lengths: Vec<usize> = job.texts.iter().map(Vec::len).collect();
@@ -281,7 +281,7 @@ impl Runner<'_> {
 
     /// Clears the rows the images of the last request added behind the first layers, however that
     /// request ended: packed texts upload no such rows, and their tiles add what they find there.
-    // TODO(rusty-bends-overhaul): no tile of a batch adds an image row of an earlier request.
+    // TODO(proof #1217): no tile of a batch adds an image row of an earlier request.
     fn no_images_left(&mut self) -> Result<()> {
         match self.images.take() {
             Some(_) => self.reset(),
@@ -337,7 +337,7 @@ impl Runner<'_> {
     }
 
     /// Runs one tile of whole texts, each on its [`pack::slot`], and returns the rows of each. A text with images never comes here.
-    // TODO(rusty-bends-overhaul): the texts lie one behind the other within the tile, and a row
+    // TODO(proof #1217): the texts lie one behind the other within the tile, and a row
     // reads the rows of its own text up to itself; a padding row reads the first row alone.
     fn packed_tile(&mut self, texts: &[&[i32]], cap: usize) -> Result<Vec<(usize, usize)>> {
         let clock = Instant::now();

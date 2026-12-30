@@ -53,7 +53,7 @@ pub(super) fn is_kernel(file: &str) -> bool {
 }
 
 /// `p`, which writes or gathers a V cache, on one of FP8 codes.
-// TODO(rusty-bends-overhaul): a program takes FP8 values exactly where the plan's V cache has them, and
+// TODO(proof #1217): a program takes FP8 values exactly where the plan's V cache has them, and
 // no program that reads one as BF16 stays in such a plan.
 pub(super) fn of_codes(p: Program) -> std::result::Result<Program, String> {
     let p = p.rebuilt(BUILDS);
@@ -69,7 +69,7 @@ const CHUNK: u32 = KV_CHUNK as u32;
 const MAX_CHUNKS: u32 = 256;
 
 /// The chunks of a pair of caches of two heads, both of the same positions.
-// TODO(rusty-bends-overhaul): both caches hold every position the other holds.
+// TODO(proof #1217): both caches hold every position the other holds.
 fn chunks([k, v]: [&Tensor; 2]) -> std::result::Result<u32, PacketError> {
     let n = k.size[2] / 2;
     if k.size != v.size || !(1..=MAX_CHUNKS).contains(&n) || k.size[..3] != [256, CHUNK, 2 * n] {
@@ -79,7 +79,7 @@ fn chunks([k, v]: [&Tensor; 2]) -> std::result::Result<u32, PacketError> {
 }
 
 /// `gaudium_attn_prep` at a context of any length.
-// TODO(rusty-bends-overhaul): one row of FP8 codes for each row of keys, in the row order of BF16 values.
+// TODO(proof #1217): one row of FP8 codes for each row of keys, in the row order of BF16 values.
 fn prep_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> Check {
     let ([.., keys, values], &[rows, 0, 1, CHUNK]) = (a, s) else { return Err(PacketError::Job) };
     let n = chunks([keys, values])?;
@@ -95,7 +95,7 @@ const PREP_OPS: &[Operand] = &[
 ];
 
 /// `gaudium_qsa_gather` at a context of any length.
-// TODO(rusty-bends-overhaul): the gathered values are BF16, as many as the BF16 build writes.
+// TODO(proof #1217): the gathered values are BF16, as many as the BF16 build writes.
 fn gather_fits(a: &[Tensor], s: &[u32], g: &IndexSpace) -> Check {
     let ([_, keys, values, ..], &[rows, 0, 512, slices, 12]) = (a, s) else { return Err(PacketError::Job) };
     let n = chunks([keys, values])?;
@@ -128,7 +128,7 @@ pub(super) fn exponents(store: &SafetensorsStore, spec: &ModelSpec) -> std::resu
 /// the mean of its lengths under the gains of the streams, times that. The bound is the checkpoint's: it
 /// is the same whether the weights then run in BF16 or in FP8, whose rounding [`fp8_onescale::bound_exponent`]
 /// has room for.
-// TODO(rusty-bends-overhaul): |V| * 2^exponent <= FP8_MAX for every residual (no saturation).
+// TODO(proof #1217): |V| * 2^exponent <= FP8_MAX for every residual (no saturation).
 fn exponent(store: &SafetensorsStore, spec: &ModelSpec, l: usize) -> std::result::Result<i32, String> {
     let (hid, streams) = (spec.hidden, spec.qwen4.as_ref().ok_or("no Qwen4 geometry")?.hc_count);
     let prefix = format!("{}layers.{l}.", spec.text_prefix);
@@ -151,7 +151,7 @@ fn floats(bf16: &[u8]) -> Vec<f32> {
 /// matrix, down in the output matrix. `fp8`: whether a matrix is FP8 codes. Such a matrix stays as it is:
 /// the scales of its products stand in for the value matrix, and for the output matrix the scale that its
 /// input is rounded with, which then gives the codes of BF16 values.
-// TODO(rusty-bends-overhaul): every value a layer makes has the factor once and what its output matrix
+// TODO(proof #1217): every value a layer makes has the factor once and what its output matrix
 // reads has the inverse once, in every weight format.
 pub(super) fn rescale<'a>(name: &str, data: Source<'a>, by: &Exponents, fp8: impl Fn(&str) -> bool) -> std::result::Result<Source<'a>, String> {
     let owner = name.strip_prefix(TABLE).or_else(|| name.strip_prefix(CAST)).unwrap_or(copied(name).unwrap_or(name));

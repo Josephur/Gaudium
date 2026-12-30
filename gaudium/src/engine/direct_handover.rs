@@ -78,7 +78,7 @@ impl Handover {
     }
 
     /// The kind of the text at hand.
-    // TODO(rusty-bends-overhaul): below KINDS for every share of wrong drafts, none and all among them.
+    // TODO(proof #1217): below KINDS for every share of wrong drafts, none and all among them.
     fn kind(&self) -> usize {
         let share = (self.wrong / self.seen).clamp(EASY, HARD);
         let at = (share / EASY).ln() / (HARD / EASY).ln() * KINDS as f64;
@@ -86,7 +86,7 @@ impl Handover {
     }
 
     /// The drafter of the next step and the drafts it is to make.
-    // TODO(rusty-bends-overhaul): the drafter is one the load has, and the count one of its widths.
+    // TODO(proof #1217): the drafter is one the load has, and the count one of its widths.
     pub(super) fn choose(&self) -> (usize, u64) {
         let (kind, ks) = (self.kind(), self.arms.iter().map(|a| a.policy.choose()).collect::<Vec<_>>());
         if ks.len() == 1 {

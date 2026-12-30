@@ -134,7 +134,7 @@ pub fn a_video_is_decoded_in_a_process_of_its_own() {
     assert_eq!(decode_track(&track, &file, &[0], &Ok, &|| None).unwrap_err(), "frame 0: a picture without its first slice");
 }
 
-// TODO(rusty-bends-overhaul): see `Decoder::answer` and `Pictures::picture`: neither side takes more than was agreed.
+// TODO(proof #1217): see `Decoder::answer` and `Pictures::picture`: neither side takes more than was agreed.
 pub fn a_picture_or_a_packet_above_the_limit_is_refused() {
     use crate::soft::{small_hevc, small_video, CAVLC};
     let _turn = turn(&|| false).unwrap();

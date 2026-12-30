@@ -185,7 +185,7 @@ impl Storage {
         self.regions.iter().map(|(n, r)| (n.as_str(), r.bytes))
     }
 
-    // TODO(rusty-bends-overhaul): Every region is nonempty, cache-line aligned and disjoint from the others.
+    // TODO(proof #1217): Every region is nonempty, cache-line aligned and disjoint from the others.
     fn reserve(&mut self, end: &mut u64, name: &str, bytes: u64) -> Result<()> {
         if bytes == 0 {
             return Err(format!("empty drafter buffer {name}"));
@@ -254,7 +254,7 @@ impl DraftPlan {
     }
 }
 
-// TODO(rusty-bends-overhaul): Only the measured target, the released drafter geometry and the compact widths enter this plan.
+// TODO(proof #1217): Only the measured target, the released drafter geometry and the compact widths enter this plan.
 // The drafter reads BF16 taps and the target's BF16 embedding and head, so
 // FP8 target layers leave it unchanged.
 fn admit(spec: &ModelSpec, dc: &DFlash2Cfg, g: Geometry) -> Result<()> {
@@ -345,7 +345,7 @@ pub(super) fn block_state(name: &str) -> bool {
         })
 }
 
-// TODO(rusty-bends-overhaul): Every persistent tensor has exactly one owner: the step, the target or the drafter.
+// TODO(proof #1217): Every persistent tensor has exactly one owner: the step, the target or the drafter.
 fn home(name: &str, head: &str, dc: &DFlash2Cfg) -> Result<Home> {
     let tap = name
         .strip_prefix("df_tap_")
@@ -380,7 +380,7 @@ pub(super) struct Shape {
     pub(super) output: Element,
 }
 
-// TODO(rusty-bends-overhaul): A, B and C agree in fastest-first order before the declared transpose flag is used.
+// TODO(proof #1217): A, B and C agree in fastest-first order before the declared transpose flag is used.
 pub(super) fn shape(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> {
     let ([a, b], [c]) = (node.inputs.as_slice(), node.outputs.as_slice()) else {
         return Err(format!("unexpected GEMM arity at {}", node.name));
@@ -424,7 +424,7 @@ pub(super) fn shape(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result
     })
 }
 
-// TODO(rusty-bends-overhaul): Each reduction is whole, a multiple of 64 and within the encoder's qualified range.
+// TODO(proof #1217): Each reduction is whole, a multiple of 64 and within the encoder's qualified range.
 pub(super) fn reduction(node: &str, m: u64, k: u64, n: u64) -> Result<(u32, u32, u32)> {
     if !(1..=u64::from(MAX_M)).contains(&m)
         || !(64..=u64::from(MAX_BF16_K)).contains(&k)
@@ -446,7 +446,7 @@ pub(super) struct Block {
     pub(super) last: usize,
 }
 
-// TODO(rusty-bends-overhaul): Blocks whose inclusive lifetimes intersect get disjoint cache-line aligned bytes.
+// TODO(proof #1217): Blocks whose inclusive lifetimes intersect get disjoint cache-line aligned bytes.
 pub(super) fn place(blocks: &[Block]) -> Result<(Vec<u64>, u64)> {
     let mut order: Vec<usize> = (0..blocks.len()).collect();
     order.sort_by_key(|&i| (blocks[i].first, std::cmp::Reverse(blocks[i].bytes), i));
@@ -559,7 +559,7 @@ fn compile(g: &GraphBuilder, head: &str, dc: &DFlash2Cfg, geometry: Geometry) ->
     }
 
     // Levels. A view takes no level of its own.
-    // TODO(rusty-bends-overhaul): Every producer retires in an earlier level than each of its readers.
+    // TODO(proof #1217): Every producer retires in an earlier level than each of its readers.
     let mut after = vec![BTreeSet::new(); count];
     let mut pending = vec![0usize; count];
     for (i, node) in nodes.iter().enumerate() {
@@ -798,7 +798,7 @@ fn compile(g: &GraphBuilder, head: &str, dc: &DFlash2Cfg, geometry: Geometry) ->
 
     // Scratch. Reshapes of one source share its bytes. A chain that ends in
     // a tensor of the drafter's slab lives there, any other is one block.
-    // TODO(rusty-bends-overhaul): Every view covers exactly the bytes of the tensor it aliases.
+    // TODO(proof #1217): Every view covers exactly the bytes of the tensor it aliases.
     let root = |mut id: usize| {
         while let Some(&next) = links.get(&id) {
             id = next;

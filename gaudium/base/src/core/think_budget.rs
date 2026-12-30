@@ -1,13 +1,13 @@
-//! Rust Shell wrapper for the thinking budget of `verified/think_budget.bend`.
+//! Wrapper for the thinking budget of `gaudium/decisions/src/think_budget.rs`.
 //!
 //! A request with a thinking budget (`thinking.budget_tokens` of the Messages API) holds one
 //! [`ThinkBudget`]: each generated token is shown to [`ThinkBudget::step`] before it reaches the
 //! reply, and the step says whether it goes on, whether the end-of-thinking marker takes its
 //! place, or whether the reply ends. The cap, the step, the tokens the reply has written after it
-//! and the budget left after the marker all come from the verified core; this type only holds
+//! and the budget left after the marker all come from the decision crate; this type only holds
 //! the counts between steps.
 
-use crate::verified::{remaining_budget, think_act, think_cap, think_sent, ThinkAct};
+use crate::decisions::{remaining_budget, think_act, think_cap, think_sent, ThinkAct};
 
 /// What to do with one generated token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

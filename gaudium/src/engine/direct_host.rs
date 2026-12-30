@@ -38,7 +38,7 @@ pub(crate) const BUDGET: &str = "GAUDIUM_DIRECT_CACHE_RAM";
 /// prompts of the server's other engines have left of it, less what a `table` (bytes) of this load
 /// needs of the host's memory. Whether there is room for that table ([`hostmem::share`]). Workers of
 /// the same load on `cards` cards share the budget.
-// TODO(rusty-bends-overhaul): the server's store and its worker's together hold at most the budget.
+// TODO(proof #1217): the server's store and its worker's together hold at most the budget.
 pub(super) fn tell(cmd: &mut gaudium_base::process::Command, cache: Option<&Arc<SharedCache>>, table: u64, cards: u64) -> bool {
     let (left, named) = left(cache);
     let left = left / cards.max(1);
@@ -169,7 +169,7 @@ struct SessionPort<'a> {
 /// The allocation of `areas` (address and bytes each) that holds byte `dev`, where in it that is, and
 /// how many of the `bytes` bytes from there on lie in it. What moves together may cross from one
 /// allocation into its neighbour.
-// TODO(rusty-bends-overhaul): a range is only moved inside allocations that together hold all of it.
+// TODO(proof #1217): a range is only moved inside allocations that together hold all of it.
 fn within(areas: impl IntoIterator<Item = (u64, u64)>, dev: u64, bytes: u64) -> std::result::Result<(usize, u64, u64), String> {
     areas
         .into_iter()
@@ -181,7 +181,7 @@ fn within(areas: impl IntoIterator<Item = (u64, u64)>, dev: u64, bytes: u64) -> 
 /// Refuses the first of `buffers` (its name, address and bytes) that a copy to or from the allocations
 /// `areas` would refuse: found out as a model loads, and not by the first request that saves a prompt or
 /// brings one back.
-// TODO(rusty-bends-overhaul): no copy of a buffer that passed is refused for where it lies.
+// TODO(proof #1217): no copy of a buffer that passed is refused for where it lies.
 pub(super) fn covered(areas: &[(u64, u64)], buffers: impl IntoIterator<Item = (String, u64, u64)>) -> std::result::Result<(), String> {
     for (name, at, size) in buffers {
         let (mut dev, mut bytes) = (at, size);
@@ -281,7 +281,7 @@ struct Run {
 
 /// `pieces` as device ranges of at most `most` bytes: neighbours on the card move together,
 /// wherever their host bytes are.
-// TODO(rusty-bends-overhaul): the runs cover each byte of the pieces once, and no other byte.
+// TODO(proof #1217): the runs cover each byte of the pieces once, and no other byte.
 fn runs(pieces: &[Piece], most: u64) -> Vec<Run> {
     let mut order: Vec<(usize, &Piece)> = pieces.iter().enumerate().filter(|(_, p)| p.len > 0).collect();
     order.sort_by_key(|(_, p)| p.dev);
@@ -305,7 +305,7 @@ fn runs(pieces: &[Piece], most: u64) -> Vec<Run> {
 }
 
 /// `runs` that touch as one read of the card each: where it begins, its bytes, and its runs.
-// TODO(rusty-bends-overhaul): every run is in one read, and the runs of a read fill it in their order.
+// TODO(proof #1217): every run is in one read, and the runs of a read fill it in their order.
 fn reads(runs: Vec<Run>) -> Vec<(u64, u64, Vec<Run>)> {
     let mut out: Vec<(u64, u64, Vec<Run>)> = Vec::new();
     for run in runs {
@@ -357,7 +357,7 @@ impl Summing {
     }
 
     /// Adds the bytes of a part of the piece `first + p.piece`.
-    // TODO(rusty-bends-overhaul): the sum of a piece does not depend on the order of its parts, and
+    // TODO(proof #1217): the sum of a piece does not depend on the order of its parts, and
     // changes when the checksum of one part does.
     fn add(&self, first: usize, p: &Part, data: &[u8]) {
         let t0 = Instant::now();
@@ -374,7 +374,7 @@ impl Summing {
 
 /// The checksum of a block of the store that pieces of `lens` bytes fill, from its bytes: what the
 /// store keeps when the card's copies fill it with the same pieces.
-// TODO(rusty-bends-overhaul): it equals the one a copy of the same bytes gives, whatever its order.
+// TODO(proof #1217): it equals the one a copy of the same bytes gives, whatever its order.
 pub(super) fn sum_block(data: &[u8], lens: &[usize]) -> Option<u64> {
     let mut at = 0;
     let sums: Vec<u64> = lens.iter().map(|&n| {
@@ -429,12 +429,12 @@ impl Buffers {
     }
 
     /// An empty buffer. The lock is held to take one from a list, never during a copy.
-    // TODO(rusty-bends-overhaul): a buffer is in one place at a time, and holds nothing when taken.
+    // TODO(proof #1217): a buffer is in one place at a time, and holds nothing when taken.
     fn take(&self) -> Vec<u8> {
         self.free.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_else(|| Vec::with_capacity(self.bytes as usize))
     }
 
-    // TODO(rusty-bends-overhaul): at most AT_ONCE buffers of at most `bytes` bytes each are kept.
+    // TODO(proof #1217): at most AT_ONCE buffers of at most `bytes` bytes each are kept.
     fn give(&self, mut buffer: Vec<u8>) {
         buffer.clear();
         let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
@@ -477,7 +477,7 @@ impl Kept {
 // Both ways each mover has every [`MOVERS`]th run and a channel of its own, so the runs keep their
 // order without a lock, and at most two of them wait for each mover.
 impl<P: Port> Copier for PortCopier<P> {
-    // TODO(rusty-bends-overhaul): pieces are reported as copied only once their bytes lie in the
+    // TODO(proof #1217): pieces are reported as copied only once their bytes lie in the
     // store (the scope ends after its movers).
     fn to_host(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(usize, XferStats, Sums), String> {
         let (t0, mut st, mut done) = (Instant::now(), XferStats::default(), 0);
@@ -535,7 +535,7 @@ impl<P: Port> Copier for PortCopier<P> {
         Ok((done, st, sums))
     }
 
-    // TODO(rusty-bends-overhaul): behind it no transfer runs and no thread holds a piece, also when `stop` cut it
+    // TODO(proof #1217): behind it no transfer runs and no thread holds a piece, also when `stop` cut it
     // short: each write is on the card before the next one, and the scope ends after its movers.
     fn to_device(&mut self, pieces: &[Piece], stop: &mut dyn FnMut() -> bool) -> std::result::Result<(bool, XferStats, Sums), String> {
         let (t0, mut st, mut whole) = (Instant::now(), XferStats::default(), true);
@@ -647,7 +647,7 @@ impl HostSide {
         Ok(sides.map_err(|why| eprintln!("[cache-ram] off for this engine: {why}")).ok())
     }
 
-    // TODO(rusty-bends-overhaul): lanes share a store only when their rows and states are laid out
+    // TODO(proof #1217): lanes share a store only when their rows and states are laid out
     // alike, so that an entry means the same in each.
     pub(super) fn lanes_of(
         budget: u64,
@@ -746,7 +746,7 @@ impl HostSide {
     }
 
     /// Rows on the card were just replaced by a copy from a parking slot or a file.
-    // TODO(rusty-bends-overhaul): after it no row on the card is taken to equal a saved one.
+    // TODO(proof #1217): after it no row on the card is taken to equal a saved one.
     pub(super) fn rows_replaced(&mut self) {
         self.tier.rows_replaced(self.rows);
     }
@@ -778,7 +778,7 @@ impl HostSide {
     }
 
     /// The request ended.
-    // TODO(rusty-bends-overhaul): every row from the resume position on counts as written, so no
+    // TODO(proof #1217): every row from the resume position on counts as written, so no
     // entry is taken to equal rows a prompt or an answer wrote over.
     pub(super) fn ended(&mut self, ok: bool) {
         if let Some(r) = self.run.take_if(|r| r.ahead) {
@@ -902,7 +902,7 @@ impl HostSide {
 
 /// The next request of a card thread (`None`: no more will come). While none waits, `idle` runs;
 /// the test it is given says that one has arrived.
-// TODO(rusty-bends-overhaul): every request received is returned, once and in order.
+// TODO(proof #1217): every request received is returned, once and in order.
 pub(super) fn next_request<T>(requests: &Receiver<T>, idle: impl FnOnce(&mut dyn FnMut() -> bool) -> Result<()>) -> Result<Option<T>> {
     let mut next = None;
     let mut closed = false;

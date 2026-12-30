@@ -52,7 +52,7 @@ impl Restarts {
         self.note_by(|| now)
     }
 
-    // TODO(rusty-bends-overhaul): within any WINDOW at most TIMES reloads and restarts are allowed, and
+    // TODO(proof #1217): within any WINDOW at most TIMES reloads and restarts are allowed, and
     // where a file keeps them, each only after it is on disk.
     fn note_by(&self, clock: impl FnOnce() -> u64) -> Result<usize, String> {
         // (a reload and an exit may be decided at the same time: the later one notes the later time)

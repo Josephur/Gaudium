@@ -51,7 +51,7 @@ extern "C" {
 }
 
 /// Parses every non-empty `<base64> <rank>` line of `text` into decoded token bytes and ranks.
-// TODO(rusty-bends-overhaul): every returned entry slice `arena[offset..offset + len]` is within
+// TODO(proof #1217): every returned entry slice `arena[offset..offset + len]` is within
 // `arena.len()`, non-empty, and has `rank >= 0`.
 pub fn parse_lines(text: &str) -> Result<ParsedTiktokenLines, TiktokenParseError> {
     let b = text.as_bytes();

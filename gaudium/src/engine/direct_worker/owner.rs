@@ -9,7 +9,7 @@ use std::sync::{atomic::AtomicU32, MutexGuard};
 pub(crate) use crate::engine::shared::worker_remote::{PickReply, Remote};
 
 impl Remote {
-    // TODO(rusty-bends-overhaul): A server-managed ticket belongs to the queue
+    // TODO(proof #1217): A server-managed ticket belongs to the queue
     // tool. Restore this process-local policy after checking the lease, before
     // the reporter's first write. External leases retain normal progress notes.
     pub(crate) fn inherit_queue_membership(&self) {
@@ -150,7 +150,7 @@ fn run(ds: bool) -> io::Result<()> {
         }
         Err(error) => remote.link()?.error(ERROR, &error),
     };
-    // TODO(rusty-bends-overhaul): A receipt is valid only after the owner
+    // TODO(proof #1217): A receipt is valid only after the owner
     // joined, both mailboxes retired and the device and loader closed.
     outcome?;
     if let Some(reason) = teardown

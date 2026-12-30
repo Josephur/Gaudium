@@ -86,7 +86,7 @@ pub struct DsaAttnTiledWork {
 impl DsaAttnTiledWork {
     /// Exact 128-byte-aligned HBM scratch bytes required for `tile_q` ping-pong banks plus
     /// `wave_rows` single-assignment `scores`/`ao_part` storage.
-    // TODO(rusty-bends-overhaul): prove bytes_needed(geom, tile_q, wave_rows) == used_bytes
+    // TODO(proof #1217): prove bytes_needed(geom, tile_q, wave_rows) == used_bytes
     // produced by bind(), all carved spans (10 BF16 / 18 FP8) are 128B-aligned, pairwise disjoint,
     // inside scratch, and FP8 bytes_needed <= BF16 bytes_needed for all valid geometries.
     pub const fn bytes_needed(geom: DsaGeometry, tile_q: u32, wave_rows: u32) -> u64 {
@@ -259,7 +259,7 @@ pub fn lower_sparse_attention_tiled_wave(
     }
 
     let fp8 = work.fp8_mme;
-    // TODO(rusty-bends-overhaul): prove `work.fp8_mme` matches `geom.is_fp8_kv()` and all optional
+    // TODO(proof #1217): prove `work.fp8_mme` matches `geom.is_fp8_kv()` and all optional
     // FP8 bank spans are `Some` whenever `work.fp8_mme` is true, keeping FP8 GEMMs strictly in bounds.
     if fp8 && !geom.is_fp8_kv() {
         return Err("DsaAttnTiledWork(fp8_mme=true) requires FP8 KV cache".into());
@@ -640,7 +640,7 @@ pub struct DsaAttnDecodeWork {
 impl DsaAttnDecodeWork {
     /// Exact 128-byte-aligned HBM scratch bytes required for untiled decode/verify/MTP sparse
     /// attention of width `rows`.
-    // TODO(rusty-bends-overhaul): prove `bytes_needed(geom, rows) == used_bytes` produced by
+    // TODO(proof #1217): prove `bytes_needed(geom, rows) == used_bytes` produced by
     // `bind()`, all carved spans (`6` BF16 / `10` FP8) are 128B-aligned, pairwise disjoint, inside
     // `scratch`, and `FP8 bytes_needed < BF16 bytes_needed` for every valid geometry and `rows >= 1`.
     pub const fn bytes_needed(geom: DsaGeometry, rows: u32) -> u64 {
@@ -735,7 +735,7 @@ impl DsaAttnDecodeWork {
 ///   (`dsa_q_quant_fp8`), runs per-token `Fp32Gemm::fp8_143` QK (`bias 7`), restores scales and
 ///   quantizes `P` (`dsa_softmax_fp8`), runs per-token `Fp32Gemm::fp8_143` PV (`bias 7`), and
 ///   finishes with untouched `dsa_out_gaudi2.o`.
-// TODO(rusty-bends-overhaul): prove `work.fp8_mme` implies `geom.is_fp8_kv()`, `rows == work.rows`,
+// TODO(proof #1217): prove `work.fp8_mme` implies `geom.is_fp8_kv()`, `rows == work.rows`,
 // and every optional FP8 span is `Some`, keeping all FP8 MME and TPC spans strictly in bounds.
 #[allow(clippy::too_many_arguments)]
 pub fn lower_sparse_attention_decode(

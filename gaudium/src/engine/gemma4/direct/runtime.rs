@@ -55,11 +55,11 @@ pub(crate) type EncoderBytes = [[u64; 2]; 2];
 /// The memory report of a layout: the categories the ledger and the dashboard show, then the
 /// session's own reserve. Beside the layout: `kept`, what the load keeps of earlier prompts, and
 /// `taps` bytes of the step taps' readers.
-// TODO(rusty-bends-overhaul): the report's total is the page-rounded layout, the kept prompts and
+// TODO(proof #1217): the report's total is the page-rounded layout, the kept prompts and
 // the session reserve, the bytes the load allocates.
 /// `encoders` lie beside the layout like `taps`.
 pub(crate) fn report(l: &Layout, kept: &Kept, taps: u64, encoders: EncoderBytes) -> std::result::Result<(MemReport, u64), String> {
-    use crate::verified::HbmCat::*;
+    use crate::decisions::HbmCat::*;
     let b = l.bytes;
     let mut r = MemReport::new();
     let what = match (l.d.fp8, l.d.bf16_sites.len()) {
@@ -257,7 +257,7 @@ impl<P> Programs<P> {
 
     /// The shortest tile that holds `rows` rows of text and reaches over `nch` chunks; `None`: a whole
     /// one does.
-    // TODO(rusty-bends-overhaul): the tile returned has a row for each of `rows` and a merge of `nch`
+    // TODO(proof #1217): the tile returned has a row for each of `rows` and a merge of `nch`
     // chunks.
     fn short(&self, rows: u32, nch: usize) -> Option<&Short<P>> {
         self.short.iter().find(|s| rows <= s.rows && nch <= s.between.merge.len())
@@ -422,7 +422,7 @@ impl Prepare for OnCard<'_, '_> {
         Ok(p)
     }
 
-    // TODO(rusty-bends-overhaul): a spare program is made only with more than COPY_PAGES pages
+    // TODO(proof #1217): a spare program is made only with more than COPY_PAGES pages
     // free, and one that finds no room leaves the session as it was.
     fn spare(&mut self, what: &str, f: &mut Emitter<'_>) -> Result<Option<PreparedDag>> {
         if self.session.free_command_pages() <= COPY_PAGES {
@@ -495,7 +495,7 @@ const STAND_IN: u64 = 0x1001_6000_0000_0000;
 /// Whether the common command memory leaves programs of a load of one lane out: the programs are
 /// built as the load builds them, over stand-in places, until one finds no room. `encoders`: the
 /// pages of the encoders' programs, which come first.
-// TODO(rusty-bends-overhaul): a load whose every program fits the common memory never asks for more.
+// TODO(proof #1217): a load whose every program fits the common memory never asks for more.
 pub(super) fn short_of_commands(d: &G4Dims, ctx: u32, beside: &Extra, ks: &Widths, encoders: usize) -> Result<bool> {
     use g2cf_exec::{arena::Arena, runtime::dag::MAX_STOCK_SHARED_BYTES, tpc::KERNEL_BYTES};
     let bytes = Layout::plan(d, ctx, beside)?.total().next_multiple_of(4096);
@@ -599,7 +599,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &Widths, lanes: Option<&LaneLayo
         Some(l) => {
             begin(m, "programs of the lanes");
             let made = batch::programs(e.k, l, drafts, e.steer, m)?;
-            // TODO(rusty-bends-overhaul): a load has all its lanes' copies before its first spare program.
+            // TODO(proof #1217): a load has all its lanes' copies before its first spare program.
             m.copies()?;
             Some(made)
         }
@@ -688,7 +688,7 @@ fn build_programs<M: Prepare>(e: &Emit<'_>, ks: &Widths, lanes: Option<&LaneLayo
 }
 
 /// The matrix `[n][k]` in `raw`, in the format of `m`, at its padded place, zero beyond the source.
-// TODO(rusty-bends-overhaul): every padded row holds the source row then zeros, the rows past
+// TODO(proof #1217): every padded row holds the source row then zeros, the rows past
 // the source are zero, and each copy stays inside the matrix's span.
 pub(super) fn put_mat<'env>(pool: &Pool<'_, 'env>, name: &str, m: Mat, raw: impl Into<Source<'env>>) -> Result<()> {
     let raw = raw.into();
@@ -752,7 +752,7 @@ pub(super) fn kv8_table(qn: &[u8], kn: &[u8]) -> Result<Vec<u8>> {
 /// [`in_memory`]. What goes to the card as the checkpoint or the cache has it lies in mapped files; norms
 /// and scale tables are small. `cache`: the FP8 matrices of earlier loads. `coded`: the checkpoint's own
 /// matrices are FP8, so each one that is read is decoded first.
-// TODO(rusty-bends-overhaul): every matrix and table a load copies in host memory is one of these.
+// TODO(proof #1217): every matrix and table a load copies in host memory is one of these.
 pub(super) fn made_on_host(l: &Layout, cache: Option<&Path>, coded: bool) -> Vec<[u64; 2]> {
     let elements = |m: &Mat| u64::from(m.src[0]) * u64::from(m.src[1]);
     let mut all = vec![];
@@ -887,7 +887,7 @@ fn state_start(l: &Layout) -> Result<u64> {
     l.kv.iter().flatten().map(|kv| kv.k.address().min(kv.v.address())).min().ok_or_else(|| "a layout without caches".into())
 }
 
-// TODO(rusty-bends-overhaul): clearing a request starts after weights and RoPE and ends within this layout.
+// TODO(proof #1217): clearing a request starts after weights and RoPE and ends within this layout.
 fn state_span(layout: &Layout, hbm: Span) -> Result<Span> {
     let from = state_start(layout)?;
     Ok(hbm.subspan(from - layout.base, layout.end - from)?)
@@ -1243,7 +1243,7 @@ impl Resident {
     /// this Gemma 4 load before any device work begins (shared-KV tail layers only execute the
     /// final prompt row during `finish()`, so `back > 0` on a tail layer must be refused cleanly
     /// per request without affecting sibling lanes).
-    // TODO(rusty-bends-overhaul): a shared-KV tail layer rejects `vrow + 1 != prompt_len` before
+    // TODO(proof #1217): a shared-KV tail layer rejects `vrow + 1 != prompt_len` before
     // any device work so one invalid request never faults a multi-lane session.
     pub(super) fn check_auto_verdict_row_for(
         layer: usize,
@@ -1412,7 +1412,7 @@ impl Resident {
     }
 
     /// Where `span` lies: in the load's own buffer, or in that of its lanes.
-    // TODO(rusty-bends-overhaul): the buffer returned holds the first byte of the span.
+    // TODO(proof #1217): the buffer returned holds the first byte of the span.
     fn place(&self, span: Span) -> (ResidentBuffer, u64) {
         match &self.lanes {
             Some((hbm, l)) if (l.base..l.base + l.bytes.total()).contains(&span.address()) => (*hbm, span.address() - l.base),
@@ -1471,7 +1471,7 @@ impl Resident {
 
     /// One submission of a prompt: the tile at row `at`, or two tiles where `paired` and more than
     /// one is left. The one that ends the prompt runs its readout. Returns the rows done.
-    // TODO(rusty-bends-overhaul): the tiles cover every prompt position once, in order, and the
+    // TODO(proof #1217): the tiles cover every prompt position once, in order, and the
     // readout takes the last one's row from the buffers its tile used.
     pub(super) fn prompt_tiles(&mut self, ids: &[u32], media: &Placed, at: usize, paired: bool, lease: &Lease) -> Result<usize> {
         let (n, ctx) = (ids.len(), self.layout.ctx as usize);
@@ -1536,7 +1536,7 @@ impl Resident {
     /// What [`Self::observe`] runs beside the load's own programs: the first layer's input alone, over
     /// which that layer's program writes the next one's, and for each chunk count of `d`'s context
     /// every layer the load's tiles leave out.
-    // TODO(rusty-bends-overhaul): the programs behind the first are one for each layer left out, in
+    // TODO(proof #1217): the programs behind the first are one for each layer left out, in
     // order, chunk count after chunk count.
     pub(super) fn observers(d: &G4Dims, chunks: u32) -> Vec<(String, Builder<'static>)> {
         let mut out: Vec<(String, Builder<'static>)> = vec![("first layer input".into(), Box::new(|e, p, b| e.embed(p, b, 0, &e.l.tile[0], TILE)))];
@@ -1551,7 +1551,7 @@ impl Resident {
     /// Reads the tile of prompt tokens `ids` at position `at` and folds what each layer's matrices
     /// multiply into `cal`: its input `h`, attention output `core`, MLP input `h2` and product `m`.
     /// `own` are the programs of [`Self::observers`].
-    // TODO(rusty-bends-overhaul): each site is read between the program that writes it and the
+    // TODO(proof #1217): each site is read between the program that writes it and the
     // next one that does, and only the rows that hold prompt tokens.
     pub(super) fn observe(&mut self, ids: &[u32], at: usize, own: &[PreparedDag], lease: &Lease, cal: &Calibration) -> Result<()> {
         if self.layout.d.fp8 {
@@ -1600,7 +1600,7 @@ impl Resident {
 
     /// The embedding rows of the tiles that hold rows of images or clips, with the soft tokens in
     /// their places (`rows[slot]`: [`super::image::Cut::parts`]).
-    // TODO(rusty-bends-overhaul): a soft token lands on its own row of a tile whose embedding rows
+    // TODO(proof #1217): a soft token lands on its own row of a tile whose embedding rows
     // are written, before a program reads them.
     fn place_media(&mut self, media: &Placed, rows: &[Vec<[usize; 4]>; 2], lease: &Lease) -> Result<()> {
         if rows.iter().all(Vec::is_empty) {

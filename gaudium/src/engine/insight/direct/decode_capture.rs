@@ -136,7 +136,7 @@ fn open_writer(
     (path, writer)
 }
 
-// TODO(rusty-bends-overhaul): the visible bytes of every bound row lie within both the tensor
+// TODO(proof #1217): the visible bytes of every bound row lie within both the tensor
 // view and its resident allocation, and fit in a GDMTAPS1 record.
 fn checked(
     buffer: Span,

@@ -135,7 +135,7 @@ pub fn dsa_contig_kv_from_env() -> std::result::Result<bool, String> {
 
 /// Validates that [`DSA_CONTIG_KV_ENV`] is compatible with the resolved KV cache format before
 /// opening any card (`AGENTS.md §3b`: explicit fail-closed refusal, zero silent downgrade).
-// TODO(rusty-bends-overhaul): prove `validate_dsa_contig_kv_config(true, kv_format)` accepts only
+// TODO(proof #1217): prove `validate_dsa_contig_kv_config(true, kv_format)` accepts only
 // `Bf16` and `Fp8Group128F32Scale` and rejects `Fp8Group128Ue8m0` before card acquisition.
 pub fn validate_dsa_contig_kv_config(
     enabled: bool,
@@ -183,7 +183,7 @@ pub struct DsaGeometry {
 impl DsaGeometry {
     /// Validates trunk sparse-attention + indexer geometry from [`NemoChonkSpec`] with explicit
     /// KV and indexer cache formats (defaulting to checkpoint settings or BF16 option).
-    // TODO(rusty-bends-overhaul): prove validated DsaGeometry enforces kv_heads == 1, head_dim == 256,
+    // TODO(proof #1217): prove validated DsaGeometry enforces kv_heads == 1, head_dim == 256,
     // idx_head_dim == 128, topk == 2048, dim % 128 == 0, idx_heads in 1..=16, max_context <= 1_048_576.
     pub fn from_spec(
         spec: &NemoChonkSpec,
@@ -300,7 +300,7 @@ impl DsaGeometry {
     /// multiple of `256` when `use_fp8_mme(rows)` so every `P_fp8` store is a full 256B
     /// `v_f8_st_tnsr` with `partialStore == 0`, else multiple of `128`) — where
     /// `GAUDIUM_NEMO_DSA_DENSE_SHORT=1` does not already cover `<= 2,048`.
-    // TODO(rusty-bends-overhaul): prove `use_contig_kv(active_keys, rows)` implies
+    // TODO(proof #1217): prove `use_contig_kv(active_keys, rows)` implies
     // `self.topk < active_keys <= DSA_CONTIG_KV_MAX_KEYS`, `active_keys % align == 0`
     // (`align = 256` for FP8 MME, `128` for BF16 MME), `rows >= DSA_CONTIG_KV_MIN_ROWS`,
     // and `!matches!(self.kv_format, KvCacheFormat::Fp8Group128Ue8m0)`,
@@ -318,7 +318,7 @@ impl DsaGeometry {
 
     /// True iff `GAUDIUM_NEMO_DSA_DENSE_SHORT=1` is opted in and all `active_keys` fit without
     /// gather (`0 < active_keys <= self.topk`, multiple of 128).
-    // TODO(rusty-bends-overhaul): prove `use_dense_short(active_keys)` implies
+    // TODO(proof #1217): prove `use_dense_short(active_keys)` implies
     // `active_keys <= self.topk <= DSA_TOPK` and `active_keys % 128 == 0`, so every valid causal
     // position `0..=p` (`p < active_keys`) is directly addressable in contiguous KV `0..active_keys`.
     pub const fn use_dense_short(self, active_keys: u32) -> bool {
@@ -329,7 +329,7 @@ impl DsaGeometry {
     }
 
     /// True iff `GAUDIUM_NEMO_DSA_FP8_MME=1` is opted in, KV cache is FP8, and `rows >= 16`.
-    // TODO(rusty-bends-overhaul): prove `use_fp8_mme(rows)` implies `is_fp8_kv()` and
+    // TODO(proof #1217): prove `use_fp8_mme(rows)` implies `is_fp8_kv()` and
     // `rows >= DSA_FP8_MME_MIN_ROWS`, keeping BF16 KV and short decode steps untouched.
     pub const fn use_fp8_mme(self, rows: u32) -> bool {
         self.dsa_fp8_mme && self.is_fp8_kv() && rows >= DSA_FP8_MME_MIN_ROWS
@@ -338,7 +338,7 @@ impl DsaGeometry {
     /// True iff `GAUDIUM_NEMO_DSA_FP8_MME_DECODE=1` is opted in, KV cache is FP8, and
     /// `1 <= rows <= DSA_FP8_MME_DECODE_MAX_ROWS` (`16`, covering `T = 1..=8` decode/verify,
     /// untiled short steps, and single/batched MTP-3 drafter attention).
-    // TODO(rusty-bends-overhaul): prove `use_fp8_mme_decode(rows)` implies `is_fp8_kv()` and
+    // TODO(proof #1217): prove `use_fp8_mme_decode(rows)` implies `is_fp8_kv()` and
     // `1 <= rows <= DSA_FP8_MME_DECODE_MAX_ROWS`, keeping BF16 KV and wide prefill untouched.
     pub const fn use_fp8_mme_decode(self, rows: u32) -> bool {
         self.dsa_fp8_mme_decode
@@ -362,21 +362,21 @@ impl DsaGeometry {
     }
 
     /// Multi-row scans need a merge above one chunk because each row's keys must be contiguous.
-    // TODO(rusty-bends-overhaul): a single pass fits the selector and never concatenates multi-row chunks.
+    // TODO(proof #1217): a single pass fits the selector and never concatenates multi-row chunks.
     pub(crate) const fn scan_needs_merge(keys: u32, rows: u32) -> bool {
         Self::uses_two_stage(keys) || (keys > DSA_STAGE1_CHUNK && rows > 1)
     }
 
     /// Keep the single-row decoder's score precision even when verification needs a merge.
     /// Rounding the dot products before weighting can change which keys make the top K.
-    // TODO(rusty-bends-overhaul): for each bucket, allocation and both estimators use K=0's raw score width.
+    // TODO(proof #1217): for each bucket, allocation and both estimators use K=0's raw score width.
     pub(crate) const fn decode_raw_bf16(self, keys: u32) -> bool {
         self.is_fp8_indexer() && Self::uses_two_stage(keys)
     }
 
     /// The score width of a prompt tile, whatever its width: an FP8 index rounds to BF16 at every
     /// length, so that a prompt selects the same keys however it is cut into tiles.
-    // TODO(rusty-bends-overhaul): a prompt row's score width is the same for every tile width and bucket.
+    // TODO(proof #1217): a prompt row's score width is the same for every tile width and bucket.
     pub(crate) const fn prompt_raw_bf16(self) -> bool {
         self.is_fp8_indexer()
     }
@@ -404,7 +404,7 @@ impl DsaGeometry {
 
     /// Chunks per Stage-1 batch in a decode step of `rows` rows. The scratch estimates, the scratch
     /// itself and the programs all take it from here.
-    // TODO(rusty-bends-overhaul): 1 <= step_chunks_batch(r, n) <= min(8, max(n, 1)) for every r and n.
+    // TODO(proof #1217): 1 <= step_chunks_batch(r, n) <= min(8, max(n, 1)) for every r and n.
     pub const fn step_chunks_batch(self, rows: u32, n_chunks: u32) -> u32 {
         if self.even_batches && !self.decode_idx_fastpath {
             even_chunks_batch(rows, n_chunks)

@@ -212,7 +212,7 @@ pub(super) struct Pool {
 }
 
 impl Pool {
-    // TODO(rusty-bends-overhaul): orders are immutable, content-addressed and subject to one total host budget.
+    // TODO(proof #1217): orders are immutable, content-addressed and subject to one total host budget.
     pub(super) fn load_orders(&mut self, dir: &Path, hash: &str) -> Result<(), String> {
         if self.schedules.contains_key(hash) {
             return Ok(());
@@ -245,7 +245,7 @@ impl Pool {
         })
     }
 
-    // TODO(rusty-bends-overhaul): only a bounded, independently pinned text with the original argument contract can enter the pool.
+    // TODO(proof #1217): only a bounded, independently pinned text with the original argument contract can enter the pool.
     pub(super) fn check(&mut self, dir: &Path, k: &Kernel) -> Result<(), String> {
         let key = (k.file.clone(), k.pin);
         if self.images.contains_key(&key) {
@@ -289,7 +289,7 @@ impl Pool {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a new pin gets its own SDK-verified code window, with no live program or DMA to replace.
+    // TODO(proof #1217): a new pin gets its own SDK-verified code window, with no live program or DMA to replace.
     fn stage(&mut self, live: &mut LiveCardSession, k: &Kernel) -> Result<Code, String> {
         let key = (k.file.clone(), k.pin);
         if let Some(code) = self.staged.get(&key) {
@@ -316,7 +316,7 @@ impl Pool {
         Ok(code)
     }
 
-    // TODO(rusty-bends-overhaul): no old prepared command or outstanding SRAM user survives a change of launch target or graph.
+    // TODO(proof #1217): no old prepared command or outstanding SRAM user survives a change of launch target or graph.
     pub(super) fn select(
         &mut self,
         b: &mut DirectStageBackend,

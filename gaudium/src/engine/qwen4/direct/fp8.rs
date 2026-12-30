@@ -33,7 +33,7 @@ pub(super) fn cast_lanes(file: &str) -> Option<u32> {
     CASTS.iter().find(|c| c.0 == file).map(|c| c.1)
 }
 
-// TODO(rusty-bends-overhaul): the cast reads `{lanes, vectors}` BF16 values
+// TODO(proof #1217): the cast reads `{lanes, vectors}` BF16 values
 // and one `lanes` scale vector and writes the same extent of FP8 codes.
 fn validate_cast(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([x, s, y], []) = (args, scalars) else {
@@ -80,7 +80,7 @@ pub(super) fn cast(rows: u32, k: u32, x: Span, table: Span, y: Span) -> Result<(
 
 const ROWS: [u32; 10] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512];
 
-// TODO(rusty-bends-overhaul): one table entry per output column; the raw
+// TODO(proof #1217): one table entry per output column; the raw
 // product and the scaled output are disjoint spans of the same extent.
 fn validate_scale(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> std::result::Result<(), PacketError> {
     let ([x, s, y], [rows]) = (args, scalars) else {

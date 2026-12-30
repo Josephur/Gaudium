@@ -111,7 +111,7 @@ impl SuffixLookup {
         Self::from_prompt(sampled, 4096, GRAM, &[], &[], &[]).unwrap()
     }
 
-    // TODO(rusty-bends-overhaul): only live positions consume the lane limit, and image
+    // TODO(proof #1217): only live positions consume the lane limit, and image
     // rows and corpus boundaries cannot be matched or proposed as text.
     pub(super) fn from_prompt(
         sampled: bool, limit: usize, minimum: usize, prompt: &[i32], images: &[ImageId], corpus: &[i32],
@@ -150,7 +150,7 @@ impl SuffixLookup {
     /// Appends target-verified, committed tokens only.
     ///
     /// Never pass padded prompt suffixes or speculative draft tokens here.
-    // TODO(rusty-bends-overhaul): only validated committed tokens in 0..VOCAB
+    // TODO(proof #1217): only validated committed tokens in 0..VOCAB
     // enter history, and committed().len() never exceeds the loaded limit.
     pub(super) fn push_committed(&mut self, tokens: &[i32]) -> Result<()> {
         for &tok in tokens {
@@ -201,7 +201,7 @@ impl SuffixLookup {
     ///
     /// Returns `Ok(None)` when `k == 0`, near the end of the lane, in
     /// cooldown without an override match, or when no strong suffix match exists.
-    // TODO(rusty-bends-overhaul): every returned LookupHit satisfies
+    // TODO(proof #1217): every returned LookupHit satisfies
     // tokens[0] == anchor, tokens.len() in {2, 4, 8}, tokens.len() <= max_width,
     // (!adaptive => tokens.len() == max_width), next_pos + tokens.len() <= limit,
     // and every token in 0..VOCAB.
@@ -351,7 +351,7 @@ impl SuffixLookup {
     /// `t` is the verified block width (`1..=8`), `n` is the exact committed
     /// token count (`1..=t`), and `early_stop` is true when verification halted
     /// due to EOS, token budget exhaustion, or cancellation.
-    // TODO(rusty-bends-overhaul): adaptive feedback consumes only verified
+    // TODO(proof #1217): adaptive feedback consumes only verified
     // target acceptance (1 <= n <= t) and never alters accepted output tokens.
     pub(super) fn observe_step(
         &mut self,

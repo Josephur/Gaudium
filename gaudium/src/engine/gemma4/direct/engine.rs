@@ -76,7 +76,7 @@ pub(crate) fn admit_load(cfg: &EngineConfig, profile: bool) -> Reply<()> {
     admit(cfg, crate::engine::direct_hbm::limit_if_told(cfg), profile).map(drop)
 }
 
-// TODO(rusty-bends-overhaul): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no
+// TODO(proof #1217): an admitted load is one or several lanes of BF16 or FP8 K/V and readout and BF16 or FP8 matrices, no
 // block drafter behind several, K/V calibration, steering or patches, at a context the model and the card hold.
 /// Refuses what this backend does not run yet, with the reason, before the card is asked for.
 /// `profile`: whether the load is given a staged NIC profile.
@@ -86,7 +86,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
         return Err("Gemma 4 Direct needs a Gemma 4 text checkpoint".into());
     }
     // (without a word the format of the checkpoint; a scale table names none)
-    // TODO(rusty-bends-overhaul): FP8 weights are named, or they are the checkpoint's own.
+    // TODO(proof #1217): FP8 weights are named, or they are the checkpoint's own.
     let fp8 = cfg.precision.dense_fp8(spec.fp8_quantized);
     spec.fp8_weights = fp8.ok_or_else(|| match cfg.precision {
         crate::engine::fp8_graph::WeightPrecision::Lbf16 => {
@@ -143,7 +143,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     let limit = Some(max_pos).filter(|&n| n > 0).or_else(|| crate::engine::model_max_positions(&cfg.model_dir));
     let limit = limit.ok_or("Gemma 4 Direct needs the checkpoint's max_position_embeddings")?;
     let ctx = check_context(cfg.max_ctx, limit)?;
-    // TODO(rusty-bends-overhaul): `--draft-beside` is never admitted without a primary drafter in `cfg.spec`.
+    // TODO(proof #1217): `--draft-beside` is never admitted without a primary drafter in `cfg.spec`.
     if cfg.spec.is_none() && cfg.draft_beside.is_some() {
         return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
     }
@@ -156,7 +156,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
             return Err("Gemma 4 Direct runs a block drafter (DFlash, DFlash2) on one lane; several lanes draft with the size's own -assistant checkpoint".into());
         }
         // (the option is the first drafter's, as the page and the load log name it)
-        // TODO(rusty-bends-overhaul): no load reports a drafter in FP8 whose weights are BF16.
+        // TODO(proof #1217): no load reports a drafter in FP8 whose weights are BF16.
         if draft.is_empty() && cfg.step.draft_fp8 == Some(true) && matches!(sizes, Drafter::Block(_)) {
             return Err("Gemma 4 Direct runs a block drafter (DFlash, DFlash2) in BF16; --draft-fp8 is for the size's own -assistant checkpoint".into());
         }
@@ -165,7 +165,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if matches!(&draft[..], [a, b] if a.1.maker() == b.1.maker()) {
         return Err("--draft-beside names a second drafter: a block drafter beside the size's own -assistant checkpoint, or the other way round".into());
     }
-    // TODO(rusty-bends-overhaul): a K=0 Gemma 4 Direct load never silently discards `--draft-fp8`
+    // TODO(proof #1217): a K=0 Gemma 4 Direct load never silently discards `--draft-fp8`
     // or starts first-load calibration with an unused drafter precision setting.
     if draft.is_empty() && cfg.step.draft_fp8.is_some() {
         return Err("a drafter precision needs a drafter".into());
@@ -261,7 +261,7 @@ fn lanes_of(cfg: &EngineConfig, d: &G4Dims, limit: u64, extra: &Extra, taps: u64
 }
 
 /// Refuses a decoder whose passes this backend does not have.
-// TODO(rusty-bends-overhaul): an admitted decoder has a layer with keys of its own, a per-layer input of
+// TODO(proof #1217): an admitted decoder has a layer with keys of its own, a per-layer input of
 // whole 256-channel vectors or none.
 fn check_shape(d: &G4Dims) -> Reply<()> {
     if prompt_layers(d) == 0 || !d.ple.is_multiple_of(256) {
@@ -273,7 +273,7 @@ fn check_shape(d: &G4Dims) -> Reply<()> {
 impl Admitted {
     /// Refuses a load this host has no memory for, before the card is asked for. `requests`: what its
     /// requests may keep beside it.
-    // TODO(rusty-bends-overhaul): whatever a load takes of the host is weighed at once.
+    // TODO(proof #1217): whatever a load takes of the host is weighed at once.
     pub(super) fn check_host(&self, requests: impl IntoIterator<Item = Stage>) -> Reply<()> {
         crate::engine::direct_load::host::check(&self.host_steps(), requests)
     }
@@ -292,7 +292,7 @@ impl Admitted {
 
 /// Refuses a layout (`base` bytes with the session's own) that leaves the step taps and the
 /// encoders no room.
-// TODO(rusty-bends-overhaul): an admitted load's layout, taps, encoders and kept prompts together fit
+// TODO(proof #1217): an admitted load's layout, taps, encoders and kept prompts together fit
 // the usable HBM.
 fn plan_fits(base: u64, taps: u64, encoders: EncoderBytes, card: u64) -> Reply<()> {
     let need = base + taps + encoders.as_flattened().iter().sum::<u64>();

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::card_share::{idle_releases, max_wait_due, state_name, Closing, IdleFacts};
-use crate::verified::CsState;
+use crate::decisions::CsState;
 
 use super::{CardQueue, Inner};
 

@@ -28,7 +28,7 @@ pub(super) fn parse_v2_overlap(value: Option<&str>) -> Result<bool, String> {
 }
 
 /// The setting of this process. The memory plan and the programs both ask here, so they agree.
-// TODO(rusty-bends-overhaul): the value never changes while a process runs.
+// TODO(proof #1217): the value never changes while a process runs.
 pub(super) fn v2_overlap() -> Result<bool, String> {
     static SET: OnceLock<Result<bool, String>> = OnceLock::new();
     SET.get_or_init(|| {
@@ -60,7 +60,7 @@ pub(super) struct PairedPart {
 
 /// Deals the waves of `plan` to its chunks. The plan fills slots from the start, so the last third
 /// is often empty: its products then cover the activation of full slots.
-// TODO(rusty-bends-overhaul): fronts and backs together hold every wave once, every front has one,
+// TODO(proof #1217): fronts and backs together hold every wave once, every front has one,
 // and no chunk holds more than c_slots slots.
 pub(super) fn paired_parts(plan: &V2WidePlan) -> Vec<PairedPart> {
     let (chunks, waves) = (plan.n_chunks(), plan.n_waves);
@@ -133,7 +133,7 @@ impl WideMoeSchedule {
                 }
                 steps.w1_wave(back + dw, hidden_back, dw, &mut banks, split, nodes)?;
             }
-            // TODO(rusty-bends-overhaul): the first activation of the front waits for every product of the front.
+            // TODO(proof #1217): the first activation of the front waits for every product of the front.
             let mut front_done = Vec::new();
             for at in fronts.saturating_sub(2)..fronts {
                 match unpacks.get((at + 2 - fronts) as usize) {

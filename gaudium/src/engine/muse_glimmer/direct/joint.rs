@@ -49,7 +49,7 @@ const LANES_PER_CHUNK: usize = DECODE_QUAD_SLOTS;
 const TOKENS: u64 = ROWS as u64 * 4;
 
 /// Program `p` of a drafted block's rows, over `rows` of them. A core takes as many as it must.
-// TODO(rusty-bends-overhaul): the program differs from the block's in the number of rows alone, and takes
+// TODO(proof #1217): the program differs from the block's in the number of rows alone, and takes
 // each once in at most 24 boxes.
 fn over(p: Program, rows: u32) -> Program {
     let scaled = |n: u32| if n == ROWS { rows } else { n };
@@ -157,7 +157,7 @@ fn lines(whole: Span, first: u64, lanes: u64, i: u64, bytes: u64) -> Result<Span
 impl JointLayout {
     /// Of `n` lanes with the one-lane layout `one`, in spans from `take`. `caches`: the K and V of a
     /// layer of a lane; `rings`: each lane's drafter ring block; `retain`: the planes its readers take.
-    // TODO(rusty-bends-overhaul): the rows of two lanes are disjoint parts of the same buffers, and a
+    // TODO(proof #1217): the rows of two lanes are disjoint parts of the same buffers, and a
     // lane's caches are its own.
     pub(super) fn build(
         one: &ModelLayout,
@@ -226,7 +226,7 @@ impl JointLayout {
     /// The places in the card's SRAM, once `one` has its own ([`super::runtime::place_sram`]) in `sram`:
     /// the slots of the attention, which lanes take in turn; the partial sums of the window layers of
     /// every lane; and those of the chunks of the lanes that share a program, which no other runs beside.
-    // TODO(rusty-bends-overhaul): spans of one program are disjoint and inside the pool.
+    // TODO(proof #1217): spans of one program are disjoint and inside the pool.
     pub(super) fn place(&mut self, one: &ModelLayout, sram: Span) -> Result<()> {
         let pages = &one.pages;
         let slots = pages.decode_scores.into_iter().chain(pages.decode_probs);
@@ -250,7 +250,7 @@ impl JointLayout {
     }
 
     /// What the host writes before a step of the lanes at `at`, whose rows are `blocks`.
-    // TODO(rusty-bends-overhaul): each word lies where its span is: `words` is exactly the buffer.
+    // TODO(proof #1217): each word lies where its span is: `words` is exactly the buffer.
     pub(super) fn step_words(&self, at: &[u32], blocks: &[Rows]) -> (Span, Vec<u8>) {
         let mut out: Vec<u8> = blocks.iter().flat_map(|b| b.tokens).flat_map(|t| (t as i32).to_le_bytes()).collect();
         out.resize(out.len().next_multiple_of(CACHE_LINE as usize), 0);
@@ -283,7 +283,7 @@ impl JointLayout {
     }
 
     /// Whether a step has room for the rows of lanes at `at`.
-    // TODO(rusty-bends-overhaul): every row of a drafted step, also of a lane that waits, is inside the
+    // TODO(proof #1217): every row of a drafted step, also of a lane that waits, is inside the
     // lane's caches.
     pub(super) fn fits(&self, mut at: impl Iterator<Item = u32>) -> bool {
         at.all(|pos| pos.checked_add(ROWS).is_some_and(|end| end <= self.all.max_kv_tokens()))
@@ -362,7 +362,7 @@ impl JointPlan {
 
     /// The programs of a step whose farthest lane that writes ends at row `end`, with the drafter's
     /// context of its rows if a lane `drafts`.
-    // TODO(rusty-bends-overhaul): the chunks hold every key of every lane that writes, up to `end`.
+    // TODO(proof #1217): the chunks hold every key of every lane that writes, up to `end`.
     pub(super) fn step(&self, end: u32, drafts: bool) -> Vec<&PreparedDag> {
         let mut seq = vec![&self.embed];
         for (g, group) in self.groups.iter().enumerate() {
@@ -395,7 +395,7 @@ struct OwnPlan {
 /// What `make` prepares for each of `lanes` lanes, all or none: `None` and why where the command pages, of
 /// which `free` tells how many are left, do not hold them all. `guess`: what one lane may take, which only
 /// spares a try that cannot end well.
-// TODO(rusty-bends-overhaul): a want of command pages never fails the load, and whatever else does, or a
+// TODO(proof #1217): a want of command pages never fails the load, and whatever else does, or a
 // program that could not be given back, is never taken for one.
 fn of_each_lane<S, T>(
     space: &mut S,
@@ -458,7 +458,7 @@ impl OwnPlan {
     /// Those of every lane, or none: a steered step takes a dose for each lane, and without them few busy
     /// lanes take the step of all, whose programs took `shared` command pages. They are loaded behind
     /// everything else of the load, in what that left.
-    // TODO(rusty-bends-overhaul): nothing of a load is prepared behind them, so they take no page that
+    // TODO(proof #1217): nothing of a load is prepared behind them, so they take no page that
     // an encoder or a reader needs; and a want of command pages never fails the load.
     fn all(session: &mut DagSession, m: &Making<'_, '_>, l: &JointLayout, head: DraftHead, shared: usize) -> Result<Vec<Self>> {
         if m.steer.is_some() {
@@ -618,7 +618,7 @@ impl Drafts {
 
     /// One step that verifies the drafts of the lanes `asks`: every lane writes its rows from `at` of it on,
     /// or the first of `asks` takes a step of its own.
-    // TODO(rusty-bends-overhaul): a lane's own step reads and writes that lane's caches alone, and its
+    // TODO(proof #1217): a lane's own step reads and writes that lane's caches alone, and its
     // rows are the same as in a shared one.
     pub(super) fn verify(&mut self, card: &mut Card<'_>, l: &JointLayout, asks: &[Ask<'_>], at: &[u32]) -> Result<Vec<Verified>> {
         let (from, n) = (std::time::Instant::now(), self.lanes.len());
@@ -657,7 +657,7 @@ impl Drafts {
                 let guesses = sampled.as_ref().filter(|p| sample::guesses(p));
                 let raw = if own.is_some() { &raw } else { l.tables_of(&raw, ask.lane)? };
                 let of = chosen(raw, sc, (last[ask.lane], at[ask.lane]), &sure, side, guesses)?;
-                // TODO(rusty-bends-overhaul): a lane drafts no token behind the last one of its reply.
+                // TODO(proof #1217): a lane drafts no token behind the last one of its reply.
                 ks[ask.lane] = of.chain.min(ask.left - 1);
                 rows[ask.lane] = of;
             }
@@ -699,7 +699,7 @@ impl Drafts {
     }
 
     /// The tokens behind `token` at `at` of lane `lane` that rows beside the chain of its last step tell.
-    // TODO(rusty-bends-overhaul): they are drafts like any other, which the next step verifies.
+    // TODO(proof #1217): they are drafts like any other, which the next step verifies.
     fn sure(&self, lane: usize, (token, at): (u32, u32), sampled: Option<&DevSampleParams>) -> Result<Vec<u32>> {
         let Some(had) = &self.rows[lane] else { return Ok(Vec::new()) };
         beside(&had.rows, had.from, (token, at), |row, pos| {
@@ -719,7 +719,7 @@ impl Drafts {
 
     /// What each of `asks` read (`input`) and the card's greedy tokens behind its rows, as far as the reply
     /// goes: a row behind a token that is not the largest one has none that matters.
-    // TODO(rusty-bends-overhaul): a greedy token is the first one of the row's largest score, by its list
+    // TODO(proof #1217): a greedy token is the first one of the row's largest score, by its list
     // or by the row, and a row with a score that is no finite number is told apart.
     fn told(&mut self, card: &mut Card<'_>, read: Read, asks: &[Ask<'_>], input: impl Fn(usize) -> Vec<u32>) -> Result<Vec<Verified>> {
         self.unread.clear();
@@ -801,7 +801,7 @@ fn beside(rows: &Rows, from: u32, (mut token, at): (u32, u32), pick: impl Fn(usi
 
 impl Read {
     /// Which row of the step row `row` of lane `lane` is.
-    // TODO(rusty-bends-overhaul): never one of another lane.
+    // TODO(proof #1217): never one of another lane.
     fn at(&self, lane: usize, row: usize) -> Result<usize> {
         let lane = lane.checked_sub(self.first).filter(|_| row < self.each).ok_or("rows of a lane that took no step")?;
         Ok(lane * self.each + row)

@@ -23,7 +23,7 @@ impl Owner for Tables {
 
 /// The tables the cards of `cfg` read, if this model has some that go to memory. Refused before any card is
 /// opened if they were asked for and do not fit.
-// TODO(rusty-bends-overhaul): the tables of a group are counted once, and its cards' prompts share what is left.
+// TODO(proof #1217): the tables of a group are counted once, and its cards' prompts share what is left.
 pub(crate) fn tables(cfg: &EngineConfig) -> Result<Option<Box<dyn Owner>>, String> {
     let spec = crate::engine::model_spec(&cfg.model_dir)?;
     let bytes = direct_ple_requested_bytes(&cfg.model_dir, cfg.ple_tier);

@@ -140,7 +140,7 @@ impl PleTier {
         self.limits[0].is_none() && self.limits[1].is_none() && self.limits[2].is_some()
     }
 
-    // TODO(rusty-bends-overhaul): PleTier wire encoding round-trips every valid Limit variant without tag aliasing or truncation.
+    // TODO(proof #1217): PleTier wire encoding round-trips every valid Limit variant without tag aliasing or truncation.
     pub fn to_wire_words(self) -> [u64; 3] {
         self.limits.map(|lim| match lim {
             None => WIRE_NONE << WIRE_TAG_SHIFT,
@@ -225,7 +225,7 @@ impl PleTier {
     /// - `nvme` forces 0 bytes in RAM (parallel file reads only).
     /// - An explicit RAM request (`ram`, `ram:auto`, `ram:<size>`, `ram:<pct>%`) refuses with the
     ///   exact numbers if `ram_free` cannot satisfy it.
-    // TODO(rusty-bends-overhaul): Direct PLE rejects any HBM tier, never fails on automatic or nvme placement, and refuses any explicit RAM request exceeding ram_free.
+    // TODO(proof #1217): Direct PLE rejects any HBM tier, never fails on automatic or nvme placement, and refuses any explicit RAM request exceeding ram_free.
     pub fn direct_plan(
         self,
         total_bytes: u64,

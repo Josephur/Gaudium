@@ -558,7 +558,7 @@ fn validate_read2_norm(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) -> Checke
     )
 }
 
-// TODO(rusty-bends-overhaul): FP8 fused wide-residual kernels require H % 256 == 0, H <= 8192,
+// TODO(proof #1217): FP8 fused wide-residual kernels require H % 256 == 0, H <= 8192,
 // 1 <= S <= 8, rows >= 1, and exact [64, rows] per-row F32 act_scale spans.
 fn validate_wr_rn_fp8(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) -> Checked {
     if s_words.len() != 2 {
@@ -587,7 +587,7 @@ fn validate_wr_rn_fp8(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) -> Checked
     )
 }
 
-// TODO(rusty-bends-overhaul): Scaled two-term fused wide-residual kernels require s_w=[H] BF16,
+// TODO(proof #1217): Scaled two-term fused wide-residual kernels require s_w=[H] BF16,
 // s_a=[64, rows] F32, and disjoint streams_in/streams_out at emit time.
 fn validate_wr2_scaled_rn(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) -> Checked {
     if s_words.len() != 2 {
@@ -674,7 +674,7 @@ fn validate_wr2_scaled_rn_fp8(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) ->
     )
 }
 
-// TODO(rusty-bends-overhaul): Dual BF16+FP8 fused wide-residual kernels require H % 256 == 0,
+// TODO(proof #1217): Dual BF16+FP8 fused wide-residual kernels require H % 256 == 0,
 // H <= 8192, 1 <= S <= 8, rows >= 1, pairwise disjoint output spans, and exact [64, rows] F32 act_scale.
 fn validate_read_norm_dual(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) -> Checked {
     if s_words.len() != 1 {
@@ -851,7 +851,7 @@ fn validate_wr2_scaled_rn2_dual(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) 
     )
 }
 
-// TODO(rusty-bends-overhaul): prove single-input scaled wres_wrs_rn* validators enforce
+// TODO(proof #1217): prove single-input scaled wres_wrs_rn* validators enforce
 // H <= MAX_DIM, H % 128 == 0 (H % 256 == 0 for FP8/dual), S <= MAX_STREAMS, rows > 0, and
 // exact operand counts (10..=15 <= MAX_TENSORS = 16).
 fn validate_wrs_rn(t: &[Tensor], s_words: &[u32], sp: &IndexSpace) -> Checked {

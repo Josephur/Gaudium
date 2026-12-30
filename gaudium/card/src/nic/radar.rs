@@ -13,7 +13,7 @@
 //! Which rows of the key cache a chunk is (`rd_per`, `rd_kv_chunk`, `rd_row0`, `kv_batch_off`,
 //! `kv_range_inside`), how they are cut at address-window ends (`nc_piece_len`) and whether a
 //! step's query block is still that step's when the core has read it (`nc_fresh`) are the
-//! verified core's. What is summarised when, and which of several queued steps is scored, is
+//! decision crate's. What is summarised when, and which of several queued steps is scored, is
 //! scheduling of a readout and lives here.
 //!
 //! Every lane of a load has its own summaries: the core keeps one table, and each lane owns one
@@ -34,7 +34,7 @@ use super::insight::{InsightTap, Item, RadarFrame};
 use super::selftest::CORE_HZ;
 use super::twin::RadarShape;
 use super::wire::{self, Piece, RadarSetup};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// One lane's key cache of the radar's layer: the address and bytes of its rows, and of its rows'
 /// steps when they are packed.
@@ -248,7 +248,7 @@ struct LaneState {
 impl LaneState {
     /// The next chunk to summarise, if its rows are final, and whether they are only in the staging,
     /// which holds `staged` positions of the lane's prompt.
-    // TODO(rusty-bends-overhaul): every row of the chunk is final where it is read from, and a lane's
+    // TODO(proof #1217): every row of the chunk is final where it is read from, and a lane's
     // chunks are summarised once each, in order, inside its range of the table.
     fn next(&self, geo: &RadarGeometry, staged: u64) -> Option<(u64, bool)> {
         let ready = |rows| v::rd_cap(v::rd_ready(rows, geo.chunk_tokens), geo.per_lane());
@@ -265,7 +265,7 @@ impl LaneState {
 /// and not yet taken in may have rewritten the key rows it read (a torn summary), so it does not,
 /// and the chunk is summarised again once the new request's rows are final. So it is with the times
 /// the staging was handed on, of a chunk read there.
-// TODO(rusty-bends-overhaul): a summary counts only if every request begun on its lane was taken in before it was read
+// TODO(proof #1217): a summary counts only if every request begun on its lane was taken in before it was read
 fn chunk_counts(handled: u64, begun: u64) -> bool {
     handled == begun
 }

@@ -27,7 +27,7 @@
 use crate::fp8::{ActScale, FP8_MAX};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
-use crate::verified::{lm_head_is_fp8, lm_head_plan, lm_head_refused, LmHeadPlan};
+use crate::decisions::{lm_head_is_fp8, lm_head_plan, lm_head_refused, LmHeadPlan};
 
 /// The BF16 readout matrix `{H, V}` of an untied model.
 pub const BF16_NAME: &str = "W_lm";
@@ -103,7 +103,7 @@ pub fn resolve(
     verbose: bool,
 ) -> Result<(), String> {
     spec.lm_head = LmHeadPrecision::Bf16;
-    // TODO(rusty-bends-overhaul): distinguish dense FP8 vs hybrid routed-MoE FP8 in lm_head_plan if needed
+    // TODO(proof #1217): distinguish dense FP8 vs hybrid routed-MoE FP8 in lm_head_plan if needed
     let plan = lm_head_plan(
         req.is_fp8(),
         spec.tie_word_embeddings,
@@ -259,7 +259,7 @@ pub fn cast_scale_for_hidden(
             "FP8 readout: the final norm's weight gives no usable bound (largest gain {gmax}, hidden {hidden})"
         ));
     }
-    // TODO(rusty-bends-overhaul): prove hidden > 0 and bound = sqrt(hidden) * gmax keeps every stream-averaged norm output <= FP8_MAX
+    // TODO(proof #1217): prove hidden > 0 and bound = sqrt(hidden) * gmax keeps every stream-averaged norm output <= FP8_MAX
     let bound = (hidden as f32).sqrt() * gmax;
     let k = ActScale::compute_k(bound, 1.0);
     debug_assert!(bound * 2.0f32.powi(k) <= FP8_MAX);
