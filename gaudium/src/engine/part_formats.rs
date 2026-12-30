@@ -103,8 +103,9 @@ impl PartFormats {
             return Err("--precision lbf16 packs every matrix of the layers: leave the options of single parts out".into());
         }
         // (the layers' own matrices have one format)
-        let mut layers = None;
-        for (option, format) in Self { experts: None, ..self }.named() {
+        let mut layers: Option<(&str, PartFormat)> = None;
+        let own = Self { experts: None, ..self };
+        for (option, format) in own.named() {
             match layers {
                 Some((first, other)) if other != format => {
                     return Err(format!("{first} {} and {option} {}: this model's layers run in one format so far (#447)", other.word(), format.word()));
@@ -170,7 +171,13 @@ mod tests {
 
     #[test]
     fn the_parts_of_a_family_with_one_or_two_formats_agree_or_are_refused() {
-        let spec = |family, experts, linear| crate::model_spec::tests::shape_only(family, experts, linear);
+        let spec = |family, experts: bool, linear: bool| ModelSpec {
+            family,
+            n_experts: 8 * u64::from(experts),
+            layer_types: vec![if linear { "linear_attention" } else { "full_attention" }.into()],
+            fp8_quantized: false,
+            ..crate::engine::qwen4::tests::spec_35b()
+        };
         let mg = spec(ModelFamily::MuseGlimmer, false, false);
         let q36 = spec(ModelFamily::Qwen35Moe, true, true);
         let q4 = spec(ModelFamily::Qwen4Moe, true, true);

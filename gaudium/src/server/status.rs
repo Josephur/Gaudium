@@ -210,10 +210,11 @@ impl AppState {
         // A load that settles its formats part by part says them itself, as its start will
         // (a load its start refuses never runs: the words of its precision stand in).
         let own_formats = m.spec.nemochonk.as_deref().and_then(|nc| {
-            use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, StageFormats};
-            let head = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.draft_head);
+            use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, NamedParts, StageFormats};
+            let own = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).map(|(_, o)| o.clone()).unwrap_or_default();
+            let named = NamedParts { parts: own.parts, target_head_fp8: own.lm_head.unwrap_or_default().is_fp8(), draft_fp8: own.draft_fp8, draft_head: own.draft_head };
             let formats = self.comparison.as_ref().and_then(|c| c.nemo_formats(&m.id))
-                .or_else(|| StageFormats::of_load(nc, configured, FormatSettings::from_env().with_draft_head(head).ok()?).ok().map(|v| v.0))?;
+                .or_else(|| StageFormats::of_named(nc, configured, FormatSettings::from_env(), &named).ok().map(|v| v.0))?;
             Some((formats.spec_flags(), formats.parts(m.spec.vocab).to_vec()))
         });
         let (flags, parts) = own_formats.unzip();

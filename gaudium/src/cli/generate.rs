@@ -79,6 +79,7 @@ pub(super) fn run_generate_with(
     let mut verbose = false;
     let mut precision = WeightPrecision::Auto;
     let mut ple_tier = None;
+    let mut parts = gaudium::engine::part_formats::PartFormats::default();
     let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
     let mut fp8_act: Option<PathBuf> = None;
     let mut fp8_cache: Option<PathBuf> = None;
@@ -627,9 +628,10 @@ pub(super) fn run_generate_with(
             "--no-cache" => no_cache = true,
             "--precision" => {
                 let s = options.value()?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
-                })?;
+                precision = WeightPrecision::named(&s)?;
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                parts.set(option, &options.value()?)?;
             }
             "--ple-tier" => ple_tier = Some(options.value()?.parse()?),
             "--lm-head" => {
@@ -1351,6 +1353,7 @@ pub(super) fn run_generate_with(
     cfg.precision = precision;
     cfg.ple_tier = ple_tier;
     cfg.lm_head = lm_head;
+    cfg.parts = parts;
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;

@@ -269,12 +269,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             "--precision" => {
                 let raw = options.scoped_value()?;
                 let (opts, p) = model_opt(&mut per_model, &raw, "--precision")?;
-                opts.precision =
-                    Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
-                        format!(
-                            "--precision expects <model id>=auto|bf16|fp8|fp8-all|hybrid-moe-fp8|lbf16, got '{raw}'"
-                        )
-                    })?);
+                opts.precision = Some(WeightPrecision::named(&p.to_string_lossy()).map_err(|e| format!("{raw}: {e}"))?);
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                let raw = options.scoped_value()?;
+                let (opts, word) = model_opt(&mut per_model, &raw, option)?;
+                opts.parts.set(option, &word.to_string_lossy())?;
             }
             "--lm-head" => {
                 let raw = options.scoped_value()?;

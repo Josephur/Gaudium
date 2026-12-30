@@ -191,6 +191,12 @@ impl DirectLoad {
                 ));
             }
         }
+        // (a NemoChonk load has a format for each part and settles them itself)
+        let mut settled = cfg.clone();
+        if spec.family != ModelFamily::NemoChonk {
+            settled.precision = cfg.parts.with(cfg.precision, &spec)?;
+        }
+        let cfg = &settled;
         let h6 = self
             .h6
             .clone()

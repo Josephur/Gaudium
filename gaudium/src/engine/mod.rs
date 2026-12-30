@@ -146,6 +146,7 @@ pub mod step_opts;
 pub mod w4;
 pub(crate) mod teacher_force;
 pub mod option_support;
+pub mod part_formats;
 pub mod direct_target;
 pub mod direct_open;
 pub use direct_open::{

@@ -868,7 +868,7 @@ pub(super) fn run_embed_with(
             }
             "--precision" => {
                 let s = options.value()?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
+                precision = WeightPrecision::named(&s)?;
             }
             "--fp8-act" => fp8_act = Some(options.path()?),
             "--fp8-cache" => fp8_cache = Some(options.path()?),

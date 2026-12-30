@@ -202,6 +202,8 @@ pub struct ModelRunOptions {
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
+    /// The parts of the weights that an option of their own names (`--experts`, `--dense`, ...).
+    pub parts: crate::engine::part_formats::PartFormats,
     /// Readout-matrix precision (`--lm-head`): `None` keeps the BF16 head.
     pub lm_head: Option<crate::engine::lm_head::LmHeadPrecision>,
     /// Speculative decoding with the model's own MTP head (no drafter checkpoint).
@@ -277,6 +279,7 @@ impl Default for ModelRunOptions {
             draft_head: None,
             draft_lookup: None,
             precision: None,
+            parts: Default::default(),
             lm_head: None,
             own_mtp: false,
             moe_form: None,

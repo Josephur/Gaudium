@@ -198,6 +198,16 @@ impl WeightPrecision {
         }
     }
 
+    /// The format that `--precision` names. `auto` named none: the engine chose one.
+    // TODO(rusty-bends-overhaul): never `Auto`: a user names a format, or leaves the option out.
+    pub fn named(word: &str) -> Result<Self, String> {
+        match Self::parse(word) {
+            Some(Self::Auto) => Err("--precision auto names no format: leave --precision out for the format the checkpoint is stored in, or write bf16, fp8, hybrid-moe-fp8 or lbf16".into()),
+            Some(format) => Ok(format),
+            None => Err(format!("--precision is bf16, fp8, fp8-all, hybrid-moe-fp8 or lbf16, not '{word}'")),
+        }
+    }
+
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "auto" => Some(Self::Auto),

@@ -56,6 +56,8 @@ pub struct Qwen3Config {
     pub fp8_cache: Option<PathBuf>,
     /// [moe/fp8] Calibration load: BF16 graphs, every prefill records the GEMM input sites.
     pub fp8_calibrate: bool,
+    /// The parts of the weights that an option of their own names (`engine/part_formats.rs`).
+    pub parts: crate::engine::part_formats::PartFormats,
     /// Device precision of the readout matrix (`--lm-head`, `engine/lm_head.rs`): BF16 (default)
     /// or the opt-in FP8 codes.
     pub lm_head: crate::engine::lm_head::LmHeadPrecision,
@@ -185,6 +187,7 @@ impl Qwen3Config {
             fp8_act: None,
             fp8_cache: None,
             fp8_calibrate: false,
+            parts: Default::default(),
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
             moe_form: crate::verified::IkMoeForm::IkMoeAuto,
             moe_routed: false,
