@@ -1,3 +1,5 @@
+//! One row through the model, for prompts and replies of the one-row schedule.
+//!
 //! T=1 prefill and decode use exactly the same resident layer plans. The
 //! prediction head runs only on the last prompt row and generated rows.
 use super::super::resident::{GROUPS, LAYERS, STOCK_WDS, TOKEN_WDS, WIDTH};

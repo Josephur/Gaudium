@@ -1,3 +1,5 @@
+//! The one-lane engine of the Qwen3 family on its card: load, requests, drafting and teardown.
+//!
 //! Own the SCAL session on a single thread for the entire lifetime of the
 //! model. A disconnect cancels at a drained boundary. A device or teardown
 //! failure retires the engine, including its optional NIC workers.

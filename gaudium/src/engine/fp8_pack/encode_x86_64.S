@@ -1,3 +1,4 @@
+// Turns a row of BF16 weights into FP8 codes, 16 at a time (AVX2).
 // Linux x86-64 System V. (src, dst, count, scale) in rdi, rsi, rdx, xmm0.
 // The caller checks AVX2 and supplies a nonzero multiple of 16 values in disjoint slices.
 // No alignment requirement. Only caller-saved registers are used.

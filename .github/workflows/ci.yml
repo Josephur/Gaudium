@@ -1,8 +1,11 @@
 name: CI
 
-# Builds and tests everything on each pull request and on main, and packs the release archive,
-# kept for a few days as a workflow artifact. A pushed tag vX.Y.Z runs the same build and then
-# publishes that archive as a GitHub Release (docs/releasing.md).
+# The full set of checks: builds and tests everything on each pull request that is ready for review and on
+# main, and packs the release archive, kept for a few days as a workflow artifact. A pushed tag vX.Y.Z runs
+# the same build and then publishes that archive as a GitHub Release (docs/releasing.md).
+#
+# A draft gets only the short checks (quick.yml). Here all its jobs are skipped, so GitHub shows the run as
+# skipped, not as passed. A pull request that changes only documents gets no run here at all.
 #
 # No job opens a Gaudi card (the runner has none) and nothing here runs on a schedule.
 #
@@ -14,6 +17,19 @@ name: CI
 
 on:
   pull_request:
+    # `closed` runs nothing. It stops the running check of the pull request: main checks the merged commit.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+    # Documents alone need no build. The ones named again below are read by tests of the full set. That the documents
+    # the packages copy by name exist is a short check. The filter holds for every type: a pull request that turned
+    # into documents alone does not stop the run of its earlier code.
+    paths:
+      - "**"
+      - "!docs/**"
+      - "!README.md"
+      - "!AGENTS.md"
+      - docs/outstanding-features.md
+      - docs/rapid.md
+      - docs/reference.md
   push:
     branches: [main]
     tags: ["v[0-9]+.[0-9]+.[0-9]+"]
@@ -21,10 +37,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request replaces its running check. On main every commit keeps a check of its own: in a
+# A new push to a pull request replaces its running check, and closing it ends the check. The group has the number,
+# because the ref of a closed pull request differs. On main every commit keeps a check of its own: in a
 # shared group GitHub lets only one run wait, and each merge would cancel the one before it.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -47,37 +64,10 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Short checks in one job, because a hosted job can wait an hour for a runner to do seconds of work.
-  # Each is a step of its own, and a failure of one does not keep the others from running.
-  quick:
-    name: Repository hygiene, terminal harness and native source check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-        id: checkout
-      # What a commit publishes (AGENTS.md section 7): secrets, private addresses and paths, large files, build output.
-      - name: "Repository hygiene: the checks catch what they should"
-        timeout-minutes: 5
-        run: tools/hygiene.sh --self-test
-      - name: "Repository hygiene: tracked files"
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        timeout-minutes: 5
-        run: tools/hygiene.sh
-      - name: "Terminal harness: install and test the terminal client"
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: |
-          python3 -m venv "$RUNNER_TEMP/gaudium-chat"
-          "$RUNNER_TEMP/gaudium-chat/bin/pip" install ./cli
-          "$RUNNER_TEMP/gaudium-chat/bin/python" -m unittest discover -s cli/tests
-          "$RUNNER_TEMP/gaudium-chat/bin/gaudium-chat" --help
-      - name: Native OpenRattle source check
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
-        run: tools/check-native --source-only
-
   # Every target of every crate, as it is served by default and with the features the other builds use. (Not with `rattle`, which needs its own compiler.)
   warnings:
     name: No compiler warnings
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -101,6 +91,7 @@ jobs:
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
   tests:
     name: Rust tests (${{ matrix.part.name }})
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -138,6 +129,7 @@ jobs:
 
   build:
     name: Build, test and package
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     outputs:

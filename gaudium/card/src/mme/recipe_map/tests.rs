@@ -1,3 +1,5 @@
+//! Tests of the reader of compiled recipes, on recipes written here.
+
 use super::*;
 
 fn push_u8(v: &mut Vec<u8>, x: u8) {

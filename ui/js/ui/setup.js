@@ -1,3 +1,4 @@
+// The model screen: pick a model, its formats and features, and load it.
 import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';

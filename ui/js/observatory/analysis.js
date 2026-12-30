@@ -1,3 +1,4 @@
+// The numbers beside the observatory's picture.
 import { ms, split, timing } from './trace.js';
 
 const n = x => x.toLocaleString('en-US');

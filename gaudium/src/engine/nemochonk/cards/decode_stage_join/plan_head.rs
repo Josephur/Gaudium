@@ -1,3 +1,5 @@
+//! The output head inside a writing program, and what the card picks from its scores.
+
 use super::layout::{
     kept_scores, listable, HeadLogitsLayout, HeadPick, HeadPickKind, HEAD_F32_COL_BLOCK,
     MAX_JOINED_WITH_HEAD_NODES,

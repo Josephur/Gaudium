@@ -1,4 +1,4 @@
-//! On-card sampler subgraph: replaces the readout argmax of a recipe for sampled requests.
+//! On-card sampler subgraph: replaces the readout argmax of a step graph for sampled requests.
 //!
 //! Sampling is Gumbel-max over an exactly searched support (temperature, then top-k, top-p,
 //! min-p), with noise that is a pure function of `(seed, n, token id)`, `n` = the sequence index

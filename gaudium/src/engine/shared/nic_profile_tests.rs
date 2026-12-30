@@ -1,3 +1,5 @@
+//! Tests of the private firmware folder and of the checks before it is used.
+
 use super::*;
 use crate::engine::insight::direct::profile::WORDS;
 use g2cf_exec::firmware::{Layout, NicDiscovery, Source};

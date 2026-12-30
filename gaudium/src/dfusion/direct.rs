@@ -1,3 +1,5 @@
+//! Which Direct loads can run DFusion, and with which block sizes.
+//!
 //! Direct runners own the verifier and their supported block sizes. The
 //! checkpoint binds the target, optional drafter, numerical path and vocabulary.
 use super::{Backend, Options};

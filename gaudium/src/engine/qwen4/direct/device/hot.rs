@@ -1,3 +1,5 @@
+//! Runs captured products one after another, for the replay tools.
+//!
 //! One complete MME activation per submission. Scratch addresses are reused
 //! in graph order. Each captured row is staged only after the preceding drain.
 use super::super::{

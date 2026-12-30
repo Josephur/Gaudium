@@ -82,6 +82,7 @@ pub(super) mod cases {
         assert_eq!(s(&p, &["chat_template"]), "qwen3.5");
         assert_eq!(supported(&p), Some(true));
         assert_eq!(levels(&p), ["low", "medium", "xhigh"]);
+        assert_eq!(at(&p, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(true));
         // each advertised level reaches the prompt as the template defines it
         for (level, system) in [("low", true), ("medium", false), ("xhigh", true)] {
             let (status, text) = h.post(
@@ -103,6 +104,16 @@ pub(super) mod cases {
         assert!(h.last_prompt().starts_with("<|im_start|>system\nThink at xhigh."));
         let (status, reply) = h.chat(",\"reasoning_effort\":\"turbo\"");
         assert_eq!(status, 400, "{reply:?}");
+
+        // levels only and no switch: a request without reasoning is taken all the same, so the page may offer it
+        const LEVELS_ONLY: &str = "{%- if (reasoning_effort | default('high', true)) not in ['low', 'high'] %}{{ raise_exception('no') }}{% endif %}{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let h = model_harness("levels", LEVELS_ONLY, None, None);
+        let p = props(&h);
+        assert_eq!(levels(&p), ["low", "high"]);
+        assert_eq!(at(&p, &["chat_template_caps", "supports_thinking_off"]).as_bool(), Some(true));
+        h.script("Fine.");
+        let (status, reply) = h.chat(",\"chat_template_kwargs\":{\"enable_thinking\":false}");
+        assert_eq!(status, 200, "{reply:?}");
 
         // a Gemma 4 model: its template has no effort setting
         let h = model_harness(
@@ -651,6 +662,45 @@ pub(super) mod cases {
         }
         drop(owner);
         assert!(!h.state.prefix_status(None).unwrap().contains("hits_disk"));
+    }
+
+    #[test]
+    fn a_delayed_lane_reply_keeps_its_prefix_details_without_replacing_props() {
+        use crate::engine::qwen3::prefix_cache::PrefixStats;
+
+        let h = harness();
+        h.script("Ready.");
+        assert_eq!(h.chat("").0, 200);
+        let card = h.state.card_op.lock().unwrap();
+        let engine = h.state.slot.lock().unwrap().engine.take();
+        assert!(engine.is_some());
+        let send = |rows, requests| {
+            let (tx, rx) = crate::engine::generation_events();
+            let mut send = crate::server::prompt_prep::lane_output(h.state.clone(), 0, 0, tx);
+            send(LaneOut::Done(Box::new(LaneDone {
+                report: Ok(GenReport::default()),
+                vision: None,
+                prefix: Some(PrefixStats { requests, last_prompt_rows: rows, ..Default::default() }),
+                host_tier: None,
+            })));
+            rx
+        };
+        let old = send(8, 1);
+        let newer = send(84, 2);
+        drop(newer);
+        h.state.slot.lock().unwrap().engine = engine;
+        drop(card);
+
+        let last_prompt = || {
+            let (code, props) = h.get("/props");
+            assert_eq!(code, 200, "{props}");
+            let body = json::parse_json(&props).unwrap();
+            at(&body, &["prefix_cache", "last", "prompt_tokens"]).as_u64()
+        };
+        assert_eq!(last_prompt(), Some(84));
+        let (_, LaneOut::Done(done)) = old.recv().unwrap() else { panic!("missing old reply") };
+        assert_eq!(done.prefix.unwrap().last_prompt_rows, 8);
+        assert_eq!(last_prompt(), Some(84));
     }
 
     #[test]

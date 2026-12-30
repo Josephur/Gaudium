@@ -1,3 +1,5 @@
+//! Checks a launch's tensors against what its compiled recipe expects.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 // ============================================================================

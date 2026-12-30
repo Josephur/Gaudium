@@ -1,3 +1,5 @@
+//! Puts the content of an uploaded file where a request names its `file_id`.
+
 use crate::base64;
 use crate::json::JsonValue;
 

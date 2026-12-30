@@ -1,3 +1,5 @@
+//! Tests of the loader of the BF16 weights.
+
 use super::*;
 use crate::engine::direct_load::packing::run;
 use crate::engine::direct_load::UPLOAD_CHUNK;

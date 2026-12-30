@@ -136,6 +136,7 @@ pub(super) struct PrefixFault {
     pub rank: usize,
     pub upload: bool,
     pub cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub short_frame: bool,
 }
 
 struct Stage {
@@ -374,9 +375,13 @@ impl CardStageBackend for Stage {
         }
         let mut fault = self.seen.prefix_fault.lock().unwrap();
         if copying && fault.as_ref().is_some_and(|f| f.rank == self.rank && f.upload == upload) {
-            match fault.take().unwrap().cancel {
+            let fault = fault.take().unwrap();
+            match fault.cancel {
                 Some(cancel) => cancel.store(true, std::sync::atomic::Ordering::Release),
                 None => return Err("injected prefix copy failure".into()),
+            }
+            if fault.short_frame {
+                let _ = data.bytes.pop();
             }
         }
         Ok(data)

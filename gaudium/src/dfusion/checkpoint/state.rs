@@ -1,3 +1,5 @@
+//! The state a DFusion checkpoint holds, and how it is written and read.
+
 use super::{
     wire::{Reader, Writer},
     Binding, Needs, Stats, EMPTY, LIMITED, MAGIC, MAGIC_NEEDS, SETTLED,

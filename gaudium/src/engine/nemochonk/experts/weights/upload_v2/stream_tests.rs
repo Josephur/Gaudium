@@ -1,3 +1,5 @@
+//! Tests of the streamed upload of FP8 experts against the plain one.
+
 use super::*;
 use super::super::super::upload::{scan_with_threads as scan_moe_live_weights_with_threads, scan_moe_live_weights_with_pool};
 
