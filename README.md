@@ -17,7 +17,9 @@ streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 What the engine does today:
 
 - Runs the Qwen3, Qwen3.5 / 3.8, Qwen3.6 MoE and Qwen4 MoE models, Muse Glimmer, Gemma 4 and Inkling 2
-  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8.
+  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8, plus
+  Qwen3 / Qwen3-VL text embedding GGUF files (explicit `--precision bf16` or `--precision fp8`
+  when quantised on disk; GGUF support is **incomplete**, see #783 and #1203).
 - Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, an
   assistant drafter, Inkling 2's own drafter), always token-identical to the non-speculative run.
 - [DFusion](docs/dfusion.md) learns a small proposal head from verified tokens on one
@@ -72,7 +74,7 @@ see [Features that are still missing](docs/outstanding-features.md) and [Upgradi
 | Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8 | DFlash2 | yes | yes: text and images on up to 8 lanes, without a drafter or with DFlash2 |
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 (also the model's own FP8 release) | DFlash2, for greedy and sampled requests | yes | yes: text and images, without a drafter or with DFlash2 |
 | Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 or FP8 dense weights (`--precision fp8`, batched FP8 experimental) | DFlash2 assistant or DFusion seed on one lane | on the card or the host | text and images at K = 0, including DFusion teacher mode |
-| Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
+| Qwen3 (dense) | Qwen3-8B, Qwen3-VL-Embedding-8B (text embeddings, Safetensors or GGUF) | BF16, FP8 (explicit `--precision` required for quantised GGUF; GGUF vision projector and other GGUF targets **incomplete**, #783) | DSpine (chat) | Safetensors embeddings only (GGUF vision projector **incomplete**, #783) | yes (chat lanes; embedding `--parallel N` splits context across slots) |
 | Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
 | Inkling 2 | Inkling-2-Mini | BF16, or FP8 experts (`--precision hybrid-moe-fp8`) | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, without a drafter or with its own, with prefix reuse in every lane |
 

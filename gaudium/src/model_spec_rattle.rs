@@ -173,6 +173,7 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
         nemochonk: None,
         muse_glimmer: (family == ModelFamily::MuseGlimmer).then(|| muse_glimmer(&s)),
         pooling: PoolingType::parse(&s.pooling()).unwrap_or(PoolingType::Last),
+        disk_format: None,
     })
 }
 
