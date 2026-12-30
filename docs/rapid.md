@@ -167,6 +167,11 @@ tools/rapid run prefill --model nano --variants "$work/k/variants.json" --prepar
 
 Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are supported (`.s` assembly is not yet supported). Targets absent from the latest matching control capture are refused unless `--allow-unbound` is passed.
 
+**Kernel-screening rules before promoting edits (lessons from #1416):**
+1. **Screen every consumer phase for shared kernels:** when an edited kernel runs in more than one path, screen **prefill, decode, and MTP verification** — not prefill alone.
+2. **Audit static caps against both served tile widths:** verify static buffer, loop, and grid caps against **both `1,024`-row and `4,096`-row served tiles** (1-card Nano Rapid screens at `1,024` rows under #745, while serving uses `4,096`-row tiles up to 262,144 context).
+3. **Isolate kernel attribution:** test **one kernel per trial** or run a **leave-one-out comparison** before combining edits into one PR so regressions or no-ops cannot hide inside a multi-kernel bundle.
+
 ### Commands and key options
 
 | Command | Purpose |
