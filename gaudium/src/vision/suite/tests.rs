@@ -14,7 +14,6 @@ use crate::engine::option_support as gaudium_engine_alias;
 #[test]
 fn direct_taps_and_steering_reach_each_live_row() {
     let taps = crate::nic::options::Options {
-        recorder: true,
         radar: true,
         radar_layer: Some(3),
         probes_file: Some("fallback".into()),

@@ -26,7 +26,6 @@ FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = "both/src/process/spawn_x86_64.S"
 PANIC_PARK_ASM = "both/src/panic_park_x86_64.S"
-STREAM_ASM = "card/src/synapse/xfer/stream_x86_64.s"
 TEXT = ("gaudium_text", "text/src/lib.rs")
 PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
 VIDEO = ("gaudium_video", "video/src/lib.rs")
@@ -53,8 +52,6 @@ PROCESSOR_CHECK = "src/cli/processor_x86_64.c"
 # source digest and manifest all derive their assembly from this table.
 ASSEMBLY = {
     BOTH[0]: (PROCESS_ASM, PANIC_PARK_ASM),
-    "gaudium_card": (STREAM_ASM,),
-    "gaudium_stream": (STREAM_ASM,),
     ENGINE_LIB: (
         "src/prompt_store/crc_x86_64.S",
         "src/engine/fp8_pack/encode_x86_64.S",
@@ -84,10 +81,6 @@ PROGRAMS = {
     "rapid-family": [*ENGINE_CRATES, (RAPID_FAMILY, "src/bin/rapid-family.rs")],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "panic-check": [BOTH, (PANIC_CHECK, "both/tests/panic_contract.rs")],
-    "stream-check": [
-        ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
-        ("gaudium_stream_check", "card/tests/stream_contract.rs"),
-    ],
     "checkpoint": [
         DECISIONS,
         FILES,
@@ -121,7 +114,7 @@ def module_files(directory):
 
 def crate_files(name, entry):
     root = ENGINE / entry
-    if name in {"gaudium_tokens", "gaudium_stream"} or root.parent.name in {"tests", "bin"}:
+    if name == "gaudium_tokens" or root.parent.name in {"tests", "bin"}:
         yield root
     else:
         for path in module_files(root.parent):
@@ -308,7 +301,7 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         # source folder as written, and embeds input paths in the object.
         args.extend(["--source-folder", f"{name}/."])
         entry = f"./gaudium/{entry}"
-        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_stream", ENGINE_LIB, *ENGINE_BINS, PANIC_CHECK}:
+        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", ENGINE_LIB, *ENGINE_BINS, PANIC_CHECK}:
             args.extend(["--feature", f"{name}/openrattle-native"])
         # The library and the executables are one Cargo package.
         package = ENGINE_LIB if name in ENGINE_BINS else name.replace("_", "-")

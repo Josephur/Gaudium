@@ -14,8 +14,7 @@
 
 use crate::model_spec::{ModelSpec, MoeSlots};
 use crate::decisions::{
-    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_plan, ms_spill_layers,
-    ms_spill_slots, MsPlan,
+    mp_mat_bf16, ms_alloc_ok, ms_device_bytes, ms_gate_ids, ms_host_bytes, ms_need, ms_plan, ms_spill_slots, MsPlan,
 };
 
 /// Bytes of one expert in each stacked tensor: `EW12` (gate and up rows) and `EW3` (down).
@@ -136,11 +135,6 @@ impl SlotPlan {
             need,
             rows: rows.max(1),
         })
-    }
-
-    /// Layers the host store holds (`ms_spill_layers`): what its offsets are bounded by.
-    pub fn store_layers(&self) -> u64 {
-        ms_spill_layers(self.plan)
     }
 
     /// The model-spec form of the plan; `gate_ids` holds one pass's ids, in whole vectors.

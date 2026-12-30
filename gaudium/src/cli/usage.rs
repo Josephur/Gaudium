@@ -130,7 +130,6 @@ pub(super) fn print_operator_reference() {
          \x20 gaudium --tokenize <model_dir> <text>     Encode & round-trip decode via tokenizer.json\n\
          \x20                                           (or a GGUF model's tokenizer metadata)\n\
          \x20 gaudium --detokenize <model_dir> <ids>   Text of comma-separated token ids\n\
-         \x20 gaudium --hpu-smoke                       Run live Gaudi 2 BF16 add smoke test\n\
          \x20 gaudium --doctor                          Check Gaudi 2 host readiness without opening the\n\
          \x20                                           card (kernel >= 6.8 iommu=pt, wedged D-state\n\
          \x20                                           /dev/accel/accel* holders, /dev/infiniband/uverbs*\n\
@@ -148,13 +147,6 @@ pub(super) fn print_operator_reference() {
          \x20                                           model is loaded; docs/nic-cores.md).\n\
          \x20                                           --nic-selftest-worker is its internal second\n\
          \x20                                           process\n\
-         \x20 gaudium --mme-firmware <image> --mme-selftest\n\
-         \x20                                           Check external MME Engine ARC firmware\n\
-         \x20                                           (G2CF_MME_INDIRECT_V1) on ARC31 and ARC32:\n\
-         \x20                                           MODE_PASSTHROUGH, MODE_INDEXED weight address\n\
-         \x20                                           patching, MODE_ROUTED + 0xFFFF NULL_DESC skip,\n\
-         \x20                                           and clean restore (opens the card; no model is\n\
-         \x20                                           loaded)\n\
          \x20 gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on\n\
          \x20                                           stock SCAL with SRAM and HBM weights.\n\
          \x20                                           Requires Linux x86-64, an exclusive lease,\n\
@@ -197,16 +189,6 @@ pub(super) fn print_operator_reference() {
          \x20                                           Retired: a start that has one says so and goes\n\
          \x20                                           on. No build records a <capture> of the Qwen4\n\
          \x20                                           replays above any more. They read existing files.\n\
-         \x20 gaudium --probe-copy [GiB]                Measure copies between the card and host memory\n\
-         \x20                                           (both directions, through the pinned transfer ring\n\
-         \x20                                           the host-RAM prefix cache uses; opens the card;\n\
-         \x20                                           default: 2 GiB of device memory)\n\
-         \x20 gaudium --probe-park-copy [GiB]           Check and measure copies inside device memory\n\
-         \x20                                           (ordinary device-to-device copies and, with\n\
-         \x20                                           --no-comm-layer first, the idle network DMA\n\
-         \x20                                           engines that --prefix-park-copy edma uses; every\n\
-         \x20                                           copy is read back and compared; opens the card;\n\
-         \x20                                           default: 4 GiB of device memory)\n\
          \x20 gaudium --apply-template <model_dir> <request.json|->\n\
          \x20                                           Print the prompt a chat request renders to with\n\
          \x20                                           the model's own chat template (host only; a GGUF\n\
@@ -285,18 +267,9 @@ pub(super) fn print_operator_reference() {
          \n\
          Options for every mode (first, before the mode, in any order:\n\
          gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):\n\
-         \x20 --no-comm-layer       Legacy Synapse option (has no effect on Direct --serve or\n\
-         \x20                       --generate, which print a notice and do not start that layer;\n\
-         \x20                       still applies to --doctor and card self-tests). Starts the\n\
-         \x20                       SynapseAI runtime without its collective-communication\n\
-         \x20                       (multi-card) layer, which Gaudium does not use, so the device\n\
-         \x20                       memory that layer holds is free for the model. Sets\n\
-         \x20                       ENABLE_EXPERIMENTAL_FLAGS=true and INIT_HCCL_ON_ACQUIRE=false in\n\
-         \x20                       the process environment before the runtime is loaded and says so\n\
-         \x20                       in the start log; values already there are replaced and the log\n\
-         \x20                       names them. Opt-in (default: the layer starts and the environment\n\
-         \x20                       is left as it is). Processes the engine starts (--vision-suite\n\
-         \x20                       rows) inherit the setting\n\
+         \x20 --no-comm-layer       Accepted and without effect, with a notice: the engines start no\n\
+         \x20                       such layer. Before --doctor it leaves out the checks of the\n\
+         \x20                       links between cards, which one card does not need\n\
          \x20 --own-card-lock       For a machine without a card queue, where nothing else hands out\n\
          \x20                       the card: this process takes a lock of its own on its one card\n\
          \x20                       and keeps it until it ends. Without it a load that no queue\n\
@@ -319,90 +292,16 @@ pub(super) fn print_operator_reference() {
          \x20                       process may use less one, at most 32). Each takes up to 16 MiB of\n\
          \x20                       host memory. Overrides GAUDIUM_LOAD_THREADS for the command\n\
          \x20                       and its Direct load workers\n\
-         \x20 --busy-wait <us>      Legacy Synapse option (has no effect on Direct --serve or\n\
-         \x20                       --generate, which print a notice and do not wait through\n\
-         \x20                       Synapse; still applies to legacy Synapse waits). Opt-in\n\
-         \x20                       (default: 0, off). The stream and event waits of a step\n\
-         \x20                       first poll the runtime's query call, which reads the counter\n\
-         \x20                       the driver maps into the process and never sleeps, for up to\n\
-         \x20                       <us> microseconds (at most 250000), then calls the blocking wait\n\
-         \x20                       as without the option. The blocking wait returns at once when\n\
-         \x20                       the work has finished and alone reports a stalled, failed or\n\
-         \x20                       reset device; tokens stay as they are. The waiting thread keeps\n\
-         \x20                       one host core busy while it polls, and a budget shorter than a\n\
-         \x20                       decode step gains nothing. The runtime writes two error lines\n\
-         \x20                       to its own log for every poll that finds the work unfinished:\n\
-         \x20                       start the engine with LOG_LEVEL_SYN_API=5 and\n\
-         \x20                       LOG_LEVEL_SYN_STREAM=5 in its environment (the runtime then\n\
-         \x20                       logs only critical lines of these two components), or the\n\
-         \x20                       option makes decode slower. Measured with that: 0.4 to 1.3 %\n\
-         \x20                       more tokens per second on Qwen4-35B-A3B, 0.3 % on the plain\n\
-         \x20                       K = 0 loop of Qwen3.8-27B, nothing on its enqueue-ahead and\n\
-         \x20                       speculative loops (docs/measurements/busy-wait/). Teardown\n\
-         \x20                       drains, transfer-ring drops and MoE expert-slot waits always\n\
-         \x20                       block\n\
-         \x20 --flight-recorder <file>\n\
-         \x20                       Legacy Synapse device diagnostic, refused on Direct starts\n\
-         \x20                       (#1133). Only the legacy Synapse device starts this host\n\
-         \x20                       recorder thread; Direct engines do not. Omit it on Direct\n\
-         \x20                       --serve, --generate, --embed, calibration and --vision-suite.\n\
-         \x20                       Existing recordings can still be read with\n\
-         \x20                       tools/flight_recorder.py (see docs/flight-recorder.md)\n\
-         \x20 --flight-recorder-sleep-us <N>\n\
-         \x20                       Legacy Synapse option paired with --flight-recorder <file>;\n\
-         \x20                       refused on Direct starts (#1133). Microseconds between polling\n\
-         \x20                       passes (default: 200; 0 polls without a pause; at most 1000000)\n\
-         \x20 --flight-recorder-mib <N>\n\
-         \x20                       Legacy Synapse option paired with --flight-recorder <file>;\n\
-         \x20                       refused on Direct starts (#1133). Size of the record ring in\n\
-         \x20                       MiB, 16 bytes per record (default: 256; from 1 to 16384)\n\
-         \x20 --flight-recorder-nic Opt-in (default: off; needs --nic-firmware, which no Direct\n\
-         \x20                       start takes: #1127). NIC core ARC 47 follows the counters of\n\
-         \x20                       the compute sync manager's 16 signal sets about every 3 us\n\
-         \x20                       (it only reads them) and keeps one record per launch: start,\n\
-         \x20                       last progress, reset, the highest MME / TPC / EDMA counts and\n\
-         \x20                       a time every 64 MME signals. The legacy Synapse device read\n\
-         \x20                       those records into the launch waterfall (GET /gaudium/waterfall).\n\
-         \x20                       Direct engines do not start either recorder (#1127, #1133;\n\
-         \x20                       docs/flight-recorder.md)\n\
+         \x20 --busy-wait <us>      Accepted and without effect, with a notice: it set how the vendor's\n\
+         \x20                       runtime waited, and no engine uses that runtime\n\
          \x20 --check-placement <dir>\n\
          \x20                       Retired. Direct engines compile no Synapse graph recipes and\n\
          \x20                       validate Direct memory layout automatically before device open\n\
          \x20                       (historically set DUMP_POST_GRAPHS=<dir>)\n\
-         \x20 --nic-firmware <image>\n\
-         \x20                       For --nic-selftest only: serving and generation refuse it, and\n\
-         \x20                       a Direct worker takes its NIC image from --direct-nic. Loads the\n\
-         \x20                       engine's own firmware (firmware/nic-core, built separately) on\n\
-         \x20                       the card's NIC cores for this process, for the features that\n\
-         \x20                       compute on those idle cores. Needs --no-comm-layer (the\n\
-         \x20                       communication layer waits for the stock NIC firmware). The image\n\
-         \x20                       is checked (size, container, the engine's tag and interface\n\
-         \x20                       version) and refused otherwise. Nothing installed is written:\n\
-         \x20                       the engine links the stock images and copies <image> into a\n\
-         \x20                       private directory, puts it first in HABANA_SCAL_BIN_PATH, and\n\
-         \x20                       appends the NIC cluster's image name to the runtime\n\
-         \x20                       configuration patch SCAL_CFG_OVERRIDE_PATH names (keeping the\n\
-         \x20                       operations already in it; a patch that already changes that\n\
-         \x20                       cluster is refused). The stock images are taken from\n\
-         \x20                       ENGINES_FW_RELEASE_BUILD, else /opt/habanalabs/engines_fw. The\n\
-         \x20                       next process without the flag gets the stock firmware again.\n\
-         \x20                       Tokens and speed stay as they are (docs/nic-cores.md)\n\
-         \x20 --mme-firmware <image>\n\
-         \x20                       For --mme-selftest only: serving and generation refuse it. Loads\n\
-         \x20                       external MME Engine ARC firmware implementing G2CF_MME_INDIRECT_V1\n\
-         \x20                       on ARC31 (DCORE0_MME_0) and ARC32 (DCORE2_MME_0) for this process.\n\
-         \x20                       The image is checked (294,956-byte engine container, all-zero\n\
-         \x20                       DCCM, valid HBM reset vector, G2M1 magic) and refused otherwise.\n\
-         \x20                       Nothing installed is written: <image> is copied as eng_g2cf_mme.bin\n\
-         \x20                       beside links to stock images in a private directory prepended to\n\
-         \x20                       HABANA_SCAL_BIN_PATH, and three RFC 6902 operations for\n\
-         \x20                       /gaudi2/cores/engine_clusters/1 are appended to\n\
-         \x20                       SCAL_CFG_OVERRIDE_PATH (composes cleanly with --nic-firmware and\n\
-         \x20                       existing pool patches; conflicting edits on that cluster are\n\
-         \x20                       refused). Both live cores must verify before any model loads.\n\
-         \x20                       Starts in MODE_PASSTHROUGH and restores MODE_PASSTHROUGH\n\
-         \x20                       on device teardown. A Direct worker runs on the images of its\n\
-         \x20                       own profile (docs/g2cfirm.md)\n\
+         \x20 --flight-recorder, --flight-recorder-sleep-us, --flight-recorder-mib,\n\
+         \x20 --flight-recorder-nic, --nic-firmware, --mme-firmware, --hpu-smoke, --mme-selftest,\n\
+         \x20 --probe-copy, --probe-park-copy\n\
+         \x20                       Retired. Each is refused with what to use in its place\n\
          \x20 --mme-buckets-v2      Retired. Direct Qwen4 runs without Wave MME bucket graphs.\n\
          \x20 --observatory         Before --serve, publish a bounded Direct step stream to the\n\
          \x20                       status API at /gaudium/observatory and /ui/observatory.html.\n\
@@ -629,8 +528,8 @@ pub(super) fn print_operator_reference() {
          \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
          \x20                       262144 per slot); an embedding model's input limit is not split\n\
          \x20 --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)\n\
-         \x20                       and cache DSpine tables for Qwen. Serving ignores the legacy\n\
-         \x20                       GAUDIUM_RECIPE_CACHE setting.\n\
+         \x20                       and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is\n\
+         \x20                       retired: it named the folder of compiled recipes.\n\
          \x20 --no-cache            Disable Qwen DSpine table caching and Muse LBF16 weight caching.\n\
          \x20                       Edited weight views still use --cache-dir.\n\
          \x20 --cache-max-gb <N>    Retired. Direct serving compiles no Synapse recipe cache.\n\

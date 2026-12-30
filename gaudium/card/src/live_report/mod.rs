@@ -23,10 +23,10 @@
 //! line. A record is the process's own only when it was read cleanly and names the owner the
 //! process was given (`GAUDI_CARD_OWNER`; the verified `live_holder_mine`). The reporter only
 //! rewrites the record's `note` and `progress` lines, under the tool's meta lock, while the record
-//! is its own and not STUCK (`live_holder_may_note`). [`card_lock_refusal`] keeps an engine off the
-//! device while a record exists that is not its own or is STUCK (`live_lock_may_open`). Both use
-//! one lock directory ([`card_lock_dir_in`]), found from the named live directory even when the
-//! records are off. A card-queue member leaves the lock's files alone.
+//! is its own and not STUCK (`live_holder_may_note`). [`lock_refusal_in`] keeps an engine off the
+//! device while a record exists that is not its own or is STUCK (`live_lock_may_open`). The lock
+//! directory ([`card_lock_dir_in`]) is found from the named live directory even when the records
+//! are off. A card-queue member leaves the lock's files alone.
 //!
 //! Every operation is infallible and becomes a zero-cost no-op when reporting is disabled or the
 //! target directory does not exist.
@@ -151,11 +151,11 @@ mod writer;
 #[cfg(test)]
 mod tests;
 
-pub use lock::{card_lock_refusal, lock_refusal_in};
+pub use lock::lock_refusal_in;
 pub use request::ProfileHandle;
 
 #[cfg(test)]
-use lock::{card_lock_dir_in, card_lock_refusal_in, live_dir_from_env, live_dir_in};
+use lock::{card_lock_dir_in, live_dir_from_env, live_dir_in, owner_in};
 #[cfg(test)]
 use state::PREFILL_KEY_BIT;
 

@@ -9,16 +9,12 @@
 //! ([`super::twin`]). It prints the cycles each request took on
 //! its core (976 MHz), which is what the features' time on a core is made of.
 
-use std::sync::Arc;
-
 use super::cores::CoreLink;
 use super::layout as fw;
 use super::twin::{self, KeyRun, RadarShape, Summary};
 use super::wire::{self, Piece, ProbeSetup, RadarSetup, WatchdogSetup};
 use crate::fp8::{e4m3_to_f32, f32_to_bf16_rne};
-use crate::synapse::device::HpuDevice;
-use crate::synapse::ffi::SynapseApi;
-use crate::decisions::{self as v, HbmCat};
+use crate::decisions as v;
 
 /// The command-line mode.
 pub const FLAG: &str = "--nic-selftest";
@@ -396,53 +392,6 @@ pub fn check(mem: &mut dyn Memory, at: &Places, radar: &mut CoreLink, probes: &m
         Some(core) => watchdog_pass(mem, core, wd_addr, &mut rng)?,
         None => println!("NIC SELFTEST watchdog: skipped (ARC {} does not answer with the watchdog role)", fw::ARC_WATCHDOG),
     }
-    Ok(())
-}
-
-impl Memory for &HpuDevice {
-    // (this session has no grant of its own to ask)
-    fn may_go_on(&mut self) -> Result<(), String> {
-        Ok(())
-    }
-    fn write(&mut self, bytes: &[u8], addr: u64) -> Result<(), String> {
-        self.copy_h2d_sync(bytes, addr).map_err(|e| e.to_string())
-    }
-    fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), String> {
-        self.copy_d2h_sync(addr, out).map_err(|e| e.to_string())
-    }
-}
-
-/// Runs the self-check through the vendor's runtime. Needs `--no-comm-layer --nic-firmware <image>` in front.
-pub fn run() -> Result<(), String> {
-    if super::start::started().is_none() {
-        return Err(format!("{FLAG} needs {} <image> (and --no-comm-layer) before it", super::start::FLAG));
-    }
-    let api = Arc::new(SynapseApi::load_default().map_err(|e| e.to_string())?);
-    let mut dev = HpuDevice::open_gaudi2(api).map_err(|e| e.to_string())?;
-    let cores = dev.nic_cores().cloned().ok_or("the engine's firmware does not answer on the NIC cores")?;
-    let (radar, probes) = match (cores.radar, cores.probes) {
-        (Some(r), Some(p)) => (r, p),
-        _ => return Err("one of the two cores with a role does not answer".into()),
-    };
-    // planned, then allocated
-    let sizes = buffers(cores.watchdog.is_some());
-    let planned = sizes.iter().map(|b| b.1).sum::<u64>() + 4096;
-    dev.check_plan_fits(planned, 64 << 20).map_err(|e| e.to_string())?;
-    let mut at: Places = [0; 6];
-    for (addr, (what, bytes)) in at.iter_mut().zip(sizes) {
-        if bytes > 0 {
-            *addr = dev.dmalloc(bytes, HbmCat::CatOther, what).map_err(|e| e.to_string())?;
-        }
-    }
-    dev.seal_with_shared_workspace(4096).map_err(|e| e.to_string())?;
-    {
-        let mut radar = radar.lock().map_err(|_| "radar core lock")?;
-        let mut probes = probes.lock().map_err(|_| "probe core lock")?;
-        let mut watchdog = cores.watchdog.as_ref().map(|w| w.lock().map_err(|_| "watchdog core lock")).transpose()?;
-        check(&mut &dev, &at, &mut radar, &mut probes, watchdog.as_deref_mut())?;
-    }
-    drop(dev); // stops the cores (windows back), frees the buffers, releases the device
-    println!("NIC SELFTEST PASS");
     Ok(())
 }
 

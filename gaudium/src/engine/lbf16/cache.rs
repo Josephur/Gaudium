@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use crate::safetensors::{advise_dontneed, advise_sequential, MappedShard};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 
 use super::codec::{
     validate_lbf16_slices, EscDataLeBytes, Lbf16Encoded, Lbf16Tile, Lbf16Tiled, TileLayout,

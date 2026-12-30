@@ -11,7 +11,7 @@ use super::direct_lanes::Refused;
 use super::EngineConfig;
 use super::qwen3::prefix_cache::{pixel_digest, ImageId};
 use crate::hostmem::{trim_allocator_heap, HostMemory, MediaHeld, Stage};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use std::collections::{HashSet, VecDeque};
 use std::ops::Range;

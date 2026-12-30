@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reads a Gaudium flight-recorder file (`gaudium --flight-recorder <file> ...`).
+"""Reads a Gaudium flight-recorder file, as the retired option `--flight-recorder <file>` wrote it.
 
 usage: flight_recorder.py <file> [--list N] [--profile] [--from MS] [--csv out.csv]
 
@@ -14,8 +14,7 @@ Prints:
     takes inside a launch (a per-layer-group timeline), and when the TPC and EDMA counters move;
   - the last launch seen: for a file that was not stopped in order, where the card was.
 
-Format (little-endian, written by gaudium/card/src/synapse/flight_recorder.rs; see
-docs/flight-recorder.md): a header of `header_bytes`, then a ring of 16-byte records
+Format (little-endian, see docs/flight-recorder.md): a header of `header_bytes`, then a ring of 16-byte records
 (t_ns u64, sm u16, obj u16, val u32). The n-th record written is in slot n % capacity, and the
 header's count says how many were written, so the ring holds the last min(count, capacity).
 

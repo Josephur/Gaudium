@@ -40,10 +40,7 @@ pub(super) fn handle_events_sse(state: &AppState, stream: &mut Conn) {
     }
     let mut quiet_since = Instant::now();
     loop {
-        // while a source fills the launch waterfall, its new frames go out within a second
-        state.publish_waterfall();
-        let wait = if crate::synapse::waterfall::active() { Duration::from_secs(1) } else { Duration::from_secs(10) };
-        let (evs, closed) = state.hub.since(seq, wait);
+        let (evs, closed) = state.hub.since(seq, Duration::from_secs(10));
         if closed {
             break;
         }

@@ -111,29 +111,6 @@ fn read_record(rep: &LiveReporter, path: &Path) -> json::JsonValue {
     json::parse_json(&fs::read_to_string(path).unwrap()).expect("valid JSON record")
 }
 
-#[test]
-fn model_load_reuses_the_opening_writer_through_device_release() {
-    use crate::synapse::device::tests::{mock_api, mock_device};
-    let dir = env::temp_dir().join(format!("gaudium_open_{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let mut dev = mock_device(mock_api(), 0);
-    dev.live = Arc::new(LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false));
-    dev.live.set_phase("loading", "opening device");
-    let path = dev.live.path().unwrap().to_owned();
-    let writer = writer_of(&dev.live);
-    let record = read_record(&dev.live, &path);
-    assert_eq!(record.get("notes").unwrap().as_str(), Some("opening device"));
-    let model = LiveReporter::for_device(Some(&dev), Path::new("models/example"));
-    assert!(Arc::ptr_eq(&dev.live, &model));
-    assert_eq!(read_record(&model, &path).get("model").unwrap().as_str(), Some("example"));
-    drop(model);
-    assert!(path.is_file());
-    drop(dev);
-    writer.wait_retired_for_test();
-    assert!(!path.exists());
-    fs::remove_dir(dir).unwrap();
-}
-
 /// (other tests of this process may hold some too)
 #[test]
 fn the_record_names_what_pictures_take_of_the_hosts_memory() {
@@ -421,24 +398,26 @@ fn records_off_still_check_the_card_lock() {
         }
     };
 
+    let refusal = |get: &dyn Fn(&str) -> Option<OsString>| lock_refusal_in(&card_lock_dir_in(get)?, owner_in(get).as_deref());
+
     // GAUDI_LIVE=0: no records, the lock still checked
     let off = env_of(true, "dev/second");
     assert_eq!(live_dir_in(&off), None, "GAUDI_LIVE=0 turns the records off");
     assert_eq!(card_lock_dir_in(&off), Some(root.clone()));
-    let why = card_lock_refusal_in(&off).expect("another owner's record refuses the open");
+    let why = refusal(&off).expect("another owner's record refuses the open");
     assert!(why.contains("dev/first"), "{why}");
-    assert_eq!(card_lock_refusal_in(&env_of(true, "dev/first")), None, "the record's owner opens");
+    assert_eq!(refusal(&env_of(true, "dev/first")), None, "the record's owner opens");
 
     // a live directory that does not exist: no records, the lock still checked
     fs::remove_dir_all(&dir).unwrap();
     let gone = env_of(false, "dev/second");
     assert_eq!(live_dir_in(&gone), None, "a missing live directory turns the records off");
     assert_eq!(card_lock_dir_in(&gone), Some(root.clone()));
-    assert!(card_lock_refusal_in(&gone).is_some());
-    assert_eq!(card_lock_refusal_in(&env_of(false, "dev/first")), None);
+    assert!(refusal(&gone).is_some());
+    assert_eq!(refusal(&env_of(false, "dev/first")), None);
 
     // no lock directory named at all: nothing to check
-    assert_eq!(card_lock_refusal_in(&|_: &str| None), None);
+    assert_eq!(refusal(&|_: &str| None), None);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -552,7 +531,6 @@ fn device_destination_survives_job_overrides_and_missing_environment() {
 #[ignore = "invoked in a subprocess with private destination directories"]
 fn device_child() {
     if !Path::new("site").is_dir() || !Path::new("job").is_dir() { return; }
-    assert!(!LiveReporter::for_device(None, Path::new("test")).is_enabled());
     let rep = LiveReporter::device_in(Path::new("site"), live_dir_from_env(), false);
     rep.set_model("example");
     let path = rep.path().unwrap();

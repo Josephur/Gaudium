@@ -65,17 +65,15 @@ each scheduler and NIC combination at model scale.
 
 ### Standalone firmware self-tests
 
-Run these commands under separate exclusive leases. They open the card
-without loading a model. The firmware flags shown here select images for
-the self-tests. Direct inference takes the process-local profiles below.
+Run this command under an exclusive lease. It opens the card without loading
+a model. Direct inference takes the process-local profiles below.
 
 ```sh
-gaudium --mme-firmware "$MME" --mme-selftest
 gaudium --nic-selftest "$NIC"
 ```
 
 Check the authenticated roles and device health after each exit.
-Live commands refuse these firmware flags. The Wave options `--mme-buckets-v2`,
+`--mme-selftest`, `--mme-firmware` and `--nic-firmware` are retired. The Wave options `--mme-buckets-v2`,
 `--q4-step-prefill` and `--build-cache` are retired, and each is refused by name.
 The [Wave qualification results](measurements/qwen4-wave-mme/mme-v2.md#exactness-and-limits)
 document the historical bucket path.
@@ -326,8 +324,7 @@ alone selects read-only discovery. Qwen4's token schedule can also run
 Context Radar and Mind Reader after discovery. For a single asynchronous
 collector on the token plan or Direct DSpine, see the
 [inference observatory](observatory.md). Its observer image covers all
-three features. The legacy NIC flight recorder is unavailable on Direct
-serving. Steering and weight patches follow
+three features. Steering and weight patches follow
 the model's Direct capability.
 
 Set `PROFILE` to a new absolute directory beneath a private, trusted

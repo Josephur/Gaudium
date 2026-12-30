@@ -34,7 +34,7 @@ impl PreflightReport {
             wedged.join("; ")
         };
         format!(
-            "refusing to open Gaudi 2 device: wedged uninterruptible D-state process(es) hold \
+            "the Gaudi 2 device cannot be opened: wedged uninterruptible D-state process(es) hold \
              /dev/accel/accel*: {detail}. Opening the card concurrently hangs or crashes both \
              processes. Wait for habanalabs kernel teardown to finish or reboot the host if the \
              process remains wedged (avoid SIGKILL / kill -9 / docker rm -f on active card holders; \
@@ -42,7 +42,7 @@ impl PreflightReport {
         )
     }
 
-    /// Non-blocking warning lines for startup stderr or acquire-failure diagnostics.
+    /// Non-blocking warning lines for the report.
     pub fn warning_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if hp_accel_warns(self.accel_verdict) {
@@ -95,20 +95,21 @@ impl PreflightReport {
         if hp_uverbs_needs_attention(self.uverbs_verdict) {
             let detail = match self.uverbs_verdict {
                 HpUverbsVerdict::HpUverbsMissing => {
-                    "no /dev/infiniband/uverbs* devices found while communication layer is enabled"
+                    "no /dev/infiniband/uverbs* devices found"
                         .to_string()
                 }
                 HpUverbsVerdict::HpUverbsInaccessible => format!(
                     "/dev/infiniband/uverbs* devices exist ({}) but none are readable+writable by \
-                     this process while communication layer is enabled",
+                     this process",
                     self.uverbs.inaccessible.join(", ")
                 ),
                 HpUverbsVerdict::HpUverbsOk | HpUverbsVerdict::HpUverbsNotNeeded => unreachable!(),
             };
             lines.push(format!(
-                "RDMA uverbs check: {detail}. SynapseAI initializes HCCL/IBV at synDeviceAcquire \
-                 by default; expose /dev/infiniband with read/write access (or load habanalabs_ib \
-                 + ib_uverbs), or pass --no-comm-layer for single-card inference"
+                "RDMA uverbs check: {detail}. A model on several cards that exchange over their network \
+                 links needs them: expose /dev/infiniband with read/write access (or load \
+                 habanalabs_ib + ib_uverbs). One card does not: put --no-comm-layer before --doctor \
+                 to leave this check out"
             ));
         }
         if hp_pcs_warns(self.pcs_verdict) {
@@ -120,27 +121,14 @@ impl PreflightReport {
                 .collect();
             lines.push(format!(
                 "NIC PCS link stability check: pcs_link_toggles exceeded threshold {} \
-                 (max={}, ports: {}). Inspect cabling/transceivers or pass --no-comm-layer for \
-                 single-card inference",
+                 (max={}, ports: {}). Inspect cabling/transceivers. One card does not need the links: \
+                 put --no-comm-layer before --doctor to leave this check out",
                 self.pcs_warn_threshold,
                 self.pcs_max_toggles,
                 flapping.join(", ")
             ));
         }
         lines
-    }
-
-    /// Formats a concise diagnostic suffix when `synDeviceAcquire` fails.
-    pub fn acquire_failure_hint(&self) -> Option<String> {
-        if self.blocks_open() {
-            return Some(self.blocking_message());
-        }
-        let warns = self.warning_lines();
-        if warns.is_empty() {
-            None
-        } else {
-            Some(warns.join(" | "))
-        }
     }
 
     /// Formats the full human-readable report for `gaudium --doctor`.
@@ -209,7 +197,7 @@ impl PreflightReport {
         };
         let uverbs_detail = match self.uverbs_verdict {
             HpUverbsVerdict::HpUverbsNotNeeded => format!(
-                "skipped (--no-comm-layer active; {} device(s) present)",
+                "left out by --no-comm-layer ({} device(s) present)",
                 self.uverbs.devices.len()
             ),
             HpUverbsVerdict::HpUverbsOk => format!(
@@ -219,7 +207,7 @@ impl PreflightReport {
                 self.uverbs.accessible.join(", ")
             ),
             HpUverbsVerdict::HpUverbsMissing => {
-                "none found in /dev/infiniband (comm layer enabled)".to_string()
+                "none found in /dev/infiniband".to_string()
             }
             HpUverbsVerdict::HpUverbsInaccessible => format!(
                 "0/{} accessible ({})",
@@ -238,7 +226,7 @@ impl PreflightReport {
             "PASS"
         };
         let pcs_detail = match self.pcs_verdict {
-            HpPcsVerdict::HpPcsSkipped => "skipped (--no-comm-layer active)".to_string(),
+            HpPcsVerdict::HpPcsSkipped => "left out by --no-comm-layer".to_string(),
             HpPcsVerdict::HpPcsNoPorts => {
                 "no /sys/class/infiniband/hbl_*/ports/*/hw_counters/pcs_link_toggles found"
                     .to_string()

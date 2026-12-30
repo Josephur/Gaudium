@@ -1,6 +1,5 @@
 //! The front options of the features built on the NIC cores, and of the capture of the step
-//! tensors they read. All opt-in and off by default; taken before the mode, like
-//! `--nic-firmware`.
+//! tensors they read. All opt-in and off by default; taken before the mode.
 //!
 //! | option | meaning |
 //! |---|---|
@@ -39,7 +38,6 @@ pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
 /// row steering mode auto reads of it, and the logits row of the reply's first token.
 pub const STEER_PROMPT: &str = "steer_prompt";
 pub const PROMPT_LOGITS: &str = "prompt_logits";
-pub const RECORDER_FLAG: &str = "--flight-recorder-nic";
 pub const STEER_FLAG: &str = "--steer";
 
 /// The capture file of engine load `load` of this process (0 for the first): a process that
@@ -83,9 +81,6 @@ pub struct Options {
     pub capture_tensors: Vec<String>,
     /// The prompt rows of the capture. `capture_dir` is unset where no step tensor is asked for.
     pub prompt_capture: Option<PromptCapture>,
-    /// The flight recorder on a NIC core (`--flight-recorder-nic`): a feature of the device, not
-    /// of a model's decode steps.
-    pub recorder: bool,
 }
 
 impl Options {
@@ -268,11 +263,6 @@ impl FrontOptions {
         }
         if name == RADAR_FLAG {
             self.o.radar = true;
-            args.remove(1);
-            return Ok(true);
-        }
-        if name == RECORDER_FLAG {
-            self.o.recorder = true;
             args.remove(1);
             return Ok(true);
         }
@@ -849,13 +839,6 @@ mod tests {
         assert_eq!(d(false, true, false), Err("why".to_string()));
         assert_eq!(d(true, false, true), Err("why".to_string()));
         assert_eq!(d(false, false, true), Err("why".to_string()));
-    }
-
-    #[test]
-    fn the_recorder_is_a_device_feature() {
-        let (o, rest) = take_all(v(&["gaudium", RECORDER_FLAG, "--serve"])).unwrap();
-        assert!(o.recorder && !o.any());
-        assert_eq!(rest, v(&["gaudium", "--serve"]));
     }
 
     #[test]

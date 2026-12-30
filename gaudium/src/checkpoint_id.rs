@@ -2,7 +2,7 @@
 //! saved prompts and packed weights. It notices weights changed in place, by their file time.
 //! (The learning files of DFusion bind a checkpoint by [`crate::dfusion`]'s own digest, which has
 //! no file times and must stay as it is.)
-use crate::{safetensors::indexed_shards, synapse::recipe_cache::Sha256};
+use crate::{safetensors::indexed_shards, sha256::Sha256};
 use std::{
     fs::{self, File, Metadata},
     io::{Error, Read, Result, Seek, SeekFrom},

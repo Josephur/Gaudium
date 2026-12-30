@@ -48,7 +48,7 @@ use crate::engine::fp8_graph::is_fp8_aux_suffix;
 use crate::engine::qwen3::{add_fused_add_norm, add_linear_bf16, add_linear_bf16_interm};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 /// The MoE shape the built kernels cover: the hybrid attention shape above, at most 512 experts
 /// (the router kernel reads a row's logits as up to 8 vectors of 64), at most 12 experts per row,
@@ -734,7 +734,7 @@ fn append_routed_experts(
         };
         let mut inputs = vec![h, ids, w];
         inputs.extend_from_slice(ex);
-        gb.add_node("moe_bf16", format!("{pfx}moe"), &inputs, &[out], crate::synapse::ops::as_param_bytes(&mp));
+        gb.add_node("moe_bf16", format!("{pfx}moe"), &inputs, &[out], crate::graph::ops::as_param_bytes(&mp));
     };
     if group_rows == 0 || t <= group_rows {
         node(gb, apfx, (h2, rid, who, rwb, r), t);
@@ -941,7 +941,7 @@ fn append_routed_experts_fp8(
             format!("{pfx}moe"),
             &inputs,
             &[outs[i]],
-            crate::synapse::ops::as_param_bytes(&mp),
+            crate::graph::ops::as_param_bytes(&mp),
         );
     }
     if n_groups > 1 {
@@ -986,7 +986,7 @@ fn append_routed_experts_amax(
         format!("{lpfx}moe"),
         &inputs,
         &[r_out, amax],
-        crate::synapse::ops::as_param_bytes(&mp),
+        crate::graph::ops::as_param_bytes(&mp),
     );
 }
 
@@ -1404,7 +1404,7 @@ fn append_moe_sublayer_inner(
                 .map(|start| gb.mme_nodes_since(start))
                 .unwrap_or_default();
             let emit_w_down =
-                |gb: &mut NeutralGraph, last_w3: &[crate::synapse::graph::NodeId]| -> TensorId {
+                |gb: &mut NeutralGraph, last_w3: &[crate::graph::NodeId]| -> TensorId {
                     let wd_start = gb.node_count();
                     let mo = lin(gb, m, &format!("{wpfx}W_down"), inter, hid, &format!("{lpfx}mo"));
                     let wd_mme = gb.mme_nodes_since(wd_start);
@@ -1560,7 +1560,7 @@ pub(crate) mod tests {
     use crate::engine::qwen3::{
         build_decode_step_graph, build_prefill_attn_layer_graph, build_prefill_linear_layer_graph,
     };
-    use crate::synapse::graph::GraphBuilder;
+    use crate::graph::GraphBuilder;
 
     pub(crate) const QWEN36_MOE_CONFIG: &str = r#"{
           "architectures": ["Qwen3_5MoeForConditionalGeneration"],
@@ -1801,74 +1801,6 @@ pub(crate) mod tests {
         let k0 = build_decode_step_graph(&spec, 4096, 1, &[]);
         assert_eq!(count(&k0, "moe_bf16", "L"), 40);
         assert_eq!(count(&k0, "split", "L"), 80);
-    }
-
-    #[test]
-    fn moe_mtp_head_runs_its_own_experts_in_every_pass() {
-        use crate::engine::qwen3::spec::mtp;
-        let dims = |gb: &GraphBuilder, n: &str| {
-            gb.persistent_tensor_specs()
-                .iter()
-                .find(|t| t.0 == n)
-                .map(|t| (t.1, t.2.clone()))
-        };
-        let count = |gb: &GraphBuilder, guid: &str, pfx: &str| {
-            gb.node_io_views()
-                .iter()
-                .filter(|n| n.guid == guid && n.name.starts_with(pfx))
-                .count()
-        };
-        // dense-masked form, FP8 trunk: the head's wide MLP stays BF16
-        let mut spec = qwen36_moe_spec();
-        spec.fp8_weights = true;
-        assert!(mtp::check_target(&spec, 4, 0).is_ok());
-        assert_eq!(mtp::mtp_elfs(&spec)[0], "GAUDIUM_APREPF_G2Q8_ELF");
-        let g = mtp::build_chain_step_graph(&spec, 4096, 1, 5, 5, 0, &[]);
-        assert_eq!(
-            dims(&g, "M_W_gate"),
-            Some((SynDataType::Bf16, vec![2048, 131_584]))
-        );
-        assert_eq!(dims(&g, "L0_W_gate").unwrap().0, SynDataType::Fp8_143);
-        assert_eq!(dims(&g, "M_W_router").unwrap().1, vec![2048, 256]);
-        assert_eq!(dims(&g, "M_rid").unwrap().1, vec![8, 5]);
-        assert_eq!(dims(&g, "d2_rid").unwrap().1, vec![8, 1]);
-        assert_eq!(dims(&g, "d4_m").unwrap().1, vec![131_584, 1]);
-        assert!(dims(&g, "d5_m").is_none() && dims(&g, "d2_act").is_none());
-        assert_eq!(dims(&g, "next_ids").unwrap().1, vec![5]);
-        for w in ["M_W_router", "M_W_sgate", "M_EW12", "M_EW3", "M_W_gate"] {
-            assert!(mtp::is_mtp_weight(w), "{w}");
-        }
-        for a in ["M_rid", "M_rw2", "M_m", "d2_ms", "M_mlp_r"] {
-            assert!(!mtp::is_mtp_weight(a), "{a}");
-        }
-
-        // routed form: catch-up node (5 rows) + 3 one-row draft passes on ONE set of views
-        spec.moe_routed = true;
-        let g = mtp::build_chain_step_graph(&spec, 4096, 1, 5, 5, 0, &[]);
-        assert_eq!(dims(&g, "M_W_gate").unwrap().1, vec![2048, 512]);
-        assert_eq!(dims(&g, "M_EW12").unwrap().1, vec![2048, 1024, 256]);
-        assert_eq!(count(&g, "moe_bf16", "M_"), 1);
-        assert_eq!(count(&g, "moe_bf16", "d"), 3);
-        assert_eq!(count(&g, "split", "M_EW"), 2);
-        assert_eq!(dims(&g, "d3_mlp_r").unwrap().1, vec![2048, 1]);
-        // a step's draft count is chosen apart from its verify rows (several verify widths)
-        let wide = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 6, 7, 0, &[], false, &Default::default());
-        assert_eq!(dims(&wide, "tokens").unwrap().1, vec![1, 3]);
-        assert_eq!(dims(&wide, "M_rid").unwrap().1, vec![8, 3]);
-        assert_eq!(dims(&wide, "next_ids").unwrap().1, vec![7]);
-        assert!(dims(&wide, "d6_tok").is_some() && dims(&wide, "d7_tok").is_none());
-        let fixed = mtp::build_chain_step_graph_kd(&spec, 4096, 1, 3, 2, 7, 0, &[], false, &Default::default());
-        assert_ne!(wide.fingerprint("x"), fixed.fingerprint("x"));
-        assert_eq!(
-            fixed.fingerprint("x"),
-            mtp::build_chain_step_graph(&spec, 4096, 1, 3, 7, 0, &[]).fingerprint("x")
-        );
-        // the first block of a request and the prompt's MTP rows
-        let first = mtp::build_first_graph(&spec, 4096, 1, 6, 0, None, &[]);
-        assert_eq!(dims(&first, "mtp_first_ids").unwrap().1, vec![7]);
-        assert_eq!(count(&first, "moe_bf16", ""), 6);
-        let ctx = mtp::build_ctx_graph(&spec, 256, 4096, 1, &[]);
-        assert_eq!(count(&ctx, "moe_bf16", ""), 0);
     }
 
     #[test]

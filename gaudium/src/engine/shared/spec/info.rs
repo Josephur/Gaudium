@@ -1,6 +1,6 @@
 //! The speculative runtime of a loaded engine as a readout names it.
 
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType as SynDataType;
 
 /// The speculative runtime of a loaded engine, as configured.
 #[derive(Debug, Clone, PartialEq, Eq)]

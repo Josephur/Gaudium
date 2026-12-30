@@ -52,17 +52,20 @@ has one model or several.
 | Old | Now |
 |---|---|
 | no `--h6` | Add `--h6 auto` or `--h6 FILE`, or set `GAUDIUM_H6` to one of them. |
-| `--no-comm-layer` before `--serve` or `--generate` | Accepted with a one-line notice: the Direct engines do not start that layer. You can leave it out. `--no-comm-layer --doctor` and the card tests (`--nic-selftest`, `--mme-selftest`, `--probe-copy`, `--probe-park-copy`) still take it. |
+| `--no-comm-layer` before `--serve` or `--generate` | Accepted with a one-line notice: the Direct engines do not start that layer. You can leave it out. `--no-comm-layer --doctor` leaves out the checks of the links between cards. |
 | `--nic-firmware IMAGE` with `--context-radar`, `--mind-reader` or `--observatory` | Stage a profile once and name it with `--direct-nic DIR`. Qwen4 needs `--q4-direct-nic DIR --q4-direct-plan token --q4-direct-g2r1 reports` instead. See [Direct NIC profiles](g2cfirm.md#nic-discovery-and-readouts-on-direct-scal). |
 | `--nic-firmware IMAGE` with `--steer` | Leave out `--nic-firmware`. |
-| `--busy-wait N` | Accepted with a one-line notice: the Direct engines do not wait through Synapse. You can leave it out. |
+| `--busy-wait N` | Accepted with a one-line notice: the Direct engines do not wait through the vendor's runtime. You can leave it out. |
 | `--build-cache`, `--build-cache-chunks`, `--build-cache-only`, `--prepare-recipes` | Leave them out. Nothing is compiled at a start. |
 | `--trim-cache`, `--cache-max-gb`, `--cache-keep-days`, `--cache-trim-every` | Leave them out and [delete the old recipes](#files-that-stay-and-files-that-do-not) by hand. |
 | `--circuit-breaker` and its settings | Leave them out. A server watches for repeated text by itself: [`--loop-guard`](server.md#79-the-repetition-guard---loop-guard). For `--generate`, limit the reply with `--max-new`. |
 | `--check-placement`, `--mme-buckets-v2`, `--q4-step-prefill`, `--prefill-warm`, `--request-reset` | Leave them out. |
 | `--prefill` with its tuning words, `--draft-vocab`, `--draft-ring`, `--vision-gelu-bf16` | Leave them out. |
 | `--profile-steps` | Qwen4 with `--generate` still takes it. Elsewhere leave it out: [Rapid](rapid.md) measures the steps of a Direct engine. |
-| `--flight-recorder`, `--flight-recorder-nic` | Leave them out: [not available yet](outstanding-features.md#all-models). |
+| `--flight-recorder`, `--flight-recorder-nic` | Leave them out: [Rapid](rapid.md) measures the steps of a Direct engine. |
+| `--hpu-smoke`, `--mme-selftest` | `--doctor --on-card DIR`, with the folder of the built kernels: the host checks, then a small calculation on the card, without a model. |
+| `--probe-copy`, `--probe-park-copy` | Leave them out: they timed copies that no engine makes. |
+| `--nic-firmware IMAGE --nic-selftest` | `--nic-selftest IMAGE` |
 | `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
 | a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8`, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 
@@ -100,9 +103,10 @@ the variable says 1.
   `GAUDIUM_Q4_CAPTURE_HOT`, `GAUDIUM_Q4_CAPTURE_W12`, `GAUDIUM_PREFILL_LOGITS_DUMP`,
   `GAUDIUM_STEER_ROWS_DUMP`, `GAUDIUM_REQUEST_RESET`, `GAUDIUM_SPEC_DEFER`, `GAUDIUM_PREFILL`, `GAUDIUM_G4_NORM`,
   `GAUDIUM_IK_STEP_PREFILL`, `GAUDIUM_IK_VERIFY_CHECK`, `GAUDIUM_IK_MTP_DUMP`, `GAUDIUM_IK_AMAX_BF16`,
-  `GAUDIUM_IKV_DUMP` and those that start with `GAUDIUM_HALFPROBE_`.
+  `GAUDIUM_IKV_DUMP`, `GAUDIUM_SYNAPSE_LIB`, `GAUDIUM_ACQUIRE_RETRIES`, `GAUDIUM_PIN_STALL_S`, `GAUDIUM_GC_SET`,
+  `GAUDIUM_GC_ONLY`, `GAUDIUM_GC_TRACE` and those that start with `GAUDIUM_HALFPROBE_`.
 - Unchanged: the HTTP API, the web page, `--tokenize`, `--inspect-model` (GGUF files too), `--make-cert`,
-  `--doctor` and `--hpu-smoke`.
+  and `--doctor`.
 
 ## Files that stay and files that do not
 

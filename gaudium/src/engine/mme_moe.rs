@@ -12,7 +12,6 @@
 //! the rows inside the SwiGLU and in `gaudium_moe_wave_comb_fp8`, which also adds the residual.
 
 use crate::engine::direct_experts::Pass;
-use crate::mme::layout as fw;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, NodeId, TensorId};
 use crate::decisions as v;
@@ -87,7 +86,17 @@ pub fn mme_wave_sentinel_base(name: &str) -> Option<&str> {
     }
 }
 
-pub use crate::mme::layout::MME_WAVE_GC_SETTINGS;
+/// The settings a shared-wave graph carries, as part of its description and fingerprint: each `W12`/`W3` slot reads its
+/// own matrix from HBM, and no slice of it is shared with a slot that takes another expert.
+pub const MME_WAVE_GC_SETTINGS: &[(&str, &str)] = &[
+    ("SRAM_SLICER_SHARED_MME_INPUT_EXPANSION_ENABLED", "false"),
+    ("ENABLE_LB_CACHE_REUSED_SLICES", "false"),
+];
+
+/// Entries of one layer table at most.
+const MAX_TABLE_ENTRIES: u64 = 65536;
+/// The router entry of a slot without an expert.
+const ROUTER_SKIP_SENTINEL: u16 = 0xFFFF;
 
 /// Verified Wave MME geometry `(c, req_slots, wave_slots, n_waves, total_slots)` for one batch width `t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +219,8 @@ fn table_fits_checked(n_layers: u64, ne: u64) -> bool {
     v::mw_table_fits(
         n_layers,
         ne,
-        fw::MAX_TABLE_ENTRIES,
-        u64::from(fw::ROUTER_SKIP_SENTINEL),
+        MAX_TABLE_ENTRIES,
+        u64::from(ROUTER_SKIP_SENTINEL),
     )
 }
 
