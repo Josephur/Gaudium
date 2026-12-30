@@ -52,6 +52,7 @@ dist/
 *.dfusion.tmp.*
 *.dfusion-head
 *.dfusion-head.tmp.*
+docs/.gaudi2-facts.md.lock
 .cardlock/
 .logs/
 .serve/
