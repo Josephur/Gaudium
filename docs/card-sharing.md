@@ -123,23 +123,37 @@ Every call gets `GAUDI_CARDLOCK_DIR`, the state directory the server reads.
 
 A waiter makes its ticket file before it writes it, a long ticket in more than one piece, and writes it again in place
 if it was dropped. The note and the group are free text and may have several lines, some of which can look like fields.
-What the server relies on is the same in every version of the tool. A ticket is `owner`, `note`, then `pid`, `lease`,
-`lane` and `enqueued` on lines that follow each other, then `group`. Its file is named `<enqueued>.<waiter>.<number>`,
-with `0.` before that in the express lane and `0.0.` in the user lane, and `0.<enqueued>.<waiter>.r<number>` for an
-express ticket that is back in its line. An express ticket parked behind another has that one's name and `.x<waiter>`.
-A file with any other name is not a ticket.
+The server supports the tickets that the queue tool has written since its first version:
 
-- **Version 2 or later** writes `wpid`, the waiter's own process number, behind all of these. A ticket counts once that
-  line is written whole with the number in the file's name, and everything is read from above it.
-- **An older tool** has no such line. A ticket counts once its four lines are written with the time in the file's name.
-  A parked one counts as it is, because that tool only renames a ticket it has written.
+- **Lines, in this order:** `owner`, `note`, `where`, `pidns` (newer tools), `pid`, `lease`, `lane`, `enqueued`, `group`
+  (not in the oldest tools). From version 2 on `wpid`, `wpid_start` and `hb` follow.
+- **File name:** `<enqueued>.<waiter>.<number>`, with `0.` before that in the express lane and `0.0.` in the user lane,
+  and `0.<enqueued>.<waiter>.r<number>` for an express ticket that is back in its line. An express ticket parked behind
+  another has that one's name and `.x<waiter>`. A file with any other name is not a ticket.
 
-The text of a file alone cannot prove more. A whole ticket is also the beginning of a longer one whose note goes on with
-the same lines. What excludes that from version 2 on is that the note and the group are given before the waiter has its
-process number. A caller that puts that number into its note on purpose, or with an older tool the time to the second,
-can have its ticket counted while the file is still being written, with the process number and the time from that note.
-Such a file is always another waiter's: this server's own note is fixed, one short line. The tickets of an older tool's
-waiters that still wait under version 2 do not count.
+When a ticket counts:
+
+- **Version 2 or later:** once its `wpid` line, the waiter's own process number, is written whole with the number in the
+  file's name. Everything is read from above that line.
+- **An older tool** has no such line: once `where` to `enqueued` are written with the time in the file's name. A parked
+  one counts as it is, because that tool only renames a ticket it has written.
+
+`where` to `group` are read only where they stand directly behind each other, so loose lines in a note or a group are
+never taken for them. The format has no escapes: a whole copy of these lines, with the same time where the file's name
+has one, can't be told from the ticket's own. Such a ticket counts as a waiter. What the copies say differently is not
+known: without a process number it is no ticket of this server, without a time it counts as just queued. It then gets
+the card after `--idle-yield` like any other, but not earlier for having waited. This server's own ticket has a fixed
+note of one short line, so it is never in doubt.
+
+A whole file is also the beginning of a longer one whose note goes on with the same lines. From version 2 on this is
+excluded because the note and the group are given before the waiter has its process number. A caller that puts that
+number into its note on purpose, or with an older tool a copy with its own time to the second, can have its ticket
+counted while the file is still being written.
+
+The server asks for the tool's version once, at its start. Restart it when the tool changes, once the old waiters have
+left the queue. A server that still takes the tool for an older one reads the new tickets by the older rule. After a
+restart under version 2, waiters of the older tool that are still in the queue do not count, because their tickets can't
+be told from unfinished ones. They keep their place and get the card when it is released for another reason.
 
 A lock the queue no longer lists as the server's (broken from outside, seen after a failed
 renewal or just before a load) is lost: the engine is released as soon as no request runs, and

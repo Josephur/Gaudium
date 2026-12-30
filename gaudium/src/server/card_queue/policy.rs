@@ -47,58 +47,83 @@ pub struct Ticket {
     pub lane: String,
     pub enqueued: u64,
     pub lease_min: u64,
-    pub pid: u32,
+    /// `None`: the text of the note or the group leaves it open.
+    pub pid: Option<u32>,
 }
 
 impl Ticket {
     /// The ticket in the file `name`, or `None` while its waiter has not written who it is. The queue tool makes the
     /// file first and writes it after, so a reader can find it empty or cut anywhere.
     ///
-    /// The tool writes the owner and the note, then process, lease, lane and time on lines of their own, then the
-    /// group. The note and the group are free text of any number of lines, so none of these lines proves that the
-    /// ticket's own have been written. From version 2 on (`v2`) the waiter's own number follows, which the file's name
-    /// has too: the note and the group were given before that process was there. Everything is read from above that
-    /// line. An older tool has no such line. There the time in the name has to do, and a ticket parked behind another
-    /// is whole: that tool renames a ticket it has written and never writes one again.
+    /// The note and the group are free text of any number of lines, so a line that looks like a field proves nothing
+    /// by itself. From version 2 on (`v2`) the waiter's own number stands behind both, and the file's name has it too:
+    /// the note and the group were given before that process was there. Everything is read from above that line. An
+    /// older tool has no such line. There the time in the name has to do, and a ticket parked behind another is whole:
+    /// that tool renames a ticket it has written and never writes one again.
+    ///
+    /// A whole copy of a ticket's fields in the note or the group can't be told from the ticket's own. The waiter
+    /// counts all the same, and what the copies say differently is not known.
     // TODO(proof #1217): with `v2`, nothing is read before the line with the waiter's number from the name is whole.
+    // TODO(proof #1217): the ticket's own fields are among those found, so where all agree the value is the ticket's.
     pub(super) fn read(name: String, text: &str, v2: bool) -> Option<Self> {
         let known = TicketName::read(&name)?;
         let closed = through_last(text, &format!("wpid={}\n", known.waiter));
         let written = closed.or((!v2).then_some(text));
         let lines = written.unwrap_or_default();
         let whole: Vec<&str> = lines.split_inclusive('\n').filter_map(|l| l.strip_suffix('\n')).collect();
-        // a note or a group can hold the lines of another ticket. That one is older, so the latest time is this one's
-        let own = whole
-            .windows(4)
-            .filter_map(Queued::read)
+        let found: Vec<Queued> = (0..whole.len())
+            .filter_map(|at| Queued::read(&whole, at, v2))
             .filter(|q| known.enqueued.is_none_or(|time| q.enqueued == time))
-            .max_by_key(|q| q.enqueued);
+            .collect();
         let first = |key: &str| whole.iter().find_map(|l| l.strip_prefix(key)).unwrap_or_default().to_string();
         let owner = first("owner=");
-        if !ticket_known(written.is_some(), &owner, own.as_ref().map(|q| q.pid)) {
+        if !ticket_known(written.is_some(), &owner, found.first().map(|q| q.pid)) {
             return None;
         }
-        let note = first("note=");
-        let Queued { pid, lease_min, lane, enqueued } = own?;
-        Some(Self { name, owner, note, lane, enqueued, lease_min, pid })
+        Some(Self {
+            note: first("note="),
+            lane: agreed(&found, |q| q.lane).unwrap_or("normal").to_string(),
+            // (a ticket whose time is not known counts as just queued: it shortens no pause)
+            enqueued: agreed(&found, |q| q.enqueued).unwrap_or_else(now_unix),
+            lease_min: agreed(&found, |q| q.lease_min).unwrap_or(30),
+            pid: agreed(&found, |q| q.pid),
+            name,
+            owner,
+        })
     }
 }
 
-/// The four lines of a ticket that no free text interrupts.
-struct Queued {
+/// What all of `found` say, if they say the same.
+fn agreed<'a, T: PartialEq>(found: &[Queued<'a>], field: impl Fn(&Queued<'a>) -> T) -> Option<T> {
+    let one = field(found.first()?);
+    found.iter().all(|q| field(q) == one).then_some(one)
+}
+
+/// The fields of a ticket between its note and its group.
+struct Queued<'a> {
     pid: u32,
     lease_min: u64,
-    lane: String,
+    lane: &'a str,
     enqueued: u64,
 }
 
-impl Queued {
-    fn read(lines: &[&str]) -> Option<Self> {
-        let [pid, lease, lane, enqueued] = lines else { return None };
+impl<'a> Queued<'a> {
+    /// The fields whose process number is line `at`, where they stand as the queue tool writes them: `where` and, in
+    /// newer tools, `pidns` directly above, and the group directly behind. The oldest tools end with the time.
+    fn read(lines: &[&'a str], at: usize, v2: bool) -> Option<Self> {
+        let [pid, lease, lane, enqueued] = lines.get(at..at + 4)? else { return None };
+        let mut above = lines[..at].iter().rev();
+        let mut place = above.next()?;
+        if place.starts_with("pidns=") {
+            place = above.next()?;
+        }
+        if !place.starts_with("where=") || !lines.get(at + 4).map_or(!v2, |l| l.starts_with("group=")) {
+            return None;
+        }
         Some(Self {
             pid: pid.strip_prefix("pid=")?.trim().parse().ok()?,
             lease_min: lease.strip_prefix("lease=")?.trim().parse().unwrap_or(30),
-            lane: lane.strip_prefix("lane=")?.to_string(),
+            lane: lane.strip_prefix("lane=")?,
             enqueued: enqueued.strip_prefix("enqueued=")?.trim().parse().ok()?,
         })
     }
@@ -204,7 +229,7 @@ impl QueueView {
     pub fn position_of(&self, owner: &str, pid: u32) -> Option<usize> {
         self.tickets
             .iter()
-            .position(|t| t.owner == owner && t.pid == pid)
+            .position(|t| t.owner == owner && t.pid == Some(pid))
     }
 
     /// Tickets of others, and how long the oldest of them has waited (seconds).
@@ -212,7 +237,7 @@ impl QueueView {
         let mut n = 0;
         let mut oldest = 0;
         for t in &self.tickets {
-            if t.owner == owner && t.pid == pid {
+            if t.owner == owner && t.pid == Some(pid) {
                 continue;
             }
             n += 1;

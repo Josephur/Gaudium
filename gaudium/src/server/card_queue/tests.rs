@@ -60,8 +60,8 @@ fn the_view_follows_the_queues_run_order_and_finds_this_server() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// What a note may hold: lines that look like the ticket's own.
-const LIKE_A_TICKET: &str = "namespace diagnostics\nowner=dev/x\nwhere=host\npidns=\npid=0\nlease=1\nlane=express\nenqueued=1600000000\ngroup=\nwpid=9\nwpid_start=1\nhb=1\nmore";
+/// What a note may hold: lines that look like the ticket's own, without those that stand around them.
+const LIKE_A_TICKET: &str = "namespace diagnostics\nowner=dev/x\npid=0\nlease=1\nlane=express\nenqueued=1600000000\ngroup=\nwpid=9\nwpid_start=1\nhb=1\nmore";
 
 /// `text` cut everywhere, from the empty file on: a ticket from `counts` on and none before.
 fn cut_everywhere(name: &str, text: &str, v2: bool, counts: usize, want: &Ticket) {
@@ -87,7 +87,7 @@ fn a_ticket_counts_once_its_waiters_number_is_written() {
         lane: "normal".into(),
         enqueued: 1_700_000_000,
         lease_min: 20,
-        pid: 512,
+        pid: Some(512),
     };
     // normal, express, express back in its line, the user's lane, parked behind another job and behind a parked one
     for name in [
@@ -105,7 +105,7 @@ fn a_ticket_counts_once_its_waiters_number_is_written() {
         cut_everywhere(name, &group, true, behind(&group, "wpid=88\n"), &ticket);
         // the number of a caller outside the waiter's PID namespace
         let zero = text.replace("pid=512\n", "pid=0\n");
-        cut_everywhere(name, &zero, true, behind(&zero, "wpid=88\n"), &Ticket { pid: 0, ..ticket.clone() });
+        cut_everywhere(name, &zero, true, behind(&zero, "wpid=88\n"), &Ticket { pid: Some(0), ..ticket.clone() });
     }
 }
 
@@ -119,7 +119,7 @@ fn a_ticket_of_an_older_tool_counts_once_its_time_is_written() {
         lane: "express".into(),
         enqueued: 1_700_000_000,
         lease_min: 20,
-        pid: 512,
+        pid: Some(512),
     };
     // the first tools ended with the time, the later ones with the group
     let group = &v2[..behind(&v2, "group=\n")];
@@ -135,6 +135,103 @@ fn a_ticket_of_an_older_tool_counts_once_its_time_is_written() {
         // under the newer tool a file like that is the beginning of a ticket
         assert_eq!(Ticket::read(parked.into(), text, true), None);
         assert_eq!(Ticket::read("1700000000.88.7".into(), text, true), None);
+    }
+}
+
+/// The fields of a ticket as loose lines, and with the lines that the queue tool writes around them.
+fn fields(pid: u32, enqueued: u64) -> String {
+    format!("pid={pid}\nlease=1\nlane=express\nenqueued={enqueued}")
+}
+fn whole_copy(pid: u32, enqueued: u64) -> String {
+    format!("where=host\npidns=pid:[1]\n{}\ngroup=", fields(pid, enqueued))
+}
+
+#[test]
+fn fields_in_a_group_or_a_note_do_not_replace_the_tickets_own() {
+    let regular = "1000.88.7";
+    let parked = "999.44.3.x88";
+    // the same time and a newer one, loose or with a part of what stands around the ticket's own
+    for time in [999, 1000, 1001] {
+        let copy = fields(0, time);
+        for text in [
+            copy.clone(),
+            format!("{copy}\ngroup="),
+            format!("where=host\n{copy}"),
+            format!("where=host\npidns=\n{copy}"),
+            format!("pidns=\n{copy}\ngroup="),
+            format!("where=host\n\n{copy}\ngroup="),
+        ] {
+            let in_note = ticket_text("dev/a", &format!("n\n{text}\nn"), 512, "normal", 20, 1000, 88);
+            let in_group = ticket_text("dev/a", "n", 512, "normal", 20, 1000, 88).replace("group=\n", &format!("group=g\n{text}\ng\n"));
+            for (name, record) in [(regular, &in_note), (regular, &in_group), (parked, &in_note), (parked, &in_group)] {
+                let t = Ticket::read(name.into(), record, true).unwrap();
+                assert_eq!((t.pid, t.enqueued, t.lease_min, t.lane.as_str()), (Some(512), 1000, 20, "normal"), "{name} {record}");
+                // the older tools' records, with and without a group of their own
+                let old = record.replace("pidns=pid:[1]\n", "");
+                let group = &old[..old.rfind("wpid=88\n").unwrap()];
+                assert_eq!(Ticket::read(name.into(), group, false), Some(t.clone()), "{name} {group}");
+                if let Some(oldest) = group.strip_suffix("group=\n") {
+                    assert_eq!(Ticket::read(name.into(), oldest, false), Some(t), "{name} {oldest}");
+                }
+            }
+        }
+    }
+}
+
+/// The format has no escapes: a whole copy can't be told from the ticket's own fields.
+#[test]
+fn a_ticket_with_a_whole_copy_of_its_fields_counts_and_claims_nothing_it_leaves_open() {
+    let own = |note: &str| ticket_text("dev/a", note, 512, "normal", 20, 1000, 88);
+    let records = |copy: &str| {
+        let group = own("n").replace("group=\n", &format!("group=g\n{copy}\n"));
+        [own(&format!("n\n{copy}")), group]
+    };
+    let before = now_unix();
+    for time in [1000, 1001] {
+        for text in records(&whole_copy(0, time)) {
+            for (text, v2) in [(text.as_str(), true), (&text[..text.rfind("wpid=88\n").unwrap()], false)] {
+                // the file's name has the time: another one is no copy, and the same one leaves the rest open
+                let t = Ticket::read("1000.88.7".into(), text, v2).unwrap();
+                let rest = (t.owner.as_str(), t.enqueued, t.pid, t.lease_min);
+                assert_eq!(rest, if time == 1000 { ("dev/a", 1000, None, 30) } else { ("dev/a", 1000, Some(512), 20) }, "{text}");
+                // a parked ticket's name has no time of its own: where the copies differ it has just been queued
+                let t = Ticket::read("999.44.3.x88".into(), text, v2).unwrap();
+                assert_eq!((t.owner.as_str(), t.pid, t.lease_min), ("dev/a", None, 30), "{text}");
+                assert!(if time == 1000 { t.enqueued == 1000 } else { t.enqueued >= before }, "{text}");
+            }
+        }
+    }
+    // copies that say the same leave nothing open
+    let same = "where=host\npid=512\nlease=20\nlane=normal\nenqueued=1000\ngroup=";
+    for text in records(same) {
+        for name in ["1000.88.7", "999.44.3.x88"] {
+            let t = Ticket::read(name.into(), &text, true).unwrap();
+            assert_eq!((t.pid, t.enqueued, t.lease_min, t.lane.as_str()), (Some(512), 1000, 20, "normal"));
+        }
+    }
+    // it waits, with this server's process number in the copy as well, and is no ticket of this server
+    let d = dir("copies");
+    for (name, waits) in [("1000.88.7", (1, 300)), ("999.44.3.x88", (1, 0))] {
+        let text = ticket_text("server/g", &format!("n\n{}", whole_copy(7, if waits.1 == 0 { 1001 } else { 1000 })), 512, "normal", 20, 1000, 88);
+        fs::write(d.join("queue").join(name), text).unwrap();
+        let v = QueueView::read(&d, true);
+        assert_eq!((v.position_of("server/g", 7), v.others("server/g", 7, 1300)), (None, waits));
+        fs::remove_file(d.join("queue").join(name)).unwrap();
+    }
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn a_tool_that_changes_under_the_server_reads_by_the_servers_rule() {
+    let new = ticket_text("dev/a", "n", 512, "express", 20, 1000, 88);
+    let old = new[..new.find("wpid=").unwrap()].replace("pidns=pid:[1]\n", "");
+    for name in ["1000.88.7", "0.1000.88.r7", "999.44.3.x88"] {
+        // a server that still takes the tool for an older one knows the new tickets, and all of its own fields
+        let t = Ticket::read(name.into(), &new, false).unwrap();
+        assert_eq!((t.pid, t.enqueued, t.lease_min), (Some(512), 1000, 20));
+        // one that was started under version 2 can't tell the older tool's tickets from unfinished ones
+        assert_eq!(Ticket::read(name.into(), &old, true), None);
+        assert!(Ticket::read(name.into(), &old, false).is_some());
     }
 }
 
@@ -181,7 +278,7 @@ fn what_names_no_waiter_is_no_ticket_and_process_0_is_one() {
     // a caller outside the waiter's PID namespace has the number 0: it waits like any other
     fs::write(&file, ticket_text("dev/a", "n", 0, "normal", 20, 1000, 5)).unwrap();
     let v = QueueView::read(&d, true);
-    assert_eq!((v.tickets[0].pid, v.others("server/g", 7, 1300)), (0, (1, 300)));
+    assert_eq!((v.tickets[0].pid, v.others("server/g", 7, 1300)), (Some(0), (1, 300)));
     let _ = fs::remove_dir_all(&d);
 }
 
