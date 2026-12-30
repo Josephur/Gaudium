@@ -5,11 +5,12 @@ mod group;
 mod live;
 mod rank;
 use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
+use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
-use crate::engine::nemochonk::cards::stage_loader::MeasuredLoad;
+use crate::engine::nemochonk::cards::stage_loader::{MeasuredLoad, StageBalance, BF16_JOIN_ENV};
 use crate::engine::nemochonk::runtime::engine::{arena_tile_rows, resolve_prefill_tile_policy};
 use crate::engine::nemochonk::runtime::scheduler::SchedulerConfig;
-use crate::engine::nemochonk::spec::StatePlanOpts;
+use crate::engine::nemochonk::spec::{IndexerCacheFormat, StatePlanOpts};
 pub(super) use rank::{install, opened, picked, scored, worker};
 mod plan;
 mod program;
@@ -78,11 +79,253 @@ pub(super) fn tile_rule(
 /// setting chains.
 // TODO(proof #1217): no program with chained experts runs in a stage without the scratch the engine requires for it.
 fn chain_room(spec: &NemoChonkSpec, a: &StageArenaPlan) -> Result<(), String> {
+    if !a.formats.v2_experts {
+        return Err("chaining experts requires V2 FP8 experts (experts=fp8-v2)".into());
+    }
     if prefill_chain_from_env(a.formats.v2_experts)? {
         return Ok(());
     }
     check_v2_overlap(false).map_err(|_| "overlapped expert chunks exclude chaining")?;
     check_chain_scratch(spec, a)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RequestedFormats {
+    precision: Option<WeightPrecision>,
+    auto_layout: bool,
+    settings: FormatSettings,
+    index: Option<IndexerCacheFormat>,
+    bf16_join: Option<bool>,
+}
+
+pub(super) struct RapidFormats {
+    pub(super) formats: StageFormats,
+    pub(super) settings: FormatSettings,
+    pub(super) index: Option<IndexerCacheFormat>,
+    pub(super) bf16_join: Option<bool>,
+}
+
+/// Parses a pinned `bundle/formats` file (`key=value` per line) naming explicit per-part weight
+/// and cache formats for a Rapid session (#1379). Rejects unknown, duplicate, or unsupported keys.
+// TODO(proof #1217): every requested format key in `bundle/formats` is either reflected in the resolved load or refused before card open.
+fn parse_formats_file(raw: &str) -> Result<RequestedFormats, String> {
+    let mut req = RequestedFormats::default();
+    let mut seen = BTreeSet::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!("formats line {}: expected key=value", idx + 1));
+        };
+        let (key, val) = (k.trim(), v.trim());
+        if key.is_empty() || val.is_empty() {
+            return Err(format!("formats line {}: empty key or value", idx + 1));
+        }
+        if !seen.insert(key.to_owned()) {
+            return Err(format!("duplicate format option {key:?}"));
+        }
+        match key {
+            "precision" => {
+                if val.eq_ignore_ascii_case("auto") {
+                    req.auto_layout = true;
+                    req.precision = Some(WeightPrecision::Auto);
+                } else {
+                    let parsed = WeightPrecision::parse(val).ok_or_else(|| {
+                        format!(
+                            "invalid precision {val:?} (auto, bf16, hybrid-moe-fp8, fp8, fp8-all)"
+                        )
+                    })?;
+                    req.precision = Some(parsed);
+                }
+            }
+            "experts" => {
+                if val.eq_ignore_ascii_case("file") || val.eq_ignore_ascii_case("bf16") {
+                    req.settings.moe_v2 = Some("0".into());
+                } else if val.eq_ignore_ascii_case("fp8-v2") {
+                    req.settings.moe_v2 = Some("1".into());
+                } else {
+                    return Err(format!(
+                        "experts must be file, bf16, or fp8-v2, not {val:?}"
+                    ));
+                }
+            }
+            "dense" => req.settings.dense = Some(val.to_owned()),
+            "mixers" => req.settings.mixers = Some(val.to_owned()),
+            "mixers-bf16" => req.settings.mixers_bf16 = Some(val.to_owned()),
+            "full-fp8" => req.settings.full_fp8 = Some(val.to_owned()),
+            "target-head" => req.settings.target_head = Some(val.to_owned()),
+            "index" => {
+                if val.eq_ignore_ascii_case("bf16") {
+                    req.index = Some(IndexerCacheFormat::Bf16);
+                } else if val.eq_ignore_ascii_case("fp8") {
+                    req.index = Some(IndexerCacheFormat::Fp8Group128);
+                } else {
+                    return Err(format!("index must be bf16 or fp8, not {val:?}"));
+                }
+            }
+            "lbf16-head" => req.settings.lbf16_head = Some(val.to_owned()),
+            "lbf16-trunk" => {
+                if val == "0" || val.eq_ignore_ascii_case("false") {
+                    req.settings.lbf16_trunk = Some("0".into());
+                } else if val == "1"
+                    || val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("speed")
+                {
+                    return Err(
+                        "lbf16-trunk is not supported in Rapid (packed trunk programs do not carry Rapid hooks); measure directly under AGENTS.md §5"
+                            .into(),
+                    );
+                } else {
+                    return Err(format!("lbf16-trunk must be 0, 1, or speed, not {val:?}"));
+                }
+            }
+            "bf16-join" => {
+                if val.eq_ignore_ascii_case("auto") {
+                    req.bf16_join = None;
+                } else if val == "0" || val.eq_ignore_ascii_case("false") {
+                    req.bf16_join = Some(false);
+                } else if val == "1" || val.eq_ignore_ascii_case("true") {
+                    req.bf16_join = Some(true);
+                } else {
+                    return Err(format!("bf16-join must be auto, 0, or 1, not {val:?}"));
+                }
+            }
+            "v2-hbm" => {
+                if !val.eq_ignore_ascii_case("off") {
+                    req.settings.v2_compact = Some(val.to_owned());
+                }
+            }
+            "stages" => req.settings.stage_balance = Some(val.to_owned()),
+            "draft-head" | "draft-full-fp8" | "drafter-layers" | "drafter-experts"
+            | "lbf16-drafter" => {
+                return Err(format!(
+                    "Rapid runs without a drafter (K=0); {key} is only for served loads with MTP under AGENTS.md §5"
+                ));
+            }
+            _ => return Err(format!("unknown format option {key:?}")),
+        }
+    }
+    Ok(req)
+}
+
+fn resolve_formats_from(
+    spec: &NemoChonkSpec,
+    requested: Option<RequestedFormats>,
+    cards: usize,
+    reports: bool,
+    env_settings: FormatSettings,
+    env_join: Option<&str>,
+    require_env_join_match: bool,
+) -> Result<RapidFormats, String> {
+    let (formats, settings, index, bf16_join) = match requested {
+        Some(mut req) => {
+            let wants_fp8_mode = req
+                .settings
+                .fp8
+                .as_deref()
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || req
+                    .settings
+                    .full_fp8
+                    .as_deref()
+                    .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                || matches!(
+                    req.precision,
+                    Some(
+                        WeightPrecision::HybridMoeFp8
+                            | WeightPrecision::Fp8
+                            | WeightPrecision::Fp8All
+                    )
+                );
+            // Rapid runs K=0 with no drafter: disable implicit FP8 draft-head allocation under FP8 presets.
+            if wants_fp8_mode && req.settings.draft_head.is_none() {
+                req.settings.draft_head = Some("0".into());
+            }
+            let (formats, settings) = if req.auto_layout {
+                StageFormats::for_layout(
+                    spec,
+                    WeightPrecision::Auto,
+                    req.settings,
+                    cards,
+                    1,
+                    reports,
+                    req.bf16_join == Some(true),
+                )?
+            } else {
+                StageFormats::of_load(
+                    spec,
+                    req.precision.unwrap_or(WeightPrecision::Auto),
+                    req.settings,
+                )?
+            };
+            let join_str = req.bf16_join.map(|b| if b { "1" } else { "0" });
+            let _ = formats.bf16_join(join_str, false, None)?;
+            if require_env_join_match {
+                if let Some(want) = join_str {
+                    if env_join != Some(want) {
+                        return Err(format!(
+                            "bundle/formats sets bf16-join={want}, which requires {BF16_JOIN_ENV}={want} in the session environment"
+                        ));
+                    }
+                }
+            }
+            (formats, settings, req.index, req.bf16_join)
+        }
+        None => {
+            let join_requested = env_join == Some("1");
+            let (formats, settings) = StageFormats::for_layout(
+                spec,
+                WeightPrecision::Auto,
+                env_settings,
+                cards,
+                1,
+                reports,
+                join_requested,
+            )?;
+            let _ = formats.bf16_join(env_join, false, None)?;
+            (formats, settings, None, None)
+        }
+    };
+    if formats.lbf16_trunk || formats.lbf16_drafter {
+        return Err(
+            "lbf16-trunk and lbf16-drafter are not supported in Rapid; measure directly under AGENTS.md §5"
+                .into(),
+        );
+    }
+    Ok(RapidFormats {
+        formats,
+        settings,
+        index,
+        bf16_join,
+    })
+}
+
+pub(super) fn resolve_rapid_formats(
+    spec: &NemoChonkSpec,
+    root: &Path,
+    kernels: &Path,
+    cards: usize,
+    reports: bool,
+    require_env_join_match: bool,
+) -> Result<RapidFormats, String> {
+    let raw = optional(&root.join("formats"), MAX_BASELINE)?;
+    let requested = raw.as_deref().map(parse_formats_file).transpose()?;
+    let env_join = std::env::var_os(BF16_JOIN_ENV).map(|v| v.to_string_lossy().into_owned());
+    let resolved = resolve_formats_from(
+        spec,
+        requested,
+        cards,
+        reports,
+        FormatSettings::from_env(),
+        env_join.as_deref(),
+        require_env_join_match,
+    )?;
+    if resolved.formats.lbf16_head {
+        crate::engine::nemochonk::cards::lossless::authenticate(&resolved.formats, kernels)?;
+    }
+    Ok(resolved)
 }
 
 /// One round as read from its slot: what it measures and against which control.
@@ -105,6 +348,8 @@ pub(super) struct Session {
     pub(super) reserve: Option<u64>,
     pub(super) context: u64,
     pub(super) kv: KvCacheFormat,
+    pub(super) index: Option<IndexerCacheFormat>,
+    pub(super) bf16_join: Option<bool>,
     pub(super) deadline: u64,
     pub(super) tokens: Vec<i32>,
     pool: Pool,
@@ -187,6 +432,8 @@ impl Session {
             reserve,
             context,
             kv,
+            index: None,
+            bf16_join: None,
             deadline: u64::MAX,
             tokens,
             pool: Pool::default(),
@@ -399,9 +646,13 @@ pub(super) fn stage_arena(
         )
     };
     let base = plan(stage)?;
-    if !base.formats.v2_experts || base.step_mem.is_some() || base.mtp.is_some() {
+    if base.step_mem.is_some() || base.mtp.is_some() {
+        return Err("requires one lane with shared step scratch and no drafter".into());
+    }
+    if base.formats.lbf16_trunk || base.formats.lbf16_drafter {
         return Err(
-            "requires V2 experts on one lane with shared step scratch and no drafter".into(),
+            "lbf16-trunk and lbf16-drafter are not supported in Rapid; measure directly under AGENTS.md §5"
+                .into(),
         );
     }
     let banks = border_banks(&base)?;
@@ -428,7 +679,7 @@ pub(super) fn stage_arena(
     let own = |e| format!("rank {}: {e}", stage.rank);
     let mut extra = plan::extra_scratch(spare, reserve).map_err(own)?;
     let mut a = roomy(extra)?;
-    if reserve.is_none() && chain_room(spec, &a).is_err() {
+    if reserve.is_none() && a.formats.v2_experts && chain_room(spec, &a).is_err() {
         // An engine that does not chain plans no scratch for it. Make chaining a candidate anyway.
         for mib in CHAIN_MIB {
             let Ok(more) = plan::extra_scratch(spare, Some(mib)) else {
@@ -484,6 +735,31 @@ fn format_words(f: &StageFormats, vocab: u64) -> Vec<(&'static str, String)> {
     all
 }
 
+pub(super) fn resolved_format_summary(
+    f: &StageFormats,
+    vocab: u64,
+    kv: KvCacheFormat,
+    index: IndexerCacheFormat,
+    bf16_join: Option<bool>,
+) -> Vec<(&'static str, String)> {
+    let mut all: Vec<(&'static str, String)> = format_words(f, vocab)
+        .into_iter()
+        .filter(|(k, _)| !matches!(*k, "fp8" | "full-fp8"))
+        .collect();
+    all.push(("kv", kv.label().to_owned()));
+    all.push(("index", index.label().to_owned()));
+    if f.balance != StageBalance::Blocks {
+        all.push(("stages", group::word(&f.balance)));
+    }
+    if group::word(&f.v2_compact) != group::word(&StageFormats::BF16.v2_compact) {
+        all.push(("v2-hbm", group::word(&f.v2_compact)));
+    }
+    if let Some(j) = bf16_join {
+        all.push(("bf16-join", u8::from(j).to_string()));
+    }
+    all
+}
+
 // TODO(proof #1217): every rank agrees on the same complete block partition and meets its own budget before the first open.
 pub(super) fn preflight(
     spec: &NemoChonkSpec,
@@ -493,7 +769,7 @@ pub(super) fn preflight(
 ) -> Result<(Vec<u64>, Result<(), String>), String> {
     let state = spec
         .default_state_opts(run.context, 1)
-        .with_cache_formats(Some(run.kv), None);
+        .with_cache_formats(Some(run.kv), run.index);
     let placement = plan_direct(
         spec,
         SpecPlacementOpts {
@@ -519,10 +795,19 @@ pub(super) fn preflight(
         .collect();
     group::coverage(run.cards, spec.blocks.len(), &ranges)?;
     println!("RAPID\tgroup\t{}\t{}", run.cards, spec.blocks.len());
-    let words: Vec<_> = format_words(formats, spec.vocab_size)
+    let mut words: Vec<_> = format_words(formats, spec.vocab_size)
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
+    if formats.balance != StageBalance::Blocks {
+        words.push(format!("stages={}", group::word(&formats.balance)));
+    }
+    if group::word(&formats.v2_compact) != group::word(&StageFormats::BF16.v2_compact) {
+        words.push(format!("v2-hbm={}", group::word(&formats.v2_compact)));
+    }
+    if let Some(j) = run.bf16_join {
+        words.push(format!("bf16-join={}", u8::from(j)));
+    }
     // The engine by itself gives such a load its wide command area and wider prompt tiles
     // (`direct_owner::nemo_area`: one lane on one card, in the formats and up to the context they
     // were measured with). This runner keeps the common area, so its control is then the program
@@ -537,9 +822,10 @@ pub(super) fn preflight(
             },
         );
     println!(
-        "RAPID\tformats\t{}\tkv={}{}",
+        "RAPID\tformats\t{}\tkv={}\tindex={}{}",
         words.join("\t"),
         run.kv.label(),
+        state.indexer_format.label(),
         if wide { "\tserved=wide-tiles" } else { "" }
     );
     let mut expected = Vec::new();
@@ -646,20 +932,20 @@ fn command(args: &[String]) -> Result<(), String> {
         .and_then(|c| c.parse::<usize>().ok())
         .ok_or("invalid session. Regenerate with tools/rapid plan")?;
     let reports = mode == "check" || g2cf_exec::runtime::dag_report_preflight().is_ok();
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
-        .is_some_and(|v| v == "1");
-    let (formats, settings) = StageFormats::for_layout(
+    let rapid_formats = resolve_rapid_formats(
         &spec,
-        crate::engine::fp8_graph::WeightPrecision::Auto,
-        FormatSettings::from_env(),
+        Path::new(root),
+        kernels,
         cards,
-        1,
         reports,
-        join,
+        mode != "check",
     )?;
+    let (formats, settings) = (rapid_formats.formats, rapid_formats.settings);
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels)?;
     let mut run = Session::read(Path::new(root), Path::new(prompt), model, &spec)?;
+    run.index = rapid_formats.index;
+    run.bf16_join = rapid_formats.bf16_join;
     let admitted =
         |run: &Session, rounds: &[Batch]| (1..).zip(rounds).try_for_each(|(i, b)| run.admits(i, b));
     let rounds: Vec<_> = (1..=run.rounds)
@@ -748,7 +1034,7 @@ fn command(args: &[String]) -> Result<(), String> {
         tap_cfg: None,
         live_tag_prefix: std::env::var("GAUDI_LIVE_TAG").map_err(|_| "no group grant tag")?,
         kv_format: Some(run.kv),
-        indexer_format: None,
+        indexer_format: run.index,
         vision_max_patches: 0,
         settings,
         // Every load of this runner stays in the common command area, on the profile of its job.
@@ -973,5 +1259,215 @@ mod tests {
             finish_card_worker(Err("drain failed".into()), Err("signal restore failed")),
             Err("drain failed (signal restore failed)".into())
         );
+    }
+
+    #[test]
+    fn rapid_formats_file_resolves_bf16_per_part_and_refuses_unsupported() {
+        use super::{
+            chain_room, parse_formats_file, resolve_formats_from, resolved_format_summary,
+            stage_arena, FormatSettings, StageFormats,
+        };
+        use crate::engine::nemochonk::cards::placement::{arena_budget, plan_direct, CardBudget, SpecPlacementOpts};
+        use crate::engine::nemochonk::cards::prefill_cache::TileOptions;
+        use crate::engine::nemochonk::experts::weights::DensePrecision;
+        use crate::engine::nemochonk::spec::{
+            tests::nano_spec_for_tests, IndexerCacheFormat, KvCacheFormat,
+        };
+        let spec = nano_spec_for_tests();
+
+        // Explicit BF16 keeps experts in checkpoint file format (no silent FP8-V2!).
+        let req = parse_formats_file("precision=bf16\nindex=bf16\n").unwrap();
+        let resolved = resolve_formats_from(
+            &spec,
+            Some(req),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!resolved.formats.v2_experts);
+        assert_eq!(resolved.formats.dense, DensePrecision::Bf16);
+        assert_eq!(resolved.formats.recurrent_mixers, DensePrecision::Bf16);
+        assert_eq!(resolved.formats.target_head, DensePrecision::Bf16);
+        assert_eq!(resolved.index, Some(IndexerCacheFormat::Bf16));
+        let summary = resolved_format_summary(
+            &resolved.formats,
+            spec.vocab_size,
+            KvCacheFormat::Bf16,
+            IndexerCacheFormat::Bf16,
+            None,
+        );
+        assert!(summary.iter().any(|(k, v)| *k == "experts" && v == "file"));
+        assert!(summary.iter().any(|(k, v)| *k == "index" && v == "bf16"));
+
+        // Per-part experts=bf16 alias also yields file experts without auto-FP8.
+        let req = parse_formats_file("experts=bf16\ndense=fp8\n").unwrap();
+        let resolved = resolve_formats_from(
+            &spec,
+            Some(req),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(!resolved.formats.v2_experts);
+        assert_eq!(resolved.formats.dense, DensePrecision::Fp8);
+
+        // Explicit FP8 / full-fp8 presets resolve without failing on a nonexistent K=0 draft head.
+        let req = parse_formats_file("precision=fp8\ntarget-head=fp8\n").unwrap();
+        let fp8 = resolve_formats_from(
+            &spec,
+            Some(req),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(fp8.formats.v2_experts);
+        assert_eq!(fp8.formats.dense, DensePrecision::Fp8);
+        assert_eq!(fp8.formats.recurrent_mixers, DensePrecision::Fp8);
+        assert_eq!(fp8.formats.target_head, DensePrecision::Fp8);
+        assert_eq!(fp8.formats.draft_head.resident_fp8_vocab, 0);
+
+        let req = parse_formats_file("full-fp8=1\n").unwrap();
+        let full = resolve_formats_from(
+            &spec,
+            Some(req),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(full.formats.full_fp8 && full.formats.v2_experts);
+        assert_eq!(full.formats.attention_mixers, DensePrecision::Fp8);
+        assert_eq!(full.formats.moe_latent, DensePrecision::Fp8);
+        assert_eq!(full.formats.draft_head.resident_fp8_vocab, 0);
+
+        // Explicit auto opts back into layout automatic V2 experts on 1-card Nano.
+        let req = parse_formats_file("precision=auto\n").unwrap();
+        let auto = resolve_formats_from(
+            &spec,
+            Some(req),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(auto.formats.v2_experts);
+
+        // Contradictions, drafter options, and lbf16-trunk are all refused cleanly.
+        let bad = parse_formats_file("precision=bf16\nexperts=fp8-v2\n").unwrap();
+        assert!(resolve_formats_from(
+            &spec,
+            Some(bad),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            false
+        )
+        .is_err());
+        for bad_line in [
+            "draft-head=full-fp8\n",
+            "drafter-layers=fp8\n",
+            "drafter-experts=fp8-v2\n",
+            "lbf16-drafter=1\n",
+            "lbf16-trunk=1\n",
+            "lbf16-trunk=speed\n",
+            "experts=int4\n",
+            "index=int8\n",
+            "unknown-part=fp8\n",
+            "dense=fp8\ndense=bf16\n",
+        ] {
+            assert!(
+                parse_formats_file(bad_line).is_err(),
+                "expected refusal for {bad_line:?}"
+            );
+        }
+        // bf16-join=1 with fp8-v2 is refused; bf16-join=0 requires matching env on card open.
+        let join_fp8 = parse_formats_file("experts=fp8-v2\nbf16-join=1\n").unwrap();
+        assert!(resolve_formats_from(
+            &spec,
+            Some(join_fp8),
+            1,
+            true,
+            FormatSettings::default(),
+            Some("1"),
+            false
+        )
+        .is_err());
+        let join_bf16 = parse_formats_file("precision=bf16\nbf16-join=0\n").unwrap();
+        assert!(resolve_formats_from(
+            &spec,
+            Some(join_bf16.clone()),
+            1,
+            true,
+            FormatSettings::default(),
+            None,
+            true
+        )
+        .is_err());
+        assert!(resolve_formats_from(
+            &spec,
+            Some(join_bf16),
+            1,
+            true,
+            FormatSettings::default(),
+            Some("0"),
+            true
+        )
+        .is_ok());
+
+        // stage_arena admits BF16 file experts and chain_room refuses chaining without V2 FP8 experts.
+        let state = spec
+            .default_state_opts(8192, 1)
+            .with_cache_formats(Some(KvCacheFormat::Bf16), Some(IndexerCacheFormat::Bf16));
+        let budget = CardBudget::test_hl225(crate::engine::nemochonk::cards::pci::PciAddr {
+            domain: 0,
+            bus: 0,
+            device: 0,
+            function: 0,
+        });
+        let placement = plan_direct(
+            &spec,
+            SpecPlacementOpts {
+                state,
+                max_step_rows: super::plan::STEP_ROWS,
+                tile_rows: super::plan::MAX_ROWS as u32,
+                prefix_slots: 0,
+                include_vision: false,
+                include_mtp: false,
+                kernel_code_bytes_per_card: 16 << 20,
+                border_buffers: 2,
+            },
+            vec![budget],
+            None,
+            0,
+            &StageFormats::BF16,
+            TileOptions::default(),
+        )
+        .unwrap();
+        let (arena, _) = stage_arena(
+            &spec,
+            &placement,
+            &arena_budget(&placement.stages[0], 0).unwrap(),
+            state,
+            None,
+            &StageFormats::BF16,
+        )
+        .unwrap();
+        assert!(!arena.formats.v2_experts);
+        let chain_err = chain_room(&spec, &arena).unwrap_err();
+        assert!(chain_err.contains("V2 FP8 experts"), "{chain_err}");
     }
 }

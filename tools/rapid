@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from rapid_lib import adapter, kernels, live, orders, plans, results, scope
+from rapid_lib import adapter, formats, kernels, live, orders, plans, results, scope
 
 
 def parser():
@@ -98,6 +98,7 @@ Use order, kernel or changes to generate lists for code experiments."""
         a.add_argument("--cards", type=int, choices=range(1,9),
                        help="workers in the same grant and placement, 1..8 (default 1, or 4 with --model flash). The queue may impose a lower limit")
         a.add_argument("--kv", choices=("bf16","fp8"), default="bf16", help="fixed KV format (default bf16)")
+        formats.add_args(a, live=False)
         a.add_argument("--context", type=int, help="context (default 4096 on gemma4, inkling2 and qwen4, otherwise 8192. A replay takes the "
                        "smallest context that holds it, and --replay max the model's rated maximum)")
         a.add_argument("--reserve-mib", default="auto", help="extra HBM scratch. auto reserves up to 128 MiB when it fits, 0 disables")
@@ -172,6 +173,7 @@ Use order, kernel or changes to generate lists for code experiments."""
     ls = lcmds.add_parser("start", help="start a live resident Nano session on a dedicated yielding card")
     ls.add_argument("--model", type=str.lower, choices=("nano",), default="nano")
     ls.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
+    formats.add_args(ls, live=True)
     ls.add_argument("--context", type=int, default=8192)
     ls.add_argument("--reserve-mib", default="auto")
     ls.add_argument("--prompt", choices=("a", "b", "ab", "stream"), default="stream")
@@ -336,6 +338,13 @@ def main():
             plans.bounded("idle", args.idle, 1, 900)
             if args.reserve_mib != "auto":
                 plans.bounded("reserve-mib", int(args.reserve_mib), 0, 16384)
+            args.formats = formats.extract(args, args.model, direct_models=plans.DIRECT, live=True)
+            print(
+                f"{args.model.upper()} live on 1 card, "
+                f"{formats.describe(args.formats, args.kv, args.model, direct_models=plans.DIRECT)}, "
+                f"{args.context} context, idle {args.idle} s.",
+                flush=True,
+            )
             return site(args, "-")
         target = args.target
         is_sock = "/" in target or target.endswith(".sock") or Path(target).is_socket()
@@ -402,6 +411,7 @@ def main():
             setattr(args, key, loaded[key])
         # One control for the whole session, so its rounds compare.
         args.baseline = loaded.get("baseline") or {}
+        args.formats = loaded.get("formats")
         args.resolved = loaded.get("resolved")
         if args.samples is None and args.replay is None:
             args.samples = loaded.get("samples")
@@ -420,6 +430,7 @@ def main():
                         else plans.DIRECT.get(args.model,(8192,))[0])
     if args.cmd != "next":
         args.baseline = plans.baseline_option(args.baseline)
+        args.formats = formats.extract(args, args.model, direct_models=plans.DIRECT, live=False)
     if args.cmd=="run" and args.out and not args.prepare_only:
         raise ValueError("--out is for off-card preparation. Use --prepare-only or remove --out")
     with tempfile.TemporaryDirectory() as tmp:
@@ -428,10 +439,8 @@ def main():
         if args.cmd != "plan":
             (folder.parent / "review.json").write_text(json.dumps(sources))
         reserve = "auto (up to 128 MiB, or what chaining needs where the engine does not plan for it)" if args.reserve_mib == "auto" else f"{args.reserve_mib} MiB"
-        # The single-card runners load BF16 weights. On NemoChonk the engine resolves the weight formats for the load.
-        weights = ("BF16 weights, " if args.model in plans.DIRECT
-                   else "weight formats as the engine resolves them (run --prepare-only prints them), ")
-        print(f"{args.model.upper()} on {args.cards} card(s), {weights}{args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
+        desc = formats.describe(getattr(args, "formats", None), args.kv, args.model, direct_models=plans.DIRECT)
+        print(f"{args.model.upper()} on {args.cards} card(s), {desc}, {args.context} context, extra HBM per card {reserve}.", flush=True)
         if args.model == "qwen4":
             print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
         limits, told = {}, False

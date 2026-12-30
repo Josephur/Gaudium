@@ -173,6 +173,7 @@ struct LiveState {
     ledger: PathBuf,
     model_dir: PathBuf,
     vocab_size: u64,
+    formats: Vec<(&'static str, String)>,
 }
 
 impl LiveState {
@@ -239,6 +240,15 @@ impl LiveState {
                 JsonValue::Int(self.budget.host_bytes as i64),
             ),
             ("context".into(), JsonValue::Int(s.context as i64)),
+            (
+                "formats".into(),
+                JsonValue::Object(
+                    self.formats
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), JsonValue::Str(v.clone())))
+                        .collect(),
+                ),
+            ),
             ("settings".into(), JsonValue::Str(s.settings.clone())),
         ];
         if let Some(w) = &self.workload {
@@ -743,6 +753,20 @@ fn handle_workload(
         Err(e) => return Ok((refused_json("workload", "workload", "refused", &e, st.budget.code_slots_left), false)),
     };
     let control = Trial::parse(&line)?;
+    if control.chain {
+        if let Err(e) = &s.chain {
+            return Ok((
+                refused_json(
+                    "workload",
+                    "workload",
+                    "refused",
+                    &format!("cannot chain experts on this load: {e}"),
+                    st.budget.code_slots_left,
+                ),
+                false,
+            ));
+        }
+    }
     let prompt_label = if let Some(path_str) = prompt_path {
         let p = Path::new(&path_str);
         let tok = crate::tokenizer::Tokenizer::from_model_dir(&st.model_dir)
@@ -980,6 +1004,19 @@ fn handle_try(
             return Ok((reply, false));
         }
     };
+    if parsed.trial.chain {
+        if let Err(e) = &s.chain {
+            let reply = refused_json(
+                "try",
+                &parsed.id,
+                "refused",
+                &format!("cannot chain experts on this load: {e}"),
+                st.budget.code_slots_left,
+            );
+            st.append_ledger(&reply);
+            return Ok((reply, false));
+        }
+    }
     let req_path = s.root.join("live-try.req");
     let pin = write_atomic(&req_path, &parsed.staging_body)?;
     let prep_replies = b.send(&format!("live_prepare {} {pin}", req_path.display()))?;
@@ -1210,20 +1247,20 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let (model_path, kernels_path) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model_path).map_err(|e| e.to_string())?;
     let reports = g2cf_exec::runtime::dag_report_preflight().is_ok();
-    let join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV)
-        .is_some_and(|v| v == "1");
-    let (formats, settings) = StageFormats::for_layout(
+    let rapid_formats = resolve_rapid_formats(
         &spec,
-        crate::engine::fp8_graph::WeightPrecision::Auto,
-        FormatSettings::from_env(),
-        1,
+        Path::new(root),
+        kernels_path,
         1,
         reports,
-        join,
+        true,
     )?;
+    let (formats, settings) = (rapid_formats.formats, rapid_formats.settings);
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels_path)?;
     let mut s = Session::read(Path::new(root), Path::new(prompt), model_path, &spec)?;
+    s.index = rapid_formats.index;
+    s.bf16_join = rapid_formats.bf16_join;
     if s.rounds != 0 || s.cards != 1 {
         return Err("live mode requires rounds=0 and cards=1 in session file".into());
     }
@@ -1266,7 +1303,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         tap_cfg: None,
         live_tag_prefix: std::env::var("GAUDI_LIVE_TAG").map_err(|_| "no group grant tag")?,
         kv_format: Some(s.kv),
-        indexer_format: None,
+        indexer_format: s.index,
         vision_max_patches: 0,
         settings,
         wide_profile: None,
@@ -1307,6 +1344,15 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                 ledger: PathBuf::from(ledger),
                 model_dir: model_path.to_path_buf(),
                 vocab_size: spec.vocab_size as u64,
+                formats: resolved_format_summary(
+                    &formats,
+                    spec.vocab_size,
+                    s.kv,
+                    spec.default_state_opts(s.context, 1)
+                        .with_cache_formats(Some(s.kv), s.index)
+                        .indexer_format,
+                    s.bf16_join,
+                ),
             };
             b.barrier("wait")?;
             let ready = st.status_json(&s, "ready");

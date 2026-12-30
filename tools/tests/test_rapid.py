@@ -19,7 +19,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, live, orders, placement, plans, results, scope
+from rapid_lib import adapter, captures, formats, live, orders, placement, plans, results, scope
 
 
 def run(*args, success=True):
@@ -1676,6 +1676,82 @@ sys.stdin.readline()
         self.assertIn("`winner`", final)
         self.assertIn("**Total tries:** 4 (exact=1, duplicates=0, wrong=0, refused=3)", final)
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
+
+    def test_per_part_format_options_and_bf16_live_defaults(self):
+        import argparse
+        # Live sessions default to explicit BF16 (experts=file, zero silent FP8-V2, #1379).
+        p = argparse.ArgumentParser()
+        formats.add_args(p, live=True)
+        ns = p.parse_args([])
+        spec = formats.extract(ns, "nano", direct_models=plans.DIRECT, live=True)
+        self.assertEqual(spec, {"precision": "bf16"})
+        self.assertEqual(formats.render(spec), "precision=bf16\n")
+        self.assertFalse(formats.allows_chain(spec))
+
+        # Per-part overrides work cleanly without silent auto-FP8.
+        ns = p.parse_args(["--experts", "bf16", "--dense", "fp8", "--index", "bf16", "--bf16-join", "0"])
+        spec = formats.extract(ns, "nano", direct_models=plans.DIRECT, live=True)
+        self.assertEqual(spec, {"bf16-join": "0", "dense": "fp8", "experts": "file", "index": "bf16"})
+        self.assertFalse(formats.allows_chain(spec))
+
+        ns = p.parse_args(["--experts", "fp8-v2", "--target-head", "fp8", "--index", "fp8"])
+        spec = formats.extract(ns, "nano", direct_models=plans.DIRECT, live=True)
+        self.assertEqual(spec, {"experts": "fp8-v2", "index": "fp8", "target-head": "fp8"})
+        self.assertTrue(formats.allows_chain(spec))
+
+        ns = p.parse_args(["--full-fp8", "--mixers-bf16", "0, 1, 2"])
+        spec = formats.extract(ns, "nano", direct_models=plans.DIRECT, live=True)
+        self.assertEqual(spec, {"full-fp8": "1", "mixers-bf16": "0,1,2"})
+        self.assertTrue(formats.allows_chain(spec))
+
+        ns = p.parse_args(["--precision", "auto"])
+        spec = formats.extract(ns, "nano", direct_models=plans.DIRECT, live=True)
+        self.assertEqual(spec, {"precision": "auto"})
+        self.assertTrue(formats.allows_chain(spec))
+
+        # Contradictions, drafter flags, lbf16-trunk, and non-NemoChonk FP8 flags are refused off card.
+        for bad_args, model in [
+            (["--precision", "bf16", "--experts", "fp8-v2"], "nano"),
+            (["--precision", "hybrid-moe-fp8", "--dense", "fp8"], "nano"),
+            (["--precision", "fp8", "--experts", "file"], "nano"),
+            (["--precision", "lbf16"], "nano"),
+            (["--lbf16-trunk", "1"], "nano"),
+            (["--lbf16-trunk", "speed"], "nano"),
+            (["--draft-head", "full-fp8"], "nano"),
+            (["--drafter-layers", "fp8"], "nano"),
+            (["--drafter-experts", "fp8-v2"], "nano"),
+            (["--lbf16-drafter", "1"], "nano"),
+            (["--experts", "fp8-v2", "--bf16-join", "1"], "nano"),
+            (["--lbf16-head", "1", "--dense", "fp8"], "nano"),
+            (["--mixers-bf16", "0,1"], "nano"),
+            (["--v2-hbm", "compact", "--experts", "file"], "nano"),
+            (["--v2-hbm", "compact", "--stages", "decode"], "nano"),
+            (["--precision", "fp8"], "gemma4"),
+            (["--experts", "fp8-v2"], "gemma4"),
+            (["--index", "bf16"], "qwen3"),
+        ]:
+            with self.assertRaises(ValueError, msg=f"expected refusal for {model} {bad_args}"):
+                formats.extract(p.parse_args(bad_args), model, direct_models=plans.DIRECT, live=False)
+
+        # Batch `plan` writes pinned bundle/formats when specified and suppresses chain candidates on BF16.
+        out_bf16 = self.temp / "plan-bf16"
+        stdout = run("plan", "prefill", "--model", "nano", "--precision", "bf16", "--index", "bf16", "--count", "4", "--out", out_bf16)
+        self.assertIn("precision=bf16", stdout)
+        self.assertIn("index=bf16", stdout)
+        self.assertEqual((out_bf16 / "formats").read_text(), "index=bf16\nprecision=bf16\n")
+        plan_lines = (out_bf16 / "round-001/plan").read_text().splitlines()
+        self.assertFalse(any(line.startswith("chain\t") for line in plan_lines))
+
+        # Batch `plan` without format flags writes no bundle/formats (engine default compatibility).
+        out_default = self.temp / "plan-default"
+        run("plan", "prefill", "--model", "nano", "--count", "4", "--out", out_default)
+        self.assertFalse((out_default / "formats").exists())
+
+        # CLI refuses drafter flags and single-card FP8 flags cleanly.
+        err = run("plan", "prefill", "--model", "nano", "--draft-head", "full-fp8", success=False)
+        self.assertIn("without a drafter", err)
+        err = run("plan", "prefill", "--model", "gemma4", "--experts", "fp8-v2", success=False)
+        self.assertIn("BF16 weights", err)
 
 
 if __name__ == "__main__":

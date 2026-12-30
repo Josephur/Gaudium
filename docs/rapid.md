@@ -179,7 +179,7 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 | `live` | Open-ended real-time Nano session: `start`, `workload`, `try`, `control`, `status`, `stop` (1 JSON line in/out). |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
-**Key options:** `--kv bf16|fp8` (NemoChonk), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
+**Key options:** `--kv bf16|fp8` (NemoChonk), `--precision auto|bf16|hybrid-moe-fp8|fp8|fp8-all`, `--experts file|bf16|fp8-v2`, `--dense bf16|fp8`, `--mixers bf16|fp8`, `--mixers-bf16 CSV`, `--full-fp8`/`--no-full-fp8`, `--target-head bf16|fp8`, `--index bf16|fp8`, `--lbf16-head 0|1`, `--bf16-join auto|0|1`, `--v2-hbm off|compact|speed|decode-speed`, `--stages blocks|reads|decode|decode-k0|fullfp8` (NemoChonk per-part formats; drafter flags and `--lbf16-trunk` are refused off card), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
 
 **Native OpenRattle builds:** When `RATTLE_HOME` and `--sdk` (or `GAUDIUM_RAPID_SDK`) point to the pinned OpenRattle checkout and prebuilt G2CFirm SDK, `build` and `kernels` compile natively with `tools/rattle/native` (`--build auto`, default); otherwise they fall back to Cargo (`--build native` forbids fallback; `--build cargo` forces Cargo). `GAUDIUM_RAPID_NATIVE_CACHE` shares the OpenRattle crate cache across checkouts.
 
@@ -189,10 +189,13 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 
 For interactive or adaptive search without a 20-candidate batch cap, keep Nano loaded on one yielding card and send one candidate at a time (one command in, one compact JSON line out).
 
-**1. Start a session** (use `--prepare-only` first to verify off card; add `--reload` to reload automatically after clean queue yields when health passes):
+**1. Start a session** (defaults to pure BF16 / `experts=file` with zero silent FP8; pass `--experts fp8-v2` or `--precision hybrid-moe-fp8|fp8|auto` for FP8 experts; use `--prepare-only` first to verify resolved formats and HBM off card; add `--reload` to reload automatically after clean queue yields when health passes):
 ```bash
-tools/rapid live start --model nano --context 262144 --prompt stream --reload
-# Prints: Session ID <SID>  followed by a ready JSON line.
+# Pure BF16 (experts loaded in checkpoint file format):
+tools/rapid live start --model nano --kv bf16 --context 262144 --prompt stream --reload
+# Explicit V2 FP8 experts:
+tools/rapid live start --model nano --experts fp8-v2 --kv bf16 --context 262144 --prompt stream --reload
+# Prints: resolved formats off card, Session ID <SID>, then a ready JSON line with `"formats": {...}`.
 ```
 
 **2. Set the active workload** (`decode`, 8K `prefill`, or deep `prefill` up to loaded `--context`):
@@ -242,7 +245,7 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 - **Quick mode** (models nano, flash, qwen3, qwen3.6, qwen3.8, qwen4). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
 - **Gemma 4, Inkling 2, Muse, Qwen3, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
 - **NemoChonk wide command area (#745).** Rapid runs every NemoChonk load in the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles by default; the preflight and report print in capitals when the control is not the served program. Four-card Flash and contexts above 262,144 are not affected.
-- **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers; 1-card Nano and 4-card Flash card-qualified). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken (Qwen4 at 1,048,576 is refused by the engine, #748).
+- **Formats, command memory, multi-card, and time.** NemoChonk accepts explicit per-part weight and cache format flags (`--precision`, `--experts file|bf16|fp8-v2`, `--dense`, `--mixers`, `--mixers-bf16`, `--full-fp8`, `--target-head`, `--index`, `--lbf16-head`, `--bf16-join`, `--v2-hbm`, `--stages`); live sessions default to pure BF16 (`experts=file`) with no silent FP8 upgrade, while batch mode resolves engine defaults unless flags are given. Every resolved part format is printed in preflight and every report (name them with every number); unsupported combinations (`--lbf16-trunk`, drafter flags on K=0, or FP8 flags on single-card families) are refused before opening a card. Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers; 1-card Nano and 4-card Flash card-qualified). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken (Qwen4 at 1,048,576 is refused by the engine, #748).
 
 **Not good at. It runs, but the answer is weak. Use the named tool.**
 
