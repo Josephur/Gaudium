@@ -170,6 +170,10 @@ jobs:
       - name: Install numpy for the tool tests
         run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends python3-numpy
 
+      - name: Crates for the tool tests, which ask cargo about them without a network
+        working-directory: gaudium
+        run: cargo fetch --locked
+
       - name: Rapid client and workflow tests (no card)
         run: python3 -B -m unittest discover -s tools/tests -p 'test_*.py' -v
 
