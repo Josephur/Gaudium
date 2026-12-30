@@ -122,10 +122,23 @@ pub fn checked_packed_rows(
     border_rows: u64,
     check_border: bool,
 ) -> bool
-    ensures {
+    ensures sound {
         result ≡ true → (0 < total_rows) × (total_rows ≤ max_step_rows) ×
         (check_border ≡ true →
             (border_offset + total_rows ≤ border_rows) × (border_offset + total_rows < 2 ^ 64))
+    }
+    ensures complete_no_border {
+        check_border ≡ false →
+        (0 < total_rows) →
+        (total_rows ≤ max_step_rows) →
+        result ≡ true
+    }
+    ensures complete_with_border {
+        check_border ≡ true →
+        (0 < total_rows) →
+        (total_rows ≤ max_step_rows) →
+        (border_offset + total_rows ≤ border_rows) →
+        result ≡ true
     }
 {
     if total_rows == 0 || total_rows > max_step_rows {
@@ -139,14 +152,21 @@ pub fn checked_packed_rows(
     true
 }
 
-/// Computes the balanced wave count for `live` active lanes on a `stages`-stage pipeline where
-/// each wave packs at most `max_width` lanes: returns `Some(waves)` with `0 < waves <= live`,
-/// `waves >= min(live, stages)`, and `live <= waves * max_width`.
+/// Computes the unique balanced wave count for `live` active lanes on a `stages`-stage pipeline
+/// where each wave packs at most `max_width` lanes: returns `None` iff any input is zero, else
+/// `Some(max(ceil(live / max_width), min(live, stages)))`.
 pub fn checked_wave_partition(live: u64, max_width: u64, stages: u64) -> Option<u64>
-    ensures {
+    ensures sound {
         (w : ℕ) → result ≡ Some w → (0 < live) × (0 < max_width) × (0 < stages) ×
         (0 < w) × (w ≤ live) × (stages ≤ live → stages ≤ w) × (live < stages → w ≡ live) ×
         (live ≤ w * max_width)
+    }
+    ensures exact_min {
+        (w : ℕ) → result ≡ Some w →
+        ((w - 1) * max_width < live) ⊎ (w ≤ stages)
+    }
+    ensures none_only_zero {
+        result ≡ None → (live ≡ 0) ⊎ (max_width ≡ 0) ⊎ (stages ≡ 0)
     }
 {
     if live == 0 || max_width == 0 || stages == 0 {

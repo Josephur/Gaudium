@@ -1657,18 +1657,14 @@ impl DirectStageBackend {
         }
     }
 
-    /// Ensures a batched `M ∈ 2..=4` `DraftChain(depth)` program is compiled and resident in
-    /// `self.mtp_cache` on rank `N - 1`.
+    /// Ensures a batched `M >= 2` `DraftChain(depth)` program is compiled and resident in
+    /// `self.mtp_cache` on rank `N - 1`. Performs zero lane binding or session locking on a hit.
     fn ensure_mtp_batch_program(
         &mut self,
         batch_key: MtpBatchKey,
         beside: &[MtpProgramKey],
         demand: bool,
     ) -> Result<MtpProgramKey, String> {
-        let mut bound_lanes = Vec::with_capacity(batch_key.count());
-        for lane_key in batch_key.active() {
-            bound_lanes.push(self.bound_lane(lane_key.lane as usize)?);
-        }
         let key = MtpProgramKey {
             lane: 0,
             ctx_bucket: 0,
@@ -1677,14 +1673,18 @@ impl DirectStageBackend {
         if self.mtp_cache.keep(&key) {
             return Ok(key);
         }
+        let MtpProgramKind::BatchDraftChain(ref batch_ref) = key.kind else {
+            unreachable!()
+        };
+        let mut bound_lanes = Vec::with_capacity(batch_ref.count());
+        for lane_key in batch_ref.active() {
+            bound_lanes.push(self.bound_lane(lane_key.lane as usize)?);
+        }
         let mtp_geom = self
             .mtp_dsa_geom
             .ok_or("ensure_mtp_batch_program missing mtp_dsa_geom")?;
         let base = self.arena_base()?;
         let t0 = Instant::now();
-        let MtpProgramKind::BatchDraftChain(ref batch_ref) = key.kind else {
-            unreachable!()
-        };
         let compiled = {
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
             let live = guard
@@ -1730,10 +1730,10 @@ impl DirectStageBackend {
     }
 
     /// Runs Stage-3 built-in MTP drafting for `slices.len()` concurrent lanes, packing every
-    /// compatible group of `M ∈ 2..=4` lanes (splitting larger batches like `B=5..8` via
-    /// [`batch_chunk_sizes`] without singleton tails) into ONE cached `BatchDraftChain` DAG so
-    /// shared weights (`output.weight` / `w_fp8`, `mtp.linear`, attention projections, and dense
-    /// MTP MoE weights) are read once per depth instead of `M` times.
+    /// compatible group of `M >= 2` lanes (up to `min(border_rows, MTP_BATCH_MAX_ROWS)`, splitting
+    /// wider batches via [`batch_chunk_sizes`] without singleton tails) into ONE cached
+    /// `BatchDraftChain` DAG so shared weights (`output.weight` / `w_fp8`, `mtp.linear`, attention
+    /// projections, and dense MTP MoE weights) are read once per depth instead of `M` times.
     ///
     /// Preserves 100% per-lane isolation and bit-exact greedy + coupled Gumbel-max equivalence
     /// with single-lane [`Self::draft_with_mtp`].
