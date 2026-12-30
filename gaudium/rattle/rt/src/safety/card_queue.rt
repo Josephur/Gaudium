@@ -231,6 +231,24 @@ pub(crate) fn idle_releases(state: u8, f: Facts, l: Limits) -> bool
     ensures those_that_wait_come_first {
         result ≡ true → 0 < f.queued → (0 < f.waiters) × (0 < l.max_wait_s) × (l.max_wait_s ≤ f.waited_s)
     }
+    ensures due {
+        result ≡ true → f.park ≡ false →
+        ((0 < f.waiters) ×
+            ((l.yield_s ≤ f.idle_s) ⊎ ((0 < l.fair_s) × (l.fair_s ≤ f.waited_s) × (l.pause_s ≤ f.idle_s)) ⊎
+             ((0 < l.max_wait_s) × (l.max_wait_s ≤ f.waited_s)))) ⊎
+        ((0 < l.release_s) × (l.release_s ≤ f.idle_s))
+    }
+    ensures a_park_is_kept { state ≡ 3 → f.active ≡ 0 → f.queued ≡ 0 → f.park ≡ true → result ≡ true }
+    ensures a_waiter_gets_it {
+        state ≡ 3 → f.active ≡ 0 → f.queued ≡ 0 → f.hold ≡ false → 0 < f.waiters → l.yield_s ≤ f.idle_s → result ≡ true
+    }
+    ensures a_waiter_gets_it_after_the_pause {
+        state ≡ 3 → f.active ≡ 0 → f.queued ≡ 0 → f.hold ≡ false → 0 < f.waiters → 0 < l.fair_s → l.fair_s ≤ f.waited_s →
+        l.pause_s ≤ f.idle_s → result ≡ true
+    }
+    ensures an_idle_card_goes_back {
+        state ≡ 3 → f.active ≡ 0 → f.queued ≡ 0 → f.hold ≡ false → 0 < l.release_s → l.release_s ≤ f.idle_s → result ≡ true
+    }
     ensures nobody_waits_for_ever {
         state ≡ 3 → f.hold ≡ false → 0 < f.waiters → 0 < l.max_wait_s → l.max_wait_s ≤ f.waited_s → f.active ≡ 0 →
         result ≡ true
