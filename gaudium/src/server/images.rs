@@ -209,7 +209,7 @@ impl Service {
                 .find(|(id, _)| id == &entry.id)
                 .map(|(_, o)| o.clone())
                 .unwrap_or_default();
-            // TODO(rusty-bends-overhaul): an image alias cannot silently discard a decoder or multi-card setting.
+            // TODO(proof #1217): an image alias cannot silently discard a decoder or multi-card setting.
             if opts.direct_family.is_some()
                 || opts.cards.is_some()
                 || opts.nemochonk_transport.is_some()
@@ -309,7 +309,7 @@ impl Service {
         self.slot.json()
     }
 
-    // TODO(rusty-bends-overhaul): finish and join the sole opener before allowing another alias to open.
+    // TODO(proof #1217): finish and join the sole opener before allowing another alias to open.
     fn drain(&self, worker: &mut Option<Worker>) -> Result<bool, String> {
         if let Some(w) = worker.take() {
             self.loaded.lock().unwrap().take();

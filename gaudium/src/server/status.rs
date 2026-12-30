@@ -67,7 +67,7 @@ impl AppState {
 
     /// An interactive request waits for its turn. A batch's own request, waiting for its turn
     /// on the runner's behalf, is not one: counted, it would stop the very job it belongs to.
-    // TODO(rusty-bends-overhaul): interactive_waiting iff the slot's waiting requests outnumber
+    // TODO(proof #1217): interactive_waiting iff the slot's waiting requests outnumber
     // the batch requests among them; a batch request never preempts its own job.
     pub(super) fn interactive_waiting(&self) -> bool {
         let s = self.slot.lock().unwrap();
@@ -77,7 +77,7 @@ impl AppState {
     /// A batch request for `model` (`None`: the resident one) may start now: its model is
     /// resident and ready, nothing else runs or waits, and the idle rules keep the card. One for a
     /// model the server does not serve starts at once and ends with the handler's refusal.
-    // TODO(rusty-bends-overhaul): a batch request starts only on a resident, idle, unparked engine,
+    // TODO(proof #1217): a batch request starts only on a resident, idle, unparked engine,
     // or for a model whose requests the handler ends without the card.
     pub(super) fn batch_may_run(&self, model: Option<&str>) -> bool {
         let idx = match model.filter(|m| !m.is_empty()) {
@@ -264,7 +264,7 @@ impl AppState {
                     .iter()
                     .find(|(id, _)| *id == m.id)
                     .and_then(|(_, o)| o.moe_form)
-                    .unwrap_or(crate::verified::IkMoeForm::IkMoeAuto),
+                    .unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto),
             ),
             moe_slots: Default::default(),
             kv_dtype: kv_asked.unwrap_or(kv_default),
@@ -686,7 +686,7 @@ impl AppState {
             if let Some(nc) = m.spec.nemochonk.as_deref() {
                 let dense = if facts.fp8_weights { "fp8" } else { "bf16" };
                 let idx_keys = match facts.indexer_kv_dtype {
-                    Some(d) => if crate::verified::kv_is_fp8(d) { "fp8" } else { "bf16" },
+                    Some(d) => if crate::decisions::kv_is_fp8(d) { "fp8" } else { "bf16" },
                     None => if nc.dsa.fp8_indexer { "fp8" } else { "bf16" },
                 };
                 let experts = if facts.fp8_moe_experts { "fp8" } else { "mxfp4" };

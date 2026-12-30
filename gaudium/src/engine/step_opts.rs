@@ -117,7 +117,7 @@ pub struct StepOpts {
     /// Experiment: where the lookup rows start when the gated walk cut its chain: after the
     /// drafts it kept (`LookCut`) or at the verified token (`LookRoot`). `None` / `LookTail` =
     /// only after a whole block.
-    pub draft_lookup_branch: Option<crate::verified::LookupMode>,
+    pub draft_lookup_branch: Option<crate::decisions::LookupMode>,
     /// Tokens a match needs before lookup rows replace the drafts of a cut chain (default 4).
     pub draft_lookup_branch_min: Option<u64>,
     /// Most lookup rows laid out at a cut chain (0 / `None` = as many as the step has rows).
@@ -223,7 +223,7 @@ impl StepOpts {
                 self.draft_lookup_branch_low = Some(within(num()?, 1, 16)?)
             }
             "--draft-lookup-branch" => {
-                use crate::verified::LookupMode;
+                use crate::decisions::LookupMode;
                 self.draft_lookup_branch = Some(match v {
                     "off" => LookupMode::LookTail,
                     "cut" => LookupMode::LookCut,
@@ -279,7 +279,7 @@ impl StepOpts {
         let max = crate::engine::qwen3::spec::SPEC_MAX_ROWS;
         let rows = self
             .draft_lookup
-            .filter(|&r| single && crate::verified::ds_step_rows_fit(widest.saturating_add(1), r, max))
+            .filter(|&r| single && crate::decisions::ds_step_rows_fit(widest.saturating_add(1), r, max))
             .unwrap_or(0);
         if let Some(asked) = self.draft_lookup.filter(|&r| single && r > 0 && rows == 0) {
             eprintln!(
@@ -308,7 +308,7 @@ impl StepOpts {
     /// Lists every SynapseAI-only drafter steering or decode-step flag set in `self` (excluding
     /// defaults and explicit `--draft-lookup 0` opt-out). Destructures `Self` exhaustively so any
     /// new `StepOpts` field must be classified for Direct.
-    // TODO(rusty-bends-overhaul): every non-default StepOpts field is either honoured by the
+    // TODO(proof #1217): every non-default StepOpts field is either honoured by the
     // selected Direct engine (and forwarded to any worker) or reported here for upfront refusal.
     pub(crate) fn direct_unsupported_flags(&self) -> Vec<&'static str> {
         let Self {
@@ -563,7 +563,7 @@ mod tests {
         let mut all = StepOpts::default();
         o.apply_draft_options(&mut all, true, true);
         assert_eq!(all.draft_gate, Some(0.05));
-        assert_eq!(all.draft_lookup_branch, Some(crate::verified::LookupMode::LookRoot));
+        assert_eq!(all.draft_lookup_branch, Some(crate::decisions::LookupMode::LookRoot));
         assert_eq!((all.draft_full_rows, all.draft_share_scratch), (Some(22), Some(true)));
         // an attention-only model: the lookup rows without the gate and what needs it
         let mut plain = StepOpts::default();
@@ -591,7 +591,7 @@ mod tests {
 
     #[test]
     fn direct_step_flags_accept_defaults_and_reject_every_synapse_only_option() {
-        use crate::verified::LookupMode;
+        use crate::decisions::LookupMode;
         assert!(StepOpts::default().check_direct_step_flags("Direct Qwen3").is_ok());
 
         // Explicit `--draft-lookup 0` opt-out stays accepted.
