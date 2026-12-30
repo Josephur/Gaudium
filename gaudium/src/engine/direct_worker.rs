@@ -137,7 +137,6 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // Merges of the two tiles' queues scored with dispatch barriers (default on; 0 keeps the plain merge).
         "GAUDIUM_DIRECT_PAIR512_SCORE",
         // FP8 attention values and probabilities of Muse Glimmer's FP8 loads (default on; 0 keeps BF16).
-        "GAUDIUM_DIRECT_FP8_VALUES",
         // Sync counters read after each program: only the signaled ones, all eight every N (default 64; 0 = all).
         "GAUDIUM_DIRECT_SOB_AUDIT",
         // Drafter contexts of prompt tiles whose ring rows the prompt overwrites are skipped (default on; 0 runs all).

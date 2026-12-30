@@ -669,10 +669,10 @@ pub(crate) enum Drafter {
 }
 
 impl Drafter {
-    /// `asked`: the explicit choice (`--draft-fp8`); the target's format without one.
-    // TODO(rusty-bends-overhaul): an explicit choice is never replaced by the target's format.
-    pub(crate) fn resolve(present: bool, target_fp8: bool, asked: Option<bool>) -> Self {
-        match (present, asked.unwrap_or(target_fp8)) {
+    /// `fp8`: `--draft-fp8 1` names it. Without a name the drafter runs BF16, beside every format of the target.
+    // TODO(rusty-bends-overhaul): no format of the target decides the drafter's.
+    pub(crate) const fn resolve(present: bool, fp8: bool) -> Self {
+        match (present, fp8) {
             (false, _) => Self::Absent,
             (true, false) => Self::Bf16,
             (true, true) => Self::Fp8,
@@ -854,12 +854,10 @@ pub(crate) struct Formats {
 impl Formats {
     pub(crate) const BF16: Self = Self { weights: WeightMode::Bf16, values8: false };
 
-    /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`). Without it FP8 weights
-    /// go with FP8 values (GAUDIUM_DIRECT_FP8_VALUES=0 opts out), and BF16 or LBF16 weights keep BF16 ones.
-    // TODO(rusty-bends-overhaul): the values asked for win over the environment; FP8 ones need FP8 weights.
+    /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`); BF16 ones without a name.
+    // TODO(rusty-bends-overhaul): FP8 values are never in a load that did not name them.
     pub(super) fn resolve(weights: WeightMode, asked: Option<bool>) -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::of_words(weights, asked, || crate::engine::direct_pages::grid::opt_out(&ON, "GAUDIUM_DIRECT_FP8_VALUES"))
+        Self { weights, values8: asked == Some(true) }
     }
 
     /// The formats of the load that `spec` describes ([`super::descriptor`]).
@@ -871,10 +869,6 @@ impl Formats {
             _ => WeightMode::Bf16,
         };
         Self { weights, values8: crate::engine::fp8_values(spec) }
-    }
-
-    fn of_words(weights: WeightMode, asked: Option<bool>, unasked: impl FnOnce() -> bool) -> Self {
-        Self { weights, values8: weights.is_fp8() && asked.unwrap_or_else(unasked) }
     }
 
     pub(crate) fn fp8(self) -> bool {
@@ -940,7 +934,7 @@ impl ModelLayout {
     #[cfg(test)]
     pub(super) fn required_hbm_bytes_mode(draft: bool, fp8: bool) -> u64 {
         let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
-        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), mode, None, MAX_CTX)
+        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8), mode, None, MAX_CTX)
     }
 
     /// What a drafted step writes for its [`ROWS`] rows, a span each: the target's buffers and the
@@ -1044,7 +1038,7 @@ impl ModelLayout {
         retain: Option<Retain>,
     ) -> Result<Self> {
         let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
-        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8, None), mode, retain, MAX_CTX)
+        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8), mode, retain, MAX_CTX)
     }
 
     /// `formats`: with FP8 weights the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
@@ -1802,15 +1796,14 @@ mod tests {
         assert!(!l.draft.present && l.draft_bytes == 0);
     }
 
+    /// The values are in FP8 when they were named, and in no other case: the weights imply nothing.
     #[test]
-    fn the_values_asked_for_win_over_the_environment() {
-        for on in [false, true] {
-            let of = |fp8, asked| Formats::of_words(fp8, asked, || on).values8;
-            assert_eq!([None, Some(false), Some(true)].map(|asked| of(WeightMode::Fp8, asked)), [on, false, true]);
-            for weights in [WeightMode::Bf16, WeightMode::Lbf16] {
-                assert_eq!([None, Some(false), Some(true)].map(|asked| of(weights, asked)), [false; 3]);
-            }
+    fn the_values_are_fp8_only_when_named() {
+        for weights in [WeightMode::Bf16, WeightMode::Fp8, WeightMode::Lbf16] {
+            let of = |asked| Formats::resolve(weights, asked).values8;
+            assert_eq!([None, Some(false)].map(of), [false; 2], "{weights:?}");
         }
+        assert!(Formats::resolve(WeightMode::Fp8, Some(true)).values8);
     }
 
     #[test]

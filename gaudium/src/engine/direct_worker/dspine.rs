@@ -251,9 +251,9 @@ impl Client {
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)?;
-        // TODO(rusty-bends-overhaul): the worker loads a DFlash2 drafter in the format the parent planned.
+        // TODO(rusty-bends-overhaul): the worker loads a drafter in the format the parent planned.
         w.tag(matches!(self.source, Source::Block { method: "dflash2", .. }) as u8)?;
-        w.tag(matches!(self.source, Source::Block { method: "dflash2", fp8: true }) as u8)?;
+        w.tag(matches!(self.source, Source::Block { fp8: true, .. }) as u8)?;
         w.path(cfg.step.draft_fp8_act.as_deref().unwrap_or(Path::new("")))?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
@@ -348,14 +348,13 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
     let (seed, dflash2, draft_fp8) = (w.flag()?, w.flag()?, w.flag()?);
-    if draft_fp8 && !dflash2 {
-        return Err(bad("a drafter format without its drafter"));
-    }
-    // (a DSpine drafter's follows its files, which the worker reads as the parent did)
-    cfg.step.draft_fp8 = dflash2.then_some(draft_fp8);
     let draft_act = w.recv_path()?;
     // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
     let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
+    if draft_fp8 && (plain || seed) {
+        return Err(bad("a drafter format without its drafter"));
+    }
+    cfg.step.draft_fp8 = (!plain && !seed).then_some(draft_fp8);
     if !draft_act.as_os_str().is_empty() && (plain || seed || dflash2) {
         return Err(bad("a drafter FP8 table without a DSpine drafter"));
     }
@@ -1945,6 +1944,10 @@ mod tests {
         );
         assert_eq!(spec.draft_k, [15, 7]);
         assert_eq!(dspine.spec_info().unwrap().method, "dspine");
+        for fp8 in [false, true] {
+            dspine.source = Source::Block { method: "dspine", fp8 };
+            assert_eq!(round(&dspine).unwrap().step.draft_fp8, Some(fp8));
+        }
         assert!(dspine.spec_info().unwrap().drafter_matrix.is_some());
         // A DFlash2 drafter keeps its kind, its path and its one width.
         let mut dflash2 = seed_client();

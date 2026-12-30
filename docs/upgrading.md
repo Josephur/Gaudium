@@ -66,6 +66,25 @@ has one model or several.
 | `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
 | a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8`, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 
+### Name every number format
+
+No part of a load follows another part, the number of slots, the cards or the free memory any more. The weights
+have the format the checkpoint is stored in, everything else is BF16, and `--precision`, `--kv-cache` and
+`--draft-fp8` change exactly the part they name. A combination that cannot run is refused at the start.
+
+These starts had more in FP8 than their options said. Add the option to keep what they ran:
+
+| A start of | ran unasked | Now BF16, or refused. To keep it, add |
+|---|---|---|
+| Muse Glimmer, Qwen3-8B, Qwen3.8-27B with `--precision fp8` or an FP8 checkpoint | BF16 keys and FP8 values | `--kv-cache bf16-fp8` |
+| Muse Glimmer in FP8 with a DFlash2 drafter | the drafter in FP8 | `--draft-fp8 1` |
+| Qwen3-8B or Qwen3.8-27B in FP8 with a DSpine drafter | the drafter in FP8 (Qwen3-8B: with its table of scales) | `--draft-fp8 1`. Qwen3.8-27B in FP8 is refused without it. |
+| Gemma 4 with `--fp8-act` alone | FP8 weights | `--precision fp8` |
+
+On a server with several models, put the model's name in front: `--kv-cache <id>=bf16-fp8`. The variable
+`GAUDIUM_DIRECT_FP8_VALUES` is gone: `--kv-cache` names the values. A choice saved on the model screen names all
+its formats and stays as it is.
+
 ### Good to know
 
 - Options that chose a Direct engine for a family (`--q3-direct`, `--g4-direct` and the like) are no longer

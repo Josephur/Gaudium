@@ -280,7 +280,7 @@ fn kept_beside(cfg: &EngineConfig, profile: bool, usable: impl FnOnce() -> Optio
     }
     let (mode, _) = mode_of(cfg)?;
     let formats = formats_of(cfg)?;
-    let drafter = drafter_of(cfg, mode, formats.fp8());
+    let drafter = drafter_of(cfg, mode);
     let (taps, vit) = (tap_plan(cfg, profile)?, vision_tower(cfg)?);
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     let max_ctx = cfg.max_ctx.min(u64::from(MAX_CTX)) as u32;
@@ -320,7 +320,7 @@ pub(crate) fn park_for(cfg: &EngineConfig, profile: bool) -> Reply<Option<ParkPl
     }
     let (mode, _) = mode_of(cfg)?;
     let formats = formats_of(cfg)?;
-    let drafter = drafter_of(cfg, mode, formats.fp8());
+    let drafter = drafter_of(cfg, mode);
     let taps = tap_plan(cfg, profile)?;
     let vit = vision_tower(cfg)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
@@ -774,15 +774,15 @@ fn weight_mode(cfg: &EngineConfig) -> Option<WeightMode> {
 fn formats_with(cfg: &EngineConfig, batch: bool) -> Reply<Formats> {
     let unsettled = Formats::resolve(weight_mode(cfg).unwrap_or(WeightMode::Bf16), cfg.kv_fp8_values);
     let lanes = if batch && unsettled.values8 { Some(super::batch::LaneLoad::shape(cfg, unsettled)?.attn()?) } else { None };
-    settled(unsettled, cfg.kv_fp8_values, lanes)
+    settled(unsettled, lanes)
 }
 
 /// `lanes`: how the lanes of a batch owner attend (`None`: the owner of one lane, which has pages).
-fn settled(formats: Formats, asked: Option<bool>, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
+// TODO(rusty-bends-overhaul): the formats come back as they were named, or not at all.
+fn settled(formats: Formats, lanes: Option<super::batch::LaneAttn>) -> Reply<Formats> {
     let paged = !matches!(lanes, Some(super::batch::LaneAttn::Single));
-    let formats = Formats { values8: formats.values8 && paged, ..formats };
-    if asked == Some(true) && !formats.values8 {
-        return Err("--kv-cache bf16-fp8 of Direct Muse Glimmer needs --precision fp8, and with several lanes ones that attend in pages".into());
+    if formats.values8 && !(formats.fp8() && paged) {
+        return Err("--kv-cache bf16-fp8 of Direct Muse Glimmer needs --precision fp8, and with several lanes ones that attend in pages. Add --precision fp8, serve fewer or longer lanes, or take --kv-cache bf16".into());
     }
     Ok(formats)
 }
@@ -1708,14 +1708,14 @@ fn fits_context(prompt: usize, max_new: usize, context: u32) -> bool {
     prompt > 0 && prompt.checked_add(max_new).is_some_and(|n| n <= context as usize)
 }
 
-/// The drafter a load of `cfg` runs and its format: `--draft-fp8`, else the target's.
-pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode, fp8: bool) -> Drafter {
-    Drafter::resolve(mode.has_drafter(), fp8, cfg.step.draft_fp8)
+/// The drafter a load of `cfg` runs, in the format `--draft-fp8` names.
+pub(crate) fn drafter_of(cfg: &EngineConfig, mode: Mode) -> Drafter {
+    Drafter::resolve(mode.has_drafter(), cfg.step.draft_fp8 == Some(true))
 }
 
-/// Whether a load of `cfg`, whose weights are FP8 or not (`fp8`), runs its drafter in FP8.
-pub(crate) fn drafter_fp8(cfg: &EngineConfig, fp8: bool) -> bool {
-    mode_of(cfg).is_ok_and(|(mode, _)| drafter_of(cfg, mode, fp8).fp8())
+/// Whether a load of `cfg` runs its drafter in FP8.
+pub(crate) fn drafter_fp8(cfg: &EngineConfig) -> bool {
+    mode_of(cfg).is_ok_and(|(mode, _)| drafter_of(cfg, mode).fp8())
 }
 
 fn serving_bytes_mode(draft: Drafter, formats: impl Into<Formats>, max_ctx: u32) -> u64 {
@@ -1750,7 +1750,7 @@ pub fn serving_bytes_for(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     let taps = tap_plan(cfg, profile)?;
     let steer_layer = steer_plan_of(cfg)?.map(|s| s.layer);
     Ok(plan_report_for_steer(
-        drafter_of(cfg, mode, formats.fp8()),
+        drafter_of(cfg, mode),
         formats,
         taps.as_ref(),
         vision_tower(cfg)?.as_ref(),
@@ -1867,7 +1867,7 @@ pub(super) fn load_owner(
     // Refuse a tap this load cannot run before a thread or the card is taken.
     let tapped = tap_plan(cfg, nic.is_some())?.is_some();
     let (mode, draft_dir) = mode_of(cfg)?;
-    let drafter = drafter_of(cfg, mode, spec.fp8_weights);
+    let drafter = drafter_of(cfg, mode);
     let kernels_dir = kernels_dir(&cfg.kernels_dir);
     let teardown = cfg.teardown_err.clone().unwrap_or_default();
     // A missing or foreign activation table fails here, before the card is opened.
@@ -2645,7 +2645,7 @@ mod tests {
         assert!(with_draft < 96 << 30);
         for draft in [false, true] {
             for wmode in [WeightMode::Bf16, WeightMode::Fp8, WeightMode::Lbf16] {
-                let drafter = Drafter::resolve(draft, wmode.is_fp8(), None);
+                let drafter = Drafter::resolve(draft, wmode.is_fp8());
                 let (report, total) = plan_report_for(drafter, wmode, None, None, 0, None, MAX_CTX).unwrap();
                 assert_eq!(report.total_bytes(), total);
                 assert_eq!(total, serving_bytes_mode(drafter, wmode, MAX_CTX));
@@ -2737,7 +2737,7 @@ mod tests {
         // (32 lanes of 4,096 positions attend in one shot, over BF16 values with any weights)
         for ((lanes, ctx), fp8) in [(1, 65_536), (2, 65_536), (32, 4096)].into_iter().flat_map(|l| [(l, false), (l, true)]) {
             let paged = lanes < 32;
-            for (word, want) in [(None, Some(fp8 && paged)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), (fp8 && paged).then_some(true)), (Some("fp8"), None), (Some("k8v4"), None)] {
+            for (word, want) in [(None, Some(false)), (Some("bf16"), Some(false)), (Some("bf16-fp8"), (fp8 && paged).then_some(true)), (Some("fp8"), None), (Some("k8v4"), None)] {
                 let what = format!("{lanes} x {ctx}, FP8 weights {fp8}, {word:?}");
                 let mut c = EngineConfig { model_dir: dir.clone(), max_ctx: ctx, prefix_slots: 0, ..cfg(lanes, None) };
                 c.precision = if fp8 { WeightPrecision::Fp8 } else { WeightPrecision::Bf16 };
@@ -2761,8 +2761,7 @@ mod tests {
                     (spec, serving_bytes_for(c, false).unwrap())
                 };
                 let (spec, bytes) = of(&c);
-                let mut registered = ModelSpec { bf16_values: want, ..spec.clone() };
-                crate::engine::settle_values(&mut registered, || c.clone());
+                let registered = ModelSpec { bf16_values: want, ..spec.clone() };
                 assert_eq!(crate::engine::planned_fp8_values(registered, c.kv_fp8_values), want, "{what}");
                 assert_eq!(batch_formats_of(&c).unwrap(), Formats::of(&spec), "{what}");
                 let mut worker = c.clone();
@@ -2773,7 +2772,7 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
         // one lane of a batch owner without pages (GAUDIUM_MG_LANE_PAGES=0)
-        let one_shot = |asked| settled(Formats::resolve(WeightMode::Fp8, asked), asked, Some(super::super::batch::lane_context_with(1, 4096, false).unwrap()));
+        let one_shot = |asked| settled(Formats::resolve(WeightMode::Fp8, asked), Some(super::super::batch::lane_context_with(1, 4096, false).unwrap()));
         assert_eq!([one_shot(None), one_shot(Some(false))].map(|f| f.unwrap().values8), [false; 2]);
         assert!(one_shot(Some(true)).unwrap_err().contains("bf16-fp8"));
         // BF16 values take their room in the plan
@@ -2857,8 +2856,7 @@ mod tests {
                 assert_eq!(Formats::of(&spec), Formats { weights: WeightMode::Lbf16, values8: false }, "{side}, {word:?}");
                 assert_eq!((formats_of(&c).unwrap(), spec.lbf16_weights, spec.fp8_weights), (Formats::of(&spec), true, false), "{side}, {word:?}");
                 assert!(serving_bytes_for(&c, false).unwrap() + (10 << 30) < plain, "{side}, {word:?}");
-                let mut registered = ModelSpec { bf16_values: false, ..spec.clone() };
-                crate::engine::settle_values(&mut registered, || c.clone());
+                let registered = ModelSpec { bf16_values: false, ..spec.clone() };
                 assert!(!crate::engine::planned_fp8_values(registered, c.kv_fp8_values));
                 (c.kv_dtype, c.kv_fp8_values) = of_word(crate::engine::kv_word(&spec).into()).unwrap();
             }
@@ -2869,17 +2867,12 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // The drafter follows the target's format unless one was asked for, and
-    // the plan is sized for the format that will be loaded.
+    // No format of the target decides the drafter's: it runs BF16 unless FP8 is named, and the plan is
+    // sized for the format that will be loaded.
     #[test]
     fn the_drafter_format_is_chosen_apart_from_the_targets() {
-        assert_eq!(Drafter::resolve(true, true, None), Drafter::Fp8);
-        assert_eq!(Drafter::resolve(true, false, None), Drafter::Bf16);
-        assert_eq!(Drafter::resolve(true, true, Some(false)), Drafter::Bf16);
-        assert_eq!(Drafter::resolve(true, false, Some(true)), Drafter::Fp8);
-        for asked in [None, Some(false), Some(true)] {
-            assert_eq!(Drafter::resolve(false, true, asked), Drafter::Absent);
-        }
+        assert_eq!([false, true].map(|fp8| Drafter::resolve(true, fp8)), [Drafter::Bf16, Drafter::Fp8]);
+        assert_eq!([false, true].map(|fp8| Drafter::resolve(false, fp8)), [Drafter::Absent; 2]);
         let mut c = cfg(1, spec(SpecMethod::DFlash2 { draft_model: PathBuf::from("assistant") }, &[15]));
         c.max_ctx = 131_072;
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
@@ -2891,8 +2884,7 @@ mod tests {
             };
             let (bf16, fp8) = (bytes(Some(false)), bytes(Some(true)));
             assert!(fp8 < bf16, "{fp8} vs {bf16}");
-            let default = if matches!(c.precision, WeightPrecision::Fp8) { fp8 } else { bf16 };
-            assert_eq!(bytes(None), default);
+            assert_eq!(bytes(None), bf16);
         }
     }
 
@@ -2943,7 +2935,7 @@ mod tests {
             (false, WeightMode::Lbf16),
             (true, WeightMode::Lbf16),
         ] {
-            let draft = Drafter::resolve(draft, wmode.is_fp8(), None);
+            let draft = Drafter::resolve(draft, wmode.is_fp8());
             let (plain, plain_total) = plan_report_for(draft, wmode, None, None, 0, None, 262_144).unwrap();
             for (radar, hidden) in [(true, true), (true, false), (false, true), (false, false)] {
                 let plan = DirectPlan::planned(model(), 262_144, radar, hidden, true).unwrap();
@@ -3293,7 +3285,7 @@ mod tests {
             (false, WeightMode::Lbf16),
             (true, WeightMode::Lbf16),
         ] {
-            let drafter = Drafter::resolve(draft, mode.is_fp8(), None);
+            let drafter = Drafter::resolve(draft, mode.is_fp8());
             let (plain, plain_total) = plan_report_for_steer(drafter, mode, None, None, 0, None, 262_144, None).unwrap();
             let (steered, steered_total) = plan_report_for_steer(drafter, mode, None, None, 0, None, 262_144, Some(26)).unwrap();
             assert!(steered.matches_plan(steered_total));

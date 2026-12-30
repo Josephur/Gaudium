@@ -8,7 +8,6 @@ use super::{
 };
 use crate::engine::shared::drafts::{dflash2::DFlash2, dspine::DSpine};
 use crate::{
-    core::kv_cache::fp8_values_unasked,
     engine::direct_calibrate::Calibration,
     engine::direct_close::{keep_closed, owner_ended, Teardown},
     engine::direct_image::ImageLimits,
@@ -457,12 +456,11 @@ fn target(cfg: &EngineConfig, what: &str) -> Reply<ModelSpec> {
     Ok(model)
 }
 
-/// `model` with the values its caches hold beside BF16 keys: those `asked` for, and without a word
-/// [`fp8_values_unasked`] with FP8 weights.
+/// `model` with the values its caches hold beside BF16 keys: FP8 ones where they are `asked` for, else BF16.
 // TODO(rusty-bends-overhaul): a load has FP8 values exactly where `fp8_values` of its model says so, and
-// never where BF16 ones were asked for; with FP8 K/V `bf16_values` is never set.
+// only where they were asked for; with FP8 K/V `bf16_values` is never set.
 pub(crate) fn with_values(model: ModelSpec, asked: Option<bool>) -> Reply<ModelSpec> {
-    let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && !asked.unwrap_or(fp8_values_unasked(model.is_embedding, model.is_moe()));
+    let bf16 = model.fp8_weights && model.kv_dtype == KvDtype::KvBf16 && asked != Some(true);
     let model = ModelSpec { bf16_values: bf16, ..model };
     if asked == Some(true) && !super::fp8_values(&model) {
         return Err("--kv-cache bf16-fp8 needs FP8 weights, and a model whose heads have kernels for FP8 values".into());
@@ -527,8 +525,11 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         }
     }
     let own = cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DFlash2 { .. }));
-    if !own && cfg.step.draft_fp8.is_some_and(|v| v != fp8) && (!fp8 || super::commands::measured(&model)) {
-        return Err(format!("Direct {what} needs the drafter in the precision of the target"));
+    let dspine = !own && cfg.spec.as_ref().is_some_and(|s| matches!(s.method, SpecMethod::DSpine { .. }));
+    // TODO(rusty-bends-overhaul): a DSpine drafter runs the format that was named, and BF16 without a name.
+    if dspine && (cfg.step.draft_fp8 == Some(true)) != fp8 && (!fp8 || super::commands::measured(&model)) {
+        let (has, only) = if fp8 { ("FP8", "--draft-fp8 1") } else { ("BF16", "--draft-fp8 0, or none") };
+        return Err(format!("Direct {what} runs its drafter beside {has} weights in {has} only so far: name it with {only}"));
     }
     if !super::commands::measured(&model) {
         if !super::catalog::made::built(&model) {
@@ -653,18 +654,6 @@ pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     Ok(model)
 }
 
-/// Whether the drafter of an FP8 target runs FP8 weights: as `--draft-fp8` says, else when
-/// `--draft-fp8-act` is requested or its default activation table is there. The programs of the
-/// sizes measured on the card have an FP8 drafter.
-fn drafter_fp8(cfg: &EngineConfig, draft: &Path, model: &ModelSpec) -> bool {
-    let table = crate::engine::shared::drafts::dspine::act_table_path(draft, &cfg.step);
-    super::commands::measured(model)
-        || cfg
-            .step
-            .draft_fp8
-            .unwrap_or_else(|| cfg.step.draft_fp8_act.is_some() || table.is_file())
-}
-
 // TODO(rusty-bends-overhaul): no explicit drafter precision, activation-scale, or calibration flag
 // is silently dropped on Direct Qwen3; unsupported flags and invalid/missing DSpine FP8 tables are
 // refused before target calibration or card acquisition.
@@ -707,11 +696,11 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
         (model, Drafter::DFlash2(dc))
     } else {
         let model = target(cfg, "DSpine")?;
-        let fp8 = model.fp8_weights && drafter_fp8(cfg, draft, &model);
+        let fp8 = cfg.step.draft_fp8 == Some(true);
         if !fp8 {
             if cfg.step.draft_fp8_act.is_some() {
                 return Err(
-                    "--draft-fp8-act requires an FP8 DSpine drafter (this load runs the drafter in BF16)"
+                    "--draft-fp8-act holds the scales of an FP8 drafter: add --draft-fp8 1, or leave the table out"
                         .into(),
                 );
             }

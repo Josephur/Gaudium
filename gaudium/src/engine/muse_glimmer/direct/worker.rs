@@ -496,7 +496,7 @@ pub(crate) fn start_with_grant(
         let ask = read.as_ref().map(|plan| taps::Ask::selected(Some(plan), cfg.probes_file.as_deref())).transpose().map_err(|e| e.to_string())?;
         let vision = super::engine::image_spec(cfg, &spec);
         let (mode, _) = super::engine::mode_of(cfg)?;
-        let drafter = mode.info(super::engine::drafter_of(cfg, mode, spec.fp8_weights));
+        let drafter = mode.info(super::engine::drafter_of(cfg, mode));
         let features = Features { staged: nic, taps: ask, vision, drafter, lanes_media: true, lanes_taps: true, lanes_draft: true, ..Default::default() };
         return direct_batch_worker::start_featured(BATCH, cfg, h6, features, grant, |cfg, _| {
             let (report, total) = super::batch::LaneLoad::of(cfg, nic.is_some())?.report()?;
@@ -509,7 +509,7 @@ pub(crate) fn start_with_grant(
     }
     let cfg = &cfg;
     let (mode, draft_dir) = super::engine::mode_of(cfg)?;
-    let drafter = super::engine::drafter_of(cfg, mode, spec.fp8_weights);
+    let drafter = super::engine::drafter_of(cfg, mode);
     let plan = super::engine::tap_plan(cfg, nic.is_some())?;
     let ask = taps::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .and_then(taps::Ask::with_decode_capture)

@@ -319,7 +319,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     probe_own.direct_family = probe_own.direct_family.or_else(|| direct::family_of(id));
     let kind = planned_drafter_of(&probe, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
     // (a drafter with one format has no option for it)
-    let chosen = kind.is_some_and(|k| table::draft_format(&shape, k, true) == Some(Support::Built));
+    let chosen = kind.is_some_and(|k| table::draft_format(&shape, k, true, choice.weights) == Some(Support::Built));
     let o = options_of(&mut cfg, id);
     if !chosen {
         o.draft_fp8 = None;
@@ -656,7 +656,7 @@ impl Screen<'_> {
     fn unbuilt(&self, c: &Choice) -> Option<Support> {
         let kind = self.kind_of(&c.drafter);
         let drafter = kind.map(|k| table::drafter(&self.shape, k, self.own_mtp));
-        let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&self.shape, k, fp8));
+        let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&self.shape, k, fp8, c.weights));
         [Some(table::weights(&self.shape, c.weights)), Some(table::cache(&self.shape, c.cache, c.weights)), drafter, draft]
             .into_iter().flatten().find(|s| *s != Support::Built)
     }
@@ -836,14 +836,11 @@ impl Screen<'_> {
             return State::NotPossible("No drafter is chosen.".into());
         };
         let next = Choice { draft_fp8: Some(fp8), ..self.choice.clone() };
-        if table::draft_format(&self.shape, kind, fp8).is_some() || self.choice.draft_fp8 == Some(fp8) {
+        if table::draft_format(&self.shape, kind, fp8, self.choice.weights).is_some() || self.choice.draft_fp8 == Some(fp8) {
             return self.first(vec![next]);
         }
         // the engine settles it: the other format is told apart by what decides it
-        match (self.choice.weights, fp8) {
-            (Weights::Fp8, true) => State::NotPossible("BF16, because the drafter's FP8 scale table is not on this machine.".into()),
-            _ => State::NotBuilt(447, format!("This drafter takes the format of the model's weights, {}.", self.choice.weights.label())),
-        }
+        State::NotBuilt(447, format!("This drafter takes the format of the model's weights, {}.", self.choice.weights.label()))
     }
 }
 

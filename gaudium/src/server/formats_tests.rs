@@ -185,8 +185,8 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
         let own = m.drafters.iter().any(|(k, d)| *k == Kind::Mtp && *d == Drafter::Own);
         let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
         parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
-        parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
-        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8).is_none());
+        parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8, c.weights)));
+        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8, c.weights).is_none());
         let built = parts.iter().all(|p| *p == Support::Built)
             && (!settled
                 || formats::with(&site.cfg, &m.id, c)
@@ -215,6 +215,76 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
     });
     let wrong: Vec<_> = wrong.into_iter().flatten().collect();
     assert!(wrong.is_empty(), "{} of {} choices:\n{}", wrong.len(), asked.len(), wrong.join("\n"));
+}
+
+/// A part of a load has the format that its option names, and BF16 where no option names it (these files are
+/// in BF16): with every count of slots, every context and every size of card alike. A start that cannot have
+/// it is refused with a reason.
+// TODO(rusty-bends-overhaul): no number format is a function of slots, cards, context or free memory, and one
+// that was named is the one that runs or the load is refused.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn no_layout_and_no_other_format_moves_a_format() {
+    use crate::engine::{direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES}, fp8_graph::WeightPrecision};
+    let site = site();
+    let card = |bytes| TestFixture::from_cards(&[("01:00.0", 0, Some(bytes))], Ok(Some("/dev/accel/accel_controlD0".into())));
+    let layouts = [(1, 4096), (1, 32_768), (1, 262_144), (2, 8192), (3, 8192), (4, 32_768), (8, 4096), (16, 16_384)];
+    let places: Vec<_> = site.models.iter().filter(|m| m.id.ends_with("-1"))
+        .flat_map(|m| layouts.iter().enumerate().map(move |(i, &(slots, ctx))| (m, slots, ctx, [TEST_CARD_BYTES, 64 << 30, 32 << 30][i % 3])))
+        .collect();
+    let named = |c: Cache| crate::core::kv_cache::parse_kv_cache(c.word()).unwrap();
+    let seen = formats::each(&places, |&(m, slots, ctx, bytes)| {
+        with_test_probes(card(bytes), || {
+            let name = m.id.split('-').nth(1).unwrap();
+            let scales = Some(site.dir.join(format!("{name}.scales"))).filter(|_| !["glimmer", "inkling"].contains(&name));
+            let mut cfg = site.cfg.clone();
+            cfg.models.retain(|e| e.id == m.id);
+            let (mut wrong, mut ran) = (Vec::new(), Vec::new());
+            let weights = std::iter::once(None).chain(Weights::ALL.into_iter().filter(|w| w.precision().is_some()).map(Some));
+            for (weights, table) in weights.flat_map(|w| {
+                // (a table of scales names no format: a load that names none may have one)
+                let tables = if w.is_none() { vec![None, scales.clone()] } else { vec![scales.clone().filter(|_| w.and_then(Weights::precision).is_some_and(WeightPrecision::converts))] };
+                tables.into_iter().map(move |t| (w, t))
+            }) {
+                for cache in std::iter::once(None).chain(Cache::ALL.map(Some)) {
+                    let drafts = m.drafters.iter().flat_map(|(_, d)| [None, Some(false), Some(true)].map(|fp8| (d.clone(), fp8)));
+                    for (drafter, draft_fp8) in std::iter::once((Drafter::None, None)).chain(drafts) {
+                        let (kv_dtype, kv_fp8_values) = cache.map_or((None, None), |c| { let (d, v) = named(c); (Some(d), v) });
+                        let own = ModelRunOptions {
+                            parallel: Some(slots), max_ctx: Some(slots * ctx), precision: weights.and_then(Weights::precision), fp8_act: table.clone(),
+                            kv_dtype, kv_fp8_values, draft_fp8, own_mtp: drafter == Drafter::Own,
+                            draft_model: if let Drafter::File(p) = &drafter { Some(p.clone()) } else { None },
+                            ..Default::default()
+                        };
+                        cfg.per_model = vec![(m.id.clone(), own)];
+                        let what = format!(
+                            "{name}, {slots} x {ctx}, {} GiB, weights {weights:?}{}, cache {cache:?}, {drafter:?} {draft_fp8:?}",
+                            bytes >> 30, if table.is_some() { " with scales" } else { "" }
+                        );
+                        match formats::judged(&cfg, &m.id) {
+                            Err(e) if e.trim().is_empty() => wrong.push(format!("{what}: refused without a reason")),
+                            Err(_) => {}
+                            Ok((got, _)) => {
+                                let want = (weights.unwrap_or(Weights::Bf16), cache.unwrap_or(Cache::Bf16), (drafter != Drafter::None).then(|| draft_fp8 == Some(true)));
+                                if (got.weights, got.cache, got.draft_fp8) != want {
+                                    wrong.push(format!("{what}: runs {:?} {:?} {:?}", got.weights, got.cache, got.draft_fp8));
+                                }
+                                ran.push((name, weights, cache, drafter != Drafter::None));
+                            }
+                        }
+                    }
+                }
+            }
+            (wrong, ran)
+        })
+    });
+    let wrong: Vec<_> = seen.iter().flat_map(|(w, _)| w.iter().map(String::as_str)).collect();
+    assert!(wrong.is_empty(), "{} loads run a format nobody named:\n{}", wrong.len(), wrong[..wrong.len().min(60)].join("\n"));
+    for name in ["q3", "q38", "q36", "q4", "glimmer", "gemma", "inkling"] {
+        assert!(seen.iter().any(|(_, ran)| ran.contains(&(name, None, None, false))), "{name} loads with nothing named");
+    }
+    let count: usize = seen.iter().map(|(_, ran)| ran.len()).sum();
+    assert!(count > 1000, "{count} loads");
 }
 
 /// The check ahead of the first calibration takes, without a table of scales, every load whose route is
