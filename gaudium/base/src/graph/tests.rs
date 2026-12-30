@@ -1,3 +1,5 @@
+//! Tests of the neutral graph: its validation, its dependencies and the reordering of its nodes.
+
 use super::*;
 
 #[test]

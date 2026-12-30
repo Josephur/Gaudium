@@ -1,3 +1,5 @@
+//! Plans the programs of one prompt tile through a stage.
+
 use super::compile::{
     apply_next_handoff, emit_moe_write_boundary, emit_prefill_final_head,
 };

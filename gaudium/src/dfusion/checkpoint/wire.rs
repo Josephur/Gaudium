@@ -1,3 +1,5 @@
+//! Writes and reads the plain fields of a DFusion checkpoint.
+
 pub(crate) struct Writer(pub(super) Vec<u8>);
 impl Writer {
     pub(super) fn u8(&mut self, n: u8) {

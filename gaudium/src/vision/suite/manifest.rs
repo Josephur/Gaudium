@@ -1,3 +1,5 @@
+//! Reads the suite's file: images, questions, accepted answers and methods.
+
 use std::path::{Path, PathBuf};
 
 use crate::json::{parse_json, JsonValue};

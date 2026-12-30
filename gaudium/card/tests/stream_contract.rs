@@ -1,3 +1,5 @@
+//! Tests of the copy that goes past the processor's caches.
+//!
 //! Run against the exported Cargo routine or its native OpenRattle build.
 #[cfg(test)]
 use gaudium_card::synapse::xfer::stream_copy;

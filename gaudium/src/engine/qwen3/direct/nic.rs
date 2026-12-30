@@ -1,3 +1,5 @@
+//! The radar, mind reader and observatory of a Qwen3 load, through the firmware on the NIC cores.
+//!
 //! Optional guarded NICs. Keep the scheduler, MME, compute workers and
 //! scale-out NICs stock. Discovery runs before allocating any model memory.
 use super::{layout::Layout, ModelSpec, Result};

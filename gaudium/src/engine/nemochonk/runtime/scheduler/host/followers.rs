@@ -1,3 +1,5 @@
+//! Requests that wait for another one to read the text they share.
+//!
 //! Park requests sharing a cold text anchor until its READ checkpoint exists.
 //! They still go through normal admission, including exact validation, the
 //! shifted-token MTP gap, and cold fallback if RAM refused the snapshot.

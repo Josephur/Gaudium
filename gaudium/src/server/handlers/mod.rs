@@ -264,10 +264,16 @@ pub(super) fn resolve_static_rel(url_path: &str) -> &str {
 }
 
 pub(super) fn handle_static_ui(state: &AppState, url_path: &str, stream: &mut Conn, send_body: bool) {
-    serve_asset(&state.cfg, url_path, stream, send_body)
+    serve_asset(&state.cfg, Some(&state.ui_page), url_path, stream, send_body)
 }
 
-pub(super) fn serve_asset(cfg: &ServerConfig, url_path: &str, stream: &mut Conn, send_body: bool) {
+pub(super) fn serve_asset(
+    cfg: &ServerConfig,
+    page: Option<&ui_page::Page>,
+    url_path: &str,
+    stream: &mut Conn,
+    send_body: bool,
+) {
     let Some(ui_root) = cfg.ui_dir.as_deref() else {
         write_error(
             stream,
@@ -290,7 +296,10 @@ pub(super) fn serve_asset(cfg: &ServerConfig, url_path: &str, stream: &mut Conn,
         safe_path
     };
     match fs::read(&target) {
-        Ok(bytes) => {
+        Ok(mut bytes) => {
+            if let Some(page) = page.filter(|_| target == ui_root.join("index.html")) {
+                bytes = page.stamped(ui_root, bytes);
+            }
             let mime = mime_type_for(&target);
             write_response_with_body(stream, 200, "OK", mime, &bytes, send_body);
         }

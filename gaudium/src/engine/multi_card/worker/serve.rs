@@ -1,3 +1,5 @@
+//! The loop of one card worker, and what a family must provide for its stage ([`CardStageBackend`]).
+
 mod async_borders;
 
 use super::{PrefixPart, PrefixData, PrefixOp, PREFIX_CHUNK};

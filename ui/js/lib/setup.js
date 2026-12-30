@@ -1,3 +1,5 @@
+// The choices of the model screen: which models, contexts and features can be loaded.
+//
 // Each row is an indivisible load target. Never synthesize a server alias.
 export function profiles(models, catalog, mock) {
   const byId = new Map(catalog.map(p => [p.id, p]));

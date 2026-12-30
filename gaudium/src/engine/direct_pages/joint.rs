@@ -14,7 +14,7 @@
 //! prompt tile of any width.
 use super::{super::direct_abi::HALVES, grid::part, Error};
 use g2cf_exec::{
-    arena::Span,
+    arena::{Span, CACHE_LINE},
     packets::dag::Operation,
     tpc::{Element, Operand},
 };
@@ -143,34 +143,161 @@ pub(crate) struct Layer {
     pub answer: Span,
 }
 
-/// Places for the scores and the probabilities of the units of a program, used in turn. A place is
-/// written again once its last reader is done, which the program must say in edges of its own.
-pub(crate) struct Slots {
-    spans: Vec<[Span; 2]>,
-    read: Vec<[Option<usize>; 2]>,
+#[derive(Clone, Default)]
+struct Track {
+    writer: Option<usize>,
+    readers: Vec<usize>,
+}
+
+/// Reusable places of `N` named parts in a shared area (typically SRAM), taken in turn by units of
+/// a program.
+///
+/// The SDK infers writer-to-reader edges inside reuse spans, but never write-after-read or
+/// write-after-write edges. [`Self::read`] records distinct readers since the last write; when a
+/// part is overwritten, [`Self::write`] emits explicit edges from all distinct earlier readers
+/// (whose inferred RAW edges already make the prior writer an ancestor), or from the prior writer
+/// directly if no other node read the part.
+pub(crate) struct Places<const N: usize> {
+    spans: Vec<[Span; N]>,
+    tracks: Vec<[Track; N]>,
     next: usize,
 }
 
-impl Slots {
-    /// Pairs of places for the scores and the probabilities of a unit.
-    pub(crate) fn new(spans: Vec<[Span; 2]>) -> Self {
-        let read = vec![[None; 2]; spans.len()];
-        Self { spans, read, next: 0 }
+/// Pairs of places for the scores and the probabilities of a reply step.
+pub(crate) type Slots = Places<2>;
+
+impl<const N: usize> Places<N> {
+    /// Bytes one place of `parts` takes, with every part starting on a [`CACHE_LINE`] boundary.
+    /// `None` if `N == 0`, any part is zero, or the aligned sum overflows.
+    // TODO(rusty-bends-overhaul): each part is nonempty, cache-line aligned, and the sum does not overflow.
+    pub(crate) fn place_bytes(parts: [u64; N]) -> Option<u64> {
+        if N == 0 {
+            return None;
+        }
+        parts.into_iter().try_fold(0u64, |sum, bytes| {
+            if bytes == 0 {
+                return None;
+            }
+            sum.checked_add(bytes.checked_next_multiple_of(CACHE_LINE)?)
+        })
     }
-    /// `n` such pairs of places of these bytes one after the other in `area`.
-    // TODO(rusty-bends-overhaul): the places of an area are disjoint.
-    pub(crate) fn cut(area: Span, [scores, probs]: [u64; 2], n: u64) -> Result<Self> {
-        let pair = |i: u64| -> Result<[Span; 2]> { Ok([area.subspan(i * (scores + probs), scores)?, area.subspan(i * (scores + probs) + scores, probs)?]) };
-        Ok(Self::new((0..n).map(pair).collect::<Result<_>>()?))
+
+    /// Bytes `n` places of `parts` take in one contiguous area.
+    pub(crate) fn bytes(parts: [u64; N], n: u64) -> Option<u64> {
+        Self::place_bytes(parts)?.checked_mul(n)
     }
+
+    /// How many places of `parts` fit `free` bytes (up to `want`, and at least `least`), or `None`
+    /// to refuse at plan time. Subtract co-resident bytes from `free` before calling.
+    // TODO(rusty-bends-overhaul): if Some(n) is returned, least <= n <= want and n * place_bytes(parts) <= free.
+    pub(crate) fn fit(free: u64, parts: [u64; N], want: u64, least: u64) -> Option<u64> {
+        if least == 0 || want < least {
+            return None;
+        }
+        let one = Self::place_bytes(parts)?;
+        let n = (free / one).min(want);
+        (n >= least).then_some(n)
+    }
+
+    /// Pre-carved places of `N` parts each.
+    pub(crate) fn new(spans: Vec<[Span; N]>) -> Self {
+        let tracks = (0..spans.len()).map(|_| std::array::from_fn(|_| Track::default())).collect();
+        Self { spans, tracks, next: 0 }
+    }
+
+    /// `n` places of `parts` one after the other in `area`, each part starting on a [`CACHE_LINE`]
+    /// boundary and pairwise disjoint.
+    // TODO(rusty-bends-overhaul): every carved span is nonempty, cache-line aligned, inside `area`,
+    // and pairwise disjoint across all places and parts.
+    pub(crate) fn cut(area: Span, parts: [u64; N], n: u64) -> Result<Self> {
+        if n == 0 {
+            return Ok(Self::new(Vec::new()));
+        }
+        if !area.address().is_multiple_of(CACHE_LINE) {
+            return Err("unaligned reuse area".into());
+        }
+        if Self::fit(area.bytes(), parts, n, n) != Some(n) {
+            return Err("reuse area does not hold the requested places".into());
+        }
+        let stride = Self::bytes(parts, 1).ok_or("invalid reuse part sizes")?;
+        let mut spans = Vec::with_capacity(usize::try_from(n)?);
+        for i in 0..n {
+            let mut at = i * stride;
+            let mut place = [area; N];
+            for (dst, &bytes) in place.iter_mut().zip(&parts) {
+                *dst = area.subspan(at, bytes)?;
+                at += bytes.next_multiple_of(CACHE_LINE);
+            }
+            spans.push(place);
+        }
+        Ok(Self::new(spans))
+    }
+
+    /// Number of places carved.
+    pub(crate) fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Span of `part` in `place`.
+    pub(crate) fn span(&self, place: usize, part: usize) -> Span {
+        self.spans[place][part]
+    }
+
+    /// Node `node` writes `part` of `place`: emits unique explicit edges from every other distinct
+    /// reader since the last write (which transitively covers the prior writer via SDK RAW
+    /// inference), or from the prior writer if no other node read the part, then records `node` as
+    /// the new writer.
+    // TODO(rusty-bends-overhaul): no node writes a part before every earlier writer and reader of it,
+    // and no duplicate or self-edge is emitted.
+    pub(crate) fn write(&mut self, place: usize, part: usize, node: usize, edges: &mut Vec<(usize, usize)>) {
+        let track = &mut self.tracks[place][part];
+        let mut push = |u: usize| {
+            if u != node && !edges.contains(&(u, node)) {
+                edges.push((u, node));
+            }
+        };
+        let mut emitted = false;
+        for r in track.readers.drain(..) {
+            if r != node {
+                push(r);
+                emitted = true;
+            }
+        }
+        if !emitted {
+            if let Some(w) = track.writer {
+                push(w);
+            }
+        }
+        track.writer = Some(node);
+    }
+
+    /// Node `node` reads `part` of `place`, so the next write to it waits for `node`.
+    pub(crate) fn read(&mut self, place: usize, part: usize, node: usize) {
+        let track = &mut self.tracks[place][part];
+        if track.writer != Some(node) && !track.readers.contains(&node) {
+            track.readers.push(node);
+        }
+    }
+
     /// The next units belong to another program, which starts when the earlier ones are done.
     pub(crate) fn restart(&mut self) {
-        self.read.fill([None; 2]);
+        for place in &mut self.tracks {
+            for track in place {
+                track.writer = None;
+                track.readers.clear();
+            }
+        }
         self.next = 0;
     }
-    /// Every place that a program may write more than once.
-    pub(crate) fn places(&self) -> impl Iterator<Item = Span> + '_ {
+
+    /// Every span that a program may write more than once.
+    pub(crate) fn reuse(&self) -> impl Iterator<Item = Span> + '_ {
         self.spans.iter().flatten().copied()
+    }
+
+    /// Every place that a program may write more than once (alias of [`Self::reuse`]).
+    pub(crate) fn places(&self) -> impl Iterator<Item = Span> + '_ {
+        self.reuse()
     }
 }
 
@@ -415,13 +542,13 @@ impl Attend {
         let units = pages * n;
         let [query, partial, stats] = self.page_bytes(t);
         let bytes = self.unit_bytes(t, keys);
-        let turns = slots.spans.len();
+        let turns = slots.len();
         // (a unit's place is free only after its value product, which follows the next unit's softmax)
         if turns < units.min(LAG + 1) as usize || [l.query.bytes(), l.partial.bytes(), l.stats.bytes()] != [query, partial * pages, stats * pages] {
             return Err("areas of an attention of another size".into());
         }
         let first = slots.next;
-        let place = |slots: &Slots, i: u64, k: usize| -> Result<Span> { Ok(slots.spans[(first + i as usize) % turns][k].subspan(0, bytes[k])?) };
+        let place = |slots: &Slots, i: u64, k: usize| -> Result<Span> { Ok(slots.span((first + i as usize) % turns, k).subspan(0, bytes[k])?) };
         let [key_page, value_page] = [self.key_row(), self.value_row()].map(|row| PAGE * row);
         let rows_of = |cache: Span, one: u64, i: u64| -> Result<Span> { Ok(cache.subspan(i / n * one, u64::from(keys) * (one / PAGE))?) };
         let mut out = vec![];
@@ -429,9 +556,10 @@ impl Attend {
         let mut sums: Vec<usize> = vec![];
         let mut sum = |i: u64, out: &mut Vec<Step>, slots: &mut Slots, edges: &mut Vec<(usize, usize)>| -> Result<()> {
             let here = at + out.len();
+            let turn = (first + i as usize) % turns;
             let op = self.value([i % n * j, j], m, place(slots, i, 1)?, rows_of(l.values, value_page, i)?, keys, part(l.partial, units, i)?)?;
             out.push(Step::Product(op));
-            slots.read[(first + i as usize) % turns][1] = Some(here);
+            slots.read(turn, 1, here);
             // Without places to wait for, the fold's products follow each other at a distance.
             if units as usize > FOLD_WAITS && turns >= units as usize && sums.len() >= CHAIN {
                 edges.push((sums[sums.len() - CHAIN], here));
@@ -442,10 +570,12 @@ impl Attend {
         for i in 0..units {
             let turn = (first + i as usize) % turns;
             let [scores, probs] = [place(slots, i, 0)?, place(slots, i, 1)?];
-            edges.extend(slots.read[turn][0].map(|r| (r, at + out.len())));
+            let score_node = at + out.len();
+            slots.write(turn, 0, score_node, edges);
             out.push(Step::Product(self.score([i % n * j, j], m, part(l.query, n, i % n)?, rows_of(l.keys, key_page, i)?, keys, scores)?));
-            edges.extend(slots.read[turn][1].map(|r| (r, at + out.len())));
-            slots.read[turn] = [Some(at + out.len()), None];
+            let soft_node = at + out.len();
+            slots.read(turn, 0, soft_node);
+            slots.write(turn, 1, soft_node, edges);
             let views = [scores, probs, part(l.stats, units, i)?];
             out.push(Step::Launch(self.softmax(t, 1, i / n * PAGE, [keys, m, 1], l.cursor, views)?));
             if i >= LAG {
@@ -574,7 +704,7 @@ mod tests {
                 for reach in [512, 1024, 2048, 3072, 4096, 8192, 5 * 4096] {
                     let units = a.products(t) * u64::from(reach).div_ceil(PAGE);
                     let slots = check(a, t, reach, room(a, t, reach, 32_768, [2, 2])?)?;
-                    // (a slot used before is waited for by a score and by a softmax)
+                    // (a reused slot waits on the two readers of its turn: softmax, then the value product)
                     assert_eq!(slots, 2 * (2 * units as usize - 2), "{a:?} T{t} over {reach}");
                 }
                 // an owner that rewrites nothing, and takes single tiles: a place for each unit
@@ -604,6 +734,101 @@ mod tests {
         assert!(fails(1, 8192, room(a, 1, 8192, 4096, [1, 2])?), "pages past the caches");
         assert!(fails(1, 8192, room(a, 1, 8192, 16_384, [1, 1])?), "one slot");
         assert!(fails(64, 8192, room(a, 16, 8192, 16_384, [1, 2])?), "a prompt tile");
+        Ok(())
+    }
+
+    #[test]
+    fn places_write_waits_for_writer_and_all_readers() -> Result<()> {
+        let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
+        let mut p = Places::cut(sram, [4096, 2048, 512], 2)?;
+        assert_eq!(p.len(), 2);
+        assert_eq!(p.reuse().count(), 6);
+        let mut edges = Vec::new();
+        // Writer 0 writes part 0, readers 1 and 2 read it, then writer 3 overwrites it.
+        // Readers transitively cover writer 0 via SDK RAW inference, so no redundant (0, 3) edge is emitted.
+        p.write(0, 0, 0, &mut edges);
+        assert!(edges.is_empty());
+        p.read(0, 0, 1);
+        p.read(0, 0, 2);
+        p.write(0, 0, 3, &mut edges);
+        assert_eq!(edges, [(1, 3), (2, 3)]);
+        // A write-after-write with no reader still waits for the prior writer.
+        edges.clear();
+        p.write(0, 0, 4, &mut edges);
+        assert_eq!(edges, [(3, 4)]);
+        // A node registered as writer then reader emits a single edge (no duplicate) on next write.
+        edges.clear();
+        p.read(0, 0, 4);
+        p.write(0, 0, 5, &mut edges);
+        assert_eq!(edges, [(4, 5)]);
+        // A node that reads then writes the same part in place emits no self-edge and waits for prior writer.
+        edges.clear();
+        p.read(0, 0, 6);
+        p.write(0, 0, 6, &mut edges);
+        assert_eq!(edges, [(5, 6)]);
+        // Duplicate read registrations emit one edge; a second reader with an in-place writer waits for the other reader only.
+        edges.clear();
+        p.read(0, 0, 7);
+        p.read(0, 0, 7);
+        p.read(0, 0, 8);
+        p.write(0, 0, 8, &mut edges);
+        assert_eq!(edges, [(7, 8)]);
+        // Multi-part node: node 10 writes two parts, node 11 reads both, node 12 overwrites both -> one (11, 12) edge.
+        edges.clear();
+        p.write(1, 0, 10, &mut edges);
+        p.write(1, 1, 10, &mut edges);
+        p.read(1, 0, 11);
+        p.read(1, 1, 11);
+        p.write(1, 0, 12, &mut edges);
+        p.write(1, 1, 12, &mut edges);
+        assert_eq!(edges, [(11, 12)]);
+        // Other places and parts remain independent.
+        edges.clear();
+        p.write(1, 2, 13, &mut edges);
+        p.write(0, 1, 14, &mut edges);
+        assert!(edges.is_empty());
+        // restart clears all prior users for the next program.
+        p.restart();
+        p.write(0, 0, 15, &mut edges);
+        assert!(edges.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn places_fit_and_cut_enforce_alignment_budget_and_disjointness() -> Result<()> {
+        // Inkling / Qwen4 in-place: 8 MiB scores + 4 MiB probs = 12 MiB per place.
+        let parts2 = [8u64 << 20, 4 << 20];
+        assert_eq!(Places::bytes(parts2, 2), Some(24 << 20));
+        assert_eq!(Places::fit(41 << 20, parts2, 3, 2), Some(3));
+        assert_eq!(Places::fit(25 << 20, parts2, 3, 2), Some(2));
+        // Subtracting co-resident bytes below `least` refuses at plan time.
+        assert_eq!(Places::fit((41u64 << 20) - (20 << 20), parts2, 3, 2), None);
+        // Invalid counts, empty parts, zero parts, or overflow refuse cleanly.
+        assert_eq!(Places::fit(48 << 20, parts2, 2, 0), None);
+        assert_eq!(Places::fit(48 << 20, parts2, 1, 2), None);
+        assert_eq!(Places::<0>::fit(48 << 20, [], 1, 1), None);
+        assert_eq!(Places::fit(48 << 20, [0, 128], 1, 1), None);
+        assert_eq!(Places::fit(u64::MAX, [u64::MAX, 128], 1, 1), None);
+        assert_eq!(Places::bytes([u64::MAX - 10, 128], 1), None);
+
+        // Unaligned part sizes are rounded up to CACHE_LINE boundaries and stay pairwise disjoint.
+        let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing();
+        let parts7 = [17u64, 128, 129, 256, 300, 1024, 18_432];
+        let want_bytes = Places::bytes(parts7, 2).unwrap();
+        let p = Places::cut(sram.subspan(0, want_bytes)?, parts7, 2)?;
+        let spans: Vec<Span> = p.reuse().collect();
+        assert_eq!(spans.len(), 14);
+        for (idx, &s) in spans.iter().enumerate() {
+            assert!(s.address().is_multiple_of(CACHE_LINE));
+            assert_eq!(s.bytes(), parts7[idx % 7]);
+            for &other in &spans[..idx] {
+                assert!(!s.overlaps(other));
+            }
+        }
+        // Too-small or unaligned area fails at plan time; n = 0 produces empty places.
+        assert!(Places::cut(sram.subspan(0, want_bytes - 1)?, parts7, 2).is_err());
+        assert!(Places::cut(sram.subspan(64, want_bytes)?, parts7, 2).is_err());
+        assert_eq!(Places::cut(sram, parts7, 0)?.len(), 0);
         Ok(())
     }
 }

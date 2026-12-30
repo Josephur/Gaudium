@@ -1,3 +1,5 @@
+//! The features the adapter scores: of the context, of a candidate token, and the base scores.
+
 use super::{
     ADAM_BETA1, ADAM_BETA2, ADAM_EPS, CAL_DIM, CAND_DENSE, CAND_HASH_MASK, CTX_DENSE,
     CTX_HASH_MASK, INIT_U_SCALE, MAX_CANDIDATES, MAX_CAND_ACTIVE, MAX_CTX_ACTIVE, MAX_HISTORY,

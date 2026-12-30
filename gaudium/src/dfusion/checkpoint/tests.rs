@@ -1,3 +1,5 @@
+//! Tests of the DFusion checkpoints: resuming, exporting and locking them.
+
 use super::store::suffix;
 use super::*;
 use crate::dfusion::{

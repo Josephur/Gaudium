@@ -1,3 +1,5 @@
+//! The upload pipeline: a ring of pinned buffers that host threads fill while the card copies.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

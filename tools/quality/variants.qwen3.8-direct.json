@@ -4,7 +4,7 @@
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16"]},
   {"name": "bf16-kv8", "args": ["--precision", "bf16", "--kv-cache", "fp8"]},
-  {"name": "fp8", "args": ["--precision", "fp8", "--model", "{models}/Qwen3.8-27B-FP8"]},
+  {"name": "fp8", "args": ["--precision", "fp8", "--model", "{models}/Qwen3.8-27B-FP8", "--kv-cache", "bf16-fp8"]},
   {"name": "fp8-kv8", "args": ["--precision", "fp8", "--model", "{models}/Qwen3.8-27B-FP8", "--kv-cache", "fp8"]}
  ],
  "scoring_ctx": 8192,

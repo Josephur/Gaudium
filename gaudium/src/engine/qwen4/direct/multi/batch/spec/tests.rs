@@ -1,3 +1,5 @@
+//! Tests of the admission of paired JSONL requests.
+
 use super::*;
 use crate::engine::direct_owner::command::write_jsonl_result;
 

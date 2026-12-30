@@ -1,3 +1,5 @@
+//! Tests of weight patches: selectors, bounds and order.
+
 use super::*;
 
 fn patch(edits: &str) -> Result<Patch, String> {

@@ -3,7 +3,7 @@
  "model": "Qwen3-8B",
  "variants": [
   {"name": "bf16", "args": ["--precision", "bf16"]},
-  {"name": "fp8", "args": ["--precision", "fp8"]}
+  {"name": "fp8", "args": ["--precision", "fp8", "--kv-cache", "bf16-fp8"]}
  ],
  "scoring_ctx": 8192,
  "agreement_prompt": "Explain, in about two hundred words, why a bridge that charged its toll in salt rather than coin might have mattered to the villages around it.",

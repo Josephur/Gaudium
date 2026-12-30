@@ -1,3 +1,5 @@
+//! Tests of the drafter's plain operations.
+
 use super::*;
 use crate::engine::qwen4::direct::draft::{DraftPlan, Geometry, Layout};
 use crate::engine::qwen4::tests::{drafter_cfg, spec_35b};

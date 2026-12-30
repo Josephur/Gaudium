@@ -1,3 +1,5 @@
+//! What the parts of a writing program cost in nodes and scratch, and small steps they share.
+
 use crate::engine::direct_abi::Pinned;
 use crate::engine::nemochonk::cards::decode_cache::{MixerFormats, PinnedLauncher, StageDecodeUnit};
 use crate::engine::nemochonk::cards::fp8_linear::{fanout_scratch_bytes, linear_scratch_bytes};
