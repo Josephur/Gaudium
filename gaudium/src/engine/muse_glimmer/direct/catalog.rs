@@ -36,7 +36,7 @@ const MG_SOFTMAX_PIN: [u8; 48] = pin("c0017a7120650ddb33178a1d249a598031e375366f
 /// Rows a core takes of a 512-row attention kernel (a block's 256 rows for each KV head): the
 /// rows are independent, so the split only decides how many cores work, and 24 boxes use
 /// every core where 16 boxes of 32 rows left eight idle.
-// TODO(rusty-bends-overhaul): 512.div_ceil(ROW_BOX) == CORES, and every kernel launched with
+// TODO(proof #1217): 512.div_ceil(ROW_BOX) == CORES, and every kernel launched with
 // this split loops over the rows of its box without state from another row.
 const ROW_BOX: u32 = 512u32.div_ceil(24);
 const MG_ONLINE_SOFTMAX_PIN: [u8; 48] = pin("fc7b522b7ba6b8647fdaf71da7e7526e64d24d0c92aedb3ce77ec483b153b047ef594dc9c07cfd2ed8465ae8d184f2eb");
@@ -79,7 +79,7 @@ const ATTN_SCALE_BITS: u32 = ATTN_SCALE.to_bits();
 /// Prompt queries are scaled so that a score is in units of 1/512 octave (`engine::direct_pages`):
 /// the model's score scale times `512 log2 e`. Unit-RMS queries and keys of 128 channels bound a
 /// score by 128 times this factor, 32,343 units: inside the 2^15 the fixed-reference weights need.
-// TODO(rusty-bends-overhaul): prove 128 * PF_SCORE_UNITS < 32768 from the unit-RMS norms.
+// TODO(proof #1217): prove 128 * PF_SCORE_UNITS < 32768 from the unit-RMS norms.
 const PF_SCORE_UNITS: f32 = QK_SCALE * ATTN_SCALE * 512.0 * std::f32::consts::LOG2_E;
 pub(super) const PF_SCORE_UNITS_BITS: u32 = PF_SCORE_UNITS.to_bits();
 const OUT_MULT_BITS: u32 = OUT_MULT.to_bits();
@@ -295,7 +295,7 @@ pub(super) fn swiglu_t1() -> Program {
 /// Validator for paired-KV full-attention `mg_attn_prep_vp_gaudi2.o` supporting any
 /// `kv_chunks in 1..=MAX_CHUNKS` (`k_cache [128, 16384, 2, kv_chunks]`,
 /// `v_cache [256, 4096, kv_chunks * 4]`).
-// TODO(rusty-bends-overhaul): prove dynamic kv_chunks in 1..=MAX_CHUNKS keeps k_cache and
+// TODO(proof #1217): prove dynamic kv_chunks in 1..=MAX_CHUNKS keeps k_cache and
 // v_cache dense, cache-line aligned, and pairwise disjoint from all inputs and outputs.
 fn validate_attn_prep_vp_nope(
     sig: &crate::engine::direct_abi::Sig,
@@ -329,7 +329,7 @@ fn validate_attn_prep_vp_nope(
     let vp = args[vn].size[2];
     let k_dims = [HEAD_DIM, KV_CHUNK, N_KV_HEADS, kc];
     let v_dims = [2 * HEAD_DIM, 4096, vp];
-    // TODO(rusty-bends-overhaul): accept only whole chunks of the kernel's exact K width.
+    // TODO(proof #1217): accept only whole chunks of the kernel's exact K width.
     let Output(key) = sig.ops[kn] else { return Err(PacketError::Job) };
     let k_bytes = u64::from(HEAD_DIM) * u64::from(KV_CHUNK) * u64::from(N_KV_HEADS) * u64::from(kc) * key.bytes();
     let v_el = match sig.ops[vn] {
@@ -361,7 +361,7 @@ fn validate_attn_prep_vp_nope(
 }
 
 /// The prep normalizes each head before rotation. FP8 keys use 16 times the normalized vector.
-// TODO(rusty-bends-overhaul): the factor of 16 on FP8 K cancels the reciprocal on Q, preserving score units.
+// TODO(proof #1217): the factor of 16 on FP8 K cancels the reciprocal on Q, preserving score units.
 const fn score_units(key: g2cf_exec::tpc::Element) -> u32 {
     if matches!(key, Fp8_143) { (PF_SCORE_UNITS / 16.0).to_bits() } else { PF_SCORE_UNITS_BITS }
 }
@@ -729,7 +729,7 @@ const fn head_space(columns: u32, rows: u32) -> g2cf_exec::tpc::IndexSpace {
 /// input holds the block alone, as its product stores it. The output is declared whole, so a block's launch is ordered behind the
 /// one of the block before; columns past the vocabulary become -1000. Factor and cap come with the launch: the target's own, or a
 /// drafter's, which may cap nothing ([`super::spec::NO_SOFTCAP`]).
-// TODO(rusty-bends-overhaul): the launches of all blocks write each column of the whole rows once, and mask exactly the
+// TODO(proof #1217): the launches of all blocks write each column of the whole rows once, and mask exactly the
 // columns from VOCAB on, for every finite positive factor and cap.
 macro_rules! head_cap_prog {
     ($rows:expr, $j:expr) => {{
@@ -782,7 +782,7 @@ pub(super) fn copy_rows() -> Program {
 }
 
 /// Copy whole 256-byte vectors as opaque BF16 words. An FP8 vector spans two head rows.
-// TODO(rusty-bends-overhaul): the copy covers exactly 16*T*128 query elements in either width.
+// TODO(proof #1217): the copy covers exactly 16*T*128 query elements in either width.
 fn copy_queries(cache: Numbers, block: bool) -> Program {
     macro_rules! copy {
         ($n:expr, $box:expr) => {
@@ -875,7 +875,7 @@ fn valid_fp8_pow2_scale(bits: u32) -> bool {
     f.is_normal() && f > 0.0 && (bits & 0x007f_ffff) == 0
 }
 
-// TODO(rusty-bends-overhaul): prove each FP8 drafter producer checks dense tensor shapes,
+// TODO(proof #1217): prove each FP8 drafter producer checks dense tensor shapes,
 // fixed prefix scalars, and a finite positive power-of-two scale in its trailing scalar word.
 pub(super) fn dg_rmsnorm_both_rows() -> Program {
     const SIG: crate::engine::direct_abi::Sig = crate::engine::direct_abi::Sig {
@@ -1534,7 +1534,7 @@ pub(super) struct Slots {
 }
 
 impl Slots {
-    // TODO(rusty-bends-overhaul): prep, gate and output programs match cache and projection widths independently.
+    // TODO(proof #1217): prep, gate and output programs match cache and projection widths independently.
     pub(super) fn load_all(texts: &mut Texts, dir: &Path, formats: impl Into<Formats>) -> Result<Self> {
         let formats = formats.into();
         let cache = formats.cache;

@@ -184,7 +184,7 @@ fn ok(pass: bool) -> Result<(), PacketError> {
     if pass { Ok(()) } else { Err(PacketError::Job) }
 }
 
-// TODO(rusty-bends-overhaul): cursors writes word 0 of each 128-byte line g in 0..groups.
+// TODO(proof #1217): cursors writes word 0 of each 128-byte line g in 0..groups.
 fn cursors_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [cur, lines] = t else { return Err(PacketError::Job) };
     let (Some(cd), Some(ld)) = (dims(cur, I32, 1), dims(lines, I32, 2)) else {
@@ -212,9 +212,9 @@ pub(crate) fn softmax_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace
 /// the same weight in both.
 pub(crate) const SOFTMAX_F8_PERIOD: u32 = 4096;
 
-// TODO(rusty-bends-overhaul): attn_softmax16 and attn_softmax8 read [C, R, B] scores and cursor[0] and
+// TODO(proof #1217): attn_softmax16 and attn_softmax8 read [C, R, B] scores and cursor[0] and
 // write [C, R, B] weights of its build's element and [64, 2, R, B] F32 stats within their dense views.
-// TODO(rusty-bends-overhaul): a node's first key position is a multiple of 512, a block of attn_softmax8's rounding, so a key's
+// TODO(proof #1217): a node's first key position is a multiple of 512, a block of attn_softmax8's rounding, so a key's
 // weight depends on its position and not on the tile, block or lane that computes it.
 fn softmax_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [scores, cursor, probs, stats] = t else { return Err(PacketError::Job) };
@@ -258,7 +258,7 @@ fn softmax_ring_f8_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> R
     ring_contract(Fp8_143, t, scalars, sp)
 }
 
-// TODO(rusty-bends-overhaul): attn_softmax16_ring and attn_softmax8 -DRING read [ring, R, B] scores and cursor[0] and
+// TODO(proof #1217): attn_softmax16_ring and attn_softmax8 -DRING read [ring, R, B] scores and cursor[0] and
 // write [ring, R, B] weights of its build's element and [64, 2, R, B] F32 stats within their dense views.
 fn ring_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [scores, cursor, probs, stats] = t else { return Err(PacketError::Job) };
@@ -297,7 +297,7 @@ fn ring_contract(weights: Element, t: &[Tensor], scalars: &[u32], sp: &IndexSpac
 }
 
 /// The softmax of a drafted block: the operands of the plain one, `plain`, with the table of the block's rows behind the cursor.
-// TODO(rusty-bends-overhaul): the table holds a place and a mask for every row of a token block, which has at most `BLOCK` rows,
+// TODO(proof #1217): the table holds a place and a mask for every row of a token block, which has at most `BLOCK` rows,
 // and the outputs lie apart from it.
 fn block_contract(
     plain: fn(Element, &[Tensor], &[u32], &IndexSpace) -> Result<(), PacketError>,
@@ -314,7 +314,7 @@ fn block_contract(
     plain(weights, &[scores, cursor, probs, stats], scalars, sp)
 }
 
-// TODO(rusty-bends-overhaul): combine_vp reads head (g & 1) * 128..+128 from [256, R, G*nch]
+// TODO(proof #1217): combine_vp reads head (g & 1) * 128..+128 from [256, R, G*nch]
 // and writes [128, R, G] normalised F32 output.
 fn combine_vp_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [part, stats, ao] = t else { return Err(PacketError::Job) };
@@ -338,7 +338,7 @@ fn combine_vp_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result
         && disjoint(stats, ao))
 }
 
-// TODO(rusty-bends-overhaul): combine_vp_acc folds [256, R, G*nch] partials, nch at most the 4 pages
+// TODO(proof #1217): combine_vp_acc folds [256, R, G*nch] partials, nch at most the 4 pages
 // its kernel is unrolled for, into [128, R, G] ao_acc and [64, 2, R, G] stats_acc without aliasing
 // inputs and outputs.
 fn combine_vp_acc_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
@@ -374,7 +374,7 @@ fn combine_vp_acc_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Re
         && disjoint(ao_acc, st_acc))
 }
 
-// TODO(rusty-bends-overhaul): combine_finish reads [128, R, G] ao_acc and [64, 2, R, G] stats_acc
+// TODO(proof #1217): combine_finish reads [128, R, G] ao_acc and [64, 2, R, G] stats_acc
 // (nch = 1) and writes normalised [128, R, G] F32 output.
 fn combine_finish_contract(t: &[Tensor], scalars: &[u32], sp: &IndexSpace) -> Result<(), PacketError> {
     let [part, stats, ao] = t else { return Err(PacketError::Job) };
@@ -427,7 +427,7 @@ impl RowPageKernels<'_> {
     /// rows, drafted blocks and lanes then compute a row the same way. The weights are `128 P`; the
     /// softmax writes half their sum, so the division of the last merge gives twice the average of the
     /// stored values: the output itself where `V / 2` is stored.
-    // TODO(rusty-bends-overhaul): one load never mixes the two weight forms, so the stats a merge
+    // TODO(proof #1217): one load never mixes the two weight forms, so the stats a merge
     // reads always come from the softmax whose references it expects.
     pub(crate) fn with_cache(mut self, cache: Numbers) -> Self {
         self.cache = cache;
@@ -454,7 +454,7 @@ fn fp8(s: Span, stride: u32) -> Fp8Matrix {
     Fp8Matrix::new(s.address(), s.bytes(), stride, 7)
 }
 
-// TODO(rusty-bends-overhaul): Q and K have the same element width and the scores are always BF16.
+// TODO(proof #1217): Q and K have the same element width and the scores are always BF16.
 fn scores(cache: Numbers, rows: u32, dim: u32, keys: u32, q: Span, k: Span, sc: Span) -> Result<Gemm, Error> {
     let width = cache.key().bytes();
     let q = q.subspan(0, matrix_bytes(rows, dim, width))?;
@@ -606,7 +606,7 @@ pub(crate) fn stage_chunk_edma(
 
 /// The box of at most one box per core that leaves the fullest core the fewest rows, its row edge
 /// even so `ROW_PAIR` pairs every row.
-// TODO(rusty-bends-overhaul): the boxes are at most `CORES`, and every row pair lies in one box.
+// TODO(proof #1217): the boxes are at most `CORES`, and every row pair lies in one box.
 fn combine_box(rows: u32, groups: u32) -> [u32; 2] {
     let edge = |strips: u32| box_edge(rows, strips).next_multiple_of(2).min(rows);
     let boxes = (1..=CORES).map(|strips| {
@@ -687,7 +687,7 @@ pub(crate) struct RowPipeline<'a, 'k, const N: usize = 2> {
 }
 
 impl<'a, 'k, const N: usize> RowPipeline<'a, 'k, N> {
-    // TODO(rusty-bends-overhaul): all slots are pairwise disjoint, so `Q K^T[i]` never
+    // TODO(proof #1217): all slots are pairwise disjoint, so `Q K^T[i]` never
     // overwrites scores still read by `softmax[i-N]` and `softmax[i]` never overwrites
     // probabilities still read by `P V[i-N]`.
     pub(crate) fn new(

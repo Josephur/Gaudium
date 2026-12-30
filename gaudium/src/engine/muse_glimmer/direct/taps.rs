@@ -110,7 +110,7 @@ pub(super) fn retain_for(readers: Option<&DirectPlan>, capture: Option<&decode_c
     }))
 }
 
-// TODO(rusty-bends-overhaul): every view is a kept plane of the step
+// TODO(proof #1217): every view is a kept plane of the step
 // program of that width, or the leading chunks of one full-attention
 // layer's key cache up to the served context rounded to a chunk.
 pub(super) fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
@@ -133,7 +133,7 @@ pub(super) fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<
         .ok_or_else(|| format!("no kept query block of layer {unit} for a {width}-row step"))
 }
 
-// TODO(rusty-bends-overhaul): readers expose only whole chunks of K at the resolved width.
+// TODO(proof #1217): readers expose only whole chunks of K at the resolved width.
 pub(super) fn keys_span(layout: &ModelLayout, unit: u64, max_ctx: u64) -> Result<Span, String> {
     let layer = layout
         .layers
