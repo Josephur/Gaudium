@@ -1,0 +1,617 @@
+mod DraftRounding where
+-- What rounding may take from the draft budget (`safety::draft_budget`, the functions on `f64`).
+--
+-- The operations are those of OpenRattle's model of binary64: `val` is the exact value of a finite float, and `fl` rounds
+-- an exact result to the nearest float, ties to even. Nothing is assumed of a rounding error: the library proves that
+-- `fl` keeps order and errs by 2^-53 of its argument, or by half of the least float above 0. Here these errors are added up.
+from Prim.Native.Nat use suc, ℕ, ◌^◌, ◌*◌ as ◌*ℕ◌, ◌≤◌ as ◌≤ℕ◌
+from Rattle.gaudium_rt.specs use
+    From, admits, after_charge, beside, dearest_look, half, is_price, left_of, longest, margin, most, none, one, share, shortest
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary64, fin, fits, inf, nan
+from RattleFloats.Proofs.ErrorFree use
+    Good, Held-val, add_good, div-fits, in_range, mul_good, sub-fits, sub_good
+from RattleFloats.Proofs.Bounds use T_of_true, finite_between, true_of_T
+from RattleFloats.Proofs.FloatOps use Gives, div_made, le_iff, lt_iff, round_gives, sub_val
+from RattleFloats.Proofs.Patterns use Good_in_range
+from RattleFloats.Proofs.Rounding use fl-fl, fl_error, fl_error_normal, fl_mono, fl_nonneg
+from RattleFloats.Proofs.Whole use of_int_exact
+from RattleFloats.Solve.Rat use alike, atom, follows, lin, multiple, ring, ◌&◌, ◌✕◌
+from RattleFloats.Support.Numbers use T
+from RattleFloats.Value use IsFinite, fl, least_normal, underflow_error, val
+from RattleIntegers.Integer use pos
+from RattleSep.Proofs.Floats use rounded_same
+from RattleSep.Proofs.Ieee.Class use is_sign_negative-with_sign
+from RattleSep.Proofs.Ieee.Nan use is_nan-round
+from RattleSep.Proofs.Ieee.Numbers use eqb-suc-zero
+from RattleSep.Proofs.Ieee.Signs use with_sign-round
+from reals.Rational.Rat use abs, computes, inv, nat, ℚ, 𝟘, 𝟙, ◌*◌, ◌+◌, ◌-◌, ◌//◌, ◌/◌, ◌<◌, ◌≤◌
+from reals.Rational.RatFacts use inv-pos, mul-inv_of_pos
+from reals.Rational.RatLaws use nat_mono, stable, total, ℚ_algebra, ≤_dec, ≤_trans
+from reals.Solver.Order use abs_of_nonneg
+from std.Bool use Bool, cond, false, false≢true, not, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- ---- One rounding
+
+-- Half of the unit in the last place of 1, and a bound on what an underflow loses.
+abbrev u : ℚ
+u = 1 // (2 ^ 53)
+
+abbrev tiny : ℚ
+tiny = 1 // (2 ^ 100)
+
+abbrev r : ℚ → ℚ
+r = fl binary64
+
+tiny_is_more : underflow_error binary64 ≤ tiny
+unfolding computes
+tiny_is_more = tt
+
+near : (x : ℚ) → 𝟘 ≤ x → (r x ≤ x + u * x + tiny) × (x ≤ r x + u * x + tiny)
+near x nonneg =
+    let (above, below) = fl_error binary64 x in
+    let size = abs_of_nonneg ℚ_algebra x nonneg in
+    let scaled = ap (λ (z : ℚ). u * z) size in
+    (lin (above & scaled & tiny_is_more) (reify atom) unfold follows in tt,
+      lin (below & scaled & tiny_is_more) (reify atom) unfold follows in tt)
+
+wide : (x : ℚ) → 𝟘 ≤ x → x ≤ nat (2 ^ 60) → abs x ≤ nat (2 ^ 1020)
+wide x nonneg small =
+    subst (λ z. z ≤ nat (2 ^ 1020)) (sym (abs_of_nonneg ℚ_algebra x nonneg))
+      (≤_trans _ _ _ small (nat_mono (2 ^ 60) (2 ^ 1020) omega))
+
+-- ---- The sum of `saw`
+
+-- 0.007 as `f64` has it, which is s here, and the four numbers that are rounded behind it.
+abbrev s : ℚ
+s = 8070450532247929 // (2 ^ 60)
+
+abbrev m : ℚ
+m = 8070450532231545 // (2 ^ 60)
+
+mod _ (b q : ℚ) where
+  abbrev paid_in : ℚ
+  paid_in = r (s * q)
+
+  abbrev with_it : ℚ
+  with_it = r (b + paid_in)
+
+  abbrev with_token : ℚ
+  with_token = r (with_it + 𝟙)
+
+  abbrev with_kept : ℕ → ℚ
+  with_kept k = r (with_token + nat k)
+
+  mod _ (b_low : 𝟘 ≤ b) (b_high : b ≤ nat 16) (q_low : 𝟘 ≤ q) (q_high : q ≤ 𝟙 + b + 1 // (2 ^ 48)) where
+    first : (𝟘 ≤ s * q) × (𝟘 ≤ paid_in) × (paid_in ≤ s * q + u * (s * q) + tiny) × (s * q ≤ paid_in + u * (s * q) + tiny)
+    first =
+        let nonneg : 𝟘 ≤ s * q = lin q_low (reify atom) unfold follows in tt in
+        (nonneg, fl_nonneg binary64 _ nonneg, (near _ nonneg).0, (near _ nonneg).1)
+
+    second : (𝟘 ≤ b + paid_in) × (𝟘 ≤ with_it) × (with_it ≤ (b + paid_in) + u * (b + paid_in) + tiny) × (b + paid_in ≤ with_it + u * (b + paid_in) + tiny)
+    second =
+        let nonneg : 𝟘 ≤ b + paid_in = lin (b_low & first.1) (reify atom) unfold follows in tt in
+        (nonneg, fl_nonneg binary64 _ nonneg, (near _ nonneg).0, (near _ nonneg).1)
+
+    third : (𝟘 ≤ with_it + 𝟙) × (𝟘 ≤ with_token) × (with_token ≤ (with_it + 𝟙) + u * (with_it + 𝟙) + tiny) × (with_it + 𝟙 ≤ with_token + u * (with_it + 𝟙) + tiny)
+    third =
+        let nonneg : 𝟘 ≤ with_it + 𝟙 = lin second.1 (reify atom) unfold follows in tt in
+        (nonneg, fl_nonneg binary64 _ nonneg, (near _ nonneg).0, (near _ nonneg).1)
+
+    fourth : (k : ℕ) → (𝟘 ≤ with_token + nat k) × (𝟘 ≤ with_kept k) × (with_kept k ≤ (with_token + nat k) + u * (with_token + nat k) + tiny)
+    fourth k =
+        let nonneg : 𝟘 ≤ with_token + nat k =
+          lin (third.1 & nat_mono 0 k omega) (reify atom) unfold follows in tt in
+        (nonneg, fl_nonneg binary64 _ nonneg, (near _ nonneg).0)
+
+    -- Everything but the drafts that were kept leaves the margin already.
+    token_is_enough : m + q ≤ with_token
+    token_is_enough =
+        lin (b_low & b_high & q_low & q_high & first & second & third) (reify atom) unfold follows in tt
+
+    -- They only add to it: rounding keeps order, and `with_token` is a float.
+    kept_is_enough : (k : ℕ) → m + q ≤ with_kept k
+    kept_is_enough k =
+        let more : with_token ≤ with_token + nat k = lin (nat_mono 0 k omega) (reify atom) unfold follows in tt in
+        let kept : with_token ≤ with_kept k = subst (λ z. z ≤ with_kept k) (fl-fl binary64 _) (fl_mono binary64 _ _ more) in
+        lin (token_is_enough & kept) (reify atom) unfold follows in tt
+
+    -- The margin is a float, so the last rounding does not go below it.
+    left_is_enough : (k : ℕ) → r m ≡ m → m ≤ r (with_kept k - q)
+    left_is_enough k held =
+        let enough : m ≤ with_kept k - q = lin (kept_is_enough k) (reify atom) unfold follows in tt in
+        subst (λ z. z ≤ r (with_kept k - q)) held (fl_mono binary64 _ _ enough)
+
+    -- What all five roundings add at most, where up to 1000 drafts are kept.
+    nothing_forgiven : (k : ℕ) → k ≤ℕ 1000 → r (with_kept k - q) + q ≤ b + s * q + 𝟙 + nat k + 1 // (2 ^ 41)
+    nothing_forgiven k few =
+        let nonneg : 𝟘 ≤ with_kept k - q = lin (kept_is_enough k) (reify atom) unfold follows in tt in
+        lin (b_low & b_high & q_low & q_high & nat_mono 0 k omega & nat_mono k 1000 few & first & second & third & fourth k
+              & (near _ nonneg).0)
+          (reify atom) unfold follows in tt
+
+-- ---- Admission: what passes the rounded test is at most 2 ^ -48 above the balance
+
+admitted : (b q : ℚ) → 𝟘 ≤ b → b ≤ nat 16 → r (q - 𝟙) ≤ b → q ≤ 𝟙 + b + 1 // (2 ^ 48)
+admitted b q low high test = elim (≤_dec 𝟘 (q - 𝟙)) [
+  | inl nonneg ↦ lin (low & high & test & (near _ nonneg).1) (reify atom) unfold follows in tt
+  | inr negative ↦ lin (low & total _ _ negative) (reify atom) unfold follows in tt
+]
+
+-- ---- The floats that the rules name
+
+mod _ where
+  unfolding val fits computes
+
+  zero_is : Good none × (val none ≡ 𝟘)
+  zero_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  one_is : Good one × (val one ≡ 𝟙)
+  one_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  most_is : Good most × (val most ≡ nat 16)
+  most_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  half_is : Good half × (val half ≡ 1 // 2)
+  half_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  dearest_is : Good dearest_look × (val dearest_look ≡ 3 // 2)
+  dearest_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  share_is : Good share × (val share ≡ s)
+  share_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  margin_is : Good margin × (val margin ≡ m)
+  margin_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  shortest_is : Good shortest × (val shortest ≡ 1 // (2 ^ 1000))
+  shortest_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+  longest_is : Good longest × (val longest ≡ nat (2 ^ 1000))
+  longest_is = ((tt, tt), ring (reify atom) unfold alike in tt)
+
+margin_held : r m ≡ m
+margin_held = subst (λ z. r z ≡ z) margin_is.1 (Held-val margin margin_is.0)
+
+-- ---- Comparisons
+
+at_most : (x y : Float) → Good x → Good y → F.le x y ≡ true → val x ≤ val y
+at_most x y x_good y_good test = (le_iff x y x_good.0 y_good.0).0 (T_of_true _ test)
+
+is_at_most : (x y : Float) → Good x → Good y → val x ≤ val y → F.le x y ≡ true
+is_at_most x y x_good y_good order = true_of_T _ ((le_iff x y x_good.0 y_good.0).1 order)
+
+not_below : (x y : Float) → Good x → Good y → F.lt x y ≡ false → val y ≤ val x
+not_below x y x_good y_good test = stable _ _ λ above.
+    false≢true (sym test ∙ true_of_T _ ((lt_iff x y x_good.0 y_good.0).1 above))
+
+-- A float between two that are finite.
+pub between : (low high x : Float) → Good low → Good high → T (fits binary64 x) → From low high x → Good x × (val low ≤ val x) × (val x ≤ val high)
+between low high x low_good high_good fit (above, below) =
+    let good : Good x = (finite_between low high x low_good.0 high_good.0 above below, fit) in
+    (good, at_most low x low_good good above, at_most x high good high_good below)
+
+-- A balance: a float from 0 to 16.
+pub record Balance (b : Float) : Type 0 where
+  pub good : Good b
+  pub low : 𝟘 ≤ val b
+  pub high : val b ≤ nat 16
+
+pub balance_of : (b : Float) → T (fits binary64 b) → From none most b → Balance b
+balance_of b fit range =
+    let (good, low, high) = between none most b zero_is.0 most_is.0 fit range in
+    record {
+      good = good;
+      low = lin (low & zero_is.1) (reify atom) unfold follows in tt;
+      high = lin (high & most_is.1) (reify atom) unfold follows in tt;
+    }
+
+-- ---- Prices and their quotient
+
+pub price_of : (x : Float) → T (fits binary64 x) → is_price x ≡ true → Good x × (𝟘 < val x)
+price_of (nan _ _ _) _ never = absurd (false≢true never)
+price_of (inf _) _ never = absurd (false≢true never)
+price_of (fin t n e) fit above =
+    let positive = (lt_iff none (fin t n e) zero_is.0.0 tt).0 (T_of_true _ above) in
+    ((tt, fit), subst (λ z. z < val (fin t n e)) zero_is.1 positive)
+
+is_price_of : (x : Float) → Good x → 𝟘 < val x → is_price x ≡ true
+is_price_of (nan _ _ _) never _ = absurd never.0
+is_price_of (inf _) never _ = absurd never.0
+is_price_of (fin t n e) good positive =
+    true_of_T _ ((lt_iff none (fin t n e) zero_is.0.0 tt).1 (subst (λ z. z < val (fin t n e)) (sym zero_is.1) positive))
+
+nothing_below : (d : _) → F.lt none (fin false 0 d) ≡ false
+nothing_below _ = grind_qf
+
+rounded_sign : (a c : ℕ) → (F.is_nan (F.round binary64 false a c) ≡ false) × (F.is_sign_negative (F.round binary64 false a c) ≡ false)
+rounded_sign a c =
+    (is_nan-round binary64 false a c,
+      ap F.is_sign_negative (sym (with_sign-round false binary64 false a c))
+        ∙ is_sign_negative-with_sign false (F.round binary64 false a c))
+
+abbrev over : Float → Float → Float
+over = F.div binary64
+
+-- It is a number, and not below 0.
+quotient_sign : (x p : Float) → is_price x ≡ true → is_price p ≡ true → (F.is_nan (over x p) ≡ false) × (F.is_sign_negative (over x p) ≡ false)
+quotient_sign (fin false n e) (fin false (suc k) d) _ _ = 
+    rw (eqb-suc-zero k) (rounded_sign (n *ℕ F.up e *ℕ F.down d) (suc k *ℕ F.up d *ℕ F.down e))
+quotient_sign (fin true _ _) _ never _ = absurd (false≢true never)
+quotient_sign (nan _ _ _) _ never _ = absurd (false≢true never)
+quotient_sign (inf _) _ never _ = absurd (false≢true never)
+quotient_sign (fin false _ _) (fin false ℕ.zero _) _ never = absurd (false≢true (sym (nothing_below _) ∙ never))
+quotient_sign (fin false _ _) (fin true _ _) _ never = absurd (false≢true never)
+quotient_sign (fin false _ _) (nan _ _ _) _ never = absurd (false≢true never)
+quotient_sign (fin false _ _) (inf _) _ never = absurd (false≢true never)
+
+pub quotient : (x p : Float) → Good x → Good p → 𝟘 < val p → Gives binary64 (over x p) (val x / val p)
+quotient x p x_good p_good positive =
+    let nonzero : ¬ (val p ≡ 𝟘) = λ zero. lin (positive & zero) (reify atom) unfold follows in tt in
+    let (t, a, c, c_pos, result, value) = div_made binary64 x p x_good.0 p_good.0 nonzero in
+    subst₂ (Gives binary64) (sym result) (sym value) (round_gives binary64 t a c c_pos)
+
+quotient_nonneg : (x p : ℚ) → 𝟘 < x → 𝟘 < p → 𝟘 ≤ x / p
+quotient_nonneg x p x_pos p_pos = lin (x_pos ✕ inv-pos p p_pos) (reify atom) unfold follows in tt
+
+-- What one step is charged, in plain steps.
+pub record Steps (b x p : Float) : Type 0 where
+  pub good : Good (over x p)
+  pub low : 𝟘 ≤ val (over x p)
+  pub high : val (over x p) ≤ 𝟙 + val b + 1 // (2 ^ 48)
+
+-- ---- The test of `choose`: of an admitted step, the steps charged are finite, and 2 ^ -48 above the balance at most
+
+passes : (b d : Float) → Balance b → T (fits binary64 d) → F.is_nan d ≡ false → F.is_sign_negative d ≡ false
+    → (IsFinite d → 𝟘 ≤ val d)
+    → not (F.lt b (F.sub binary64 d one)) ≡ true
+    → Good d × (val d ≤ 𝟙 + val b + 1 // (2 ^ 48))
+passes _ (nan _ _ _) _ _ never _ _ _ = absurd (false≢true (sym never))
+passes _ (inf true) _ _ _ never _ _ = absurd (false≢true (sym never))
+passes (fin _ _ _) (inf false) _ _ _ _ _ never = absurd (false≢true never)
+passes (inf _) (inf false) balance _ _ _ _ _ = absurd balance.good.0
+passes (nan _ _ _) (inf false) balance _ _ _ _ _ = absurd balance.good.0
+passes b (fin t n e) balance fit _ _ nonneg test =
+    let d = fin t n e in
+    let good : Good d = (tt, fit) in
+    let (_, high) = Good_in_range d good in
+    let low = nonneg tt in
+    let (finite, value) =
+      sub_val binary64 d one tt one_is.0.0
+        (lin (low & one_is.1) (reify atom) unfold follows in tt, lin (high & one_is.1) (reify atom) unfold follows in tt) in
+    let below = not_below b (F.sub binary64 d one) balance.good (finite, sub-fits binary64 d one) (untrue _ test) in
+    let rounded : r (val d - 𝟙) ≤ val b =
+      subst (λ z. z ≤ val b) (value ∙ ap (λ z. r (val d - z)) one_is.1) below in
+    (good, admitted (val b) (val d) balance.low balance.high rounded)
+  where
+    untrue : (t : Bool) → not t ≡ true → t ≡ false
+    untrue false _ = refl
+    untrue true never = absurd (false≢true never)
+
+pub steps_admitted : (b x p : Float) → Balance b → T (fits binary64 x) → T (fits binary64 p)
+    → is_price x ≡ true → is_price p ≡ true → admits b x p ≡ true → Steps b x p
+steps_admitted b x p balance x_fits p_fits x_price p_price test =
+    let (x_good, x_pos) = price_of x x_fits x_price in
+    let (p_good, p_pos) = price_of p p_fits p_price in
+    let (number, sign) = quotient_sign x p x_price p_price in
+    let nonneg : IsFinite (over x p) → 𝟘 ≤ val (over x p) = λ finite.
+      subst (λ z. 𝟘 ≤ z) (sym (quotient x p x_good p_good p_pos (inr finite)).1)
+        (fl_nonneg binary64 _ (quotient_nonneg _ _ x_pos p_pos)) in
+    let (good, high) = passes b (over x p) balance (div-fits binary64 x p) number sign nonneg test in
+    record { good = good; low = nonneg good.0; high = high }
+
+-- ---- Steps whose price is known from its own bounds: a plain one, a look and a part
+
+steps_within : (b x p : Float) → Good x → Good p → 𝟘 < val x → 𝟘 < val p → val x / val p ≤ nat 20
+    → r (val x / val p) ≤ 𝟙 + val b + 1 // (2 ^ 48)
+    → Steps b x p
+steps_within b x p x_good p_good x_pos p_pos small high =
+    let nonneg = quotient_nonneg _ _ x_pos p_pos in
+    let few : val x / val p ≤ nat (2 ^ 60) = ≤_trans _ _ _ small (nat_mono 20 (2 ^ 60) omega) in
+    let (finite, value) = quotient x p x_good p_good p_pos (inl (in_range _ (wide _ nonneg few))) in
+    record {
+      good = (finite, div-fits binary64 x p);
+      low = subst (λ z. 𝟘 ≤ z) (sym value) (fl_nonneg binary64 _ nonneg);
+      high = subst (λ z. z ≤ 𝟙 + val b + 1 // (2 ^ 48)) (sym value) high;
+    }
+
+pub steps_plain : (b p : Float) → Balance b → T (fits binary64 p) → is_price p ≡ true → Steps b p p
+steps_plain b p balance p_fits p_price =
+    let (good, positive) = price_of p p_fits p_price in
+    let whole : val p / val p ≡ 𝟙 = mul-inv_of_pos _ positive in
+    let nonneg : 𝟘 ≤ val p / val p = lin whole (reify atom) unfold follows in tt in
+    steps_within b p p good good positive positive (lin whole (reify atom) unfold follows in tt)
+      (lin (whole & (near _ nonneg).0 & balance.low) (reify atom) unfold follows in tt)
+
+-- ---- The charge: `left_of` is the sum above, so it leaves the margin
+
+mod _ (b x p : Float) (balance : Balance b) (steps : Steps b x p) (k : ℕ) (few : k ≤ℕ 2 ^ 53) where
+  abbrev d : Float
+  d = over x p
+
+  left_good : Good (left_of b d k) × (val (left_of b d k) ≡ r (with_kept (val b) (val d) k - val d))
+  left_good =
+      let b_low = balance.low in
+      let b_high = balance.high in
+      let d_low = steps.low in
+      let d_high = steps.high in
+      let one_ = first _ _ b_low b_high d_low d_high in
+      let two = second _ _ b_low b_high d_low d_high in
+      let three = third _ _ b_low b_high d_low d_high in
+      let four = fourth _ _ b_low b_high d_low d_high k in
+      let enough = kept_is_enough _ _ b_low b_high d_low d_high k in
+      let kept = nat_mono k (2 ^ 53) few in
+      let limits = b_high & d_high & b_low & d_low in
+      let (mul_is, mul_val) = mul_good share d share_is.0 steps.good
+        (subst (λ z. abs (z * val d) ≤ nat (2 ^ 1020)) (sym share_is.1)
+          (wide _ one_.0 (lin limits (reify atom) unfold follows in tt))) in
+      let paid : val (F.mul binary64 share d) ≡ paid_in (val b) (val d) = mul_val ∙ ap (λ z. r (z * val d)) share_is.1 in
+      let (add_is, add_val) = add_good b _ balance.good mul_is
+        (subst (λ z. abs (val b + z) ≤ nat (2 ^ 1020)) (sym paid)
+          (wide _ two.0 (lin (limits & one_) (reify atom) unfold follows in tt))) in
+      let with_ : val (F.add binary64 b (F.mul binary64 share d)) ≡ with_it (val b) (val d) = add_val ∙ ap (λ z. r (val b + z)) paid in
+      let (token_is, token_val) = add_good _ one add_is one_is.0
+        (subst₂ (λ y z. abs (y + z) ≤ nat (2 ^ 1020)) (sym with_) (sym one_is.1)
+          (wide _ three.0 (lin (limits & one_ & two) (reify atom) unfold follows in tt))) in
+      let token = token_val ∙ λ i. r (with_ i + one_is.1 i) in
+      let (int_is, int_val) = of_int_exact (pos k) few in
+      let (kept_is, kept_val) = add_good _ _ token_is int_is
+        (subst₂ (λ y z. abs (y + z) ≤ nat (2 ^ 1020)) (sym token) (sym int_val)
+          (wide _ four.0 (lin (limits & one_ & two & three & kept) (reify atom) unfold follows in tt))) in
+      let kept_ = kept_val ∙ λ i. r (token i + int_val i) in
+      let nonneg : 𝟘 ≤ with_kept (val b) (val d) k - val d = lin enough (reify atom) unfold follows in tt in
+      let (left_is, left_val) = sub_good _ d kept_is steps.good
+        (subst (λ z. abs (z - val d) ≤ nat (2 ^ 1020)) (sym kept_)
+          (wide _ nonneg (lin (limits & one_ & two & three & four & kept) (reify atom) unfold follows in tt))) in
+      (left_is, left_val ∙ ap (λ z. r (z - val d)) kept_)
+
+  capped : (t : Bool) → F.lt (left_of b d k) most ≡ t → From margin most (cond t (left_of b d k) most)
+  capped true test =
+      let (good, value) = left_good in
+      let enough = left_is_enough _ _ balance.low balance.high steps.low steps.high k margin_held in
+      let below = (lt_iff _ most good.0 most_is.0.0).0 (T_of_true _ test) in
+      (is_at_most margin _ margin_is.0 good (lin (value & margin_is.1 & enough) (reify atom) unfold follows in tt),
+        is_at_most _ most good most_is.0 (total _ _ λ above. below (lin above (reify atom) unfold follows in tt)))
+  capped false _ =
+      (is_at_most margin most margin_is.0 most_is.0 (lin (margin_is.1 & most_is.1) (reify atom) unfold follows in tt),
+        is_at_most most most most_is.0 most_is.0 (lin most_is.1 (reify atom) unfold follows in tt))
+
+  pub margin_is_left : is_price x ≡ true → is_price p ≡ true → From margin most (after_charge b x p k)
+  margin_is_left x_price p_price = rw (x_price, p_price) (capped _ refl)
+
+  -- The charge is taken off in full, but for 2 ^ -41 plain steps.
+  pub charged_in_full : k ≤ℕ 1000 → is_price x ≡ true → is_price p ≡ true
+      → val (after_charge b x p k) + val d ≤ val b + val share * val d + 𝟙 + nat k + 1 // (2 ^ 41)
+  charged_in_full up_to x_price p_price = rw (x_price, p_price) (elim_least _ refl)
+    where
+      in_full : r (with_kept (val b) (val d) k - val d) + val d ≤ val b + s * val d + 𝟙 + nat k + 1 // (2 ^ 41)
+      in_full = nothing_forgiven _ _ balance.low balance.high steps.low steps.high k up_to
+
+      all : val (left_of b d k) + val d ≤ val b + val share * val d + 𝟙 + nat k + 1 // (2 ^ 41)
+      all = lin (left_good.1 & in_full & multiple (val d) share_is.1) (reify atom) unfold follows in tt
+
+      elim_least : (t : Bool) → F.lt (left_of b d k) most ≡ t
+          → val (cond t (left_of b d k) most) + val d ≤ val b + val share * val d + 𝟙 + nat k + 1 // (2 ^ 41)
+      elim_least true _ = all
+      elim_least false test =
+          lin (all & not_below _ most left_good.0 most_is.0 test) (reify atom) unfold follows in tt
+
+-- ---- What is left, whatever a step was
+
+pub weaker : (x : Float) → From margin most x → From none most x
+weaker x (above, below) =
+    let finite = finite_between margin most x margin_is.0.0 most_is.0.0 above below in
+    let order = (le_iff margin x margin_is.0.0 finite).0 (T_of_true _ above) in
+    (true_of_T _ ((le_iff none x zero_is.0.0 finite).1 (lin (order & margin_is.1 & zero_is.1) (reify atom) unfold follows in tt)),
+      below)
+
+-- A time that is no price is not charged, so it is enough to look at prices.
+pub not_overdrawn : (b x p : Float) (k : ℕ) → From none most b
+    → (is_price x ≡ true → is_price p ≡ true → From margin most (after_charge b x p k))
+    → From none most (after_charge b x p k)
+not_overdrawn b x p k range priced = both (is_price x) (is_price p) refl refl
+  where
+    both : (s t : Bool) → is_price x ≡ s → is_price p ≡ t → From none most (after_charge b x p k)
+    both true true x_price p_price = weaker (after_charge b x p k) (priced x_price p_price)
+    both true false x_price p_price = rw (x_price, p_price) range
+    both false _ x_price _ = rw x_price range
+
+mod _ (b x p : Float) (b_fits : T (fits binary64 b)) (x_fits : T (fits binary64 x)) (p_fits : T (fits binary64 p)) (range : From none most b) where
+  pub admitted_leaves : (k : ℕ) → k ≤ℕ 1000000 → admits b x p ≡ true → is_price x ≡ true → is_price p ≡ true
+      → From margin most (after_charge b x p k)
+  admitted_leaves k few test x_price p_price =
+      let balance = balance_of b b_fits range in
+      margin_is_left b x p balance (steps_admitted b x p balance x_fits p_fits x_price p_price test) k (omega only few) x_price p_price
+
+  pub plain_leaves : is_price p ≡ true → From margin most (after_charge b p p 0)
+  plain_leaves p_price =
+      let balance = balance_of b b_fits range in
+      margin_is_left b p p balance (steps_plain b p balance p_fits p_price) 0 omega p_price p_price
+
+  pub admitted_in_full : (k : ℕ) → k ≤ℕ 1000 → admits b x p ≡ true → is_price x ≡ true → is_price p ≡ true
+      → val (after_charge b x p k) + val (over x p) ≤ val b + val share * val (over x p) + 𝟙 + nat k + 1 // (2 ^ 41)
+  admitted_in_full k few test x_price p_price =
+      let balance = balance_of b b_fits range in
+      charged_in_full b x p balance (steps_admitted b x p balance x_fits p_fits x_price p_price test) k (omega only few) few x_price p_price
+
+-- ---- A look: beside a plain step of 2 ^ -1000 to 2 ^ 1000 ms the charge is 1.5 plain steps at most, but for two roundings
+
+near_normal : (x : ℚ) → 𝟘 ≤ x → least_normal binary64 ≤ x → (r x ≤ x + u * x) × (x ≤ r x + u * x)
+near_normal x nonneg normal =
+    let size = abs_of_nonneg ℚ_algebra x nonneg in
+    let (above, below) = fl_error_normal binary64 x (subst (λ z. least_normal binary64 ≤ z) (sym size) normal) in
+    let scaled = ap (λ (z : ℚ). u * z) size in
+    (lin (above & scaled) (reify atom) unfold follows in tt, lin (below & scaled) (reify atom) unfold follows in tt)
+
+normal_range : least_normal binary64 ≤ 1 // (2 ^ 1000)
+unfolding computes
+normal_range = tt
+
+mod _ (p : Float) (p_good : Good p) (p_low : 1 // (2 ^ 1000) ≤ val p) (p_high : val p ≤ nat (2 ^ 1000)) where
+  abbrev dearest : Float
+  dearest = F.mul binary64 dearest_look p
+
+  p_pos : 𝟘 < val p
+  p_pos = lin p_low (reify atom) unfold follows in tt
+
+  dearest_good : Good dearest × (val p ≤ val dearest) × (val dearest ≤ 3 // 2 * val p + u * (3 // 2 * val p))
+  dearest_good =
+      let nonneg : 𝟘 ≤ 3 // 2 * val p = lin p_low (reify atom) unfold follows in tt in
+      let (above, below) = near_normal _ nonneg (lin (p_low & normal_range) (reify atom) unfold follows in tt) in
+      let size : 3 // 2 * val p ≤ nat (2 ^ 1020) = lin p_high (reify atom) unfold follows in tt in
+      let (good, value) = mul_good dearest_look p dearest_is.0 p_good
+        (subst (λ z. abs (z * val p) ≤ nat (2 ^ 1020)) (sym dearest_is.1)
+          (subst (λ z. z ≤ nat (2 ^ 1020)) (sym (abs_of_nonneg ℚ_algebra _ nonneg)) size)) in
+      let is : val dearest ≡ r (3 // 2 * val p) = value ∙ ap (λ z. r (z * val p)) dearest_is.1 in
+      (good, lin (is & below & p_low) (reify atom) unfold follows in tt, lin (is & above) (reify atom) unfold follows in tt)
+
+  -- What a look that took x is charged: a time from `plain` to `dearest`, or no price at all.
+  charged_look : (x : Float) → T (fits binary64 x)
+      → (is_price (beside x p) ≡ false) ⊎ (Good (beside x p) × (val p ≤ val (beside x p)) × (val (beside x p) ≤ val dearest))
+  charged_look x fit = go x fit _ _ refl refl
+    where
+      go : (x : Float) → T (fits binary64 x) → (s t : Bool) → F.lt x p ≡ s → F.lt dearest x ≡ t
+          → let it = cond s p (cond t dearest x) in
+            (is_price it ≡ false) ⊎ (Good it × (val p ≤ val it) × (val it ≤ val dearest))
+      go _ _ true _ _ _ = inr (p_good, lin p_low (reify atom) unfold follows in tt, dearest_good.1)
+      go _ _ false true _ _ = inr (dearest_good.0, dearest_good.1, lin p_low (reify atom) unfold follows in tt)
+      go (nan _ _ _) _ false false _ _ = inl refl
+      go (inf _) _ false false _ _ = inl refl
+      go (fin t n e) fit false false first_ second_ =
+          inr ((tt, fit), not_below (fin t n e) p (tt, fit) p_good first_, not_below dearest (fin t n e) dearest_good.0 (tt, fit) second_)
+
+  look_steps : (b y : Float) → Balance b → 1 // 2 ≤ val b → Good y → val p ≤ val y → val y ≤ val dearest → Steps b y p
+  look_steps b y balance enough y_good low high =
+      let one_ : val p * inv (val p) ≡ 𝟙 = mul-inv_of_pos _ p_pos in
+      let up = inv-pos _ p_pos in
+      let most_ : val y ≤ 3 // 2 * val p + u * (3 // 2 * val p) = ≤_trans _ _ _ high dearest_good.2 in
+      let ratio : val y / val p ≤ 3 // 2 + u * 3 // 2 = lin (most_ ✕ up & one_) (reify atom) unfold follows in tt in
+      let y_pos : 𝟘 < val y = lin (low & p_low) (reify atom) unfold follows in tt in
+      let nonneg = quotient_nonneg _ _ y_pos p_pos in
+      steps_within b y p y_good p_good y_pos p_pos (lin ratio (reify atom) unfold follows in tt)
+        (lin (ratio & (near _ nonneg).0 & enough) (reify atom) unfold follows in tt)
+
+pub look_leaves : (b x p : Float) → T (fits binary64 b) → T (fits binary64 x) → T (fits binary64 p)
+    → From none most b → F.le half b ≡ true → From shortest longest p
+    → From none most (after_charge b (beside x p) p 0)
+look_leaves b x p b_fits x_fits p_fits range enough p_range =
+    let balance = balance_of b b_fits range in
+    let (p_good, p_low, p_high) = between shortest longest p shortest_is.0 longest_is.0 p_fits p_range in
+    let low : 1 // (2 ^ 1000) ≤ val p = subst (λ z. z ≤ val p) shortest_is.1 p_low in
+    let high : val p ≤ nat (2 ^ 1000) = subst (λ z. val p ≤ z) longest_is.1 p_high in
+    let paid : 1 // 2 ≤ val b = subst (λ z. z ≤ val b) half_is.1 (at_most half b half_is.0 balance.good enough) in
+    not_overdrawn b (beside x p) p 0 range λ price p_price. elim (charged_look p p_good low high x x_fits) [
+      | inl none_ ↦ absurd (false≢true (sym none_ ∙ price))
+      | inr (good, above, below) ↦
+          margin_is_left b (beside x p) p balance (look_steps p p_good low high b (beside x p) balance paid good above below) 0 omega price p_price
+    ]
+
+-- ---- A part of a shared step: it is charged as 1 + part, beside a plain step of 1
+
+pub part_leaves : (b part : Float) → T (fits binary64 b) → T (fits binary64 part)
+    → From none most b → From none b part → (k : ℕ) → k ≤ℕ 1000000
+    → From margin most (after_charge b (F.add binary64 one part) one k)
+part_leaves b part b_fits part_fits range part_range k few =
+    let balance = balance_of b b_fits range in
+    let (good, low, high) = between none b part zero_is.0 balance.good part_fits part_range in
+    let nonneg : 𝟘 ≤ 𝟙 + val part = lin (low & zero_is.1) (reify atom) unfold follows in tt in
+    let few_ : 𝟙 + val part ≤ nat (2 ^ 60) = lin (high & balance.high) (reify atom) unfold follows in tt in
+    let (all_good, value) = add_good one part one_is.0 good
+      (subst (λ z. abs (z + val part) ≤ nat (2 ^ 1020)) (sym one_is.1) (wide _ nonneg few_)) in
+    let all = F.add binary64 one part in
+    let is : val all ≡ r (𝟙 + val part) = value ∙ ap (λ z. r (z + val part)) one_is.1 in
+    let (up, down) = near _ nonneg in
+    let all_pos : 𝟘 < val all = lin (is & down & low & zero_is.1) (reify atom) unfold follows in tt in
+    let one_pos : 𝟘 < val one = lin one_is.1 (reify atom) unfold follows in tt in
+    let unit : 𝟙 * inv 𝟙 ≡ 𝟙 = mul-inv_of_pos 𝟙 (lin tt (reify atom) unfold follows in tt) in
+    let same : val all / val one ≡ val all =
+      ap (λ z. val all * inv z) one_is.1 ∙ lin (multiple (val all) unit) (reify atom) unfold follows in tt in
+    let once : r (val all / val one) ≡ val all = ap r same ∙ Held-val all all_good in
+    let steps = steps_within b all one all_good one_is.0 all_pos one_pos
+      (lin (same & is & up & high & balance.high) (reify atom) unfold follows in tt)
+      (lin (once & is & up & high & balance.high) (reify atom) unfold follows in tt) in
+    margin_is_left b all one balance steps k (omega only few) (is_price_of all all_good all_pos) refl
+
+-- ---- What the code computes. It may give any NaN where the rules name one, which no comparison sees.
+
+abbrev number : Float → Float
+number = F.canonicalize
+
+pub lt_number : (x y : Float) → F.lt x y ≡ F.lt x (number y)
+lt_number (nan _ _ _) _ = refl
+lt_number (inf _) (nan _ _ _) = refl
+lt_number (inf _) (inf _) = refl
+lt_number (inf _) (fin _ _ _) = refl
+lt_number (fin _ _ _) (nan _ _ _) = refl
+lt_number (fin _ _ _) (inf _) = refl
+lt_number (fin _ _ _) (fin _ _ _) = refl
+
+number_lt : (x y : Float) → F.lt x y ≡ F.lt (number x) y
+number_lt (nan _ _ _) _ = refl
+number_lt (inf _) _ = refl
+number_lt (fin _ _ _) _ = refl
+
+below_is_number : (x y : Float) → F.lt x y ≡ true → number x ≡ x
+below_is_number (nan _ _ _) _ never = absurd (false≢true never)
+below_is_number (inf _) _ _ = refl
+below_is_number (fin _ _ _) _ _ = refl
+
+div_number : (x y : Float) → over (number x) (number y) ≡ over x y
+div_number (nan _ _ _) _ = refl
+div_number (inf _) (nan _ _ _) = refl
+div_number (inf _) (inf _) = refl
+div_number (inf _) (fin _ _ _) = refl
+div_number (fin _ _ _) (nan _ _ _) = refl
+div_number (fin _ _ _) (inf _) = refl
+div_number (fin _ _ _) (fin _ _ _) = refl
+
+add_number_left : (x y : Float) → F.add binary64 (number x) y ≡ F.add binary64 x y
+add_number_left (nan _ _ _) _ = refl
+add_number_left (inf _) _ = refl
+add_number_left (fin _ _ _) _ = refl
+
+add_number_right : (x y : Float) → F.add binary64 x (number y) ≡ F.add binary64 x y
+add_number_right (nan _ _ _) _ = refl
+add_number_right (inf _) (nan _ _ _) = refl
+add_number_right (inf _) (inf _) = refl
+add_number_right (inf _) (fin _ _ _) = refl
+add_number_right (fin _ _ _) (nan _ _ _) = refl
+add_number_right (fin _ _ _) (inf _) = refl
+add_number_right (fin _ _ _) (fin _ _ _) = refl
+
+dearest_number : (y : Float) → F.mul binary64 dearest_look (number y) ≡ F.mul binary64 dearest_look y
+dearest_number (nan _ _ _) = refl
+dearest_number (inf _) = refl
+dearest_number (fin _ _ _) = refl
+
+-- The smaller of a result and a bound.
+pub smaller_is : (x y z : Float) → number x ≡ y → (t : Bool) → F.lt x z ≡ t → cond t x z ≡ cond (F.lt y z) y z
+smaller_is x y z same true test =
+    let is : x ≡ y = sym (below_is_number x z test) ∙ same in
+    subst (λ w. x ≡ cond (F.lt w z) w z) is (rw test refl)
+smaller_is x y z same false test =
+    let is : F.lt y z ≡ false = ap (λ w. F.lt w z) (sym same) ∙ sym (number_lt x z) ∙ test in rw is refl
+
+pub charge_number : (b x p : Float) (k : ℕ) → after_charge b x p k ≡ after_charge b (number x) p k
+charge_number _ (nan _ _ _) _ _ = refl
+charge_number _ (inf _) _ _ = refl
+charge_number _ (fin _ _ _) _ _ = refl
+
+-- The code reads each operand as an `f64` again, which it is already.
+pub read : (x y : Float) → T (fits binary64 x) → number x ≡ y → F.rounded binary64 x ≡ y
+read x y fit is = rounded_same binary64 x fit ∙ is
+
+pub div_read : (x y : Float) → T (fits binary64 x) → T (fits binary64 y) → over (F.rounded binary64 x) (F.rounded binary64 y) ≡ over x y
+div_read x y x_fits y_fits =
+    (λ i. over (rounded_same binary64 x x_fits i) (rounded_same binary64 y y_fits i)) ∙ div_number x y
+
+pub add_read_left : (x y : Float) → T (fits binary64 x) → F.add binary64 (F.rounded binary64 x) y ≡ F.add binary64 x y
+add_read_left x y fit = ap (λ z. F.add binary64 z y) (rounded_same binary64 x fit) ∙ add_number_left x y
+
+pub add_read_right : (x y : Float) → T (fits binary64 y) → F.add binary64 x (F.rounded binary64 y) ≡ F.add binary64 x y
+add_read_right x y fit = ap (F.add binary64 x) (rounded_same binary64 y fit) ∙ add_number_right x y
+
+pub dearest_read : (y : Float) → T (fits binary64 y) → F.mul binary64 dearest_look (F.rounded binary64 y) ≡ F.mul binary64 dearest_look y
+dearest_read y fit = ap (F.mul binary64 dearest_look) (rounded_same binary64 y fit) ∙ dearest_number y

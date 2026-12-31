@@ -2,8 +2,8 @@
 //! plain step or a step with drafts may run, who pays for a step that several requests share, and what is left behind it.
 //!
 //! In whole billionths of a plain step ([`PLAIN`]), so that each promise is one about the numbers themselves. The engine
-//! counts in `f64`: what its rounding may do is no part of these proofs (#1510). `with_a_margin` says how much there is
-//! room for.
+//! counts in `f64`: the functions whose names end in `_ms` do as it does, operation by operation, and are proved to keep
+//! the promise with all that is rounded.
 //!
 //! What a request can give is its *funds*: 0 where it has no part in the drafts, `LIMITLESS` where the user named its
 //! count, which has no budget, and its balance and 1 otherwise. It can pay whatever is less than its funds.
@@ -193,6 +193,80 @@ pub(crate) fn after_shared(funds: &[u64], lost: u64, at: usize) -> Left
     if split.found && pays(own, split.part) { after_rejected(balance, split.part) } else { Left { paid: true, balance } }
 }
 
+// ---- The same rules in `f64`, operation by operation as the engine has them. The contracts are about the floats
+// themselves: each operation rounds to the nearest one, ties to even, and an admitted step still leaves `margin`, which is
+// 0.007 less 2^-46. So rounding overdraws no balance, neither in the admission nor in the charge nor behind it.
+
+/// Whether a request with `balance` may take a step of `ms` where a plain one takes `plain`: the test in
+/// `DraftBudget::choose`.
+pub(crate) fn admits_ms(balance: f64, ms: f64, plain: f64) -> bool
+    ensures as_stated { result ≡ specs.admits balance ms plain }
+{
+    !(ms / plain - 1.0 > balance)
+}
+
+/// The balance behind a step that is charged `ms` where a plain one takes `plain`: `DraftBudget::saw`.
+pub(crate) fn after_ms(balance: f64, ms: f64, plain: f64, kept: u64) -> f64
+    ensures as_stated { result ≡ specs.after_charge balance ms plain kept }
+{
+    if !(ms.is_finite() && ms > 0.0 && plain.is_finite() && plain > 0.0) {
+        return balance;
+    }
+    let steps = ms / plain;
+    let left = balance + 0.007 * steps + 1.0 + kept as f64 - steps;
+    if left < 16.0 { left } else { 16.0 }
+}
+
+/// What a plain step with guesses beside it is charged that took `ms`: `StepTook::beside`.
+pub(crate) fn beside_ms(ms: f64, plain: f64) -> f64
+    ensures as_stated { result ≡ specs.beside ms plain }
+{
+    let dearest = 1.5 * plain;
+    if ms < plain {
+        plain
+    } else if ms > dearest {
+        dearest
+    } else {
+        ms
+    }
+}
+
+/// A step that keeps `kept` drafts, none at the worst, or the plain step in its stead where it is not admitted.
+/// Whatever the two times are, it never overdraws a balance.
+pub(crate) fn after_step_ms(balance: f64, ms: f64, plain: f64, kept: u64) -> f64
+    ensures never_overdrawn { specs.From specs.none specs.most balance → kept ≤ 1000000 → specs.From specs.none specs.most result }
+    ensures leaves_the_margin {
+        specs.From specs.none specs.most balance → kept ≤ 1000000 → specs.is_price ms ≡ true → specs.is_price plain ≡ true →
+        specs.From specs.margin specs.most result
+    }
+    ensures charged_in_full {
+        specs.From specs.none specs.most balance → kept ≤ 1000 → specs.is_price ms ≡ true → specs.is_price plain ≡ true →
+        specs.admits balance ms plain ≡ true → specs.InFull balance ms plain kept result
+    }
+{
+    if admits_ms(balance, ms, plain) { after_ms(balance, ms, plain, kept) } else { after_ms(balance, plain, plain, 0) }
+}
+
+/// A plain step beside which guesses are made where the balance allows them, whatever time `ms` it takes. It never
+/// overdraws a balance where a plain step takes 2^-1000 to 2^1000 ms. (Half of the least number above 0 is none, so 1.5 of
+/// it are 2 of it.)
+pub(crate) fn after_look_ms(balance: f64, ms: f64, plain: f64) -> f64
+    ensures never_overdrawn {
+        specs.From specs.none specs.most balance → specs.From specs.shortest specs.longest plain →
+        specs.From specs.none specs.most result
+    }
+{
+    if balance >= 0.5 { after_ms(balance, beside_ms(ms, plain), plain, 0) } else { after_ms(balance, plain, plain, 0) }
+}
+
+/// A step of several requests, of which this one pays `part` if its balance does (`DraftBudget::share` asks that of each
+/// that it charges). It never overdraws a balance.
+pub(crate) fn after_part_ms(balance: f64, part: f64, kept: u64) -> f64
+    ensures never_overdrawn { specs.From specs.none specs.most balance → kept ≤ 1000000 → specs.From specs.none specs.most result }
+{
+    if part >= 0.0 && part <= balance { after_ms(balance, 1.0 + part, 1.0, kept) } else { balance }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_draft_budget_funds(fixed: bool, balance: u64) -> u64 {
     funds(fixed, balance)
@@ -236,4 +310,19 @@ pub extern "C" fn gr_draft_budget_share(funds: &[u64], lost: u64, split: &mut Sh
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_draft_budget_after_shared(funds: &[u64], lost: u64, at: usize, left: &mut Left) {
     *left = after_shared(funds, lost, at);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after_step_ms(balance: f64, ms: f64, plain: f64, kept: u64) -> f64 {
+    after_step_ms(balance, ms, plain, kept)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after_look_ms(balance: f64, ms: f64, plain: f64) -> f64 {
+    after_look_ms(balance, ms, plain)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after_part_ms(balance: f64, part: f64, kept: u64) -> f64 {
+    after_part_ms(balance, part, kept)
 }

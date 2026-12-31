@@ -205,6 +205,24 @@ mod tests {
         assert!(drafted > 1000, "{drafted}");
     }
 
+    /// From a nanosecond to all that a clock counts, for steps and for the ones that others are guessed by, a plain step's
+    /// price is far inside 2^-1000 to 2^1000 ms, for which `draft_budget.rt` proves that no look overdraws a balance.
+    #[test]
+    fn prices_stay_where_the_budget_is_proved() {
+        let clock = [std::time::Duration::from_nanos(1), std::time::Duration::from_millis(9), std::time::Duration::MAX].map(|d| d.as_secs_f64() * 1e3);
+        for ms in clock {
+            for (rows, chunks) in [(1, 1), (8, 1), (8, 1 << 40)] {
+                let mut p = Pace::default();
+                for _ in 0..4 {
+                    p.took(1, chunks, rows, ms);
+                    for plain in [1, 64, 1 << 40].map(|nch| p.spent(8, [nch; 2]).plain) {
+                        assert!((2f64.powi(-1000)..=2f64.powi(1000)).contains(&plain), "{plain}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A host that has other work prepares for longer: what the last preparations took counts for the next.
     #[test]
     fn preparations_are_guessed_by_the_last_ones() {

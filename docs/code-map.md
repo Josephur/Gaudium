@@ -2260,7 +2260,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `card_queue.rs`: Who has the card, as `rt/src/safety/card_queue.rt` decides it
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
-- `draft_budget.rs`: What failing drafts may cost a request, as `rt/src/safety/draft_budget.rt` decides it, in whole billionths of a plain step
+- `draft_budget.rs`: What failing drafts may cost a request, as `rt/src/safety/draft_budget.rt` decides it, in whole billionths of a plain step, and in `f64` as the engine counts it
 - `draft_tokens.rs`: What a load makes of the number of draft tokens a request names, as `rt/src/safety/draft_tokens.rt` decides it
 - `heap_table.rs`: The table of the heap meter and what a frame is charged, as `rt/src/safety/heap_table.rt` decides it
 - `lanes.rs`: The life, the rows and the memory of the slots of an engine, as `rt/src/safety/lanes.rt` decides them

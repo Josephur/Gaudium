@@ -1,5 +1,5 @@
 //! What failing drafts may cost a request, as `rt/src/safety/draft_budget.rt` decides it, in whole billionths of a
-//! plain step.
+//! plain step, and in `f64` as the engine counts it.
 
 /// A plain step.
 pub const PLAIN: u64 = 1_000_000_000;
@@ -31,6 +31,9 @@ extern "C" {
     fn gr_draft_budget_after_rejected(balance: u64, part: u64, left: *mut Left);
     fn gr_draft_budget_share(funds: *const u64, len: usize, lost: u64, share: *mut Share);
     fn gr_draft_budget_after_shared(funds: *const u64, len: usize, lost: u64, at: usize, left: *mut Left);
+    fn gr_draft_budget_after_step_ms(balance: f64, ms: f64, plain: f64, kept: u64) -> f64;
+    fn gr_draft_budget_after_look_ms(balance: f64, ms: f64, plain: f64) -> f64;
+    fn gr_draft_budget_after_part_ms(balance: f64, part: f64, kept: u64) -> f64;
 }
 
 /// What a balance is behind a step, `None` where it did not pay for it.
@@ -95,4 +98,23 @@ pub fn share(funds: &[u64], lost: u64) -> Option<(u64, u64)> {
 pub fn after_shared(funds: &[u64], lost: u64, at: usize) -> Option<u64> {
     // SAFETY: as in `share`.
     left(|left| unsafe { gr_draft_budget_after_shared(funds.as_ptr(), funds.len(), lost, at, left) })
+}
+
+/// The balance in `f64` behind a step of `ms` that keeps `kept` drafts, where a plain one takes `plain`, or behind the
+/// plain step in its stead where the balance does not admit it.
+pub fn after_step_ms(balance: f64, ms: f64, plain: f64, kept: u64) -> f64 {
+    // SAFETY: plain numbers; the library never panics.
+    unsafe { gr_draft_budget_after_step_ms(balance, ms, plain, kept) }
+}
+
+/// The balance in `f64` behind a plain step that took `ms`, with guesses beside it where the balance allows them.
+pub fn after_look_ms(balance: f64, ms: f64, plain: f64) -> f64 {
+    // SAFETY: plain numbers; the library never panics.
+    unsafe { gr_draft_budget_after_look_ms(balance, ms, plain) }
+}
+
+/// The balance in `f64` behind a shared step that costs this request `part` where its balance pays for it.
+pub fn after_part_ms(balance: f64, part: f64, kept: u64) -> f64 {
+    // SAFETY: plain numbers; the library never panics.
+    unsafe { gr_draft_budget_after_part_ms(balance, part, kept) }
 }
