@@ -10,8 +10,9 @@ fn both_put_the_same_token_in_every_row() {
     for _ in 0..200_000 {
         let vocab = num(&mut d);
         let rows = near(&mut d, vocab);
-        let row = near(&mut d, rows.saturating_sub(d.below(130) as u64));
-        let eos = (d.below(5) > 0).then(|| near(&mut d, vocab.saturating_sub(d.below(260) as u64)));
+        let (back, eos_back) = (d.below(130) as u64, d.below(260) as u64);
+        let row = near(&mut d, rows.saturating_sub(back));
+        let eos = (d.below(5) > 0).then(|| near(&mut d, vocab.saturating_sub(eos_back)));
         let got = token(row, rows, vocab, eos);
         assert_eq!(got, ds_draft_token(row, rows, vocab, eos), "{row} {rows} {vocab} {eos:?}");
         assert!(rows < vocab || got == row);
