@@ -66,7 +66,8 @@ has one model or several.
 | `--hpu-smoke`, `--mme-selftest` | `--doctor --on-card DIR`, with the folder of the built kernels: the host checks, then a small calculation on the card, without a model. |
 | `--probe-copy`, `--probe-park-copy` | Leave them out: they timed copies that no engine makes. |
 | `--nic-firmware IMAGE --nic-selftest` | `--nic-selftest IMAGE` |
-| `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
+| `--prefix-park-gb`, `--prefix-park-rows` before `--generate` | Leave them out: prefix parking applies to `--serve` (for one model or several). For `--generate`, use `--prompt-store` or `--prefix-cache`. |
+| `--prefix-park-copy <d2d\|edma>` | Leave it out: removed because the Direct engines copy parked prefixes with their own programs. |
 | `--precision auto` | Leave `--precision` out for the format the checkpoint is stored in, or write the format. |
 | a GGUF file, `--spec mtp` on a Qwen model, `--kv-calibrate`, `--lm-head fp8` outside the Qwen3 family and NemoChonk, `--kv-cache k8v4` | See [Features that are still missing](outstanding-features.md). |
 

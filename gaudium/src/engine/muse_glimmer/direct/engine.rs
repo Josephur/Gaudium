@@ -2396,7 +2396,7 @@ mod tests {
         let state = prompt::slots_bytes(&l, 1);
         let slot = 7 * 26 * (8 << 20) + state;
         // 100,000 rows asked: seven whole chunks a slot; two slots' bytes asked hold two.
-        let ask = crate::prefix_park::Config { bytes: 2 * slot, rows: 100_000, copy: Default::default() };
+        let ask = crate::prefix_park::Config { bytes: 2 * slot, rows: 100_000 };
         let plan = prompt::park(&l, 4, None, Some(&ask), 0, None).unwrap().unwrap();
         assert_eq!((plan.slots, plan.slot_rows(), plan.slot_bytes), (2, 7 * 16_384, slot));
         // A worker told the plan rebuilds the same one, and refuses one its layout cannot hold.
@@ -2693,7 +2693,7 @@ mod tests {
         // the full context leaves the measured card room for every position a table can hold, and
         // parking takes no more than what is left
         c.prefix_slots = crate::engine::direct_prefix::MAX_SLOTS;
-        c.park = Some(crate::prefix_park::Config { bytes: 64 << 30, rows: 16_384, copy: Default::default() });
+        c.park = Some(crate::prefix_park::Config { bytes: 64 << 30, rows: 16_384 });
         assert_eq!(kept_config(&c, false).unwrap().prefix_slots, c.prefix_slots);
         let card = crate::engine::direct_hbm::limit().unwrap();
         let parked = park_for(&c, false).unwrap().unwrap().bytes();

@@ -916,7 +916,7 @@ pub(super) fn park_from(
     Ok(match (told, ask) {
         (Some((0, _)), _) | (None, None) => None,
         (Some((n, slot_rows)), _) => {
-            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() };
+            let all = crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows };
             let p = park_plan(&all, rows, tile, state_bytes, kept, 0, None)?;
             if p.slot_rows() != slot_rows || n > p.slots {
                 return Err("the parking plan a worker was told is not its layout's".into());
@@ -2508,8 +2508,8 @@ mod tests {
                 state_bytes: 128,
                 ring_bytes: 0,
             };
-            let one = park_tier_plan(&crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows, copy: Default::default() }, &g, 1, kept, 0, None).unwrap();
-            let asked = crate::prefix_park::Config { bytes: park_slots * one.slot_bytes, rows: slot_rows, copy: Default::default() };
+            let one = park_tier_plan(&crate::prefix_park::Config { bytes: u64::MAX, rows: slot_rows }, &g, 1, kept, 0, None).unwrap();
+            let asked = crate::prefix_park::Config { bytes: park_slots * one.slot_bytes, rows: slot_rows };
             let plan = match park_slots {
                 0 => ParkPlan { slots: 0, ..one },
                 _ => park_tier_plan(&asked, &g, 1, kept, 0, None).unwrap(),
@@ -3033,7 +3033,7 @@ mod tests {
         let live = [arena.persistent(8192, CACHE_LINE).unwrap(), arena.persistent(4096, CACHE_LINE).unwrap()];
         let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
         assert_eq!(rows.chunk_bytes().unwrap(), (chunk, 64));
-        let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1500, copy: Default::default() };
+        let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1500 };
         let plan = park_plan(&ask, &rows, 256, slot_bytes(&live), 4, 0, None).unwrap();
         assert_eq!(plan.slot_rows(), 2048, "rows asked, in whole chunks");
         assert_eq!(plan.runs, 3);
@@ -3079,7 +3079,7 @@ mod tests {
         let chunk = [64 * 1024u64, 64 * 1024, 16 * 1024, 4 * 1024];
         let caches: Vec<Span> = chunk.iter().map(|n| arena.persistent(4 * n, CACHE_LINE).unwrap()).collect();
         let rows = Rows { caches: caches.clone(), chunks: 4, chunk_rows: 1024, compact: None };
-        let ask = crate::prefix_park::Config { bytes: 1 << 20, rows: 1500, copy: Default::default() };
+        let ask = crate::prefix_park::Config { bytes: 1 << 20, rows: 1500 };
         let plan = park_plan(&ask, &rows, 128, 4096, 4, 0, None).unwrap();
         let all: u64 = chunk.iter().sum();
         assert_eq!((plan.runs, plan.slot_rows(), plan.slot_bytes), (1, 2048, 2 * all + 4096));

@@ -687,12 +687,7 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
                         prompt is parked up to its last kept position inside that; needs
   --prefix-park-gb for the same model
-  --prefix-park-copy <d2d|edma>
-                        How parked rows are copied on the card (default: d2d, the
-                        runtime's device-to-device copies). edma: the card's idle
-                        network DMA engines. The Direct engines, which are all there
-                        are, copy by their own eDMA programs and read neither value;
-                        needs --prefix-park-gb
+  --prefix-park-copy <d2d|edma>  Retired. Direct engines copy parked prefixes with their own programs.
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
