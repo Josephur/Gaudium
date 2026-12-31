@@ -589,9 +589,16 @@ impl Layout {
         })
     }
 
-    /// The model's vocabulary, as the programs' ids count it.
+    /// The rows of the model's vocabulary matrices on the card: an id below it names a row a
+    /// program may read.
     pub(super) fn vocab(&self) -> u32 {
         self.geom.vocab as u32
+    }
+
+    /// The model's tokens: the ids a request may hold and a reply may be made of. Fewer than
+    /// [`Self::vocab`] where they fill no whole blocks of 128.
+    pub(super) fn tokens(&self) -> u32 {
+        if self.geom.tokens == 0 { self.vocab() } else { self.geom.tokens as u32 }
     }
 
     /// Bytes of one hidden row in BF16.

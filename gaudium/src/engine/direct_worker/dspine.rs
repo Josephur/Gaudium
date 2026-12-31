@@ -75,8 +75,10 @@ pub(super) enum Source {
 
 pub(super) struct Client {
     pub(super) kind: Kind,
-    /// The served model's family, for the live report.
+    /// The served model's family.
     family: crate::model_spec::ModelFamily,
+    /// Its name in the live report.
+    label: &'static str,
     pub(super) max_ctx: u64,
     fp8: bool,
     /// The K/V format (`kv_cache::word`).
@@ -172,6 +174,7 @@ pub(crate) fn start_dspine(
     let client = Client {
         kind: Kind::DSpine,
         family: model.family,
+        label: ds::label(&model),
         max_ctx: cfg.max_ctx,
         fp8: model.fp8_weights,
         kv: crate::engine::kv_word(&model),
@@ -217,6 +220,7 @@ impl Client {
         Ok(Self {
             kind: Kind::DFlash2,
             family: crate::model_spec::ModelFamily::Qwen4Moe,
+            label: "Qwen4 Direct-SCAL",
             max_ctx: cfg.max_ctx,
             fp8: false,
             kv: 0,
@@ -732,7 +736,7 @@ impl Remote {
                 sampler.seed = w.recv()?;
                 sampler.coupled = w.flag()?;
                 sampler.draft_trunc = w.flag()?;
-                if kind != Kind::DSpine || rows || !ds::sampler::supported(&sampler) {
+                if kind != Kind::DSpine || rows || !ds::sampler::supported(&sampler, w.tail()) {
                     return Err(bad("unsupported sampling request"));
                 }
             } else {
@@ -894,11 +898,7 @@ impl Client {
         *state = State::Busy;
         live.begin_request(
             prompt.len() as u64,
-            if self.kind == Kind::DFlash2 {
-                "Qwen4 Direct-SCAL"
-            } else {
-                ds::label(self.family)
-            },
+            self.label,
             if pin == 0 {
                 "K=0"
             } else if self.seed {
@@ -971,7 +971,7 @@ impl Client {
             }
             w.respond(ctl)
         };
-        let sampled = self.kind == Kind::DSpine && ds::sampler::supported(p);
+        let sampled = self.kind == Kind::DSpine && ds::sampler::supported(p, w.tail());
         let mut reader =
             (self.kind == Kind::DSpine).then(|| ds::Readout::new(p, prompt.len(), w.vocab() as u64));
         let mut q4 = (self.kind == Kind::DFlash2).then(|| Picker::begin(p, prompt.len()));
@@ -1757,6 +1757,7 @@ pub(super) mod tests {
         });
         let mut client = Client {
             family: crate::model_spec::ModelFamily::Qwen35Dense,
+            label: "Qwen3.8 Direct-SCAL",
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: true,
@@ -1891,6 +1892,7 @@ pub(super) mod tests {
     fn seed_client() -> Client {
         Client {
             family: crate::model_spec::ModelFamily::Qwen35Dense,
+            label: "Qwen3.8 Direct-SCAL",
             kind: Kind::DSpine,
             max_ctx: 4096,
             fp8: false,

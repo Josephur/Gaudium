@@ -7,7 +7,7 @@ use super::helpers::{
     bool_field, checked_layers, f64_field, i32_field, str_field, u64_field, unknown_family,
 };
 use super::types::{
-    Gemma4Spec, Inkling2Spec, ModelFamily, ModelSpec, MoeSlots, MuseGlimmerSpec,
+    Gemma4Spec, Inkling2Spec, MiniCpmOSpec, ModelFamily, ModelSpec, MoeSlots, MuseGlimmerSpec,
     MuseGlimmerVisionSpec, PoolingType, Qwen4Spec, SpecError,
 };
 
@@ -72,6 +72,60 @@ pub(super) fn detect_family(
         Ok(ModelFamily::Qwen3)
     } else {
         Err(unknown_family(architecture, model_type))
+    }
+}
+
+/// Rows of the vocabulary matrices on the card of a model with `tokens` tokens. The kernels of
+/// the Qwen3 engine read them in blocks of 128, so its families get whole blocks: the rows a
+/// checkpoint does not have are zeros ([`ModelSpec::tokens`]). Every other family keeps its count,
+/// and its own rule for it.
+// TODO(proof #1217): the rows are whole blocks of 128, at least the tokens and fewer than 128 more.
+pub(super) fn vocab_rows(family: ModelFamily, tokens: u64) -> u64 {
+    match family {
+        ModelFamily::Qwen3 | ModelFamily::Qwen3Moe | ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe => {
+            crate::decisions::align128(tokens)
+        }
+        _ => tokens,
+    }
+}
+
+/// A MiniCPM-o file (`model_type: minicpmo`): a text decoder of another family with a picture
+/// encoder, an audio encoder and a speech decoder around it.
+pub(super) fn is_minicpm_o(model_type: &str) -> bool {
+    model_type == "minicpmo"
+}
+
+/// The family of the text decoder a MiniCPM-o file names (`text_model_type`; a file that names
+/// none has the dense one, as its publisher's reader has).
+// TODO(proof #1217): a text decoder whose tensors this build has no names for is refused, never
+// read as another family.
+pub(super) fn minicpm_o_text_family(text_model_type: &str) -> Result<ModelFamily, SpecError> {
+    match text_model_type {
+        "qwen3_5_moe_text" => Ok(ModelFamily::Qwen35Moe),
+        "" | "qwen3_5_text" => Ok(ModelFamily::Qwen35Dense),
+        other => Err(unknown_minicpm_o_text(other)),
+    }
+}
+
+pub(super) fn unknown_minicpm_o_text(text_model_type: &str) -> SpecError {
+    SpecError::Unsupported(format!(
+        "MiniCPM-o around a '{text_model_type}' text model (qwen3_5_moe_text and qwen3_5_text are read)"
+    ))
+}
+
+pub(super) fn parse_minicpm_o(root: &JsonValue) -> MiniCpmOSpec {
+    // a part is there when the file was saved with it and describes it
+    let has = |saved: &str, described: &str, default: bool| {
+        bool_field(root, saved, default) && root.get(described).and_then(JsonValue::as_object).is_some()
+    };
+    MiniCpmOSpec {
+        version: str_field(root, "version").to_owned(),
+        canvas_positions: str_field(root, "mrope_mode") == "canvas",
+        has_audio: has("init_audio", "audio_config", true),
+        has_speech: has("init_tts", "tts_config", false),
+        audio_pool_step: root.get("audio_pool_step").and_then(JsonValue::as_u64).unwrap_or(5),
+        audio_chunk_seconds: f64_field(root, "audio_chunk_length", 1.0),
+        duplex_slots: bool_field(root, "duplex_slot_protocol", false),
     }
 }
 
@@ -344,6 +398,7 @@ impl ModelSpec {
             hidden,
             intermediate,
             vocab,
+            tokens: vocab,
             n_layers,
             n_heads,
             n_kv_heads,
@@ -355,6 +410,7 @@ impl ModelSpec {
             stated_ctx,
             tie_word_embeddings: false,
             text_prefix: String::new(),
+            head_tensor: String::new(),
             attn_gate: false,
             norm_plus1: false,
             eos_token_ids: vec![2],
@@ -391,6 +447,7 @@ impl ModelSpec {
             inkling2: None,
             qwen4: None,
             muse_glimmer: None,
+            minicpm_o: None,
             nemochonk: Some(Box::new(nc)),
             is_embedding: false,
             pooling: PoolingType::Last,

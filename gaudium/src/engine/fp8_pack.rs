@@ -1229,15 +1229,29 @@ impl<'a> ExtPacker<'a> {
 
     /// The checkpoint's `lm_head` `[V, H]` as one planned matrix: device row `v` is the weights of
     /// vocabulary row `v`.
+    ///
+    /// A row behind the vocabulary ([`ModelSpec::tokens`]) is a row of zeros, as in the BF16 matrix
+    /// (`WeightPacker::vocab_rows`): its codes are zero and its scale is 1.
+    // TODO(proof #1217): device rows `0..tokens` are the checkpoint's in order, and every row
+    // from `tokens` up to `vocab` is the one row of zeros.
     fn lm_head_plan(&self) -> Result<MatPlan<'a>, String> {
+        /// A row of zeros, in BF16, for every width a readout has.
+        static ZEROS: [u8; 1 << 16] = [0; 1 << 16];
         let (v, h) = (self.spec.vocab, self.spec.hidden);
-        let s = self.src("lm_head.weight", v, h)?;
+        let tokens = u32::try_from(self.spec.tokens).ok().filter(|&t| t > 0 && u64::from(t) <= v);
+        let tokens = tokens.ok_or_else(|| format!("FP8 readout: {} tokens in {v} rows", self.spec.tokens))?;
+        let mut srcs = vec![self.src(&self.spec.head_tensor, u64::from(tokens), h)?];
+        if u64::from(tokens) < v {
+            let zeros = usize::try_from(h).ok().and_then(|h| ZEROS.get(..h.checked_mul(2)?));
+            let data = zeros.ok_or_else(|| format!("FP8 readout: no row of zeros of {h} channels"))?;
+            srcs.push(Src { data, scale: None, lazy: None, cols: h as usize });
+        }
         Ok(MatPlan {
             n: v as usize,
             k: h as usize,
             layout: Layout::Rows {
-                srcs: vec![s],
-                map: (0..v as u32).map(|i| (0, i)).collect(),
+                srcs,
+                map: (0..v as u32).map(|i| if i < tokens { (0, i) } else { (1, 0) }).collect(),
             },
         })
     }
@@ -2501,6 +2515,44 @@ mod tests {
         let p = ExtPacker::new(&store, &s, BTreeMap::new(), None);
         assert!(p.pack(CAST_CS, true).unwrap().unwrap_err().contains("absent.norm.weight"));
         let _ = fs::remove_dir_all(&cache);
+    }
+
+    /// A model whose tokens fill no whole blocks: the FP8 readout has the checkpoint's rows in
+    /// their order and rows of zeros behind them, with the codes and scales the same rows have in a
+    /// matrix of whole blocks.
+    #[test]
+    fn the_fp8_readout_has_rows_of_zeros_behind_the_tokens() {
+        use crate::engine::lm_head::{LmHeadPrecision, FP8_NAME, FP8_SCALE};
+        let mut spec = tiny_moe_spec();
+        (spec.fp8_weights, spec.lm_head) = (true, LmHeadPrecision::Fp8);
+        let (v, h) = (spec.vocab as usize, spec.hidden as usize);
+        let tokens = v - 24;
+        let wb: Vec<u8> = (0..v * h)
+            .flat_map(|i| f32_to_bf16_rne(((i * 31 % 257) as f32 - 128.0) / 64.0).to_le_bytes())
+            .collect();
+        let store_of = |tag: &str, rows: usize| {
+            write_store(tag, &[("lm_head.weight".to_string(), "BF16", vec![rows as u64, h as u64], wb[..rows * h * 2].to_vec())])
+        };
+        let (_whole_dir, whole) = store_of("lmtail_whole", v);
+        let (_short_dir, short) = store_of("lmtail_short", tokens);
+        let pack = |store: &SafetensorsStore, s: &ModelSpec| {
+            let p = ExtPacker::new(store, s, BTreeMap::new(), None);
+            let codes = p.pack(FP8_NAME, true).unwrap().map(|c| c.into_owned());
+            (codes, p.pack(FP8_SCALE, true).unwrap().map(|c| c.into_owned()))
+        };
+        let (all, all_scales) = pack(&whole, &spec);
+        let (all, all_scales) = (all.unwrap(), all_scales.unwrap());
+        let padded = ModelSpec { tokens: tokens as u64, ..spec.clone() };
+        let (codes, scales) = pack(&short, &padded);
+        let (codes, scales) = (codes.unwrap(), scales.unwrap());
+        assert_eq!((codes.len(), scales.len()), (v * h, v * 4));
+        assert_eq!(codes[..tokens * h], all[..tokens * h]);
+        assert_eq!(scales[..tokens * 4], all_scales[..tokens * 4]);
+        assert!(codes[tokens * h..].iter().all(|&c| c == 0));
+        assert!(scales[tokens * 4..].as_chunks::<4>().0.iter().all(|&s| f32::from_le_bytes(s) == 1.0));
+        // the checkpoint has to hold exactly the tokens
+        assert!(pack(&whole, &padded).0.unwrap_err().contains("expected"));
+        assert!(pack(&short, &spec).0.unwrap_err().contains("expected"));
     }
 
     /// A readout row of weights near 1e-37, and one row that holds an infinity or a NaN.

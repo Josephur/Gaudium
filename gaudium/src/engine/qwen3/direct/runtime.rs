@@ -827,7 +827,7 @@ impl Runner<'_> {
                 self.image_within(pos),
             ) != Some(ids.len())
             || (self.layout.geom.recurs() && !pos.is_multiple_of(128))
-            || ids.iter().any(|&id| id >= self.layout.vocab())
+            || ids.iter().any(|&id| id >= self.layout.tokens())
         {
             return Err("bad paired prompt".into());
         }
@@ -896,7 +896,7 @@ impl Runner<'_> {
         if ids.len() != 2 * T
             || !pos.is_multiple_of(T)
             || (pos + 2 * T) as u64 > self.layout.context()
-            || ids.iter().any(|&id| id >= self.layout.vocab())
+            || ids.iter().any(|&id| id >= self.layout.tokens())
         {
             return Err("bad paired 512-row tiles".into());
         }
@@ -1213,7 +1213,7 @@ impl Runner<'_> {
             || (wide && !pos.is_multiple_of(128))
             || (w == 512 && rows != 512)
             || pos > self.layout.context() as u32 - w
-            || ids.iter().any(|&id| id >= self.layout.vocab())
+            || ids.iter().any(|&id| id >= self.layout.tokens())
         {
             return Err("prompt tile out of bounds".into());
         }
@@ -1304,7 +1304,7 @@ impl Runner<'_> {
             }
             self.part(1, odd, RunPart::Head, 0)?;
             let id = self.get("tokens", 1)?[0];
-            if id >= self.layout.vocab() {
+            if id >= self.layout.tokens() {
                 return Err("invalid prefill vote".into());
             }
             votes[rows - 1] = id;
@@ -1359,7 +1359,7 @@ impl Runner<'_> {
         if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
             stats[0].readout += start.elapsed();
         }
-        if tokens.iter().any(|&v| v >= self.layout.vocab()) {
+        if tokens.iter().any(|&v| v >= self.layout.tokens()) {
             return Err(format!("invalid token at {pos}/{w} {tokens:?}").into());
         }
         Ok(tokens)
@@ -1471,24 +1471,27 @@ impl Runner<'_> {
         Failed::not_finite(self.doubt)
     }
 
-    /// Row `index` of the last launch of `w` rows. `None`: its scores are not finite.
+    /// The scores of the tokens in row `index` of the last launch of `w` rows: the rows the card
+    /// holds behind the vocabulary stay there. `None`: a token's score is not finite.
     // TODO(proof #1217): the row index and byte extent must be
-    // inside this launch, even when the backing arena holds more rows.
+    // inside this launch, even when the backing arena holds more rows, and the scores returned
+    // are those of the model's tokens, one each.
     fn logits(&mut self, w: u32, index: usize) -> Result<Option<Vec<u16>>> {
         if !matches!(w, 1 | 8 | 16) || index >= w as usize {
             return Err("invalid logit row".into());
         }
         let stride = self.layout.geom.vocab * 2;
+        let tokens = u64::from(self.layout.tokens());
         let offset = self.checked("logits", stride * u64::from(w))? + index as u64 * stride;
         self.s.audit_sobs()?;
-        let bytes = self.s.download_range(self.slab, offset, stride)?;
+        let bytes = self.s.download_range(self.slab, offset, tokens * 2)?;
         let row: Vec<u16> = bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|&x| u16::from_le_bytes(x))
             .collect();
-        if row.len() as u64 != self.layout.geom.vocab {
+        if row.len() as u64 != tokens {
             return Err("invalid Direct logit row".into());
         }
         Ok(crate::logit_row::finite(&row).then_some(row))
@@ -1885,7 +1888,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
     };
     let files = Checkpoints::open(&cfg.model_dir, draft, &load.model, cfg.verbose)?;
     let act = super::stream::upload_scales(cfg, &load.model)?;
-    let first_special = crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.vocab());
+    let first_special = crate::tokenizer::tiktoken::first_added_token(&cfg.model_dir).unwrap_or(layout.tokens());
     let mut encoder = match (&load.vision, &tower) {
         (Some(vs), None) => Some(Encoder::Host(Box::new(HostVision::load(
             &files.model,
@@ -2639,7 +2642,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             }
             live.begin_request(
                 request.prompt.len() as u64,
-                super::engine::label(load.model.family),
+                super::engine::label(&load.model),
                 if request.widths.is_empty() {
                     "K=0"
                 } else {
@@ -3176,13 +3179,17 @@ impl Runner<'_> {
             })?;
             return Ok(done(GenReport { method: "FP8 calibration".into(), ..read }, None));
         }
-        let mut reader = Readout::new(p, prompt, load.model.vocab);
+        // The host picks among the tokens, and the card where its sampler leaves out the rows behind
+        // them (`lm_head::device_bars_tail`).
+        let tokens = u64::from(self.layout.tokens());
+        let tail = self.layout.tokens() < self.layout.vocab();
+        let mut reader = Readout::new(p, prompt, tokens);
         let remote = load.remote.as_deref();
-        let device_sample = super::sampler::supported(p) && !remote.is_some_and(|c| c.needs_row());
+        let device_sample = super::sampler::supported(p, tail) && !remote.is_some_and(|c| c.needs_row());
         let needs_logits =
             !device_sample && remote.map_or_else(|| reader.needs_logits(), |c| c.needs_row());
         if device_sample {
-            let d = crate::engine::shared::sampling::dev_params(p, load.model.vocab);
+            let d = crate::engine::shared::sampling::dev_params(p, tokens);
             self.put("samp_f", &d.f.map(f32::to_bits))?;
             self.put("samp_i", &d.i.map(|i| i as u32))?;
             self.put("samp_rsel", &[0])?;
@@ -3420,7 +3427,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
                 self.part(1, odd, RunPart::Head, 0)?;
                 let vote = self.get("tokens", 1)?;
-                if vote[0] >= self.layout.vocab() {
+                if vote[0] >= self.layout.tokens() {
                     return Err("invalid cached prediction".into());
                 }
                 vote
@@ -3565,7 +3572,7 @@ impl Runner<'_> {
                     self.put("samp_pos0", &[base as u32])?;
                     self.read_out(width, false, &mut reading)?;
                     let ids = self.get("tokens", width)?;
-                    if ids.iter().any(|&i| i >= self.layout.vocab()) {
+                    if ids.iter().any(|&i| i >= self.layout.tokens()) {
                         return Err("invalid sampling result".into());
                     }
                     votes[first..covered].copy_from_slice(&ids);
@@ -3637,7 +3644,7 @@ impl Runner<'_> {
                             Err(e) => return Ok(Event::Rejected(e)),
                         }
                     };
-                    if !(0..self.layout.vocab() as i32).contains(&choice.token) {
+                    if !(0..self.layout.tokens() as i32).contains(&choice.token) {
                         return Err("out of range Direct target pick".into());
                     }
                     votes[i] = choice.token as u32;
@@ -4692,7 +4699,7 @@ mod prompt_tests {
             fn max_ctx(&self) -> usize { self.layout.context() as usize }
             fn eos_ids(&self) -> &[u32] { &[] }
             fn method(&self) -> &'static str { "mock-serial" }
-            fn vocab(&self) -> [usize; 2] { [self.layout.vocab() as usize; 2] }
+            fn vocab(&self) -> [usize; 2] { [self.layout.vocab() as usize, self.layout.tokens() as usize] }
             fn tile_rows(&self) -> Option<usize> { Some(self.layout.prompt_rows as usize) }
             fn tiled_rows(&self, len: usize) -> usize { len }
 

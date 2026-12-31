@@ -137,7 +137,7 @@ impl Worker {
         let tokens: usize = texts.iter().map(Vec::len).sum();
         let stop = || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) || crate::signals::term_requested();
         self.state = State::Busy;
-        self.live.begin_request(tokens as u64, crate::engine::qwen3::direct::label(self.spec.family), "embeddings");
+        self.live.begin_request(tokens as u64, crate::engine::qwen3::direct::label(&self.spec), "embeddings");
         let dims = opts.dimensions.unwrap_or(self.spec.hidden as usize);
         let images = std::mem::take(&mut self.ds.pending_texts);
         let result = exchange(&mut self.link, texts, images, opts, dims, &stop, &mut |rows| self.live.prefill_progress(rows));

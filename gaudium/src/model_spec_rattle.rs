@@ -27,6 +27,7 @@ fn error(w: Wrong) -> SpecError {
         Wrong::YarnOriginal { older } => yarn_without_original(key(older)),
         Wrong::RopeType { older, name } => unknown_rope_type(key(older), &name),
         Wrong::NemoChonk => unreachable!("read in Rust"),
+        Wrong::MiniCpmOText(name) => unknown_minicpm_o_text(&name),
     }
 }
 
@@ -76,7 +77,8 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
         is_embedding: t.is_embedding,
         hidden: t.hidden,
         intermediate: t.intermediate,
-        vocab: t.vocab,
+        vocab: families::vocab_rows(family, t.vocab),
+        tokens: t.vocab,
         n_layers: t.n_layers,
         n_heads: t.n_heads,
         n_kv_heads: t.n_kv_heads,
@@ -96,12 +98,16 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
         rope_yarn: yarn(t.yarn),
         stated_ctx: (t.stated_ctx > 0).then_some(t.stated_ctx),
         tie_word_embeddings: t.tied,
-        text_prefix: match (family, t.has_text_config) {
-            (ModelFamily::Inkling2, _) => INKLING2_PREFIX,
-            (_, true) => "model.language_model.",
-            (_, false) => "model.",
-        }
-        .to_owned(),
+        text_prefix: match (t.minicpm_o, family, t.has_text_config) {
+            (true, ..) => format!("{MINICPM_O_ROOT}model."),
+            (_, ModelFamily::Inkling2, _) => INKLING2_PREFIX.to_owned(),
+            (_, _, true) => "model.language_model.".to_owned(),
+            (_, _, false) => "model.".to_owned(),
+        },
+        head_tensor: match t.minicpm_o {
+            true => format!("{MINICPM_O_ROOT}lm_head.weight"),
+            false => "lm_head.weight".to_owned(),
+        },
         attn_gate: matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe),
         norm_plus1: matches!(family, ModelFamily::Qwen35Dense | ModelFamily::Qwen35Moe | ModelFamily::Qwen4Moe | ModelFamily::MuseGlimmer),
         eos_token_ids: s.numbers(t.eos).map(|id| id as i32).collect(),
@@ -171,6 +177,15 @@ pub fn from_config_json(text: &str) -> Result<ModelSpec, SpecError> {
             ple_layer_ids: s.numbers(s.qwen4.ple_layer_ids).collect(),
         }),
         nemochonk: None,
+        minicpm_o: t.minicpm_o.then(|| MiniCpmOSpec {
+            version: s.minicpm_o_version(),
+            canvas_positions: s.minicpm_o.canvas_positions,
+            has_audio: s.minicpm_o.has_audio,
+            has_speech: s.minicpm_o.has_speech,
+            audio_pool_step: s.minicpm_o.audio_pool_step,
+            audio_chunk_seconds: s.minicpm_o.audio_chunk_seconds,
+            duplex_slots: s.minicpm_o.duplex_slots,
+        }),
         muse_glimmer: (family == ModelFamily::MuseGlimmer).then(|| muse_glimmer(&s)),
         pooling: PoolingType::parse(&s.pooling()).unwrap_or(PoolingType::Last),
         disk_format: None,

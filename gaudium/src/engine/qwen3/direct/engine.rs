@@ -476,9 +476,11 @@ pub(crate) fn with_values(model: ModelSpec, asked: Option<bool>) -> Reply<ModelS
     Ok(model)
 }
 
-/// The name of a request of `model` in the live report.
-pub(crate) fn label(family: ModelFamily) -> &'static str {
-    match family {
+/// The name of a request of `model` in the live report: its family's, or that of the checkpoint
+/// which holds a decoder of the family beside other parts.
+pub(crate) fn label(model: &ModelSpec) -> &'static str {
+    match model.family {
+        _ if model.minicpm_o.is_some() => "MiniCPM-o Direct-SCAL",
         ModelFamily::Qwen35Dense => "Qwen3.8 Direct-SCAL",
         ModelFamily::Qwen35Moe => "Qwen3.6 Direct-SCAL",
         _ => "Qwen3 Direct-SCAL",
@@ -518,6 +520,24 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
             return Err(format!("Direct Qwen3.6 with routed experts does not support {what} yet"));
         }
         super::batch::passes(cfg.lanes)?;
+    }
+    // A model whose tokens fill no whole blocks of 128 has rows on the card behind its vocabulary.
+    // The readout that keeps them out of a reply (`lm_head::add_lm_head`) is in the programs of one
+    // lane, which a drafter's own readout and the programs of several lanes do not have yet.
+    // TODO(proof #1217): no load passes whose programs score a reply's tokens without the tail rows.
+    if model.tokens < model.vocab {
+        let missing = [(cfg.lanes > 1, "several lanes"), (cfg.spec.is_some(), "a drafter"), (embeds, "embeddings")];
+        if let Some((_, part)) = missing.iter().find(|(on, _)| *on) {
+            return Err(format!(
+                "Direct {what} does not support {part} yet for a model of {} tokens, which fill no whole blocks of 128 (#1559): one lane without a drafter serves it",
+                model.tokens
+            ));
+        }
+    }
+    if model.minicpm_o.is_some() && cfg.vision_max_patches > 0 {
+        return Err(format!(
+            "Direct {what} does not read the images of a MiniCPM-o model yet (#1560): --no-vision, or --model-vision <id>=off, serves its text"
+        ));
     }
     if embeds {
         if cfg.lanes == 0 {
@@ -1404,7 +1424,7 @@ impl GenEngine for Engine {
         if !self.model.is_embedding {
             return Err("model does not support embeddings".into());
         }
-        crate::engine::embed::check_inputs(inputs, opts, self.model.vocab, self.model.hidden, self.max_ctx)?;
+        crate::engine::embed::check_inputs(inputs, opts, self.model.tokens, self.model.hidden, self.max_ctx)?;
         if inputs.is_empty() {
             return Ok(EmbedReport::default());
         }
@@ -1501,7 +1521,7 @@ impl GenEngine for Engine {
             || prompt
                 .iter()
                 .chain(p.force_tokens.iter().flatten())
-                .any(|&t| t < 0 || t as u64 >= self.model.vocab)
+                .any(|&t| t < 0 || t as u64 >= self.model.tokens)
         {
             return Err(
                 "Direct Qwen3.8 needs a nonempty prompt and in-vocabulary token IDs".into(),

@@ -48,9 +48,13 @@ const ROW_LIST: &str = "gaudium_row_list";
 pub(super) fn reads_out(guid: &str) -> bool {
     matches!(guid, "gaudium_samp_bmax" | ROW_LIST)
 }
-pub(crate) fn supported(p: &crate::engine::GenParams) -> bool {
+/// Whether the card draws the tokens of a request. `tail`: the model has rows behind its
+/// vocabulary, which the card's sampler leaves out up to a temperature only
+/// (`lm_head::device_bars_tail`); above it the host draws, from the scores of the tokens alone.
+pub(crate) fn supported(p: &crate::engine::GenParams, tail: bool) -> bool {
     p.temperature > 0.
         && p.temperature.is_finite()
+        && (!tail || crate::engine::lm_head::device_bars_tail(p.temperature))
         && p.temperature.recip().is_finite()
         && p.top_p.is_finite()
         && p.min_p.is_finite()

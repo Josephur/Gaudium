@@ -2380,6 +2380,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `lm-head-fp8.md`: Opt-in FP8 readout matrix (`--lm-head`)
 - `mcp-proxy-https.md`: The MCP proxy and HTTPS
 - `mind-reader.md`: Mind reader (`--mind-reader`)
+- `minicpm-o.md`: MiniCPM-o 5.5
 - `module-ownership.md`: Module ownership checks
 - `nic-cores.md`: Work on the idle NIC cores
 - `observatory.md`: Direct inference observatory

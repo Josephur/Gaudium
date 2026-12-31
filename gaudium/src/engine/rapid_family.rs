@@ -1924,7 +1924,7 @@ fn handle_family_workload(
             ));
         }
         if let Ok(spec) = crate::engine::model_spec(&c.model) {
-            if let Err(e) = check_tokens(&encoded, spec.vocab) {
+            if let Err(e) = check_tokens(&encoded, spec.tokens) {
                 return Ok((
                     live_wire::refused_json("workload", "workload", "refused", &e, None),
                     false,

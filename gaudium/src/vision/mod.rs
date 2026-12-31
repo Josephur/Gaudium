@@ -251,9 +251,10 @@ pub fn model_with_tower(path: &Path) -> Option<crate::model_spec::ModelSpec> {
     } else {
         return None;
     };
+    // (no engine runs the tower of a MiniCPM-o file yet, #1560: it is served as text)
     crate::model_spec::ModelSpec::from_config_file(cfg_path)
         .ok()
-        .filter(|s| s.has_vision)
+        .filter(|s| s.has_vision && s.minicpm_o.is_none())
 }
 
 impl VisionSpec {

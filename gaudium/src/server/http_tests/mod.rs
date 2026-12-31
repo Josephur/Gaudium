@@ -20,6 +20,8 @@ pub(super) mod embed_http_tests;
 mod formats_tests;
 #[path = "../holo4_tests.rs"]
 mod holo4_tests;
+#[path = "../minicpm_o_tests.rs"]
+mod minicpm_o_tests;
 #[path = "../registry_tests.rs"]
 mod registry_tests;
 

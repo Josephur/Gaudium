@@ -239,12 +239,12 @@ impl ModelText {
         }
     }
 
-    /// The tokenizer, refused when it names a token id the model's embedding (`spec.vocab`
-    /// rows) has no row for ([`check_token_rows`]). Every load that runs a model reads its
-    /// tokenizer here.
+    /// The tokenizer, refused when it names a token id the model's embedding (`spec.tokens`
+    /// rows of the checkpoint) has no row for ([`check_token_rows`]). Every load that runs a model
+    /// reads its tokenizer here.
     pub fn tokenizer_for(&self, spec: &ModelSpec) -> Result<Tokenizer, String> {
         let tok = self.tokenizer()?;
-        check_token_rows(tok.vocab_size() as u64, spec.vocab)?;
+        check_token_rows(tok.vocab_size() as u64, spec.tokens)?;
         Ok(tok)
     }
 
@@ -403,18 +403,31 @@ impl ModelText {
     }
 
     /// The token a text without a chat template starts with: the begin token of a model that names
-    /// one and does not say it adds none.
+    /// one and does not say it adds none. A byte-level `tokenizer.json` puts nothing around a text,
+    /// so a model with one gets its begin token only where it asks for it (a MiniCPM-o file names
+    /// its turn marker as begin token, and its tokenizer adds it to no text).
     pub fn begin_id(&self, tok: &Tokenizer) -> Option<i32> {
         if self.uses_tekken_protocol() {
             return tok.token_id(mistral_chat::BOS);
         }
         let cfg = self.chat_template().1?;
         let from_file = self.gguf.as_deref().and_then(|g| g.kv("tokenizer.ggml.add_bos_token")).and_then(|v| v.as_bool());
-        if from_file.or_else(|| cfg.get("add_bos_token").and_then(JsonValue::as_bool)) == Some(false) {
+        let adds = from_file.or_else(|| cfg.get("add_bos_token").and_then(JsonValue::as_bool));
+        if adds == Some(false) {
             return None;
         }
         let name = cfg.get("bos_token")?;
-        tok.token_id(name.as_str().or_else(|| name.get("content")?.as_str())?)
+        let id = tok.token_id(name.as_str().or_else(|| name.get("content")?.as_str())?)?;
+        (adds == Some(true) || !self.byte_level_file()).then_some(id)
+    }
+
+    /// Whether the checkpoint's `tokenizer.json` ends in the byte-level post-processor alone, which
+    /// adds no token to a text.
+    fn byte_level_file(&self) -> bool {
+        self.gguf.is_none()
+            && self.read_dir_file("tokenizer.json").and_then(|s| parse_json(&s).ok()).is_some_and(|t| {
+                t.get("post_processor").and_then(|p| p.get("type")).and_then(JsonValue::as_str) == Some("ByteLevel")
+            })
     }
 
     /// The tokens a model reads when `text` is a conversation: its first third a user message, its
@@ -946,10 +959,11 @@ mod tests {
             "linear_num_key_heads": 16, "linear_num_value_heads": 48, "linear_conv_kernel_dim": 4}}"#,
         )
         .unwrap();
-        spec.vocab = names;
+        spec.tokens = names;
         assert!(t.tokenizer_for(&spec).is_ok());
-        // the added token is the last id: one row fewer and a prompt could name it
-        spec.vocab = names - 1;
+        // the added token is the last id: one row fewer and a prompt could name it. (The rows the
+        // card holds behind the tokens are no rows of the checkpoint: `spec.vocab` stays.)
+        spec.tokens = names - 1;
         let e = t.tokenizer_for(&spec).err().expect("refused");
         assert!(e.contains(&format!("up to {}", names - 1)), "{e}");
         let _ = std::fs::remove_dir_all(&d);
@@ -1041,6 +1055,16 @@ mod tests {
             let (got, [_, turn]) = ids(config);
             assert_eq!(got, (vec![turn], "raw"), "{config}");
         }
+        // a byte-level tokenizer file adds nothing to a text: the begin token it names is for the
+        // model that asks for it
+        let plain = crate::tokenizer::test_tokenizer_json(&specials);
+        let byte_level = format!("{}, \"post_processor\": {{\"type\": \"ByteLevel\"}}}}", plain.trim_end().strip_suffix('}').unwrap());
+        std::fs::write(d.join("tokenizer.json"), byte_level).unwrap();
+        let (got, [_, turn]) = ids(r#"{"bos_token":"<bos>"}"#);
+        assert_eq!(got, (vec![turn], "raw"));
+        let (got, [bos, turn]) = ids(r#"{"bos_token":"<bos>","add_bos_token":true}"#);
+        assert_eq!(got, (vec![bos, turn], "begin token"));
+        std::fs::write(d.join("tokenizer.json"), plain).unwrap();
         // a template says where the markers go, and nothing is added to it
         let (got, [bos, turn]) = ids(r#"{"bos_token":"<bos>","chat_template":"{{ bos_token }}<turn>{{ messages[0].content }}<turn>"}"#);
         assert_eq!(got, (vec![bos, turn, turn, turn], "chat template"));

@@ -1415,6 +1415,96 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
     assert!(engine::qualify(packed, &cfg, "Qwen3").unwrap_err().contains("AutoRound weights"));
 }
 
+/// The text decoder of a MiniCPM-o 5.5 checkpoint, from the configuration it is published with: the
+/// mixture's sizes with 248,168 tokens, which fill no whole blocks of 128.
+pub(super) fn model_minicpm_o() -> ModelSpec {
+    ModelSpec::from_config_json(include_str!("../../../../tests/data/minicpm-o-5_5.json")).unwrap()
+}
+
+/// A model whose tokens fill no whole blocks of 128 runs on the programs of its sizes: the card
+/// holds whole blocks of rows, every step that scores tokens adds the tail rows to its product, and
+/// the layout tells the tokens from the rows. A model of whole blocks has none of it.
+#[test]
+fn a_vocabulary_of_no_whole_blocks_plans_with_a_masked_readout() -> Result<()> {
+    use super::engine::Proposals;
+    use crate::engine::fp8_graph::WeightPrecision;
+    for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+        for ctx in [KV_CHUNK, 32_768, 262_144] {
+            let mut cfg = seed_config(ctx, &[]);
+            (cfg.spec, cfg.precision) = (None, precision);
+            let what = format!("{precision:?} at {ctx}");
+            let m = engine::qualify(model_minicpm_o(), &cfg, "test")?;
+            assert_eq!((m.tokens, m.vocab, m.family), (248_168, 248_192, crate::model_spec::ModelFamily::Qwen35Moe), "{what}");
+            assert!(catalog::made::built(&m) && !commands::measured(&m), "{what}");
+            let (gs, l) = Proposals::Plain.layout_observed(&m, ctx, true, true, false, None).map_err(|e| format!("{what}: {e}"))?;
+            assert_eq!((l.vocab(), l.tokens(), l.bill.is_some()), (248_192, 248_168, true), "{what}");
+            let row = 248_192 * 2;
+            // every program with a readout scores its rows through the tail rows of its width
+            let mut readouts = 0;
+            for (t, g) in &gs {
+                let views = g.node_io_views();
+                let Some(sum) = views.iter().find(|n| n.outputs.iter().any(|o| o.name == "logits")) else {
+                    continue;
+                };
+                readouts += 1;
+                let rows = u64::from(*t);
+                let tail = crate::engine::lm_head::tail_name(248_168, rows);
+                assert_eq!(sum.guid, "add_fwd_bf16", "{what} T{t}");
+                assert_eq!(sum.inputs.iter().map(|i| i.name).collect::<Vec<_>>(), ["logits_raw", tail.as_str()], "{what} T{t}");
+                assert_eq!(l.fields.get(&tail).map(|f| f.bytes), Some(rows * row), "{what} T{t}");
+                assert!(matches!(l.constants.get(&tail), Some(layout::Feed::Plain)), "{what} T{t}");
+            }
+            assert!(readouts > 0, "{what}");
+            assert!(l.fields.contains_key("logits_raw") && l.fields.contains_key("logits"), "{what}");
+
+            if ctx != KV_CHUNK {
+                continue;
+            }
+            // one lane without a drafter, as text: the rest is refused with the reason
+            let asked = |change: &dyn Fn(&mut EngineConfig)| {
+                let mut cfg = cfg.clone();
+                change(&mut cfg);
+                engine::qualify(model_minicpm_o(), &cfg, "test").map(|_| ()).unwrap_err()
+            };
+            for lanes in [2, 8] {
+                let e = asked(&|c| c.lanes = lanes);
+                assert!(e.contains("several lanes") && e.contains("248168 tokens") && e.contains("#1559"), "{e}");
+            }
+            let e = asked(&|c| {
+                c.spec = seed_config(KV_CHUNK, &[7]).spec;
+                c.spec.as_mut().unwrap().method = spec::SpecMethod::DFlash2 { draft_model: "d".into() };
+            });
+            assert!(e.contains("a drafter") && e.contains("#1559"), "{e}");
+            let e = asked(&|c| c.vision_max_patches = 4096);
+            assert!(e.contains("images of a MiniCPM-o model") && e.contains("#1560") && e.contains("--no-vision"), "{e}");
+            assert_eq!((engine::label(&m), engine::label(&model_35b(false))), ("MiniCPM-o Direct-SCAL", "Qwen3.6 Direct-SCAL"));
+
+            // the mixture itself: every row is a token, and nothing is added
+            let whole = engine::qualify(model_35b(false), &cfg, "test")?;
+            let (gs, l) = Proposals::Plain.layout_observed(&whole, ctx, true, true, false, None)?;
+            assert_eq!((l.vocab(), l.tokens()), (248_320, 248_320), "{what}");
+            assert!(l.fields.keys().all(|name| crate::engine::lm_head::tail_of(name).is_none() && name != "logits_raw"), "{what}");
+            assert!(gs.iter().all(|(_, g)| g.node_io_views().iter().all(|n| n.outputs.iter().all(|o| o.name != "logits") || n.guid != "add_fwd_bf16")));
+        }
+    }
+    Ok(())
+}
+
+/// The card draws a request's tokens for a model with rows behind its vocabulary up to the
+/// temperature at which its sampler leaves them out; every other request is the host's, as are
+/// those the card draws for no model.
+#[test]
+fn the_card_draws_for_rows_behind_the_vocabulary_up_to_a_temperature() {
+    let at = |temperature: f32| GenParams { temperature, ..GenParams::default() };
+    for temperature in [3.0e-39, 0.6, 1.0, 1.0e20] {
+        assert!(sampler::supported(&at(temperature), false) && sampler::supported(&at(temperature), true), "{temperature}");
+    }
+    for temperature in [1.0e21, 1.0e35, 3.0e38] {
+        assert!(sampler::supported(&at(temperature), false) && !sampler::supported(&at(temperature), true), "{temperature}");
+    }
+    assert!(!sampler::supported(&at(0.0), false) && !sampler::supported(&at(0.0), true));
+}
+
 #[test]
 fn a_seed_request_is_the_loaded_width_or_true_k0() {
     use crate::dfusion::Tap;

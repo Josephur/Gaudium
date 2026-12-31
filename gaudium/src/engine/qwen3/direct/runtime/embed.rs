@@ -120,7 +120,7 @@ impl Runner<'_> {
     /// Answers one batch. An error is the card's: the owner retires.
     pub(super) fn answer(&mut self, load: &Load, encoder: Option<(&mut Encoder, &mut KeptImages)>, mut job: Embedding) -> Result<()> {
         let tokens: usize = job.texts.iter().map(Vec::len).sum();
-        self.live.begin_request(tokens as u64, super::super::engine::label(load.model.family), "embeddings");
+        self.live.begin_request(tokens as u64, super::super::engine::label(&load.model), "embeddings");
         let images = std::mem::take(&mut job.images);
         let result = self.no_images_left().and_then(|()| self.embed(load, encoder, images, &job));
         self.live.end_request_with(match &result {

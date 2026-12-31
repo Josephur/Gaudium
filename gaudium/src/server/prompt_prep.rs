@@ -311,6 +311,8 @@ pub(super) fn untaken(m: &RegisteredModel) -> chat::Untaken {
 pub(super) fn no_vision(m: &RegisteredModel) -> String {
     if let Some(why) = &m.images_left_out {
         why.clone()
+    } else if m.spec.minicpm_o.is_some() {
+        "the images and videos of a MiniCPM-o model are not read yet (#1560, #1562): it is served as text only".into()
     } else if m.spec.has_vision {
         "this model is served without its vision tower (text only)".into()
     } else {
@@ -325,6 +327,8 @@ pub(super) fn no_audio(m: &RegisteredModel) -> String {
         why.clone()
     } else if heard {
         "this model is served without audio input (--audio-max-tokens 0, or without its image path)".into()
+    } else if m.spec.minicpm_o.is_some() {
+        "the audio of a MiniCPM-o model is not read yet (#1561): it is served as text only".into()
     } else {
         "audio input is not supported by this model".into()
     }

@@ -158,10 +158,14 @@ fn target_owned_weight(
         return Some([bytes, if gguf { hidden_bf16_chunk } else { 0 }]);
     }
     if matches!(name, "embed_table" | "W_lm" | "w_final") {
-        // GGUF tensors decode in bounded chunks into one pre-allocated owned host buffer.
-        return gguf.then_some([bytes, hidden_bf16_chunk]);
+        // GGUF tensors decode in bounded chunks into one pre-allocated owned host buffer. A
+        // vocabulary matrix with rows behind the tokens is a copy of the checkpoint's rows that
+        // grows by those rows: both sizes can be alive while it does.
+        let grown = name != "w_final" && spec.tokens < spec.vocab;
+        let beside = if gguf { hidden_bf16_chunk } else { 0 };
+        return (gguf || grown).then_some([bytes, if grown { beside.saturating_add(bytes) } else { beside }]);
     }
-    if matches!(name, "norm_ones" | "zero_slot") {
+    if matches!(name, "norm_ones" | "zero_slot") || crate::engine::lm_head::tail_of(name).is_some() {
         return Some([bytes, 0]);
     }
     if crate::engine::lm_head::is_fp8_tensor(name) {
@@ -972,6 +976,7 @@ fn qwen3vl_embed_gguf_planned_weight_bytes_match_packed_bytes_and_host_ram() -> 
         // multiworker FP8 lazy row decode scratch, and tight-budget refusal before card open (#1211).
         let big = ModelSpec {
             vocab: 151_936,
+            tokens: 151_936,
             intermediate: 12_288,
             n_layers: 36,
             ..spec.clone()
@@ -1214,15 +1219,31 @@ fn the_27b_transposes_the_weights_it_always_did() -> Result<()> {
 #[test]
 #[ignore = "requires the Qwen3.6-35B-A3B checkpoint in GAUDIUM_MODEL, no card"]
 fn the_35b_packs_the_weights_of_its_layout() -> Result<()> {
-    use crate::fp8::ActScale;
     let model = std::path::PathBuf::from(std::env::var("GAUDIUM_MODEL")?);
-    let store = crate::engine::qwen3::open_weights(&model, None, false)?;
+    packs_the_weights_of_its_layout(&crate::engine::qwen3::open_weights(&model, None, false)?, &super::tests::model_35b(false))
+}
+
+/// The same of the published MiniCPM-o 5.5 checkpoint, whose text decoder has the 35B's shape under
+/// other names and 24 rows fewer than whole blocks: the rows behind its tokens are zeros in both
+/// vocabulary matrices, and every readout has its tail rows.
+#[test]
+#[ignore = "requires the MiniCPM-o 5.5 checkpoint in GAUDIUM_MINICPM_O_DIR, no card"]
+fn minicpm_o_packs_the_weights_of_its_layout() -> Result<()> {
+    let model = std::path::PathBuf::from(std::env::var("GAUDIUM_MINICPM_O_DIR")?);
+    let spec = crate::engine::model_spec(&model)?;
+    assert!(spec.minicpm_o.is_some() && (spec.tokens, spec.vocab) == (248_168, 248_192));
+    packs_the_weights_of_its_layout(&crate::engine::qwen3::open_weights(&model, None, false)?, &spec)
+}
+
+#[cfg(test)]
+fn packs_the_weights_of_its_layout(store: &SafetensorsStore, model: &ModelSpec) -> Result<()> {
+    use crate::fp8::ActScale;
     for fp8 in [false, true] {
-        let spec = super::emitted(&super::tests::model_35b(fp8));
+        let spec = super::emitted(&ModelSpec { fp8_weights: fp8, ..model.clone() });
         let l = Layout::plan_seed_ctx(&super::seed_graphs(&spec, super::program_context(262_144)), true, 262_144, false)?;
         let sites = (0..spec.n_layers).flat_map(|l| ["h", "core", "h2", "ms"].map(|s| (format!("L{l}_{s}"), ActScale { k: 1, amax: 20.0, rms: 1.0 })));
-        let ext = ExtPacker::new(&store, &spec, sites.collect(), None).with_fp8_experts();
-        let mut packer = WeightPacker::new(&store, &spec);
+        let ext = ExtPacker::new(store, &spec, sites.collect(), None).with_fp8_experts();
+        let mut packer = WeightPacker::new(store, &spec);
         packer.ext = Some(&ext);
         let own = |name: &str| super::layout::layer(name).is_none_or(|l| matches!(l, 0 | 3));
         let (mut copies, mut sources, mut count) = (BTreeMap::new(), BTreeSet::new(), 0);
@@ -1255,6 +1276,18 @@ fn the_35b_packs_the_weights_of_its_layout() -> Result<()> {
                 assert_eq!(bytes.len() as u64, l.fields[name].bytes, "{name}");
                 count += 1;
             }
+        }
+        // rows behind the vocabulary: zeros in both matrices, and tail rows for every readout
+        if spec.tokens < spec.vocab {
+            let row = (spec.hidden * 2) as usize;
+            for name in ["embed_table", "W_lm"].into_iter().filter(|n| l.constants.contains_key(*n)) {
+                let data = packer.pack_weight(name)?;
+                let (own, behind) = data.split_at(spec.tokens as usize * row);
+                assert_eq!(behind.len(), (spec.vocab - spec.tokens) as usize * row, "{name}");
+                assert!(behind.iter().all(|b| *b == 0) && own.iter().any(|b| *b != 0), "{name} fp8={fp8}");
+            }
+            let tails = l.constants.keys().filter_map(|n| crate::engine::lm_head::tail_of(n)).collect::<Vec<_>>();
+            assert!(!tails.is_empty() && tails.iter().all(|t| t[0] == spec.tokens), "{tails:?}");
         }
         eprintln!("fp8={fp8}: {count} weights");
     }
