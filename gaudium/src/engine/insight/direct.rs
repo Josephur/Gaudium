@@ -486,12 +486,11 @@ impl DirectPlan {
     ) -> Result<c_int, String> {
         verified.take(self.radar.is_some(), self.probes.is_some(), observes)?;
         self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
-        let segments = session.hbm_segments();
-        check_key_owner(keys.iter().copied(), ResidentBuffer::span, &segments, |allocation, offset, bytes| {
-            session.download_range(allocation, offset, bytes).map(drop).map_err(|e| e.to_string())
-        })?;
-        crate::nic::cores::find_device_fd()
-            .ok_or_else(|| "Direct NIC taps require exactly one open accelerator".into())
+        // (a bind that this refuses reads nothing)
+        let fd = crate::nic::cores::find_device_fd()
+            .ok_or("Direct NIC taps require exactly one open accelerator")?;
+        own_keys(session, keys.iter().copied())?;
+        Ok(fd)
     }
 
     /// Allocates the workspace and uploads the probes' weights.
@@ -862,9 +861,9 @@ fn validate_rows(
 /// Refuses key memory that the open session does not own, before a core gets an address of it. `planes`: every
 /// plane of every lane's cache and of the staging, each with its own handle (`held`: the bytes a handle names).
 /// A handle of a session that is gone may name the same bytes as a live one, and only the SDK sees its owner,
-/// so `read` asks it for the first word of each plane.
-// TODO(proof #1217): `Ok` only if every plane lies inside its handle and a segment, and the session took
-// each handle as its own. Nothing is read behind the first plane that fails.
+/// so `read` asks it for the first word of each plane. Nothing is read behind the first plane that fails.
+// TODO(proof #1217): `Ok` only if every plane passed. (Proved: `rd_key_word`. Assumed: the SDK refuses a foreign
+// handle before a byte moves.)
 fn check_key_owner<B: Copy>(
     planes: impl IntoIterator<Item = (B, Span)>,
     held: impl Fn(B) -> Span,
@@ -873,13 +872,21 @@ fn check_key_owner<B: Copy>(
 ) -> Result<(), String> {
     for (i, (handle, span)) in planes.into_iter().enumerate() {
         let whole = held(handle);
-        if !whole.contains(span) || !segments.iter().any(|s| s.contains(span)) {
-            return Err(format!("Direct NIC key plane {i} is outside the owner"));
-        }
-        read(handle, span.address() - whole.address(), 4)
+        let offset = v::rd_key_word(whole.address(), whole.bytes(), span.address(), span.bytes())
+            .filter(|_| segments.iter().any(|s| s.contains(span)))
+            .ok_or_else(|| format!("Direct NIC key plane {i} is outside the owner"))?;
+        read(handle, offset, v::RD_KEY_WORD)
             .map_err(|why| format!("Direct NIC key plane {i} is not memory of this session: {why}"))?;
     }
     Ok(())
+}
+
+/// [`check_key_owner`] against `session` itself.
+fn own_keys(session: &mut DagSession, planes: impl IntoIterator<Item = View>) -> Result<(), String> {
+    let segments = session.hbm_segments();
+    check_key_owner(planes, ResidentBuffer::span, &segments, |handle, offset, bytes| {
+        session.download_range(handle, offset, bytes).map(drop).map_err(|e| e.to_string())
+    })
 }
 
 fn check_plane(

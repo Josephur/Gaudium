@@ -197,6 +197,56 @@ fn a_key_plane_outside_its_handle_or_the_segments_is_never_read() {
         assert_eq!(asked, [(handle(a), 0, 4)]);
     }
     assert_eq!(asked_of(1, &[], &[]), (Ok(()), vec![]));
+    // the word that is read is the plane's own: a shorter one is refused, though its handle goes on behind it
+    for bytes in 1..=8 {
+        let (checked, asked) = asked_of(1, &[(handle(a), a.subspan(8, bytes).unwrap())], &[a]);
+        assert_eq!((checked.is_ok(), asked.len()), (bytes >= 4, usize::from(bytes >= 4)), "{bytes}");
+    }
+}
+
+/// The SDK's part, on the card: a session that is gone leaves handles with the bytes of the next one's, and that one
+/// refuses them before it moves a byte, for each lane, the staging, rows and scales. Its own it takes, a word each.
+#[test]
+#[ignore = "needs the card"]
+fn the_session_on_the_card_refuses_the_key_handles_of_the_one_before() {
+    use crate::{engine::direct_owner, live_report::LiveReporter};
+    const LANES: u64 = 4;
+    const PLANE: u64 = 64 << 10;
+    let _grant = direct_owner::acquire(None).unwrap();
+    let live = LiveReporter::for_active_device(Path::new("radar-key-owner"));
+    live.set_phase("loading", "radar key owner test");
+    let open = || DagSession::open_stock_sram(direct_owner::stock_config(64 << 20).unwrap()).unwrap();
+    // the rows of every lane and of the staging in one allocation, their scales in another
+    let planes = |s: &mut DagSession| -> Vec<View> {
+        let two = [(); 2].map(|()| s.alloc_hbm((LANES + 1) * PLANE).unwrap());
+        (0..=LANES).flat_map(|i| two.map(|b| (b, b.subspan(i * PLANE, PLANE).unwrap()))).collect()
+    };
+    let mut first = open();
+    let old = planes(&mut first);
+    own_keys(&mut first, old.iter().copied()).unwrap();
+    first.close().unwrap();
+
+    let mut session = open();
+    let new = planes(&mut session);
+    let spans = |views: &[View]| views.iter().map(|(b, s)| (b.span(), *s)).collect::<Vec<_>>();
+    assert_eq!(spans(&old), spans(&new), "the card gave the second session other bytes, so this shows nothing");
+    let before = session.completions();
+    own_keys(&mut session, new.iter().copied()).unwrap();
+    let [compute, tx, rx] = before;
+    assert_eq!(session.completions(), [compute, tx, rx + new.len() as u64]);
+    for bad in 0..new.len() {
+        let mut views = new.clone();
+        views[bad] = old[bad];
+        let before = session.completions();
+        let why = own_keys(&mut session, views).unwrap_err();
+        assert!(why.contains(&format!("key plane {bad} is not memory of this session")), "{why}");
+        // (the planes before it were read, and neither it nor one behind it)
+        assert_eq!(session.completions(), [before[0], before[1], before[2] + bad as u64]);
+        assert!(!session.is_tainted());
+    }
+    own_keys(&mut session, new.iter().copied()).unwrap();
+    session.close().unwrap();
+    println!("{} stale handles refused before a transfer", new.len());
 }
 
 /// Keys and queries whose rows hold every head side by side have the bytes of those with a block for each
