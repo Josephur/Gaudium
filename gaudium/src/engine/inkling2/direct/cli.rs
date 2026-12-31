@@ -180,7 +180,7 @@ fn run(args: &[String]) -> Result<(), String> {
             e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
             e.follow = drafted;
             let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
-            let mut policy = drafted.then(|| DraftBudget::new(&counts)).flatten();
+            let mut policy = drafted.then(|| DraftBudget::new(&counts).map(DraftBudget::trying)).flatten();
             // The steps of this request and their time, by draft count.
             let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
             let mut cycles = 0usize;

@@ -258,6 +258,49 @@ pub(super) mod tests {
         }
     }
 
+    /// A reply enters a context length where no step is prepared just when its first drafts have failed, and its text
+    /// keeps them all from there on. At the true price of a step the balance does not pay for one more try before, and
+    /// behind the boundary there was none: code at 65,522 tokens took plain steps to its end (#1534). A trial that may
+    /// have its programs prepared finds the drafts again, within the budget.
+    #[test]
+    fn a_reply_whose_first_drafts_failed_drafts_again_behind_a_boundary() {
+        // (as measured: milliseconds of 1 to 8 rows at 16 and 24 chunks. Fourteen tokens are left of the first)
+        let ms = |nch: u64, rows: u64| [[9.37, 12.9, 15.5, 22.57], [10.03, 14.0, 17.57, 23.84]][usize::from(nch > 16)][rows.ilog2() as usize];
+        // The milliseconds of 256 tokens, and the steps without drafts, where the first steps keep `starts`.
+        let reply = |b: DraftBudget, starts: &[usize]| {
+            let (mut b, mut pace) = (b, Pace::default());
+            // the same prompt was answered without drafts before, and a step of 8 rows ran there
+            for (nch, rows) in [(16, 1), (24, 1), (16, 8)] {
+                (0..3).for_each(|_| pace.took(1, nch, rows, ms(nch, rows)));
+            }
+            let mut ready = std::collections::BTreeSet::from([(16, 8)]);
+            let (mut made, mut spent, mut charged, mut plain, mut steps) = (1usize, 0.0, 0.0, 0, 0);
+            while made < 256 {
+                let at = |n: u64| (if made as u64 + step_rows(n) > 15 { 24 } else { 16 }, step_rows(n));
+                let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (ready.contains(&at(n)), at(n).0));
+                let (nch, rows) = at(n);
+                if ready.insert((nch, rows)) {
+                    pace.prepared(nch, rows, 80.0);
+                }
+                let took = pace.charge(rows, [nch, at(0).0], ms(nch, rows));
+                let kept = starts.get(steps).copied().unwrap_or(7).min(n as usize).min(255 - made);
+                b.saw(n, kept, Some(took));
+                (made, steps, plain) = (made + kept + 1, steps + 1, plain + usize::from(n == 0));
+                (spent, charged) = (spent + ms(nch, rows), charged + took.ms / took.plain);
+                assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+            }
+            (spent, plain)
+        };
+        for (counts, starts, most) in [(&[6, 4][..], &[1, 1, 0][..], 16), (&[5, 2], &[0, 0, 0], 8), (&[5, 2], &[1, 0, 0], 56), (&COUNTS, &[0, 0, 0], 48)] {
+            let of = || DraftBudget::new(counts).unwrap();
+            let ((stuck, never), (back, plain)) = (reply(of(), starts), reply(of().trying(), starts));
+            assert!(never >= 250, "{counts:?} behind {starts:?} without a trial: {never} plain steps, {stuck} ms");
+            assert!(plain <= most && back < 0.7 * stuck, "{counts:?} behind {starts:?}: {plain} plain steps, {back} ms against {stuck}");
+            // a text that is good from its first step has the same steps
+            assert_eq!(reply(of(), &[]), reply(of().trying(), &[]));
+        }
+    }
+
     /// Every count of drafts up to a block's runs in the narrowest pass with room for it and its token, and the
     /// counts of a load that is asked for none fill theirs.
     #[test]
