@@ -366,18 +366,18 @@ impl DraftBudget {
     /// `clock`: these count for its trials alone, not for what is charged.
     pub fn saw_by(&mut self, n: u64, kept: usize, took: StepTook, quote: Quote, clock: StepClock) {
         let kept = kept.min(n as usize);
-        let (steps, had) = (took.ms / took.plain, self.balance);
+        let had = self.balance;
         self.saw(n, kept, Some(took));
         let Some(t) = self.trials.as_mut() else { return };
         t.saw(n, kept, quote, clock);
-        if n > 0 && self.counts.len() > 1 && steps.is_finite() && steps > 0.0 {
+        let timed = [took.ms, took.plain].iter().all(|ms| ms.is_finite() && *ms > 0.0);
+        let steps = took.ms / took.plain;
+        let borrows = steps - 1.0 > had;
+        if n > 0 && self.counts.len() > 1 && timed && (borrows || t.owes()) {
+            // (first the loan, then the balance, which holds MOST at most: what is above that would not pay back any more)
             let won = 1.0 + kept as f64 - steps;
-            if steps - 1.0 > had {
-                // (the balance did not pay for it)
-                self.balance = (had + Self::SHARE * steps + t.borrowed(won)).min(Self::MOST);
-            } else {
-                self.balance -= t.paid_back(won);
-            }
+            let rest = if borrows { t.borrowed(won) } else { won - t.paid_back(won) };
+            self.balance = (had + Self::SHARE * steps + rest).min(Self::MOST);
         }
     }
 

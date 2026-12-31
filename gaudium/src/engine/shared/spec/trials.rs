@@ -107,6 +107,11 @@ impl Trials {
         step.prepare == 0.0 && self.loan + loss <= (plain.prepare / plain.ms).min(Self::LOAN)
     }
 
+    /// Whether anything is on loan.
+    pub fn owes(&self) -> bool {
+        self.loan > 0.0
+    }
+
     /// A step on a loan won `won` plain steps, or lost them. What is left for the balance.
     pub fn borrowed(&mut self, won: f64) -> f64 {
         let loan = self.loan - won;
@@ -521,6 +526,52 @@ mod tests {
         assert_eq!(good.lent(), 0.0);
         assert!((good.balance - had - DraftBudget::SHARE * (loss + 1.0) - (5.0 - loss - lent)).abs() < 1e-12);
         assert_eq!(choose(&good, 0.0, 0.0), 5);
+    }
+
+    /// What drafts win pays the loan back before the balance is full: a balance of 15.5 with 1 on loan is at its most of 16
+    /// behind a step that wins 2, not at 15. For all balances, loans and steps nothing that was won is lost but above the
+    /// most, and nothing that was lost is forgiven.
+    #[test]
+    fn a_loan_is_paid_back_before_the_balance_is_full() {
+        let begun = |balance: f64, loan: f64| {
+            let mut b = DraftBudget::new(&[7, 3]).unwrap();
+            (b.balance, b.trials) = (balance, Some(Trials { loan, ..Trials::default() }));
+            b
+        };
+        let step = |balance: f64, loan: f64, steps: f64, kept: usize| {
+            let mut b = begun(balance, loan);
+            let took = StepTook { ms: steps * MS[0], plain: MS[0] };
+            b.saw_by(7, kept, took, Quote::default(), StepClock { ms: took.ms, prepared: 0.0 });
+            (b.balance, b.lent())
+        };
+        let most = step(1e9, 0.0, 2.0, 3).0;
+        assert_eq!(most, 16.0);
+        assert_eq!(step(15.5, 1.0, 2.0, 3), (most, 0.0));
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        let (mut full, mut lent, mut paid) = (0, 0, 0);
+        for balance in (0..=64).map(|i| f64::from(i) / 4.0) {
+            for loan in (0..=14).map(|i| f64::from(i) / 4.0) {
+                for steps in [1.0, 1.5, 2.0, 2.41, 3.5, 5.0] {
+                    for kept in 0..=7usize {
+                        let won = 1.0 + kept as f64 - steps;
+                        // (a step that the balance does not pay for is the loan's: what it wins beyond that is the balance's)
+                        let owed = if steps - 1.0 > balance { (loan - won).max(0.0) } else { loan - won.clamp(0.0, loan) };
+                        let has = (balance + DraftBudget::SHARE * steps + won + owed - loan).min(most);
+                        let got = step(balance, loan, steps, kept);
+                        assert!(near(got.0, has) && near(got.1, owed), "{balance} and {loan} on loan, {steps} for {kept}: {got:?}, not {:?}", (has, owed));
+                        assert!(got.0 >= 0.0);
+                        (full, lent, paid) = (full + u32::from(has == most && loan > 0.0), lent + u32::from(owed > loan), paid + u32::from(owed < loan));
+                    }
+                }
+            }
+        }
+        assert!(full > 100 && lent > 100 && paid > 100, "{full} full, {lent} lent, {paid} paid back");
+        // times that are none change neither
+        for bad in [(-1.0, -1.0), (0.0, 1.0), (1.0, 0.0), (f64::NAN, 1.0), (f64::INFINITY, 1.0), (1.0, f64::INFINITY)] {
+            let mut b = begun(0.5, 1.0);
+            b.saw_by(7, 3, StepTook { ms: bad.0, plain: bad.1 }, Quote::default(), on_time(7));
+            assert_eq!((b.balance, b.lent()), (0.5, 1.0), "{bad:?}");
+        }
     }
 
     /// A preparation counts on the tokens that are left at its context length, not on the whole reply. Four steps win back
