@@ -858,35 +858,60 @@ fn validate_rows(
     Ok(())
 }
 
-/// Refuses key memory that the open session does not own, before a core gets an address of it. `planes`: every
-/// plane of every lane's cache and of the staging, each with its own handle (`held`: the bytes a handle names).
-/// A handle of a session that is gone may name the same bytes as a live one, and only the SDK sees its owner,
-/// so `read` asks it for the first word of each plane. Nothing is read behind the first plane that fails.
+/// Refuses memory that the open session does not own, before a core or a program gets an address of it. `planes`:
+/// what is read, each plane with its own handle (`held`: the bytes a handle names). `ours`: whether a plane may lie
+/// where it does. A handle of a session that is gone may name the same bytes as a live one, and only the SDK sees
+/// its owner, so `read` asks it for the first word of each plane. Nothing is read behind the first that fails.
 // TODO(proof #1217): `Ok` only if every plane passed. (Proved: `rd_key_word`. Assumed: the SDK refuses a foreign
 // handle before a byte moves.)
-fn check_key_owner<B: Copy>(
+fn check_owner<B: Copy>(
+    what: &str,
     planes: impl IntoIterator<Item = (B, Span)>,
     held: impl Fn(B) -> Span,
-    segments: &[Span],
+    ours: impl Fn(Span) -> bool,
     mut read: impl FnMut(B, u64, u64) -> Result<(), String>,
 ) -> Result<(), String> {
     for (i, (handle, span)) in planes.into_iter().enumerate() {
         let whole = held(handle);
         let offset = v::rd_key_word(whole.address(), whole.bytes(), span.address(), span.bytes())
-            .filter(|_| segments.iter().any(|s| s.contains(span)))
-            .ok_or_else(|| format!("Direct NIC key plane {i} is outside the owner"))?;
+            .filter(|_| ours(span))
+            .ok_or_else(|| format!("Direct NIC {what} plane {i} is outside the owner"))?;
         read(handle, offset, v::RD_KEY_WORD)
-            .map_err(|why| format!("Direct NIC key plane {i} is not memory of this session: {why}"))?;
+            .map_err(|why| format!("Direct NIC {what} plane {i} is not memory of this session: {why}"))?;
     }
     Ok(())
 }
 
-/// [`check_key_owner`] against `session` itself.
+/// `read` for the first plane of each handle alone: its answer holds for every plane inside that handle.
+// TODO(proof #1217): a handle is taken for accepted only after `read` accepted it, and two handles of the same
+// bytes with different owners are two.
+fn once<B: Copy + PartialEq>(mut read: impl FnMut(B, u64, u64) -> Result<(), String>) -> impl FnMut(B, u64, u64) -> Result<(), String> {
+    let mut accepted = Vec::new();
+    move |handle, offset, bytes| {
+        if !accepted.contains(&handle) {
+            read(handle, offset, bytes)?;
+            accepted.push(handle);
+        }
+        Ok(())
+    }
+}
+
+/// Asks `session` for `bytes` bytes of `handle`. It refuses a handle that is not its own before a byte moves.
+fn ask(session: &mut DagSession, handle: ResidentBuffer, offset: u64, bytes: u64) -> Result<(), String> {
+    session.download_range(handle, offset, bytes).map(drop).map_err(|e| e.to_string())
+}
+
+/// [`check_owner`] of key planes against `session` itself.
 fn own_keys(session: &mut DagSession, planes: impl IntoIterator<Item = View>) -> Result<(), String> {
     let segments = session.hbm_segments();
-    check_key_owner(planes, ResidentBuffer::span, &segments, |handle, offset, bytes| {
-        session.download_range(handle, offset, bytes).map(drop).map_err(|e| e.to_string())
-    })
+    let ours = |span| segments.iter().any(|s| s.contains(span));
+    check_owner("key", planes, ResidentBuffer::span, ours, |handle, offset, bytes| ask(session, handle, offset, bytes))
+}
+
+/// The same for the rows and routes of a step that the observatory copies, one question for each handle. (They may
+/// lie outside the HBM segments, in SRAM or beside the routes of the compact programs: the SDK looks where.)
+fn own_rows(session: &mut DagSession, planes: impl IntoIterator<Item = View>) -> Result<(), String> {
+    check_owner("tapped", planes, ResidentBuffer::span, |_| true, once(|handle, offset, bytes| ask(session, handle, offset, bytes)))
 }
 
 fn check_plane(

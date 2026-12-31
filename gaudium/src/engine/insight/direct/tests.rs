@@ -138,10 +138,11 @@ struct Handle {
     whole: Span,
 }
 
-/// [`check_key_owner`] against session `live`, which takes its own handles alone, and the handles it was asked for.
+/// [`check_owner`] of key planes against session `live`, which takes its own handles alone, and the handles it was asked for.
 fn asked_of(live: u64, planes: &[(Handle, Span)], segments: &[Span]) -> (Result<(), String>, Vec<(Handle, u64, u64)>) {
     let mut asked = Vec::new();
-    let checked = check_key_owner(planes.iter().copied(), |h| h.whole, segments, |h, offset, bytes| {
+    let ours = |span| segments.iter().any(|s| s.contains(span));
+    let checked = check_owner("key", planes.iter().copied(), |h| h.whole, ours, |h, offset, bytes| {
         asked.push((h, offset, bytes));
         if h.owner == live { Ok(()) } else { Err("foreign resident buffer handle".into()) }
     });
@@ -201,6 +202,44 @@ fn a_key_plane_outside_its_handle_or_the_segments_is_never_read() {
     for bytes in 1..=8 {
         let (checked, asked) = asked_of(1, &[(handle(a), a.subspan(8, bytes).unwrap())], &[a]);
         assert_eq!((checked.is_ok(), asked.len()), (bytes >= 4, usize::from(bytes >= 4)), "{bytes}");
+    }
+}
+
+/// The rows and the routes of a step: each handle is asked for once, and a stale one is refused in
+/// every layer, also where the session took the live handle of the same bytes before it.
+#[test]
+fn a_stale_handle_among_the_rows_or_routes_of_a_step_is_refused_in_every_layer() {
+    let (stale, live) = (1, 2);
+    // most layers in one allocation, a steered one in its own, and one more elsewhere
+    let wholes = [0, 1, 1 << 12].map(|mib| span(HBM + (mib << 20), 1 << 20));
+    let plane = |layer: u64| (Handle { owner: live, whole: wholes[[0, 1, 0, 2, 0][layer as usize]] }, layer * 8192);
+    let ask = |planes: &[(Handle, Span)]| {
+        let mut asked = Vec::new();
+        let read = |h: Handle, offset, bytes| {
+            asked.push((h, offset, bytes));
+            if h.owner == live { Ok(()) } else { Err("foreign resident buffer handle".to_string()) }
+        };
+        let checked = check_owner("tapped", planes.iter().copied(), |h| h.whole, |_| true, once(read));
+        (checked, asked)
+    };
+    // (the rows of a step of 1 or of 4 lanes, the routes of 8 experts for them)
+    for bytes in [4096, 4 * 2048, 32, 4 * 32] {
+        let planes: Vec<_> = (0..5).map(plane).map(|(h, at)| (h, h.whole.subspan(at, bytes).unwrap())).collect();
+        let (checked, asked) = ask(&planes);
+        checked.unwrap();
+        assert_eq!(asked, [0, 1, 3].map(|l| (planes[l].0, l as u64 * 8192, 4)));
+        for bad in 0..planes.len() {
+            let mut planes = planes.clone();
+            planes[bad].0.owner = stale;
+            let (checked, asked) = ask(&planes);
+            let why = checked.unwrap_err();
+            assert!(why.contains(&format!("tapped plane {bad} is not memory of this session")), "{why}");
+            assert_eq!(asked.last().unwrap().0, planes[bad].0, "nothing is asked for behind it");
+        }
+        // a plane outside a handle that was taken already
+        let mut planes = planes;
+        planes[2].1 = wholes[1].subspan(0, bytes).unwrap();
+        assert!(ask(&planes).0.unwrap_err().contains("tapped plane 2 is outside the owner"));
     }
 }
 
