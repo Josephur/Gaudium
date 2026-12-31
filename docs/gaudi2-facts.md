@@ -97,9 +97,9 @@ Rules:
 - **Evidence:** A
 - **Date:** 2026-12-30
 - **Fact:** Gaudi 2 provides 48 MiB (50,331,648 B) of shared software-managed on-die SRAM accessible by MME, TPC, eDMA, and NICs, with no hardware-coherent L1/L2 data cache across engines. Each TPC core has only private local memories (SLM/VLM) and a private non-coherent L0 cache, with 256 B global vector access granularity (~1 vector every 4 cycles avg per TPC). Placing the TPC barrier kernel in HBM (`full-sram.json`) exposes the entire 48 MiB (instead of losing the top 2 KiB reserved by stock SCAL). On HL-225, single-use HBM→SRAM eDMA staging loses to direct HBM reads, while double-buffered SRAM reuse of repeated tiles wins substantially.
-- **What to do:** Read weights directly from HBM when used once per step; stage weights, conv halos, attention panels, diffusion latents, or audio frames in the 48 MiB SRAM with double-buffered eDMA banks only when each staged tile is reused multiple times across MME/TPC passes.
-- **Numbers:** 48 MiB (50,331,648 B) full usable SRAM; 2,450 GB/s HBM2e spec vs >10 TB/s SRAM whitepaper spec; 256 B TPC global access granularity (1 vector / 4 cycles avg); HL-225 card measurements: single-use eDMA staging loses to direct HBM, while 17–19× reused weights in two-bank SRAM save 10.71–11.75% including copy time.
-- **Source:** Intel Gaudi 2 Whitepaper; `habana-docs` v1.24.0 `Processor_Architectural_Overview.html` (B); G2CFirm `docs/DIRECT_SCAL_SRAM_PLACEMENT.md` and `docs/STOCK_PARITY.md` #76 (A).
+- **What to do:** Check the SRAM size reported by the runtime before laying out buffers. Use the returned limit once, since it already accounts for the barrier. Read weights directly from HBM when used once per step; stage weights, conv halos, attention panels, diffusion latents, or audio frames in the 48 MiB SRAM with double-buffered eDMA banks only when each staged tile is reused multiple times across MME/TPC passes.
+- **Numbers:** With a 48 MiB physical pool, the runtime reports 50,331,648 B with the barrier in HBM or 50,329,600 B with it in SRAM. 2,450 GB/s HBM2e spec vs >10 TB/s SRAM whitepaper spec; 256 B TPC global access granularity (1 vector / 4 cycles avg); HL-225 card measurements: single-use eDMA staging loses to direct HBM, while 17–19× reused weights in two-bank SRAM save 10.71–11.75% including copy time.
+- **Source:** Gaudi 2 SCAL at `6de1f66a`, `scal/include/scal.h` (`SCAL_RESERVED_SRAM_SIZE_H6`) and `scal/src/platform/gaudi2/scal_init_gaudi2.cpp` (`getSRAMSize`, `loadTPCNopKernel`) (B). Intel Gaudi 2 Whitepaper; `habana-docs` v1.24.0 `Processor_Architectural_Overview.html` (B); G2CFirm `docs/DIRECT_SCAL_SRAM_PLACEMENT.md` and `docs/STOCK_PARITY.md` #76 (A).
 
 ### [G2-010] eDMA (5 compute + 3 network) vs PDMA (2 PCIe): 5D strided copy, transpose, and memset
 - **Category:** memory
@@ -420,3 +420,13 @@ Rules:
 - **What to do:** Exclude padded indices from the candidate set before normalization, ranking and sampling. Test the largest and smallest accepted temperatures with filters disabled, and verify that token IDs and reported probabilities cover only real tokens.
 - **Numbers:** For a real score of zero, BF16 `0xf14a` (about −1.00026 × 10³⁰) divided by 10³⁵ gives about −10⁻⁵. A noise advantage of 0.01 lets the padded position win if both positions remain eligible. Dividing the same BF16 value by 10⁻¹⁰ exceeds the finite FP32 range.
 - **Source:** Host arithmetic counterexample for `(logit - max) * invT` in `kernels/tpc/samp_gaudi2.c` and `temperature_taken` in `gaudium/src/server/sampling_fields.rs` (#1569).
+
+### [G2-041] An ARC table must fit its HBM window
+- **Category:** memory
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-31
+- **Fact:** An engine descriptor can hold a 64-bit device address. A Gaudi 2 ARC uses a 32-bit address with a four-bit region number. The MME indirection table reader maps one 256 MiB HBM window through region 6 (`0x6000_0000`). A valid allocation in HBM can cross that window and fail validation.
+- **What to do:** Check the address prefix, entry count and alignment with the SDK validator. For the window check, compute `offset = address & 0x0fff_ffff` and the byte length of the entire table with checked arithmetic. Require `length <= 0x1000_0000 - offset`. If it crosses the end, move the table to an aligned span that fits. Keep its window mapping stable until the ARC finishes reading it. Apply this limit only to objects read through this window.
+- **Numbers:** At offset `0x0fff_ffe0`, a single 32-byte entry ends exactly at the boundary and fits. Two such entries would cross the boundary by 32 bytes.
+- **Source:** [Gaudi 2 ARC region definitions](https://codebrowser.dev/linux/linux/drivers/accel/habanalabs/include/gaudi2/arc/gaudi2_arc_common_packets.h.html#139) (`arc_regions_t`, B). G2CFirm-SDK `0b5d0ef`, `crates/g2cf-proto/src/mme_indirect.rs`, `validate_hbm_table_window` and `validate_hbm_table_window_bounds_and_prefix`.
