@@ -10,7 +10,7 @@ use crate::json::{parse_json_bytes, quote_json, JsonValue as J};
 
 use crate::engine::qwen_image::{Observation, Prepared, ResidentSession};
 use card_queue::CardQueue;
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicUsize, mpsc};
 mod lanes;
 type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
 fn watch_client(watch: Conn) -> Cancel {
@@ -105,6 +105,7 @@ impl Worker {
         r: Request,
         p: Prepared,
         watch: Conn,
+        ending: Ending,
         mut progress: impl FnMut(usize, usize, Option<Observation>) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
         enum Event {
@@ -125,11 +126,13 @@ impl Worker {
                             || crate::signals::term_requested()
                     },
                     |i, n, sample| {
+                        ending.step(i);
                         events
                             .send(Event::Step(i, n, sample))
-                            .map_err(|_| "image client left".to_string())
+                            .map_err(|_| CLIENT_LEFT.to_string())
                     },
                 );
+                ending.log(&result, watch.peer_closed());
                 let _ = events.send(Event::End(result));
             })))
             .map_err(|_| "image worker lost")?;
@@ -146,6 +149,73 @@ impl Worker {
         }
         Err("image worker ended without a reply".into())
     }
+}
+
+/// How the thread that owns the card finished one request.
+struct Ending {
+    request: String,
+    done: AtomicUsize,
+    total: usize,
+}
+
+/// `left` says that the server saw this client close its connection. Without
+/// it a cancelled request was stopped by something else.
+fn outcome(result: Result<(), &str>, left: bool, shutdown: bool) -> &'static str {
+    match result {
+        Ok(()) => "complete",
+        Err(e) if !crate::engine::qwen_image::cancelled(e) && e != CLIENT_LEFT => "error",
+        _ if left => "client-cancelled",
+        _ if shutdown => "shutdown",
+        _ => "stopped",
+    }
+}
+
+const CLIENT_LEFT: &str = "image client left";
+
+#[cfg(test)]
+pub(super) static ENDINGS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+impl Ending {
+    fn new(run: &str, model: &str, request: &Request, total: usize) -> Self {
+        Self {
+            request: format!("run={run} model={} {}", quote_json(model), request.label()),
+            done: AtomicUsize::new(0),
+            total,
+        }
+    }
+    fn step(&self, n: usize) {
+        self.done.store(n, Ordering::Relaxed);
+    }
+    /// The one terminal line of a request that reached the card's owner.
+    fn log(&self, result: &Result<Vec<u8>, String>, left: bool) {
+        let line = format!(
+            "image request {} steps={}/{} ended={}",
+            self.request,
+            self.done.load(Ordering::Relaxed),
+            self.total,
+            outcome(
+                result.as_ref().map(drop).map_err(String::as_str),
+                left,
+                crate::signals::term_requested()
+            )
+        );
+        crate::log_behind!("{line}");
+        #[cfg(test)]
+        ENDINGS.lock().unwrap().push(line);
+    }
+}
+
+#[test]
+fn only_a_client_that_left_cancels_a_request() {
+    let stop = "image request cancelled";
+    for e in [stop, "cancelled during reference encoding", CLIENT_LEFT] {
+        assert_eq!(outcome(Err(e), true, false), "client-cancelled");
+        assert_eq!(outcome(Err(e), false, true), "shutdown");
+        assert_eq!(outcome(Err(e), false, false), "stopped");
+    }
+    // A client that leaves does not turn a device error or a finished picture into a cancellation.
+    assert_eq!(outcome(Err("queue timeout"), true, false), "error");
+    assert_eq!(outcome(Ok(()), true, false), "complete");
 }
 
 // Resolve one pair of settings for every alias on the listener.
@@ -832,8 +902,9 @@ impl Service {
         }
         let run = crate::observatory::new_id();
         let slot = self.slot.start(0, &run, id, steps);
+        let ending = Ending::new(&run, id, &request, steps);
         let result = self.execute(app, id, &watch, |w| {
-            w.run(request, prepared, client, |step, total, observation| {
+            w.run(request, prepared, client, ending, |step, total, observation| {
                 if let Some(sample) = observation {
                     let frame = sample.record(&run, id, m.precision(), step)?;
                     crate::observatory::publish(frame)?;

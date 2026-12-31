@@ -208,7 +208,7 @@ impl Programs {
 
     /// One line per single-lane render, the only sign outside that replay ran.
     pub(in crate::engine::qwen_image) fn report(&self) {
-        eprintln!("{}", self.summary());
+        crate::log_behind!("{}", self.summary());
     }
 
     /// A render that ends early still holds its programs. Say so before they go.

@@ -1585,6 +1585,25 @@ mod cases {
                     expected.push(Lane(1, usize::from(both), step, shared));
                 }
                 assert_eq!(trace, expected);
+                // Each request has one terminal line of its own, whatever its neighbour did.
+                let ended = |seed: u64| {
+                    let key = format!("model=\"{id}\" size=");
+                    let lines = images::ENDINGS.lock().unwrap();
+                    let mine = lines
+                        .iter()
+                        .filter(|l| l.contains(&key) && l.contains(&format!(" seed={seed} ")))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    assert_eq!(mine.len(), 1, "{lines:?}");
+                    mine[0].split_once(" steps=").unwrap().1.to_owned()
+                };
+                let whole = |n: usize| format!("{n}/{n} ended=complete");
+                assert_eq!(ended(seed + 1), whole(steps[1]));
+                if interrupt {
+                    assert_eq!(ended(seed), format!("1/{} ended=client-cancelled", steps[0]));
+                } else {
+                    assert_eq!(ended(seed), whole(steps[0]));
+                }
                 assert!(images.resident() && !images.closed());
             }
         }

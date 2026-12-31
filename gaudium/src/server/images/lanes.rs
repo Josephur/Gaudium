@@ -79,6 +79,8 @@ fn response_channel(
 struct Ticket {
     input: Input,
     cancel: Cancel,
+    /// Set before `cancel` when the client closed its connection.
+    left: Arc<AtomicBool>,
     events: mpsc::SyncSender<Event>,
 }
 
@@ -154,6 +156,7 @@ impl Service {
         let stop = stopped.clone();
         let cancel: Cancel =
             Arc::new(move || stop.load(Ordering::Acquire) || crate::signals::term_requested());
+        let left = Arc::new(AtomicBool::new(false));
         let (events, rx) = response_channel(stream, total);
         let Some(drive) = self.pending.join(
             id,
@@ -161,6 +164,7 @@ impl Service {
             Ticket {
                 input,
                 cancel,
+                left: left.clone(),
                 events,
             },
         ) else {
@@ -183,7 +187,7 @@ impl Service {
                     self.pending.take(id, m.lanes, Duration::ZERO);
                 }
             }
-            receive(io, stream, rx);
+            receive(io, stream, rx, &left);
             stopped.store(true, Ordering::Release);
         });
     }
@@ -198,6 +202,7 @@ impl Service {
         for Ticket {
             input,
             cancel,
+            left,
             events,
         } in group
         {
@@ -222,6 +227,8 @@ impl Service {
             }
             let run = crate::observatory::new_id();
             let slot = self.slot.start(jobs.len(), &run, id, total);
+            let ending = Arc::new(Ending::new(&run, id, &request, total));
+            let steps = ending.clone();
             let alias = id.to_owned();
             let precision = m.precision();
             let tx = events.clone();
@@ -230,6 +237,7 @@ impl Service {
                     crate::observatory::publish(sample.record(&run, &alias, precision, step)?)?;
                 }
                 slot.publish(step);
+                steps.step(step);
                 if stream {
                     tx.try_send(Event::Step(step))
                         .map_err(|_| "image stream unavailable".to_string())?;
@@ -245,6 +253,7 @@ impl Service {
                 cancel,
                 progress,
                 done: Box::new(move |result| {
+                    ending.log(&result, left.load(Ordering::Acquire));
                     let _ = events.try_send(Event::End(result));
                 }),
             });
@@ -264,7 +273,13 @@ impl Service {
     }
 }
 
-fn receive(io: &mut Conn, stream: bool, rx: mpsc::Receiver<Event>) {
+fn receive(io: &mut Conn, stream: bool, rx: mpsc::Receiver<Event>, left: &AtomicBool) {
+    deliver(io, stream, &rx);
+    // Before the receiver goes, because the owner may notice that first.
+    left.store(io.peer_closed(), Ordering::Release);
+}
+
+fn deliver(io: &mut Conn, stream: bool, rx: &mpsc::Receiver<Event>) {
     let mut steps = None;
     // Poll on the HTTP thread. The owner must never wait for a TLS
     // stream lock held by a slow progress write.
@@ -308,6 +323,7 @@ fn qwen_image_groups_are_bounded_and_alias_local() {
     let ticket = |gone: bool| Ticket {
         input: parse(false, "", br#"{"prompt":"red"}"#).unwrap(),
         cancel: Arc::new(move || gone),
+        left: Arc::default(),
         events: mpsc::sync_channel(1).0,
     };
     assert_eq!(pending.join("base", 2, ticket(true)), Some(true));
@@ -359,7 +375,7 @@ fn qwen_image_replies_never_cross_or_depend_on_a_stalled_stream() {
     b.try_send(Event::End(Ok(b"blue".to_vec()))).unwrap();
     let response = |stream, rx| {
         let out = Arc::new(Mutex::new(vec![]));
-        receive(&mut Conn::memory(out.clone()), stream, rx);
+        receive(&mut Conn::memory(out.clone()), stream, rx, &AtomicBool::new(false));
         let bytes = out.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
     };
@@ -385,7 +401,9 @@ fn qwen_image_disconnected_client_releases_its_receiver_while_owner_is_busy() {
     let (tx, rx) = mpsc::sync_channel(1);
     let (closed, wait) = mpsc::channel();
     let handler = thread::spawn(move || {
-        receive(&mut io, false, rx);
+        let left = AtomicBool::new(false);
+        receive(&mut io, false, rx, &left);
+        assert!(left.load(Ordering::Acquire));
         closed.send(()).unwrap();
     });
     drop(client);

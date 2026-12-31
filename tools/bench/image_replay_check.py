@@ -13,8 +13,9 @@ processes and writes results.json with every measurement and check.
 
 Exact pictures prove nothing when the wrong path ran, so every mode also reads
 the engine's own lines: how often a render ran a kept program again, whether it
-ran out of command pages, the loaded format, which requests shared a group, the
-memory plan and the number of opens.
+ran out of command pages, the format, origin and attention of every load, which
+requests shared a group, how each request ended, the memory plan and the number
+of opens.
 
 Only pair sees final latents. A server returns pictures alone, so serve and
 lanes compare PNGs.
@@ -45,6 +46,7 @@ RECOLOR = "Change the red square to a blue square. Keep the white background."
 REPLAY = re.compile(r"^image replay programs=(\d+) command_pages=(\d+) hits=(\d+) replayed_steps=(\d+) late=(\d+) unkept=(\d+) capacity_fallback=(true|false)$", re.M)
 FLOW = re.compile(r"^image flow precision=(\w+) native_fp8=(true|false) lanes=(\d+) matrix_attention=(true|false) replay=(true|false)$", re.M)
 GROUP = re.compile(r"^image group requests=(\d+) pictures=(\d+) cancelled=(\d+) failed=(true|false)$", re.M)
+ENDING = re.compile(r'^image request run=(\S+) model=("(?:[^"\\]|\\.)*") size=(\d+x\d+) seed=(\d+) steps=(\d+)/(\d+) ended=([a-z-]+)$', re.M)
 PLAN = re.compile(r"HBM before the open: ([\d.]+) GiB free for a ([\d.]+) GiB plan")
 TIMING = re.compile(r"^image timing (.*)$", re.M)
 
@@ -181,6 +183,9 @@ class Engine:
     def __init__(self, args, log, command, replay):
         self.args, self.path, self.phases = args, log, set()
         env = dict(os.environ, GAUDIUM_IMAGE_REPLAY="1" if replay else "0")
+        # Paired lanes are another check, and a marked step never replays.
+        for name in ("GAUDIUM_IMAGE_PAIR_QKV", "GAUDIUM_IMAGE_PAIR_MLP", "GAUDIUM_DIRECT_STEP_PROF"):
+            env.pop(name, None)
         self.start = time.monotonic()
         with log.open("wb") as out:
             # GAUDIUM_H6 may name an open file that the caller handed down.
@@ -218,7 +223,9 @@ class Engine:
         self.args.stop.check()
 
     def log(self, start=0):
-        return self.path.read_bytes()[start:].decode(errors="replace")
+        """The complete lines since `start`. The engine writes behind the requests, so the last one may still be coming."""
+        data = self.path.read_bytes()[start:]
+        return data[:data.rfind(b"\n") + 1].decode(errors="replace")
 
     def look(self):
         """Note which phases the engine reports to the dashboard."""
@@ -249,13 +256,50 @@ def grid(size):
     return width, height
 
 
+def origin(flow):
+    """What decides the numbers of a load apart from replay: format, whether the file or the loader made it, attention."""
+    precision, native, _, matrix, _ = flow
+    return {"precision": precision, "native_fp8": native, "matrix_attention": matrix}
+
+
+def read_arm(folder, shape):
+    """Everything one arm left behind. The same reading serves a fresh run and a saved one."""
+    log = (folder / "engine.log").read_text(errors="replace")
+    latent, png = (folder / "latent.f32").read_bytes(), (folder / "image.png").read_bytes()
+    need(png_size(png) == shape, f"PNG is {png_size(png)}")
+    return {**plan(log), "flow": [list(f) for f in FLOW.findall(log)], "replay": replay_line(log), "timing": timing(log),
+            "latent": {"sha256": sha(latent), **latent_stats(latent, *shape)}, "png_sha256": sha(png)}
+
+
+def judge_pair(results, arms, steps):
+    """Whether these two arms prove that replay changes nothing. Returns the one origin of both loads."""
+    off, on = arms["off"], arms["on"]
+    # The pictures first: a fallback or a missed program must not hide whether they agree.
+    need(off["latent"]["sha256"] == on["latent"]["sha256"], "final latents differ")
+    need(off["png_sha256"] == on["png_sha256"], "PNGs differ")
+    results["exact"] = True
+    count = len(off["timing"]["step_us"])
+    need(count == len(on["timing"]["step_us"]) and count == (steps or count), f"{count} steps, asked for {steps}")
+    results["request"]["steps"] = count
+    for name, arm in arms.items():
+        need(len(arm["flow"]) == 1, f"{name} loaded {len(arm['flow'])} times")
+        [flow] = arm["flow"]
+        need(flow[2] == "1" and flow[4] == str(name == "on").lower(), f"{name} loaded with lanes={flow[2]} replay={flow[4]}")
+        need((arm["timing"]["precision"], arm["timing"]["native_fp8"]) == (flow[0], flow[1]), f"{name} reports two formats: {arm['timing']} and {flow}")
+        need(flow[0] == results["request"]["precision"], f"loaded as {flow[0]}, asked for {results['request']['precision']}")
+        check_path(arm["replay"], name == "on", count)
+    first, second = (origin(arms[k]["flow"][0]) for k in ("off", "on"))
+    need(first == second, f"the arms differ in more than replay: {first} and {second}")
+    need(off["plan_gib"] == on["plan_gib"], "memory plans differ")
+    return first
+
+
 def pair(args):
-    arms, engines, shape = {}, [], grid(args.size)
+    arms, engines = {}, []
     prompt = args.prompt or (RECOLOR if args.image else APPLE)
     images = [edit_input(args, image) for image in args.image]
     args.results["request"] = request_key(args.model, args.precision, args.size, args.seed, prompt, [i.read_bytes() for i in images])
     for name in args.order.split(","):
-        on = {"off": False, "on": True}[name]
         out = args.out / name
         out.mkdir()
         command = ["--generate-image", "--model", args.model, "--kernels", args.kernels, "--precision", args.precision,
@@ -265,40 +309,20 @@ def pair(args):
             command += ["--image", str(image)]
         if args.steps:
             command += ["--steps", str(args.steps)]
-        with Engine(args, out / "engine.log", command, on) as engine:
+        with Engine(args, out / "engine.log", command, name == "on") as engine:
             seconds = engine.finish()
-        log = engine.log()
-        times, latent, png = timing(log), (out / "latent.f32").read_bytes(), (out / "image.png").read_bytes()
-        arm = {"process_s": round(seconds, 3), **plan(log), "flow": FLOW.findall(log), "replay": replay_line(log), "timing": times,
-               "latent": {"sha256": sha(latent), **latent_stats(latent, *shape)}, "png_sha256": sha(png),
-               "phases": sorted(map(str, engine.phases))}
-        arms[name] = args.results[name] = arm
+        arm = arms[name] = args.results[name] = {"process_s": round(seconds, 3), "phases": sorted(map(str, engine.phases)),
+                                                 **read_arm(out, grid(args.size))}
         engines.append(engine)
-        need(png_size(png) == shape, f"PNG is {png_size(png)}")
-        steps = times["step_us"]
+        times, steps = arm["timing"], arm["timing"]["step_us"]
         print(f"{name}: load {times['load_us'] / 1e6:.2f} s, first step {steps[0] / 1e3:.0f} ms, later "
               f"{sum(steps[1:]) / max(1, len(steps) - 1) / 1e3:.0f} ms, {len(steps)} steps, VAE and PNG {times['vae_png_us'] / 1e6:.2f} s, "
               f"render {times['wall_us'] / 1e6:.2f} s, plan {arm['plan_gib']} GiB, {arm['replay']}", flush=True)
-    off, on = arms["off"], arms["on"]
-    # The pictures first: a fallback or a missed program must not hide whether they agree.
-    need(off["latent"]["sha256"] == on["latent"]["sha256"], "final latents differ")
-    need(off["png_sha256"] == on["png_sha256"], "PNGs differ")
-    print(f"exact: latent {off['latent']['sha256'][:16]}, PNG {off['png_sha256'][:16]}", flush=True)
-    args.results["exact"] = True
+    args.results["origin"] = judge_pair(args.results, arms, args.steps)
+    off = arms["off"]
+    print(f"exact: latent {off['latent']['sha256'][:16]}, PNG {off['png_sha256'][:16]}, {args.results['origin']}", flush=True)
     if args.expect:
         need(off["png_sha256"] == sha(Path(args.expect).read_bytes()), "both arms agree, but not with the expected PNG")
-    need(off["plan_gib"] == on["plan_gib"], "memory plans differ")
-    count = len(off["timing"]["step_us"])
-    need(count == len(on["timing"]["step_us"]) and count == (args.steps or count), f"{count} steps, asked for {args.steps}")
-    args.results["request"]["steps"] = count
-    for name, arm in arms.items():
-        native = arm["timing"]["native_fp8"]
-        need(arm["timing"]["precision"] == args.precision, f"loaded as {arm['timing']['precision']}, asked for {args.precision}")
-        need([f[:3] + f[4:] for f in arm["flow"]] == [(args.precision, native, "1", str(name == "on").lower())],
-             f"{name} loaded {arm['flow']}")
-        check_path(arm["replay"], name == "on", count)
-    attention = {name: [f[3] for f in arm["flow"]] for name, arm in arms.items()}
-    need(attention["off"] == attention["on"], f"the arms differ in more than replay, matrix attention was {attention}")
     for engine in engines:
         engine.check_phases()
 
@@ -310,14 +334,23 @@ def request_key(model, precision, size, seed, prompt, images):
 
 
 def paired_png(folder, wanted):
-    """The replay-off picture of a passed pair run, if that run made exactly this request."""
+    """The replay-off picture of a passed pair run of exactly this request, and the origin of its loads.
+
+    The arms are read and judged again, so a file that changed or a control that replayed is found here.
+    """
     results = json.loads((folder / "results.json").read_text())
     need(results.get("mode") == "pair" and results.get("ok") is True, f"{folder} is no passed pair run")
     differ = [k for k in wanted if results["request"].get(k) != wanted[k]]
     need(not differ, f"{folder} made another request, different {', '.join(differ)}")
-    data = (folder / "off/image.png").read_bytes()
-    need(sha(data) == results["off"]["png_sha256"], f"{folder} has another PNG than its results")
-    return data
+    arms = {name: read_arm(folder / name, grid(wanted["size"])) for name in ("off", "on")}
+    for name, arm in arms.items():
+        changed = [k for k in arm if results[name].get(k) != json.loads(json.dumps(arm[k]))]
+        need(not changed, f"{folder}/{name} has other files than its results, different {', '.join(changed)}")
+    try:
+        found = judge_pair({"request": dict(wanted)}, arms, wanted["steps"])
+    except Failed as why:
+        raise Failed(f"{folder} proves nothing: {why}") from why
+    return (folder / "off/image.png").read_bytes(), found
 
 
 LATE_LINE_S = 30
@@ -330,6 +363,9 @@ class Stream:
         self.steps, self.data, self.error, self.asked = [], [], None, body["steps"]
         self.arrived = queue.Queue()
         self.size, self.server = grid(body["size"]), server
+        # What the server's terminal line says about a request, and how it should end.
+        self.name, self.want = (body["model"], body["size"], body["seed"]), "complete"
+        server.streams.append(self)
         body = dict(body, stream=True)
         path, kind, payload = "/v1/images/generations", "application/json", json.dumps(body).encode()
         if image is not None:
@@ -373,13 +409,12 @@ class Stream:
             need(self.arrived.get(timeout=900) is not None, f"stream ended after {len(self.steps)} steps: {self.error} {self.data}")
 
     def leave(self):
-        # A stream that ended with the last event is noticed now, far sooner than another step takes.
-        self.thread.join(.05)
-        need(self.thread.is_alive() and self.error is None and not self.data,
-             f"the stream ended by itself after {len(self.steps)} steps: {self.error} {str(self.data)[:300]}")
+        """Close the connection. Whether that ended the request is for the server to say, see Server.cancelled."""
+        self.runs = {s["run"] for s in self.server.call("GET", "/slots")[1] if s["model"] == self.name[0]}
         self.socket.shutdown(socket.SHUT_RDWR)
         self.thread.join(60)
         need(not self.thread.is_alive() and not self.data and len(self.steps) < self.asked, "the request was over before it was cancelled")
+        self.want = "client-cancelled"
 
     def png(self):
         self.thread.join(900)
@@ -407,6 +442,7 @@ class Server(Engine):
         command = ["--serve", "--host", "127.0.0.1", "--port", str(self.port), "--kernels", args.kernels, "--idle-park", "0"]
         for name, (path, precision) in aliases.items():
             command += ["--model", f"{name}={path}", "--precision", f"{name}={precision}", "--parallel", f"{name}={lanes}"]
+        self.streams = []
         super().__init__(args, args.out / "engine.log", command, True)
 
     def call(self, method, path, body=None):
@@ -465,12 +501,50 @@ class Server(Engine):
         return replay_line(self.log(start))
 
     def lines(self, pattern, start, count):
-        """The engine's lines of this kind since `start`. They may follow the reply, so wait for `count` of them."""
+        """The engine's lines of this kind since `start`. They may follow the reply, so wait for `count` of them.
+
+        A line that never comes, or that the engine left out, makes the check of the caller fail.
+        """
         try:
             self.wait("engine line", lambda: len(pattern.findall(self.log(start))) >= count, LATE_LINE_S)
         except Failed:
             need(self.child.poll() is None, "engine ended")
         return pattern.findall(self.log(start))
+
+    def endings(self):
+        """How the owner of the card finished each request, one line for each."""
+        return [{"run": run, "name": (json.loads(model), size, int(seed)), "steps": int(steps), "of": int(total), "ended": how}
+                for run, model, size, seed, steps, total, how in ENDING.findall(self.log())]
+
+    def cancelled(self, stream):
+        """The server's own word that it stopped this very request because its client left.
+
+        The client cannot know: a stream that broke off by itself looks the same from there.
+        """
+        def mine():
+            return [e for e in self.endings() if e["name"] == stream.name]
+        need(sum(s.name == stream.name for s in self.streams) == 1, "a request to cancel needs a size and seed of its own")
+        try:
+            self.wait("end of the cancelled request", mine, LATE_LINE_S)
+        except Failed:
+            need(self.child.poll() is None, "engine ended")
+        found = mine()
+        need(len(found) == 1, f"{len(found)} terminal lines for the cancelled request {stream.name}")
+        [end] = found
+        need(end["ended"] == "client-cancelled", f"the cancelled request ended as {end['ended']}, not by its client")
+        need(end["run"] in stream.runs, f"run {end['run']} is not one of those that were active: {sorted(stream.runs)}")
+        need(len(stream.steps) <= end["steps"] < end["of"] == stream.asked, f"cancelled after {end['steps']} of {end['of']} steps, seen {len(stream.steps)}")
+        return end
+
+    def check_endings(self):
+        """Every request of the run has one terminal line, its own, and ended as planned."""
+        self.lines(ENDING, 0, len(self.streams))
+        ends = self.endings()
+        need(len({e["run"] for e in ends}) == len(ends), "a run ended twice")
+        need(sorted((e["name"], e["ended"]) for e in ends) == sorted((s.name, s.want) for s in self.streams),
+             f"the requests ended as {[(e['name'], e['ended']) for e in ends]}")
+        need(all(e["of"] == 8 and (e["ended"] != "complete" or e["steps"] == 8) for e in ends), f"unexpected step counts in {ends}")
+        return ends
 
     def at(self):
         """The end of the log, to read later only what one request left there."""
@@ -479,7 +553,8 @@ class Server(Engine):
     def check_formats(self, aliases, lanes):
         """The loaded format is the one asked for, in the list of models and in the lines of every load."""
         listed = self.models()
-        need(all(listed[k]["precision"] == want and listed[k]["parallel"] == lanes for k, (_, want) in aliases.items()),
+        need(all((listed[k]["precision"], listed[k]["parallel"], listed[k]["pair_qkv"], listed[k]["pair_mlp"]) == (want, lanes, False, False)
+                 for k, (_, want) in aliases.items()),
              f"the server lists {listed}")
         return {k: (want, str(listed[k]["native_fp8"]).lower(), str(lanes)) + (("true", "true") if lanes == 1 else ("false", "false"))
                 for k, (_, want) in aliases.items()}
@@ -511,12 +586,13 @@ def serve(args):
         asked["edit"] = body(first, args.size, 42, RECOLOR)
     given = dict(args.expect)
     need(set(given) <= set(asked), "--expect edit needs --image")
-    reference = {}
+    reference, made = {}, {}
     for name, folder in given.items():
         r = asked[name]
         path, precision = args.models[r["model"]]
-        reference[name] = paired_png(Path(folder), dict(request_key(path, precision, r["size"], r["seed"], r["prompt"],
+        reference[name], made[name] = paired_png(Path(folder), dict(request_key(path, precision, r["size"], r["seed"], r["prompt"],
                                                                     [image] if name == "edit" else []), steps=r["steps"]))
+    args.results["reference_origins"] = made
     # Say what a pass does not cover.
     args.results.update(compares="PNG", edits=bool(image), compared_with_command=sorted(reference),
                         not_compared_with_command=sorted(set(asked) - set(reference)))
@@ -535,6 +611,8 @@ def serve(args):
             if like is not None:
                 note.check(f"{label}: the same picture as before", png == like)
             if expect in reference:
+                here = origin(FLOW.findall(server.log())[-1])
+                need(made[expect] == here, f"{label}: the reference was loaded as {made[expect]}, this alias as {here}")
                 note.check(f"{label}: the picture of the replay-off command", png == reference[expect])
             return png
 
@@ -542,7 +620,7 @@ def serve(args):
         a = picture("square", square, expect="square")
         b = picture("other-grid", wide, expect="wide")
         picture("square-again", square, like=a)
-        note.check("three grids in one load", server.opens() == 1 and server.loaded() == [first])
+        note.check("two grids and a repeat in one load", server.opens() == 1 and server.loaded() == [first])
 
         start = server.at()
         gone = Stream(server, body(first, args.size, 9))
@@ -550,9 +628,11 @@ def serve(args):
         gone.leave()
         server.quiet()
         server.wait("unload after the cancellation", lambda: server.loaded() == [], 180)
-        ended = note.pictures["cancelled"] = {"steps_seen": len(gone.steps), "replay": server.replay(start)}
-        # The client saw three steps, so two were replayed. All seven would mean that nobody stopped it.
-        note.check("cancelled while it replayed", ended["replay"]["programs"] > 0 and 2 <= ended["replay"]["replayed_steps"] < 7)
+        end, replay = server.cancelled(gone), server.replay(start)
+        note.pictures["cancelled"] = {"steps_seen": len(gone.steps), "end": end, "replay": replay}
+        # Its last step may have been cut short. All earlier ones but the first were replayed.
+        note.check("cancelled while it replayed", replay["programs"] > 0 and replay["replayed_steps"] == end["steps"] - 1 >= 2
+                   and not (replay["late"] or replay["unkept"] or replay["capacity_fallback"]))
         picture("other-grid-after-cancel", wide, like=b)
         note.check("a cancellation opens the card again once", server.opens() == 2 and server.loaded() == [first])
 
@@ -568,7 +648,8 @@ def serve(args):
         note.check("the first alias is back", server.loaded() == [first] and server.opens() == 4)
         log = server.log()
         args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), phases=server.check_phases())
-        note.check("every load has the format of its alias and replays", args.results["flow"] == [loads[k] for k in (first, first, second, first)])
+        args.results["requests"] = server.check_endings()
+        note.check("every load of an alias has its format, origin and attention, and replays", args.results["flow"] == [loads[k] for k in (first, first, second, first)])
 
 
 def lanes(args):
@@ -617,21 +698,24 @@ def lanes(args):
         groups("two requests ran as one group", start, (1, 1, 0), (2, 2, 0))
 
         start = server.at()
-        head, both = behind(other, small, other)
+        # A cancelled request has a seed of its own, so that its terminal line cannot be another one's.
+        head, both = behind(other, small, body(name, args.other_size, 13))
         finish("other-alone", head, b)
         both[1].after(2)
         both[1].leave()
+        args.results["cancelled"] = [server.cancelled(both[1])]
         finish("small-beside-a-cancelled-lane", both[0], a)
         groups("one of two lanes was cancelled", start, (1, 1, 0), (2, 1, 1))
         note.check("a cancelled lane keeps the load", server.opens() == 1 and server.loaded() == [name])
 
         start = server.at()
-        head, both = behind(small, small, other)
+        head, both = behind(small, body(name, args.size, 11), body(name, args.other_size, 12))
         finish("small-before-a-cancelled-group", head, a)
         for stream in both:
             stream.after(2)
         for stream in both:
             stream.leave()
+        args.results["cancelled"] += [server.cancelled(stream) for stream in both]
         groups("both lanes of a group were cancelled", start, (1, 1, 0), (2, 0, 2))
         start = server.at()
         finish("small-after-a-cancelled-group", Stream(server, small), a)
@@ -644,6 +728,7 @@ def lanes(args):
         note.check("a new worker loads again", server.opens() == opens + 1 and server.loaded() == [name])
         log = server.log()
         args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), phases=server.check_phases())
+        args.results["requests"] = server.check_endings()
         note.check("no other group ran", len(server.lines(GROUP, 0, 8)) == 8)
         note.check("every load has the format asked for, and several lanes never replay",
                    args.results["flow"] == [loads[name]] * (opens + 1) and not REPLAY.search(log))
@@ -699,7 +784,8 @@ def main(argv=None):
     if args.mode != "pair":
         args.models = dict(args.models)
     args.out.mkdir(parents=True)
-    args.results = {"mode": args.mode, "size": args.size, "ok": False}
+    args.results = {"mode": args.mode, "size": args.size, "ok": False, "engine_sha256": sha(Path(args.engine).read_bytes()),
+                    "dashboard_checked": bool(args.live_dir)}
 
     args.stop = Stop()
     previous = signal.signal(signal.SIGTERM, args.stop.signal)

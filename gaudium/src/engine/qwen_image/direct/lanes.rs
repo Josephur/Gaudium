@@ -179,7 +179,7 @@ fn a_group_accounts_for_every_request() {
     assert_eq!(group_summary(2, 1, false), "image group requests=2 pictures=1 cancelled=0 failed=true");
 }
 
-fn cancelled(e: &str) -> bool {
+pub(crate) fn cancelled(e: &str) -> bool {
     matches!(
         e,
         "image request cancelled" | "cancelled during reference encoding"
@@ -429,7 +429,7 @@ impl Model {
             live.lane_view(&lane_views(&rounds.table, self.lanes, |_| None));
         }
         // The only sign outside of which requests shared a group and how it ended.
-        eprintln!("{}", group_summary(requests, completed, result.is_ok()));
+        crate::log_behind!("{}", group_summary(requests, completed, result.is_ok()));
         live.end_request_with(if result.is_err() {
             "error"
         } else if completed == 0 {

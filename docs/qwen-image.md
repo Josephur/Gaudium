@@ -185,6 +185,13 @@ The engine logs which path ran:
   either way.
 - Every group on several lanes logs `image group requests=N pictures=N
   cancelled=N failed=B` when it ends.
+- Every request that reached the card's owner logs one last line, `image
+  request run=ID model="ALIAS" size=WxH seed=N steps=N/N ended=E`. `E` is
+  `complete`, `client-cancelled` when the server saw that client close its
+  connection and stopped the request, `shutdown`, `stopped` for any other
+  stop, or `error`. The prompt is never logged.
+
+The lines of a request are written behind it, so they can follow the reply.
 
 `tools/bench/image_replay_check.py` compares pictures and reads these lines.
 Run it under an exclusive card grant with a new output directory. It exits
@@ -208,12 +215,15 @@ python3 tools/bench/image_replay_check.py lanes --engine gaudium \
 `pair` renders once with `GAUDIUM_IMAGE_REPLAY=0` and once with `1` and
 requires equal final latents and PNGs. `serve` keeps one lane and covers
 streaming, several grids in one load, a cancellation followed by another
-grid, edits and a round trip between two aliases. `--expect` names a passed
-`pair` run and is refused unless that run made the same request in the same
-format. The result lists the requests without one. `red-square` is a
+grid, edits and a round trip between two aliases. `--expect` names the
+directory of a passed `pair` run. The check reads both of its arms again and
+refuses it unless replay was off in the control, the request was the same
+and both loads and the alias agree in format, in native or converted FP8 and
+in the kind of attention. The result lists the requests without one. `red-square` is a
 built-in edit input. `lanes` compares pictures from a shared group with the
 same requests alone, cancels one lane, cancels every request of a group and
-reloads the worker.
+reloads the worker. A cancellation counts only when the server's last line
+for that request says `client-cancelled`.
 
 A server returns pictures and no latents, so `serve` and `lanes` compare
 PNGs only. The check does not cover native FP8 checkpoints, for which no

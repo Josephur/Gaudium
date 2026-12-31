@@ -6,7 +6,7 @@ mod direct;
 mod direct_flow;
 #[cfg(test)]
 pub(crate) use direct::host;
-pub(crate) use direct::{ImageJob, Prepared, ResidentSession};
+pub(crate) use direct::{cancelled, ImageJob, Prepared, ResidentSession};
 mod dit;
 mod rapid;
 mod vae;
@@ -96,6 +96,10 @@ struct Reference {
 impl Request {
     fn tokens(&self) -> usize {
         self.width / SCALE * (self.height / SCALE)
+    }
+    /// What a log line may say about a request: never the prompt.
+    pub(crate) fn label(&self) -> String {
+        format!("size={}x{} seed={}", self.width, self.height, self.seed)
     }
     pub fn new(
         prompt: String,
