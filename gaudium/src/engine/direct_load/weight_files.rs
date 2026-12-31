@@ -120,7 +120,7 @@ mod tests {
             "Checkpoint::open(", "HostPle::open(", "setup.files(",
         ];
         const GRANT: [&str; 3] = ["direct_owner::acquire(", "Owner::open(", "Lease::acquire"];
-        const KNOWN: [(&str, &str); 59] = [
+        const KNOWN: [(&str, &str); 58] = [
             ("gemma4/direct/calibrate.rs", "calibrate"), ("gemma4/direct/check.rs", "check"), ("gemma4/direct/engine.rs", "admit"),
             ("gemma4/direct/engine.rs", "files"),
             ("inkling2/direct/cli.rs", "run"), ("inkling2/direct/draft.rs", "file"), ("inkling2/direct/runtime.rs", "describe_tiled"),
@@ -145,7 +145,7 @@ mod tests {
             ("qwen4/direct/multi/live/speculate.rs", "admit_drafter"), ("direct_worker.rs", "start"), ("direct_worker/dspine.rs", "qwen4"),
             ("direct_worker/dspine.rs", "start_dspine"), ("direct_worker/owner.rs", "run"),
             // (a request of a file, a replay and a check by hand, and plans no load uses)
-            ("qwen4/direct/multi/batch/spec/cli.rs", "parse_spec_jsonl_line"), ("qwen4/direct/hot.rs", "replay"), ("qwen4/direct/v5/head.rs", "verify"),
+            ("qwen4/direct/multi/batch/spec/cli.rs", "parse_spec_jsonl_line"), ("qwen4/direct/v5/head.rs", "verify"),
             // the encoder on the host, loaded by `Early`
             ("muse_glimmer/vision.rs", "load_on"),
             // the loads of the Rapid family runner (feature `rapid-family`), which open their files before they take a card

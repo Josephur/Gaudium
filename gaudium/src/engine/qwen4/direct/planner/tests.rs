@@ -245,6 +245,23 @@ fn both_engine_descriptors_cover_each_planned_tile_and_reject_missing_routes() {
 }
 
 #[test]
+fn a_resident_weight_binds_in_sram_only_at_its_own_place() {
+    let p = real();
+    let mut seen = 0;
+    for t in &p.tiles {
+        let Some(own) = t.resident else { continue };
+        seen += 1;
+        assert_eq!(p.hot[&t.weight], own);
+        let bound = t.bind(own, None).unwrap().matrix_spans()[1];
+        assert_eq!(bound, (own.address(), own.bytes()));
+        let other = p.hot.values().find(|&&s| s != own && s.bytes() == own.bytes()).unwrap();
+        assert!(t.bind(*other, None).is_err());
+        assert!(t.bind(t.input, None).is_err());
+    }
+    assert_eq!(seen, 172);
+}
+
+#[test]
 fn paired_and_wide_packing_preserve_bf16_bits_and_column_order() {
     let p = real();
     let t = p.tiles.iter().find(|t| t.node == "L0_gate_gemm").unwrap();

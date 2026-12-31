@@ -361,15 +361,12 @@ Usage:
                                             model is loaded; docs/nic-cores.md).
                                             --nic-selftest-worker is its internal second
                                             process
-  gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
-                                            stock SCAL with SRAM and HBM weights.
-                                            Requires Linux x86-64, an exclusive lease,
+  gaudium --q4-direct-experts <capture> <kernels>
+                                            Replay Qwen4 BF16 experts through the layer 0
+                                            sum on stock SCAL. Requires pinned kernels,
+                                            Linux x86-64, an exclusive lease,
                                             GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the
                                             pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.
-  gaudium --q4-direct-experts <capture> <kernels>
-                                            Replay BF16 experts through the layer 0 sum.
-                                            Requires a new capture, pinned kernels
-                                            and the same lease and SCAL setup as above.
   gaudium --q4-direct-dag <capture> <kernels>
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
@@ -393,16 +390,11 @@ Usage:
                                             Verify full BF16 output rows and greedy IDs
                                             with a separate V5 Compact lease and the
                                             same checkpoint as --q4-save-readout.
-  gaudium --q4-direct-hot <capture> <model>
-                                            Check Qwen4 projections and attention from
-                                            a capture with the same checkpoint and lease.
-  gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
-                                            Replay BF16 hyper-connections with a private
-                                            H6 table under a separate stock SCAL lease.
   GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12
                                             Retired: a start that has one says so and goes
                                             on. No build records a <capture> of the Qwen4
-                                            replays above any more. They read existing files.
+                                            expert replays above any more. They read
+                                            existing files.
   gaudium --apply-template <model_dir> <request.json|->
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF

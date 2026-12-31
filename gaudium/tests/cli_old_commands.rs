@@ -384,6 +384,29 @@ fn old_checks_of_the_card_name_their_replacement() {
     }
 }
 
+/// #1074: three replays of files that no build records are gone, from the help too. The replays beside them stay.
+#[test]
+fn removed_qwen4_replays_are_refused_and_not_in_the_help() {
+    let f = Scratch::new("removed-replays");
+    let help = f.run(&["--help-all"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout).into_owned() + &String::from_utf8_lossy(&help.stderr);
+    for args in [
+        &["--q4-direct-w12", "capture"][..],
+        &["--q4-direct-hot", "capture", "model"],
+        &["--q4-direct-hc", "capture", "model", "kernels", "h6"],
+    ] {
+        let said = f.stderr(args);
+        assert!(said.contains(&format!("unknown or incomplete command '{}'", args[0])), "{args:?}: {said}");
+        assert!(!help.contains(args[0]), "{} is in the help", args[0]);
+    }
+    for kept in ["--q4-direct-experts", "--q4-direct-dag", "--q4-v5-experts", "--q4-v5-readout"] {
+        let said = f.stderr(&[kept]);
+        assert!(said.contains("direct replay requires the capture and arguments"), "{kept}: {said}");
+        assert!(help.contains(kept), "{kept} is not in the help");
+    }
+}
+
 #[test]
 fn qwen3_owner_refusals_name_setting_and_family() {
     let f = Scratch::new("qwen3-row5");
