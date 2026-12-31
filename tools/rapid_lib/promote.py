@@ -38,6 +38,11 @@ ARR_INDEX_RE = re.compile(r'^([A-Z][A-Z0-9_]*)\s*\[\s*(\d+)\s*\]$')
 LET_READ_OBJ_RE = re.compile(r'let\s+([a-z_][a-z0-9_]*)\s*=\s*[^;]*?"([a-zA-Z0-9_.-]+_gaudi2\.o)"[^;]*;')
 AUTH_ELF_VAR_RE = re.compile(r'\.authenticate\s*\(\s*Elf::elf\s*\(\s*&([a-z_][a-z0-9_]*)\s*,')
 
+RAW_NAME_RE = re.compile(r'(?<![\w"])r#(?=[A-Za-z_])')
+# Character and string literals, to look at code without what it says in quotes.
+QUOTED_RE = re.compile(r"""'(?:\\.|[^\\'])'|"(?:\\.|[^"\\])*\"""", re.DOTALL)
+PIN_ARRAY_TYPE_RE = re.compile(r"\[\s*\[\s*u8\s*;\s*48\s*\]\s*;\s*(\d+)\s*\]")
+
 MODEL_FAMILIES = {
     "gemma4",
     "inkling2",
@@ -569,6 +574,218 @@ def _find_obj_in_enclosing(txt, pos, fobjs, farrs, mod_obj_consts, max_depth=4):
     return None, None
 
 
+def _call_argument(txt, pos):
+    """Return (start of the call's parenthesis, arguments, index of the one at pos) for the innermost (...) around pos."""
+    enc = _find_enclosing(txt, pos, "(", ")")
+    if not enc:
+        return None
+    args = _split_top_level_commas(txt[enc[0] + 1:enc[1] - 1])
+    rel = pos - (enc[0] + 1)
+    idx = next((i for i, (s, e, _) in enumerate(args) if s <= rel < e), None)
+    if idx is None:
+        return None
+    return enc[0], [a[2].strip() for a in args if a[2].strip()], idx
+
+
+def _only_function(txt, name):
+    """Return (parameters, body span) of the module-level function `name`, or None.
+
+    Every other mention of the name must be a plain call. A second definition, a local variable,
+    an import or a path could make a call reach another function.
+    """
+    found = None
+    for m in re.finditer(rf"\b{re.escape(name)}\b", txt):
+        before = txt[:m.start()].rstrip()
+        if not re.match(r"\s*\(", txt[m.end():]) or before.endswith((":", ".")):
+            return None
+        if re.search(r"\bfn$", before):
+            if found is not None:
+                return None
+            found = m.end()
+    if found is None or _find_enclosing(txt, found, "{", "}"):
+        return None
+    params = _find_enclosing(txt, txt.index("(", found) + 1, "(", ")")
+    opening = txt.find("{", params[1]) if params else -1
+    body = _find_enclosing(txt, opening + 1, "{", "}") if opening >= 0 else None
+    if not body or _has_top_level_semi(txt[params[1]:opening]):
+        return None
+    return [a[2].strip() for a in _split_top_level_commas(txt[params[0] + 1:params[1] - 1]) if a[2].strip()], body
+
+
+def _plain_names(src):
+    """Write `r#name` as `  name`. Rust takes both as the same name, and every offset stays."""
+    return RAW_NAME_RE.sub("  ", src)
+
+
+def _leaves_module_scope(txt, pos):
+    """True when a block around pos is an inner module or has a glob import, so that a plain name may mean another item."""
+    while True:
+        enc = _find_enclosing(txt, pos, "{", "}")
+        if not enc:
+            return False
+        if re.search(r"\bmod\s+\w+\s*$", txt[:enc[0]]) or re.search(r"\buse\b[^;]*\*", txt[enc[0]:enc[1]]):
+            return True
+        pos = enc[0]
+
+
+def _operand_object(txt, expr, fobjs):
+    """Object an operand names for certain: a file literal, or a constant of this file that nothing in it can hide.
+
+    The constant must be declared once, at module level. Every other mention must be a whole argument of a
+    call or stand in a format string. An import or a second item of that name could be what the operand means.
+    """
+    name = expr.strip()
+    if m := OBJ_LITERAL_RE.fullmatch(name):
+        return m.group(1)
+    if name not in fobjs:
+        return None
+    declared = 0
+    for m in re.finditer(rf"\b{re.escape(name)}\b", txt):
+        before = txt[:m.start()]
+        if re.search(r"\bconst\s+$", before):
+            if _find_enclosing(txt, m.start(), "{", "}"):
+                return None
+            declared += 1
+        elif not (before.endswith("{") and txt[m.end()] in "}:" and not re.search(r"::\s*\{$", before)):
+            call = _call_argument(txt, m.start())
+            if not call or call[2] >= len(call[1]) or call[1][call[2]] != name or not re.search(r"\w\s*$", txt[:call[0]]):
+                return None
+    return fobjs[name] if declared == 1 else None
+
+
+def _forwarded_array_objs(path, arr_m, clean, fobjs):
+    """Objects of a private pin array that is only handed to one function of its own file, or None (#1501).
+
+    The function takes it as `pins: [[u8; 48]; N]` and uses it only as `pins[i]`, each the argument right after its own object.
+    """
+    txt = clean[path]
+    arr_name = arr_m.group(1)
+    elems = [e[2] for e in _split_top_level_commas(arr_m.group(2)) if e[2].strip()]
+    if any(len(PIN_LITERAL_RE.findall(e)) != 1 for e in elems):
+        return None
+    if arr_m.group(0).startswith("pub") or _find_enclosing(txt, arr_m.start(), "{", "}"):
+        return None
+    word = re.compile(rf"\b{re.escape(arr_name)}\b")
+    own = re.compile(rf"\bconst\s+{re.escape(arr_name)}\b")
+    for other, otxt in clean.items():
+        if other != path and arr_name in otxt and word.search(otxt):
+            if not own.search(otxt) or re.search(rf"::\s*{re.escape(arr_name)}\b", otxt):
+                return None
+    calls = [m for m in word.finditer(txt) if not arr_m.start() <= m.start() < arr_m.end()]
+    results = []
+    for use in calls:
+        call = _call_argument(txt, use.start())
+        if not call or call[2] >= len(call[1]) or call[1][call[2]] != arr_name:
+            return None
+        start, args, idx = call
+        fm = re.search(r"(?<![\w:.])([a-z_]\w*)\s*$", txt[:start])
+        func = _only_function(txt, fm.group(1)) if fm else None
+        if not func or _leaves_module_scope(txt, use.start()):
+            return None
+        params, body = func
+        if re.search(r"\buse\b[^;]*\*", txt[body[0]:body[1]]):
+            return None
+        if len(params) != len(args) or sum(bool(PIN_ARRAY_TYPE_RE.search(p)) for p in params) != 1:
+            return None
+        pm = re.fullmatch(rf"([a-z_]\w*)\s*:\s*{PIN_ARRAY_TYPE_RE.pattern}", params[idx])
+        if not pm or int(pm.group(2)) != len(elems):
+            return None
+        by_idx = {}
+        for um in re.finditer(rf"\b{re.escape(pm.group(1))}\b", txt[body[0]:body[1]]):
+            at = body[0] + um.start()
+            pair = _call_argument(txt, at)
+            if not pair or not 0 < pair[2] < len(pair[1]) or not re.search(r"\w\s*$", txt[:pair[0]]):
+                return None
+            im = re.fullmatch(rf"{re.escape(pm.group(1))}\s*\[\s*(\d+)\s*\]", pair[1][pair[2]])
+            obj = _operand_object(txt, pair[1][pair[2] - 1], fobjs)
+            if not im or not obj or by_idx.setdefault(int(im.group(1)), obj) != obj:
+                return None
+        if sorted(by_idx) != list(range(len(elems))) or len(set(by_idx.values())) != len(elems):
+            return None
+        results.append([by_idx[i] for i in range(len(elems))])
+    if not results or any(r != results[0] for r in results):
+        return None
+    return results[0]
+
+
+def _std_may_be_another(txt, pos):
+    """True when a plain `std::` at pos may be another module: a glob import can bring one, or an item or import has that name."""
+    if re.search(r"\b(?:as|mod)\s+std\b", txt) or _leaves_module_scope(txt, pos):
+        return True
+    # Any other mention that does not start a path can bind the name too, such as an argument of a macro that makes a module.
+    if re.search(r"\bstd\b(?!\s*::)", QUOTED_RE.sub(" ", txt)):
+        return True
+    for m in re.finditer(r"\buse\b([^;]*);", txt):
+        # Only the first segment of an import is the crate. `shim::std` and `shim::{std}` bind the name.
+        if re.search(r"\bstd\b", re.sub(r"^\s*(?:::\s*)?std\s*::", "", m.group(1))):
+            return True
+        if "*" in m.group(1) and not _find_enclosing(txt, m.start(), "{", "}"):
+            return True
+    return False
+
+
+def _read_object(source, txt, pos, fobjs):
+    """Object whose file `source` at pos reads: `std::fs::read(dir.join(FILE))`, then only error handling. Otherwise None."""
+    head = re.match(r"\s*(::\s*)?std::fs::read\s*\(", source)
+    span = _find_enclosing(source, head.end(), "(", ")") if head else None
+    if not span or (not head.group(1) and _std_may_be_another(txt, pos)):
+        return None
+    path = re.fullmatch(r"\s*&?\s*[a-z_]\w*(?:\.[a-z_]\w*)*\s*\.\s*join\s*\((.+)\)[\s,]*", source[span[0] + 1:span[1] - 1], re.DOTALL)
+    rest = source[span[1]:]
+    while rest.strip():
+        step = re.match(r"\s*(?:\?|\.\s*unwrap\s*\(\s*\)|(\.\s*(?:map_err|expect)\s*\())", rest)
+        end = step and (_find_enclosing(rest, step.end(), "(", ")") if step.group(1) else step.span())
+        if not end:
+            return None
+        rest = rest[end[1]:]
+    return _operand_object(txt, path.group(1).strip().removesuffix(","), fobjs) if path else None
+
+
+def _calls_our_admit(txt, start):
+    """True when the call whose parenthesis is at `start` surely reaches `direct_abi::admit_object`."""
+    fm = re.search(r"\b((?:\w+\s*::\s*)*)admit_object\s*$", txt[:start])
+    if not fm or txt[:fm.start()].rstrip().endswith((":", ".")):
+        return False
+    if fm.group(1):
+        return re.sub(r"\s", "", fm.group(1)) == "crate::engine::direct_abi::"
+    imports = list(re.finditer(r"\buse\s+crate::engine::direct_abi::(?:admit_object|\{[^{};]*\badmit_object\b[^{};]*\})\s*;", txt))
+    for m in re.finditer(r"\badmit_object\b", txt):
+        if any(i.start() < m.start() < i.end() for i in imports):
+            if re.search(r"\bas\s+$", txt[:m.start()]) or re.match(r"\s+as\b", txt[m.end():]):
+                return False
+        elif not re.match(r"\s*\(", txt[m.end():]) or re.search(r"\bfn\s+$", txt[:m.start()]):
+            return False
+    blocks = [_find_enclosing(txt, i.start(), "{", "}") for i in imports]
+    return any(b is None or b[0] < start < b[1] for b in blocks) and not _leaves_module_scope(txt, start)
+
+
+def _admitted_spec_obj(txt, spec_end, block, vname, fobjs):
+    """Object that `admit_object(FILE, spec, &bytes, ..)` checks against a local KernelSpec, or None (#1501).
+
+    Every later mention of the spec must be such a call for the same object. The bytes must be an unchanged
+    local of the same block, read from that object's file.
+    """
+    found = set()
+    for use in re.finditer(rf"\b{re.escape(vname)}\b", txt[spec_end:block[1]]):
+        call = _call_argument(txt, spec_end + use.start())
+        if not call or call[2] != 1 or len(call[1]) < 3 or call[1][1] != vname or not _calls_our_admit(txt, call[0]):
+            return None
+        start, args, _ = call
+        obj = _operand_object(txt, args[0], fobjs)
+        bm = re.fullmatch(r"&\s*([a-z_]\w*)", args[2])
+        if not obj or not bm:
+            return None
+        before = txt[block[0]:start]
+        read = re.search(rf"\blet\s+{bm.group(1)}\s*(?::[^=;]+)?=([^;]*);", before)
+        if not read or len(re.findall(rf"\b{bm.group(1)}\b", before)) != 1:
+            return None
+        pos = block[0] + read.start()
+        if _find_enclosing(txt, pos, "{", "}") != block or _read_object(read.group(1), txt, pos, fobjs) != obj:
+            return None
+        found.add(obj)
+    return next(iter(found)) if len(found) == 1 else None
+
+
 def scan_engine_pins(worktree):
     """Scan gaudium/src/engine/**/*.rs using exact syntactic bindings to map each kernel target to exact pin edit sites (#1452)."""
     wt = Path(worktree).resolve()
@@ -577,7 +794,7 @@ def scan_engine_pins(worktree):
         raise ValueError(f"not a Gaudium worktree (missing {engine_dir})")
     obj_to_source, source_to_objs = parse_direct_sources(wt)
     rs_files = sorted(engine_dir.rglob("*.rs"))
-    clean = {p: _strip_comments_preserve_offsets(p.read_text(encoding="utf-8", errors="replace")) for p in rs_files}
+    clean = {p: _plain_names(_strip_comments_preserve_offsets(p.read_text(encoding="utf-8", errors="replace"))) for p in rs_files}
 
     file_obj_consts = {}
     file_arr_objs = {}
@@ -722,9 +939,9 @@ def scan_engine_pins(worktree):
                         idx_ambiguous = True
 
             # 1. Direct indexed uses PIN_ARR[i] paired with an object in an enclosing call/struct.
-            #    Forwarded pin arrays passed to helper functions (e.g. `helper(PIN_ARR)`) are NOT
-            #    resolved by name: they remain unbound so preflight refuses automatic edits when
-            #    they could affect a promoted target (#1452).
+            #    Forwarded pin arrays passed to helper functions (e.g. `helper(PIN_ARR)`) are
+            #    resolved in step 3 only, and otherwise remain unbound so preflight refuses
+            #    automatic edits when they could affect a promoted target (#1452).
             for im in re.finditer(rf"\b{re.escape(arr_name)}\s*\[\s*(\d+)\s*\]", txt):
                 o, _ = _find_obj_in_enclosing(txt, im.start(), fobjs, farrs, mod_obj_consts, max_depth=4)
                 if o:
@@ -782,6 +999,11 @@ def scan_engine_pins(worktree):
                     "pins": sorted({pm.group(1) for pm in pms}),
                     "objects": all_objs,
                 })
+            elif not by_idx:
+                # 3. The whole array handed to one function that pairs each element with its object.
+                forwarded = _forwarded_array_objs(p, am, clean, fobjs)
+                for obj, pm in zip(forwarded or (), pms):
+                    arr_pin_map[(am.start(2) + pm.start(), am.start(2) + pm.end())] = obj
 
         enum_objs = dict(ENUM_OBJ_RE.findall(txt))
         enum_pin_map = {}
@@ -892,6 +1114,10 @@ def scan_engine_pins(worktree):
                                     o = _resolve_obj_expr(pm2.group(1), fobjs, farrs, mod_obj_consts)
                                     if o:
                                         obj, kind = o, "let-spec"
+                                else:
+                                    o = _admitted_spec_obj(txt, enc_b[1], enc_fn, vname, fobjs)
+                                    if o:
+                                        obj, kind = o, "admit-spec"
             if obj is not None:
                 obj_to_sites.setdefault(obj, []).append({
                     "file": wt_rel,
@@ -980,15 +1206,18 @@ def update_direct_sources(worktree):
     return ds_path
 
 
-def plan_pin_edits(worktree, scan, target_new_pins, *, moved_targets=None):
-    """Validate and plan exact-site Rust pin replacements before writing any file (#1452)."""
-    wt = Path(worktree).resolve()
-    all_moved = set(target_new_pins) | set(moved_targets or ())
+def refuse_uncertain_pins(scan, targets, pins=()):
+    """Refuse when a pin the scan could not tie to one kernel may belong to one of these targets.
+
+    A promotion and `rapid changes` both ask this. One site that matches says nothing about another that cannot be read.
+    `pins` are further digests that count as pins of these targets, for a revision that may bind none of them readably.
+    """
+    all_moved = set(targets)
     moved_old_pins = {
         site["pin"]
         for target in all_moved
         for site in scan["obj_to_sites"].get(target, ())
-    }
+    } | set(pins)
     ambiguous = scan.get("ambiguous_consts") or []
     for entry in ambiguous:
         entry_objs = set(entry.get("objects") or ())
@@ -1016,6 +1245,12 @@ def plan_pin_edits(worktree, scan, target_new_pins, *, moved_targets=None):
                 f"refusing automatic pin edit: unresolved/forwarded pin {ub['pin'][:12]} in {ub['file']} "
                 f"cannot be proved disjoint from moved target(s) {hit_objs}; use live export-kernels and update pins manually"
             )
+
+
+def plan_pin_edits(worktree, scan, target_new_pins, *, moved_targets=None):
+    """Validate and plan exact-site Rust pin replacements before writing any file (#1452)."""
+    wt = Path(worktree).resolve()
+    refuse_uncertain_pins(scan, set(target_new_pins) | set(moved_targets or ()))
 
     file_cache = {}
     planned = []

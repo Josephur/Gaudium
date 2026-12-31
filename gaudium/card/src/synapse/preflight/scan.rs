@@ -1,4 +1,4 @@
-//! What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs and the PCS counters.
+//! What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs, the PCS counters and the free blocks of memory.
 use super::*;
 
 pub(super) fn read_kernel_release(proc_root: &Path) -> Option<String> {
@@ -335,4 +335,16 @@ pub fn scan_pcs_toggles(sys_root: &Path) -> Vec<PcsPortCounter> {
         }
     }
     out
+}
+
+/// Counts the free blocks an open of the card can use, from `<proc_root>/buddyinfo`, on the memory nodes this process may
+/// use, or says why they are not known ([`hp_free_blocks`]).
+pub fn scan_free_blocks(proc_root: &Path, page_bytes: u64) -> Result<HpFreeBlocks, String> {
+    let read = |name: &str| fs::read(proc_root.join(name)).map_err(|e| format!("/proc/{name}: {e}"));
+    hp_free_blocks(&read("self/status")?, &read("buddyinfo")?, page_bytes).map_err(|why| match why {
+        HpBlocksUnknown::PageSize => format!("a page size of {page_bytes} bytes"),
+        HpBlocksUnknown::Status => "/proc/self/status does not list the memory nodes as expected".into(),
+        HpBlocksUnknown::Lists => "/proc/buddyinfo is not as expected".into(),
+        HpBlocksUnknown::NoZone => "no zone Normal on the memory nodes this process may use".into(),
+    })
 }

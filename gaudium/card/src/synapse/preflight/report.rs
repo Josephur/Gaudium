@@ -1,6 +1,34 @@
 //! What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor.
 use super::*;
 
+fn blocks_detail(blocks: &Result<HpFreeBlocks, String>, page_bytes: u64) -> String {
+    match blocks {
+        Ok(b) => format!(
+            "{} ({} KiB pages, order {} and up, zone Normal, at this moment)",
+            b.nodes.iter().map(|(node, n)| format!("node {node} has {n}")).collect::<Vec<_>>().join(", "),
+            page_bytes / 1024,
+            b.order
+        ),
+        Err(why) => format!("not known: {why}"),
+    }
+}
+
+const NO_BLOCK: &str = "the kernel lists no free 2 MiB block of host memory in zone Normal. The driver takes one each time \
+     the card opens, for its command buffer pool, and if it gets none the open fails with \"Cannot allocate memory\" (-12), \
+     however much memory is free in smaller pieces. This is a snapshot: the open can still succeed, as the kernel may make \
+     a block free or take one from a lower zone, and the engines try an open again a few times. It says nothing of the \
+     card's HBM (see docs/host-tuning.md)";
+
+/// What the log says of the free blocks ahead of an open.
+pub(super) fn open_notice(paths: &PreflightPaths) -> Vec<String> {
+    let blocks = scan_free_blocks(&paths.proc_root, paths.page_bytes);
+    let mut lines = vec![format!("free host blocks of 2 MiB or more before the card opens: {}", blocks_detail(&blocks, paths.page_bytes))];
+    if hp_blocks_warns(blocks_verdict(&blocks)) {
+        lines.push(format!("WARNING: {NO_BLOCK}"));
+    }
+    lines
+}
+
 impl PreflightReport {
     /// True when opening `/dev/accel/accel*` must be refused immediately (verified `hp_overall_blocks`).
     pub fn blocks_open(&self) -> bool {
@@ -127,6 +155,9 @@ impl PreflightReport {
                 self.pcs_max_toggles,
                 flapping.join(", ")
             ));
+        }
+        if hp_blocks_warns(self.blocks_verdict) {
+            lines.push(NO_BLOCK.to_string());
         }
         lines
     }
@@ -255,6 +286,17 @@ impl PreflightReport {
         };
         out.push_str(&format!(
             "  [{pcs_tag}] NIC pcs_link_toggles: {pcs_detail}\n"
+        ));
+
+        // 5. Contiguous host memory for the open
+        let blocks_tag = match self.blocks_verdict {
+            HpBlocksVerdict::HpBlocksFree => "PASS",
+            HpBlocksVerdict::HpBlocksNone => "WARN",
+            HpBlocksVerdict::HpBlocksUnknown => "INFO",
+        };
+        out.push_str(&format!(
+            "  [{blocks_tag}] free host blocks of 2 MiB or more: {}\n",
+            blocks_detail(&self.free_blocks, self.page_bytes)
         ));
 
         // Remediation details

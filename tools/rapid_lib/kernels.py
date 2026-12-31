@@ -186,8 +186,8 @@ def build(args, tree, rev, compiler):
     print(f"Review the source and pins in {out}. Then use --variants {out / 'variants.json'}")
 
 
-def bindings(tree, rev, parent):
-    """The pins that this revision's engine binds to each kernel target, by the mapping live promote edits with."""
+def pin_scan(tree, rev, parent):
+    """What the scan of live promote finds in this revision's engine: the pins of each kernel target, and those it cannot tie."""
     from . import promote  # promote builds sibling kernels with this module
     with tempfile.TemporaryDirectory(dir=parent) as tmp:
         with subprocess.Popen(["git", "-C", str(tree), "archive", rev, "gaudium/src/engine", "kernels/tpc/direct_sources.txt"],
@@ -195,7 +195,18 @@ def bindings(tree, rev, parent):
             subprocess.run(["tar", "-xf", "-", "-C", tmp], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise ValueError("could not export the engine's kernel pins")
-        return promote.scan_engine_pins(tmp)["obj_to_pins"]
+        return promote.scan_engine_pins(tmp)
+
+
+def bound_pins(scan, target, rev, pin):
+    """The pins one revision binds to this target, maybe none. Refuses, as live promote does, when a pin that cannot be
+    read may be the target's too, or holds the digest that was just built for it."""
+    from . import promote
+    try:
+        promote.refuse_uncertain_pins(scan, [target], [pin])
+    except ValueError as exc:
+        raise ValueError(f"cannot check {target} in {rev[:12]}: {exc}") from exc
+    return scan["obj_to_pins"].get(target)
 
 
 def changes(args, tree, rev, compiler):
@@ -245,16 +256,16 @@ def changes(args, tree, rev, compiler):
             if name.endswith(".s"):
                 one_file(content, name)
         variants = []
-        new_pins, old_pins = bindings(tree, commit, root), None
+        new_scan, old_scan = pin_scan(tree, commit, root), None
         for target, src in targets:
             name, cmd = command(root, target)
             if name != src:
                 raise ValueError(f"kernel recipe mismatch for {target}")
             pin = compile_one(compiler, root, cmd, saved/target)
-            bound = new_pins.get(target)
-            if not bound:
+            if not new_scan["obj_to_pins"].get(target):
                 raise ValueError(f"no pin in {commit[:12]} can be tied to {target}. Use kernel to test its source, "
                                  "or --active to leave it out")
+            bound = bound_pins(new_scan, target, commit, pin)
             if bound != [pin]:
                 raise ValueError(f"{target} did not reproduce its pin in {commit[:12]}. Built {pin[:16]}, the engine binds "
                                  f"{', '.join(p[:16] for p in bound)}. Check the pin of this target, the toolchain and flags")
@@ -263,8 +274,8 @@ def changes(args, tree, rev, compiler):
             if old.returncode not in (0, 1):
                 raise ValueError(f"failed to look up the original pin for {target}")
             if old.returncode == 0:
-                old_pins = old_pins or bindings(tree, rev, root)
-                if old_pins.get(target) == [pin]:
+                old_scan = old_scan or pin_scan(tree, rev, root)
+                if bound_pins(old_scan, target, rev, pin) == [pin]:
                     print(f"Unchanged text. Excluding {target}")
                     continue
             info = dict(target=target, source=src, object=target, pin=pin,
