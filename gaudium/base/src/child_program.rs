@@ -23,6 +23,9 @@ pub const CONTRACT: &str = concat!("gaudium-child-contract 1 ", env!("CARGO_PKG_
 const PROBE: &str = "GAUDIUM_CHILD_CONTRACT_PROBE";
 /// How long a named program has for its answer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
+/// Linux `execve` error while a concurrent `fork` still holds an inherited `O_CLOEXEC` write descriptor
+/// to a freshly written executable before its own `exec` completes.
+const ETXTBSY: i32 = 26;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Choice {
@@ -146,6 +149,10 @@ fn resolved() -> Result<Option<PathBuf>, String> {
 
 /// Refuses a named program that does not answer the contract of this build.
 fn ask(path: &Path) -> Result<(), String> {
+    ask_within(path, ANSWER_WITHIN)
+}
+
+fn ask_within(path: &Path, within: Duration) -> Result<(), String> {
     if std::env::var_os(PROBE).is_some() {
         return Err(format!(
             "this program was started to answer `{CONTRACT_FLAG}` and loads a model instead: it is not the gaudium program"
@@ -157,26 +164,44 @@ fn ask(path: &Path) -> Result<(), String> {
             path.display()
         )
     };
-    let mut child = Command::new(path)
-        .arg(CONTRACT_FLAG)
-        .env(PROBE, "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| no(format!("it does not start: {e}")))?;
-    let until = Instant::now() + ANSWER_WITHIN;
+    let until = Instant::now() + within;
+    let mut child = loop {
+        match Command::new(path)
+            .arg(CONTRACT_FLAG)
+            .env(PROBE, "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(e) if e.raw_os_error() == Some(ETXTBSY) && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(e) => return Err(no(format!("it does not start: {e}"))),
+        }
+    };
     let ended = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
-            _ => break None,
+            Ok(None) => break None,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(no(format!("waiting for `{CONTRACT_FLAG}` failed: {e}")));
+            }
         }
     };
     let Some(status) = ended else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(no(format!("no answer to `{CONTRACT_FLAG}` within {} s", ANSWER_WITHIN.as_secs())));
+        let window = if within.as_secs() > 0 {
+            format!("{} s", within.as_secs())
+        } else {
+            format!("{} ms", within.as_millis())
+        };
+        return Err(no(format!("no answer to `{CONTRACT_FLAG}` within {window}")));
     };
     let mut said = String::new();
     if let Some(mut out) = child.stdout.take() {
@@ -184,7 +209,10 @@ fn ask(path: &Path) -> Result<(), String> {
         // (an answer is one short line: more than that is not one)
         let _ = (&mut out).take(4096).read_to_string(&mut said);
     }
-    if !status.success() || said.trim_end() != CONTRACT {
+    if !status.success() {
+        return Err(no(format!("`{CONTRACT_FLAG}` ended with {status}")));
+    }
+    if said.trim_end() != CONTRACT {
         return Err(no(format!("its answer to `{CONTRACT_FLAG}` is not \"{CONTRACT}\"")));
     }
     Ok(())
@@ -222,6 +250,11 @@ pub fn path() -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Tests that inspect or replace the process-wide [`CHOICE`] run one at a time while other crate
+    /// tests remain free to run concurrently on neighboring threads.
+    static CHOICE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn program(dir: &Path, name: &str, script: &str) -> PathBuf {
         let path = dir.join(name);
@@ -230,37 +263,65 @@ mod tests {
         path
     }
 
-    /// The tests share the choice of the process, so they run as one.
     #[test]
     fn a_child_starts_only_from_a_program_that_answers_the_contract() {
-        let dir = std::env::temp_dir().join(format!("gaudium-child-program-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = CHOICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if std::env::var_os(ENV).is_some() || std::env::var_os(PROBE).is_some() {
             return; // (this machine names a program for every process)
         }
+        let dir = std::env::temp_dir().join(format!("gaudium-child-program-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         *choice() = None;
         // No program: every way to a child says how to name one, and starts nothing.
         for refused in [check().unwrap_err(), command().map(drop).unwrap_err(), path().map(drop).unwrap_err()] {
             assert!(refused.contains(ENV) && refused.contains("child_program::set"), "{refused}");
         }
         // A name must be an absolute file.
-        assert!(set("gaudium").unwrap_err().contains("absolute path"));
-        assert!(set(dir.join("absent")).unwrap_err().contains("absolute path"));
+        let refused = set("gaudium").unwrap_err();
+        assert!(refused.contains("absolute path"), "{refused}");
+        let refused = set(dir.join("absent")).unwrap_err();
+        assert!(refused.contains("absolute path"), "{refused}");
         assert_eq!(*choice(), None);
 
-        // A program that answers something else or fails is refused without poisoning the process,
-        // so retrying with a valid program in the same process succeeds.
+        // A file that cannot be started, or stays open for writing, fails with the launch error
+        // rather than a contract-answer mismatch and leaves CHOICE unset.
+        let unstartable = dir.join("unstartable");
+        std::fs::write(&unstartable, "#!/nonexistent/gaudium-missing-interpreter\n").unwrap();
+        std::fs::set_permissions(&unstartable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let refused = set(&unstartable).unwrap_err();
+        assert!(refused.contains("it does not start:"), "{refused}");
+        assert_eq!(*choice(), None);
+
+        let busy = program(&dir, "busy", &format!("echo '{CONTRACT}'"));
+        let writer = std::fs::OpenOptions::new().write(true).open(&busy).unwrap();
+        let refused = ask_within(&busy, Duration::from_millis(25)).unwrap_err();
+        drop(writer);
+        assert!(refused.contains("it does not start:"), "{refused}");
+        assert_eq!(*choice(), None);
+
+        // A program that answers something else or exits nonzero is refused with its specific
+        // reason without poisoning the process, so retrying with a valid program succeeds.
         let count = dir.join("asked");
         let wrong = program(&dir, "wrong", &format!("echo x >> {}\necho gaudium-child-contract 0", count.display()));
         for _ in 0..2 {
-            assert!(set(&wrong).unwrap_err().contains("not the gaudium program of this build"));
+            let refused = set(&wrong).unwrap_err();
+            assert!(
+                refused.contains(&format!("its answer to `{CONTRACT_FLAG}` is not \"{CONTRACT}\"")),
+                "{refused}"
+            );
             assert_eq!(*choice(), None);
         }
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
         let failing = program(&dir, "failing", &format!("echo '{CONTRACT}'\nexit 3"));
-        assert!(set(&failing).unwrap_err().contains(CONTRACT_FLAG));
+        let refused = set(&failing).unwrap_err();
+        assert!(
+            refused.contains(&format!("`{CONTRACT_FLAG}` ended with exit status: 3")),
+            "{refused}"
+        );
+        assert!(!refused.contains("it does not start:"), "{refused}");
         assert_eq!(*choice(), None);
-        assert!(check().unwrap_err().contains(ENV));
+        let refused = check().unwrap_err();
+        assert!(refused.contains(ENV), "{refused}");
 
         // Recovering in the same process (without resetting state) with a program that answers
         // stores it after a single contract probe; once stored, replacing it is refused.
@@ -269,7 +330,8 @@ mod tests {
         set(&good).unwrap();
         set(&good).unwrap();
         let other = program(&dir, "other", "true");
-        assert!(set(&other).unwrap_err().contains("cannot also start them"));
+        let refused = set(&other).unwrap_err();
+        assert!(refused.contains("cannot also start them"), "{refused}");
         for _ in 0..3 {
             assert_eq!(path().unwrap(), good);
             assert_eq!(command().unwrap().get_program(), good.as_os_str());
@@ -281,7 +343,60 @@ mod tests {
         serves_children();
         assert_eq!(command().unwrap().get_program(), "/proc/self/exe");
         assert_eq!(path().unwrap(), std::env::current_exe().unwrap());
-        assert!(set(&good).unwrap_err().contains("runs its own workers"));
+        let refused = set(&good).unwrap_err();
+        assert!(refused.contains("runs its own workers"), "{refused}");
+        *choice() = None;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_launches_do_not_turn_contract_probes_into_start_failures() {
+        let _guard = CHOICE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if std::env::var_os(ENV).is_some() || std::env::var_os(PROBE).is_some() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("gaudium-child-program-load-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        *choice() = None;
+
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let _ = Command::new("/bin/true")
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                });
+            }
+            for round in 0..24 {
+                let wrong = program(&dir, &format!("wrong-{round}"), "echo gaudium-child-contract 0");
+                let refused = set(&wrong).unwrap_err();
+                assert!(
+                    refused.contains(&format!("its answer to `{CONTRACT_FLAG}` is not \"{CONTRACT}\"")),
+                    "round {round}: {refused}"
+                );
+                assert_eq!(*choice(), None);
+
+                let failing = program(&dir, &format!("failing-{round}"), &format!("echo '{CONTRACT}'\nexit 3"));
+                let refused = set(&failing).unwrap_err();
+                assert!(
+                    refused.contains(&format!("`{CONTRACT_FLAG}` ended with exit status: 3")),
+                    "round {round}: {refused}"
+                );
+                assert_eq!(*choice(), None);
+
+                let good = program(&dir, &format!("good-{round}"), &format!("echo '{CONTRACT}'"));
+                set(&good).unwrap_or_else(|e| panic!("round {round}: {e}"));
+                assert_eq!(path().unwrap(), good);
+                *choice() = None;
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
+
         *choice() = None;
         std::fs::remove_dir_all(&dir).unwrap();
     }
