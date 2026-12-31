@@ -101,7 +101,6 @@ const NO_REQUEST_WAITS: &[(&str, &[(&str, usize)])] = &[
     ("src/engine/qwen4/direct/weights/packed.rs", &[("each_weight", 1), ("upload_with", 1)]),
     ("src/engine/qwen4/mod.rs", &[("log_direct_stats", 1), ("resolve_q4_formats", 4)]),
     ("src/engine/qwen4_ple_ram.rs", &[("background_load_and_scrub", 2)]),
-    ("src/engine/qwen_image/direct_flow/replay.rs", &[("report", 1)]),
     ("src/engine/restore_or_read.rs", &[("within", 1)]),
     ("src/engine/shared/nic_profile.rs", &[("probe", 1)]),
     ("src/engine/step_opts.rs", &[("apply_lookup_options", 1)]),

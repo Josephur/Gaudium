@@ -147,7 +147,7 @@ pub struct ServerConfig {
     pub max_choices: u64,
     /// Device-trace windows (`--profile-steps`) of the batched launches of a model served with
     /// lanes; empty = none.
-    pub profile: Vec<crate::synapse::profiler::ProfileWindow>,
+    pub profile: Vec<crate::profiler::ProfileWindow>,
     /// Bounds of the in-memory store of past responses (`--response-store`,
     /// `--response-store-mb`; 0 entries = off).
     pub response_store: ResponseStoreLimits,

@@ -682,7 +682,8 @@ repeats itself ends at `--max-new`.
   `supports_thinking_off`: whether `enable_thinking: false` is taken; `false`: it is refused,
   parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
   must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`
-  (null for a model whose engine keeps nothing in the host-RAM tier), and which optional features the
+  (null for a model whose engine keeps nothing in the host-RAM tier), `max_choices` (the highest `n` of a chat
+  completion, `--max-choices`), and which optional features the
   server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts, `cors_proxy_enabled`). After the
   model's first load, `options_off` lists each load option asked for (and `--observatory`) that its engine does not honour
   (`{"flag", "why"}`): a server of several models serves that model without it, and a process that

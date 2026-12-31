@@ -14,7 +14,7 @@ use crate::engine::fp8_onescale::Codes;
 use crate::engine::shared::lease::Lease;
 use crate::live_report::{LiveReporter, WeightUpload};
 use crate::safetensors::{advise_dontneed, advise_sequential};
-use crate::synapse::upload::{cold_mapping, read_file_parallel};
+use crate::upload::{cold_mapping, read_file_parallel};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     runtime::dag::{DagSession, ResidentBuffer, UploadBuffer},

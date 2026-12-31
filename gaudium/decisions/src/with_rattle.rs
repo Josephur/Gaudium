@@ -1,8 +1,9 @@
 //! The decisions that a load makes while it plans its memory, and that exist in Rattle too
 //! (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` and `snapshot_slots.rt`). There each is proved never to panic and
-//! to keep what its contract says: bytes add up, what is granted fits, and one more would not. Beside them the free
-//! blocks of host memory that the preflight reports (`hostmem/free_blocks.rt`), which only ever warn, and the format of
-//! the output layer with the bytes for its rows (`safety/lm_head.rt`).
+//! to keep what its contract says: bytes add up, a charge of the memory ledger changes its own category alone, what is
+//! granted fits, and one more would not. Beside them the free blocks of host memory that the preflight reports
+//! (`hostmem/free_blocks.rt`), which only ever warn, and the format of the output layer with the bytes for its rows
+//! (`safety/lm_head.rt`).
 //!
 //! With the feature `rattle` the function of the topic asks here, and `GAUDIUM_RATTLE` says which language answers
 //! ([`gaudium_both::both`]). Without the feature its `_in_rust` twin answers alone, as it does from the moment the process
@@ -34,6 +35,51 @@ mod asked {
             Err(shortfall) => v::HbmFit::HbmShort(shortfall),
         };
         both::run(Part::SafetyCore, 16, || Same(v::hbm_check_fit_in_rust(planned, usable)), || Same(in_rattle())).0
+    }
+
+    fn as_result(fit: v::HbmFit) -> Result<u64, u64> {
+        match fit {
+            v::HbmFit::HbmFits(margin) => Ok(margin),
+            v::HbmFit::HbmShort(shortfall) => Err(shortfall),
+        }
+    }
+
+    pub fn hbm_fit_ok(f: v::HbmFit) -> bool {
+        both::run(Part::SafetyCore, 9, || Same(v::hbm_fit_ok_in_rust(f)), || Same(mem::fit_ok(as_result(f)))).0
+    }
+
+    pub fn hbm_fit_reconstruct_lhs(f: v::HbmFit, planned: u64, usable: u64) -> u64 {
+        both::run(Part::SafetyCore, 25, || Same(v::hbm_fit_reconstruct_lhs_in_rust(f, planned, usable)), || Same(mem::fit_lhs(as_result(f), planned, usable).expect(NO_NUMBER))).0
+    }
+
+    pub fn hbm_fit_reconstruct_rhs(f: v::HbmFit, planned: u64, usable: u64) -> u64 {
+        both::run(Part::SafetyCore, 25, || Same(v::hbm_fit_reconstruct_rhs_in_rust(f, planned, usable)), || Same(mem::fit_rhs(as_result(f), planned, usable))).0
+    }
+
+    fn to_rattle(v::HbmLedger::HbmLedger(weights, kv, checkpoints, scratch, other): v::HbmLedger) -> mem::Ledger {
+        mem::Ledger { weights, kv, checkpoints, scratch, other }
+    }
+
+    fn from_rattle(l: mem::Ledger) -> v::HbmLedger {
+        v::HbmLedger::HbmLedger(l.weights, l.kv, l.checkpoints, l.scratch, l.other)
+    }
+
+    pub fn hbm_ledger_empty() -> v::HbmLedger {
+        both::run(Part::SafetyCore, 0, || Same(v::hbm_ledger_empty_in_rust()), || Same(from_rattle(mem::ledger_empty()))).0
+    }
+
+    pub fn hbm_ledger_add(l: v::HbmLedger, cat: v::HbmCat, bytes: u64) -> v::HbmLedger {
+        let in_rattle = || match mem::ledger_add(to_rattle(l), cat as u8, bytes) {
+            Ok(after) => from_rattle(after),
+            Err(mem::NotCharged::Past64Bits) => panic!("{NO_NUMBER}"),
+            Err(mem::NotCharged::NoKind) => unreachable!("{cat:?} is a kind"),
+        };
+        both::run(Part::SafetyCore, 49, || Same(v::hbm_ledger_add_in_rust(l, cat, bytes)), || Same(in_rattle())).0
+    }
+
+    pub fn hbm_ledger_matches(l: v::HbmLedger, w: u64, kv: u64, ck: u64, sc: u64, ot: u64) -> bool {
+        let said = v::HbmLedger::HbmLedger(w, kv, ck, sc, ot);
+        both::run(Part::SafetyCore, 80, || Same(v::hbm_ledger_matches_in_rust(l, w, kv, ck, sc, ot)), || Same(mem::ledger_matches(to_rattle(l), to_rattle(said)))).0
     }
 
     pub fn hbm_grant_prefix_slots(req_slots: u64, slot_bytes: u64, base_planned: u64, usable: u64) -> u64 {

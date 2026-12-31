@@ -9,6 +9,7 @@ export const DEFAULTS = {
   temperature: '', top_k: '', top_p: '', min_p: '', seed: '', max_tokens: '',
   presence_penalty: '', frequency_penalty: '', repetition_penalty: '', thinking_budget: '',
   format: 'text', schema: '', // text | json | schema (response_format), with the schema as typed
+  answers: '',                // answers to one message (`n`), each a branch ('': 1)
   stop: '', bias: '',         // stop texts, one per line; token biases, "number value" per line
   promptCache: 'on', coupled: 'on', draftTrunc: 'on', ignoreEos: 'off',
   loopGuard: 'default', loopRepeats: '', loopTokens: '',   // default (the server's) | off | own

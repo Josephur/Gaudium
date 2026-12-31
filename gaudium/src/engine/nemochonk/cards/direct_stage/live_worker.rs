@@ -43,7 +43,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     // Fail closed BEFORE touching any card if a multi-card worker was asked for a transport
     // that is not linked on this build (never silently downgrade to HostMemory — AGENTS.md §3b).
     if open.world_size > 1 && open.transport_kind != TransportKind::HostMemory {
-        let uverbs = gaudium_card::synapse::preflight::scan_uverbs(Path::new("/dev"))
+        let uverbs = gaudium_card::preflight::scan_uverbs(Path::new("/dev"))
             .accessible
             .len();
         let err = live_scale_up_roce_refusal(
@@ -428,7 +428,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     // Validate requested transport BEFORE opening any card or probing hardware (`AGENTS.md §3b`).
     let module_ids: Vec<Option<u8>> = resolved.iter().map(|c| c.module_id).collect();
     let uverbs_accessible = if n > 1 && launch.transport_kind.requires_network_flag() {
-        gaudium_card::synapse::preflight::scan_uverbs(Path::new("/dev"))
+        gaudium_card::preflight::scan_uverbs(Path::new("/dev"))
             .accessible
             .len()
     } else {
