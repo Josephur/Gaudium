@@ -1,0 +1,239 @@
+//! What failing drafts may cost a request, as `engine/shared/spec/budget.rs` counts it: whether a guess beside a
+//! plain step or a step with drafts may run, who pays for a step that several requests share, and what is left behind it.
+//!
+//! In whole billionths of a plain step ([`PLAIN`]), so that each promise is one about the numbers themselves. The engine
+//! counts in `f64`: what its rounding may do is no part of these proofs (#1510). `with_a_margin` says how much there is
+//! room for.
+//!
+//! What a request can give is its *funds*: 0 where it has no part in the drafts, `LIMITLESS` where the user named its
+//! count, which has no budget, and its balance and 1 otherwise. It can pay whatever is less than its funds.
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+/// A plain step.
+pub(crate) const PLAIN: u64 = 1_000_000_000;
+/// The most a request may save up: `DraftBudget::MOST`.
+pub(crate) const MOST: u64 = 16_000_000_000;
+/// The most that guesses beside a plain step are charged: `DraftBudget::LOOK_MOST`.
+pub(crate) const LOOK_MOST: u64 = 500_000_000;
+/// The funds of a request with one count alone.
+pub(crate) const LIMITLESS: u64 = 18_446_744_073_709_551_615;
+/// The largest charge and the most drafts of a step that are counted with: far above all that a balance can pay for.
+const LARGEST: u64 = 1_000_000_000_000;
+const DRAFTS: u64 = 1_000_000;
+
+/// The funds of a request that takes part in the drafts.
+pub(crate) fn funds(fixed: bool, balance: u64) -> u64
+    ensures fixed_has_no_limit { fixed ≡ true → result ≡ 18446744073709551615 }
+    ensures of_a_balance { fixed ≡ false → balance ≤ 16000000000 → result ≡ balance + 1 }
+{
+    if fixed || balance > MOST { LIMITLESS } else { balance + 1 }
+}
+
+/// Whether a request with `funds` pays for a step that loses `part` if none of its drafts is kept.
+pub(crate) fn pays(funds: u64, part: u64) -> bool
+    ensures only_within { result ≡ true → part < funds }
+    ensures all_within { part < funds → result ≡ true }
+    ensures no_more_than_the_balance { (balance : ℕ) → funds ≡ balance + 1 → result ≡ true → part ≤ balance }
+{
+    part < funds
+}
+
+/// Whether a request with `balance` may have guesses made beside a plain step.
+pub(crate) fn look(balance: u64) -> bool
+    ensures only_paid { result ≡ true → 500000000 ≤ balance }
+    ensures all_paid { 500000000 ≤ balance → result ≡ true }
+{
+    balance >= LOOK_MOST
+}
+
+/// What a plain step with guesses beside it is charged that took `took`.
+pub(crate) fn beside(took: u64) -> u64
+    ensures no_less_than_plain { 1000000000 ≤ result }
+    ensures no_more_than_kept_back { result ≤ 1500000000 }
+    ensures as_it_took { 1000000000 ≤ took → took ≤ 1500000000 → result ≡ took }
+{
+    if took < PLAIN {
+        PLAIN
+    } else if took > PLAIN + LOOK_MOST {
+        PLAIN + LOOK_MOST
+    } else {
+        took
+    }
+}
+
+/// What a step leaves of a balance, and whether the balance paid for it. Where it did not, `balance` is 0.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Left {
+    pub(crate) paid: bool,
+    pub(crate) balance: u64,
+}
+
+/// The balance of a request of several counts behind a step that is charged `charged` and kept `kept` drafts: 0.7 % of
+/// the charge and a plain step for each token come in, the charge goes out.
+pub(crate) fn after(balance: u64, charged: u64, kept: u64) -> Left
+    ensures at_most { result.balance ≤ 16000000000 }
+    ensures what_is_paid_for {
+        balance ≤ 16000000000 → charged ≤ 1000000000 + balance → kept ≤ 1000000 → result.paid ≡ true
+    }
+    ensures with_a_margin {
+        balance ≤ 16000000000 → charged ≤ 1000000000 + balance + charged * 7 / 1000 → kept ≤ 1000000 → result.paid ≡ true
+    }
+    ensures nothing_is_forgiven {
+        result.paid ≡ true → result.balance + charged ≤ balance + charged * 7 / 1000 + 1000000000 * (1 + kept)
+    }
+    ensures nothing_is_lost {
+        result.paid ≡ true → result.balance < 16000000000 →
+        result.balance + charged ≡ balance + charged * 7 / 1000 + 1000000000 * (1 + kept)
+    }
+    ensures overdrawn {
+        balance ≤ 16000000000 → charged ≤ 1000000000000 → kept ≤ 1000000 → result.paid ≡ false →
+        balance + charged * 7 / 1000 + 1000000000 * (1 + kept) < charged
+    }
+{
+    if balance > MOST || charged > LARGEST || kept > DRAFTS {
+        return Left { paid: false, balance: 0 };
+    }
+    let in_all = balance + charged * 7 / 1000 + PLAIN * (1 + kept);
+    if in_all < charged {
+        return Left { paid: false, balance: 0 };
+    }
+    let left = in_all - charged;
+    Left { paid: true, balance: if left > MOST { MOST } else { left } }
+}
+
+/// A plain step beside which guesses are made where the balance allows them, whatever time `took` it takes. It never
+/// overdraws a balance.
+pub(crate) fn after_look(balance: u64, took: u64) -> Left
+    ensures never_overdrawn { balance ≤ 16000000000 → result.paid ≡ true }
+    ensures at_most { result.balance ≤ 16000000000 }
+    ensures costs_no_more_than_kept_back { balance ≤ 16000000000 → balance ≤ result.balance + 500000000 }
+{
+    after(balance, if look(balance) { beside(took) } else { PLAIN }, 0)
+}
+
+/// A step that loses `part` for a request of several counts, all of whose drafts are rejected. Where the balance does
+/// not pay for it, the request has a plain step instead. Neither overdraws a balance.
+pub(crate) fn after_rejected(balance: u64, part: u64) -> Left
+    ensures never_overdrawn { balance ≤ 16000000000 → result.paid ≡ true }
+    ensures at_most { result.balance ≤ 16000000000 }
+    ensures costs_no_more_than_its_part { balance ≤ 16000000000 → balance ≤ result.balance + part }
+{
+    let charged = if pays(funds(false, balance), part) && part <= MOST { PLAIN + part } else { PLAIN };
+    after(balance, charged, 0)
+}
+
+/// Who pays for a step that several requests share: those that can pay `part`, of whom there are `payers` at least.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Share {
+    pub(crate) found: bool,
+    pub(crate) part: u64,
+    pub(crate) payers: u64,
+}
+
+/// How many can pay `part`.
+fn able(funds: &[u64], part: u64) -> usize
+    ensures each_that_pays { result ≡ specs.payers part funds.now }
+{
+    let mut n = 0;
+    for &one in funds {
+        if pays(one, part) {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// The equal parts of a step that takes `lost` longer than one without drafts, for each of the requests with these
+/// `funds`: all of them wait for it, and as many as possible pay.
+pub(crate) fn share(funds: &[u64], lost: u64) -> Share
+    ensures covered { result.found ≡ true → lost * length funds.now ≤ result.part * result.payers }
+    ensures by_requests_that_can { result.found ≡ true → (0 < result.payers) × (result.payers ≤ specs.payers result.part funds.now) }
+    ensures none { result.found ≡ false → (result.part ≡ 0) × (result.payers ≡ 0) }
+{
+    let nobody = Share { found: false, part: 0, payers: 0 };
+    let all = funds.len() as u64;
+    let Some(whole) = lost.checked_mul(all) else { return nobody };
+    let mut n = all;
+    while n > 0 {
+        let full = whole / n;
+        let part = if full * n == whole { full } else { full + 1 };
+        if able(funds, part) as u64 >= n {
+            return Share { found: true, part, payers: n };
+        }
+        n -= 1;
+    }
+    nobody
+}
+
+/// What a shared step whose drafts are all rejected leaves of the balance of the request at `at`: one that pays is
+/// charged its part, one that others pay for keeps its balance. One without a limit (`MOST` here) is never refused.
+pub(crate) fn after_shared(funds: &[u64], lost: u64, at: usize) -> Left
+    ensures never_overdrawn {
+        (balance : ℕ) → balance ≤ 16000000000 → get_elem? funds.now at ≡ Some (balance + 1) → result.paid ≡ true
+    }
+    ensures fixed_is_exempt { get_elem? funds.now at ≡ Some 18446744073709551615 → result.paid ≡ true }
+    ensures at_most { result.balance ≤ 16000000000 }
+{
+    if at >= funds.len() {
+        return Left { paid: false, balance: 0 };
+    }
+    let own = funds[at];
+    if own == 0 {
+        return Left { paid: false, balance: 0 };
+    }
+    let balance = own - 1;
+    if balance > MOST {
+        return Left { paid: true, balance: MOST };
+    }
+    let split = share(funds, lost);
+    if split.found && pays(own, split.part) { after_rejected(balance, split.part) } else { Left { paid: true, balance } }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_funds(fixed: bool, balance: u64) -> u64 {
+    funds(fixed, balance)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_pays(funds: u64, part: u64) -> bool {
+    pays(funds, part)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_look(balance: u64) -> bool {
+    look(balance)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_beside(took: u64) -> u64 {
+    beside(took)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after(balance: u64, charged: u64, kept: u64, left: &mut Left) {
+    *left = after(balance, charged, kept);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after_look(balance: u64, took: u64, left: &mut Left) {
+    *left = after_look(balance, took);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after_rejected(balance: u64, part: u64, left: &mut Left) {
+    *left = after_rejected(balance, part);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_share(funds: &[u64], lost: u64, split: &mut Share) {
+    *split = share(funds, lost);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_budget_after_shared(funds: &[u64], lost: u64, at: usize, left: &mut Left) {
+    *left = after_shared(funds, lost, at);
+}

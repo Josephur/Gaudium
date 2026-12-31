@@ -1,5 +1,14 @@
 //! How many drafts the next step checks, with a plain step as one of the choices and a limit on the time
 //! that drafts may lose against plain steps.
+//!
+//! The rules of that limit exist in Rattle too (`gaudium/rattle/rt/src/safety/draft_budget.rt`), where contracts with
+//! proofs say that neither a guess beside a plain step nor a step whose drafts are all rejected overdraws a balance.
+//! They count in whole billionths of a plain step, the functions here in `f64`, whose rounding is not proved (#1510):
+//! an admitted step leaves 0.007 plain steps at least, and the rounding is some 1e-14 of one. The tests compare the two.
+//! A decode loop holds a card, so it asks the functions here alone.
+
+#[cfg(all(test, feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+mod rattle;
 
 /// What a step is expected to take: its milliseconds, those its programs still take to prepare (0: they are
 /// ready), the steps such a preparation counts on, and whether a step like it was timed.
@@ -18,11 +27,20 @@ impl StepCost {
     }
 }
 
-/// What a step took: its milliseconds, and those of a plain step in its stead.
+/// What a step is charged: its milliseconds, and those of a plain step in its stead. For a step with drafts
+/// these are the prices it was chosen at ([`DraftBudget::choose`]), not newer ones.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepTook {
     pub ms: f64,
     pub plain: f64,
+}
+
+impl StepTook {
+    /// Of a plain step with guesses beside it that took `ms`, where one without them takes `plain`: what
+    /// [`DraftBudget::look`] kept back for it at most.
+    pub fn beside(ms: f64, plain: f64) -> Self {
+        Self { ms: ms.clamp(plain, (1.0 + DraftBudget::LOOK_MOST) * plain), plain }
+    }
 }
 
 /// Chooses the drafts of a request's steps. Of the counts the request may have, and none, it takes the one
@@ -30,17 +48,17 @@ pub struct StepTook {
 /// beforehand, so what drafts lose is counted: a step may draft only while the balance pays for keeping
 /// none of them. One count alone is a fixed one, without a limit.
 ///
-/// The limit is on priced time: what steps are charged at is what their kind usually takes, or a guess for a
-/// kind that was not timed yet, not what this one took by the clock. A step that a busy host held up, and the
-/// first one of a kind whose guess was too low, cost more than they are charged; the next choice knows the
-/// measured time. Preparations are beside the limit too.
+/// The limit is on priced time: a step is charged the price it was chosen at, which is what its kind usually
+/// takes, or a guess for a kind that was not timed yet, not what this one took by the clock. A step that a busy
+/// host held up, and the first one of a kind whose guess was too low, cost more than they are charged; the next
+/// choice knows the measured time. Preparations are beside the limit too.
 ///
 /// Programs that are not prepared take longer to prepare than a short reply may lose. A request that can look
 /// ([`Self::looking`]) therefore has the drafter guess beside plain steps first, which costs little, and the
 /// guesses are compared with the tokens that come anyway. Only text that kept them has programs prepared.
-/// These looks can exceed the budget: the first three always run, whatever the balance, and a caller may
-/// charge up to half a plain step for each. So a request is charged at most 3.5 plain steps and 0.7 % of its
-/// time for failing drafts, and 1.5 plain steps more where looks begin with nothing left (#1351).
+/// Looks are paid for like drafts: one runs only while the balance holds the most it can be charged, half a
+/// plain step ([`StepTook::beside`]). So the balance never falls below zero, and a request is charged at most
+/// 3.5 plain steps and 0.7 % of its charged time for failing drafts.
 ///
 /// Requests that share a step pay for it together ([`Self::share`]).
 #[derive(Clone, Debug)]
@@ -109,6 +127,8 @@ impl DraftBudget {
     /// make for that, its preparation included.
     const LOOKS: u32 = 3;
     const GAIN: f64 = 1.15;
+    /// The most that guesses beside a plain step are charged, in plain steps.
+    const LOOK_MOST: f64 = 0.5;
 
     /// `None` without a count.
     pub fn new(counts: &[u64]) -> Option<Self> {
@@ -126,15 +146,17 @@ impl DraftBudget {
 
     /// The guesses to make beside the next step, a plain one, where `room` drafts fit, `left` tokens are still
     /// to be made and `ready` says whether a step with drafts is prepared: 0 or the most of the counts.
-    // TODO(proof #1217): a guess is made only where no step with drafts is prepared, and at most
-    // LOOKS of them without a balance.
+    // Its twin `after_look` in `draft_budget.rt` is proved: a look runs only where the balance is at least LOOK_MOST, and
+    // whatever it takes, its charge overdraws none.
+    // TODO(proof #1217): a guess is made only where no step with drafts is prepared.
+    // TODO(proof #1510): the same in f64.
     pub fn look(&self, room: u64, left: usize, ready: bool) -> u64 {
         let most = self.counts[0];
         if !self.looking || self.counts.len() == 1 || ready || most > room || left <= Self::REST as usize {
             return 0;
         }
         let more = (self.looks + 1).saturating_sub(Self::LOOKS);
-        let due = more == 0 || self.since >= Self::REST.saturating_mul(more) && self.balance >= 0.25;
+        let due = self.balance >= Self::LOOK_MOST && self.since >= Self::REST.saturating_mul(more);
         if due { most } else { 0 }
     }
 
@@ -189,8 +211,11 @@ impl DraftBudget {
 
     /// The drafts of the next step: `room` at most, where `left` tokens are still to be made and
     /// `cost(n, tokens)` is what a step with `n` drafts that makes `tokens` takes.
-    // TODO(proof #1217): the count is one of the request's and at most room, or 0; one of several
-    // counts has a loss of at most the balance, and programs are prepared for one only where that pays.
+    // Its twins `pays` and `after_rejected` in `draft_budget.rt` are proved: one of several counts is taken only where its
+    // loss is at most the balance, which then pays for it though all its drafts are rejected. A fixed count has no limit.
+    // TODO(proof #1217): the count is one of the request's and at most room, or 0, and programs are prepared for
+    // one only where that pays.
+    // TODO(proof #1510): the same in f64.
     pub fn choose(&self, room: u64, left: usize, cost: &dyn Fn(u64, f64) -> StepCost) -> u64 {
         if let [only] = self.counts[..] {
             return if only <= room { only } else { 0 };
@@ -235,8 +260,9 @@ impl DraftBudget {
     /// them wait for the drafts, so what is lost if none is kept is lost for each of them, and those that pay
     /// have equal parts of the whole. The plain steps each payer gives (`None` for the others: one without a
     /// balance may draft along, as the step takes no longer for that); no list where nobody can pay.
-    // TODO(proof #1217): the parts add up to seen.len() * (ms / plain - 1), and none is above its
-    // budget's balance unless the count is fixed.
+    // Its twins `share` and `after_shared` in `draft_budget.rt` are proved: the parts cover seen.len() * (ms / plain - 1),
+    // and none is above its budget's balance unless the count is fixed, so that none is overdrawn.
+    // TODO(proof #1510): the same in f64.
     pub fn share(seen: &[Option<&Self>], ms: f64, plain: f64) -> Option<Vec<Option<f64>>> {
         let funds = |b: &Self| if b.counts.len() == 1 { f64::INFINITY } else { b.balance };
         let mut most: Vec<f64> = seen.iter().flatten().map(|b| funds(b)).collect();
@@ -249,9 +275,11 @@ impl DraftBudget {
 
     /// A step checked `n` drafts and kept the first `kept`. `took`: what it took of this request's time
     /// (`None`: other requests paid for it).
-    // TODO(proof #1217): what the steps of a request are charged beyond a plain step a token is at most
-    // START plain steps and SHARE of all that was charged, and half a plain step more for each of the first
-    // LOOKS looks; time by the clock and preparations are not limited by that.
+    // Its twin `after` in `draft_budget.rt` is proved: where a step is charged what it was admitted at, the balance of a
+    // request with several counts pays for it, and no charge is forgiven. So what its steps are charged beyond a plain step
+    // a token is at most START plain steps and SHARE of all that was charged. Time by the clock and preparations are not
+    // limited by that.
+    // TODO(proof #1510): the same in f64.
     pub fn saw(&mut self, n: u64, kept: usize, took: Option<StepTook>) {
         let kept = kept.min(n as usize);
         if n == 0 {
@@ -263,6 +291,12 @@ impl DraftBudget {
         let Some(t) = took.filter(|t| [t.ms, t.plain].iter().all(|ms| ms.is_finite() && *ms > 0.0)) else { return };
         let steps = t.ms / t.plain;
         self.balance = (self.balance + Self::SHARE * steps + 1.0 + kept as f64 - steps).min(Self::MOST);
+    }
+
+    /// The most that steps charged `charged` plain steps in all may be charged beyond a plain step a token.
+    #[cfg(test)]
+    pub fn limit(charged: f64) -> f64 {
+        Self::START + Self::SHARE * charged + 1e-9
     }
 
     /// Of `n` drafts the first `kept` were what the card chose.
@@ -318,36 +352,44 @@ mod tests {
         (took / (kept.len() as f64 * ms(0)), last)
     }
 
-    /// What guesses beside a plain step are charged at most, in plain steps.
-    const LOOK_COST: f64 = 0.5;
-
-    /// Steps that fail use up the balance, then a length without prepared steps begins: the first three looks
-    /// run all the same, and the request is charged more than its budget (#1351).
+    /// Steps that fail use up the balance, then a length without prepared steps begins: no look runs before
+    /// plain steps have earned the most it can be charged, and the request stays within its budget (#1351).
     #[test]
-    fn the_first_looks_can_exceed_the_budget() {
+    fn a_look_waits_until_the_budget_pays_for_it() {
         let mut b = DraftBudget::new(&[1, 3, 7]).unwrap().looking();
-        let mut charged = 0.0;
-        let mut saw = |b: &mut DraftBudget, n, ms| {
-            b.saw(n, 0, Some(StepTook { ms, plain: 1.0 }));
-            charged += ms;
+        let (mut charged, mut steps, mut looks) = (0.0, 0.0, vec![]);
+        let mut saw = |b: &mut DraftBudget, n, took: StepTook| {
+            b.saw(n, 0, Some(took));
+            (charged, steps) = (charged + took.ms, steps + 1.0);
+            assert!(b.balance >= 0.0 && charged - steps <= DraftBudget::limit(charged), "{charged} for {steps}");
         };
         for ms in [3.1, 2.3] {
-            assert_eq!(b.choose(7, 200, &|n, _| StepCost { ms: if n == 7 { ms } else { 1.0 + 9.0 * n.min(1) as f64 }, prepare: 0.0, steps: 1.0, timed: true }), 7);
-            saw(&mut b, 7, ms);
+            assert_eq!(b.choose(7, 900, &|n, _| StepCost { ms: if n == 7 { ms } else { 1.0 + 9.0 * n.min(1) as f64 }, prepare: 0.0, steps: 1.0, timed: true }), 7);
+            saw(&mut b, 7, StepTook { ms, plain: 1.0 });
         }
+        for step in 0..400usize {
+            let look = b.look(7, 900 - step, false);
+            assert!(look == 0 || b.balance >= DraftBudget::LOOK_MOST);
+            if look > 0 {
+                looks.push(step);
+                b.guessed(0, vec![1; 7]);
+            }
+            // (a stalled one is charged no more than was kept back for it)
+            saw(&mut b, 0, StepTook::beside(if look > 0 { 90.0 } else { 1.0 }, 1.0));
+        }
+        assert!(looks[0] > 40 && looks.len() >= DraftBudget::LOOKS as usize, "{looks:?}");
+        // one with its whole balance looks at once, three times
+        let mut b = DraftBudget::new(&[1, 3, 7]).unwrap().looking();
         for _ in 0..DraftBudget::LOOKS {
             assert_eq!(b.look(7, 200, false), 7);
             b.guessed(0, vec![1; 7]);
-            saw(&mut b, 0, 1.0 + LOOK_COST);
+            b.saw(0, 0, Some(StepTook::beside(90.0, 1.0)));
         }
         assert_eq!(b.look(7, 200, false), 0);
-        let (lost, budget) = (charged - 5.0, DraftBudget::START + DraftBudget::SHARE * charged);
-        assert!((lost - 4.9).abs() < 1e-9 && lost > budget, "{lost} of {budget}");
-        assert!(lost <= budget + LOOK_COST * f64::from(DraftBudget::LOOKS), "{lost} of {budget}");
     }
 
     /// Steps of any price and guesses at their dearest, in any order, over lengths with and without prepared
-    /// steps, charge a reply at most its budget and what the first looks cost.
+    /// steps, charge a reply at most its budget.
     #[test]
     fn looks_and_steps_together_have_a_limit() {
         let mut seed = 11u64;
@@ -369,7 +411,7 @@ mod tests {
                     let n = b.choose(7, 300 - step, &price);
                     let kept = if n > 0 && random(keeps) > 0 { random(n + 1) as usize } else { 0 };
                     let guess = n == 0 && b.look(7, 300 - step, ready) > 0;
-                    let ms = if n > 0 { dear } else if guess { 1.0 + LOOK_COST } else { 1.0 };
+                    let ms = if n > 0 { dear } else if guess { 1.0 + DraftBudget::LOOK_MOST } else { 1.0 };
                     if guess {
                         looks += 1;
                         b.guessed(step, vec![1; 7]);
@@ -377,7 +419,7 @@ mod tests {
                     b.saw(n, kept, Some(StepTook { ms, plain: 1.0 }));
                     b.compare(&vec![i32::from(random(2) == 0); step + 1]);
                     (charged, made) = (charged + ms, made + 1.0 + kept as f64);
-                    assert!(charged - made <= DraftBudget::START + LOOK_COST * f64::from(DraftBudget::LOOKS) + DraftBudget::SHARE * charged + 1e-9, "{charged} for {made}");
+                    assert!(b.balance >= 0.0 && charged - made <= DraftBudget::limit(charged), "{charged} for {made}");
                 }
             }
         }
@@ -554,5 +596,170 @@ mod tests {
             }
             assert!((1..40).contains(&drafted), "{lanes} lanes: {drafted} steps");
         }
+    }
+
+    /// Whether the budget lets a step be taken that takes `ms` where a plain one takes `plain`, whatever its rate:
+    /// a trial takes the fewest drafts that the balance pays for.
+    fn admits(b: &DraftBudget, ms: f64, plain: f64) -> bool {
+        let trial = DraftBudget { plain: DraftBudget::REST, ..b.clone() };
+        trial.choose(7, 900, &|n, _| StepCost { ms: if n == 0 { plain } else { ms }, prepare: 0.0, steps: 1.0, timed: true }) > 0
+    }
+
+    fn with(balance: f64) -> DraftBudget {
+        DraftBudget { balance, ..DraftBudget::new(&[3, 7]).unwrap().looking() }
+    }
+
+    /// Steps of any length at the very edge of what the balance admits, all of whose drafts are rejected, looks at
+    /// their dearest, and parts of shared steps leave nearly all of the 0.7 % that their charge brings in. The
+    /// rounding of `f64`, which no proof covers (#1510), is far below that.
+    #[test]
+    fn rounding_stays_far_below_the_margin() {
+        let mut seed = 1510u64;
+        let mut random = |below: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64 * below
+        };
+        let margin = |b: &DraftBudget| assert!(b.balance >= DraftBudget::SHARE - 1e-12, "{}", b.balance);
+        let mut payers = 0;
+        for _ in 0..50_000 {
+            let plain = 0.01 + random(300.0);
+            let mut b = with(random(DraftBudget::MOST));
+            let mut ms = plain * (1.0 + b.balance);
+            while !admits(&b, ms, plain) {
+                ms = ms.next_down();
+            }
+            while admits(&b, ms.next_up(), plain) {
+                ms = ms.next_up();
+            }
+            b.saw(7, 0, Some(StepTook { ms, plain }));
+            margin(&b);
+            let mut b = with(DraftBudget::LOOK_MOST);
+            assert!(b.look(7, 900, false) == 7 && with(DraftBudget::LOOK_MOST.next_down()).look(7, 900, false) == 0);
+            b.saw(0, 0, Some(StepTook::beside(plain * (1.0 + random(3.0)), plain)));
+            margin(&b);
+            // (the first pays with all it has where the others have as much)
+            let all: Vec<DraftBudget> = (0..1 + random(9.0) as usize).map(|i| with(if i == 0 { 1.0 } else { 1.0 + random(3.0) })).collect();
+            let parts = DraftBudget::share(&all.iter().map(Some).collect::<Vec<_>>(), 2.0 * plain, plain).unwrap();
+            for (mut b, part) in all.into_iter().zip(parts) {
+                let Some(part) = part else { continue };
+                b.saw(7, 0, Some(StepTook { ms: 1.0 + part, plain: 1.0 }));
+                margin(&b);
+                payers += 1;
+            }
+        }
+        assert!(payers > 100_000, "{payers}");
+    }
+
+    /// Every rule of the limit asked of both languages. Amounts are multiples of 1/512 plain step, which are exact in
+    /// `f64` and in billionths, so that both decide alike at the very edge too. What a step leaves is compared to a few
+    /// billionths: Rattle rounds the 0.7 % down and a part up.
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn rust_and_rattle_keep_the_same_budget() {
+        use gaudium_base::both::{self, Dice, Part, Same, SameBits};
+        /// Amounts by place, `None` where there is none.
+        #[derive(Debug)]
+        struct Near(Vec<Option<f64>>);
+        impl SameBits for Near {
+            fn same_bits(&self, other: &Self) -> bool {
+                const NEAR: f64 = 4e-9;
+                self.0.len() == other.0.len()
+                    && self.0.iter().zip(&other.0).all(|pair| match pair {
+                        (Some(a), Some(b)) => (a - b).abs() <= NEAR,
+                        // (one language may find a balance just overdrawn that is just not in the other)
+                        (Some(one), None) | (None, Some(one)) => *one <= NEAR,
+                        (None, None) => true,
+                    })
+            }
+        }
+        const UNIT: u64 = rattle::PLAIN / 512;
+        let real = |units: u64| units as f64 / 512.0;
+        let whole = |billionths: Option<u64>| billionths.map(|v| v as f64 / rattle::PLAIN as f64);
+        let left = |b: &DraftBudget| (b.balance >= 0.0).then_some(b.balance);
+        let mut dice = Dice(1351);
+        let mut seen = [0u32; 8];
+        let mut count = |what: usize, is: bool| seen[2 * what + usize::from(is)] += 1;
+        for _ in 0..100_000 {
+            let balance = match dice.below(4) {
+                0 => [0, 1, 255, 256, 257, 512, 8191, 8192][dice.below(8)],
+                _ => dice.below(8193) as u64,
+            };
+            let part = match dice.below(3) {
+                0 => (balance + dice.below(3) as u64).saturating_sub(1),
+                _ => dice.below(9000) as u64,
+            };
+            let b = with(real(balance));
+            let own = rattle::funds(Some((false, balance * UNIT)));
+
+            let (looks, same) = both::compare(Part::SafetyCore, 8, || Same(b.look(7, 900, false) > 0), || Same(rattle::look(balance * UNIT)));
+            assert!(same, "a look at {balance}");
+            count(0, looks.0);
+            let took = dice.below(2048) as u64;
+            let look = || {
+                let mut b = b.clone();
+                let price = if looks.0 { StepTook::beside(real(took), 1.0) } else { StepTook { ms: 1.0, plain: 1.0 } };
+                b.saw(0, 0, Some(price));
+                Near(vec![left(&b)])
+            };
+            assert!(both::compare(Part::SafetyCore, 16, look, || Near(vec![whole(rattle::after_look(balance * UNIT, took * UNIT))])).1, "behind a look at {balance} that took {took}");
+            assert_eq!(StepTook::beside(real(took), 1.0).ms, whole(Some(rattle::beside(took * UNIT))).unwrap());
+
+            let (taken, same) = both::compare(Part::SafetyCore, 16, || Same(admits(&b, 1.0 + real(part), 1.0)), || Same(rattle::pays(own, part * UNIT)));
+            assert!(same, "a step that loses {part} at {balance}");
+            count(1, taken.0);
+            let rejected = || {
+                let mut b = b.clone();
+                b.saw(7, 0, Some(StepTook { ms: if taken.0 { 1.0 + real(part) } else { 1.0 }, plain: 1.0 }));
+                Near(vec![left(&b)])
+            };
+            assert!(both::compare(Part::SafetyCore, 16, rejected, || Near(vec![whole(rattle::after_rejected(balance * UNIT, part * UNIT))])).1, "behind a step that loses {part} at {balance}");
+            // any charge, admitted or not, with drafts kept
+            let (charged, kept) = (1 + dice.below(20_000) as u64, dice.below(8));
+            let any = || {
+                let mut b = b.clone();
+                b.saw(7, kept, Some(StepTook { ms: real(charged), plain: 1.0 }));
+                Near(vec![left(&b)])
+            };
+            let (now, same) = both::compare(Part::SafetyCore, 24, any, || Near(vec![whole(rattle::after(balance * UNIT, charged * UNIT, kept as u64))]));
+            assert!(same, "{charged} at {balance}, {kept} kept");
+            count(2, now.0[0].is_some());
+            // a fixed count is taken whatever it loses
+            assert!(DraftBudget { balance: -real(part), ..DraftBudget::new(&[7]).unwrap() }.choose(7, 900, &|n, _| StepCost { ms: 1.0 + n as f64 * real(part), prepare: 0.0, steps: 1.0, timed: true }) == 7);
+            assert!(rattle::pays(rattle::funds(Some((true, balance * UNIT))), 7 * part * UNIT));
+
+            // several that share a step: without a part in the drafts, with a fixed count, or with a balance
+            let all: Vec<(Option<DraftBudget>, u64)> = (0..1 + dice.below(17))
+                .map(|_| match dice.below(8) {
+                    0 | 1 => (None, 0),
+                    2 => (DraftBudget::new(&[7]), rattle::funds(Some((true, 0)))),
+                    _ => {
+                        let balance = if dice.below(3) == 0 { balance } else { dice.below(8193) as u64 };
+                        (Some(with(real(balance))), rattle::funds(Some((false, balance * UNIT))))
+                    }
+                })
+                .collect();
+            let lost = if dice.below(2) == 0 { balance } else { dice.below(4096) as u64 };
+            let (budgets, funds): (Vec<_>, Vec<_>) = all.iter().map(|(b, funds)| (b.as_ref(), *funds)).unzip();
+            let split = || Near(DraftBudget::share(&budgets, 1.0 + real(lost), 1.0).unwrap_or_else(|| vec![None; budgets.len()]));
+            let shared = rattle::share(&funds, lost * UNIT);
+            let in_rattle = || Near(funds.iter().map(|&f| shared.filter(|&(part, _)| rattle::pays(f, part)).and_then(|(part, _)| whole(Some(part)))).collect());
+            let (parts, same) = both::compare(Part::SafetyCore, 8 * funds.len(), split, in_rattle);
+            assert!(same, "{lost} shared by {funds:?}: {parts:?}");
+            let payers = parts.0.iter().flatten().count() as u64;
+            assert_eq!(payers, shared.map_or(0, |s| s.1), "{lost} shared by {funds:?}");
+            assert!(shared.is_none() || parts.0.iter().flatten().sum::<f64>() >= real(lost) * funds.len() as f64 - 1e-9);
+            count(3, shared.is_some());
+            for (at, (b, part)) in budgets.iter().zip(&parts.0).enumerate() {
+                let Some(b) = b.filter(|b| b.counts.len() > 1) else { continue };
+                let behind = || {
+                    let mut b = b.clone();
+                    b.saw(7, 0, part.map(|part| StepTook { ms: 1.0 + part, plain: 1.0 }));
+                    Near(vec![left(&b)])
+                };
+                let (now, same) = both::compare(Part::SafetyCore, 8 * funds.len(), behind, || Near(vec![whole(rattle::after_shared(&funds, lost * UNIT, at))]));
+                assert!(same && now.0[0].is_some(), "request {at} of {funds:?} behind a step that loses {lost}: {now:?}");
+            }
+        }
+        assert!(seen.iter().all(|&n| n > 2_000), "looks, steps, charges and shares, each refused and taken: {seen:?}");
     }
 }

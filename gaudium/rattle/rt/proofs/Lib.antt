@@ -2,6 +2,7 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 -- The goals that the default tactic leaves are answered in a file for their module.
 pub mod DirectPrefix
+pub mod DraftBudget
 pub mod DraftTokens
 pub mod FreeBlocks
 pub mod Retention
@@ -11,6 +12,9 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Rattle.gaudium_rt.crate.proofs.DirectPrefix use
     direct_prefix-plan-write_slot-returns-clause-untouched,
     direct_prefix-plan-write_slot-returns-clause-at_any
+pub from Rattle.gaudium_rt.crate.proofs.DraftBudget use
+    safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt,
+    safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn
 pub from Rattle.gaudium_rt.crate.proofs.DraftTokens use
     safety-draft_tokens-cover-returns-clause-narrowest, safety-draft_tokens-cover-returns-clause-none,
     safety-draft_tokens-mark-loop-i-preserved, safety-draft_tokens-mark-returns-clause-each,
