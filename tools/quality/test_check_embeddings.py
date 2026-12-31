@@ -42,7 +42,7 @@ class Server(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         longest = max(map(len, body["input"]))
         if any(min(ids) < 0 for ids in body["input"]):
-            error = dict(message="input[1][0] token id -1 is out of vocabulary range 0..9", type="invalid_request_error", code=400)
+            error = dict(message="'input[1]'[0] token id -1 is out of vocabulary range 0..9", type="invalid_request_error", code=400)
             return self.answer(self.status, dict(error={**error, **self.wrong_id}))
         if longest > self.limit and self.too_long is not None:
             error = dict(code=400, message="too long", type="exceed_context_size_error", n_prompt_tokens=longest, n_ctx=self.limit)
@@ -149,8 +149,8 @@ class CheckEmbeddings(unittest.TestCase):
 
     def test_a_wrong_request_must_be_refused_for_its_token(self):
         few = ("--pooling", "last", "--max-tokens", "16")
-        right = "input[1][0] token id -1 is out of vocabulary range 0..9"
-        other = [[right], {"why": right}, right.replace("[1][0]", "[0][0]"), right.replace("-1", "-10"), right[:-1], right + " or busy", "no: " + right]
+        right = "'input[1]'[0] token id -1 is out of vocabulary range 0..9"
+        other = [[right], {"why": right}, right.replace("[1]", "[0]"), right.replace("'", ""), right.replace("-1", "-10"), right[:-1], right + " or busy", "no: " + right]
         for wrong in (*(dict(message=m) for m in other), dict(message="the card is busy"), dict(type="worker_error", code=500), dict(type="worker_error"), dict(code=500),
                       dict(code="400"), dict(code=400.0), dict(type=None), dict(message=None)):
             status, out = self.run_against(False, *few, wrong_id=wrong)

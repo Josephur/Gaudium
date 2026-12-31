@@ -140,7 +140,7 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
     """Clients at once with a pooling each, one to three texts a request, and between them requests that are
     refused or abandoned. `alone`: the vectors of every pooling. Returns the vectors compared, the lengths that
     differ and the requests that were refused as they should be."""
-    rnd, wrong = random.Random(seed + 2), re.compile(r"input\[1\]\[0\] token id -1 is out of vocabulary range 0\.\.[1-9][0-9]*")
+    rnd, wrong = random.Random(seed + 2), re.compile(r"'input\[1\]'\[0\] token id -1 is out of vocabulary range 0\.\.[1-9][0-9]*")
     texts, poolings = texts_of(lengths, seed, vocab), list(alone)
     jobs = [(turn, rnd.choice(poolings), rnd.sample(range(len(texts)), rnd.randint(1, min(3, len(texts))))) for turn in range(clients * 8)]
 
