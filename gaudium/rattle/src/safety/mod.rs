@@ -12,6 +12,7 @@ pub mod draft_budget;
 pub mod draft_tokens;
 pub mod heap_table;
 pub mod lanes;
+pub mod load_parts;
 pub mod nic_core;
 pub mod prefix_park;
 pub mod prefix_reuse;

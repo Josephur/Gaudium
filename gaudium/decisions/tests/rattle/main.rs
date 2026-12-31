@@ -11,6 +11,7 @@ mod cache_store;
 mod free_blocks;
 mod heap_table;
 mod lanes;
+mod load_parts;
 mod nic_core;
 mod prefix_reuse;
 mod radar;

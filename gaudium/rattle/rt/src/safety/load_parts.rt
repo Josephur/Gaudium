@@ -1,0 +1,43 @@
+//! What a load does about a program it added and that found no room, as `gaudium_decisions::load_parts` decides it:
+//! whether it goes on without the program, and how many bytes of route words a step takes.
+//!
+//! That a refusal came before anything was sent, and that all was given back, is what the caller says. It is not proved here.
+#![dialect(Rust)]
+use super::{num, Num};
+
+/// `part_left_out`: whether a load goes on without a part it can do without.
+pub(crate) fn left_out(commands: bool, window: bool, left: bool) -> bool
+    ensures nothing_left_behind { result ≡ true → left ≡ false }
+    ensures only_for_room { result ≡ true → (commands ≡ true) ⊎ (window ≡ true) }
+    ensures other_failures_end_the_load { commands ≡ false → window ≡ false → result ≡ false }
+    ensures each { left ≡ false → (commands ≡ true) ⊎ (window ≡ true) → result ≡ true }
+{
+    if left {
+        return false;
+    }
+    if commands { true } else { window }
+}
+
+/// `route_words_to_take`: the bytes a step takes from the arena of route words, which gives nothing back.
+pub(crate) fn words_to_take(own: u64, needed: u64, again: bool) -> Option<u64>
+    ensures first_time { again ≡ false → result ≡ Some needed }
+    ensures nothing_more { (r : ℕ) → result ≡ Some r → again ≡ true → r ≡ 0 }
+    ensures inside_its_own { (r : ℕ) → result ≡ Some r → again ≡ true → needed ≤ own }
+    ensures none { result ≡ None → (again ≡ true) × (own < needed) }
+    ensures again_where_they_hold_it { again ≡ true → needed ≤ own → result ≡ Some 0 }
+{
+    if !again {
+        return Some(needed);
+    }
+    if needed <= own { Some(0) } else { None }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_load_parts_left_out(commands: bool, window: bool, left: bool) -> bool {
+    left_out(commands, window, left)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_load_parts_words_to_take(own: u64, needed: u64, again: bool) -> Num {
+    num(words_to_take(own, needed, again))
+}
