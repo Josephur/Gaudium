@@ -4779,6 +4779,81 @@ static std::string case_direct_swiglu(Glue& g) {
     return "";
 }
 
+// DSpine's base scores from the FP8 output matrix: the bits of the BF16 build over the same matrix written out as codes * scale (every
+// FP8 code times a power of two is a BF16 value), and the formula in double precision. Ids at both ends of the vocabulary and the ids
+// that a neighbour row takes too, scales from 2^-14 to 2^3, rows of zeros, and a NaN wherever the kernel must not look: the anchor
+// row's candidates and state, and the rows of the matrix and the scales that no candidate names. Then the same with ids that are no row.
+static std::string case_direct_ds_base8(Glue& g) {
+    std::mt19937 rng(1317);
+    std::normal_distribution<float> normal(0.f, 1.f);
+    unsigned cycles[2] = {0, 0};
+    for (uint64_t H : {5120u, 4096u, 256u}) {
+        const uint64_t T = 16, V = 512;
+        Buf raw(DATA_BF16, {H, T}), nw(DATA_F32, {H}), cand(DATA_I32, {16, T}), lm(DATA_BF16, {H, V}), lm8(DATA_F8_143, {H, V}), scale(DATA_F32, {V});
+        std::vector<float> norm(H);
+        for (uint64_t h = 0; h < H; ++h) {
+            norm[h] = round_bf16(1.5f + 0.5f * normal(rng));
+            nw.f32()[h / 128 * 128 + (h % 2) * 64 + h % 128 / 2] = norm[h];
+        }
+        std::vector<bool> named(V, false);
+        for (uint64_t t = 0; t < T; ++t)
+            for (uint64_t k = 0; k < 16; ++k) {
+                const int32_t id = t == 0 ? 0x7fffffff : k == 0 ? 0 : k == 1 ? static_cast<int32_t>(V - 1) : static_cast<int32_t>(rng() % V);
+                cand.i32()[t * 16 + k] = id;
+                if (t) named[id] = true;
+            }
+        for (uint64_t t = 0; t < T; ++t)
+            for (uint64_t h = 0; h < H; ++h) raw.bf16()[t * H + h] = t == 0 ? 0x7fc0 : f32_to_bf16(t == 5 ? 0.f : 3.f * normal(rng));
+        for (uint64_t v = 0; v < V; ++v) {
+            const float sc = std::ldexp(1.f, static_cast<int>(rng() % 18) - 14);
+            scale.f32()[v] = named[v] ? sc : std::numeric_limits<float>::quiet_NaN();
+            for (uint64_t h = 0; h < H; ++h) {
+                uint8_t c = static_cast<uint8_t>(rng());
+                if ((c & 0x7f) > 0x77) c &= 0xf7;   // (the largest code of a conversion is 240)
+                if (v == V - 1 && h < 128) c &= 0x80;
+                lm8.bytes[v * H + h] = named[v] ? c : 0x7f;
+                lm.bf16()[v * H + h] = named[v] ? f32_to_bf16(e4m3_to_f32(c) * sc) : 0x7fc0;
+            }
+        }
+        Buf want(DATA_F32, {16, T}), got(DATA_F32, {16, T});
+        std::fill(want.bytes.begin(), want.bytes.end(), 0xa5);
+        got.bytes = want.bytes;
+        const std::vector<uint32_t> width = {static_cast<uint32_t>(H)};
+        std::string e = simulate(g, "ds_base", {&raw, &nw, &cand, &lm}, {&want}, width, nullptr, false, T - 1);
+        if (!e.empty()) return e;
+        if (H == 5120) cycles[0] = g_cycles;
+        e = simulate(g, "ds_base8", {&raw, &nw, &cand, &lm8, &scale}, {&got}, width, nullptr, false, T - 1);
+        if (!e.empty()) return e;
+        if (H == 5120) cycles[1] = g_cycles;
+        for (uint64_t i = 0; i < 16 * T; ++i)
+            if (got.u32()[i] != want.u32()[i])
+                return "H " + std::to_string(H) + " row " + std::to_string(i / 16) + " candidate " + std::to_string(i % 16) + ": " + std::to_string(got.f32()[i]) + ", the BF16 build " + std::to_string(want.f32()[i]);
+        for (uint64_t t = 1; t < T; ++t)
+            for (uint64_t k = 0; k < 16; ++k) {
+                const uint64_t v = cand.i32()[t * 16 + k];
+                double sum = 0, size = 0;
+                for (uint64_t h = 0; h < H; ++h) {
+                    const double x = double(bf16_to_f32(raw.bf16()[t * H + h])) * norm[h] * e4m3_to_f32(lm8.bytes[v * H + h]) * scale.f32()[v];
+                    sum += x;
+                    size += std::fabs(x);
+                }
+                if (!(std::fabs(got.f32()[t * 16 + k] - sum) <= 1e-5 * size)) return "the formula differs in row " + std::to_string(t) + " candidate " + std::to_string(k);
+            }
+        // ids that are no row score the least and change nothing beside them: the mark of the top-16, the first id behind the matrix, -1
+        const int32_t none[3] = {0x7fffffff, static_cast<int32_t>(V), -1};
+        for (uint64_t i = 16; i < 16 * T; i += 7) {
+            cand.i32()[i] = none[i % 3];
+            want.f32()[i] = -3.0e38f;
+        }
+        e = simulate(g, "ds_base8", {&raw, &nw, &cand, &lm8, &scale}, {&got}, width, nullptr, false, T - 1);
+        if (!e.empty()) return e;
+        for (uint64_t i = 0; i < 16 * T; ++i)
+            if (got.u32()[i] != want.u32()[i]) return "beside ids that are no row, place " + std::to_string(i) + ": " + std::to_string(got.f32()[i]) + " for " + std::to_string(want.f32()[i]);
+    }
+    g_note = "15 rows of 5120 channels: " + std::to_string(cycles[0]) + " cycles from BF16, " + std::to_string(cycles[1]) + " from FP8";
+    return "";
+}
+
 // Reference greedy argmax on BF16 logits: lowest index among equal maxima; 0 (NO_PICK) if any element in 0..n is NaN or +/-Inf.
 static int32_t ref_argmax_bf16(const uint16_t* row, unsigned n) {
     for (unsigned i = 0; i < n; ++i)
@@ -8953,6 +9028,7 @@ static const Case CASES[] = {
     {"direct_embed", case_direct_embed},
     {"rope_at", case_rope_at},
     {"ga_argmax", case_ga_argmax},
+    {"direct_ds_base8", case_direct_ds_base8},
     {"ik_argmax", case_ik_argmax},
     {"ik_margmax", case_ik_margmax},
     {"ik_softcap", case_ik_softcap},

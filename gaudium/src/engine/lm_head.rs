@@ -414,14 +414,16 @@ mod tests {
 
     /// Every step graph of the Qwen3 family reads the load's one matrix: under the FP8
     /// head none binds `W_lm` and each readout binds the codes, row scales and cast scales; under
-    /// the default head none binds an FP8 readout tensor. A DSpine drafter's serial tail reads
-    /// BF16 rows on the device, so it binds its own copy (`ds_W_lm`) beside the codes.
+    /// the default head none binds an FP8 readout tensor. A BF16 DSpine drafter reads BF16 rows on
+    /// the device, so it binds its own copy (`ds_W_lm`) beside the codes. An FP8 one reads the codes
+    /// themselves, for its proposals and for their base scores, and binds no copy at all.
     #[test]
     fn every_step_graph_reads_the_loads_one_matrix() {
         use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine};
         use crate::engine::qwen3::build_decode_step_graph;
 
         let dsc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
+        let ds8 = dspine::DSpineCfg { fp8: true, fp8_head: true, nvd: spec_of(ModelFamily::Qwen35Dense, false, true).vocab, ..dsc.clone() };
         let mut dfc = dflash2::DFlash2Cfg::from_json(dflash2::tests::CFG_27B).unwrap();
         dfc.plan_context(16384, 512, true);
         let mut dfc_dv = dfc.clone();
@@ -433,6 +435,7 @@ mod tests {
                 ("step", build_decode_step_graph(s, 16384, 1, &[])),
                 ("verify", build_spec_step_graph(s, 16384, 1, 8, 16, None, &[])),
                 ("dspine", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&dsc), &[])),
+                ("dspine fp8", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&ds8), &[])),
                 ("dflash2", dflash2_step::build_step_graph(s, &dfc, 16384, 1, 8, 8, &[])),
                 ("dflash2 dv", dflash2_step::build_step_graph(s, &dfc_dv, 16384, 1, 8, 8, &[])),
             ]
@@ -450,8 +453,20 @@ mod tests {
             for t in device_tensors(&fp8) {
                 assert!(has(&n, t), "{label}: {t} not bound");
             }
-            assert_eq!(has(&n, dspine::DS_LM), label.contains("dspine"), "{label}");
+            assert_eq!(has(&n, dspine::DS_LM), label == "dspine", "{label}");
+            assert!(!n.iter().any(|x| x.starts_with("ds_W_lmd")), "{label}: a second FP8 copy");
             let views = gb.node_io_views();
+            let readers = |guid: &str| -> Vec<Vec<String>> {
+                views.iter().filter(|v| v.guid == guid && v.name.contains("blk_")).map(|v| v.inputs.iter().map(|i| i.name.to_owned()).collect()).collect()
+            };
+            if label == "dspine fp8" {
+                let [ref product] = readers("fp8_gemm_bf16")[..] else { panic!("{label}: one product proposes") };
+                // (the cast of the drafter's own rows)
+                assert_eq!(product[1..], [FP8_NAME, "ds_D5_xin_sa", FP8_SCALE].map(str::to_owned));
+                let [ref base] = readers("gaudium_ds_base_fp8")[..] else { panic!("{label}: one node of base scores") };
+                assert_eq!(base[3..], [FP8_NAME, FP8_SCALE].map(str::to_owned));
+            }
+            assert_eq!(readers("gaudium_ds_base").len(), usize::from(label == "dspine"), "{label}");
             let casts = views.iter().filter(|v| v.name.ends_with("_lmcast")).count();
             assert!(casts >= 1, "{label}: no readout cast");
         }
@@ -462,6 +477,7 @@ mod tests {
         for (label, gb) in graphs(&bf16) {
             let n = names(&gb);
             assert!(has(&n, BF16_NAME), "{label}: W_lm not bound");
+            assert_eq!(has(&n, "ds_W_lmd_f8"), label == "dspine fp8", "{label}");
             assert!(n.iter().all(|x| !is_fp8_tensor(x) && x != dspine::DS_LM), "{label}");
             assert!(
                 gb.node_io_views().iter().all(|v| !v.name.ends_with("_lmcast")),

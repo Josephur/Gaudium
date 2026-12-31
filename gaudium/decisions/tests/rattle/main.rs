@@ -9,6 +9,7 @@ use std::panic::{catch_unwind, resume_unwind, UnwindSafe};
 mod cache_pieces;
 mod cache_store;
 mod free_blocks;
+mod draft_head;
 mod heap_table;
 mod lanes;
 mod load_parts;

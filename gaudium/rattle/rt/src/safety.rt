@@ -11,6 +11,7 @@ pub(crate) mod card_queue;
 pub(crate) mod circuit_breaker;
 pub(crate) mod ctx_budget;
 pub(crate) mod draft_budget;
+pub(crate) mod draft_head;
 pub(crate) mod draft_tokens;
 pub(crate) mod heap_table;
 pub(crate) mod lanes;

@@ -88,6 +88,8 @@ $(KDIR)/ds_finish_gaudi2.o: $(TPC_SRC)/ds_bridge_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DFINISH -x c++ -c $(notdir $<) -o $@
 $(KDIR)/ds_base_gaudi2.o: $(TPC_SRC)/ds_tail_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBASE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/ds_base8_gaudi2.o: $(TPC_SRC)/ds_tail_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DBASE8 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/ds_score_gaudi2.o: $(TPC_SRC)/ds_tail_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DSCORE -x c++ -c $(notdir $<) -o $@
 $(KDIR)/add_norm_gaudi2.o: $(TPC_SRC)/add_norm_gaudi2.c | $(KDIR)
@@ -277,6 +279,7 @@ KERNEL_OBJS := $(KDIR)/gdn_f32_gaudi2.o \
   $(KDIR)/ds_msg_gaudi2.o \
   $(KDIR)/ds_finish_gaudi2.o \
   $(KDIR)/ds_base_gaudi2.o \
+  $(KDIR)/ds_base8_gaudi2.o \
   $(KDIR)/ds_score_gaudi2.o \
   $(KDIR)/zero_gaudi2.o \
   $(KDIR)/add_norm_gaudi2.o \
