@@ -127,6 +127,8 @@ pub(super) struct Tally {
     forced: u64,
     forced_sum: Duration,
     pub(super) forced_longest: Duration,
+    /// The longest an idle writer took to run after a forced update was asked for.
+    pub(super) wake_longest: Duration,
     /// When the newest record in place was read from the state.
     newest: Option<Instant>,
     /// The oldest a record was when a newer one replaced it.
@@ -134,6 +136,12 @@ pub(super) struct Tally {
 }
 
 impl Tally {
+    /// A writer that had nothing to do since `idle` ran at `now` for an update asked for at `asked`.
+    /// (an update that came while it wrote waited for that publication, not for the wake-up)
+    pub(super) fn woken(&mut self, idle: Instant, asked: Instant, now: Instant) {
+        self.wake_longest = self.wake_longest.max(now.saturating_duration_since(asked.max(idle)));
+    }
+
     /// One publication took `split`; `ts` is the wall clock in its record.
     pub(super) fn published(&mut self, split: Split, ts: f64) {
         self.publications += 1;
@@ -172,8 +180,8 @@ impl Tally {
         }
         if self.forced > 0 {
             let mean = ms(self.forced_sum) / self.forced as f64;
-            let _ = write!(out, ", forced updates in place after {mean:.1} ms on average and {:.1} ms at most",
-                ms(self.forced_longest));
+            let _ = write!(out, ", forced updates in place after {mean:.1} ms on average and {:.1} ms at most \
+                (writer awake after {:.1} ms at most)", ms(self.forced_longest), ms(self.wake_longest));
         }
         let _ = write!(out, ", oldest record replaced {:.1} ms", ms(self.oldest));
         out
@@ -216,13 +224,17 @@ mod tests {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         let mut t = Tally::default();
+        t.woken(at(0), at(0), at(1));
         t.placed(at(1), at(2), Some(at(0)));
         t.placed(at(1001), at(1002), None); // the heartbeat
+        t.woken(at(1193), at(1100), at(1200)); // it wrote until 1193
         t.placed(at(1200), at(1430), Some(at(1100)));
+        assert_eq!(t.wake_longest, Duration::from_millis(7));
         assert_eq!(t.forced_longest, Duration::from_millis(330));
         assert_eq!(t.oldest, Duration::from_millis(1001));
         assert!(t.text().ends_with(
-            "forced updates in place after 166.0 ms on average and 330.0 ms at most, oldest record replaced 1001.0 ms"
+            "forced updates in place after 166.0 ms on average and 330.0 ms at most \
+             (writer awake after 7.0 ms at most), oldest record replaced 1001.0 ms"
         ), "{}", t.text());
     }
 }

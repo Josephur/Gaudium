@@ -450,6 +450,7 @@ impl Writer {
         let mut published = PublishedPhases::new();
         let mut wake = self.lock_wake();
         loop {
+            let idle = Instant::now();
             let mut periodic = false;
             if wake.requested == wake.taken && !wake.stop {
                 let (guard, timeout) = self
@@ -469,7 +470,11 @@ impl Writer {
             }
             wake.taken = wake.requested;
             // (a forced update whose record could not be written still waits)
-            asked = asked.or(wake.asked.take());
+            let newly = wake.asked.take();
+            if let Some(newly) = newly {
+                tally.woken(idle, newly, Instant::now());
+            }
+            asked = asked.or(newly);
             coalesced = coalesced.saturating_add(pending.saturating_sub(1));
             self.dirty.store(false, Ordering::Relaxed);
             drop(wake);
