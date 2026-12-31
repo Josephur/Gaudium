@@ -237,7 +237,7 @@ over = F.div binary64
 
 -- It is a number, and not below 0.
 quotient_sign : (x p : Float) → is_price x ≡ true → is_price p ≡ true → (F.is_nan (over x p) ≡ false) × (F.is_sign_negative (over x p) ≡ false)
-quotient_sign (fin false n e) (fin false (suc k) d) _ _ = 
+quotient_sign (fin false n e) (fin false (suc k) d) _ _ =
     rw (eqb-suc-zero k) (rounded_sign (n *ℕ F.up e *ℕ F.down d) (suc k *ℕ F.up d *ℕ F.down e))
 quotient_sign (fin true _ _) _ never _ = absurd (false≢true never)
 quotient_sign (nan _ _ _) _ never _ = absurd (false≢true never)
