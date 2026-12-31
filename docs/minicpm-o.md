@@ -86,6 +86,19 @@ What a card still has to show, before this path counts as qualified
 ([#1559](https://github.com/Josephur/Gaudium/issues/1559)): that the addition leaves every score
 of a token bit for bit as the product made it, including zeros of both signs and subnormal values,
 and that sampled replies at the same seed equal those drawn on the host from the tokens alone.
+The first has its own test, which opens a card (AGENTS.md §6) and takes less than a minute: with
+`GAUDIUM_MODEL` at the checkpoint, `GAUDIUM_KERNELS` at the built kernels and `GAUDIUM_H6` at the
+H6 tables, it runs the launch the engine binds for the sum over every BF16 value, in rows of the
+model's own size.
+
+```bash
+cd gaudium
+cargo test --locked --lib -- --ignored --exact --nocapture \
+  engine::qwen3::direct::tail_card::card_the_mask_keeps_every_score_and_bars_every_row_behind_the_vocabulary
+```
+
+It prints `SAME BITS` or `DIFFERENT` for each kind of score (zero, subnormal, normal, infinite, not
+a number) and for the rows behind the vocabulary, and the time one more such launch takes.
 
 ## The tokenizer file
 

@@ -60,7 +60,8 @@ const TAIL_PREFIX: &str = "vocab_tail_";
 pub const BF16_NEVER: u16 = 0xF14A;
 /// BF16 `-0.0`. In IEEE arithmetic the sum of a score and it is that score, bit for bit.
 // TODO(#1559): confirm on the card that the TPC's BF16 addition keeps every score so, subnormal
-// ones included, before a result is called bit-identical to the unmasked product.
+// ones included, before a result is called bit-identical to the unmasked product: the card test
+// of `qwen3::direct::tail_card` prints it by kind of score.
 const BF16_NEG_ZERO: u16 = 0x8000;
 /// The highest temperature at which a request of a model with rows behind its vocabulary is drawn
 /// on the card ([`device_bars_tail`]).

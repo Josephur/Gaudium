@@ -1226,6 +1226,7 @@ fn the_35b_packs_the_weights_of_its_layout() -> Result<()> {
 /// The same of the published MiniCPM-o 5.5 checkpoint, whose text decoder has the 35B's shape under
 /// other names and 24 rows fewer than whole blocks: the rows behind its tokens are zeros in both
 /// vocabulary matrices, and every readout has its tail rows.
+#[cfg(test)]
 #[test]
 #[ignore = "requires the MiniCPM-o 5.5 checkpoint in GAUDIUM_MINICPM_O_DIR, no card"]
 fn minicpm_o_packs_the_weights_of_its_layout() -> Result<()> {
