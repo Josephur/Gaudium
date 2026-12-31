@@ -376,3 +376,47 @@ Rules:
 - **What to do:** Audit packed-decode cohort histograms (`lanes=2` vs `lanes=4`) under staggered multi-slot prefill rather than assuming steady-state max width is reached. As a candidate scheduler design (inference (D), not yet measured against a matched 4-lane cohort run), preserve intact cohorts during steady state and retirement (`cohort_count <= S`) to avoid cold recompile churn while coalescing under-sized sticky groups (`width < min(max_width, ceil(live / S))`) when `live` grows and under-sized groups push total cohorts above pipeline depth `S`; verify any throughput or memory-traffic gain with matched card counters.
 - **Numbers:** Four HL-225 cards (NemoChonk Flash `e7659f5a5bb9`, `S = 4`, `max_width = 4`, `8,192`-token prompts, `96` generated tokens/slot) (A): at 16 concurrent slots, staggered prefill (`~189 ms` per 1,024-token Stage-0 tile) produced `1,896` Stage-0 `lanes=2` packed decode launches across `K=3` and `K=0` (`1,395` `R=2` + `1` `R=5` + `11` `R=6` + `489` `R=8` = `1,896`), `2` `lanes=3` launches (`1` `R=9` + `1` `R=12`), `0` `lanes=4` launches, and `493` Stage-3 `M=2` (`0` `M=4`) batched MTP launches. Aggregate warm writing throughput at 16 slots was `71.1 tok/s` (median `335.75 ms/step`, `K=3`) vs `117.6 tok/s` (median `106.69 ms/step`, `-39.5%`) at 8 slots, and `99.6 tok/s` (`K=0`) vs `127.4 tok/s` (`-21.8%`) at 8 slots.
 - **Source:** Four-card HL-225 NemoChonk Flash (`e7659f5a5bb9`) Direct-SCAL measurements (A), [issue #1507](https://github.com/Josephur/Gaudium/issues/1507).
+
+
+### [G2-037] BF16 readouts and the last vector of a vocabulary
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-31
+- **Fact:** A TPC `bfloat128` holds 128 BF16 elements. A kernel that processes `width / 128` whole vectors skips the final `width % 128` elements unless it handles them separately.
+- **What to do:** Track token count separately from row stride. Check every consumer. `ga_argmax_gaudi2.c` handles a remainder, while `samp_gaudi2.c` and `direct_row_list_gaudi2.c` walk whole vectors. For `Gemm::bf16_long_nk`, round the output width up to a multiple of 128 with checked arithmetic and exclude the extra positions from token selection. A zero logit beats every negative logit.
+- **Numbers:** 256 bytes per vector. A row of 129 scores needs two vectors and has 127 padding positions.
+- **Source:** Intel [TPC C supported data types](https://docs.habana.ai/en/latest/TPC/TPC_C_Language_Spec/Supported_Data_Types.html), built-in vectors (B). Consumers in `kernels/tpc/` and `packed_columns` in G2CFirm-SDK `0b5d0ef` (`crates/g2cf-mme-desc/src/geometry.rs`).
+
+
+### [G2-038] Tensor bounds and mask destinations
+- **Category:** memory
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-31
+- **Fact:** Tensor loads outside the descriptor bounds return the configured padding value. A padded column inside the descriptor is an ordinary element. The TPC cannot infer the logical end of the vocabulary from that column.
+- **What to do:** Put the product in scratch and write the masked scores to a separate output. For ordered reuse, the SDK requires a declared span and a write that fully covers each overlapping earlier view. Each earlier view must belong to an ancestor in the graph. The operation doing the write cannot also read the bytes it replaces.
+- **Numbers:** With 129 tokens in a 256-column descriptor, columns 129 through 255 are in bounds (zero-based).
+- **Source:** Intel [TPC programming model](https://docs.habana.ai/en/latest/TPC/TPC_User_Guide/TPC_Programming_Model.html), tensor access (B). Graph rule in G2CFirm-SDK `0b5d0ef`, `crates/g2cf-exec/src/packets/dag/validate.rs` (`check_reuse`).
+
+
+### [G2-039] Does a BF16 mask addition preserve all valid scores?
+- **Category:** correctness
+- **State:** suspected
+- **Evidence:** D
+- **Date:** 2026-12-31
+- **Fact:** With round-to-nearest and gradual underflow, adding negative zero should preserve every finite BF16 input, including both signed zeros. A kernel that flushes subnormals or changes zero signs can break bitwise agreement.
+- **What to do:** Before using a flat add for masking, compare raw BF16 output bits on the card with the unmasked scores. Exercise both signs of zero, subnormals, normal values and the boundary between real and padded columns. Check the padded columns separately.
+- **Numbers:** Negative zero is `0x8000`. The smallest positive subnormal is `0x0001` and the smallest positive normal is `0x0080`.
+- **Source:** Arithmetic inference from the BF16 element addition in `kernels/tpc/direct_df_add_gaudi2.c`. Device validation tracked in #1559.
+
+
+### [G2-040] Rejected assumption about padding with a finite negative score
+- **Category:** correctness
+- **State:** disproved
+- **Evidence:** D
+- **Date:** 2026-12-31
+- **Fact:** The assumption that a finite negative score alone excludes a padded token at every accepted temperature fails even with just one real token. At high temperature the scaled scores can be closer than the sampling noise. At low temperature a finite inverse temperature can still overflow an FP32 product.
+- **What to do:** Exclude padded indices from the candidate set before normalization, ranking and sampling. Test the largest and smallest accepted temperatures with filters disabled, and verify that token IDs and reported probabilities cover only real tokens.
+- **Numbers:** For a real score of zero, BF16 `0xf14a` (about −1.00026 × 10³⁰) divided by 10³⁵ gives about −10⁻⁵. A noise advantage of 0.01 lets the padded position win if both positions remain eligible. Dividing the same BF16 value by 10⁻¹⁰ exceeds the finite FP32 range.
+- **Source:** Host arithmetic counterexample for `(logit - max) * invT` in `kernels/tpc/samp_gaudi2.c` and `temperature_taken` in `gaudium/src/server/sampling_fields.rs` (#1569).
