@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import struct
@@ -643,46 +644,80 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertRegex(r["failure"], "(?s)square-again: the same picture as before; then shutdown: engine exit 1")
 
     def quits(self, arrange):
-        """A server that ends with exit 0 in its third request. `arrange` sets what the check sees as it begins to drain."""
-        children, start, leave = [], subprocess.Popen, check.Engine.__exit__
+        """A server that ends with exit 0 in its third request. `arrange` sets what the check sees as it begins to drain.
+        Returns the results and what kept `arrange` from doing so. The real drain runs either way."""
+        children, broken, start, leave = [], [], subprocess.Popen, check.Engine.__exit__
 
         def popen(*a, **kw):
             children.append(start(*a, **kw))
             return children[-1]
 
         def drain(engine, *why):
-            arrange(engine.child)
+            try:
+                arrange(engine.child)
+            except Exception as error:
+                broken.append(error)
             return leave(engine, *why)
         with mock.patch.object(check.subprocess, "Popen", popen), mock.patch.object(check.Engine, "__exit__", drain):
             code, r = self.serve(fault="quits")
         self.assertEqual((code, r["ok"], len(children), len(r["shutdowns"])), (1, False, 1, 1), r)
-        # The first error stays the first, and the process is really gone and collected.
-        self.assertRegex(r["failure"], "^(Failed: )+stream failed: ")
+        # The process is really gone and collected.
         self.assertEqual((children[0].returncode, r["shutdowns"][0]["exit"]), (0, 0))
         self.assertRaises(ChildProcessError, os.waitpid, children[0].pid, os.WNOHANG)
-        self.assertEqual(list(r["pictures"]), ["square", "other-grid"])
-        return r
+        return r, broken
 
-    def test_an_engine_that_ends_early_fails_even_with_exit_0(self):
-        # The process can be collected by the time the check drains it.
-        r = self.quits(lambda child: child.wait())
-        self.assertIn("then shutdown: the engine ended before it was asked to", r["failure"])
-        self.assertFalse(r["shutdowns"][0]["ok"])
+    @staticmethod
+    def ended(seconds):
+        """Collect the process first. The kernel tells when it has ended, and one that still serves is not waited for longer."""
+        def arrange(child):
+            process = os.pidfd_open(child.pid)
+            try:
+                if not select.select([process], [], [], seconds)[0]:
+                    raise TimeoutError("the engine still runs")
+            finally:
+                os.close(process)
+            child.wait()
+        return arrange
 
-    def test_an_engine_whose_socket_closes_before_it_ends_fails_as_well(self):
-        # The kernel closes the connection first, so the first look still finds a process.
-        looks = []
-
-        def running_once(child):
+    @staticmethod
+    def running_once(looks):
+        """Let the first look find a process, whatever the kernel says by then."""
+        def arrange(child):
             real = child.poll
 
             def poll():
                 looks.append(None if not looks else real())
                 return looks[-1]
             child.poll = poll
-        r = self.quits(running_once)
-        self.assertEqual((looks[0], looks[-1]), (None, 0))
+        return arrange
+
+    def test_an_engine_that_ends_early_fails_even_with_exit_0(self):
+        # The process can be collected by the time the check drains it.
+        r, broken = self.quits(self.ended(30))
+        self.assertEqual(broken, [])
+        # The first error stays the first.
+        self.assertRegex(r["failure"], "^(Failed: )+stream failed: .*; then shutdown: the engine ended before it was asked to")
+        self.assertFalse(r["shutdowns"][0]["ok"])
+        self.assertEqual(list(r["pictures"]), ["square", "other-grid"])
+
+    def test_an_engine_whose_socket_closes_before_it_ends_fails_as_well(self):
+        # The kernel closes the connection first, so the first look still finds a process.
+        looks = []
+        r, broken = self.quits(self.running_once(looks))
+        self.assertEqual((broken, looks[0], looks[-1]), ([], None, 0))
+        self.assertRegex(r["failure"], "^Failed: stream failed: ")
         self.assertNotIn("shutdown", r["failure"])
+        self.assertEqual(list(r["pictures"]), ["square", "other-grid"])
+
+    def test_a_failure_before_an_engine_ends_early_still_drains_it(self):
+        # The check refuses the first picture, so the server never comes to the request in which it ends.
+        for arrange, late in ((self.ended(0), [TimeoutError]), (self.running_once([]), [])):
+            with self.subTest(late=late), mock.patch.object(check, "png_size", side_effect=check.Failed("the first picture is refused")):
+                r, broken = self.quits(arrange)
+                self.assertEqual([type(x) for x in broken], late)
+                self.assertEqual((r["failure"], r["pictures"]), ("Failed: the first picture is refused", {}))
+                # It was still there to be asked, and ended because of that.
+                self.assertTrue(r["shutdowns"][0]["ok"])
 
     def test_a_signal_only_leaves_a_note(self):
         before = signal.getsignal(signal.SIGTERM)
