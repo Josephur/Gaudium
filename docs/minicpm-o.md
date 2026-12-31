@@ -70,35 +70,46 @@ numbers: `tokens` and the rows on the card.
 
 - The 24 rows behind the tokens are zeros in both vocabulary matrices (zero codes with scale 1 in
   an FP8 output layer).
-- Each readout of the model adds a constant to its scores: nothing to a token's score, and
-  −1.0003 × 10³⁰ to a row behind the tokens. The product goes to its own buffer and the sum to the
-  buffer the samplers read, because a program may write each byte once.
-- A low score alone does not keep a row out of a reply at every temperature. So the host reads,
-  ranks and reports only the tokens' scores (sampling on the host, penalties, bias, constrained
-  output, logprobs and the scores a client can download). The card draws a token itself only at
-  temperatures up to 10²⁰, where its sampler leaves out everything that far below the best score.
-  Above that the host draws. Every token id that comes back from the card is checked against the
-  number of tokens, and one beyond it ends the request with an error.
+- No program changes a score. The 24 rows score exactly 0, which can be more than every token
+  scores, so every reader of the scores stops at the tokens instead.
+- The pick of the best score (a request without sampling) runs on the card. Its kernel is given
+  the first 248,168 scores of each row as its operand and leaves out what the last block holds
+  behind them, so it cannot name one of the 24 rows.
+- Every sampled request is drawn on the host from the tokens' scores alone, whatever its
+  temperature, top-k, top-p and min-p are. The card's sampler has no count of tokens, so a load
+  of this model builds neither the sampler's programs nor the card's lists of best scores. This
+  costs the download of one row of scores per sampled token.
+- Penalties, bias, constrained output, logprobs and the scores a client can download work on the
+  tokens' scores too. A row with a score that is no number ends the request with an error, and so
+  does a bias or a response format that leaves no token.
+- Planning refuses a program that reads the scores on the card by anything but that pick. Every
+  token id that comes back from the card is checked against the number of tokens, and one behind
+  them ends the request with an error.
 - No request can name a row behind the tokens: prompt ids, bias and stop ids are checked against
   the tokenizer's 248,168 names.
 
+An earlier design added a constant to the scores on the card: nothing to a token's score and a
+large negative number to the 24 rows. A card run showed that the BF16 addition of the kernel
+returns zero for every subnormal score, even when it adds −0, so it was removed
+([#1559](https://github.com/Josephur/Gaudium/issues/1559)).
+
 What a card still has to show, before this path counts as qualified
-([#1559](https://github.com/Josephur/Gaudium/issues/1559)): that the addition leaves every score
-of a token bit for bit as the product made it, including zeros of both signs and subnormal values,
-and that sampled replies at the same seed equal those drawn on the host from the tokens alone.
-The first has its own test, which opens a card (AGENTS.md §6) and takes less than a minute: with
-`GAUDIUM_MODEL` at the checkpoint, `GAUDIUM_KERNELS` at the built kernels and `GAUDIUM_H6` at the
-H6 tables, it runs the launch the engine binds for the sum over every BF16 value, in rows of the
-model's own size.
+([#1559](https://github.com/Josephur/Gaudium/issues/1559)): that the pick names the best token
+whatever the 24 rows hold, since no model with a part block ran this kernel before. It has its
+own test, which opens a card (AGENTS.md §6) and takes a few seconds on it: with `GAUDIUM_MODEL` at
+the checkpoint, `GAUDIUM_KERNELS` at the built kernels and `GAUDIUM_H6` at the H6 tables, it runs
+the launch the engine binds for the pick, at the model's own counts and at 1, 8 and 16 rows.
 
 ```bash
 cd gaudium
 cargo test --locked --lib -- --ignored --exact --nocapture \
-  engine::qwen3::direct::tail_card::card_the_mask_keeps_every_score_and_bars_every_row_behind_the_vocabulary
+  engine::qwen3::direct::tail_card::card_the_best_score_is_picked_among_the_tokens_alone
 ```
 
-It prints `SAME BITS` or `DIFFERENT` for each kind of score (zero, subnormal, normal, infinite, not
-a number) and for the rows behind the vocabulary, and the time one more such launch takes.
+The rows hold zeros behind the tokens as the product leaves them, then higher scores than any
+token has, infinite ones and no numbers, with the best token at the ends of the blocks and among
+equal ones. It prints `SAME PICKS` or `DIFFERENT` for each kind and width, and the time one more
+such launch takes beside one over whole rows.
 
 ## The tokenizer file
 
@@ -114,7 +125,7 @@ No cell is card-qualified.
 
 | Area | Status | Evidence |
 |---|---|---|
-| BF16 weights, one slot | implemented, host-tested | plans at 4,096, 32,768 and 262,144 positions (`a_vocabulary_of_no_whole_blocks_plans_with_a_masked_readout`), weights of the published files (`minicpm_o_packs_the_weights_of_its_layout`) |
+| BF16 weights, one slot | implemented, host-tested | plans at 4,096, 32,768 and 262,144 positions (`a_vocabulary_of_no_whole_blocks_plans_with_a_pick_among_its_tokens`), weights of the published files (`minicpm_o_packs_the_weights_of_its_layout`) |
 | FP8 weights by conversion, FP8 output layer | implemented, host-tested | the same two tests, `the_fp8_readout_has_rows_of_zeros_behind_the_tokens` |
 | Native FP8 file, low-bit weights, FP8 experts alone | inapplicable: none is published; low-bit weights are missing for every model ([#1036](https://github.com/Josephur/Gaudium/issues/1036)) | |
 | FP8 cache | implemented by the shared engine, untested for this model | |
@@ -123,8 +134,10 @@ No cell is card-qualified.
 | Command line (`--generate`) | implemented by the shared engine, untested for this model | |
 | Several slots, long-context batch routes | missing ([#1559](https://github.com/Josephur/Gaudium/issues/1559)) | refusal host-tested |
 | Two aliases of the checkpoint | untested | |
-| Greedy and sampled replies without drafts | implemented, host-tested against the host's copy of the card sampler | `no_draw_names_a_row_behind_the_vocabulary`, `the_card_draws_for_rows_behind_the_vocabulary_up_to_a_temperature` |
-| Bias, penalties, constrained output, logprobs | implemented on the tokens' scores alone, untested for this model beyond the shared tests | |
+| Greedy replies without drafts | implemented, host-tested: the pick's contract and view (`the_pick_among_the_first_scores_reads_those_alone`, `the_sdk_takes_every_program_of_a_vocabulary_of_no_whole_blocks`); its card test is written and has not run | |
+| Sampled replies without drafts | implemented on the host, host-tested at every setting and temperature | `the_host_draws_every_request_of_a_model_with_rows_behind_its_vocabulary`, `every_draw_is_a_token_of_the_scores_given`, `a_draw_over_the_cards_rows_names_rows_behind_the_vocabulary_and_the_hosts_never` |
+| Bias, penalties, constrained output | implemented on the tokens' scores alone, host-tested | `a_bias_or_a_ban_gives_a_token_or_the_reason`, `a_format_gives_tokens_it_admits` |
+| Logprobs | implemented on the tokens' scores alone, untested for this model beyond the shared tests | |
 | Streaming, cancellation and recovery, prefix reuse | implemented, host-tested with a scripted engine | `prefix_usage_and_cancellation_follow_the_shared_http_contract` |
 | Drafters (DFlash2, DSpine, MTP, prompt lookup) | missing ([#1559](https://github.com/Josephur/Gaudium/issues/1559)); the file has no MTP head | refusal host-tested |
 | Chat template, tools, thinking switch, tokenizer | implemented, host-tested against the published files | `the_published_files_are_read_as_their_makers_wrote_them` |

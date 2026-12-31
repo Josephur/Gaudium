@@ -302,7 +302,7 @@ pub fn build_spec_step_graph_as(
         crate::engine::sampler::append_sampler(&mut gb, logits, spec.vocab, t, &at, "tokens")
     } else {
         let tokens = gb.add_persistent_tensor("tokens", DataType::Int32, &[1, t]);
-        gb.op_argmax_bf16("argmax", logits, tokens, 0);
+        crate::engine::lm_head::add_best(&mut gb, spec, logits, tokens, "argmax");
         tokens
     };
 

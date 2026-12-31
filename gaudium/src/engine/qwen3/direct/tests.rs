@@ -1427,12 +1427,21 @@ pub(super) fn model_minicpm_o() -> ModelSpec {
 }
 
 /// A model whose tokens fill no whole blocks of 128 runs on the programs of its sizes: the card
-/// holds whole blocks of rows, every step that scores tokens adds the tail rows to its product, and
-/// the layout tells the tokens from the rows. A model of whole blocks has none of it.
+/// holds whole blocks of rows, no program changes a score, every step that scores tokens picks the
+/// best among the tokens alone, and the layout tells the tokens from the rows. A model of whole
+/// blocks has the pick it always had.
 #[test]
-fn a_vocabulary_of_no_whole_blocks_plans_with_a_masked_readout() -> Result<()> {
+fn a_vocabulary_of_no_whole_blocks_plans_with_a_pick_among_its_tokens() -> Result<()> {
     use super::engine::Proposals;
     use crate::engine::fp8_graph::WeightPrecision;
+    use crate::engine::lm_head::{first_scores, reads_tokens_alone};
+    // the nodes that read the scores of a program, with the count of scores each says it reads
+    let readers = |g: &GraphBuilder| {
+        let views = g.node_io_views();
+        let reads = views.iter().filter(|n| n.inputs.iter().any(|i| i.name == "logits"));
+        reads.map(|n| (n.guid.to_owned(), first_scores(g.node_params(n.name)))).collect::<Vec<_>>()
+    };
+    let scores = |g: &GraphBuilder| g.node_io_views().iter().any(|n| n.outputs.iter().any(|o| o.name == "logits"));
     for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
         for ctx in [KV_CHUNK, 32_768, 262_144] {
             let mut cfg = seed_config(ctx, &[]);
@@ -1442,25 +1451,23 @@ fn a_vocabulary_of_no_whole_blocks_plans_with_a_masked_readout() -> Result<()> {
             assert_eq!((m.tokens, m.vocab, m.family), (248_168, 248_192, crate::model_spec::ModelFamily::Qwen35Moe), "{what}");
             assert!(catalog::made::built(&m) && !commands::measured(&m), "{what}");
             let (gs, l) = Proposals::Plain.layout_observed(&m, ctx, true, true, false, None).map_err(|e| format!("{what}: {e}"))?;
-            assert_eq!((l.vocab(), l.tokens(), l.bill.is_some()), (248_192, 248_168, true), "{what}");
-            let row = 248_192 * 2;
-            // every program with a readout scores its rows through the tail rows of its width
-            let mut readouts = 0;
-            for (t, g) in &gs {
-                let views = g.node_io_views();
-                let Some(sum) = views.iter().find(|n| n.outputs.iter().any(|o| o.name == "logits")) else {
-                    continue;
-                };
-                readouts += 1;
-                let rows = u64::from(*t);
-                let tail = crate::engine::lm_head::tail_name(248_168, rows);
-                assert_eq!(sum.guid, "add_fwd_bf16", "{what} T{t}");
-                assert_eq!(sum.inputs.iter().map(|i| i.name).collect::<Vec<_>>(), ["logits_raw", tail.as_str()], "{what} T{t}");
-                assert_eq!(l.fields.get(&tail).map(|f| f.bytes), Some(rows * row), "{what} T{t}");
-                assert!(matches!(l.constants.get(&tail), Some(layout::Feed::Plain)), "{what} T{t}");
+            assert_eq!((l.vocab(), l.tokens(), l.tail(), l.bill.is_some()), (248_192, 248_168, true, true), "{what}");
+            // every program with a readout: the product writes the scores, and one pick reads the tokens' alone
+            let mut readouts = vec![];
+            for (t, g) in gs.iter().filter(|(_, g)| scores(g)) {
+                readouts.push(*t);
+                assert_eq!(readers(g), [("argmax_fwd_bf16".to_owned(), Some(248_168))], "{what} T{t}");
+                assert_eq!(reads_tokens_alone(g, "logits", 248_168), Ok(()), "{what} T{t}");
+                let writers: Vec<_> = g.node_io_views().iter().filter(|n| n.outputs.iter().any(|o| o.name == "logits")).map(|n| n.guid.to_owned()).collect();
+                assert_eq!(writers.len(), 1, "{what} T{t}: {writers:?}");
+                assert!(g.node_io_views().iter().all(|n| n.guid != "add_fwd_bf16" || n.outputs.iter().all(|o| o.name != "logits")), "{what} T{t}");
             }
-            assert!(readouts > 0, "{what}");
-            assert!(l.fields.contains_key("logits_raw") && l.fields.contains_key("logits"), "{what}");
+            assert_eq!(readouts, [1, 8, 16], "{what}");
+            assert_eq!(l.fields.get("logits").map(|f| f.bytes), Some(16 * 248_192 * 2), "{what}");
+            // neither the card's sampler nor its lists of scores, which read every row
+            for field in ["samp_f", "samp_i", sampler::LISTS] {
+                assert!(!l.fields.contains_key(field), "{what}: {field}");
+            }
 
             if ctx != KV_CHUNK {
                 continue;
@@ -1488,26 +1495,32 @@ fn a_vocabulary_of_no_whole_blocks_plans_with_a_masked_readout() -> Result<()> {
             let whole = engine::qualify(model_35b(false), &cfg, "test")?;
             let (gs, l) = Proposals::Plain.layout_observed(&whole, ctx, true, true, false, None)?;
             assert_eq!((l.vocab(), l.tokens()), (248_320, 248_320), "{what}");
-            assert!(l.fields.keys().all(|name| crate::engine::lm_head::tail_of(name).is_none() && name != "logits_raw"), "{what}");
-            assert!(gs.iter().all(|(_, g)| g.node_io_views().iter().all(|n| n.outputs.iter().all(|o| o.name != "logits") || n.guid != "add_fwd_bf16")));
+            assert!(!l.tail() && l.fields.contains_key("samp_f"), "{what}");
+            for (t, g) in gs.iter().filter(|(_, g)| scores(g)) {
+                assert_eq!(readers(g), [("argmax_fwd_bf16".to_owned(), None)], "{what} T{t}");
+            }
         }
     }
     Ok(())
 }
 
-/// The card draws a request's tokens for a model with rows behind its vocabulary up to the
-/// temperature at which its sampler leaves them out; every other request is the host's, as are
-/// those the card draws for no model.
+/// The card draws a request's tokens for a model whose rows are all tokens alone. For one with rows
+/// behind its vocabulary every draw is the host's, at any temperature and with any cut on or off;
+/// the best score needs no draw from either.
 #[test]
-fn the_card_draws_for_rows_behind_the_vocabulary_up_to_a_temperature() {
-    let at = |temperature: f32| GenParams { temperature, ..GenParams::default() };
-    for temperature in [3.0e-39, 0.6, 1.0, 1.0e20] {
-        assert!(sampler::supported(&at(temperature), false) && sampler::supported(&at(temperature), true), "{temperature}");
+fn the_host_draws_every_request_of_a_model_with_rows_behind_its_vocabulary() {
+    let cuts = [(0, 1.0, 0.0), (20, 0.95, 0.0), (1, 1.0, 0.0), (0, 0.5, 0.1)];
+    for temperature in [3.0e-39, 1.0e-10, 0.6, 1.0, 1.0e20, 1.0e21, 1.0e35, 3.0e38] {
+        for (top_k, top_p, min_p) in cuts {
+            for seed in [0, 7, u64::MAX] {
+                let p = GenParams { temperature, top_k, top_p, min_p, seed, ..GenParams::default() };
+                assert!(sampler::supported(&p, false), "{temperature} {top_k} {top_p} {min_p}");
+                assert!(!sampler::supported(&p, true), "{temperature} {top_k} {top_p} {min_p}");
+            }
+        }
     }
-    for temperature in [1.0e21, 1.0e35, 3.0e38] {
-        assert!(sampler::supported(&at(temperature), false) && !sampler::supported(&at(temperature), true), "{temperature}");
-    }
-    assert!(!sampler::supported(&at(0.0), false) && !sampler::supported(&at(0.0), true));
+    let greedy = GenParams { temperature: 0.0, ..GenParams::default() };
+    assert!(!sampler::supported(&greedy, false) && !sampler::supported(&greedy, true));
 }
 
 #[test]

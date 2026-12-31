@@ -1304,9 +1304,7 @@ impl Runner<'_> {
             }
             self.part(1, odd, RunPart::Head, 0)?;
             let id = self.get("tokens", 1)?[0];
-            if id >= self.layout.tokens() {
-                return Err("invalid prefill vote".into());
-            }
+            self.layout.is_token(format_args!("the pick behind a prompt"), id)?;
             votes[rows - 1] = id;
         }
         Ok(votes)
@@ -1359,8 +1357,8 @@ impl Runner<'_> {
         if let (Some(start), Some(stats)) = (reading, &mut self.reports) {
             stats[0].readout += start.elapsed();
         }
-        if tokens.iter().any(|&v| v >= self.layout.tokens()) {
-            return Err(format!("invalid token at {pos}/{w} {tokens:?}").into());
+        for &v in &tokens {
+            self.layout.is_token(format_args!("the picks of {w} rows at {pos}"), v)?;
         }
         Ok(tokens)
     }
@@ -2095,7 +2093,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
                     continue;
                 }
             }
-            if matches!(w, 1 | 8 | 16) {
+            if matches!(w, 1 | 8 | 16) && !layout.tail() {
                 let mut parts = step::lower(
                     &super::sampler::graph(w, layout.geom.vocab),
                     layout.bind(slab.span(), w, false)?,
@@ -3179,10 +3177,10 @@ impl Runner<'_> {
             })?;
             return Ok(done(GenReport { method: "FP8 calibration".into(), ..read }, None));
         }
-        // The host picks among the tokens, and the card where its sampler leaves out the rows behind
-        // them (`lm_head::device_bars_tail`).
+        // The host picks among the tokens. The card draws for a model whose rows are all tokens, and
+        // takes the best score among the tokens of any (`lm_head::add_best`).
         let tokens = u64::from(self.layout.tokens());
-        let tail = self.layout.tokens() < self.layout.vocab();
+        let tail = self.layout.tail();
         let mut reader = Readout::new(p, prompt, tokens);
         let remote = load.remote.as_deref();
         let device_sample = super::sampler::supported(p, tail) && !remote.is_some_and(|c| c.needs_row());
@@ -3427,9 +3425,7 @@ impl Runner<'_> {
                 self.put("cursor", &[pos as u32])?;
                 self.part(1, odd, RunPart::Head, 0)?;
                 let vote = self.get("tokens", 1)?;
-                if vote[0] >= self.layout.tokens() {
-                    return Err("invalid cached prediction".into());
-                }
+                self.layout.is_token(format_args!("the pick behind a kept prompt"), vote[0])?;
                 vote
             } else if prefill {
                 let ans = if pair.is_some() || tall_pair {
@@ -3572,13 +3568,13 @@ impl Runner<'_> {
                     self.put("samp_pos0", &[base as u32])?;
                     self.read_out(width, false, &mut reading)?;
                     let ids = self.get("tokens", width)?;
-                    if ids.iter().any(|&i| i >= self.layout.tokens()) {
-                        return Err("invalid sampling result".into());
+                    for &i in &ids {
+                        self.layout.is_token(format_args!("a draw of the card"), i)?;
                     }
                     votes[first..covered].copy_from_slice(&ids);
                 }
                 // The parent takes most tokens from the lists, and asks for a row where its list does not decide.
-                let listed = remote.filter(|c| needs_logits && c.wants_shortlist());
+                let listed = remote.filter(|c| needs_logits && c.wants_shortlist() && !tail);
                 let lists = if listed.is_some() {
                     let width = if prefill { 1 } else { t };
                     self.read_out(width, true, &mut reading)?;
@@ -3644,9 +3640,8 @@ impl Runner<'_> {
                             Err(e) => return Ok(Event::Rejected(e)),
                         }
                     };
-                    if !(0..self.layout.tokens() as i32).contains(&choice.token) {
-                        return Err("out of range Direct target pick".into());
-                    }
+                    // (a token below zero is no row either)
+                    self.layout.is_token(format_args!("a reply"), choice.token as u32)?;
                     votes[i] = choice.token as u32;
                     let eos = p.stop_on_eos
                         && (load.model.eos_token_ids.contains(&choice.token)

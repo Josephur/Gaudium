@@ -75,7 +75,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
         if matches!(t, 8 | 16) && !verifies(t) {
             continue;
         }
-        if t <= 16 {
+        if t <= 16 && !l.tail() {
             for g in [sampler::graph(t, l.geom.vocab), sampler::lists(t, l.geom.vocab)] {
                 let parts = lower(&g, l.bind(slab, t, false)?, lib, dir, false)?;
                 out.required += parts.iter().map(Section::pages).sum::<usize>();
@@ -467,21 +467,21 @@ mod tests {
     }
 
     /// A model with rows behind its vocabulary (MiniCPM-o 5.5, of the 35B's sizes) binds as the 35B
-    /// does: the sum that lowers those rows is one more launch of every readout, into a buffer of
-    /// its own, so no program writes a byte twice.
+    /// does. Its programs are the 35B's but for the pick of the best score, which reads the tokens'
+    /// scores of each row alone, and it has no sampler and no lists of scores on the card.
     #[test]
-    fn the_sdk_takes_every_program_of_a_masked_readout() -> Result<()> {
-        binds_masked(&[(false, 262_144), (true, KV_CHUNK)], None)
+    fn the_sdk_takes_every_program_of_a_vocabulary_of_no_whole_blocks() -> Result<()> {
+        binds_no_whole_blocks(&[(false, 262_144), (true, KV_CHUNK)], None)
     }
 
     #[test]
     #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
-    fn a_masked_readout_binds_with_the_built_kernels() -> Result<()> {
+    fn a_vocabulary_of_no_whole_blocks_binds_with_the_built_kernels() -> Result<()> {
         let dir = std::env::var("GAUDIUM_KERNELS")?;
-        binds_masked(&[(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)], Some(dir.as_ref()))
+        binds_no_whole_blocks(&[(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)], Some(dir.as_ref()))
     }
 
-    fn binds_masked(loads: &[(bool, u64)], dir: Option<&Path>) -> Result<()> {
+    fn binds_no_whole_blocks(loads: &[(bool, u64)], dir: Option<&Path>) -> Result<()> {
         std::thread::scope(|s| {
             let runs = loads.iter().map(|&(fp8, ctx)| {
                 s.spawn(move || {
@@ -498,13 +498,16 @@ mod tests {
     fn bind_routed(model: crate::model_spec::ModelSpec, ctx: u64, drafts: bool, dir: Option<&Path>) -> Result<()> {
         use g2cf_exec::{packets::dag::Dag, tpc::KERNEL_BYTES};
         let fp8 = model.fp8_weights;
-        let masked = model.tokens < model.vocab;
+        let tokens = (model.tokens < model.vocab).then_some(model.tokens);
         let (gs, l) = tests::load_routed(model, ctx, drafts)?;
-        // a masked readout is in every program that scores tokens: its sum reads the tail rows
-        let tails = |g: &GraphBuilder| g.node_io_views().iter().filter(|n| n.inputs.iter().any(|i| crate::engine::lm_head::tail_of(i.name).is_some())).count();
-        let reads = |g: &GraphBuilder| g.node_io_views().iter().any(|n| n.outputs.iter().any(|o| o.name == "logits"));
-        assert!(gs.iter().all(|(_, g)| tails(g) == usize::from(masked && reads(g))), "masked={masked}");
-        assert_eq!(gs.iter().any(|(_, g)| tails(g) > 0), masked);
+        // every program that scores tokens picks among the model's tokens, and reads the scores no other way
+        let picks = |g: &GraphBuilder| g.node_io_views().iter().filter(|n| n.inputs.iter().any(|i| i.name == "logits")).map(|n| crate::engine::lm_head::first_scores(g.node_params(n.name))).collect::<Vec<_>>();
+        let scores = |g: &GraphBuilder| g.node_io_views().iter().any(|n| n.outputs.iter().any(|o| o.name == "logits"));
+        assert!(gs.iter().any(|(_, g)| scores(g)));
+        for (t, g) in gs.iter().filter(|(_, g)| scores(g)) {
+            assert_eq!(picks(g), [tokens], "T{t}");
+        }
+        assert_eq!((l.tail(), l.tokens() as u64), (tokens.is_some(), tokens.unwrap_or(l.geom.vocab)));
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
         let text = Arena::hbm(0x1001_60f8_0000_0000, 1024 * KERNEL_BYTES)?.backing();
@@ -514,7 +517,7 @@ mod tests {
         lib.route_into(experts::Routes::new(routes));
         let mut parts = vec![];
         for (t, g) in &gs {
-            if *t <= 16 {
+            if *t <= 16 && !l.tail() {
                 parts.extend(lower(&sampler::graph(*t, l.geom.vocab), l.bind(slab, *t, false)?, &mut lib, dir, false)?);
                 parts.extend(lower(&sampler::lists(*t, l.geom.vocab), l.bind(slab, *t, false)?, &mut lib, dir, false)?);
             }

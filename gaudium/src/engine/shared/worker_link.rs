@@ -114,8 +114,8 @@ impl Link {
     pub(in crate::engine) fn vocab(&self) -> usize {
         self.vocab
     }
-    /// Whether the card holds rows behind the tokens, which its sampler leaves out up to a
-    /// temperature only (`lm_head::device_bars_tail`).
+    /// Whether the card holds rows behind the tokens: its sampler weighs them too, so the parent
+    /// draws every sampled request of such a model from the tokens' scores.
     pub(in crate::engine) fn tail(&self) -> bool {
         self.tail
     }

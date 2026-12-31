@@ -165,7 +165,7 @@ fn target_owned_weight(
         let beside = if gguf { hidden_bf16_chunk } else { 0 };
         return (gguf || grown).then_some([bytes, if grown { beside.saturating_add(bytes) } else { beside }]);
     }
-    if matches!(name, "norm_ones" | "zero_slot") || crate::engine::lm_head::tail_of(name).is_some() {
+    if matches!(name, "norm_ones" | "zero_slot") {
         return Some([bytes, 0]);
     }
     if crate::engine::lm_head::is_fp8_tensor(name) {
@@ -1225,7 +1225,7 @@ fn the_35b_packs_the_weights_of_its_layout() -> Result<()> {
 
 /// The same of the published MiniCPM-o 5.5 checkpoint, whose text decoder has the 35B's shape under
 /// other names and 24 rows fewer than whole blocks: the rows behind its tokens are zeros in both
-/// vocabulary matrices, and every readout has its tail rows.
+/// vocabulary matrices.
 #[cfg(test)]
 #[test]
 #[ignore = "requires the MiniCPM-o 5.5 checkpoint in GAUDIUM_MINICPM_O_DIR, no card"]
@@ -1278,7 +1278,7 @@ fn packs_the_weights_of_its_layout(store: &SafetensorsStore, model: &ModelSpec) 
                 count += 1;
             }
         }
-        // rows behind the vocabulary: zeros in both matrices, and tail rows for every readout
+        // rows behind the vocabulary: zeros in both matrices
         if spec.tokens < spec.vocab {
             let row = (spec.hidden * 2) as usize;
             for name in ["embed_table", "W_lm"].into_iter().filter(|n| l.constants.contains_key(*n)) {
@@ -1287,8 +1287,6 @@ fn packs_the_weights_of_its_layout(store: &SafetensorsStore, model: &ModelSpec) 
                 assert_eq!(behind.len(), (spec.vocab - spec.tokens) as usize * row, "{name}");
                 assert!(behind.iter().all(|b| *b == 0) && own.iter().any(|b| *b != 0), "{name} fp8={fp8}");
             }
-            let tails = l.constants.keys().filter_map(|n| crate::engine::lm_head::tail_of(n)).collect::<Vec<_>>();
-            assert!(!tails.is_empty() && tails.iter().all(|t| t[0] == spec.tokens), "{tails:?}");
         }
         eprintln!("fp8={fp8}: {count} weights");
     }

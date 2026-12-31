@@ -1399,7 +1399,7 @@ fn build_decode_step_graph_as(
         return gb;
     }
     let tokens = gb.add_persistent_tensor("tokens", DataType::Int32, &[1, 1]);
-    gb.op_argmax_bf16("argmax", logits, tokens, 0);
+    crate::engine::lm_head::add_best(&mut gb, spec, logits, tokens, "argmax");
     gb
 }
 

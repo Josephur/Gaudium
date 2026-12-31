@@ -60,6 +60,10 @@ impl Geometry {
             if let Some(l) = layout::layer(n.name) {
                 seen.insert(l);
             }
+            // (the pick of a model with rows behind its vocabulary says how many scores are tokens)
+            if let Some(tokens) = crate::engine::lm_head::first_scores(g.node_params(n.name)).filter(|_| n.guid == "argmax_fwd_bf16") {
+                out.tokens = tokens;
+            }
             if n.guid == crate::engine::direct_experts::NODE {
                 match n.inputs.get(4).map(|bank| &*bank.dims) {
                     Some(&[_, _, experts]) if experts > 0 && [0, experts].contains(&out.experts) => out.experts = experts,
@@ -73,9 +77,6 @@ impl Geometry {
             for v in n.inputs.iter().chain(&n.outputs) {
                 match (v.name, &*v.dims) {
                     ("embed_table", &[hidden, vocab]) => (out.hidden, out.vocab) = (hidden, vocab),
-                    (name, &[_, _]) if crate::engine::lm_head::tail_of(name).is_some() => {
-                        out.tokens = crate::engine::lm_head::tail_of(name).map_or(0, |[tokens, _]| tokens);
-                    }
                     ("L0_m" | "L0_ms", &[inter, t]) => (out.inter, rows) = (inter, t),
                     ("L0_gs" | "L0_gs_in", &[_, _, values, ..]) => out.recurrence[1] = values,
                     ("next_ids", &[n]) => out.draft_rows = u32::try_from(n)?,

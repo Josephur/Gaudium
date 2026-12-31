@@ -255,12 +255,6 @@ impl<'a> WeightPacker<'a> {
             }
             _ => {}
         }
-        if let Some([tokens, rows]) = crate::engine::lm_head::tail_of(name) {
-            if tokens != m.tokens {
-                return Err(format!("'{name}' is of a model with {tokens} tokens, this one has {}", m.tokens));
-            }
-            return crate::engine::lm_head::tail_bytes(tokens, m.vocab, rows).map(Cow::Owned);
-        }
 
         // Parse layer-prefixed name `L{idx}_{what}`
         let rest = name
@@ -625,11 +619,9 @@ mod tests {
     }
 
     /// The vocabulary matrices of a MiniCPM-o file whose tokens fill no whole blocks of 128: read
-    /// under the names the file saves them with, with rows of zeros behind the tokens, and beside
-    /// them the tail rows a readout adds to its product.
+    /// under the names the file saves them with, with rows of zeros behind the tokens.
     #[test]
-    fn a_wrapped_file_of_no_whole_blocks_packs_zero_rows_and_tail_rows() {
-        use crate::engine::lm_head::{tail_bytes, tail_name};
+    fn a_wrapped_file_of_no_whole_blocks_packs_zero_rows() {
         let full = ModelSpec::from_config_json(include_str!("../../tests/data/minicpm-o-5_5.json")).unwrap();
         assert_eq!((full.text_prefix.as_str(), full.head_tensor.as_str()), ("llm.model.", "llm.lm_head.weight"));
         let (hid, tokens, vocab) = (64u64, 300u64, 384u64);
@@ -658,13 +650,6 @@ mod tests {
             assert!(m[have..].iter().all(|&b| b == 0), "{name}: zeros behind them");
         }
         assert!(packer.pack_weight("w_final").unwrap().as_ref() == &bytes(1, 3)[..]);
-        // the tail rows of every width, and only those of this model's tokens
-        for rows in [1, 16] {
-            let tail = packer.pack_weight(&tail_name(tokens, rows)).unwrap();
-            assert!(tail.as_ref() == &tail_bytes(tokens, vocab, rows).unwrap()[..]);
-            assert_eq!(tail.len() as u64, vocab * rows * 2);
-        }
-        assert!(packer.pack_weight(&tail_name(tokens + 1, 1)).unwrap_err().contains("300"));
         // a file with a row for every row of the card is not this model's
         let (other, other_dir) = store_of("rows", vocab);
         let e = WeightPacker::new(&other, &spec).pack_weight("embed_table").unwrap_err();

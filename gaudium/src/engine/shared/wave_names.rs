@@ -20,7 +20,6 @@ pub(crate) fn is_weight_or_table(name: &str) -> bool {
             | "zero_slot"
             | crate::engine::moe::GATE_CTL
     ) || crate::engine::lm_head::is_fp8_tensor(name)
-        || crate::engine::lm_head::tail_of(name).is_some()
     {
         return true;
     }

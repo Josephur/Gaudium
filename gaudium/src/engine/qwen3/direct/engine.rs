@@ -522,9 +522,9 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
         super::batch::passes(cfg.lanes)?;
     }
     // A model whose tokens fill no whole blocks of 128 has rows on the card behind its vocabulary.
-    // The readout that keeps them out of a reply (`lm_head::add_lm_head`) is in the programs of one
-    // lane, which a drafter's own readout and the programs of several lanes do not have yet.
-    // TODO(proof #1217): no load passes whose programs score a reply's tokens without the tail rows.
+    // The pick that leaves them out (`lm_head::add_best`) is in the programs of one lane, which a
+    // drafter's own readout and the programs of several lanes do not have yet.
+    // TODO(proof #1217): no load passes whose programs pick or draw among rows behind the tokens.
     if model.tokens < model.vocab {
         let missing = [(cfg.lanes > 1, "several lanes"), (cfg.spec.is_some(), "a drafter"), (embeds, "embeddings")];
         if let Some((_, part)) = missing.iter().find(|(on, _)| *on) {

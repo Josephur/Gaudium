@@ -391,8 +391,6 @@ pub fn qwen3_weight_part(name: &str) -> Option<&'static str> {
         n if crate::engine::lm_head::is_fp8_tensor(n) => Some("lm-head"),
         "rope_c" | "rope_s" => Some("rope"),
         "w_final" | "norm_ones" | "zero_slot" | "fp8_one" | "moe_gate_ctl" => Some("tables"),
-        // the scores of the rows behind the vocabulary (`engine/lm_head.rs`)
-        n if crate::engine::lm_head::tail_of(n).is_some() => Some("tables"),
         "moe_gate_region" | "moe_src_all" | "MS_EW12" | "MS_EW3" | "MS_EQ12" | "MS_EQ3" => {
             Some("target-moe")
         }

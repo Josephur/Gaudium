@@ -725,7 +725,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `sides.rs`: Both sides of the convolution rows of the recurrent layers
 - `step.rs`: Lower the actual target/verify graph
 - `stream.rs`: The bytes of a Qwen3 load on their way to the card: weights, scales and tables
-- `tail_card.rs`: On the card: the addition that masks the readout of a vocabulary of no whole blocks, over every BF16 value a score can have
+- `tail_card.rs`: On the card: the pick of the best score among the tokens of a vocabulary of no whole blocks, whatever the rows behind them hold
 
 ### `gaudium/src/engine/qwen3/direct/batch/`
 

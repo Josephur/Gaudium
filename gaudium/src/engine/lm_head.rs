@@ -42,83 +42,75 @@ pub const CAST_SA: &str = "lm_head_sa";
 /// Suffix of the cast of a readout input (`<input>_lmq`): not `_xq`, the trunk's site casts,
 /// whose scales are the calibration table's.
 const CAST_SUFFIX: &str = "_lmq";
-/// Suffix of the product of a readout whose rows behind the vocabulary are masked (`<readout>_raw`).
-const RAW_SUFFIX: &str = "_raw";
-/// What the names of the tail rows start with: `vocab_tail_<tokens>_<T>` holds `T` of them for a
-/// model of `tokens` tokens. The name says both, so that the bytes are the same wherever a program
-/// names them, and a program states how many of its rows are tokens.
-const TAIL_PREFIX: &str = "vocab_tail_";
-/// What the tail gives a row behind the vocabulary: BF16 `-1.0003e30`, the device sampler's own
-/// score of a token outside the support (`NEGF` of `kernels/tpc/samp_gaudi2.c`, `sampler::NEG`).
-/// The product of such a row is zero, since its weights are, so the readout holds exactly this
-/// value there while the final rows are finite.
+
+/// The node `name` that picks the best score of each row of `logits {V, T}` as `out {1, T}`,
+/// among the model's tokens.
 ///
-/// It is a low score, and no exclusion by itself: a step that scales scores by `1 / temperature`
-/// brings it near the others at a very high temperature, and a model can in principle score every
-/// token lower. What keeps a row behind the vocabulary out of a reply is stated at
-/// [`device_bars_tail`]; the value only has to be below the scores of the tokens for that.
-pub const BF16_NEVER: u16 = 0xF14A;
-/// BF16 `-0.0`. In IEEE arithmetic the sum of a score and it is that score, bit for bit.
-// TODO(#1559): confirm on the card that the TPC's BF16 addition keeps every score so, subnormal
-// ones included, before a result is called bit-identical to the unmasked product: the card test
-// of `qwen3::direct::tail_card` prints it by kind of score.
-const BF16_NEG_ZERO: u16 = 0x8000;
-/// The highest temperature at which a request of a model with rows behind its vocabulary is drawn
-/// on the card ([`device_bars_tail`]).
-pub const TAIL_TEMPERATURE: f32 = 1.0e20;
-
-/// Whether the card may pick the tokens of a request at `temperature` (0: the best score) for a
-/// model with rows behind its vocabulary. Otherwise the host picks them, from the scores of the
-/// tokens alone.
+/// A model whose tokens fill no whole blocks of 128 has rows on the card behind its vocabulary
+/// (`ModelSpec::vocab` against `ModelSpec::tokens`). Their weights are zeros, so the product
+/// scores each of them 0, which can be more than every token scores. No score is changed to keep
+/// them out: the card's arithmetic does not keep every BF16 value (measured on a card, #1559: a
+/// BF16 addition of `-0.0` returns zero for every subnormal score). Every reader of the scores
+/// stops at the tokens instead:
 ///
-/// The card's sampler draws among the scores within `sampler::DELTA * temperature` of the best
-/// one, and its greedy pick takes the best. A row behind the vocabulary scores [`BF16_NEVER`]. Up
-/// to [`TAIL_TEMPERATURE`] that span is less than half a step of f32 at that score, so the lowest
-/// score of the support is above it whenever one token scores more than it does. Should every
-/// token score less, the card can name such a row: every id it returns is checked against the
-/// tokens on the host, and the request ends there.
-// TODO(proof #1217): for `0 <= t <= TAIL_TEMPERATURE` and a best score `m > NEVER` in BF16,
-// `m - DELTA * t > NEVER` in f32, so no row behind the vocabulary is in the support.
-pub fn device_bars_tail(temperature: f32) -> bool {
-    (0.0..=TAIL_TEMPERATURE).contains(&temperature)
-}
-
-/// The name of the `rows` tail rows of a model with `tokens` tokens, which fill no whole blocks of
-/// 128.
-pub fn tail_name(tokens: u64, rows: u64) -> String {
-    format!("{TAIL_PREFIX}{tokens}_{rows}")
-}
-
-/// The `[tokens, rows]` a tail tensor `name` holds, if it is one.
-pub fn tail_of(name: &str) -> Option<[u64; 2]> {
-    let (tokens, rows) = name.strip_prefix(TAIL_PREFIX)?.split_once('_')?;
-    let (tokens, rows): (u64, u64) = (tokens.parse().ok()?, rows.parse().ok()?);
-    (tokens > 0 && rows > 0 && tail_name(tokens, rows) == name).then_some([tokens, rows])
-}
-
-/// The tail rows `{V, rows}` of a model with `tokens` tokens in `vocab` rows on the card: `-0.0`
-/// for a token, so that the readout keeps its score, and [`BF16_NEVER`] for a row behind the
-/// vocabulary, whose product is zero.
-// TODO(proof #1217): each row has `vocab` entries, the first `tokens` of them `-0.0` and every
-// other one `BF16_NEVER`, and `tokens <= vocab`.
-pub fn tail_bytes(tokens: u64, vocab: u64, rows: u64) -> Result<Vec<u8>, String> {
-    let size = |n: u64| usize::try_from(n).ok();
-    let (Some(tokens), Some(vocab), Some(rows)) = (size(tokens), size(vocab), size(rows)) else {
-        return Err("tail rows: a count does not fit an address".into());
-    };
-    let total = vocab.checked_mul(rows).and_then(|n| n.checked_mul(2));
-    let (Some(total), true) = (total, tokens <= vocab && rows > 0) else {
-        return Err(format!("tail rows: {rows} rows of {vocab} for {tokens} tokens"));
-    };
-    let mut row = Vec::with_capacity(vocab * 2);
-    for v in 0..vocab {
-        row.extend_from_slice(&if v < tokens { BF16_NEG_ZERO } else { BF16_NEVER }.to_le_bytes());
+/// - **The best score** is this node's. Its kernel goes by the size of its operand, which is the
+///   first `tokens` scores of each row and no other ([`crate::engine::direct_abi::FIRST`],
+///   `kernels/tpc/ga_argmax_gaudi2.c`), so its pick is a token.
+/// - **A draw** is the host's, from the scores of the tokens alone, for every setting of a
+///   request: the card's sampler has no count of tokens (`qwen3::direct::sampler::supported`).
+/// - **Every row the host reads** is cut to the tokens before anything looks at a score.
+/// - **No other program** of such a load reads the scores on the card ([`reads_tokens_alone`]).
+/// - **Every row index the card returns** is checked by [`no_token`].
+pub(crate) fn add_best(gb: &mut GraphBuilder, spec: &ModelSpec, logits: TensorId, out: TensorId, name: &str) {
+    if spec.tokens < spec.vocab {
+        // (a count that fits no word is no size of a row, and no kernel takes it)
+        let first = u32::try_from(spec.tokens).unwrap_or(u32::MAX);
+        gb.add_node("argmax_fwd_bf16", name, &[logits], &[out], &crate::graph::ops::u32_params(&[0, first]));
+    } else {
+        gb.op_argmax_bf16(name, logits, out, 0);
     }
-    let mut out = Vec::with_capacity(total);
-    for _ in 0..rows {
-        out.extend_from_slice(&row);
+}
+
+/// How many scores of a row a pick with these node parameters reads, where it says so
+/// ([`add_best`]): the model's tokens. `None`: every score of the row.
+pub fn first_scores(params: Option<&[u8]>) -> Option<u64> {
+    let &[a, b, c, d, e, f, g, h] = params? else {
+        return None;
+    };
+    (u32::from_le_bytes([a, b, c, d]) == 0).then(|| u64::from(u32::from_le_bytes([e, f, g, h])))
+}
+
+/// Refuses a program that reads the scores `scores` on the card other than by the pick among
+/// the first `tokens` of each row ([`add_best`]): a sampler, a list of the best scores or a pick
+/// over whole rows would count the rows behind the vocabulary as tokens.
+// TODO(proof #1217): no program of a load with rows behind its vocabulary reads the scores of
+// those rows on the card.
+pub fn reads_tokens_alone(g: &GraphBuilder, scores: &str, tokens: u64) -> Result<(), String> {
+    for n in g.node_io_views() {
+        let bounded = n.guid == "argmax_fwd_bf16" && first_scores(g.node_params(n.name)) == Some(tokens);
+        if !bounded && n.inputs.iter().any(|i| i.name == scores) {
+            return Err(format!(
+                "{} ({}) reads the scores of rows behind the {tokens} tokens of the vocabulary",
+                n.name, n.guid
+            ));
+        }
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Why a request ends at the row `id` that a step named, for a model of `tokens` tokens in `rows`
+/// rows on the card. `None`: the row is a token.
+// TODO(proof #1217): a row that passes is below `tokens`, and no other one reaches a reply, a
+// prompt of the next step or a client.
+pub fn no_token(id: u32, tokens: u32, rows: u32) -> Option<String> {
+    if id < tokens {
+        return None;
+    }
+    Some(if id < rows {
+        format!("row {id} is behind the {tokens} tokens of the vocabulary")
+    } else {
+        format!("row {id} is no row of a readout of {rows}")
+    })
 }
 
 /// Device precision of the readout matrix, as asked for (`--lm-head`) and as a load runs it
@@ -265,41 +257,9 @@ pub(crate) fn add_lm_head(
     y_name: &str,
     y_persistent: bool,
 ) -> TensorId {
-    // The rows a request's tokens are picked from, of a model whose tokens fill no whole blocks:
-    // the product writes rows of its own, and their sum with the tail rows is the readout. The
-    // product keeps the readout's node name, which the lowering knows the step's last part by.
-    // (A drafter's rows are guesses, and its readout is the product alone.)
-    if y_persistent && spec.tokens < spec.vocab {
-        let raw = product(gb, spec, x, t, &format!("{y_name}{RAW_SUFFIX}"), y_name, false);
-        let tail = gb.get_or_add_persistent_tensor(tail_name(spec.tokens, t), DataType::Bf16, &[spec.vocab, t]);
-        let y = gb.add_persistent_tensor(y_name, DataType::Bf16, &[spec.vocab, t]);
-        gb.op_add_bf16(format!("{y_name}_tail"), raw, tail, y);
-        return y;
-    }
-    product(gb, spec, x, t, y_name, y_name, y_persistent)
-}
-
-/// The product `y {V, T} = lm_head . x {H, T}` of [`add_lm_head`], every row of the card's matrix,
-/// by a node called `<node>_gemm`.
-fn product(
-    gb: &mut GraphBuilder,
-    spec: &ModelSpec,
-    x: TensorId,
-    t: u64,
-    y_name: &str,
-    node: &str,
-    y_persistent: bool,
-) -> TensorId {
     let (hid, vocab) = (spec.hidden, spec.vocab);
     let w_name = weight_name(spec);
     if w_name != FP8_NAME {
-        if node != y_name {
-            // (neither matrix of a readout is one of the trunk's FP8 matrices)
-            let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[hid, vocab]);
-            let y = gb.add_intermediate(y_name, DataType::Bf16, &[vocab, t]);
-            gb.op_gemm(format!("{node}_gemm"), x, w, y, false, true);
-            return y;
-        }
         return if y_persistent {
             crate::engine::qwen3::add_linear_bf16(gb, x, w_name, hid, vocab, t, y_name)
         } else {
@@ -324,7 +284,6 @@ fn product(
         hid,
         t,
     );
-    // (the lowering knows this part of a step by the cast before it, whatever the product is called)
     crate::engine::fp8_graph::fp8_gemm(
         gb, xq, sa, FP8_NAME, FP8_SCALE, hid, vocab, t, y_name, y_persistent,
     )
@@ -417,51 +376,13 @@ mod tests {
         s
     }
 
-    /// The tail rows hold `-0.0` for every token, whose score an IEEE sum keeps bit for bit, and the
-    /// sampler's own lowest score for each row behind the vocabulary, in every row a step reads.
+    /// The rows behind a vocabulary score 0 on the card, as the product of zero weights does. On
+    /// the sampler's host twin over the rows the card holds, a draw names such a row like a token,
+    /// with the cuts off and with them on. The host's draw is from the tokens' scores alone: it
+    /// names a token at every setting, whatever the rows behind them hold, and at a setting that
+    /// leaves every token in, it reaches each of them.
     #[test]
-    fn the_tail_rows_keep_the_tokens_and_lower_the_rows_behind_them() {
-        let bytes = tail_bytes(5, 8, 2).unwrap();
-        let words: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
-        let row = [0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0xF14A, 0xF14A, 0xF14A];
-        assert_eq!(words, [row, row].concat());
-        // the sampler's constant is -1e30f, and this is the BF16 it rounds to
-        assert_eq!(crate::fp8::f32_to_bf16_rne(crate::sampler::NEG), BF16_NEVER);
-        let never = crate::fp8::bf16_to_f32(BF16_NEVER);
-        // the product of a row of zeros is a zero of either sign, and the sum is the value itself
-        for zero in [0.0f32, -0.0] {
-            assert_eq!(crate::fp8::f32_to_bf16_rne(never + zero), BF16_NEVER);
-        }
-        // a token's score plus -0.0 is that score in IEEE arithmetic, the sign of zero and the
-        // smallest scores included (what the card's own addition does with them is #1559's to measure)
-        let minus_zero = crate::fp8::bf16_to_f32(BF16_NEG_ZERO);
-        for bits in [0x0000u16, 0x8000, 0x0001, 0x8001, 0x007F, 0x0080, 0x3FC0, 0xC0E8, 0x7F7F, 0xFF7F] {
-            let score = crate::fp8::bf16_to_f32(bits);
-            assert_eq!(crate::fp8::f32_to_bf16_rne(score + minus_zero), bits, "{bits:#06x}");
-        }
-        // names: one tensor per number of tokens and rows, and nothing else is one
-        assert_eq!(tail_name(248_168, 1), "vocab_tail_248168_1");
-        for at in [[1, 1], [248_168, 16], [5, 4096]] {
-            assert_eq!(tail_of(&tail_name(at[0], at[1])), Some(at));
-        }
-        for other in [
-            "vocab_tail_", "vocab_tail_5", "vocab_tail_5_", "vocab_tail_5_0", "vocab_tail_0_1", "vocab_tail_5_01",
-            "vocab_tail_+5_1", "vocab_tail_5_1x", "W_lm", "logits",
-        ] {
-            assert_eq!(tail_of(other), None, "{other}");
-        }
-        // refused: more tokens than rows, and no rows
-        assert!(tail_bytes(9, 8, 1).is_err());
-        assert!(tail_bytes(5, 8, 0).is_err());
-        assert_eq!(tail_bytes(8, 8, 1).unwrap(), [0x00, 0x80].repeat(8));
-    }
-
-    /// The low score of the rows behind the vocabulary is no exclusion by itself. On the sampler's
-    /// host twin, with the rows the card holds: up to [`TAIL_TEMPERATURE`] no draw of any setting
-    /// names such a row, and it is the draw the host makes from the tokens' scores alone. Above it
-    /// the card's sampler does draw them, which is why those requests are the host's.
-    #[test]
-    fn no_draw_names_a_row_behind_the_vocabulary() {
+    fn a_draw_over_the_cards_rows_names_rows_behind_the_vocabulary_and_the_hosts_never() {
         use crate::sampler::{sample_row, SampleParams};
         let (tokens, rows) = (1000usize, 1024usize);
         let mut state = 7u32;
@@ -469,91 +390,126 @@ mod tests {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (state >> 8) as f32 / (1u32 << 24) as f32
         };
-        let mut row: Vec<u16> = (0..tokens).map(|_| crate::fp8::f32_to_bf16_rne(next() * 30.0 - 20.0)).collect();
-        row.resize(rows, BF16_NEVER);
-        let settings = [(0, 1.0, 0.0), (40, 0.9, 0.0), (0, 1.0, 0.05), (20, 0.95, 0.01)];
-        let dev = |temperature: f32, (top_k, top_p, min_p): (u64, f32, f32)| {
+        // (scores like those behind an end of turn: every token below zero)
+        let mut row: Vec<u16> = (0..tokens).map(|_| crate::fp8::f32_to_bf16_rne(next() * 30.0 - 32.0)).collect();
+        row.resize(rows, 0);
+        // (top-k, top-p, min-p): no cut, each cut, all of them
+        let settings = [(0, 1.0, 0.0), (40, 1.0, 0.0), (0, 0.9, 0.0), (0, 1.0, 0.05), (20, 0.95, 0.01)];
+        let dev = |temperature: f32, (top_k, top_p, min_p): (u64, f32, f32), tokens: usize| {
             SampleParams { temperature, top_k, top_p, min_p, seed: 11, coupled: false, draft_trunc: false }.to_dev(tokens as u64)
         };
+        // every temperature a request may have: finite, above zero, with a finite inverse
+        let temperatures = [3.0e-39f32, 1.0e-10, 1.0e-3, 0.6, 1.0, 50.0, 1.0e10, 1.0e20, 1.0e32, 1.0e35, 3.0e38];
+        // what the rows behind the vocabulary hold changes no draw of the host: it never reads them
+        let behind = [0x0000, 0x7f7f, 0x7f80, 0x7fc0, 0xff7f];
         for setting in settings {
-            for temperature in [3.0e-39f32, 1.0e-10, 1.0e-3, 0.6, 1.0, 50.0, 1.0e10, TAIL_TEMPERATURE] {
-                assert!(device_bars_tail(temperature), "{temperature}");
-                let dev = dev(temperature, setting);
+            for temperature in temperatures {
+                let host = dev(temperature, setting, tokens);
+                let mut named = 0;
                 for pos in 0..200 {
-                    let card = sample_row(&row, &dev, 0, pos, true).token;
-                    let host = sample_row(&row[..tokens], &dev, 0, pos, true).token;
-                    assert!(card < tokens, "{setting:?} at {temperature}, position {pos}: {card}");
-                    assert_eq!(card, host, "{setting:?} at {temperature}, position {pos}");
+                    let token = sample_row(&row[..tokens], &host, 0, pos, true).token;
+                    assert!(token < tokens, "{setting:?} at {temperature}, position {pos}: {token}");
+                    for held in behind {
+                        let mut card = row.clone();
+                        card[tokens..].fill(held);
+                        assert_eq!(sample_row(&card[..tokens], &host, 0, pos, true).token, token, "{setting:?} at {temperature}, position {pos}");
+                    }
+                    // the card's sampler over its own rows
+                    named += usize::from(sample_row(&row, &dev(temperature, setting, rows), 0, pos, true).token >= tokens);
                 }
+                assert!(named > 0, "{setting:?} at {temperature}: the card's rows are drawn like tokens");
             }
         }
-        // the best score alone, which the card takes without a draw
-        assert!(device_bars_tail(0.0));
-        let best = (0..rows).max_by(|&a, &b| crate::fp8::bf16_to_f32(row[a]).total_cmp(&crate::fp8::bf16_to_f32(row[b]))).unwrap();
-        assert!(best < tokens);
-        // above the bound the span of the support reaches the rows behind the vocabulary
-        for temperature in [1.0e32f32, 1.0e35] {
-            assert!(!device_bars_tail(temperature), "{temperature}");
-            let dev = dev(temperature, settings[0]);
-            let behind = (0..4000).filter(|&pos| sample_row(&row, &dev, 0, pos, true).token >= tokens).count();
-            assert!(behind > 0, "at {temperature} the card's rows are drawn like tokens");
-            assert!((0..4000).all(|pos| sample_row(&row[..tokens], &dev, 0, pos, true).token < tokens));
-        }
-        for no in [f32::NAN, -1.0, f32::INFINITY, TAIL_TEMPERATURE * 1.0001] {
-            assert!(!device_bars_tail(no), "{no}");
+        // a draw that leaves every token in reaches every token, and nothing else
+        let (tokens, rows) = (40usize, 128usize);
+        let mut flat: Vec<u16> = (0..tokens).map(|_| crate::fp8::f32_to_bf16_rne(next() * 4.0 - 2.0)).collect();
+        flat.resize(rows, 0);
+        for temperature in [1.0f32, 1.0e10, 1.0e35] {
+            let dev = dev(temperature, settings[0], tokens);
+            let mut drawn = vec![0u32; tokens];
+            for pos in 0..20_000 {
+                drawn[sample_row(&flat[..tokens], &dev, 0, pos, true).token] += 1;
+            }
+            assert!(drawn.iter().all(|&n| n > 0), "at {temperature}: {drawn:?}");
         }
     }
 
-    /// A model whose tokens fill no whole blocks of 128: the readout a request's tokens are picked
-    /// from is the product plus the tail rows, a drafter's readout is the product alone, and a
-    /// model of whole blocks keeps its one product.
+    /// A row index of the card is a token or ends the request with the reason: a row behind the
+    /// vocabulary, or one no readout has.
     #[test]
-    fn a_vocabulary_of_no_whole_blocks_gets_a_masked_target_readout() {
+    fn a_row_the_card_names_is_a_token_or_the_reason() {
+        assert_eq!([0, 999].map(|id| no_token(id, 1000, 1024)), [None, None]);
+        for id in [1000, 1023] {
+            assert!(no_token(id, 1000, 1024).unwrap().contains("behind the 1000 tokens"), "{id}");
+        }
+        for id in [1024, u32::MAX] {
+            assert!(no_token(id, 1000, 1024).unwrap().contains("no row of a readout of 1024"), "{id}");
+        }
+        // a model whose rows are all tokens has none behind them
+        assert_eq!(no_token(1023, 1024, 1024), None);
+        assert!(no_token(1024, 1024, 1024).unwrap().contains("no row of a readout of 1024"));
+    }
+
+    /// A model whose tokens fill no whole blocks of 128 keeps its one product, as every model
+    /// does: no node changes a score. Its pick of the best score says how many scores of a row are
+    /// tokens, and a program that reads the scores any other way is refused. A model of whole
+    /// blocks has the pick every model had.
+    #[test]
+    fn a_vocabulary_of_no_whole_blocks_is_picked_from_its_tokens_alone() {
         for fp8 in [false, true] {
             let mut s = spec_of(ModelFamily::Qwen35Dense, false, fp8);
             if fp8 {
                 resolve(LmHeadPrecision::Fp8, &mut s, false).unwrap();
             }
-            s.tokens = s.vocab - 24;
             let (hid, vocab) = (s.hidden, s.vocab);
-            let (product, weight) = if fp8 { ("fp8_gemm_bf16", FP8_NAME) } else { ("gemm", BF16_NAME) };
-            let mut gb = GraphBuilder::new("t");
-            let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, 3]);
-            let y = add_lm_head(&mut gb, &s, h, 3, "logits", true);
-            assert_eq!(gb.tensor_name(y), "logits");
-            add_lm_head(&mut gb, &s, h, 3, "blk_logits", false);
-            let p = gb.persistent_tensor_specs();
-            let size = |n: &str| p.iter().find(|s| s.0 == n).map(|s| (s.1, s.2.clone(), s.3));
-            let rows = Some((DataType::Bf16, vec![vocab, 3], vocab * 3 * 2));
-            assert_eq!(size("logits"), rows);
-            let tail = tail_name(s.tokens, 3);
-            assert_eq!(size(&tail), rows);
-            assert_eq!(size("logits_raw"), None, "the product is a step's own scratch");
-            assert!(size(weight).is_some());
-            let views = gb.node_io_views();
-            let names = |v: &[crate::graph::TensorView<'_>]| v.iter().map(|t| t.name.to_owned()).collect::<Vec<_>>();
-            let adds: Vec<_> = views.iter().filter(|n| n.guid == "add_fwd_bf16").collect();
-            assert_eq!(adds.len(), 1);
-            assert_eq!(names(&adds[0].inputs), ["logits_raw", tail.as_str()]);
-            assert_eq!(names(&adds[0].outputs), ["logits"]);
-            let products: Vec<_> = views.iter().filter(|n| n.guid == product).collect();
-            let outs: Vec<_> = products.iter().map(|n| names(&n.outputs)).collect();
-            assert_eq!(outs, [["logits_raw"], ["blk_logits"]]);
-            // the BF16 product keeps the name the lowering knows a step's readout by
-            let called: Vec<_> = products.iter().map(|n| n.name).collect();
-            assert_eq!(called, [if fp8 { "logits_raw_gemm" } else { "logits_gemm" }, "blk_logits_gemm"]);
-            for n in &products {
-                assert!(names(&n.inputs).iter().any(|i| i == weight), "{:?}", names(&n.inputs));
+            let product = if fp8 { "fp8_gemm_bf16" } else { "gemm" };
+            let build = |s: &ModelSpec, rows: u64| {
+                let mut gb = GraphBuilder::new("t");
+                let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, rows]);
+                let y = add_lm_head(&mut gb, s, h, rows, "logits", true);
+                let out = gb.add_persistent_tensor("tokens", DataType::Int32, &[1, rows]);
+                add_best(&mut gb, s, y, out, "argmax");
+                gb
+            };
+            let whole = build(&s, 3);
+            s.tokens = s.vocab - 24;
+            for rows in [1, 3] {
+                let gb = build(&s, rows);
+                // the same nodes over the same tensors as a model of whole blocks has
+                let shape = |g: &GraphBuilder| {
+                    let names = |v: &[crate::graph::TensorView<'_>]| v.iter().map(|t| (t.name.to_owned(), t.dims.to_vec())).collect::<Vec<_>>();
+                    g.node_io_views().iter().map(|n| (n.guid.to_owned(), n.name.to_owned(), names(&n.inputs), names(&n.outputs))).collect::<Vec<_>>()
+                };
+                if rows == 3 {
+                    assert_eq!(shape(&gb), shape(&whole));
+                }
+                let views = gb.node_io_views();
+                assert_eq!(views.iter().filter(|n| n.guid == product).count(), 1);
+                assert!(views.iter().all(|n| n.guid != "add_fwd_bf16"));
+                let size = gb.persistent_tensor_specs().iter().find(|t| t.0 == "logits").map(|t| t.2.clone());
+                assert_eq!(size, Some(vec![vocab, rows]));
+                assert_eq!(first_scores(gb.node_params("argmax")), Some(s.tokens));
+                assert_eq!(reads_tokens_alone(&gb, "logits", s.tokens), Ok(()));
+                // a count of another model is no bound of this one's
+                assert!(reads_tokens_alone(&gb, "logits", s.tokens - 1).unwrap_err().contains("argmax (argmax_fwd_bf16) reads the scores of rows behind"));
             }
-
-            // whole blocks: the product writes the readout itself
-            s.tokens = s.vocab;
-            let mut gb = GraphBuilder::new("t");
-            let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, 3]);
-            add_lm_head(&mut gb, &s, h, 3, "logits", true);
-            assert!(gb.persistent_tensor_specs().iter().all(|s| tail_of(&s.0).is_none()));
-            assert!(gb.node_io_views().iter().all(|n| n.guid != "add_fwd_bf16"));
+            // a pick over whole rows, a sampler or a list of the best scores is no reader of such a model
+            assert_eq!(first_scores(whole.node_params("argmax")), None);
+            let why = reads_tokens_alone(&whole, "logits", s.tokens).unwrap_err();
+            assert!(why.contains("argmax (argmax_fwd_bf16)") && why.contains(&format!("behind the {} tokens", s.tokens)), "{why}");
+            let mut gb = build(&s, 1);
+            let logits = gb.get_or_add_persistent_tensor("logits", DataType::Bf16, &[vocab, 1]);
+            let lists = gb.add_persistent_tensor("row_lists", DataType::Bf16, &[64, 32, 1]);
+            gb.add_node("gaudium_row_list", "lists", &[logits], &[lists], &[]);
+            assert!(reads_tokens_alone(&gb, "logits", s.tokens).unwrap_err().contains("lists (gaudium_row_list)"));
         }
+        // the parameters of a pick: its axis alone, or the axis and the scores it reads
+        let words = |w: &[u32]| crate::graph::ops::u32_params(w);
+        assert_eq!(first_scores(Some(&words(&[0, 248_168]))), Some(248_168));
+        for other in [words(&[0]), words(&[1, 248_168]), words(&[0, 248_168, 0]), vec![], vec![0; 7]] {
+            assert_eq!(first_scores(Some(&other)), None, "{other:?}");
+        }
+        assert_eq!(first_scores(None), None);
     }
 
     #[test]
