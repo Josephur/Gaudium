@@ -1,0 +1,15 @@
+from RattleGenerated.Prelude use ThisTarget
+mod DraftBudget ⦃this_target : ThisTarget⦄ where
+-- The goals of `safety::draft_budget` that the default tactic leaves: a place behind the end of the list holds nothing.
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.gaudium_rt.crate.needs use
+    safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt-goal,
+    safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn-goal
+
+pub safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt {𝓁} : safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt-goal {𝓁}
+safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt known = λ found.
+  grind (at_bound known.args.funds.now known.args.at found, found)
+
+pub safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn {𝓁} : safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn-goal {𝓁}
+safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn known = λ balance small found.
+  grind (at_bound known.args.funds.now known.args.at found, found)
