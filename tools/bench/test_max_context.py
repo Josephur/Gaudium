@@ -91,6 +91,11 @@ class TestMaxContext(unittest.TestCase):
         self.assertFalse(self.verdict(rows("q38") + rows("q36"))[1])
         self.assertFalse(self.verdict(rows("q38") + rows("q38")[:1])[1])
 
+    def test_the_published_rows_pass(self):
+        published = Path(__file__).parents[2] / "docs/measurements/qwen3-head-max/rows.jsonl"
+        lines, good = judge([json.loads(line) for line in published.read_text().splitlines()], PLAN, BUILD)
+        self.assertTrue(good, lines)
+
     def test_an_output_layer_alone_is_unpaired(self):
         lines, good = self.verdict([row(NAME, False), row(NAME, True)])
         self.assertFalse(good)

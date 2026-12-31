@@ -108,7 +108,7 @@ Qwen3.6-35B-A3B and 0.58 GiB on Qwen3-8B (not built off-card).
 **DSpine costs memory under the FP8 readout**: the serial tail of its step scores candidates
 from BF16 rows of the matrix on the card, so a DSpine load keeps a BF16 copy of its own
 (`ds_W_lm`, a drafter weight in the memory report) beside the codes. The readout's own bytes per
-step still halve. Removing the copy needs the tail to read FP8 rows, which is not built.
+step still halve. Direct no longer keeps the copy when DSpine runs in FP8 too (see "One matrix on the card" above).
 
 ## Card runs
 
@@ -200,6 +200,8 @@ server must say that it runs the planned load of the given build, and its log mu
 output matrix. `judge` reads the saved answers again. The two replies must be equal token for token, made by the
 planned decode method, with three codes from 2, 50 and 96 % of the prompt in their order as the whole first line. A load
 passes only beside the same load with the other output layer.
+
+All eight passed on a card at 9b32747d4: [results and saved replies](measurements/qwen3-head-max/README.md).
 
 ```bash
 python3 tools/bench/max_context.py run --plan tools/bench/qwen3_head_max.json --load q38-fp8-dspine-fp8 \
