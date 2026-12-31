@@ -63,7 +63,7 @@ fn inkling2_direct_producers_lower_and_preserve_first_failure() {
         .unwrap()
         .with_pieces();
 
-    let mut step = inkling2::try_build_step_graph_ir(&d, 4096, 1, 1, &[]).unwrap();
+    let mut step = inkling2::try_build_step_graph(&d, 4096, 1, 1, &[]).unwrap();
     check_graph(
         &step,
         "inkling2 step",
@@ -71,19 +71,19 @@ fn inkling2_direct_producers_lower_and_preserve_first_failure() {
         "d88963321a5a50895f5b7c1e639ead2ec52a83a21984a6f8baa193c77dbb4ea5",
     );
     check_graph(
-        &inkling2::build_embed_graph_ir(&d, 16, &[]),
+        &inkling2::build_embed_graph(&d, 16, &[]),
         "inkling2 embed",
         "c80b90611ceb990de0347e7fc1a172c4b3c2a4679535c3a61115f5b204c59a6f",
         "42e894530361cdd03dd7329ef5b0a9efa8e2cb3880694a0efeb3db79bc8d89f6",
     );
     check_graph(
-        &inkling2::build_final_graph_ir(&d, 16, &[]),
+        &inkling2::build_final_graph(&d, 16, &[]),
         "inkling2 final",
         "2b47837788c8677795fcf9e592586ac2925320318ab60f731c9dd84b085e8814",
         "958699caf5c34cc963a0bd9898191d2a75000aae5a632c2da4d721a3678903fe",
     );
     check_graph(
-        &inkling2::build_head_graph_ir(&d, &[]),
+        &inkling2::build_head_graph(&d, &[]),
         "inkling2 head",
         "057e996669d70f8f426f35fcaebb85ed77d205bdd2468bcbe8d328d4ede79c8d",
         "65037a40f6453114e23c4fb4b9c19c51da130ef0b349a8cabee7e0d0112875e0",
@@ -110,13 +110,13 @@ fn qwen3_producers_preserve_graphs_and_first_failure() {
     ds_cfg.check_target(&spec).unwrap();
 
     check_graph(
-        &qwen3::build_decode_step_graph_ir(&spec, 4096, 1, &[]),
+        &qwen3::build_decode_step_graph(&spec, 4096, 1, &[]),
         "qwen3 decode step",
         "fc0cf4109c5068d8cb981cc0a3cc3bb5513665542bd6f65c01a0d528b0076441",
         "0b1092c8fa424177d3280b6e6c1b66fc9a41cbd132a535ba246acbaaedbc2093",
     );
     let mut ds_step =
-        qwen3::spec::build_spec_step_graph_ir(&spec, 4096, 1, 8, 16, Some(&ds_cfg), &[]);
+        qwen3::spec::build_spec_step_graph(&spec, 4096, 1, 8, 16, Some(&ds_cfg), &[]);
     check_graph(
         &ds_step,
         "qwen3 dspine verify",

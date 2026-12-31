@@ -14,7 +14,7 @@ use super::super::{graphs, is_q4_weight_or_table, ModelFamily, ModelSpec, KV_CHU
 use super::resident::{GROUPS, LAYERS, WIDTH};
 use crate::engine::insight::direct::Blocks;
 use crate::engine::shared::weight_pack::transpose_bf16;
-use crate::graph::{DataType as SynDataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
+use crate::graph::{DataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 pub use attention::Attention;
 pub use rows::{
     Dense, Layout, Parts, RowsBindings, RowsPlan, SlotSpecConfig, MAX_CTX, RING, TWO_SLOT_LANES,
@@ -788,8 +788,8 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
         _ => return Err(format!("unsupported GEMM parameters at {}", node.name)),
     };
     let output = match ty(c) {
-        SynDataType::Bf16 => "bf16",
-        SynDataType::Float => "f32",
+        DataType::Bf16 => "bf16",
+        DataType::Float => "f32",
         _ => return Err("unexpected GEMM output dtype".into()),
     };
     let rows = |t: &TensorView<'_>| -> Result<(u64, u64, u64)> {
@@ -807,14 +807,14 @@ fn geometry(g: &GraphBuilder, i: usize, node: &NodeIoView<'_>) -> Result<Shape> 
         (n, k, batch)
     };
     let operands = match (ty(a), ty(b), scales) {
-        (SynDataType::Bf16, SynDataType::Bf16, None) => "bf16",
-        (SynDataType::Fp8_143, SynDataType::Fp8_143, None) if output == "bf16" => "fp8",
-        (SynDataType::Fp8_143, SynDataType::Fp8_143, Some((sa, sb)))
+        (DataType::Bf16, DataType::Bf16, None) => "bf16",
+        (DataType::Fp8_143, DataType::Fp8_143, None) if output == "bf16" => "fp8",
+        (DataType::Fp8_143, DataType::Fp8_143, Some((sa, sb)))
             if output == "bf16"
                 && sa.dims == [1]
                 && sb.dims == [n]
-                && ty(sa) == SynDataType::Float
-                && ty(sb) == SynDataType::Float
+                && ty(sa) == DataType::Float
+                && ty(sb) == DataType::Float
                 && sa.persistent
                 && sb.persistent =>
         {

@@ -31,7 +31,7 @@ use crate::fp8::{bf16_to_f32, ActScale};
 use crate::model_spec::ModelSpec;
 use crate::graph::{
     ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params},
-    DataType as SynDataType, GraphBuilder, TensorId,
+    DataType, GraphBuilder, TensorId,
 };
 
 /// `CAST_ROUND_HALF_NE` of `ns_ConvertToFp8::Params::round_mode`.
@@ -399,16 +399,16 @@ pub(crate) fn resolve_fp8_input(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u
         // Activations and their casts belong to a slot. Calibration belongs to the model.
         crate::core::lanes::slot_bound(name).map_or(name, |(_, site)| site)
     }
-    if gb.tensor_dtype(x) == SynDataType::Fp8_143 {
+    if gb.tensor_dtype(x) == DataType::Fp8_143 {
         if let Some(name) = raw_name.strip_suffix("_xq") {
             let site = cast_site(name);
-            let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
+            let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), DataType::Float, &[1]);
             return (x, sa);
         }
     }
     let site = cast_site(&raw_name);
-    let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), SynDataType::Float, &[1]);
-    let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), SynDataType::Float, &[1]);
+    let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), DataType::Float, &[1]);
+    let sa = gb.get_or_add_persistent_tensor(format!("{site}_sa"), DataType::Float, &[1]);
     let xq = cast_to_fp8(gb, x, cs, &format!("{raw_name}_xq"), &format!("{raw_name}_cast"), k, t);
     (xq, sa)
 }
@@ -417,11 +417,11 @@ pub(crate) fn resolve_fp8_input(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u
 /// consumer applies the pre-folded effective scale `s_eff[n] = sa * sb[n]` directly (avoiding an
 /// unused `{site}_sa` persistent tensor binding).
 pub(crate) fn resolve_fp8_xq(gb: &mut GraphBuilder, x: TensorId, k: u64, t: u64) -> TensorId {
-    if gb.tensor_dtype(x) == SynDataType::Fp8_143 {
+    if gb.tensor_dtype(x) == DataType::Fp8_143 {
         return x;
     }
     let site = gb.tensor_name(x).to_owned();
-    let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), SynDataType::Float, &[1]);
+    let cs = gb.get_or_add_persistent_tensor(format!("{site}_cs"), DataType::Float, &[1]);
     cast_to_fp8(gb, x, cs, &format!("{site}_xq"), &format!("{site}_cast"), k, t)
 }
 
@@ -439,8 +439,8 @@ pub fn add_linear_fp8_raw_interm(
     y_name: &str,
 ) -> TensorId {
     let xq = resolve_fp8_xq(gb, x, k, t);
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Fp8_143, &[k, n]);
-    let y = gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Fp8_143, &[k, n]);
+    let y = gb.add_intermediate(y_name, DataType::Bf16, &[n, t]);
     gb.op_gemm(format!("{y_name}_gemm"), xq, w, y, false, true);
     y
 }
@@ -459,7 +459,7 @@ pub(crate) fn cast_to_fp8(
     if let Some(id) = gb.find_tensor(xq_name) {
         return id;
     }
-    let xq = gb.add_intermediate(xq_name, SynDataType::Fp8_143, &[k, t]);
+    let xq = gb.add_intermediate(xq_name, DataType::Fp8_143, &[k, t]);
     let cp = ConvertToFp8Params {
         round_mode: CAST_ROUND_HALF_NE,
     };
@@ -497,12 +497,12 @@ pub(crate) fn fp8_gemm(
     y_name: &str,
     y_persistent: bool,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Fp8_143, &[k, n]);
-    let sb = gb.get_or_add_persistent_tensor(sb_name, SynDataType::Float, &[n]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Fp8_143, &[k, n]);
+    let sb = gb.get_or_add_persistent_tensor(sb_name, DataType::Float, &[n]);
     let y = if y_persistent {
-        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
+        gb.add_persistent_tensor(y_name, DataType::Bf16, &[n, t])
     } else {
-        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
+        gb.add_intermediate(y_name, DataType::Bf16, &[n, t])
     };
     let gp = Fp8GemmV2Params {
         transpose_a: 0,
@@ -824,7 +824,7 @@ mod tests {
     #[test]
     fn fp8_linear_shares_one_cast_per_site() {
         let mut gb = GraphBuilder::new("t");
-        let h2 = gb.add_persistent_tensor("L0_h2", SynDataType::Bf16, &[64, 4]);
+        let h2 = gb.add_persistent_tensor("L0_h2", DataType::Bf16, &[64, 4]);
         let g = add_linear_fp8(&mut gb, h2, "L0_W_gate", 64, 128, 4, "L0_gate");
         let u = add_linear_fp8(&mut gb, h2, "L0_W_up", 64, 128, 4, "L0_up");
         assert_ne!(g, u);
@@ -839,10 +839,10 @@ mod tests {
         assert_eq!(count_p("L0_W_gate_scale"), 1);
         assert_eq!(count_p("L0_W_up_scale"), 1);
         let xq = all.iter().find(|s| s.0 == "L0_h2_xq").unwrap();
-        assert_eq!(xq.1, SynDataType::Fp8_143);
+        assert_eq!(xq.1, DataType::Fp8_143);
         assert_eq!(xq.3, 64 * 4);
         let w = specs.iter().find(|s| s.0 == "L0_W_gate").unwrap();
-        assert_eq!((w.1, w.3), (SynDataType::Fp8_143, 64 * 128));
+        assert_eq!((w.1, w.3), (DataType::Fp8_143, 64 * 128));
     }
 
     /// Every value the count takes as lost is zero in FP8, and no value of a normal FP8 number is.

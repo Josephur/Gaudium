@@ -1,6 +1,6 @@
 //! The speculative runtime of a loaded engine as a readout names it.
 
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 
 /// The speculative runtime of a loaded engine, as configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub struct SpecInfo {
     pub tree: Option<String>,
     /// Device data type of a block drafter's own projection matrices (`None`: the method has
     /// no drafter checkpoint of its own).
-    pub drafter_matrix: Option<SynDataType>,
+    pub drafter_matrix: Option<DataType>,
 }
 
 /// Family-owned drafting facts shared by a Direct load's announced [`SpecInfo`]
