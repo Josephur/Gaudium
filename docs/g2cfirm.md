@@ -165,10 +165,13 @@ advertise `CAP_COMPACT_SRAM_B` and `CAP_COMPACT_PITCHES` (and
 route V2 FP8-143 `SRAM-B` expert slots with `CompactTrain` trains that skip
 empty slots and clip partial slot rows, staging per-chunk route words so full
 chunks of a block share one Compact run table and reclaiming only idle
-Compact-table holders when the 512 KiB run-table pool fills across widths.
-Joined writing plans keep single-chunk blocks (`top_k = 10` up to `4 × 4`
-packed lanes/rows or 16 unified rows) embedded static; set
-`GAUDIUM_NEMO_V2_COMPACT_MME=0` to force static FP32 products on all widths.
+Compact-table holders when the 512 KiB (`8,192`-run) run-table pool fills across
+widths (if pinned programs exhaust the pool with no eligible idle table holders
+left, preparation fails with `CompactTableSpace`; static fallback applies at
+capability, environment, or route-arena planning time). Joined writing plans
+keep single-chunk blocks (`top_k = 10` up to `4 × 4` packed lanes/rows or 16
+unified rows; `nc_route_gaudi2.o` admits `top_k` in `1..=12`) embedded static;
+set `GAUDIUM_NEMO_V2_COMPACT_MME=0` to force static FP32 products on all widths.
 At teardown each stage logs `v2_moe_prefill`, `v2_moe_writing` and
 `v2_moe_selection` counts alongside `route_arena_bytes`.
 

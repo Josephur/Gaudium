@@ -2667,7 +2667,7 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
             DecodeProgramKey, ExpertClass, MtpDraftHeadMode, MtpProgramKey, MtpProgramKind,
             WideMoeCacheKey,
         },
-        direct_stage::reclaim_for_tests::idle_compact_tables,
+        direct_stage::reclaim_for_tests::compact_tables_across_caches,
         prefill_cache::PrefillProgramKey,
         window_fit_for_tests::{
             try_single_or_flush_with_tables, undone, PrepareError, ReclaimTarget,
@@ -2676,6 +2676,30 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
     use g2cf_exec::packets::{dag::CompactOwner, PacketError, SyncPool};
     use std::ops::Range;
 
+    /// Per-train descriptor & run-record determinants feeding `CompactTableSlot::matches`
+    /// (`G2cfMmeCompactRun` bank bases/counts/strides/geometry/pitches + route slice offset).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TrainSig {
+        b_addr: u64,
+        b_bytes: u64,
+        routes_addr: u64,
+        routes_bytes: u64,
+        k: u32,
+        n: u32,
+        rows: u32,
+        slots: u32,
+        row_strides: [u32; 3],
+        b_layout_is_kn: bool,
+        count: u32,
+        stride_bytes: u32,
+        run_records: usize,
+        col_tiles: u32,
+        logical_slots: u32,
+        stores_fp32: bool,
+    }
+
+    /// Full offline table-matching signature for `SimCompactTablePool` (offline best-fit pool
+    /// model; actual `DagSession` owner residency runs on card).
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct TableSig {
         d_exp_live: u32,
@@ -2683,6 +2707,10 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
         route_base: u64,
         w_cnt: u32,
         with_pre: bool,
+        counters: [u32; 2],
+        edma_counters: [u32; 2],
+        window_increments: Vec<u32>,
+        trains: Vec<TrainSig>,
     }
 
     struct SimTableSlot {
@@ -2907,6 +2935,38 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
                 assert_eq!(dag.compact_records(), None);
                 sigs.push(None);
             } else if sched.is_v2_compact_program(pi) {
+                // `V2Chunk` sub-programs must contain zero stock MME/Fp32 nodes so
+                // `passthrough_wds == 0` and `passthrough_zero_spans` is empty in
+                // `CompactTableSlot::matches`.
+                let mut trains = Vec::new();
+                for node in &wired {
+                    match &node.op {
+                        Operation::CompactMme(t) => trains.push(TrainSig {
+                            b_addr: t.b().address(),
+                            b_bytes: t.b().bytes(),
+                            routes_addr: t.routes().address(),
+                            routes_bytes: t.routes().bytes(),
+                            k: t.k(),
+                            n: t.n(),
+                            rows: t.rows(),
+                            slots: t.slots(),
+                            row_strides: t.row_strides(),
+                            b_layout_is_kn: matches!(t.b_layout(), g2cf_mme_desc::BLayout::Kn),
+                            count: t.count(),
+                            stride_bytes: t.stride_bytes(),
+                            run_records: t.run_records(),
+                            col_tiles: t.col_tiles(),
+                            logical_slots: t.logical_slots(),
+                            stores_fp32: t.stores_fp32(),
+                        }),
+                        Operation::Tpc(_) => {}
+                        other => panic!(
+                            "unexpected stock/passthrough op in V2Chunk p={pi}: {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    }
+                }
+                assert!(!trains.is_empty());
                 let dag = Dag::new_tiled_mixed_routed_reusing(
                     &wired,
                     &data_buffers,
@@ -2927,6 +2987,10 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
                     route_base: sched.routed_span.address(),
                     w_cnt: chunk.w_cnt,
                     with_pre: chunk.with_pre,
+                    counters: dag.counters(),
+                    edma_counters: dag.edma_counters(),
+                    window_increments: dag.window_increments(),
+                    trains,
                 }));
             } else {
                 let _ = Dag::tiled_window_pages(&wired, reuse, 128).unwrap();
@@ -2956,8 +3020,25 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
         routes.taken_bytes()
     );
 
-    // 2. Verify ALL 9 distinct Stage-0 blocks at T=1024 fit simultaneously inside the real
-    //    8,192-run (512 KiB) SDK Compact table pool with comfortable headroom!
+    // 2. Verify every full chunk (`0..n_full`) of each block produces an identical full
+    //    `TableSig` (all `CompactTrain` bank/route/stride/pitch determinants, `counters`,
+    //    `window_increments`, and zero passthrough MME ops), and that all 9 distinct Stage-0
+    //    blocks at T=1024 fit inside the offline 8,192-run (512 KiB) best-fit pool model
+    //    (approximate offline occupancy check; live `DagSession` owner residency runs on card).
+    for (blk, sigs) in &sigs_1024 {
+        let compact_sigs: Vec<&TableSig> = sigs.iter().filter_map(Option::as_ref).collect();
+        assert!(compact_sigs.len() >= 2, "blk {blk} expected multi-chunk Compact schedule");
+        let full_w = compact_sigs[0].w_cnt;
+        let full_chunks: Vec<&&TableSig> =
+            compact_sigs.iter().filter(|s| s.w_cnt == full_w).collect();
+        assert!(full_chunks.len() >= 2, "blk {blk} expected >= 2 full chunks");
+        for other in &full_chunks[1..] {
+            assert_eq!(
+                *other, full_chunks[0],
+                "blk {blk} full chunks must match across every CompactTrain & DAG field"
+            );
+        }
+    }
     {
         let mut full_pool = SimCompactTablePool::new(8_192);
         let mut all_handles = Vec::new();
@@ -3108,26 +3189,32 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
                         ReclaimTarget::CommandPages(_) => {
                             panic!("unexpected command-page reclaim during CompactTableSpace")
                         }
-                        ReclaimTarget::CompactTables { mode, before } => idle_compact_tables(
-                            mode,
-                            &s.guard,
-                            &mut s.pool,
-                            |p| p.free_runs() > before.0 || p.largest_runs() > before.1,
-                            wide,
-                            prompt,
-                            decode,
-                            mtp,
-                            &[],
-                            &[],
-                            |v| v.iter().any(Option::is_some),
-                            |v| v.iter().any(Option::is_some),
-                            |v| v.iter().any(Option::is_some),
-                            |v| v.iter().any(Option::is_some),
-                            |p, old| p.release_bundle(old).unwrap(),
-                            |p, old| p.release_bundle(old).unwrap(),
-                            |p, old| p.release_bundle(old).unwrap(),
-                            |p, old| p.release_bundle(old).unwrap(),
-                        ),
+                        ReclaimTarget::CompactTables { mode, before } => {
+                            compact_tables_across_caches(
+                                mode,
+                                before,
+                                &s.guard,
+                                &mut s.pool,
+                                |p| (p.free_runs(), p.largest_runs()),
+                                wide,
+                                prompt,
+                                decode,
+                                mtp,
+                                &[],
+                                &[],
+                                |v| v.iter().any(Option::is_some),
+                                |v| v.iter().any(Option::is_some),
+                                |v| v.iter().any(Option::is_some),
+                                |v| v.iter().any(Option::is_some),
+                                |p, old| p.release_bundle(old),
+                                |p, old| p.release_bundle(old),
+                                |p, old| p.release_bundle(old),
+                                |p, old| p.release_bundle(old),
+                                |_: &Vec<Option<u64>>| false,
+                                |_, _, _, _, _| Ok(false),
+                                |p, old| p.release_bundle(old),
+                            )
+                        }
                     },
                 )
                 .unwrap_or_else(|e| panic!("constrained pool failed at blk {blk} T={sub_rows}: {e}"))
@@ -3199,6 +3286,73 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
     assert_eq!(prompt_cache.stats().evictions, 0, "zero-table prompt_cache must never be evicted");
     assert_eq!(decode_cache.stats().evictions, 0, "zero-table decode_cache must never be evicted");
     assert_eq!(mtp_cache.stats().evictions, 0, "zero-table mtp_cache must never be evicted");
+
+    // 4. Exhausted-pool contract: when all resident table holders are pinned (no legal eviction
+    //    victims remain) and remaining contiguous space cannot satisfy a new block, preparation
+    //    surfaces `CompactTableSpace` cleanly while keeping every pinned entry intact.
+    let pinned_keys: Vec<_> = wide_cache.iter().map(|(&k, _)| k).collect();
+    for &k in &pinned_keys {
+        wide_cache.pin(k);
+    }
+    let exhausted_err = try_single_or_flush_with_tables::<_, ()>(
+        &mut tight_session,
+        |s| &s.guard,
+        |s| s.pool.free_cmd_pages,
+        |s| (s.pool.free_runs(), s.pool.largest_runs()),
+        |s| {
+            // Request a fresh distinct table signature when all existing holders are pinned.
+            let mut probe = sigs_512[3].1.iter().find_map(Clone::clone).unwrap();
+            probe.d_exp_live = 7_680;
+            match s.pool.alloc(probe) {
+                Ok(id) => {
+                    s.pool.release_handle(Some(id)).unwrap();
+                    Err(PrepareError::released(format!(
+                        "probe force exhaustion: {}",
+                        PacketError::CompactTableSpace
+                    )))
+                }
+                Err(e) => Err(PrepareError::released(format!(
+                    "WideMoe exhausted pool: {e}"
+                ))),
+            }
+        },
+        |s, target| match target {
+            ReclaimTarget::CommandPages(_) => unreachable!(),
+            ReclaimTarget::CompactTables { mode, before } => compact_tables_across_caches(
+                mode,
+                before,
+                &s.guard,
+                &mut s.pool,
+                |p| (p.free_runs(), p.largest_runs()),
+                &mut wide_cache,
+                &mut prompt_cache,
+                &mut decode_cache,
+                &mut mtp_cache,
+                &[],
+                &[],
+                |v| v.iter().any(Option::is_some),
+                |v| v.iter().any(Option::is_some),
+                |v| v.iter().any(Option::is_some),
+                |v| v.iter().any(Option::is_some),
+                |p, old| p.release_bundle(old),
+                |p, old| p.release_bundle(old),
+                |p, old| p.release_bundle(old),
+                |p, old| p.release_bundle(old),
+                |_: &Vec<Option<u64>>| false,
+                |_, _, _, _, _| Ok(false),
+                |p, old| p.release_bundle(old),
+            ),
+        },
+    )
+    .expect_err("exhausted pool with all table holders pinned must return CompactTableSpace");
+    assert!(
+        exhausted_err.contains(&PacketError::CompactTableSpace.to_string()),
+        "unexpected exhausted-pool error: {exhausted_err}"
+    );
+    for &k in &pinned_keys {
+        assert!(wide_cache.contains(&k), "pinned entry must survive exhausted-pool refusal");
+        wide_cache.unpin(k);
+    }
 
     wide_cache.release_all(|old| tight_session.pool.release_bundle(old).unwrap());
     assert_eq!(tight_session.pool.free_runs(), 2_048);

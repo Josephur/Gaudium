@@ -98,14 +98,21 @@ pub(super) fn idle<S, W, P, D, M>(
 
 /// Frees idle, unpinned, unspared programs **that actually hold Compact MME run tables** across
 /// tiers, leaving stock-only prompt, writing, and draft programs completely untouched.
+///
+/// `room(owner, want_all)` receives `want_all == true` when `mode` drains all matching entries of
+/// its tier (`TailsAll`, `ReadingAll`, `Cold`, `Full`) and `false` when `mode` stops after making
+/// Compact-table space progress. Callers that fold a release-failure latch into `room` (independently
+/// of `want_all`) therefore finish the currently selected bundle and halt all further victim
+/// selection immediately across every tier, including `TailsAll`, `ReadingAll`, `Cold`, and `Full`.
 // TODO(proof #1217): only idle, unpinned, unspared entries with `*_holds(v) == true` are evicted
-// (never a zero-table entry and never a pinned in-flight entry), each released at most once.
+// (never a zero-table entry and never a pinned in-flight entry), each released at most once, and
+// no further victim is selected once `room(owner, true)` holds.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
     mode: ReclaimMode,
     flight: &SramFlightGuard,
     owner: &mut S,
-    room: impl Fn(&S) -> bool,
+    room: impl Fn(&S, bool) -> bool,
     wide: &mut PreparedProgramCache<WideMoeCacheKey, W>,
     prompt: &mut PreparedProgramCache<PrefillProgramKey, P>,
     decode: &mut PreparedProgramCache<DecodeProgramKey, D>,
@@ -137,7 +144,8 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
     match mode {
         ReclaimMode::Tails(_) | ReclaimMode::TailsAll => {
             let all = matches!(mode, ReclaimMode::TailsAll);
-            let step_room = |s: &S| !all && room(s);
+            let step_room = |s: &S| room(s, all);
+            let all_room = |s: &S| room(s, true);
             let any = wide.iter().any(|(k, v)| one_off(k.sub_rows) && wide_holds(v))
                 || prompt.iter().any(|(k, v)| one_off(k.sub_rows) && prompt_holds(v));
             let _ = wide.make_room_matching_if_idle(
@@ -156,20 +164,21 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 &step_room,
                 &mut release_prompt,
             )?;
-            if !all || !any || room(owner) {
-                return Ok(room(owner));
+            if !all || !any || room(owner, false) {
+                return Ok(room(owner, false));
             }
             let _ = decode.make_room_matching_if_idle(
                 flight,
                 &[],
                 |k, v| !hot(k) && decode_holds(v),
                 owner,
-                |_| false,
+                &all_room,
                 &mut release_decode,
             )?;
-            Ok(room(owner))
+            Ok(room(owner, false))
         }
         ReclaimMode::Optional => {
+            let step_room = |s: &S| room(s, false);
             let is_other_width = |rows: u32| {
                 if running.is_empty() {
                     Some(rows) != widest
@@ -182,7 +191,7 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 &[],
                 |k, v| is_other_width(k.sub_rows) && wide_holds(v),
                 owner,
-                &room,
+                &step_room,
                 &mut release_wide,
             )?;
             let _ = prompt.make_room_matching_if_idle(
@@ -190,14 +199,14 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 spare_prompt,
                 |k, v| is_other_width(k.sub_rows) && prompt_holds(v),
                 owner,
-                &room,
+                &step_room,
                 &mut release_prompt,
             )?;
-            Ok(room(owner))
+            Ok(room(owner, false))
         }
         ReclaimMode::Reading(_) | ReclaimMode::ReadingAll => {
             let all = matches!(mode, ReclaimMode::ReadingAll);
-            let step_room = |s: &S| !all && room(s);
+            let step_room = |s: &S| room(s, all);
             let _ = wide.make_room_matching_if_idle(
                 flight,
                 &[],
@@ -214,15 +223,16 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 &step_room,
                 &mut release_prompt,
             )?;
-            Ok(room(owner))
+            Ok(room(owner, false))
         }
         ReclaimMode::Cold => {
+            let all_room = |s: &S| room(s, true);
             let _ = wide.make_room_matching_if_idle(
                 flight,
                 &[],
                 |_, v| wide_holds(v),
                 owner,
-                |_| false,
+                &all_room,
                 &mut release_wide,
             )?;
             let _ = prompt.make_room_matching_if_idle(
@@ -230,7 +240,7 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 spare_prompt,
                 |_, v| prompt_holds(v),
                 owner,
-                |_| false,
+                &all_room,
                 &mut release_prompt,
             )?;
             let _ = decode.make_room_matching_if_idle(
@@ -238,14 +248,14 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 &[],
                 |k, v| !hot(k) && decode_holds(v),
                 owner,
-                |_| false,
+                &all_room,
                 &mut release_decode,
             )?;
-            Ok(room(owner))
+            Ok(room(owner, false))
         }
         ReclaimMode::Incremental(_) | ReclaimMode::Full => {
             let all = matches!(mode, ReclaimMode::Full);
-            let step_room = |s: &S| !all && room(s);
+            let step_room = |s: &S| room(s, all);
             let _ = wide.make_room_matching_if_idle(
                 flight,
                 &[],
@@ -286,9 +296,90 @@ pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
                 &step_room,
                 &mut release_decode,
             )?;
-            Ok(room(owner))
+            Ok(room(owner, false))
         }
     }
+}
+
+/// Reclaims idle, unpinned, unspared Compact-table holders across `wide`, `prompt`, `decode`,
+/// `mtp`, and (during `Incremental` and `Full`) `packed`, finishing every DAG of an
+/// already-selected victim bundle while halting **all** further victim selection across the
+/// current cache and every subsequent cache immediately upon the first release failure —
+/// including in `TailsAll`, `ReadingAll`, `Cold`, and `Full`.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::nemochonk) fn compact_tables_across_caches<S, W, P, D, M, K>(
+    mode: ReclaimMode,
+    before: (usize, usize),
+    flight: &SramFlightGuard,
+    owner: &mut S,
+    tables: impl Fn(&S) -> (usize, usize),
+    wide: &mut PreparedProgramCache<WideMoeCacheKey, W>,
+    prompt: &mut PreparedProgramCache<PrefillProgramKey, P>,
+    decode: &mut PreparedProgramCache<DecodeProgramKey, D>,
+    mtp: &mut PreparedProgramCache<MtpProgramKey, M>,
+    spare_prompt: &[PrefillProgramKey],
+    spare_mtp: &[MtpProgramKey],
+    wide_holds: impl Fn(&W) -> bool,
+    prompt_holds: impl Fn(&P) -> bool,
+    decode_holds: impl Fn(&D) -> bool,
+    mtp_holds: impl Fn(&M) -> bool,
+    mut release_wide: impl FnMut(&mut S, W) -> Result<(), Box<dyn std::error::Error>>,
+    mut release_prompt: impl FnMut(&mut S, P) -> Result<(), Box<dyn std::error::Error>>,
+    mut release_decode: impl FnMut(&mut S, D) -> Result<(), Box<dyn std::error::Error>>,
+    mut release_mtp: impl FnMut(&mut S, M) -> Result<(), Box<dyn std::error::Error>>,
+    packed_holds: impl Fn(&K) -> bool,
+    reclaim_packed: impl FnOnce(
+        &SramFlightGuard,
+        &dyn Fn(&K) -> bool,
+        &mut S,
+        &dyn Fn(&S) -> bool,
+        &mut dyn FnMut(&mut S, K),
+    ) -> Result<bool, String>,
+    mut release_packed: impl FnMut(&mut S, K) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<bool, String> {
+    let gone = Released::default();
+    let progressed = |s: &S| {
+        let now = tables(s);
+        now.0 > before.0 || now.1 > before.1
+    };
+    let room = |s: &S, want_all: bool| gone.failed() || (!want_all && progressed(s));
+    let mut ok = gone.behind(idle_compact_tables(
+        mode,
+        flight,
+        owner,
+        &room,
+        wide,
+        prompt,
+        decode,
+        mtp,
+        spare_prompt,
+        spare_mtp,
+        wide_holds,
+        prompt_holds,
+        decode_holds,
+        mtp_holds,
+        |s, old| gone.note(release_wide(s, old)),
+        |s, old| gone.note(release_prompt(s, old)),
+        |s, old| gone.note(release_decode(s, old)),
+        |s, old| gone.note(release_mtp(s, old)),
+    ))?;
+    if (!ok || matches!(mode, ReclaimMode::Full))
+        && matches!(mode, ReclaimMode::Incremental(_) | ReclaimMode::Full)
+    {
+        let all = matches!(mode, ReclaimMode::Full);
+        let packed_gone = Released::default();
+        let packed_room = |s: &S| packed_gone.failed() || (!all && progressed(s));
+        let mut on_packed = |s: &mut S, old: K| packed_gone.note(release_packed(s, old));
+        let packed_ok = packed_gone.behind(reclaim_packed(
+            flight,
+            &packed_holds,
+            owner,
+            &packed_room,
+            &mut on_packed,
+        ))?;
+        ok = ok || packed_ok;
+    }
+    Ok(ok)
 }
 
 #[cfg(test)]

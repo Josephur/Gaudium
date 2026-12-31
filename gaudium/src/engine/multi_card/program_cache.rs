@@ -182,6 +182,17 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
         self.entries.is_empty()
     }
 
+    /// Removes and returns `key` if resident and currently unpinned (`!self.is_pinned(key)`),
+    /// preserving `order.len() == entries.len()` without incrementing `evictions` (used to roll
+    /// back an incomplete optional secondary-width prewarm batch).
+    pub fn remove_if_unpinned(&mut self, key: &K) -> Option<V> {
+        if self.is_pinned(key) || !self.entries.contains_key(key) {
+            return None;
+        }
+        self.order.retain(|(k, _)| k != key);
+        self.entries.remove(key)
+    }
+
     /// Evicts the least-recently-used entry via `release_one`, returning `true` if one was evicted.
     pub fn evict_lru(&mut self, release_one: impl FnMut(V)) -> bool {
         self.evict_lru_sparing(&[], release_one)

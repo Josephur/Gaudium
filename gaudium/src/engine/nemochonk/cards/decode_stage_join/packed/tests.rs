@@ -1684,7 +1684,7 @@ fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::p
     //    and binds all real pinned `.o` objects. Below that, a synthetic `top_k = 16` planner
     //    fixture (`n_slots * 16 = 258 * 16 = 4,128 > 4,096`, `vp.n_chunks() == 2`) verifies
     //    `StageDecodeUnit::WideMoe` selection inside `PACKED_MAX_ROWS = 16` together with
-    //    expected `nc_route_gaudi2.o` (`top_k == 10`) launch-bind rejection.
+    //    expected `nc_route_gaudi2.o` (`top_k in 1..=12`) launch-bind rejection.
     let nano = nano_spec_for_tests();
     let nano_budgets = vec![CardBudget::from_dram_bytes(
         PciAddr::parse("01:00.0").unwrap(),
@@ -1881,8 +1881,8 @@ fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::p
                 assert_eq!(sched.has_v2_compact(), want_compact);
                 if want_compact && !checked_first_n_wide {
                     checked_first_n_wide = true;
-                    // `nc_route_gaudi2.o`'s launch contract restricts `top_k == 10`, so emitting
-                    // synthetic `top_k = 16` router launches must fail closed at bind time.
+                    // `nc_route_gaudi2.o`'s launch contract restricts `top_k` to `1..=12`, so
+                    // emitting synthetic `top_k = 16` router launches must fail closed at bind time.
                     let m_cfg = &moe_cfgs_k16[&block_idx];
                     let err = sched
                         .emit_program(0, &n_launcher.n2, m_cfg, &mw, r_block_in, r_post_mixer, r_out)

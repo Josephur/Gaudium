@@ -3,12 +3,84 @@
 use super::*;
 use super::prefill_room::{prepared_lengths, Keep};
 use super::super::lossless::programs::compile_cached_prefill_program;
+use crate::engine::multi_card::program_cache::ensure_idle_for_eviction;
 
 /// Extra command pages generally kept beyond the compile watermark after the prompt programs of a lane
 /// behind the first are built at load: what the automatic tile width leaves for all other programs.
 /// The decode, draft and packed programs of the first requests come later and must not displace
 /// the experts.
 const OTHER_LANE_RESERVE_PAGES: usize = AUTO_CACHE_RESERVE_PAGES as usize;
+
+/// Contiguous Compact MME run-table headroom (`512` runs = one maximum-sized `COMPACT_MAX_RUNS`
+/// table) preserved both before and after every optional secondary-width `wide_moe` prewarm entry
+/// so on-demand compilation still finds at least one full contiguous table slot.
+const SECONDARY_PREWARM_COMPACT_RESERVE_RUNS: usize =
+    g2cf_proto::mme_indirect::COMPACT_MAX_RUNS as usize;
+
+// TODO(proof #1217): non-Compact sessions (`total_runs == 0`) impose no Compact table reserve;
+// Compact sessions require at least `COMPACT_MAX_RUNS` contiguous runs.
+fn secondary_prewarm_compact_reserve_ok(total_runs: usize, largest_contiguous_runs: usize) -> bool {
+    total_runs == 0 || largest_contiguous_runs >= SECONDARY_PREWARM_COMPACT_RESERVE_RUNS
+}
+
+/// Admits an optional secondary-width `wide_moe` bundle only when the `512`-run contiguous
+/// Compact-table reserve holds both **before** and **after** `prepare`, immediately releasing the
+/// newly prepared bundle via `release_built` when post-admission contiguous headroom drops below
+/// [`SECONDARY_PREWARM_COMPACT_RESERVE_RUNS`].
+// TODO(proof #1217): when `optional_secondary` holds and `Ok` is returned, post-admission
+// `largest_contiguous_runs >= COMPACT_MAX_RUNS` (or `total_runs == 0`); otherwise any built bundle
+// is released once via `release_built` and any release error is preserved in `undone(...)`.
+fn admit_secondary_wide_moe_with_reserve<S, P>(
+    optional_secondary: bool,
+    session: &mut S,
+    tables: impl Fn(&S) -> (usize, usize),
+    prepare: impl FnOnce(&mut S) -> Result<P, String>,
+    release_built: impl FnOnce(&mut S, P) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<P, String> {
+    if optional_secondary {
+        let (total, largest) = tables(session);
+        if !secondary_prewarm_compact_reserve_ok(total, largest) {
+            return Err(
+                "low contiguous Compact MME table runs before secondary wide_moe prewarm".into(),
+            );
+        }
+    }
+    let built = prepare(session)?;
+    if optional_secondary {
+        let (total, largest) = tables(session);
+        if !secondary_prewarm_compact_reserve_ok(total, largest) {
+            return Err(undone(
+                "secondary wide_moe prewarm would drop contiguous Compact MME table reserve below 512 runs"
+                    .into(),
+                release_built(session, built),
+            ));
+        }
+    }
+    Ok(built)
+}
+
+/// Rolls back newly inserted `wide_moe_cache` entries of an incomplete optional secondary prewarm
+/// width, leaving primary-width and pinned entries untouched and propagating any release error via
+/// [`Released::behind`].
+fn rollback_optional_wide_moe_width<S, V>(
+    wide: &mut PreparedProgramCache<WideMoeCacheKey, V>,
+    inserted_keys: &[WideMoeCacheKey],
+    flight: &SramFlightGuard,
+    session: &mut S,
+    mut release_one: impl FnMut(&mut S, V) -> Result<(), Box<dyn std::error::Error>>,
+) -> Result<(), String> {
+    if inserted_keys.is_empty() {
+        return Ok(());
+    }
+    ensure_idle_for_eviction(flight)?;
+    let gone = Released::default();
+    for key in inserted_keys.iter().rev() {
+        if let Some(old) = wide.remove_if_unpinned(key) {
+            gone.note(release_one(session, old));
+        }
+    }
+    gone.behind(Ok(()))
+}
 
 // TODO(proof #1217): leave the compile watermark and the decode reserve
 // untouched. Additional lanes also need space for packed and per-lane programs.
@@ -411,7 +483,13 @@ impl DirectStageBackend {
 
                 // Warm lane- & ctx_bucket-independent `wide_moe_cache` ONCE for `sub_rows` (serves
                 // every bucket 2K..1M and every lane without duplicating command pages!).
+                // Optional secondary widths (`sub_rows < max_wide_sub_rows()`) enforce post-admission
+                // contiguous Compact-table headroom (`>= 512` runs) and roll back the incomplete
+                // optional width if any block drops below the reserve or runs out of budget.
                 if !wide_specs.is_empty() {
+                    let optional_secondary = sub_rows < self.max_wide_sub_rows();
+                    let mut newly_warmed: Vec<(WideMoeCacheKey, Option<V2MoeProgramKind>)> =
+                        Vec::with_capacity(wide_specs.len());
                     let mut ok_all = true;
                     for wm in wide_specs {
                         let blk = &self.arena.blocks[wm.stage_block_idx];
@@ -421,26 +499,59 @@ impl DirectStageBackend {
                         };
                         let mp_clone = mp.clone();
                         let fsl_copy = *fsl;
-                        if let Err(e) = self
-                            .prewarm_wide_moe_entry(
-                                wm.block_idx,
-                                &mp_clone,
-                                fsl_copy,
-                                sub_rows,
-                                ExpertClass::Reading,
-                                wm.r_block_in,
-                                wm.r_post_mixer,
-                                wm.r_out,
-                                wm.work_base,
-                            )
-                        {
-                            // (optional, but nothing goes on behind a program that could not be released)
-                            if left_something(&e) {
-                                return Err(e);
+                        match self.prewarm_wide_moe_entry_with_reserve(
+                            wm.block_idx,
+                            &mp_clone,
+                            fsl_copy,
+                            sub_rows,
+                            ExpertClass::Reading,
+                            wm.r_block_in,
+                            wm.r_post_mixer,
+                            wm.r_out,
+                            wm.work_base,
+                            optional_secondary,
+                        ) {
+                            Ok(Some(entry)) => newly_warmed.push(entry),
+                            Ok(None) => {}
+                            Err(e) => {
+                                // (optional, but nothing goes on behind a program that could not be released)
+                                if left_something(&e) {
+                                    return Err(e);
+                                }
+                                if optional_secondary && !newly_warmed.is_empty() {
+                                    let keys: Vec<_> =
+                                        newly_warmed.iter().map(|&(k, _)| k).collect();
+                                    let mut guard = self
+                                        .shared
+                                        .lock()
+                                        .map_err(|_| "SharedCardSession poisoned")?;
+                                    let live = guard.as_mut().ok_or_else(|| {
+                                        "DirectStageBackend already closed".to_string()
+                                    })?;
+                                    rollback_optional_wide_moe_width(
+                                        &mut self.wide_moe_cache,
+                                        &keys,
+                                        &live.sram_guard,
+                                        &mut live.session,
+                                        |s, old| release(s, old),
+                                    )?;
+                                    self.wide_moe_v2_kinds
+                                        .retain(|k, _| self.wide_moe_cache.contains(k));
+                                }
+                                ok_all = false;
+                                budget_stopped = true;
+                                break;
                             }
-                            ok_all = false;
-                            budget_stopped = true;
-                            break;
+                        }
+                    }
+                    if ok_all && optional_secondary {
+                        for (k, kind) in newly_warmed {
+                            if let Some(kind) = kind {
+                                self.wide_moe_v2_kinds.insert(k, kind);
+                                self.v2_moe_selection
+                                    .of_mut(ExpertClass::Reading)
+                                    .note_compiled(kind, 1);
+                            }
                         }
                     }
                     wide_moe_warmed = ok_all;
@@ -638,7 +749,7 @@ impl DirectStageBackend {
         Ok(compiled_count)
     }
 
-    /// Compiles one `wide_moe_cache` entry at load time without executing it.
+    /// Compiles one `wide_moe_cache` entry without executing it.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn prewarm_wide_moe_entry(
         &mut self,
@@ -652,11 +763,45 @@ impl DirectStageBackend {
         r_out: Span,
         work_base: Span,
     ) -> Result<(), String> {
+        self.prewarm_wide_moe_entry_with_reserve(
+            block_idx,
+            mp,
+            ffn_slice,
+            sub_rows,
+            expert_class,
+            r_block_in,
+            r_post_mixer,
+            r_out,
+            work_base,
+            false,
+        )
+        .map(drop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prewarm_wide_moe_entry_with_reserve(
+        &mut self,
+        block_idx: usize,
+        mp: &MoeWeightsPlan,
+        ffn_slice: SpanSlice,
+        sub_rows: u32,
+        expert_class: ExpertClass,
+        r_block_in: Span,
+        r_post_mixer: Span,
+        r_out: Span,
+        work_base: Span,
+        optional_secondary: bool,
+    ) -> Result<Option<(WideMoeCacheKey, Option<V2MoeProgramKind>)>, String> {
         let key = wide_moe_key(
             block_idx, sub_rows, expert_class, [r_block_in, r_post_mixer, r_out, work_base],
         );
         if self.wide_moe_cache.contains(&key) {
-            return Ok(());
+            return Ok(None);
+        }
+        if optional_secondary
+            && self.wide_moe_cache.stats().entries >= self.wide_moe_cache.capacity()
+        {
+            return Err("wide_moe_cache at capacity before secondary wide_moe prewarm".into());
         }
         let base = self.arena_base()?;
         let m_cfg = self.moe_cfgs[&block_idx].clone();
@@ -677,7 +822,6 @@ impl DirectStageBackend {
         } else {
             MIN_FREE_CMD_PAGES_FOR_COMPILE + 2048
         };
-        let is_secondary_width = sub_rows < self.max_wide_sub_rows();
         let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         let live = guard
             .as_mut()
@@ -685,58 +829,82 @@ impl DirectStageBackend {
         if live.session.free_command_pages() < floor {
             return Err("low command pages during wide_moe prewarm".into());
         }
-        if is_secondary_width
-            && live.session.total_compact_table_runs() > 0
-            && live.session.free_compact_table_runs()
-                < g2cf_proto::mme_indirect::COMPACT_MAX_RUNS as usize
-        {
-            return Err("low Compact MME table runs during secondary wide_moe prewarm".into());
-        }
         let bank_ref = &self.bank;
         let slot_h = match expert_class {
             ExpertClass::Reading => self.prefill_options.tiles.slot_rows(sub_rows),
             ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
         };
-        let sched = open_wide_moe_schedule_with_caps(
-            expert_class,
-            &m_cfg,
-            work_base,
-            self.routes.as_mut(),
-            self.mme_pair_caps,
-            slot_h,
-            sub_rows,
-            Some(live.sram_base),
-            scales_normal,
-            v2_spans,
-            self.arena.moe_sram,
-        )?;
-        let v2_kind = v2_spans.map(|_| V2MoeProgramKind::of(sub_rows, sched.has_v2_compact()));
-        let mut dags = Vec::with_capacity(sched.program_count());
-        if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
-            dags = p.prepare_wide(&mut live.session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order)?;
-        } else {
-            let built = sched.prefill_groups(self.prefill_chain).try_for_each(|group| {
-                let pi = group.start;
-                let dag = prefill_chain::prepare(
-                    self.prefill_options.dag_order,
-                    &mut live.session,
-                    bank_ref,
-                    &sched,
-                    group,
-                    self.stage_order,
+        let sram_base = live.sram_base;
+        let pair_caps = self.mme_pair_caps;
+        let moe_sram = self.arena.moe_sram;
+        let packed = self
+            .arena
+            .packed
+            .as_ref()
+            .filter(|_| self.arena.formats.lbf16_trunk);
+        let prefill_chain = self.prefill_chain;
+        let dag_order = self.prefill_options.dag_order;
+        let stage_order = self.stage_order;
+        let mut routes = self.routes.as_mut();
+        let mut v2_kind = None;
+        let dags = admit_secondary_wide_moe_with_reserve(
+            optional_secondary,
+            &mut live.session,
+            |s| (s.total_compact_table_runs(), s.largest_compact_table_runs()),
+            |session| {
+                let sched = open_wide_moe_schedule_with_caps(
+                    expert_class,
                     &m_cfg,
-                    &mw,
-                    [r_block_in, r_post_mixer, r_out],
-                )
-                .map_err(|e| format!("prewarm WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))?;
-                dags.push(dag);
-                live.session.verify_program(&dags[dags.len() - 1])
-                    .map_err(|e| format!("prewarm verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
-            });
-            if let Err(e) = built {
-                return Err(undone(e, release(&mut live.session, dags)));
-            }
-        }
+                    work_base,
+                    routes.take(),
+                    pair_caps,
+                    slot_h,
+                    sub_rows,
+                    Some(sram_base),
+                    scales_normal,
+                    v2_spans,
+                    moe_sram,
+                )?;
+                v2_kind = v2_spans.map(|_| V2MoeProgramKind::of(sub_rows, sched.has_v2_compact()));
+                if let Some(p) = packed {
+                    return p.prepare_wide(
+                        session,
+                        bank_ref,
+                        base,
+                        &sched,
+                        &m_cfg,
+                        &mw,
+                        [r_block_in, r_post_mixer, r_out],
+                        stage_order,
+                    );
+                }
+                let mut dags = Vec::with_capacity(sched.program_count());
+                let built = sched.prefill_groups(prefill_chain).try_for_each(|group| {
+                    let pi = group.start;
+                    let dag = prefill_chain::prepare(
+                        dag_order,
+                        session,
+                        bank_ref,
+                        &sched,
+                        group,
+                        stage_order,
+                        &m_cfg,
+                        &mw,
+                        [r_block_in, r_post_mixer, r_out],
+                    )
+                    .map_err(|e| format!("prewarm WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))?;
+                    dags.push(dag);
+                    session
+                        .verify_program(&dags[dags.len() - 1])
+                        .map_err(|e| format!("prewarm verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
+                });
+                if let Err(e) = built {
+                    return Err(undone(e, release(session, dags)));
+                }
+                Ok(dags)
+            },
+            |session, dags| release(session, dags),
+        )?;
         let gone = Released::default();
         let kept = cache_wide_moe(
             &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
@@ -745,11 +913,13 @@ impl DirectStageBackend {
         self.wide_moe_v2_kinds
             .retain(|k, _| self.wide_moe_cache.contains(k));
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
-        if let Some(kind) = v2_kind {
-            self.wide_moe_v2_kinds.insert(key, kind);
-            self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
+        if !optional_secondary {
+            if let Some(kind) = v2_kind {
+                self.wide_moe_v2_kinds.insert(key, kind);
+                self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
+            }
         }
-        Ok(())
+        Ok(Some((key, v2_kind)))
     }
 
     /// Executes one wide (`T = 1..=1,024`) routed MoE sublayer through N2's `WideMoeSchedule`
@@ -1492,4 +1662,219 @@ pub(in crate::engine::nemochonk::cards) fn masked_width(rows: u32, capacity: u32
         .copied()
         .find(|&w| rows > 16 && rows <= w && w <= capacity.min(PREFILL_MIXER_CHUNK_ROWS))
         .unwrap_or(rows)
+}
+
+#[test]
+fn secondary_wide_moe_prewarm_enforces_post_admission_contiguous_reserve_and_rolls_back() {
+    #[derive(Clone, Debug)]
+    struct ContiguousPool {
+        total_runs: usize,
+        holes: Vec<usize>,
+        next_id: u64,
+        allocs: BTreeMap<u64, usize>,
+        fail_release_id: Option<u64>,
+    }
+
+    impl ContiguousPool {
+        fn new(total_runs: usize, holes: &[usize]) -> Self {
+            Self {
+                total_runs,
+                holes: holes.to_vec(),
+                next_id: 1,
+                allocs: BTreeMap::new(),
+                fail_release_id: None,
+            }
+        }
+
+        fn free_runs(&self) -> usize {
+            self.holes.iter().sum()
+        }
+
+        fn largest_contiguous_runs(&self) -> usize {
+            self.holes.iter().copied().max().unwrap_or(0)
+        }
+
+        fn alloc(&mut self, runs: usize) -> Result<u64, String> {
+            let idx = self
+                .holes
+                .iter()
+                .enumerate()
+                .filter(|(_, &h)| h >= runs)
+                .min_by_key(|(_, &h)| h)
+                .map(|(i, _)| i)
+                .ok_or_else(|| "CompactTableSpace".to_string())?;
+            self.holes[idx] -= runs;
+            let id = self.next_id;
+            self.next_id += 1;
+            self.allocs.insert(id, runs);
+            Ok(id)
+        }
+
+        fn release(&mut self, id: u64) -> Result<(), Box<dyn std::error::Error>> {
+            let runs = self.allocs.remove(&id).ok_or("double or unknown release")?;
+            if self.fail_release_id == Some(id) {
+                return Err("table slot still busy".into());
+            }
+            if let Some(last) = self.holes.last_mut() {
+                *last += runs;
+            } else {
+                self.holes.push(runs);
+            }
+            Ok(())
+        }
+    }
+
+    // 0. Exact boundary predicate: non-Compact sessions (0 total runs) pass; Compact sessions
+    //    require `largest_contiguous_runs >= 512` (512 passes, 511 fails).
+    assert!(secondary_prewarm_compact_reserve_ok(0, 0));
+    assert!(secondary_prewarm_compact_reserve_ok(8_192, 512));
+    assert!(!secondary_prewarm_compact_reserve_ok(8_192, 511));
+
+    // 1. Fragmented free runs >= 512 (300 + 300 = 600) with largest contiguous 300 < 512:
+    //    refused BEFORE `prepare` runs.
+    let mut frag = ContiguousPool::new(8_192, &[300, 300]);
+    assert_eq!(frag.free_runs(), 600);
+    assert_eq!(frag.largest_contiguous_runs(), 300);
+    let mut called = false;
+    let err = admit_secondary_wide_moe_with_reserve(
+        true,
+        &mut frag,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |_| {
+            called = true;
+            Ok(1u64)
+        },
+        |p, id| p.release(id),
+    )
+    .unwrap_err();
+    assert!(!called, "fragmented <512 contiguous pool must stop before compile");
+    assert!(!left_something(&err));
+    assert_eq!(frag.free_runs(), 600);
+
+    // 2. S1 exact case: 600 contiguous runs free before compile, secondary width allocates 432
+    //    runs leaving 168 < 512 -> rejected post-admission AND immediately rolled back to 600.
+    let mut s1_pool = ContiguousPool::new(8_192, &[600]);
+    let err = admit_secondary_wide_moe_with_reserve(
+        true,
+        &mut s1_pool,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |p| p.alloc(432),
+        |p, id| p.release(id),
+    )
+    .unwrap_err();
+    assert!(!left_something(&err), "clean rollback must not set left_something: {err}");
+    assert_eq!(s1_pool.largest_contiguous_runs(), 600);
+    assert!(s1_pool.allocs.is_empty());
+
+    // 3. Exact post-admission threshold:
+    //    - 944 - 432 = 512 contiguous runs remaining -> ADMITTED (`Ok`).
+    //    - 943 - 432 = 511 contiguous runs remaining -> REJECTED & ROLLED BACK to 943.
+    //    - Primary width (`optional_secondary = false`) on 600 - 432 = 168 -> ADMITTED (`Ok`).
+    let mut exact_ok = ContiguousPool::new(8_192, &[944]);
+    let kept_id = admit_secondary_wide_moe_with_reserve(
+        true,
+        &mut exact_ok,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |p| p.alloc(432),
+        |p, id| p.release(id),
+    )
+    .expect("post-admission 512 contiguous runs must be admitted");
+    assert_eq!(exact_ok.largest_contiguous_runs(), 512);
+    exact_ok.release(kept_id).unwrap();
+
+    let mut exact_short = ContiguousPool::new(8_192, &[943]);
+    let err = admit_secondary_wide_moe_with_reserve(
+        true,
+        &mut exact_short,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |p| p.alloc(432),
+        |p, id| p.release(id),
+    )
+    .expect_err("post-admission 511 contiguous runs must be rejected");
+    assert!(!left_something(&err));
+    assert_eq!(exact_short.largest_contiguous_runs(), 943);
+    assert!(exact_short.allocs.is_empty());
+
+    let mut primary_ok = ContiguousPool::new(8_192, &[600]);
+    let primary_id = admit_secondary_wide_moe_with_reserve(
+        false,
+        &mut primary_ok,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |p| p.alloc(432),
+        |p, id| p.release(id),
+    )
+    .expect("primary width must not apply optional secondary reserve");
+    assert_eq!(primary_ok.largest_contiguous_runs(), 168);
+    primary_ok.release(primary_id).unwrap();
+
+    // 4. Multi-block optional secondary width rollback: primary width T=1024 stays resident in
+    //    `wide_moe_cache`, while blocks 0 and 1 of secondary width T=512 both succeed (leaving
+    //    1,375 and 943 contiguous runs) and are BOTH rolled back completely when block 2 would
+    //    drop post-admission contiguous headroom to 511 < 512.
+    let guard = SramFlightGuard::new();
+    let mut multi_pool = ContiguousPool::new(8_192, &[2_239]);
+    let mut wide_cache: PreparedProgramCache<WideMoeCacheKey, u64> = PreparedProgramCache::new(16);
+    let make_key = |block_idx: usize, sub_rows: u32| WideMoeCacheKey {
+        block_idx,
+        sub_rows,
+        expert_class: ExpertClass::Reading,
+        r_block_in_addr: 0x100,
+        r_post_mixer_addr: 0x200,
+        r_out_addr: 0x300,
+        scratch_addr: 0x400,
+    };
+    let primary_k0 = make_key(0, 1024);
+    let primary_id0 = multi_pool.alloc(432).unwrap(); // 2,239 -> 1,807 contiguous runs
+    wide_cache.insert_miss(primary_k0, primary_id0, |_| unreachable!());
+
+    let mut newly_warmed = Vec::new();
+    let mut stopped_at = None;
+    for blk in 0..3 {
+        let k = make_key(blk, 512);
+        match admit_secondary_wide_moe_with_reserve(
+            true,
+            &mut multi_pool,
+            |p| (p.total_runs, p.largest_contiguous_runs()),
+            |p| p.alloc(432),
+            |p, id| p.release(id),
+        ) {
+            Ok(id) => {
+                wide_cache.insert_miss(k, id, |_| unreachable!());
+                newly_warmed.push(k);
+            }
+            Err(e) => {
+                assert!(!left_something(&e));
+                stopped_at = Some(blk);
+                rollback_optional_wide_moe_width(
+                    &mut wide_cache,
+                    &newly_warmed,
+                    &guard,
+                    &mut multi_pool,
+                    |p, id| p.release(id),
+                )
+                .unwrap();
+                break;
+            }
+        }
+    }
+    assert_eq!(stopped_at, Some(2), "blocks 0 and 1 fit (>=512), block 2 fails at 511");
+    assert_eq!(newly_warmed.len(), 2);
+    assert!(wide_cache.contains(&primary_k0), "primary width must remain resident");
+    assert!(!wide_cache.contains(&make_key(0, 512)), "secondary block 0 must be rolled back");
+    assert!(!wide_cache.contains(&make_key(1, 512)), "secondary block 1 must be rolled back");
+    assert!(!wide_cache.contains(&make_key(2, 512)), "secondary block 2 must not be resident");
+    assert_eq!(multi_pool.largest_contiguous_runs(), 1_807);
+
+    // 5. Failed release during post-admission rollback marks `left_something` so caller aborts.
+    let mut dirty_pool = ContiguousPool::new(8_192, &[600]);
+    dirty_pool.fail_release_id = Some(1);
+    let dirty_err = admit_secondary_wide_moe_with_reserve(
+        true,
+        &mut dirty_pool,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |p| p.alloc(432),
+        |p, id| p.release(id),
+    )
+    .expect_err("post-admission reserve failure with failed release must error");
+    assert!(left_something(&dirty_err), "failed rollback must mark left_something: {dirty_err}");
 }

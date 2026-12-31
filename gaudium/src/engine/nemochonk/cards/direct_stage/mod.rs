@@ -1039,18 +1039,12 @@ fn reclaim_step_compact_tables(
         + packed.stats().evictions;
     let flight = &live.sram_guard;
     let session = &mut live.session;
-    let gone = Released::default();
-    let progressed = |s: &DagSession| {
-        gone.failed()
-            || s.free_compact_table_runs() > before.0
-            || s.largest_compact_table_runs() > before.1
-    };
-    let release_wide = |s: &mut DagSession, old: Vec<PreparedDag>| gone.note(release(s, old));
-    let mut ok = gone.behind(reclaim::idle_compact_tables(
+    let ok = reclaim::compact_tables_across_caches(
         mode,
+        before,
         flight,
         session,
-        progressed,
+        |s| (s.free_compact_table_runs(), s.largest_compact_table_runs()),
         wide,
         prefill,
         decode,
@@ -1059,33 +1053,20 @@ fn reclaim_step_compact_tables(
         beside,
         |dags| dags.iter().any(|d| d.compact_records().is_some()),
         CachedPrefillProgram::holds_compact_tables,
-        |p| p.dags.iter().any(|d| d.compact_records().is_some()),
+        |p: &CachedUnifiedWritingProgram| {
+            p.dags.iter().any(|d| d.compact_records().is_some())
+        },
         |m| m.dags.iter().any(|d| d.compact_records().is_some()),
-        release_wide,
-        |s, old| gone.note(old.release(s)),
-        |s, old| release_wide(s, old.dags),
-        |s, old| release_wide(s, old.dags),
-    ))?;
-    if (!ok || matches!(mode, ReclaimMode::Full))
-        && matches!(mode, ReclaimMode::Incremental(_) | ReclaimMode::Full)
-    {
-        let all = matches!(mode, ReclaimMode::Full);
-        let packed_gone = Released::default();
-        let packed_room = |s: &DagSession| {
-            !all
-                && (packed_gone.failed()
-                    || s.free_compact_table_runs() > before.0
-                    || s.largest_compact_table_runs() > before.1)
-        };
-        let packed_ok = packed_gone.behind(packed.make_room_matching_if_idle(
-            flight,
-            |p| p.dags.iter().any(|d| d.compact_records().is_some()),
-            session,
-            packed_room,
-            |s, old| packed_gone.note(old.release(s)),
-        ))?;
-        ok = ok || packed_ok;
-    }
+        |s, old| release(s, old),
+        |s, old| old.release(s),
+        |s, old| release(s, old.dags),
+        |s, old| release(s, old.dags),
+        |p: &super::decode_stage_join::packed::CachedPackedWritingProgram| {
+            p.dags.iter().any(|d| d.compact_records().is_some())
+        },
+        |f, m, s, r, rel| packed.make_room_matching_if_idle(f, m, s, r, rel),
+        |s, old| old.release(s),
+    )?;
     let ev_after = wide.stats().evictions
         + prefill.stats().evictions
         + decode.stats().evictions
@@ -1239,5 +1220,5 @@ pub mod rapid;
 
 #[cfg(test)]
 pub(in crate::engine::nemochonk) mod reclaim_for_tests {
-    pub(in crate::engine::nemochonk) use super::reclaim::idle_compact_tables;
+    pub(in crate::engine::nemochonk) use super::reclaim::compact_tables_across_caches;
 }
