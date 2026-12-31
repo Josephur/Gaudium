@@ -28,7 +28,7 @@
    "differ": []
   },
   {
-   "what": "4096 tokens in 364 ms, again",
+   "what": "4096 tokens in 365 ms, again",
    "vectors": 1,
    "differ": []
   }
@@ -78,7 +78,7 @@
  "long": {
   "4096": {
    "vector": "65a4c38a6ca384111f838b2d896d79c23dcc97ffbc1d92c3cabd0f4d82dfb259",
-   "ms": 363.5
+   "ms": 364.5
   }
  },
  "rates": [],

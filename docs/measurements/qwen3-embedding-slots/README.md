@@ -51,8 +51,9 @@ Four more loads, 1 x 4,096 and 16 x 4,096 in both formats. Each one read a text 
 {"code": 400, "type": "exceed_context_size_error", "n_prompt_tokens": 4097, "n_ctx": 4096}
 ```
 
-and the message that belongs to it. 16 of 16 requests with the token id -1 were refused with HTTP 400 for that id. The loads
-with 65,536 tokens a slot read a text of that length and refused 65,537.
+and the message that belongs to it. In each load 16 of 16 requests with the token id -1 were refused
+with HTTP 400, `invalid_request_error` and the sentence that names this id. All four gave the bits of the
+1 x 65,536 load of their format for the 38 texts up to 300 tokens (last pooling) and for the text of 4,096.
 
 ## Memory
 
@@ -74,9 +75,9 @@ none in the engine logs.
 ## Repeat it
 
 [slots/](slots) and [slot-end/](slot-end) hold the records as they were written: what the server said it loaded, every
-check, the SHA-256 of every vector and all speeds. The records in `slots/` are from an earlier version of the checker, which
-counted any HTTP 400 as a refusal and kept no error. The error in `slot-end/` is complete. Its count of refused token ids goes
-by status and message, not by the error's type. For another server of this file and format:
+check, the SHA-256 of every vector and all speeds. The records in `slots/` are from an
+earlier version of the checker, which counted any HTTP 400 as a refusal and kept no error. For refusals only `slot-end/`,
+made with the final version, is evidence. For another server of this file and format:
 
 ```bash
 python3 tools/quality/check_embeddings.py --url $URL --slots 16 --precision bf16 --clients 16 \
