@@ -101,6 +101,14 @@ impl Key {
 pub(in crate::engine::qwen_image) struct Programs {
     pub(super) active: bool,
     pub(super) disabled: bool,
+    /// Runs of a program that was already prepared.
+    hits: usize,
+    /// A step after the first. It should find every program kept.
+    pub(super) later: bool,
+    /// Programs that a later step had to prepare.
+    late: usize,
+    /// Programs that could not be kept for lack of command pages.
+    unkept: usize,
     reserve: usize,
     entries: HashMap<Key, (PreparedDag, Option<Span>)>,
 }
@@ -115,9 +123,12 @@ impl Programs {
     fn summary(&self) -> String {
         let pages: usize = self.entries.values().map(|(p, _)| p.command_pages()).sum();
         format!(
-            "image replay programs={} command_pages={pages} capacity_fallback={}",
+            "image replay programs={} command_pages={pages} hits={} late={} unkept={} capacity_fallback={}",
             self.entries.len(),
-            self.disabled
+            self.hits,
+            self.late,
+            self.unkept,
+            self.disabled || self.unkept > 0
         )
     }
 
@@ -210,8 +221,10 @@ impl Device<'_> {
         };
         if let Some((program, out)) = key.as_ref().and_then(|k| self.programs.entries.get(k)) {
             direct_trace::run_drained(self.session, &[program]).map_err(err)?;
+            self.programs.hits += 1;
             return Ok(*out);
         }
+        self.programs.late += usize::from(key.is_some() && self.programs.later);
         let pages = Pages {
             free: if key.is_some() || !self.programs.entries.is_empty() {
                 Some(self.session.free_command_pages())
@@ -223,6 +236,7 @@ impl Device<'_> {
         let prepared = bind(self.session, &pages);
         if prepared.is_err() && pages.short() {
             self.programs.disabled = true;
+            self.programs.unkept += usize::from(key.is_some());
             self.release_programs()?;
             self.check()?;
             // Return to the ordinary single-program binder. Its own checks
@@ -235,6 +249,7 @@ impl Device<'_> {
         let (program, out) = prepared?;
         // Programs at the tail of a large grid can still run one at a
         // time while the retained prefix continues to replay.
+        let replayable = key.is_some();
         if let Some(key) = key.filter(|_| {
             self.programs
                 .retain(pages.bound.get(), self.session.free_command_pages())
@@ -245,6 +260,7 @@ impl Device<'_> {
             self.programs.entries.insert(key, (program, out));
             run?;
         } else {
+            self.programs.unkept += usize::from(replayable);
             self.run(kind, program)?;
         }
         Ok(out)
@@ -257,8 +273,24 @@ fn leave_space_for_uncached_programs() {
     // tools/bench/image_replay_check.py reads this line.
     assert_eq!(
         p.summary(),
-        "image replay programs=0 command_pages=0 capacity_fallback=false"
+        "image replay programs=0 command_pages=0 hits=0 late=0 unkept=0 capacity_fallback=false"
     );
+    // One program that found no room is a fallback, although the others replay on.
+    let short = Programs {
+        hits: 7,
+        late: 2,
+        unkept: 1,
+        ..Programs::default()
+    };
+    assert_eq!(
+        short.summary(),
+        "image replay programs=0 command_pages=0 hits=7 late=2 unkept=1 capacity_fallback=true"
+    );
+    let ended = Programs {
+        disabled: true,
+        ..Programs::default()
+    };
+    assert!(ended.summary().ends_with("capacity_fallback=true"));
     assert!(p.retain(3, 15));
     assert!(p.retain(10, 10));
     assert!(!p.retain(1, 9));

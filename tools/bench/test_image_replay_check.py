@@ -4,9 +4,11 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 import image_replay_check as check
 
@@ -25,7 +27,7 @@ def digest(*key):
     return hashlib.sha256(repr(key).encode()).digest()
 def png(size, *key):
     w, h = map(int, size.split("x"))
-    raw = b"".join(b"\0" + (digest(*key, size) * (3 * w // 32 + 1))[:3 * w] for _ in range(h))
+    raw = b"".join(b"\0" + b"\xff\0\0" * w for _ in range(h)) if FAULT == "red" else b"".join(b"\0" + (digest(*key, size) * (3 * w // 32 + 1))[:3 * w] for _ in range(h))
     chunk = lambda k, v: struct.pack(">I", len(v)) + k + v + struct.pack(">I", zlib.crc32(k + v))
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
@@ -35,19 +37,25 @@ def live(phase):
         open(path + ".new", "w").write(json.dumps({"source": "engine", "pid": os.getpid(), "phase": phase}))
         os.replace(path + ".new", path)
         time.sleep(.25)
-def opened(lanes):
+def opened(lanes, precision):
+    if FAULT == "format": precision = "fp8"
     live("loading"); live("decode")
     say("[gaudium] HBM before the open: 95.25 GiB free for a 35.20 GiB plan (waited 0 ms)")
-    say(f"image flow lanes={lanes} matrix_attention={str(lanes == 1).lower()} replay={str(lanes == 1 and replay).lower()}")
-def programs(n):
-    say(f"image replay programs={n} command_pages={n * 9} capacity_fallback={str(FAULT == 'fallback' and n > 0).lower()}")
+    say(f"image flow precision={precision} native_fp8=false lanes={lanes} matrix_attention={str(lanes == 1).lower()} replay={str(lanes == 1 and replay).lower()}")
+def programs(n, steps):
+    if FAULT == "idle": n = 0
+    # Two more lookups per step than programs, so the first step has hits of its own.
+    hits = 0 if n == 0 or FAULT == "no-hits" else (n + 2) * steps - n
+    late = int(FAULT == "missed" and n > 0)
+    unkept = int(FAULT == "unkept" and n > 0)
+    say(f"image replay programs={n} command_pages={n * 9} hits={hits} late={late} unkept={unkept} capacity_fallback={str(FAULT in ('fallback', 'unkept') and n > 0).lower()}")
 if args[0] == "--generate-image":
     args = args[1:]
     size, precision = opts["--size"][0], opts["--precision"][0]
     if FAULT == "crash":
         sys.exit("no card")
-    opened(1)
-    programs(12 if replay and FAULT != "idle" else 0)
+    opened(1, precision)
+    programs(12 if replay else 0, 3)
     precision_loaded = "fp8" if FAULT == "format" else precision
     say(f"image timing precision={precision_loaded} native_fp8=false load_us=9 condition_us=2 step_us=[5, 3, 3] capture_us=1 vae_png_us=4 wall_us=20")
     w, h = map(int, size.split("x"))
@@ -62,7 +70,7 @@ if args[0] == "--generate-image":
 formats = dict(v.split("=") for v in opts["--precision"])
 count = int(opts["--parallel"][0].split("=")[1])
 lock, turn = threading.Lock(), threading.Lock()
-state = {"loaded": None, "slots": 0, "renders": 0, "group": []}
+state = {"loaded": None, "slots": 0, "renders": 0, "waiting": []}
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *_): pass
@@ -73,7 +81,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/slots":
             self.reply([{}] * state["slots"])
         elif self.path == "/v1/models":
-            self.reply({"data": [dict(id=k, precision=v, parallel=count, loaded=state["loaded"] == k) for k, v in formats.items()]})
+            self.reply({"data": [dict(id=k, precision=v, native_fp8=False, parallel=count, loaded=state["loaded"] == k) for k, v in formats.items()]})
         else:
             self.reply({"status": "ok"})
     def event(self, text):
@@ -100,48 +108,59 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if name != "image[]": q[name] = value[:-2].decode()
         else:
             q = json.loads(data)
-        # Requests that wait for the turn at the same time run as one group.
-        if count > 1:
-            with lock: state["group"].append(self)
-        turn.acquire()
-        mine = self in state["group"] or count == 1
-        if count > 1 and mine:
-            group = list(state["group"]); state["group"].clear()
-            self.server.members = threading.Barrier(len(group)) if len(group) > 1 else None
-            state["users"] = len(group)
-        if count > 1 and FAULT != "serial" and state["users"] > 1: turn.release()
+        # Requests that wait for the turn at the same time run as one group. The first of them takes it.
+        self.go, alone = threading.Event(), count == 1 or FAULT == "serial"
+        with lock:
+            drives = alone or not state["waiting"]
+            if not alone: state["waiting"].append(self)
+        if drives:
+            turn.acquire()
+            with lock:
+                members = [self] if alone else list(state["waiting"])
+                if not alone: state["waiting"].clear()
+            group = {"size": len(members), "left": len(members), "pictures": 0}
+            for m in members:
+                m.group = group; m.go.set()
+        self.go.wait()
         try:
             self.render(q)
         finally:
-            if count == 1 or FAULT == "serial" or state["users"] <= 1:
+            with lock:
+                self.group["left"] -= 1
+                last = self.group["left"] == 0
+            if last:
+                if count > 1:
+                    lost = self.group["size"] - self.group["pictures"]
+                    say(f"image group requests={self.group['size']} pictures={self.group['pictures']} cancelled={0 if FAULT == 'group-error' else lost} failed={str(FAULT == 'group-error' and lost > 0).lower()}")
                 turn.release()
     def render(self, q):
         if FAULT == "quits" and state["renders"] == 2:
             os._exit(0)
         with lock:
             if state["loaded"] != q["model"]:
-                opened(count); state["loaded"] = q["model"]
+                opened(count, formats[q["model"]]); state["loaded"] = q["model"]
             state["slots"] += 1; state["renders"] += 1
         self.send_response(200); self.send_header("Transfer-Encoding", "chunked"); self.end_headers()
-        kept = 12 if count == 1 else 0
+        kept, steps = 12 if count == 1 else 0, 4 if FAULT == "short" else int(q["steps"])
         try:
-            for i in range(1, 9):
+            for i in range(1, steps + 1):
                 time.sleep(.05)
                 if self.gone():
                     raise BrokenPipeError
                 if not (FAULT == "lost-step" and i == 4):
-                    self.event(json.dumps({"type": "image.progress", "step": i, "steps": 8}))
+                    self.event(json.dumps({"type": "image.progress", "step": i, "steps": steps}))
         except OSError:
-            if kept: programs(kept)
+            if kept and FAULT != "silent-cancel": programs(kept, 3)
             with lock:
                 state["slots"] -= 1
-                if count == 1 and FAULT != "stays": state["loaded"] = None
+                if count == 1: state["loaded"] = None
             self.close_connection = True
             return
-        if count == 1: programs(kept if FAULT != "idle" else 0)
+        if count == 1: programs(kept, steps)
         stale = state["renders"] if FAULT == "stale" else 0
-        mixed = state["users"] if FAULT == "mixed" and count > 1 else 0
+        mixed = self.group["size"] if FAULT == "mixed" else 0
         picture = png(q["size"], formats[q["model"]], q["seed"], q["prompt"], q.get("edit"), stale, mixed)
+        with lock: self.group["pictures"] += 1
         self.event(json.dumps({"data": [{"b64_json": base64.b64encode(picture).decode()}]}))
         self.event("[DONE]"); self.wfile.write(b"0\r\n\r\n")
         with lock: state["slots"] -= 1
@@ -184,19 +203,29 @@ class ImageReplayCheck(unittest.TestCase):
     def test_pair_accepts_equal_arms_and_keeps_the_numbers(self):
         for order in ("off,on", "on,off"):
             code, r = self.pair("--steps", "3", "--order", order, "--after", "true")
-            self.assertEqual((code, r["ok"]), (0, True), r)
-            self.assertEqual(r["on"]["replay"], {"programs": 12, "command_pages": 108, "capacity_fallback": False})
-            self.assertEqual(r["off"]["replay"]["programs"], 0)
+            self.assertEqual((code, r["ok"], r["exact"]), (0, True, True), r)
+            self.assertEqual(r["on"]["replay"], {"programs": 12, "command_pages": 108, "hits": 30, "late": 0, "unkept": 0, "capacity_fallback": False})
+            self.assertFalse(any(r["off"]["replay"].values()))
             self.assertEqual(r["on"]["timing"]["step_us"], [5, 3, 3])
             self.assertEqual(r["on"]["plan_gib"], 35.2)
 
     def test_pair_catches_every_fault(self):
         for fault, why in {"latent": "final latents differ", "png": "PNGs differ", "nan": "NaN", "idle": "replay did not run",
-                           "fallback": "replay did not run", "format": "loaded as fp8", "crash": "render ended with exit 1"}.items():
+                           "no-hits": "replay did not run", "missed": "later steps prepared programs", "red": "one flat colour",
+                           "fallback": "ran out of command pages", "unkept": "ran out of command pages",
+                           "format": "loaded as fp8", "crash": "render ended with exit 1"}.items():
             with self.subTest(fault):
                 code, r = self.pair(fault=fault)
                 self.assertEqual((code, r["ok"]), (1, False))
                 self.assertIn(why, r["failure"])
+                # A path that does not qualify still says whether the pictures agreed.
+                self.assertEqual(r.get("exact", False), fault in ("idle", "no-hits", "missed", "fallback", "unkept", "format"))
+
+    def test_a_render_with_replay_off_may_not_replay(self):
+        clean = {"programs": 0, "command_pages": 0, "hits": 0, "late": 0, "unkept": 0, "capacity_fallback": False}
+        check.check_path(clean, False, 8)
+        for key in clean:
+            self.assertRaises(check.Failed, check.check_path, dict(clean, **{key: 1}), False, 8)
 
     def test_pair_options_that_must_hold(self):
         self.assertIn("asked for 40", self.pair("--steps", "40")[1]["failure"])
@@ -212,35 +241,63 @@ class ImageReplayCheck(unittest.TestCase):
     def test_serve_accepts_a_sound_engine(self):
         code, r = self.serve()
         self.assertEqual(code, 0, r)
-        self.assertEqual(len(r["pictures"]), 9)
+        self.assertEqual(len(r["pictures"]), 10)
         self.assertEqual([(x["exit"], x["ok"]) for x in r["shutdowns"]], [(0, True)])
         self.assertEqual(r["pictures"]["first-alias-again"]["opens"], 4)
         self.assertTrue(all(r["checks"].values()))
-        self.assertEqual((r["edits"], r["compared_with_command"]), (True, []))
+        self.assertEqual((r["edits"], r["compares"], r["compared_with_command"]), (True, "PNG", []))
         self.assertEqual(r["not_compared_with_command"], ["edit", "second", "square", "wide"])
+        self.assertEqual([f[0] for f in r["flow"]], ["bf16", "bf16", "fp8", "bf16"])
 
     def test_serve_catches_every_fault(self):
-        for fault, why in {"stale": "square-again: the same picture", "idle": "replay did not run",
-                           "fallback": "replay did not run", "lost-step": "progress arrived as"}.items():
+        for fault, why in {"stale": "square-again: the same picture", "idle": "replay did not run", "missed": "later steps prepared programs",
+                           "unkept": "ran out of command pages", "lost-step": "progress arrived as", "red": "one flat colour",
+                           "short": "progress counts 4 steps, asked for 8", "silent-cancel": "0 replay lines",
+                           "format": "every load has the format"}.items():
             with self.subTest(fault):
                 code, r = self.serve(fault=fault)
                 self.assertEqual(code, 1)
                 self.assertIn(why, r["failure"])
 
-    def test_serve_compares_with_the_command(self):
-        code, r = self.serve("--expect", "square=ROOT/input.png")
-        self.assertEqual(code, 1)
-        self.assertIn("replay-off command", r["failure"])
+    def saved_pair(self, **change):
+        """A passed pair run of the first serve request, optionally with another request or result."""
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (folder / "off").mkdir()
+        png = check.red_square()
+        (folder / "off/image.png").write_bytes(png)
+        r = {"mode": "pair", "ok": True, "off": {"png_sha256": check.sha(png)},
+             "request": dict(check.request_key("m", "bf16", "32x32", 42, check.APPLE, []), steps=8)}
+        r["request"].update({k: v for k, v in change.items() if k in r["request"]})
+        r.update({k: v for k, v in change.items() if k in r})
+        (folder / "results.json").write_text(json.dumps(r))
+        return folder
 
-    def test_lanes_accept_shared_groups_and_catch_mixed_ones(self):
+    def test_serve_compares_only_with_a_passed_pair_of_the_same_request(self):
+        code, r = self.serve("--expect", f"square={self.saved_pair()}")
+        self.assertEqual((code, r["compared_with_command"]), (1, ["square"]))
+        self.assertIn("square: the picture of the replay-off command", r["failure"])
+        for change, why in (({"precision": "fp8"}, "different precision"), ({"size": "32x48"}, "different size"), ({"seed": 1}, "different seed"),
+                            ({"steps": 40}, "different steps"), ({"images": ["x"]}, "different images"), ({"model": "/x"}, "different model"),
+                            ({"ok": False}, "no passed pair run"), ({"off": {"png_sha256": "0"}}, "another PNG")):
+            with self.subTest(why):
+                code, r = self.serve("--expect", f"square={self.saved_pair(**change)}")
+                self.assertEqual(code, 1)
+                self.assertIn(why, r["failure"])
+
+    def test_lanes_accept_a_sound_engine(self):
         code, r = self.lanes()
         self.assertEqual(code, 0, r)
         self.assertEqual(r["opens_after_cancelled_group"], 1)
-        code, r = self.lanes(fault="mixed")
-        self.assertEqual(code, 1)
-        self.assertIn("the same picture as alone", r["failure"])
-        code, r = self.lanes(fault="serial")
-        self.assertIn("ran as one group", r["failure"])
+        self.assertEqual(r["groups"]["both lanes of a group were cancelled"], [[1, 1, 0], [2, 0, 2]])
+        self.assertEqual(r["groups"]["one of two lanes was cancelled"], [[1, 1, 0], [2, 1, 1]])
+
+    def test_lanes_catch_every_fault(self):
+        for fault, why in {"mixed": "the same picture as alone", "serial": "two requests alternate", "group-error": "one of two lanes was cancelled",
+                           "format": "has the format asked for", "short": "asked for 8"}.items():
+            with self.subTest(fault):
+                code, r = self.lanes(fault=fault)
+                self.assertEqual(code, 1)
+                self.assertIn(why, r["failure"])
 
     def test_the_built_in_edit_input_is_a_sound_picture(self):
         self.assertEqual(check.png_size(check.red_square()), (256, 256))
@@ -263,7 +320,7 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertIn("the card is not free", r["failure"])
 
     def test_a_failed_shutdown_does_not_hide_the_first_failure(self):
-        code, r = self.serve("--expect", "square=ROOT/input.png", fault="close")
+        code, r = self.serve("--expect", f"square={self.saved_pair()}", fault="close")
         self.assertEqual(code, 1)
         self.assertRegex(r["failure"], "(?s)replay-off command; then shutdown: engine exit 1")
 
@@ -280,9 +337,23 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertRaises(check.Failed, stop.check)
         self.assertRaises(check.Failed, stop.signal)
 
+    @staticmethod
+    def picture_of(raw):
+        """A 32x48 PNG of these rows, each with its filter byte."""
+        good = check.red_square()
+        part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        return good[:8] + part(b"IHDR", struct.pack(">IIBBBBB", 32, 48, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(raw)) + part(b"IEND", b"")
+
     def test_damaged_pictures_are_refused(self):
         self.assertEqual(self.pair()[0], 0)
         good = (self.root / "out/on/image.png").read_bytes()
+        flat = [b"\0" + bytes(colour) * 32 for colour in ((255, 0, 0), (7, 7, 7), (1, 2, 3))]
+        for row in flat:
+            with self.assertRaisesRegex(check.Failed, "one flat colour"):
+                check.png_size(self.picture_of(row * 48))
+        self.assertEqual(check.png_size(self.picture_of(flat[0] * 47 + flat[1])), (32, 48))
+        with self.assertRaisesRegex(check.Failed, "filtered rows"):
+            check.png_size(self.picture_of(b"\1" + flat[0][1:] + flat[0] * 47))
         self.assertEqual(check.png_size(good), (32, 48))
         for bad in (good[:-20], good[:60] + bytes([good[60] ^ 1]) + good[61:], b"x" + good):
             with self.assertRaises(check.Failed):

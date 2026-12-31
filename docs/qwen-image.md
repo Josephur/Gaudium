@@ -169,12 +169,20 @@ rows. Only this fixed conditioning sequence is reusable.
 
 ## Check program replay
 
-Every load with Direct flow logs `image flow lanes=N matrix_attention=B replay=B`.
-Every single-lane render, from the command or the server, then logs
-`image replay programs=N command_pages=N capacity_fallback=B` when it
-releases its programs. `programs=0` means that replay did not run.
-`capacity_fallback=true` means that the command pages ran out and the rest
-of the render used one-off preparation. The picture is the same either way.
+The engine logs which path ran:
+
+- Every load with Direct flow logs `image flow precision=P native_fp8=B
+  lanes=N matrix_attention=B replay=B`.
+- Every single-lane render, from the command or the server, logs `image
+  replay programs=N command_pages=N hits=N late=N unkept=N
+  capacity_fallback=B` when it releases its programs. `hits` counts runs of
+  a program that was already prepared, `late` programs that a step after the
+  first had to prepare, and `unkept` programs that found no room in the
+  command pages and ran once. With `unkept` above zero, or after a shortage
+  that ended replay, `capacity_fallback` is `true`. The picture is the same
+  either way.
+- Every group on several lanes logs `image group requests=N pictures=N
+  cancelled=N failed=B` when it ends.
 
 `tools/bench/image_replay_check.py` compares pictures and reads these lines.
 Run it under an exclusive card grant with a new output directory. It exits
@@ -183,13 +191,13 @@ that ends early, or whose last device close fails, also fails the run.
 
 ```sh
 python3 tools/bench/image_replay_check.py pair --engine gaudium \
-  --kernels "$GAUDIUM_KERNELS" --model "$PIPELINE" --precision fp8 \
-  --size 1024x1024 --out pair
+  --kernels "$GAUDIUM_KERNELS" --model "$PIPELINE" --precision bf16 \
+  --size 512x512 --out pair-bf16
 
 python3 tools/bench/image_replay_check.py serve --engine gaudium \
   --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 \
   --models compact="$PIPELINE":fp8 --image red-square \
-  --expect square=pair/off/image.png --out serve
+  --expect square=pair-bf16 --out serve
 
 python3 tools/bench/image_replay_check.py lanes --engine gaudium \
   --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 --lanes 2 --out lanes
@@ -198,11 +206,17 @@ python3 tools/bench/image_replay_check.py lanes --engine gaudium \
 `pair` renders once with `GAUDIUM_IMAGE_REPLAY=0` and once with `1` and
 requires equal final latents and PNGs. `serve` keeps one lane and covers
 streaming, several grids in one load, a cancellation followed by another
-grid, edits and a round trip between two aliases. `--expect` names the PNG
-that a replay-off command made of the same request. The result lists the
-requests without one. `red-square` is a built-in edit input. `lanes` compares
-pictures from a shared group with the same requests alone, then cancels one
-lane, cancels a whole group and reloads the worker.
+grid, edits and a round trip between two aliases. `--expect` names a passed
+`pair` run and is refused unless that run made the same request in the same
+format. The result lists the requests without one. `red-square` is a
+built-in edit input. `lanes` compares pictures from a shared group with the
+same requests alone, cancels one lane, cancels every request of a group and
+reloads the worker.
+
+A server returns pictures and no latents, so `serve` and `lanes` compare
+PNGs only. The check does not cover native FP8 checkpoints, for which no
+published file is known, nor the paired projections of the Rapid screen and
+of `GAUDIUM_IMAGE_PAIR_QKV` and `GAUDIUM_IMAGE_PAIR_MLP`.
 
 ## Rapid image screen
 

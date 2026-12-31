@@ -392,8 +392,8 @@ impl<'k> Flow<'k> {
             None
         };
         eprintln!(
-            "image flow lanes={} matrix_attention={} replay={}",
-            model.lanes, files.matrix, files.replay
+            "image flow precision={} native_fp8={} lanes={} matrix_attention={} replay={}",
+            model.precision(), model.native_fp8(), model.lanes, files.matrix, files.replay
         );
         Ok(Self {
             attention,
@@ -967,6 +967,7 @@ impl Device<'_> {
             && self.model.lanes == 1
             && self.mod_row.is_none()
             && p.kv.iter().all(|kv| kv.rows <= BANK);
+        self.programs.later = step > 0;
         for (i, kv) in p.kv.iter().enumerate() {
             self.layer(i, n, Some(kv), None)?;
             if let Some(bytes) = trace.as_mut() {
