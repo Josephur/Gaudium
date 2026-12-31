@@ -198,7 +198,7 @@ with 200, as #1412 first proposed, the engine would end the reply after 72 token
 own drafter. `run` sends one prompt to a loaded server, uncached and greedy, without drafts and with them. The
 server must say that it runs the planned load of the given build, and its log must show the same formats and the
 output matrix. `judge` reads the saved answers again. The two replies must be equal token for token, made by the
-planned decode method, with three codes from 2, 50 and 96 % of the prompt in their order on the first line. A load
+planned decode method, with three codes from 2, 50 and 96 % of the prompt in their order as the whole first line. A load
 passes only beside the same load with the other output layer.
 
 ```bash

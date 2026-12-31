@@ -32,7 +32,8 @@ from direct_prefill import KEYS, fixture
 from needle import DAY, digest, read_json
 
 RESERVE = 128  # gaudium/decisions/src/token_budget.rs, ctx_reserve
-MISSED = "the codes are not on the first line in their order"
+MISSED = "the first line is not the three codes in their order"
+CODES = r"\s*" + r"[\s,]+".join(KEYS.values()) + r"[\s,.]*"  # nothing but the codes and what separates them
 SUFFIX = ("\nEnd of log. In order, what are the unique six digit verification codes for the Falcon, Sunrise, and Fern "
           "teams? Write only the three codes, in this order and separated by commas, on the first line. "
           "Then tell a detailed story about a lighthouse keeper who finds an old map.")
@@ -121,7 +122,7 @@ def reply_faults(row, load, reply):
         f"a reply of {len(engine.get('tokens') or [])} tokens, not {reply}": len(engine.get("tokens") or []) == timing.get("predicted_n") == reply,
         "no drafts" if drafts else "drafts in the run without them": bool(timing.get("draft_n")) == drafts,
         f"the decode method {method!r}, {ran!r}": asked and ran.endswith(label),
-        MISSED: re.findall(r"\d+", first) == list(KEYS.values()),
+        MISSED: re.fullmatch(CODES, first) is not None,
     }
     return [name for name, ok in checks.items() if not ok]
 
@@ -214,8 +215,10 @@ def judge(rows, plan, build, models=None):
                 "the same reply" if at is None else f"the replies part at token {at}, as two output layers may")
         for other, l in wanted.items():
             if other > name and but(l, "draft_format") == but(load, "draft_format") and name in plain and other in plain:
-                at = apart(plain[name]["gaudium"]["tokens"], plain[other]["gaudium"]["tokens"])
-                say(f"{name} against {other}, both without drafts", [] if at is None else [f"the replies part at token {at}"], "the same reply")
+                a, b = plain[name], plain[other]
+                at = apart(a["gaudium"]["tokens"], b["gaudium"]["tokens"])
+                bad = ["the prompts differ"] if a["request"] != b["request"] else [] if at is None else [f"the replies part at token {at}"]
+                say(f"{name} against {other}, both without drafts", bad, "the same reply")
     return lines, good
 
 

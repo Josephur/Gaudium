@@ -134,10 +134,11 @@ class TestMaxContext(unittest.TestCase):
     def test_the_codes_stand_on_the_first_line_in_order(self):
         def passes(text):
             return self.verdict([row(r["load"], r["drafts"], text=text) for r in rows("q38")])[1]
-        for text in (CODES, "\n594238 731964 286157", "594238, 731964, 286157"):
+        for text in (CODES, "\n594238 731964 286157", "594238, 731964, 286157", "594238,731964,286157."):
             self.assertTrue(passes(text), text)
         for text in ("000000 000000 000000\nIn the story, the keeper found 286157, 594238 and 731964.", "731964, 594238, 286157\n",
-                     "594238, 731964\n286157", "594238, 731964, 286157, 111111", "1594238, 731964, 286157", "", None):
+                     "594238, 731964\n286157", "594238, 731964, 286157, 111111", "The codes are not 594238, 731964, 286157.", "594238, 731964, not 286157",
+                     "594238731964286157", "-594238, 731964, 286157", "1594238, 731964, 286157", "", None):
             self.assertFalse(passes(text), text)
 
     def test_a_faulty_reply_fails(self):
@@ -163,6 +164,17 @@ class TestMaxContext(unittest.TestCase):
         self.assertTrue(any("part at token 50" in line for line in lines))
         self.assertTrue(with_other(["q3b-bf16-dspine-fp8", "q3b-bf16-dspine-bf16"], ("q3b",))[1])
         self.assertFalse(with_other(["q3b-bf16-dspine-fp8"], ("q3b",))[1])
+
+    def test_every_comparison_needs_the_same_prompt(self):
+        """The same replies to two prompts prove nothing, between output layers and between formats of a drafter."""
+        for names in (("q3b-bf16-dspine-fp8", "q3b-fp8-dspine-fp8"), ("q3b-bf16-dspine-fp8", "q3b-bf16-dspine-bf16")):
+            some = rows("q3b")
+            for r in some:
+                if r["load"] in names:
+                    r["request"] = "s"
+            lines, good = self.verdict(some, ("q3b",))
+            self.assertFalse(good)
+            self.assertEqual(sum("the prompts differ" in line for line in lines), 2, lines)
 
     def ask(self, server_load=LOAD, **more):
         """One run of the FP8 load against a server that has `server_load`."""
