@@ -156,7 +156,7 @@ Replies has these and all others in groups, each with one line of help:
 | Group | Settings |
 |---|---|
 | Sampling | temperature, top-p, top-k, min-p, seed, presence, frequency and repetition penalty |
-| Output | text, JSON or JSON by a schema (`response_format`), stop texts, longest reply |
+| Output | text, JSON or JSON by a schema (`response_format`), stop texts, longest reply, answers (`n`, 3.5) |
 | Thinking | on or off, effort, longest thinking (`thinking_budget_tokens`) |
 | Speed | draft tokens, drafting method, reuse of what was read (`cache_prompt`) |
 | Tools | whether the model calls tools (`tool_choice`), several calls at once |
@@ -244,6 +244,29 @@ The clip button, drag and drop, and paste attach files:
 - pasted text longer than `pasteToFile` characters becomes a text attachment.
 
 The composer's limits follow `/props` (image size, image tokens per request).
+
+### 3.5 Several answers
+
+**Answers** (Settings, Replies, Output) asks for several answers to one message (`n`). The default is one. The
+highest number is the server's `--max-choices`, which `/props` names as `max_choices`. An older server does not
+say it, and refuses a number that is too high with its limit.
+
+- Each answer is a branch of the chat, beside the ones a regenerated reply makes. They are written together, and
+  the arrows switch between them already while they are. The next message goes on from the answer on the screen.
+- Each keeps its own text, reasoning, end, seed and numbers. The live model insights, the prefix details and the
+  record of each step belong to the first answer, and so does the card's record (HBM flow, step split): the others
+  say that it is measured there. Ghost drafts are not shown.
+- **Tools** do not run by themselves for one answer among several. An answer that asks for one says so and has a
+  button, **Continue with this answer**. Only then its tools run, with the same question before each as always.
+  If you write a message there instead, the model is told that the tool was not run.
+- Only the first request of a reply asks for several. A tool loop, a branch from an X-Ray token, a summary and a
+  count of the context always go on with one, also when the extra request JSON names `n`.
+- Together with **Longest thinking** the setting is switched off and says why: the server refuses the two together.
+  With a server that gives one answer only it is switched off as well. At temperature 0 all answers are the
+  same, and the setting says that.
+- **Stop** ends all of them, because they are one request. Each keeps what it has. A request that is refused, or
+  stopped before any text came, leaves one reply and no empty branches. The server marks an answer as finished
+  only when all are done, so one that was already complete is shown as stopped too.
 
 ## 4. Replies
 
@@ -357,6 +380,7 @@ ring's panel. A reply that failed because the conversation no longer fits offers
 | `thinking`, `effort` | `on`, `default` | reasoning, and its effort level (3.2) |
 | `showReasoning` | `stream` | open while it streams then fold, `always` or `never` |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `max_tokens` | empty | sampling; empty = the model's defaults |
+| `answers` | empty | answers to one message (3.5); empty = 1 |
 | `method` | `default` | `gaudium_method` (3.1) |
 | `draftTokens` | empty | `gaudium_draft_tokens` of each model (3.1); no entry = the server's default |
 | `sendReasoning` | on | send earlier turns' reasoning back |
