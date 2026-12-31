@@ -2118,7 +2118,7 @@ pub fn check_routed_options(
     per_model: &[(String, crate::server::ModelRunOptions)],
     cards: Option<&str>,
     queue: Option<&CardQueueConfig>,
-    profile: &[crate::synapse::profiler::ProfileWindow],
+    profile: &[crate::profiler::ProfileWindow],
 ) -> Result<(), String> {
     if queue.is_some_and(|g| g.owner.is_empty() || !g.dir.is_absolute()) {
         return Err("Direct routing requires a named card owner and absolute queue directory".into());

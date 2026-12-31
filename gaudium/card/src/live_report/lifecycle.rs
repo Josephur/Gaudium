@@ -86,7 +86,7 @@ impl LiveReporter {
     /// This runs after grant checks and gives no card-lock authority. Every opener passes here, so
     /// the host memory that the open needs is noted here too.
     pub fn for_device_open() -> Self {
-        crate::synapse::preflight::note_free_blocks();
+        crate::preflight::note_free_blocks();
         let site = Path::new(super::SITE);
         let live = if site.is_symlink() && site.is_dir() {
             Self::device_in(site, live_dir_from_env(), true)

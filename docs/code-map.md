@@ -2749,6 +2749,10 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `lib.rs`: Card access beside the G2CFirm SDK: the NIC cores, live telemetry, and the checks before a card is opened
 - `live_profile.rs`: Level-0 live profiling for the live-stats record's optional `profile` block
+- `preflight.rs`: Host readiness and pre-open Gaudi 2 preflight diagnostics
+- `profiler.rs`: The launch windows `--profile-steps` names
+- `scal_fw.rs`: Where the stock engine firmware is installed, and private directories of this process
+- `xfer.rs`: What a copy between device memory and host memory moves (`Piece`), and its counters (`XferStats`)
 
 ### `gaudium/card/src/live_profile/`
 
@@ -2786,20 +2790,12 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `observe.rs`: What the firmware observes: the summary of the radar, the products of the probes, and the values that are not finite
 - `steer.rs`: The steering of the firmware: the reading of a cell, the rule of the dose, a lane's state and the control table
 
-### `gaudium/card/src/synapse/`
-
-- `mod.rs`: Host-side parts of card access that are not a feature of their own: the readiness checks before a card is opened, direct reads of weight files, places of the …
-- `preflight.rs`: Host readiness and pre-open Gaudi 2 preflight diagnostics
-- `profiler.rs`: The launch windows `--profile-steps` names
-- `scal_fw.rs`: Where the stock engine firmware is installed, and private directories of this process
-- `xfer.rs`: What a copy between device memory and host memory moves (`Piece`), and its counters (`XferStats`)
-
-### `gaudium/card/src/synapse/preflight/`
+### `gaudium/card/src/preflight/`
 
 - `report.rs`: What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor
 - `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs, the PCS counters and the free blocks of memory
 
-### `gaudium/card/src/synapse/upload/`
+### `gaudium/card/src/upload/`
 
 - `direct_io.rs`: Reads a mapped checkpoint past the page cache: finds the file behind a slice and reads it in parallel
 - `heads.rs`: Samples of a slice, taken while an upload stages it (`ChunkHeads`)

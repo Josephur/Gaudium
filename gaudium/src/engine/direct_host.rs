@@ -13,7 +13,7 @@
 use super::qwen3::host_tier::{self, Copier, Goal, HostTier, LaneLayout, RowLayout, RowSet, Sums};
 use super::qwen3::prefix_cache::{HostStats, ImageId, Plan, PrefixCache};
 use crate::{cache_ram::{EngineId, SharedCache}, hostmem};
-use crate::synapse::xfer::{Piece, XferStats};
+use crate::xfer::{Piece, XferStats};
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},
