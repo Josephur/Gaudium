@@ -145,6 +145,17 @@ struct TestSyncState {
 #[cfg(test)]
 pub(super) const TEST_WATCHDOG: Duration = Duration::from_secs(60);
 
+/// The newest record of one phase that reached the live directory.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Published {
+    ts: f64,
+    request_seq: u64,
+    gen_tokens: u64,
+}
+
+/// The phases this writer has published, each with its newest record.
+type PublishedPhases = BTreeMap<String, Published>;
+
 #[derive(Default)]
 struct Wake {
     stop: bool,
@@ -426,6 +437,7 @@ impl Writer {
         let mut last_error = None;
         let mut slow = 0u64;
         let mut longest = Duration::ZERO;
+        let mut published = PublishedPhases::new();
         let mut wake = self.lock_wake();
         loop {
             let mut periodic = false;
@@ -451,7 +463,7 @@ impl Writer {
             drop(wake);
 
             // Neither the mailbox nor the state lock is held by any filesystem operation.
-            let (errors, elapsed) = flush(self, pending > 0);
+            let (errors, elapsed) = flush(self, pending > 0, &mut published);
             #[cfg(test)]
             self.after_flush_for_test();
             longest = longest.max(elapsed);
@@ -540,7 +552,7 @@ pub(super) fn request_write(shared: &Shared, force: bool) {
     }
 }
 
-fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
+fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> ([Option<io::Error>; 2], Duration) {
     #[cfg(test)]
     {
         *writer.last_writer.lock().unwrap() = Some(std::thread::current().id());
@@ -551,7 +563,7 @@ fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
         .map_or(0.0, |d| d.as_secs_f64());
     let now_unix = wall_s as u64;
 
-    let (payload, holder_note, hbm_used_bytes) = {
+    let (payload, holder_note, hbm_used_bytes, phase, record) = {
         let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
         let t = st.origin.elapsed().as_secs_f64();
         if !force && (t - st.last_write_s) < 0.5 {
@@ -573,6 +585,19 @@ fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
             st.pid, wall_s
         ));
         j.push_str(&json_quote(&st.phase));
+        if !published.is_empty() {
+            j.push_str(",\"published\":{");
+            for (i, (phase, p)) in published.iter().enumerate() {
+                if i > 0 {
+                    j.push(',');
+                }
+                j.push_str(&format!(
+                    "{}:{{\"ts\":{:.3},\"request_seq\":{},\"gen_tokens\":{}}}",
+                    json_quote(phase), p.ts, p.request_seq, p.gen_tokens
+                ));
+            }
+            j.push('}');
+        }
         if let Some(p) = progress_at_s() {
             j.push_str(&format!(",\"progress_at\":{p:.3}"));
         }
@@ -702,12 +727,17 @@ fn flush(writer: &Writer, force: bool) -> ([Option<io::Error>; 2], Duration) {
             )
         });
 
-        (j, holder, st.hbm_used_bytes)
+        let record = Published { ts: wall_s, request_seq: st.req_seq, gen_tokens: st.gen_tokens };
+        (j, holder, st.hbm_used_bytes, st.phase.clone(), record)
     };
 
     // Publish the machine copy first, even when the optional job destination fails.
     let started = Instant::now();
     let primary = publish(&writer.path, &writer.tmp_path, &payload).err();
+    // TODO(proof #1217): a phase is listed only after a record in that phase replaced the live one.
+    if primary.is_none() {
+        published.insert(phase, record);
+    }
     let copy = writer.job_copy.as_ref().and_then(|(path, tmp)| publish(path, tmp, &payload).err());
     #[cfg(test)]
     writer.note_path_written_for_test();
