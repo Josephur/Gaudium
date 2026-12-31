@@ -440,11 +440,7 @@ impl Session<'_, '_> {
             self.lease.before_program()?;
             prepare(self.s, &set, &section)
         };
-        let program = match make() {
-            Ok(program) => program,
-            Err(e) if short_of_pages(&e.to_string()) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let Some(program) = if_room(make())? else { return Ok(()) };
         if let Err(e) = check_plan(&program, true).and_then(|_| Ok(self.s.verify_program(&program)?)) {
             return super::super::cleanup::finish(Err(e), "release block readout", self.s.release(program).map_err(Into::into));
         }

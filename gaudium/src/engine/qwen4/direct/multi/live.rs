@@ -25,6 +25,7 @@ use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
 use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
+use crate::engine::direct_refusal::{left_something, CODE_WINDOW_REFUSALS};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -473,13 +474,16 @@ impl<'a> Pair<'a> {
     }
 
     /// Prepares the step once more for the first `until` positions of the context, in both
-    /// parities, and returns whether there were command pages for it.
+    /// parities, and returns whether there was room for its commands and the code of its kernels.
     // TODO(proof #1217): a front is added whole or not at all, computes what the step of
     // the whole context does for every tile that ends inside it, and publishes its routes into
     // words of its own, which its own observer reads where the load has a `watch`.
     #[allow(clippy::too_many_arguments)]
     fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<bool> {
-        let Some(Made { programs, words, published }) = self.step_to(s, code, lease, buf, lib, reach, steer)? else { return Ok(false) };
+        // ([`Self::serve_all`] cannot do without the same programs, so the want of a code window is only
+        // passed over here)
+        let made = if_room(self.step_to(s, code, lease, buf, lib, reach, steer))?.flatten();
+        let Some(Made { programs, words, published }) = made else { return Ok(false) };
         match watch.map(|w| w.program(s, self.plan.rows, 1 + self.fronts.len(), words, &published)).transpose() {
             Ok(observer) => {
                 self.fronts.push(Front { reach, programs, observer });
@@ -2340,6 +2344,22 @@ const NO_PAGES: &str = "insufficient free shared HBM command pages";
 fn short_of_pages(e: &str) -> bool {
     !e.contains(super::cleanup::ALSO) && crate::engine::direct_prefix::short_of_pages(e)
 }
+/// Whether programs found no room beside all others: neither their commands, nor the code of their
+/// kernels, which goes to the top of the command pages.
+// TODO(proof #1217): only what the session refuses before it changes anything counts; an upload, a check
+// or a release that failed ends the load.
+fn no_room(e: &str) -> bool {
+    short_of_pages(e) || !left_something(e) && CODE_WINDOW_REFUSALS.iter().any(|why| e.contains(why))
+}
+/// What was made of a part that a load can do without, `None` where it found no room ([`no_room`]). For
+/// such parts only: a load that lacks the code of a program it needs is refused.
+fn if_room<T>(made: Result<T>) -> Result<Option<T>> {
+    match made {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if no_room(&e.to_string()) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
 
 impl<'a, 'b> Resident<'a, 'b> {
     /// Adds the parts of [`order::order`] behind every other program of a load of one lane, each as far as
@@ -2556,7 +2576,8 @@ impl<'a, 'b> Resident<'a, 'b> {
     }
 
     /// The forms of the widest tile that leave out the chunks a step does not reach yet, last of all and
-    /// only into command pages nothing else took.
+    /// only into command pages nothing else took. Where the code of their kernels has no room either, the
+    /// load goes on without them.
     // TODO(proof #1217): every step has a form without them.
     fn add_short_forms(&mut self, setup: &Setup) -> Result<()> {
         let s = &mut self.session;
@@ -2567,7 +2588,8 @@ impl<'a, 'b> Resident<'a, 'b> {
             return Ok(());
         }
         let before = s.s.free_command_pages();
-        let n = pair.add_forms(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], &short)?;
+        // (the kernels are staged before the first form, so without room for one there is no form)
+        let n = if_room(pair.add_forms(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], &short))?.unwrap_or(0);
         let list = short[..n].iter().map(|r| r.until.to_string()).collect::<Vec<_>>().join(", ");
         let free = s.s.free_command_pages();
         eprintln!("[gaudium] Qwen4 Direct prompt attention: {n} of {} shorter wide-tile programs ({list}): {} command pages, {free} free", short.len(), before.saturating_sub(free));
@@ -2902,6 +2924,41 @@ mod setup_tests {
             assert_eq!(short_of_pages(&e.to_string()), short, "{e}");
         }
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
+    }
+
+    /// The programs a load can do without stay away where the session has no room for their commands or
+    /// for the code of their kernels, and only there.
+    #[test]
+    fn an_optional_part_stays_away_only_where_it_finds_no_room() {
+        let full = [CODE_WINDOW_REFUSALS[0], CODE_WINDOW_REFUSALS[1], NO_PAGES];
+        for why in full {
+            assert!(if_room::<()>(Err(why.into())).unwrap().is_none(), "{why}");
+            assert!(if_room::<()>(Err(format!("T8 front 262144: {why}").into())).unwrap().is_none(), "{why}");
+            // a want of room behind which something was not given back ends the load with both reasons
+            let undone = |undo| if_room(super::super::cleanup::finish::<()>(Err(why.into()), "release incomplete front", undo));
+            assert!(undone(Ok(())).unwrap().is_none());
+            let lost = undone(Err("a program is lost".into())).unwrap_err().to_string();
+            assert!(lost.starts_with(why) && lost.contains("a program is lost"), "{lost}");
+            assert!(if_room::<()>(Err(format!("{why} (close: the card is lost)").into())).is_err());
+        }
+        let broken = [
+            "TPC kernel code readback mismatch",
+            "stale kernel code reservation",
+            "shared pool code underflow",
+            "DAG session tainted by previous hardware or transfer error",
+            "upload kernel code: DMA timed out",
+            "invalid packet length or count",
+            "parity changes the schedule",
+            STOPPED_BETWEEN_PROGRAMS,
+        ];
+        for why in broken {
+            assert_eq!(if_room::<()>(Err(why.into())).unwrap_err().to_string(), why);
+        }
+        assert_eq!(if_room(Ok(3)).unwrap(), Some(3));
+        // (the programs a load needs have no such way out: the refusal reaches the load, and gives the card back)
+        for why in CODE_WINDOW_REFUSALS {
+            assert!(!short_of_pages(why) && !short_of_pages(&format!("Direct prompt width T64: {why}")), "{why}");
+        }
     }
 
     #[test]
