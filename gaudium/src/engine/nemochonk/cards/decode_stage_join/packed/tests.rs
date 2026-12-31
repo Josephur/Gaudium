@@ -1179,8 +1179,94 @@ fn packed_bf16_flash_and_aliased_bound_lane_refusal_pass() {
     }
 }
 
+struct BoundaryPinnedLauncher<'a> {
+    n2: HostLauncher<'a>,
+    bufs: &'a [Span],
+    n3_code: Span,
+    kernels_dir: Option<&'a std::path::Path>,
+    pinned_texts: &'a std::cell::RefCell<crate::engine::direct_abi::Texts>,
+}
+
+impl crate::engine::nemochonk::experts::direct_kernels::KernelLauncher
+    for BoundaryPinnedLauncher<'_>
+{
+    fn launch(
+        &self,
+        k: crate::engine::nemochonk::experts::direct_kernels::K,
+        views: &[(Span, &[u32])],
+        scalars: &[u32],
+        space: g2cf_exec::tpc::IndexSpace,
+    ) -> Result<g2cf_exec::tpc::Launch, String> {
+        self.n2.launch(k, views, scalars, space)
+    }
+}
+
+impl crate::engine::nemochonk::cards::decode_cache::PinnedLauncher
+    for BoundaryPinnedLauncher<'_>
+{
+    fn launch_pinned(
+        &self,
+        p: &crate::engine::direct_abi::Pinned,
+        tensors: &[g2cf_exec::tpc::Tensor],
+        scalars: &[u32],
+    ) -> Result<g2cf_exec::tpc::Launch, String> {
+        let mut texts = self.pinned_texts.borrow_mut();
+        let slot = texts
+            .load_pinned(
+                *p,
+                None,
+                self.kernels_dir.unwrap_or_else(|| std::path::Path::new("")),
+            )
+            .map_err(|e| format!("load_pinned {}: {e}", p.file))?;
+        let real = if texts.unread {
+            None
+        } else {
+            Some(
+                p.authenticate(&texts.files[p.file], None)
+                    .map_err(|e| format!("authenticate {}: {e}", p.file))?,
+            )
+        };
+        let auth = crate::engine::direct_abi::host_kernel(p.spec, None, real)
+            .map_err(|e| format!("host_kernel {}: {e}", p.file))?;
+        let window = self
+            .n3_code
+            .subspan((slot as u64) * KERNEL_BYTES, KERNEL_BYTES)
+            .map_err(|e| e.to_string())?;
+        auth.launch(self.bufs, window, tensors, scalars, p.space, g2cf_exec::tpc::Cache::Prefetch)
+            .map_err(|e| format!("launch {}: {e:?}", p.file))
+    }
+}
+
 #[test]
 fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_routing() {
+    let dir = std::env::var_os("GAUDIUM_KERNELS")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    check_packed_and_unified_v2_four_by_four_boundary(dir.as_deref());
+}
+
+#[test]
+#[ignore = "reads the kernels in GAUDIUM_KERNELS"]
+fn packed_and_unified_v2_four_by_four_boundary_binds_real_pinned_objects() {
+    let raw = std::env::var_os("GAUDIUM_KERNELS")
+        .filter(|v| !v.is_empty())
+        .expect("GAUDIUM_KERNELS must name the built TPC kernel object directory");
+    let dir = std::path::PathBuf::from(raw);
+    assert!(
+        dir.is_dir(),
+        "GAUDIUM_KERNELS directory does not exist: {}",
+        dir.display()
+    );
+    let missing_dir = dir.join("__nonexistent_kernel_subdir__");
+    assert!(
+        crate::engine::direct_abi::TableTexts::load(&DEFS, &missing_dir).is_err(),
+        "missing object directory must fail rather than falling back"
+    );
+    check_packed_and_unified_v2_four_by_four_boundary(Some(&dir));
+}
+
+fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::path::Path>) {
+    use crate::engine::direct_abi::{TableTexts, Texts};
     use crate::engine::direct_experts::routes::{Routes, ROUTE_ARENA};
     use crate::engine::nemochonk::cards::decode_cache::DecodeProgramKey;
     use crate::engine::nemochonk::cards::decode_stage_join::{
@@ -1188,6 +1274,7 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
     };
     use crate::engine::nemochonk::cards::direct_stage::{V2MoeProgramKind, V2MoeSelectionStats};
     use crate::engine::nemochonk::cards::lossless::programs::plan_unified_stage_writing as plan_unified_live;
+    use crate::engine::nemochonk::experts::direct_kernels::K;
     use g2cf_exec::packets::{dag::CompactOwner, SyncPool};
     use g2cf_proto::mme_indirect::{
         CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_ROWS_128, CAP_COMPACT_SRAM_B,
@@ -1199,18 +1286,55 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
         .backing()
         .subspan(0, EXPERT_SRAM_ARENA_BYTES)
         .unwrap();
-    let n2_auth = host_table(&DEFS, None).expect("host_table(DEFS)");
+    let table_read = kernels_dir.map(|dir| {
+        TableTexts::load(&DEFS, dir)
+            .unwrap_or_else(|e| panic!("TableTexts::load({}): {e}", dir.display()))
+    });
+    let n2_auth = host_table(&DEFS, table_read.as_ref()).expect("host_table(DEFS)");
+    if kernels_dir.is_some() {
+        for k in [
+            K::NcRoute,
+            K::V2RoutePlan,
+            K::V2PlanPlace,
+            K::V2RoutePlanR,
+            K::V2PlanPlaceR,
+            K::NcBf16ToFp8Row,
+            K::NcFp8DescaleBf16,
+        ] {
+            assert!(
+                !n2_auth[k.idx()].needs_h6(),
+                "{} must bind real ELF text without H6 substitution",
+                k.file()
+            );
+        }
+    }
     let n2_code = Arena::hbm(0x1001_60f8_0000_0000, n2_auth.len() as u64 * KERNEL_BYTES)
         .unwrap()
         .backing();
-    let n3_code = Arena::hbm(0x1001_60fa_0000_0000, KERNEL_BYTES)
+    let n3_code = Arena::hbm(0x1001_60fa_0000_0000, 256 * KERNEL_BYTES)
         .unwrap()
         .backing();
-    let staged: Vec<_> = n2_auth
-        .iter()
-        .enumerate()
-        .map(|(i, k)| (n2_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
-        .collect();
+    let mut init_texts = Texts::new();
+    init_texts.unread = kernels_dir.is_none();
+    let pinned_texts = std::cell::RefCell::new(init_texts);
+    fn build_staged_pinned(texts: &Texts) -> Vec<g2cf_exec::tpc::Authenticated<'_>> {
+        texts
+            .pinned
+            .iter()
+            .map(|&(p, words)| {
+                let real = if texts.unread {
+                    None
+                } else {
+                    Some(
+                        p.authenticate(&texts.files[p.file], words)
+                            .unwrap_or_else(|e| panic!("authenticate {}: {e}", p.file)),
+                    )
+                };
+                crate::engine::direct_abi::host_kernel(p.spec, words, real)
+                    .unwrap_or_else(|e| panic!("host_kernel {}: {e}", p.file))
+            })
+            .collect()
+    }
     let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
     let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
     let words_buf = control.persistent(ROUTE_ARENA, 4096).unwrap();
@@ -1288,10 +1412,12 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
         let (bound_lanes, _lane_spans) = bind_lanes_and_spans(&fx, &[0, 1, 2, 3]);
         let data_bufs = [fx.backing, fx.v2_backing, sram_arena, words_buf];
         let launch_bufs = [fx.backing, fx.v2_backing, sram_arena, words_buf, n2_code, n3_code];
-        let launcher = HostPinnedLauncher {
+        let launcher = BoundaryPinnedLauncher {
             n2: HostLauncher { buffers: &launch_bufs, code_base: n2_code, auth: &n2_auth },
             bufs: &launch_bufs,
             n3_code,
+            kernels_dir,
+            pinned_texts: &pinned_texts,
         };
         let key_4x4 =
             PackedProgramKey::from_slices(&sls_4x4, 0, is_last, ExpertClass::Writing).unwrap();
@@ -1318,6 +1444,16 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
                 |_| Ok(()),
             )
             .unwrap();
+            let borrowed_pinned = pinned_texts.borrow();
+            let pinned_auth = build_staged_pinned(&borrowed_pinned);
+            let all_staged: Vec<_> = n2_auth
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (n2_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+                .chain(pinned_auth.iter().enumerate().map(|(i, k)| {
+                    (n3_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k)
+                }))
+                .collect();
             let mut counts = V2MoeBlockCounts::default();
             let mut wide_v2 = 0usize;
             for unit in &planned.units {
@@ -1328,6 +1464,24 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
                             Dag::with_tiled_reuse(grp.nodes.clone(), &data_bufs, &grp.reuse)
                                 .unwrap();
                         assert!(Dag::tiled_window_pages(&wired, &grp.reuse, 128).is_ok());
+                        if pair_caps == [sram_b_caps, sram_b_caps] {
+                            let plain_dag = Dag::new_tiled_mixed_routed_reusing(
+                                &wired,
+                                &data_bufs,
+                                &grp.reuse,
+                                commands,
+                                &all_staged,
+                                &pool,
+                                CompactOwner { table: table_buf, depth: 0x7fff, caps: CAP_ALL },
+                            )
+                            .unwrap();
+                            assert!(
+                                plain_dag
+                                    .window_increments()
+                                    .iter()
+                                    .all(|&n| (1..0x7fff).contains(&n))
+                            );
+                        }
                     }
                     &StageDecodeUnit::WideMoe { stage_block_idx, block_idx, scratch, .. } => {
                         let _ = open_writing_wide_moe_unit(
@@ -1463,28 +1617,67 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
                         if !checked_first_u_wide {
                             checked_first_u_wide = true;
                             let m_cfg = &fx.moe_cfgs[&block_idx];
-                            let nodes0 = sched
-                                .emit_program(0, &launcher.n2, m_cfg, &mw, r_block_in, r_post_mixer, r_out)
-                                .unwrap();
-                            let reuse0 = sched.reuse_spans(0);
-                            let wired0 = Dag::with_tiled_reuse(nodes0, &data_bufs, reuse0).unwrap();
-                            if want_route_nonzero {
-                                assert!(wired0.iter().any(|n| matches!(n.op, Operation::CompactMme(_))));
-                                let dag0 = Dag::new_tiled_mixed_routed_reusing(
-                                    &wired0,
+                            let borrowed_pinned = pinned_texts.borrow();
+                            let pinned_auth = build_staged_pinned(&borrowed_pinned);
+                            let all_staged: Vec<_> = n2_auth
+                                .iter()
+                                .enumerate()
+                                .map(|(i, k)| {
+                                    (
+                                        n2_code
+                                            .subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES)
+                                            .unwrap(),
+                                        k,
+                                    )
+                                })
+                                .chain(pinned_auth.iter().enumerate().map(|(i, k)| {
+                                    (
+                                        n3_code
+                                            .subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES)
+                                            .unwrap(),
+                                        k,
+                                    )
+                                }))
+                                .collect();
+                            let mut saw_compact = false;
+                            for pi in 0..sched.program_count() {
+                                let nodes_p = sched
+                                    .emit_program(
+                                        pi,
+                                        &launcher.n2,
+                                        m_cfg,
+                                        &mw,
+                                        r_block_in,
+                                        r_post_mixer,
+                                        r_out,
+                                    )
+                                    .unwrap();
+                                let reuse_p = sched.reuse_spans(pi);
+                                let wired_p =
+                                    Dag::with_tiled_reuse(nodes_p, &data_bufs, reuse_p).unwrap();
+                                saw_compact |= wired_p
+                                    .iter()
+                                    .any(|n| matches!(n.op, Operation::CompactMme(_)));
+                                let dag_p = Dag::new_tiled_mixed_routed_reusing(
+                                    &wired_p,
                                     &data_bufs,
-                                    reuse0,
+                                    reuse_p,
                                     commands,
-                                    &staged,
+                                    &all_staged,
                                     &pool,
-                                    CompactOwner { table: table_buf, depth: 128, caps: sram_b_caps },
+                                    CompactOwner {
+                                        table: table_buf,
+                                        depth: 128,
+                                        caps: if want_route_nonzero { sram_b_caps } else { CAP_ALL },
+                                    },
                                 )
                                 .unwrap();
-                                assert!(dag0.window_increments().iter().all(|&n| (1..128).contains(&n)));
-                            } else {
-                                assert!(wired0.iter().all(|n| !matches!(n.op, Operation::CompactMme(_))));
-                                assert!(Dag::tiled_window_pages(&wired0, reuse0, 128).is_ok());
+                                assert!(dag_p
+                                    .window_increments()
+                                    .iter()
+                                    .all(|&n| (1..128).contains(&n)));
                             }
+                            assert_eq!(saw_compact, want_route_nonzero);
                         }
                     }
                 }
@@ -1553,11 +1746,14 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
     let n_v2 = nfx.v2_weights.len() as u32;
     assert!(n_v2 > 0);
     let (n_bound, _n_lane_spans) = bind_lanes_and_spans(&nfx, &[0, 1, 2, 3]);
+    let n_data_bufs = [nfx.backing, nfx.v2_backing, sram_arena, words_buf];
     let n_launch_bufs = [nfx.backing, nfx.v2_backing, sram_arena, words_buf, n2_code, n3_code];
-    let n_launcher = HostPinnedLauncher {
+    let n_launcher = BoundaryPinnedLauncher {
         n2: HostLauncher { buffers: &n_launch_bufs, code_base: n2_code, auth: &n2_auth },
         bufs: &n_launch_bufs,
         n3_code,
+        kernels_dir,
+        pinned_texts: &pinned_texts,
     };
     let n_key_4x4 = PackedProgramKey::from_slices(&sls_4x4, 0, true, ExpertClass::Writing).unwrap();
 
@@ -1587,6 +1783,38 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
         .unwrap();
         assert!(planned_live.units.iter().all(|u| matches!(u, StageDecodeUnit::Plain(_))));
         assert_eq!(routes.taken_bytes(), 0);
+        let borrowed_pinned = pinned_texts.borrow();
+        let pinned_auth = build_staged_pinned(&borrowed_pinned);
+        let all_staged: Vec<_> = n2_auth
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (n2_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+            .chain(pinned_auth.iter().enumerate().map(|(i, k)| {
+                (n3_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k)
+            }))
+            .collect();
+        for unit in &planned_live.units {
+            if let StageDecodeUnit::Plain(grp) = unit {
+                let wired =
+                    Dag::with_tiled_reuse(grp.nodes.clone(), &n_data_bufs, &grp.reuse).unwrap();
+                let plain_dag = Dag::new_tiled_mixed_routed_reusing(
+                    &wired,
+                    &n_data_bufs,
+                    &grp.reuse,
+                    commands,
+                    &all_staged,
+                    &pool,
+                    CompactOwner { table: table_buf, depth: 0x7fff, caps: CAP_ALL },
+                )
+                .unwrap();
+                assert!(
+                    plain_dag
+                        .window_increments()
+                        .iter()
+                        .all(|&n| (1..0x7fff).contains(&n))
+                );
+            }
+        }
     }
 
     // When `top_k = 16` at 4x4 (`n_slots * 16 = 258 * 16 = 4,128 > 4,096`, `vp.n_chunks() == 2`),
@@ -1637,15 +1865,18 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
         .unwrap();
         let mut counts = V2MoeBlockCounts::default();
         let mut wide_v2 = 0usize;
+        let mut checked_first_n_wide = false;
         for unit in &planned.units {
             if let &StageDecodeUnit::WideMoe {
                 stage_block_idx,
                 block_idx,
+                r_block_in,
+                r_post_mixer,
+                r_out,
                 scratch,
-                ..
             } = unit
             {
-                let (_mw, sched) = open_writing_wide_moe_unit(
+                let (mw, sched) = open_writing_wide_moe_unit(
                     ExpertClass::Writing,
                     16,
                     stage_block_idx,
@@ -1664,11 +1895,38 @@ fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_
                 )
                 .unwrap();
                 assert_eq!(sched.has_v2_compact(), want_compact);
+                if want_compact && !checked_first_n_wide {
+                    checked_first_n_wide = true;
+                    // `nc_route_gaudi2.o`'s launch contract restricts `top_k == 10`, so emitting
+                    // synthetic `top_k = 16` router launches must fail closed at bind time.
+                    let m_cfg = &moe_cfgs_k16[&block_idx];
+                    let err = sched
+                        .emit_program(0, &n_launcher.n2, m_cfg, &mw, r_block_in, r_post_mixer, r_out)
+                        .err()
+                        .expect("synthetic top_k=16 launch must fail closed");
+                    assert!(err.contains("nc_route_gaudi2.o"), "unexpected err: {err}");
+                }
             }
         }
         counts.finish_with_embedded(nfx.v2_weights.len(), wide_v2);
         assert_eq!(wide_v2 as u32, n_v2);
         assert_eq!(counts, want_counts, "packed 4x4 top-k=16 caps={pair_caps:#x?}");
         assert_eq!(routes.taken_bytes() > 0, want_compact);
+    }
+
+    if let Some(dir) = kernels_dir {
+        let texts = pinned_texts.borrow();
+        assert!(
+            !texts.files.is_empty() && !texts.pinned.is_empty(),
+            "real-object boundary run must authenticate pinned kernel .o files from {}",
+            dir.display()
+        );
+        eprintln!(
+            "[packed_v2_real_objects] authenticated {} table .o + {} pinned .o files ({} launch slots) from {}",
+            n2_auth.len(),
+            texts.files.len(),
+            texts.pinned.len(),
+            dir.display()
+        );
     }
 }
