@@ -2752,6 +2752,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mod.rs`: Live telemetry reporter for the Gaudi card status dashboard (`schema: 1` live-stats protocol)
 - `request.rs`: Request, multi-lane, prefill, decode-step, and launch-profile reporting on `LiveReporter`, plus the in-process read handle `ProfileHandle`
 - `state.rs`: Internal `State` and `Shared` telemetry accumulators, rolling rates, traffic cache, and lifecycle/progress formatting
+- `timing.rs`: Where the time of a live record's publication goes: its parts, the wait for a CPU, the wait of forced updates and the age of the record that a new one replaces
 - `writer.rs`: Background heartbeat writer thread, atomic JSON status flushing, `/proc` memory readers, and JSON value formatting
 
 ### `gaudium/card/src/nic/`

@@ -151,6 +151,7 @@ mod lifecycle;
 mod lock;
 mod request;
 mod state;
+mod timing;
 mod writer;
 
 #[cfg(test)]
