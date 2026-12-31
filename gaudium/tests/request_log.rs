@@ -83,7 +83,7 @@ const NO_REQUEST_WAITS: &[(&str, &[(&str, usize)])] = &[
     ("src/engine/nemochonk/cards/dag_sched.rs", &[("automatic", 1)]),
     ("src/engine/nemochonk/cards/stage_loader/live/stage.rs", &[("upload_stage_weights_with_v2", 1)]),
     ("src/engine/nemochonk/runtime/engine.rs", &[("with_admitted_tiles", 1)]),
-    ("src/engine/nemochonk/runtime/engine/commands.rs", &[("plan_commands", 1)]),
+    ("src/engine/nemochonk/runtime/engine/commands.rs", &[("plan_commands_with_choice", 1)]),
     ("src/engine/qwen3/direct/batch.rs", &[("fill", 3)]),
     ("src/engine/qwen3/direct/engine.rs", &[("descriptor", 1)]),
     ("src/engine/qwen3/direct/reuse.rs", &[("disk", 1)]),

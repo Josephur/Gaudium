@@ -1216,6 +1216,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         vision_max_patches: 0,
         settings,
         wide_profile: None,
+        preserve_sram_b: false,
     };
     let clock = Instant::now();
     let root_canon = s.root.canonicalize().map_err(|e| e.to_string())?;

@@ -279,7 +279,7 @@ impl Wide {
     }
 
     /// A copy that holds the images in `from` and `patch` as its [`WIDE_PATCH`].
-    fn plain(from: &Path, patch: &[u8]) -> Result<Self> {
+    pub(crate) fn plain(from: &Path, patch: &[u8]) -> Result<Self> {
         let copy = Self::fresh()?;
         let to = copy.profile.join("images");
         std::fs::create_dir(&copy.profile)?;

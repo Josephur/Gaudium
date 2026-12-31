@@ -412,7 +412,41 @@ pub fn spawn_scoped_card_process(
     world_size: usize,
     tag_fallback: &str,
 ) -> Result<Child, String> {
-    spawn_with_grant(exe, worker_flag, sock_path, info, rank, world_size, tag_fallback, None, [], None)
+    spawn_with_grant(
+        exe,
+        worker_flag,
+        sock_path,
+        info,
+        rank,
+        world_size,
+        tag_fallback,
+        None,
+        [],
+        direct_owner::WorkerProfile::Default,
+    )
+}
+
+// TODO(proof #1217): `reports_staged` is probed only on `WorkerProfile::Default` when no
+// routed profile is named; `Wide` and `InheritedSramB` short-circuit without loading vendor libraries.
+fn apply_worker_profile(
+    cmd: &mut Command,
+    profile: direct_owner::WorkerProfile<'_>,
+    routed_named: bool,
+    reports_staged: impl FnOnce() -> bool,
+    apply_stock: impl FnOnce(&mut Command) -> Result<(), String>,
+) -> Result<(), String> {
+    match profile {
+        direct_owner::WorkerProfile::Wide(copy) => direct_owner::wide_environment(cmd, copy),
+        direct_owner::WorkerProfile::InheritedSramB => {}
+        direct_owner::WorkerProfile::Default if routed_named => {
+            let _ = direct_owner::routed_environment(cmd, 1)?;
+        }
+        direct_owner::WorkerProfile::Default if !reports_staged() => {
+            apply_stock(cmd)?;
+        }
+        direct_owner::WorkerProfile::Default => {}
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -426,7 +460,7 @@ pub(crate) fn spawn_with_grant(
     tag_fallback: &str,
     grant: direct_owner::Grant<'_>,
     settings: impl IntoIterator<Item = (&'static str, &'static str)>,
-    wide_profile: Option<&Path>,
+    worker_profile: direct_owner::WorkerProfile<'_>,
 ) -> Result<Child, String> {
     let env = |k: &str| std::env::var_os(k);
     let mut cmd = scoped_card_command(
@@ -441,14 +475,13 @@ pub(crate) fn spawn_with_grant(
         settings,
     );
 
-    if let Some(profile) = wide_profile {
-        // The copy with the wide command area its parent chose for the load ([`direct_owner::nemo_area`]).
-        direct_owner::wide_environment(&mut cmd, profile);
-    } else if std::env::var_os("GAUDIUM_DIRECT_ROUTED_PROFILE").is_some() {
-        let _ = direct_owner::routed_environment(&mut cmd, 1)?;
-    } else if g2cf_exec::runtime::dag_report_preflight().is_err() {
-        direct_owner::stock_environment(&mut cmd)?;
-    }
+    apply_worker_profile(
+        &mut cmd,
+        worker_profile,
+        std::env::var_os("GAUDIUM_DIRECT_ROUTED_PROFILE").is_some(),
+        || g2cf_exec::runtime::dag_report_preflight().is_ok(),
+        direct_owner::stock_environment,
+    )?;
     direct_owner::configure(&mut cmd, grant)?;
 
     cmd.spawn()
@@ -882,6 +915,145 @@ mod tests {
                 assert_eq!(tags_received(&dir, no_tag, Some(&dir), tool), named(&format!("ig-{tool}")), "{tool}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_profile_selection_wires_wide_copy_preserves_inherited_sram_b_and_keeps_lazy_stock_fallback() {
+        use std::cell::Cell;
+        use std::collections::BTreeMap;
+        use std::ffi::OsStr;
+        use std::path::PathBuf;
+
+        let dir = std::env::temp_dir().join(format!("gaudium-worker-prof-{}", std::process::id()));
+        let sram_b_dir = dir.join("sram-b");
+        let wide_copy = dir.join("wide-copy");
+        let stock_json = dir.join("stock-sram.json");
+        std::fs::create_dir_all(sram_b_dir.join("images")).unwrap();
+        std::fs::create_dir_all(wide_copy.join("images")).unwrap();
+        std::fs::write(sram_b_dir.join("config.json"), "{}").unwrap();
+        std::fs::write(wide_copy.join(direct_owner::WIDE_PATCH), "{}").unwrap();
+        std::fs::write(&stock_json, "{}").unwrap();
+
+        let base_cmd = || {
+            let mut c = Command::new("/bin/true");
+            c.env("HABANA_SCAL_BIN_PATH", sram_b_dir.join("images"))
+                .env("SCAL_CFG_OVERRIDE_PATH", sram_b_dir.join("config.json"));
+            c
+        };
+        let env_map = |c: &Command| -> BTreeMap<String, Option<PathBuf>> {
+            c.get_envs()
+                .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(PathBuf::from)))
+                .collect()
+        };
+        let apply_stock = |c: &mut Command| -> Result<(), String> {
+            c.env_remove("HABANA_SCAL_BIN_PATH")
+                .env("SCAL_CFG_OVERRIDE_PATH", &stock_json);
+            Ok(())
+        };
+
+        // 1. Wide copy selected for 4-card Flash: worker receives config-wide.json + copy/images,
+        // `reports_staged` is NOT probed (lazy short-circuit), and wide_commands_of resolves 96 MiB.
+        let probes = Cell::new(0usize);
+        let mut wide_cmd = base_cmd();
+        apply_worker_profile(
+            &mut wide_cmd,
+            direct_owner::WorkerProfile::Wide(&wide_copy),
+            false,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 0, "Wide profile must short-circuit before Reports preflight");
+        let w_envs = env_map(&wide_cmd);
+        assert_eq!(
+            w_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+            Some(wide_copy.join(direct_owner::WIDE_PATCH).as_path())
+        );
+        assert_eq!(
+            w_envs["HABANA_SCAL_BIN_PATH"].as_deref(),
+            Some(wide_copy.join("images").as_path())
+        );
+        assert_eq!(
+            direct_owner::wide_commands_of(
+                w_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+                w_envs["HABANA_SCAL_BIN_PATH"].as_deref()
+            ),
+            direct_owner::CommandArea::WIDE
+        );
+
+        // 2. Inherited SramB on eligible 4-card Flash control / opt-out / common fallback:
+        // preserves parent SramB environment untouched without probing Reports preflight.
+        let mut sram_b_cmd = base_cmd();
+        apply_worker_profile(
+            &mut sram_b_cmd,
+            direct_owner::WorkerProfile::InheritedSramB,
+            false,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 0, "InheritedSramB must short-circuit before Reports preflight");
+        let sb_envs = env_map(&sram_b_cmd);
+        assert_eq!(
+            sb_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+            Some(sram_b_dir.join("config.json").as_path())
+        );
+        assert_eq!(
+            sb_envs["HABANA_SCAL_BIN_PATH"].as_deref(),
+            Some(sram_b_dir.join("images").as_path())
+        );
+        assert_eq!(
+            direct_owner::wide_commands_of(
+                sb_envs["SCAL_CFG_OVERRIDE_PATH"].as_deref(),
+                sb_envs["HABANA_SCAL_BIN_PATH"].as_deref()
+            ),
+            0
+        );
+
+        // 3. Named routed profile (e.g. Rapid / GAUDIUM_DIRECT_ROUTED_PROFILE): short-circuits
+        // before probing Reports preflight.
+        let mut routed_cmd = base_cmd();
+        let _ = apply_worker_profile(
+            &mut routed_cmd,
+            direct_owner::WorkerProfile::Default,
+            true,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        );
+        assert_eq!(probes.get(), 0, "routed_named must short-circuit before Reports preflight");
+
+        // 4. Shared Default fallback (all other families and non-eligible loads): probes
+        // `reports_staged` once and applies stock override when Reports is not staged.
+        let mut default_cmd = base_cmd();
+        apply_worker_profile(
+            &mut default_cmd,
+            direct_owner::WorkerProfile::Default,
+            false,
+            || {
+                probes.set(probes.get() + 1);
+                false
+            },
+            apply_stock,
+        )
+        .unwrap();
+        assert_eq!(probes.get(), 1);
+        let d_envs: BTreeMap<_, _> = default_cmd.get_envs().collect();
+        assert_eq!(d_envs[OsStr::new("HABANA_SCAL_BIN_PATH")], None);
+        assert_eq!(
+            d_envs[OsStr::new("SCAL_CFG_OVERRIDE_PATH")],
+            Some(stock_json.as_os_str())
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

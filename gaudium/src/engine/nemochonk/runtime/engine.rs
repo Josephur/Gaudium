@@ -773,6 +773,23 @@ pub fn plan_load(
     )
 }
 
+/// Builds per-rank [`CardBudget`] entries from live probed `(pci, dram_bytes)` pairs using the
+/// minimum capacity across all multi-card ranks (`#1610`), matching
+/// [`crate::engine::nemochonk::cards::direct_stage::live_worker::spawn_with_readers`] while
+/// leaving caller-supplied offline `explicit_budgets` untouched.
+// TODO(proof #1217): live multi-card admission and worker startup size every rank from
+// `min(dram_i)`, so stage cuts and command-area fallback agree before any card opens.
+pub(crate) fn live_dram_budgets(resolved: Vec<(PciAddr, u64)>) -> Vec<CardBudget> {
+    let multi = resolved.len() > 1;
+    let dram_min = resolved.iter().map(|&(_, dram)| dram).min().unwrap_or(0);
+    resolved
+        .into_iter()
+        .map(|(pci, dram)| {
+            CardBudget::from_dram_bytes(pci, if multi { dram_min } else { dram }, false)
+        })
+        .collect()
+}
+
 /// [`plan_load`] with the readers beside the model and the tower for the patches the load serves
 /// (`None`: no tower, 0: the most the model takes). `include_mtp`: whether the MTP block is staged
 /// on the last rank (true both when `drafter` is `BuiltInMtp` and for multi-card K=0 loads).
@@ -837,10 +854,7 @@ pub(crate) fn plan_with_readers(
         }
         None => {
             let resolved = crate::engine::direct_hbm::resolve_pci_cards_dram(&cards)?;
-            resolved
-                .into_iter()
-                .map(|(info, dram)| CardBudget::from_dram_bytes(info.pci, dram, false))
-                .collect()
+            live_dram_budgets(resolved.into_iter().map(|(info, dram)| (info.pci, dram)).collect())
         }
     };
 
@@ -1311,6 +1325,7 @@ pub(crate) struct Placed {
     /// The command area this was planned in. It holds for the thread while this is kept.
     pub(crate) area: Option<crate::engine::direct_owner::CommandArea>,
     pub(crate) wide_copy: Option<crate::engine::shared::nic_profile::Wide>,
+    pub(crate) preserve_sram_b: bool,
     pub(crate) tile_policy: PrefillTilePolicy,
     pub(crate) narrow_why: Option<String>,
     pub(crate) tile_rows: u32,
@@ -1418,13 +1433,13 @@ pub(crate) fn place_load(
         ))?;
         Ok((tile_policy, narrow_why, placed))
     };
-    let Commands { area, copy: wide_copy, plan: (tile_policy, narrow_why, (tile_rows, plan)) } =
-        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, &formats, launch, plan_load)?;
+    let Commands { area, copy: wide_copy, preserve_sram_b, plan: (tile_policy, narrow_why, (tile_rows, plan)) } =
+        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, indexer_format, &formats, launch, plan_load)?;
     let max_step_rows = plan.placement.stages.first().map_or(4, |s| s.step_rows);
     let cards = cards.len();
     Ok(Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
-        area, wide_copy, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy, plan, formats, settings,
+        area, wide_copy, preserve_sram_b, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy, plan, formats, settings,
     })
 }
 
@@ -1464,7 +1479,7 @@ pub(crate) fn open_live_for_alias(
     let lookup_max = lookup_max_from_env()?;
     let Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
-        area: _area, wide_copy, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
+        area: _area, wide_copy, preserve_sram_b, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
     } = place_load(cfg, direct_nic, model_label, true, None)?;
     let wave_pack = wave_pack_for_stages(cards)?;
     let lanes = cfg.lanes as usize;
@@ -1484,11 +1499,11 @@ pub(crate) fn open_live_for_alias(
     }
     // (read while the choice of the command area above still holds)
     let prefill = PrefillOptions::for_load(cards, lanes, tile_rows, &formats)?;
-    if (2..=4).contains(&lanes) && cards == 1 {
+    if ((2..=4).contains(&lanes) && cards == 1) || (lanes > 1 && cards > 1) {
         let tiles = prefill.tiles;
         let reason = if wide_copy.is_some() { "keep the prompt programs of all lanes" }
             else if tiles.wide_commands() > 0 { "inherited profile" }
-            else { commands::common_reason(cfg) };
+            else { commands::common_reason(cfg, cards) };
         eprintln!("[nemochonk] {lanes} lanes, {} MiB command area ({reason}), tile={tile_rows} split={:?} slot_h={} pool_pin={}, {}",
             128 + (tiles.wide_commands() >> 20), tiles.split, tiles.slot_h, tiles.pool_pin, formats.describe(nc_spec.vocab_size));
     }
@@ -1542,6 +1557,7 @@ pub(crate) fn open_live_for_alias(
                 vision_max_patches,
                 settings,
                 wide_profile: wide_copy.as_ref().map(|copy| copy.root().to_path_buf()),
+                preserve_sram_b,
             },
             &nc_spec,
             Some(&ask),
