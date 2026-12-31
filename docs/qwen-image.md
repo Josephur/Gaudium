@@ -174,10 +174,12 @@ The engine logs which path ran:
 - Every load with Direct flow logs `image flow precision=P native_fp8=B
   lanes=N matrix_attention=B replay=B`.
 - Every single-lane render, from the command or the server, logs `image
-  replay programs=N command_pages=N hits=N late=N unkept=N
+  replay programs=N command_pages=N hits=N replayed_steps=N late=N unkept=N
   capacity_fallback=B` when it releases its programs. `hits` counts runs of
-  a program that was already prepared, `late` programs that a step after the
-  first had to prepare, and `unkept` programs that found no room in the
+  a program that was already prepared, also inside the first step.
+  `replayed_steps` counts the later steps that used every kept program and
+  prepared none, seven of eight when all goes well. `late` counts programs
+  that a later step had to prepare, and `unkept` programs that found no room in the
   command pages and ran once. With `unkept` above zero, or after a shortage
   that ended replay, `capacity_fallback` is `true`. The picture is the same
   either way.

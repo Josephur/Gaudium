@@ -42,14 +42,16 @@ def opened(lanes, precision):
     if FAULT == "format": precision = "fp8"
     live("loading"); live("decode")
     say("[gaudium] HBM before the open: 95.25 GiB free for a 35.20 GiB plan (waited 0 ms)")
-    say(f"image flow precision={precision} native_fp8=false lanes={lanes} matrix_attention={str(lanes == 1).lower()} replay={str(lanes == 1 and replay).lower()}")
+    say(f"image flow precision={precision} native_fp8=false lanes={lanes} matrix_attention={str(lanes == 1 and not (FAULT == 'attention' and replay)).lower()} replay={str(lanes == 1 and replay).lower()}")
 def programs(n, steps):
     if FAULT == "idle": n = 0
     # Two more lookups per step than programs, so the first step has hits of its own.
     hits = 0 if n == 0 or FAULT == "no-hits" else (n + 2) * steps - n
     late = int(FAULT == "missed" and n > 0)
+    # All repeats in the first step: the total is right, and no later step replayed.
+    full = 0 if hits == 0 or FAULT == "first-step" else steps - (2 if FAULT == "one-step" else 1)
     unkept = int(FAULT == "unkept" and n > 0)
-    say(f"image replay programs={n} command_pages={n * 9} hits={hits} late={late} unkept={unkept} capacity_fallback={str(FAULT in ('fallback', 'unkept') and n > 0).lower()}")
+    say(f"image replay programs={n} command_pages={n * 9} hits={hits} replayed_steps={full} late={late} unkept={unkept} capacity_fallback={str(FAULT in ('fallback', 'unkept') and n > 0).lower()}")
 if args[0] == "--generate-image":
     args = args[1:]
     size, precision = opts["--size"][0], opts["--precision"][0]
@@ -134,6 +136,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 last = self.group["left"] == 0
             if last:
                 if count > 1:
+                    # The engine clears the slots first and writes this line later.
+                    if FAULT == "slow-log": time.sleep(1)
                     lost = self.group["size"] - self.group["pictures"]
                     say(f"image group requests={self.group['size']} pictures={self.group['pictures']} cancelled={0 if FAULT == 'group-error' else lost} failed={str(FAULT == 'group-error' and lost > 0).lower()}")
                 turn.release()
@@ -151,10 +155,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 time.sleep(.05)
                 if self.gone():
                     raise BrokenPipeError
+                if FAULT == "drops" and i == 3 and int(q["seed"]) == 9:
+                    # The third event and the end of the response in one piece.
+                    text = json.dumps({"type": "image.progress", "step": i, "steps": steps})
+                    data = f"data: {text}\n\n".encode()
+                    self.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data)); raise BrokenPipeError
                 if not (FAULT == "lost-step" and i == 4):
                     self.event(json.dumps({"type": "image.progress", "step": i, "steps": steps}))
         except OSError:
-            if kept and FAULT != "silent-cancel": programs(kept, 3)
+            if kept and FAULT != "silent-cancel": programs(kept, 8 if FAULT == "runs-on" else 3)
             with lock:
                 state["slots"] -= 1
                 if count == 1: state["loaded"] = None
@@ -165,7 +174,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         mixed = self.group["size"] if FAULT == "mixed" else 0
         picture = png(q["size"], formats[q["model"]], int(q["seed"]), q["prompt"], q.get("edit"), stale, mixed)
         with lock: self.group["pictures"] += 1
-        self.event(json.dumps({"data": [{"b64_json": base64.b64encode(picture).decode()}]}))
+        self.event(json.dumps({"data": [{"b64_json": base64.b64encode(picture).decode()}] * (2 if FAULT == "two-pictures" else 1)}))
         self.event("[DONE]"); self.wfile.write(b"0\r\n\r\n")
         with lock: state["slots"] -= 1
 server = http.server.ThreadingHTTPServer(("127.0.0.1", int(opts["--port"][0])), Handler)
@@ -188,7 +197,7 @@ class ImageReplayCheck(unittest.TestCase):
         (root / "input.png").write_bytes(b"picture")
         env = {"FAULT": fault, "GAUDI_LIVE_DIR": live or "", "CHECK_DIR": str(Path(check.__file__).parent)}
         said = io.StringIO()
-        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+        with mock.patch.dict(os.environ, env), mock.patch.object(check, "LATE_LINE_S", 3), contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
             code = check.main([mode, "--engine", str(engine), "--kernels", "k", "--out", str(root / "out"),
                                "--live-dir", live or "", *[x.replace("ROOT", str(root)) for x in extra]])
         self.root = root
@@ -208,7 +217,7 @@ class ImageReplayCheck(unittest.TestCase):
         for order in ("off,on", "on,off"):
             code, r = self.pair("--steps", "3", "--order", order, "--after", "true")
             self.assertEqual((code, r["ok"], r["exact"]), (0, True, True), r)
-            self.assertEqual(r["on"]["replay"], {"programs": 12, "command_pages": 108, "hits": 30, "late": 0, "unkept": 0, "capacity_fallback": False})
+            self.assertEqual(r["on"]["replay"], {"programs": 12, "command_pages": 108, "hits": 30, "replayed_steps": 2, "late": 0, "unkept": 0, "capacity_fallback": False})
             self.assertFalse(any(r["off"]["replay"].values()))
             self.assertEqual(r["on"]["timing"]["step_us"], [5, 3, 3])
             self.assertEqual(r["on"]["plan_gib"], 35.2)
@@ -216,6 +225,7 @@ class ImageReplayCheck(unittest.TestCase):
     def test_pair_catches_every_fault(self):
         for fault, why in {"latent": "final latents differ", "png": "PNGs differ", "nan": "NaN", "idle": "replay did not run",
                            "no-hits": "replay did not run", "missed": "later steps prepared programs", "red": "one flat colour",
+                           "first-step": "not every later step", "one-step": "not every later step", "attention": "differ in more than replay",
                            "fallback": "ran out of command pages", "unkept": "ran out of command pages",
                            "format": "loaded as fp8", "crash": "render ended with exit 1"}.items():
             with self.subTest(fault):
@@ -223,10 +233,10 @@ class ImageReplayCheck(unittest.TestCase):
                 self.assertEqual((code, r["ok"]), (1, False))
                 self.assertIn(why, r["failure"])
                 # A path that does not qualify still says whether the pictures agreed.
-                self.assertEqual(r.get("exact", False), fault in ("idle", "no-hits", "missed", "fallback", "unkept", "format"))
+                self.assertEqual(r.get("exact", False), fault in ("idle", "no-hits", "missed", "first-step", "one-step", "attention", "fallback", "unkept", "format"))
 
     def test_a_render_with_replay_off_may_not_replay(self):
-        clean = {"programs": 0, "command_pages": 0, "hits": 0, "late": 0, "unkept": 0, "capacity_fallback": False}
+        clean = {"programs": 0, "command_pages": 0, "hits": 0, "replayed_steps": 0, "late": 0, "unkept": 0, "capacity_fallback": False}
         check.check_path(clean, False, 8)
         for key in clean:
             self.assertRaises(check.Failed, check.check_path, dict(clean, **{key: 1}), False, 8)
@@ -256,7 +266,8 @@ class ImageReplayCheck(unittest.TestCase):
     def test_serve_catches_every_fault(self):
         for fault, why in {"stale": "square-again: the same picture", "idle": "replay did not run", "missed": "later steps prepared programs",
                            "unkept": "ran out of command pages", "lost-step": "progress arrived as", "red": "one flat colour",
-                           "short": "progress counts 4 steps, asked for 8", "silent-cancel": "0 replay lines",
+                           "short": "progress counts 4 steps, asked for 8", "silent-cancel": "0 replay lines", "first-step": "not every later step",
+                           "drops": "ended by itself after 3 steps", "two-pictures": "received 2", "runs-on": "cancelled while it replayed",
                            "format": "every load has the format"}.items():
             with self.subTest(fault):
                 code, r = self.serve(fault=fault)
@@ -310,12 +321,16 @@ class ImageReplayCheck(unittest.TestCase):
         code, r = self.lanes()
         self.assertEqual(code, 0, r)
         self.assertEqual(r["opens_after_cancelled_group"], 1)
-        self.assertEqual(r["groups"]["both lanes of a group were cancelled"], [[1, 1, 0], [2, 0, 2]])
-        self.assertEqual(r["groups"]["one of two lanes was cancelled"], [[1, 1, 0], [2, 1, 1]])
+        self.assertEqual(r["groups"]["both lanes of a group were cancelled"], [[1, 1, 0, False], [2, 0, 2, False]])
+        self.assertEqual(r["groups"]["one of two lanes was cancelled"], [[1, 1, 0, False], [2, 1, 1, False]])
+
+    def test_lanes_wait_for_a_late_group_line(self):
+        code, r = self.lanes(fault="slow-log")
+        self.assertEqual(code, 0, r)
 
     def test_lanes_catch_every_fault(self):
         for fault, why in {"mixed": "the same picture as alone", "serial": "two requests alternate", "group-error": "one of two lanes was cancelled",
-                           "format": "has the format asked for", "short": "asked for 8"}.items():
+                           "format": "has the format asked for", "short": "asked for 8", "two-pictures": "received 2"}.items():
             with self.subTest(fault):
                 code, r = self.lanes(fault=fault)
                 self.assertEqual(code, 1)

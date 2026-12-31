@@ -42,7 +42,7 @@ import zlib
 
 APPLE = "A bright red apple on a white table, studio photograph."
 RECOLOR = "Change the red square to a blue square. Keep the white background."
-REPLAY = re.compile(r"^image replay programs=(\d+) command_pages=(\d+) hits=(\d+) late=(\d+) unkept=(\d+) capacity_fallback=(true|false)$", re.M)
+REPLAY = re.compile(r"^image replay programs=(\d+) command_pages=(\d+) hits=(\d+) replayed_steps=(\d+) late=(\d+) unkept=(\d+) capacity_fallback=(true|false)$", re.M)
 FLOW = re.compile(r"^image flow precision=(\w+) native_fp8=(true|false) lanes=(\d+) matrix_attention=(true|false) replay=(true|false)$", re.M)
 GROUP = re.compile(r"^image group requests=(\d+) pictures=(\d+) cancelled=(\d+) failed=(true|false)$", re.M)
 PLAN = re.compile(r"HBM before the open: ([\d.]+) GiB free for a ([\d.]+) GiB plan")
@@ -123,7 +123,7 @@ def replay_line(log):
     found = REPLAY.findall(log)
     need(len(found) == 1, f"{len(found)} replay lines for one render")
     *counts, fallback = found[0]
-    return dict(zip(("programs", "command_pages", "hits", "late", "unkept"), map(int, counts)), capacity_fallback=fallback == "true")
+    return dict(zip(("programs", "command_pages", "hits", "replayed_steps", "late", "unkept"), map(int, counts)), capacity_fallback=fallback == "true")
 
 
 def check_path(replay, on, steps):
@@ -132,11 +132,13 @@ def check_path(replay, on, steps):
     if not on:
         need(not any(replay.values()), f"replay ran although off: {replay}")
         return
-    kept, hits = replay["programs"], replay["hits"]
+    kept, hits, full = replay["programs"], replay["hits"], replay["replayed_steps"]
     need(kept > 0 and hits > 0, f"replay did not run: {replay}")
     need(not replay["unkept"] and not replay["capacity_fallback"], f"replay ran out of command pages: {replay}")
-    # The first step prepares the programs, every later one must find them all.
-    need(not replay["late"] and hits >= kept * (steps - 1), f"later steps prepared programs again: {replay} over {steps} steps")
+    # The first step prepares the programs. The engine counts a later step only when it used every one of them.
+    # The total cannot tell, because the first step may use a program many times.
+    need(not replay["late"], f"later steps prepared programs: {replay} over {steps} steps")
+    need(full == steps - 1 and hits >= kept * full, f"not every later step used every program: {replay} over {steps} steps")
 
 
 def timing(log):
@@ -295,6 +297,8 @@ def pair(args):
         need([f[:3] + f[4:] for f in arm["flow"]] == [(args.precision, native, "1", str(name == "on").lower())],
              f"{name} loaded {arm['flow']}")
         check_path(arm["replay"], name == "on", count)
+    attention = {name: [f[3] for f in arm["flow"]] for name, arm in arms.items()}
+    need(attention["off"] == attention["on"], f"the arms differ in more than replay, matrix attention was {attention}")
     for engine in engines:
         engine.check_phases()
 
@@ -314,6 +318,9 @@ def paired_png(folder, wanted):
     data = (folder / "off/image.png").read_bytes()
     need(sha(data) == results["off"]["png_sha256"], f"{folder} has another PNG than its results")
     return data
+
+
+LATE_LINE_S = 30
 
 
 class Stream:
@@ -366,6 +373,10 @@ class Stream:
             need(self.arrived.get(timeout=900) is not None, f"stream ended after {len(self.steps)} steps: {self.error} {self.data}")
 
     def leave(self):
+        # A stream that ended with the last event is noticed now, far sooner than another step takes.
+        self.thread.join(.05)
+        need(self.thread.is_alive() and self.error is None and not self.data,
+             f"the stream ended by itself after {len(self.steps)} steps: {self.error} {str(self.data)[:300]}")
         self.socket.shutdown(socket.SHUT_RDWR)
         self.thread.join(60)
         need(not self.thread.is_alive() and not self.data and len(self.steps) < self.asked, "the request was over before it was cancelled")
@@ -376,6 +387,7 @@ class Stream:
         need([i for i, _ in self.steps] == list(range(1, self.asked + 1)),
              f"progress arrived as {[i for i, _ in self.steps]} of {self.asked}")
         need(len(self.data) == 2 and self.data[1] == {"done": True} and "data" in self.data[0], f"stream ended with {str(self.data)[:300]}")
+        need(len(self.data[0]["data"]) == 1, f"asked for one picture, received {len(self.data[0]['data'])}")
         data = base64.b64decode(self.data[0]["data"][0]["b64_json"], validate=True)
         need(png_size(data) == self.size, f"PNG is {png_size(data)}, asked for {self.size}")
         return data
@@ -446,7 +458,19 @@ class Server(Engine):
         png = stream.png()
         self.quiet()
         return png, {"wall_s": round(time.monotonic() - began, 3), "step_ms": stream.step_ms(), "png_sha256": sha(png),
-                     "opens": self.opens(), "replay": replay_line(self.log(start))}
+                     "opens": self.opens(), "replay": self.replay(start)}
+
+    def replay(self, start):
+        self.lines(REPLAY, start, 1)
+        return replay_line(self.log(start))
+
+    def lines(self, pattern, start, count):
+        """The engine's lines of this kind since `start`. They may follow the reply, so wait for `count` of them."""
+        try:
+            self.wait("engine line", lambda: len(pattern.findall(self.log(start))) >= count, LATE_LINE_S)
+        except Failed:
+            need(self.child.poll() is None, "engine ended")
+        return pattern.findall(self.log(start))
 
     def at(self):
         """The end of the log, to read later only what one request left there."""
@@ -526,8 +550,9 @@ def serve(args):
         gone.leave()
         server.quiet()
         server.wait("unload after the cancellation", lambda: server.loaded() == [], 180)
-        ended = note.pictures["cancelled"] = {"steps_seen": len(gone.steps), "replay": replay_line(server.log(start))}
-        note.check("cancelled while it replayed", ended["replay"]["programs"] > 0 and ended["replay"]["hits"] > 0)
+        ended = note.pictures["cancelled"] = {"steps_seen": len(gone.steps), "replay": server.replay(start)}
+        # The client saw three steps, so two were replayed. All seven would mean that nobody stopped it.
+        note.check("cancelled while it replayed", ended["replay"]["programs"] > 0 and 2 <= ended["replay"]["replayed_steps"] < 7)
         picture("other-grid-after-cancel", wide, like=b)
         note.check("a cancellation opens the card again once", server.opens() == 2 and server.loaded() == [first])
 
@@ -578,9 +603,9 @@ def lanes(args):
         def groups(label, start, *want):
             """The groups that ended since `start`, as (requests, pictures, cancelled). None may have failed."""
             server.quiet()
-            seen = [tuple(map(int, g[:3])) for g in GROUP.findall(server.log(start)) if g[3] == "false"]
+            seen = [(*map(int, g[:3]), g[3] == "true") for g in server.lines(GROUP, start, len(want))]
             args.results.setdefault("groups", {})[label] = seen
-            note.check(label, seen == list(want) and len(GROUP.findall(server.log(start))) == len(want))
+            note.check(label, seen == [(*w, False) for w in want])
 
         loads = server.check_formats(args.models, args.lanes)
         start = server.at()
@@ -619,6 +644,7 @@ def lanes(args):
         note.check("a new worker loads again", server.opens() == opens + 1 and server.loaded() == [name])
         log = server.log()
         args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), phases=server.check_phases())
+        note.check("no other group ran", len(server.lines(GROUP, 0, 8)) == 8)
         note.check("every load has the format asked for, and several lanes never replay",
                    args.results["flow"] == [loads[name]] * (opens + 1) and not REPLAY.search(log))
 

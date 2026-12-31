@@ -967,7 +967,7 @@ impl Device<'_> {
             && self.model.lanes == 1
             && self.mod_row.is_none()
             && p.kv.iter().all(|kv| kv.rows <= BANK);
-        self.programs.later = step > 0;
+        self.programs.begin_step(step);
         for (i, kv) in p.kv.iter().enumerate() {
             self.layer(i, n, Some(kv), None)?;
             if let Some(bytes) = trace.as_mut() {
@@ -975,6 +975,7 @@ impl Device<'_> {
             }
         }
         self.programs.active = false;
+        self.programs.end_step();
         self.output_rows(n, step, delta, None)
     }
 
