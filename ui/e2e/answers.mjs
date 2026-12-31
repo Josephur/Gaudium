@@ -6,7 +6,8 @@
 // Checks (exit status 0 when all pass): one answer is the default and asks for no `n`; three answers stream interleaved into
 // three branches that can be read while they are written; the chat goes on from the one on the screen; a reload keeps all of them;
 // no tool runs before the chat goes on with the answer that asks for it, then only that one's, and the next request asks for one
-// answer; Stop keeps what was written; a refused request leaves one reply with the reason; the panel says what does not go together.
+// answer; Stop keeps what was written, also with a gap in the tool calls; ends that only the last event names reach every answer; the
+// card's record is shown with the first answer alone; a refused request leaves one reply with the reason; the panel says what does not go together.
 import { createServer } from 'node:http';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,7 +18,7 @@ import { attach, findChrome, launch, sleep } from './browser.mjs';
 const UI = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const arg = (name) => { const i = process.argv.indexOf('--' + name); return i < 0 ? '' : process.argv[i + 1]; };
 const MODEL = 'Alpha-12B', MOST = 4;
-const s = { chats: [], cut: 0, hold: false };   // the bodies of the chat requests; how many streams the page closed; a stream that waits
+const s = { chats: [], cut: 0, hold: false, events: new Set() };   // the bodies of the chat requests; how many streams the page closed; a stream that waits
 const engine = { type: 'engine', available: true, state: 'ready', resident: MODEL, state_for_s: 1, models: [{ id: MODEL, state: 'ready', resident: true, precision: 'bf16', n_ctx: 32768 }] };
 const hello = { type: 'hello', model: MODEL, state: 'ready', n_ctx: 32768, precision: 'bf16', api: {}, supports_inject: false };
 const timings = (n) => ({ prompt_n: 20, cache_n: 0, prompt_ms: 9, predicted_n: n, predicted_ms: 10 * n, launches: n });
@@ -29,20 +30,25 @@ async function chat(body, res) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream' });
   let open = true; res.on('close', () => { if (open) { open = false; s.cut++; } });
   const say = (index, delta, more = {}, finish = null) => { if (open) res.write(`data: ${JSON.stringify({ id: `chatcmpl-${s.chats.length}`, object: 'chat.completion.chunk', model: MODEL, choices: [{ index, delta, finish_reason: finish }], ...more })}\n\n`); };
+  const gap = /gap/.test(asked.content), bare = /bare/.test(asked.content);   // a second tool call without the first; ends and numbers in the last event alone
+  const job = s.chats.length, publish = (e) => { for (const r of s.events) r.write(`data: ${JSON.stringify(e)}\n\n`); };
+  publish({ type: 'request', id: `chatcmpl-${job}`, job, phase: 'decode' });
   const wantsTool = asked.role === 'user' && /tool/.test(asked.content);
   const words = (i) => (asked.role === 'tool' ? ['The', ' tool', ' said', ' so.'] : ['Answer', ` ${seed + i}`, ' is', ' here.']);
   for (let i = 0; i < n; i++) say(i, { role: 'assistant', content: '' });
-  for (let i = 0; i < n; i++) say(i, { reasoning_content: `Thought ${seed + i}.` }, { timings: timings(1) });
+  for (let i = 0; i < n; i++) say(i, { reasoning_content: `Thought ${seed + i}.` }, bare ? {} : { timings: timings(1) });
+  publish({ type: 'live', job, record: { profile: { step_ms: 10, hbm: { gbps: 1234, read_gbps: 1000, write_gbps: 234 }, split_ms: { verify: 9, drafts: 0, readout: 1, other: 0 } } } });
+  if (gap) say(1, { tool_calls: [{ index: 1, id: 'late', type: 'function', function: { name: 'get_datetime', arguments: '{' } }] });
   for (let k = 0; k < 4 && open; k++) {
-    for (let i = n - 1; i >= 0; i--) if (!(wantsTool && i > 0)) say(i, { content: words(i)[k] }, { timings: timings(k + 2) });
+    for (let i = n - 1; i >= 0; i--) if (!(wantsTool && i > 0)) say(i, { content: words(i)[k] }, bare ? {} : { timings: timings(k + 2) });
     if (k === 1) while (s.hold && open) await sleep(20);
     await sleep(30);
   }
   if (wantsTool) for (let i = 1; i < n; i++) say(i, { tool_calls: [{ index: 0, id: `call_${i}`, type: 'function', function: { name: 'get_datetime', arguments: '{}' } }] }, { timings: timings(5) });
-  const finish = (i) => (wantsTool && i > 0 ? 'tool_calls' : 'stop');
-  for (let i = 0; i < n - 1; i++) say(i, {}, {}, finish(i));
+  const finish = (i) => (bare && i === 1 ? 'length' : wantsTool && i > 0 ? 'tool_calls' : 'stop');
+  if (!bare) for (let i = 0; i < n - 1; i++) say(i, {}, {}, finish(i));
   const details = { method: '0', sampling: { greedy: false, temperature: 0.7, seed }, ...(n > 1 ? { n, generations: n, choices: Array.from({ length: n }, (_, i) => ({ index: i, seed: seed + i, completion_tokens: 5, finish_reason: finish(i), prompt_ms: 9, reused_tokens: 0, decode_tok_s: 100 })) } : {}) };
-  say(n - 1, {}, { usage: { prompt_tokens: 20, completion_tokens: 5 * n, total_tokens: 20 + 5 * n }, timings: timings(5), gaudium: details }, finish(n - 1));
+  say(n - 1, {}, { usage: { prompt_tokens: 20, completion_tokens: 5 * n, total_tokens: 20 + 5 * n }, timings: timings(5), gaudium: details }, bare ? null : finish(n - 1));
   if (open) { open = false; res.end('data: [DONE]\n\n'); }
 }
 
@@ -58,7 +64,7 @@ const server = createServer(async (req, res) => {
     } catch { json({ error: { message: 'no such file' } }, 404); }
     return;
   }
-  if (path === '/gaudium/events') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); for (const e of [hello, engine]) res.write(`data: ${JSON.stringify(e)}\n\n`); return; }
+  if (path === '/gaudium/events') { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); for (const e of [hello, engine]) res.write(`data: ${JSON.stringify(e)}\n\n`); s.events.add(res); res.on('close', () => s.events.delete(res)); return; }
   if (path === '/props') return json({ model_alias: MODEL, max_choices: MOST, default_generation_settings: { n_ctx: 32768, params: { temperature: 0.7 } } });
   if (path === '/gaudium/engine') return json(engine);
   let text = ''; for await (const c of req) text += c;
@@ -149,6 +155,31 @@ try {
     for (let i = 0; s.cut === cut && i < 50; i++) await sleep(20);
     same([s.cut - cut, await branch(), await text()], [1, '1/3', 'Answer 100'], 'the first answer');
     await next('2/3'); same([await text(), await page.eval(`${LAST}.textContent.includes('Stopped.')`)], ['Answer 101', true], 'the second answer');
+  });
+  await check('Stop with a gap in the tool calls of one answer still saves all of them', async () => {
+    await newChat(); s.hold = true;
+    await page.send_message('Mind the gap');
+    await page.until(`${LAST}?.textContent.includes('Answer 100')`, 'the first words');
+    await page.eval(`document.querySelector('button.send[title^="Stop"]').click()`); await page.idle(); s.hold = false;
+    await next('2/3'); same(await page.eval(`[${LAST}.querySelectorAll('.tool').length, ${LAST}.textContent.includes('Stopped.')]`), [1, true], 'the answer with the gap');
+    await next('3/3'); same(await text(), 'Answer 102', 'the answer behind it');
+  });
+  await check('ends and numbers that only the last event names reach every answer', async () => {
+    await newChat(); await page.send_message('A bare stream'); await page.idle();
+    const seen = () => page.eval(`[!!${LAST}.querySelector('.err'), /Stopped at the token limit/.test(${LAST}.textContent), /5 tokens/.test(${LAST}.textContent)]`);
+    same(await seen(), [false, false, true], 'the first answer'); await next('2/3'); same(await seen(), [false, true, true], 'the second answer');
+  });
+  await check('the record of the card is shown with the first answer alone', async () => {
+    await newChat(); s.hold = true; await page.send_message('Measure');
+    const READOUT = `(document.querySelector('.dock .ro-bars')?.textContent || '')`;
+    await page.until(`${READOUT}.includes('1.23 TB/s')`, 'the live record of the first answer');
+    await next('2/3'); await page.until(`${READOUT}.includes('measured with the first answer')`, 'the reason beside the second answer', 3000);
+    s.hold = false; await page.idle();
+    const past = async () => { await page.eval(`{ const b = ${LAST}.querySelector('.stats-line .more'); if (b.getAttribute('aria-expanded') !== 'true') b.click(); }`); await page.until(`!!${LAST}.querySelector('.ro-bars')`, 'the readout'); return page.eval(`${LAST}.querySelector('.ro-bars').textContent.includes('1.23 TB/s')`); };
+    same(await past(), false, 'the second answer has the record'); await next('3/3'); same(await past(), false, 'the third answer has the record');
+    await page.eval(`${LAST}.querySelector('.branch [title="Previous branch"]').click()`); await page.until(`${LAST}.querySelector('.branch').textContent.trim() === '2/3'`, 'the way back');
+    await page.eval(`${LAST}.querySelector('.branch [title="Previous branch"]').click()`); await page.until(`${LAST}.querySelector('.branch').textContent.trim() === '1/3'`, 'the first answer');
+    same(await past(), true, 'the first answer has the record');
   });
   await check('a number the server refuses is marked, and leaves one reply with the reason', async () => {
     const said = await set([['s-answers', '9']]);

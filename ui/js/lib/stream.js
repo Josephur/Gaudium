@@ -110,6 +110,10 @@ export function applyChunk(seg, data, now = 0) {
   return applyEvent(seg, j, j.choices && j.choices[0], now);
 }
 
+// The stream is over: its tool calls as a list without gaps. A call whose first piece never came (the user stopped, the stream broke)
+// leaves a hole in front of the later ones.
+export function wholeCalls(seg) { seg.toolCalls = Object.values(seg.toolCalls); }
+
 // Apply one event `j` to a segment. `ch`: the entry of its `choices` that belongs to this segment, if any.
 export function applyEvent(seg, j, ch, now = 0) {
   if (j.error) { seg.error = { message: j.error.message || String(j.error), code: j.error.code, type: j.error.type }; return { seg, changed: true, error: true }; }

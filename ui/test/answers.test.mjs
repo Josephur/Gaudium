@@ -1,9 +1,10 @@
 // Unit tests of several answers to one message (no DOM, no server): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { applyAnswers, newAnswers, answersIn, answersMax, endAnswers, addAnswers, dropAnswers, shownAnswer, holdCalls, heldCalls } from '../js/lib/answers.js';
+import { applyAnswers, newAnswers, answersIn, answersMax, endAnswers, addAnswers, dropAnswers, shownAnswer, ofFirst, recordOf, holdCalls, heldCalls } from '../js/lib/answers.js';
 import { newConversation, addChild, activePath, pathTo, siblings, switchSibling, toApiMessages } from '../js/lib/tree.js';
 import { finalStats } from '../js/lib/stats.js';
+import { hbmLine } from '../js/lib/profile.js';
 import { DEFAULTS } from '../js/lib/settings.js';
 import { OPTIONS, blocked, replyFields, answersNote, withOption, settingsFor, changedOptions, resetOptions } from '../js/lib/options.js';
 import { buildBody, streamAnswers } from '../js/lib/api.js';
@@ -27,7 +28,7 @@ test('interleaved chunks: each answer keeps its own text, reasoning, tool calls,
     chunk(2, call('call_c')), chunk(0, { content: 'a' }, { timings: times(2, 20) }), chunk(0, {}, {}, 'length'), chunk(1, {}, {}, 'stop'), lastChunk(3, 'tool_calls'), '[DONE]');
   assert.deepEqual(segs.map((g) => [g.reasoning, g.content, g.toolCalls.map((c) => c.id), g.finish, g.done]),
     [['', 'Aa', [], 'length', true], ['b thinks', 'B', [], 'stop', true], ['', '', ['call_c'], 'tool_calls', true]]);
-  assert.deepEqual(segs.map((g) => g.samples.map((x) => x.n)), [[1, 2, 4], [2, 3, 5], []]);
+  assert.deepEqual(segs.map((g) => g.samples.map((x) => x.n)), [[1, 2, 4], [2, 3, 5], [6]]);
 });
 
 test('the end of the request: what the server measured on the first answer stays there, each gets its own seed and counts', () => {
@@ -46,6 +47,36 @@ test('the answers of a greedy request are one generation: all of it is true of e
   const last = lastChunk(2); last.gaudium.generations = 1; last.gaudium.choices.forEach((c) => { c.seed = null; delete c.loop_guard; });
   const segs = feed(newAnswers(2), chunk(0, { content: 'x' }), chunk(1, { content: 'x' }), last);
   assert.deepEqual(segs.map((g) => [g.gaudium.aseq, g.timings.predicted_n, g.gaudium.sampling.seed]), [['11', 4, null], ['11', 4, null]]);
+});
+
+test('an answer whose own chunks name no end and no numbers gets both from the last event', () => {
+  const last = lastChunk(2); last.choices = []; last.gaudium.choices[0].finish_reason = 'stop'; last.gaudium.choices[1].finish_reason = 'length';
+  const segs = feed(newAnswers(2), chunk(0, { content: 'A' }), chunk(1, { content: 'B' }), last, '[DONE]');
+  endAnswers(segs);
+  assert.deepEqual(segs.map((g) => [g.finish, g.error, finalStats(g).n]), [['stop', null, 4], ['length', null, 5]]);
+  // with ends of their own and `timings_per_token` off: the counts of the list
+  const plain = lastChunk(2); plain.gaudium.choices[1].completion_tokens = 1;
+  const two = feed(newAnswers(2), chunk(0, { content: 'A' }), chunk(1, { content: 'B' }), chunk(0, {}, {}, 'stop'), plain, '[DONE]');
+  assert.deepEqual(two.map((g) => { const s = finalStats(g); return [s.n, s.promptN, s.cacheN, s.perStep, g.usage.completion_tokens]; }), [[4, 10, 0, 2, 4], [1, 2, 8, null, 1]]);
+  // an end that came with the answer's own chunk stays
+  assert.deepEqual(feed(newAnswers(2), chunk(0, {}, {}, 'tool_calls'), last)[0].finish, 'tool_calls');
+});
+
+test('a tool call that came before the one in front of it does not break the end of the others', () => {
+  const late = { tool_calls: [{ index: 1, id: 'second', function: { name: 'f', arguments: '{' } }] };
+  const segs = feed(newAnswers(3), chunk(0, { content: 'A' }), chunk(1, late), chunk(2, { content: 'C' }));
+  assert.equal(endAnswers(segs, { aborted: true }), true);
+  for (const g of segs) holdCalls(g);
+  assert.deepEqual(segs.map((g) => [g.content, g.finish, g.toolCalls.map((c) => [c.id, c.status])]), [['A', 'cancelled', []], ['', 'cancelled', [['second', 'skipped']]], ['C', 'cancelled', []]]);
+  assert.equal(JSON.stringify(segs[1].toolCalls).includes('null'), false);
+});
+
+test('the record of the card stays with the generation it was taken on', () => {
+  const rec = { profile: { step_ms: 5 } };
+  const of = (generations) => { const last = lastChunk(3); last.gaudium.generations = generations; return feed(newAnswers(3), last); };
+  assert.deepEqual(of(3).map((g, i) => [ofFirst(g, i), recordOf(g, i, rec) === rec]), [[true, true], [false, false], [false, false]]);
+  assert.deepEqual(of(1).map(ofFirst), [true, true, true]);   // the copies of a greedy request
+  assert.match(hbmLine(recordOf(of(3)[1], 1, rec).profile, true).text, /measured with the first answer/);
 });
 
 test('several choices in one event, a choice without an index, and progress for all', () => {
@@ -112,7 +143,7 @@ test('answers become branches behind the first, and the chat goes on from any of
 test('the screen follows the answer the reader looks at', () => {
   const st = { msgId: 'a', seg: 1, phase: 'sending', rec: 'card', answers: [{ id: 'a', seg: 'A', phase: 'answering' }, { id: 'b', seg: 'B', phase: 'thinking' }] };
   const seen = (id) => { const x = shownAnswer(st, [{ id: 'u' }, { id }]); return [x.msgId, x.seg, x.phase, x.rec]; };
-  assert.deepEqual([seen('b'), seen('elsewhere')], [['b', 'B', 'thinking', 'card'], ['a', 'A', 'answering', 'card']]);
+  assert.deepEqual([seen('b'), seen('elsewhere')], [['b', 'B', 'thinking', recordOf({}, 1)], ['a', 'A', 'answering', 'card']]);
   const one = { msgId: 'a', seg: 'A' };
   assert.equal(shownAnswer(one, []), one);
   assert.equal(shownAnswer(null, []), null);

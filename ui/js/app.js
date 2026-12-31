@@ -28,8 +28,8 @@ import { loadInfo } from './lib/setup.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
-import { newSegment } from './lib/stream.js';
-import { answersIn, answersMax, newAnswers, endAnswers, addAnswers, dropAnswers, shownAnswer, holdCalls, heldCalls } from './lib/answers.js';
+import { newSegment, wholeCalls } from './lib/stream.js';
+import { answersIn, answersMax, newAnswers, endAnswers, addAnswers, dropAnswers, shownAnswer, ofFirst, recordOf, holdCalls, heldCalls } from './lib/answers.js';
 import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { ownPage, isOld, keepForReload, takeKept, lossText } from './lib/oldpage.js';
 import { OldPageNotice } from './ui/oldpage.js';
@@ -341,6 +341,7 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
       },
     });
   } catch (e) { err = e; seg = st.seg; }
+  if (seg) wholeCalls(seg);
   const aborted = signal.aborted;
   if (seg && !seg.finish && aborted) seg.finish = 'cancelled';
   if (err && !aborted) seg = { ...(seg || newSegment()), error: friendlyError(err, { canCompact }) };
@@ -388,10 +389,10 @@ async function answersPass(st, convId, aid, body, n, { canCompact = true } = {})
     const seg = segs[i], x = getConv(convId); if (!x || !x.messages[id]) return;
     if (seg.toolCalls.length && !aborted) adoptInterfaces(seg, new Set(syncRuntime(null, blocksOfPath(pathTo(x.messages, id), { id, seg })).surfaces.keys()));
     holdCalls(seg);
-    const fin = finishSegment(seg, st, offered);
+    const fin = finishSegment(seg, { rec: recordOf(seg, i, st.rec) }, offered);
     mutate(convId, (c, m) => ({ messages: update(m, id, { segments: [fin] }) }));
   });
-  if (several && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgIds: kept, seg: 0, job: st.job, until: Date.now() + 6000 };
+  if (several && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgIds: kept.filter((_, i) => ofFirst(segs[i], i)), seg: 0, job: st.job, until: Date.now() + 6000 };
   return { seg: segs[0], aborted, segIndex: 0, hasAny: true, overflow: !several && !!(segs[0].error && segs[0].error.overflow) };
 }
 

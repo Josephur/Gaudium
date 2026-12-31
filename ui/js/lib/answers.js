@@ -1,7 +1,7 @@
 // Several answers to one message (`n` of a chat request): the one stream of the server, told apart by `choices[].index`, and the
 // branches the answers become. Pure (no DOM), unit-tested. Each answer has a segment of its own (lib/stream.js), so its text,
 // reasoning, tool calls, end and numbers never mix with those of another one.
-import { newSegment, applyEvent } from './stream.js';
+import { newSegment, applyEvent, wholeCalls } from './stream.js';
 import { addChild, removeSubtree } from './tree.js';
 
 export const MAX_ANSWERS = 64;   // no server takes more
@@ -18,18 +18,19 @@ const SHARED = ['method', 'engine_method', 'queued_ms', 'draft_tokens', 'vision'
 
 // The last chunk's details, numbers and token counts as they are for answer `i` of `n`. The server writes them for the first
 // generation and lists every answer beside them (docs/server.md 7.7); the answers of a greedy request share one generation.
-function endOf(j, i, n) {
+// `streamed`: the numbers the answer's own chunks brought, if any. `finish`: how it ended, for one whose chunks did not say.
+function endOf(j, i, n, streamed) {
   const { choices, n: _n, generations, ...details } = j.gaudium;
   const own = (Array.isArray(choices) ? choices : []).find((c) => isObj(c) && c.index === i) || null;
-  const first = i % (generations >= 1 ? generations : n) === 0;
-  const g = first ? details : Object.fromEntries(SHARED.filter((k) => k in details).map((k) => [k, details[k]]));
+  const generation = i % (generations >= 1 ? generations : n), first = generation === 0;
+  const g = { ...(first ? details : Object.fromEntries(SHARED.filter((k) => k in details).map((k) => [k, details[k]]))), generation };
   if (own && isObj(g.sampling)) g.sampling = { ...g.sampling, seed: own.seed ?? null };
   if (own && own.loop_guard) g.loop_guard = own.loop_guard;
   const out = { gaudium: g };
   if (first && j.timings) out.timings = j.timings;
+  else if (own) out.timings = ownTimings(streamed || {}, { ...own, prompt: isObj(j.usage) ? j.usage.prompt_tokens : null });
   if (isObj(j.usage) && own) out.usage = { ...j.usage, completion_tokens: own.completion_tokens, total_tokens: (j.usage.prompt_tokens || 0) + (own.completion_tokens || 0) };
-  if (!first && own) out.own = { ...own, prompt: isObj(j.usage) ? j.usage.prompt_tokens : null };
-  return out;
+  return { event: out, finish: own && typeof own.finish_reason === 'string' ? own.finish_reason : null };
 }
 // The numbers of an answer that is not the first: the ones it streamed, brought to its end. Tokens after
 // the last measurement leave the number of steps unknown: it is then not shown.
@@ -67,9 +68,9 @@ export function applyAnswers(segs, data, now = 0) {
   if (none && j.prompt_progress) for (const i of every()) give(i, { prompt_progress: j.prompt_progress }, null);
   if (none && !last && j.timings) give(0, { timings: j.timings }, null);
   if (last) for (const i of every()) {
-    const { own, ...event } = endOf(j, i, n);
-    if (own && segs[i].timings) event.timings = ownTimings(segs[i].timings, own);
+    const { event, finish } = endOf(j, i, n, segs[i].timings);
     give(i, event, null);
+    if (finish && !segs[i].finish && !segs[i].error) segs[i].finish = finish;
   }
   // the live readouts follow the first answer, whichever answer's chunk brings them
   if (j.gaudium_insight) give(0, { gaudium_insight: j.gaudium_insight }, null);
@@ -80,6 +81,7 @@ const wrote = (g) => !!(g.content || g.reasoning || g.toolCalls.length);
 // The stream is over: every answer gets its end. `aborted`: the user stopped it. `error`: what broke it. Returns whether there is
 // more than one answer to show: not when the request failed or was stopped before any of them began.
 export function endAnswers(segs, { aborted = false, error = null } = {}) {
+  segs.forEach(wholeCalls);
   const came = segs.some((g) => wrote(g) || !!g.finish);
   for (const g of segs) {
     if (g.finish || g.error) continue;
@@ -105,12 +107,16 @@ export function dropAnswers(messages, aid, ids) {
   for (const id of ids) m = removeSubtree(m, id);
   return away ? { ...m, [parent]: { ...m[parent], active: aid } } : m;
 }
+// The card's record of a request (HBM flow, step split) follows its first generation. The other answers say so instead of showing it.
+const NOT_MEASURED = { profile: { hbm_why: 'the card is measured with the first answer' } };
+export const ofFirst = (g, i) => i === 0 || !!(g && g.gaudium && g.gaudium.generation === 0);
+export const recordOf = (g, i, rec) => (ofFirst(g, i) ? rec : NOT_MEASURED);
 // The answer of a running request that the reader looks at (`path`: the shown messages), over what all of them share.
 export function shownAnswer(st, path) {
   if (!st || !st.answers) return st;
-  const a = st.answers.find((x) => path.some((m) => m.id === x.id)) || st.answers[0];
-  const { id, ...own } = a;
-  return { ...st, ...own, msgId: id };
+  const i = Math.max(0, st.answers.findIndex((x) => path.some((m) => m.id === x.id)));
+  const { id, ...own } = st.answers[i];
+  return { ...st, ...(ofFirst(own.seg, i) ? {} : { rec: recordOf(own.seg, i), sections: null, switchStep: null }), ...own, msgId: id };
 }
 
 // ------------------------------------------------------------------------------------------------- tools

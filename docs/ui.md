@@ -254,7 +254,8 @@ say it, and refuses a number that is too high with its limit.
 - Each answer is a branch of the chat, beside the ones a regenerated reply makes. They are written together, and
   the arrows switch between them already while they are. The next message goes on from the answer on the screen.
 - Each keeps its own text, reasoning, end, seed and numbers. The live model insights, the prefix details and the
-  record of each step belong to the first answer. Ghost drafts are not shown.
+  record of each step belong to the first answer, and so does the card's record (HBM flow, step split): the others
+  say that it is measured there. Ghost drafts are not shown.
 - **Tools** do not run by themselves for one answer among several. An answer that asks for one says so and has a
   button, **Continue with this answer**. Only then its tools run, with the same question before each as always.
   If you write a message there instead, the model is told that the tool was not run.
