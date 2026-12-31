@@ -773,6 +773,10 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM\n\
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\
+         \x20                       GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route multi-chunk V2 FP8-143 SRAM-B\n\
+         \x20                       expert slots with Compact MME trains that skip empty slots and clip\n\
+         \x20                       partial slot rows when both MME controllers support SRAM-B and pitches\n\
+         \x20                       (default 1; set 0 to force static FP32 products),\n\
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\

@@ -1,0 +1,269 @@
+//! Formally proved SRAM bank bounds, 2-row FP8 route-word encoding, and run-table chunking for V2 routed MoE.
+//!
+//! Where a Rust caller fails closed over out-of-range inputs or 64-bit overflow, these return `None` or `NO_NUMBER`.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+pub(crate) const NO: u8 = 0;
+pub(crate) const YES: u8 = 1;
+/// A sum on the way does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+fn yes(it: bool) -> u8
+    ensures { (it ≡ true → result ≡ 1) × (it ≡ false → result ≡ 0) }
+{
+    if it { YES } else { NO }
+}
+
+/// `a * b`, with monotonicity witness on `None`.
+#[inline(always)]
+fn times(a: u64, b: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ a * b }
+    ensures none { result ≡ None → 18446744073709551615 < a * b }
+    ensures nor_a_multiple { (m : ℕ) → result ≡ None → 0 < m → 18446744073709551615 < m * (a * b) }
+{
+    product(a, b)
+}
+
+/// `at + i * each`: slice `i` of `parts` slices of `each` words from `at` on.
+#[inline(always)]
+fn slice_off(at: u64, i: u64, parts: u64, each: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ at + i * each }
+    ensures inside { (r : ℕ) → result ≡ Some r → i < parts → (at ≤ r) × (r + each ≤ at + parts * each) }
+    ensures none { result ≡ None → 18446744073709551615 < at + i * each }
+{
+    let Some(rel) = times(i, each) else { return None };
+    sum(at, rel)
+}
+
+/// Whether two equal V2 `SRAM-B` weight banks of `bank_bytes` fit disjointly and 256-byte aligned inside
+/// `[0, arena_bytes)` while leaving `[sram_bytes - scal_barrier, sram_bytes)` untouched for SCAL.
+pub(crate) fn sram_banks_fit(sram_bytes: u64, scal_barrier: u64, arena_bytes: u64, bank_bytes: u64) -> u8
+    ensures non_empty_aligned { result ≡ 1 → (0 < bank_bytes) × (bank_bytes % 256 ≡ 0) }
+    ensures disjoint_inside_arena { result ≡ 1 → bank_bytes + bank_bytes ≤ arena_bytes }
+    ensures preserves_scal_barrier { result ≡ 1 → arena_bytes + scal_barrier ≤ sram_bytes }
+    ensures below_scal_barrier { result ≡ 1 → bank_bytes + bank_bytes + scal_barrier ≤ sram_bytes }
+    ensures each {
+        0 < bank_bytes → bank_bytes % 256 ≡ 0 → bank_bytes + bank_bytes ≤ arena_bytes →
+        arena_bytes + scal_barrier ≤ sram_bytes → sram_bytes ≤ 18446744073709551615 → result ≡ 1
+    }
+    ensures no_number {
+        result ≡ 2 → (18446744073709551615 < bank_bytes + bank_bytes) ⊎ (18446744073709551615 < arena_bytes + scal_barrier)
+    }
+    ensures flag { result ≤ 2 }
+{
+    let Some(two_banks) = sum(bank_bytes, bank_bytes) else { return NO_NUMBER };
+    let Some(with_barrier) = sum(arena_bytes, scal_barrier) else { return NO_NUMBER };
+    yes(bank_bytes > 0 && bank_bytes % 256 == 0 && two_banks <= arena_bytes && with_barrier <= sram_bytes)
+}
+
+/// Encodes one V2 FP8-143 2-row-split `CompactTrain` route word for a slot holding `used` logical tokens (`0..=slot_rows`)
+/// mapped to bank expert index `bank_slot` (`0..w_exp`). Empty slots (`used == 0`) encode strictly as `0` (null skip).
+pub(crate) fn route_word(used: u64, slot_rows: u64, bank_slot: u64, w_exp: u64) -> Option<u64>
+    ensures valid_bounds {
+        (r : ℕ) → result ≡ Some r →
+        (0 < slot_rows) × (slot_rows ≤ 64) × (used ≤ slot_rows) × (0 < w_exp) × (w_exp ≤ 6) × (bank_slot < w_exp)
+    }
+    ensures empty_is_zero { result ≡ Some 0 → used ≡ 0 }
+    ensures zero_when_empty {
+        0 < slot_rows → slot_rows ≤ 64 → used ≡ 0 → 0 < w_exp → w_exp ≤ 6 → bank_slot < w_exp → result ≡ Some 0
+    }
+    ensures active_encoding {
+        (r : ℕ) → result ≡ Some r → 0 < used →
+        (r ≡ (2 * used) * 65536 + bank_slot) × (r / 65536 ≡ 2 * used) × (r % 65536 ≡ bank_slot) ×
+        (2 ≤ r / 65536) × (r / 65536 ≤ 128) × (r ≤ 4294967295)
+    }
+    ensures refused {
+        result ≡ None →
+        (slot_rows ≡ 0) ⊎ (64 < slot_rows) ⊎ (slot_rows < used) ⊎ (w_exp ≡ 0) ⊎ (6 < w_exp) ⊎ (w_exp ≤ bank_slot)
+    }
+{
+    if slot_rows == 0 || slot_rows > 64 || used > slot_rows || w_exp == 0 || w_exp > 6 || bank_slot >= w_exp {
+        return None;
+    }
+    if used == 0 {
+        return Some(0);
+    }
+    Some((2 * used) * 65536 + bank_slot)
+}
+
+/// Largest positive number of V2 waves (`w1 + w2`) that fit in one `PreparedDag` Compact Mode 3 run table of `max_runs`
+/// entries alongside `passthrough_runs` stock passthrough intervals.
+pub(crate) fn max_waves_per_dag(runs_per_wave: u64, passthrough_runs: u64, max_runs: u64) -> Option<u64>
+    ensures positive { (w : ℕ) → result ≡ Some w → (0 < runs_per_wave) × (0 < w) }
+    ensures fits_run_table { (w : ℕ) → result ≡ Some w → w * runs_per_wave + passthrough_runs ≤ max_runs }
+    ensures maximal { (w : ℕ) → result ≡ Some w → max_runs < (w + 1) * runs_per_wave + passthrough_runs }
+    ensures refused { result ≡ None → (runs_per_wave ≡ 0) ⊎ (max_runs < runs_per_wave + passthrough_runs) }
+{
+    if runs_per_wave == 0 || max_runs <= passthrough_runs {
+        return None;
+    }
+    let room = max_runs - passthrough_runs;
+    if room < runs_per_wave {
+        return None;
+    }
+    Some(room / runs_per_wave)
+}
+
+/// Total routed words consumed by `waves` V2 waves (`w1` followed by `w2`), with `w_exp` slots per wave and
+/// `(w1_cols, w2_cols)` column tiles per projection.
+pub(crate) fn chunk_route_words(waves: u64, w_exp: u64, w1_cols: u64, w2_cols: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ waves * (w_exp * w1_cols) + waves * (w_exp * w2_cols) }
+    ensures none { result ≡ None → 18446744073709551615 < waves * (w_exp * w1_cols) + waves * (w_exp * w2_cols) }
+{
+    let Some(w1_step) = times(w_exp, w1_cols) else {
+        if waves == 0 {
+            let Some(w2_step) = times(w_exp, w2_cols) else {
+                return Some(0);
+            };
+            let _ = w2_step;
+            return Some(0);
+        }
+        prove! { 0 < waves → 18446744073709551615 < waves * (w_exp * w1_cols) };
+        return None;
+    };
+    let Some(w2_step) = times(w_exp, w2_cols) else {
+        if waves == 0 {
+            return Some(0);
+        }
+        prove! { 0 < waves → 18446744073709551615 < waves * (w_exp * w2_cols) };
+        return None;
+    };
+    let Some(all_w1) = times(waves, w1_step) else { return None };
+    let Some(all_w2) = times(waves, w2_step) else { return None };
+    sum(all_w1, all_w2)
+}
+
+/// Word offset of wave `wave` (`0..waves`) for `w1` (`is_w2 == false`) or `w2` (`is_w2 == true`) behind `before_plain`
+/// stock passthrough MME descriptors.
+pub(crate) fn wave_route_off(
+    before_plain: u64,
+    wave: u64,
+    waves: u64,
+    w_exp: u64,
+    w1_cols: u64,
+    w2_cols: u64,
+    is_w2: bool,
+) -> Option<u64>
+    ensures valid_wave { (r : ℕ) → result ≡ Some r → wave < waves }
+    ensures w1_bounds {
+        (r : ℕ) → result ≡ Some r → is_w2 ≡ false →
+        (r ≡ before_plain + wave * (w_exp * w1_cols)) ×
+        (before_plain ≤ r) ×
+        (r + w_exp * w1_cols ≤ before_plain + waves * (w_exp * w1_cols))
+    }
+    ensures w2_bounds {
+        (r : ℕ) → result ≡ Some r → is_w2 ≡ true →
+        (r ≡ before_plain + waves * (w_exp * w1_cols) + wave * (w_exp * w2_cols)) ×
+        (before_plain + waves * (w_exp * w1_cols) ≤ r) ×
+        (r + w_exp * w2_cols ≤ before_plain + waves * (w_exp * w1_cols) + waves * (w_exp * w2_cols))
+    }
+{
+    if wave >= waves {
+        return None;
+    }
+    let Some(w1_step) = times(w_exp, w1_cols) else { return None };
+    let Some(all_w1) = times(waves, w1_step) else { return None };
+    if !is_w2 {
+        return slice_off(before_plain, wave, waves, w1_step);
+    }
+    let Some(w2_step) = times(w_exp, w2_cols) else { return None };
+    let Some(w2_base) = sum(before_plain, all_w1) else { return None };
+    slice_off(w2_base, wave, waves, w2_step)
+}
+
+/// Whether **both** MME controllers (`caps0`, `caps1`) advertise the V2 FP8-143 `SRAM-B`
+/// `CompactTrain::fp32_with_layout` capabilities (`CAP_COMPACT_SRAM_B = 1 << 11 = 2048`,
+/// `CAP_COMPACT_PITCHES = 1 << 12 = 4096`, plus `CAP_COMPACT_ROWS_128 = 1 << 14 = 16384`
+/// whenever `slot_rows > 32`).
+pub(crate) fn pair_supports_compact(caps0: u64, caps1: u64, slot_rows: u64) -> u8
+    ensures valid_slot_rows { result ≡ 1 → (0 < slot_rows) × (slot_rows ≤ 64) }
+    ensures both_have_sram_b_and_pitches {
+        result ≡ 1 →
+        ((caps0 / 2048) % 2 ≡ 1) × ((caps0 / 4096) % 2 ≡ 1) ×
+        ((caps1 / 2048) % 2 ≡ 1) × ((caps1 / 4096) % 2 ≡ 1)
+    }
+    ensures both_have_rows_128_when_tall {
+        result ≡ 1 → 32 < slot_rows →
+        ((caps0 / 16384) % 2 ≡ 1) × ((caps1 / 16384) % 2 ≡ 1)
+    }
+    ensures exact_iff {
+        0 < slot_rows → slot_rows ≤ 64 →
+        (caps0 / 2048) % 2 ≡ 1 → (caps0 / 4096) % 2 ≡ 1 →
+        (caps1 / 2048) % 2 ≡ 1 → (caps1 / 4096) % 2 ≡ 1 →
+        ((slot_rows ≤ 32) ⊎ (((caps0 / 16384) % 2 ≡ 1) × ((caps1 / 16384) % 2 ≡ 1))) →
+        result ≡ 1
+    }
+    ensures flag { result ≤ 1 }
+{
+    if slot_rows == 0 || slot_rows > 64 {
+        return NO;
+    }
+    let base_ok = (caps0 / 2048) % 2 == 1
+        && (caps0 / 4096) % 2 == 1
+        && (caps1 / 2048) % 2 == 1
+        && (caps1 / 4096) % 2 == 1;
+    if !base_ok {
+        return NO;
+    }
+    if slot_rows > 32 {
+        return yes((caps0 / 16384) % 2 == 1 && (caps1 / 16384) % 2 == 1);
+    }
+    YES
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_pair_supports_compact(
+    caps0: u64,
+    caps1: u64,
+    slot_rows: u64,
+) -> u8 {
+    pair_supports_compact(caps0, caps1, slot_rows)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_sram_banks_fit(
+    sram_bytes: u64,
+    scal_barrier: u64,
+    arena_bytes: u64,
+    bank_bytes: u64,
+) -> u8 {
+    sram_banks_fit(sram_bytes, scal_barrier, arena_bytes, bank_bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_route_word(used: u64, slot_rows: u64, bank_slot: u64, w_exp: u64) -> Num {
+    num(route_word(used, slot_rows, bank_slot, w_exp))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_max_waves_per_dag(
+    runs_per_wave: u64,
+    passthrough_runs: u64,
+    max_runs: u64,
+) -> Num {
+    num(max_waves_per_dag(runs_per_wave, passthrough_runs, max_runs))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_chunk_route_words(
+    waves: u64,
+    w_exp: u64,
+    w1_cols: u64,
+    w2_cols: u64,
+) -> Num {
+    num(chunk_route_words(waves, w_exp, w1_cols, w2_cols))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_wave_route_off(
+    before_plain: u64,
+    wave: u64,
+    waves: u64,
+    w_exp: u64,
+    w1_cols: u64,
+    w2_cols: u64,
+    is_w2: bool,
+) -> Num {
+    num(wave_route_off(before_plain, wave, waves, w_exp, w1_cols, w2_cols, is_w2))
+}

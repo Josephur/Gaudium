@@ -53,6 +53,12 @@ pub(crate) struct Images {
     nic: Option<PathBuf>,
 }
 
+/// Checks whether either the G2R1 `SramB` (`0x7fff`) or `Reports` (`0x7ff`) MME image is staged.
+pub(crate) fn dag_routed_preflight() -> Result<()> {
+    g2cf_exec::runtime::dag_sram_b_preflight()
+        .or_else(|_| g2cf_exec::runtime::dag_report_preflight())
+}
+
 impl Images {
     /// The images of `named`, or those this process was started on. They are checked here, before the
     /// load waits for the card.
@@ -61,7 +67,7 @@ impl Images {
         let nic = named.or_else(crate::engine::direct_owner::staged_profile).filter(|p| nic_profile::holds_nic(p));
         match &nic {
             Some(root) => nic_profile::check_worker_reports(root),
-            None => g2cf_exec::runtime::dag_report_preflight(),
+            None => dag_routed_preflight(),
         }
         .map_err(|e| format!("a Direct model with routed experts runs the G2R1 Reports MME image (docs/g2cfirm.md). That image is not in the released packages, so a machine that has only a package cannot run this model: {e}"))?;
         Ok(Self { nic })
@@ -79,6 +85,9 @@ impl Images {
     pub(crate) fn open(&self, sizes: &[DagCandidate], lease: &Lease, arcs: &VerifiedArcs) -> Result<DagSession> {
         let mut s = match &self.nic {
             Some(root) => nic_profile::open_choosing(root, sizes, lease, arcs)?,
+            None if g2cf_exec::runtime::dag_sram_b_preflight().is_ok() => {
+                opened(DagSession::open_compact_mme_sram_b_choosing(sizes)?.0)?
+            }
             None => opened(DagSession::open_compact_mme_reports_choosing(sizes)?.0)?,
         };
         s.set_compact_setup_policy(continued(s.compact_setup_policy()))?;

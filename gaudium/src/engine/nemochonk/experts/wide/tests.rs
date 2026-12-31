@@ -2009,7 +2009,9 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
         );
         assert!(p_short < p_std, "Rows::Short must strictly reduce command pages");
 
-        // 3. Exact `tile_count` on today's V2 MoE H=64 (M=128) shapes in pinned 0f2c3c29:
+        // 3. Actual `Rows::Short` (`tile_count == 1`, `tile_shape == [128, n]`) on today's V2 MoE
+        //    H=64 (M=128) shapes (`N > 512` in multiples of 128) plus explicit `.without_short_rows()`
+        //    reference `Rows::Standard` 64-row tile counts:
         let shapes = [
             ("Nano w1", 128u32, 2_688u32, 4_096u32, 8u32),
             ("Nano w2", 128, 4_096, 2_688, 6),
@@ -2018,7 +2020,7 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
             ("Flash w1 (5120)", 128, 4_096, 5_120, 10),
             ("Flash w2 (5120)", 128, 5_120, 4_096, 8),
         ];
-        for (name, m, k, n, expect_tiles) in shapes {
+        for (name, m, k, n, expect_std_tiles) in shapes {
             let g = Fp32Gemm::fp8_143(
                 m,
                 k,
@@ -2029,22 +2031,45 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
                 Fp32Matrix::new(c_span.address(), u64::from(m) * u64::from(n) * 4, n),
             )
             .unwrap();
-            assert!(
-                !g.is_short_rows(),
-                "{name} unexpectedly matched Rows::Short in pinned 0f2c3c29"
+            assert!(g.is_short_rows(), "{name} expected Rows::Short at M=128 N={n}");
+            assert_eq!(g.tile_count(), 1, "{name} short_rows tile_count mismatch");
+            assert_eq!(g.tile_shape(), [128, n], "{name} short_rows tile_shape mismatch");
+            let std = g.without_short_rows();
+            assert!(!std.is_short_rows(), "{name} without_short_rows must clear Rows::Short");
+            assert_eq!(
+                std.tile_count(),
+                expect_std_tiles,
+                "{name} without_short_rows reference tile_count mismatch"
             );
-            assert_eq!(g.tile_count(), expect_tiles, "{name} tile_count mismatch");
         }
+        // N <= 512 (e.g. heavily pruned d_exp_live == 512) stays Rows::Standard (2 row tiles).
+        let narrow_512 = Fp32Gemm::fp8_143(
+            128,
+            4_096,
+            512,
+            BLayout::Kn,
+            Fp8Matrix::new(a_span.address(), 128 * 4_096, 4_096, 7),
+            Fp8Matrix::new(b_sram.address(), 4_096 * 512, 512, 7),
+            Fp32Matrix::new(c_span.address(), 128 * 512 * 4, 512),
+        )
+        .unwrap();
+        assert!(!narrow_512.is_short_rows());
+        assert_eq!(narrow_512.tile_count(), 2);
 
-        // 4. Ready-to-wire `or_short_rows` admission seam (`plan_v2::v2_fp8_128_short_rows_active`
-        //    & `estimate_v2_moe_block_pages`):
-        //    - On pinned 0f2c3c29, returns false for both Nano and Flash (zero change today).
-        //    - Once G2CFirm-SDK extends `or_short_rows`, `short_rows_128 = true` drops Flash r=2
-        //      (10 MoE blocks, 892 waves at T=8,192 H=64) from 46,230 -> 12,170 est pages
-        //      (fitting 32,766 across 8K..1M with > 12,000 pages headroom!).
+        // 4. `or_short_rows` admission seams:
+        //    - `v2_fp8_128_short_rows_active` preserves pre-qualified static `stage_pages` /
+        //      `arena_tile_choice` scheduling (no candidate-only alternate tile widening).
+        //    - `v2_fp8_compact_128_short_rows_active` reflects `CompactTrain::fp32_with_layout`
+        //      at `H = 64` (`M = 128`, active across Nano & Flash `> 512`, inactive at `<= 512`).
         assert!(!v2_fp8_128_short_rows_active(2_688, 4_096));
         assert!(!v2_fp8_128_short_rows_active(4_096, 7_168));
         assert!(!v2_fp8_128_short_rows_active(4_096, 5_120));
+        assert!(!v2_fp8_128_short_rows_active(4_096, 2_048));
+        assert!(v2_fp8_compact_128_short_rows_active(2_688, 4_096));
+        assert!(v2_fp8_compact_128_short_rows_active(4_096, 7_168));
+        assert!(v2_fp8_compact_128_short_rows_active(4_096, 5_120));
+        assert!(v2_fp8_compact_128_short_rows_active(4_096, 2_048));
+        assert!(!v2_fp8_compact_128_short_rows_active(4_096, 512));
         let flash_std_10 = 10 * estimate_v2_moe_block_pages(892, 4_096, 7_168, 64, false);
         let flash_short_10 = 10 * estimate_v2_moe_block_pages(892, 4_096, 7_168, 64, true);
         let nano_short_28 = 28 * estimate_v2_moe_block_pages(298, 2_688, 4_096, 64, true);
@@ -2055,4 +2080,436 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
         assert!(flash_std_10 > 32_766);
         assert!(flash_short_10 + 6_065 + 2_048 <= 32_766);
         assert!(nano_short_28 + 12_703 + 2_048 <= 32_766);
+}
+
+#[test]
+fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly() {
+    let dir = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from);
+    let read = dir.as_ref().map(|d| TableTexts::load(&DEFS, d).expect("load real kernels"));
+    let auth = host_table(&DEFS, read.as_ref()).expect("host_table");
+
+    let code = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
+    let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
+    let words_buf = control.persistent(ROUTE_ARENA, 4096).unwrap();
+    let table_buf = control.persistent(512 << 10, 4096).unwrap();
+    let staged: Vec<_> = auth
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+        .collect();
+    let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24).unwrap();
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+
+    // 0. Fail-closed `GAUDIUM_NEMO_V2_COMPACT_MME` parser & observable stage route labels
+    //    (including asymmetric controller capabilities and missing `CAP_COMPACT_ROWS_128`):
+    assert_eq!(parse_v2_compact_mme_env(None), Ok(true));
+    assert_eq!(parse_v2_compact_mme_env(Some("")), Ok(true));
+    assert_eq!(parse_v2_compact_mme_env(Some("1")), Ok(true));
+    assert_eq!(parse_v2_compact_mme_env(Some("0")), Ok(false));
+    for bad in ["2", "true", "false", "auto", "-1"] {
+        assert!(parse_v2_compact_mme_env(Some(bad)).is_err(), "{bad} must fail closed");
+    }
+    let no_128 = sram_b_caps & !CAP_COMPACT_ROWS_128;
+    assert_eq!(v2_compact_route_reason(true, false, [sram_b_caps, sram_b_caps], 32), "static_env_off");
+    assert_eq!(v2_compact_route_reason(false, true, [0, 0], 32), "static_stock_session");
+    assert_eq!(v2_compact_route_reason(true, true, [CAP_ALL, CAP_ALL], 32), "static_missing_sram_b");
+    assert_eq!(v2_compact_route_reason(true, true, [no_128, no_128], 32), "routed");
+    assert_eq!(v2_compact_route_reason(true, true, [no_128, no_128], 64), "static_missing_rows_128");
+    assert_eq!(v2_compact_route_reason(true, true, [sram_b_caps, no_128], 64), "static_asymmetric_caps");
+    assert_eq!(v2_compact_route_reason(true, true, [no_128, sram_b_caps], 64), "static_asymmetric_caps");
+    assert_eq!(v2_compact_route_reason(true, true, [sram_b_caps, CAP_ALL], 32), "static_asymmetric_caps");
+    assert_eq!(v2_compact_route_reason(true, true, [sram_b_caps, sram_b_caps], 64), "routed");
+
+    for (label, spec, d_lives) in [
+        ("Nano", nano_spec_for_tests(), &[512u32, 1024, 4096][..]),
+        ("Flash", flash_spec_for_tests(), &[1024u32, 2048, 5120, 5888, 7168][..]),
+    ] {
+        let moe_block = spec
+            .blocks
+            .iter()
+            .find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+            .expect("MoE block");
+        let sram_arena = Arena::sram(SRAM_SIZE)
+            .unwrap()
+            .backing()
+            .subspan(0, 46 << 20)
+            .unwrap();
+
+        for prec in [DensePrecision::Bf16, DensePrecision::Fp8] {
+            let cfg = MoeBlockConfig::from_block_with_precision(&spec, moe_block, prec).unwrap();
+            let mut arena = Arena::hbm(0x1001_6008_0000_0000, 24 << 30).unwrap();
+            let w_span = arena.persistent(cfg.weights_plan.total_bytes, CACHE_LINE).unwrap();
+            let w_spans = cfg.weights_plan.bind(w_span).unwrap();
+            let st_bytes = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+            let r_bi = arena.persistent(st_bytes, CACHE_LINE).unwrap();
+            let r_pm = arena.persistent(st_bytes, CACHE_LINE).unwrap();
+            let r_out = arena.persistent(st_bytes, CACHE_LINE).unwrap();
+            let mut routes = Routes::new(words_buf);
+
+            for &d_exp_live in d_lives {
+                let mut v2_arena = Arena::hbm(0x1001_6008_0000_0000 + (24 << 30), 16 << 30).unwrap();
+                let v2_spans = v2_weights(&mut v2_arena, &cfg, d_exp_live, false);
+                let chain_sc_bytes = super::chain::chained_scratch(&cfg, 1024, 64)
+                    .unwrap()
+                    .max(super::chain::chained_scratch(&cfg, 1024, 32).unwrap());
+                let v2_sc_span = v2_arena.persistent(chain_sc_bytes, CACHE_LINE).unwrap();
+                let data_buffers = [arena.backing(), v2_arena.backing(), sram_arena, words_buf];
+                let launch_buffers = [arena.backing(), v2_arena.backing(), sram_arena, words_buf, code];
+                let host = HostLauncher { buffers: &launch_buffers, code_base: code, auth: &auth };
+                let opts = WideMoeOptions {
+                    storage: BankStorage::SramBDoubleBuffer { sram_arena },
+                    scales_normal: [true, true],
+                };
+
+                // 1. Automatic static Fp32Gemm fallback on T <= 8 (single-chunk whole-stage join),
+                //    when routes is None (0x7ff Reports image), or when H=64 with d_exp_live <= 512.
+                for &t_short in &[1u32, 4, 8] {
+                    let s_short = WideMoeSchedule::for_writing(
+                        &cfg,
+                        v2_sc_span,
+                        Some(&mut routes),
+                        t_short,
+                        opts,
+                        WideMoeBackend::V2Fp8(v2_spans),
+                    )
+                    .unwrap();
+                    assert!(s_short.v2_compact.is_none());
+                    assert!(s_short.v2_is_single_chunk());
+                }
+                let s_no_routes = WideMoeSchedule::for_reading_with_slot_h(
+                    &cfg,
+                    v2_sc_span,
+                    None,
+                    1024,
+                    opts,
+                    WideMoeBackend::V2Fp8(v2_spans),
+                    32,
+                )
+                .unwrap();
+                assert!(s_no_routes.v2_compact.is_none());
+
+                let s_h64 = WideMoeSchedule::for_reading_with_slot_h(
+                    &cfg,
+                    v2_sc_span,
+                    Some(&mut routes),
+                    1024,
+                    opts,
+                    WideMoeBackend::V2Fp8(v2_spans),
+                    64,
+                )
+                .unwrap();
+                assert_eq!(
+                    s_h64.v2_compact.is_some(),
+                    v2_fp8_compact_128_short_rows_active(cfg.latent_dim, d_exp_live)
+                );
+                if let Some(vc64) = s_h64.v2_compact {
+                    // At H=64 (M=128) with Rows::Short, both w1 and w2 collapse to 1 column tile,
+                    // and compilation requires CAP_COMPACT_ROWS_128.
+                    assert_eq!([vc64.w1_cols, vc64.w2_cols], [1, 1]);
+                    let reuse = s_h64.reuse_spans(0);
+                    let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+                    let nodes = s_h64
+                        .emit_program(
+                            0,
+                            &host,
+                            &cfg,
+                            &w_spans,
+                            r_bi.subspan(0, row_b).unwrap(),
+                            r_pm.subspan(0, row_b).unwrap(),
+                            r_out.subspan(0, row_b).unwrap(),
+                        )
+                        .unwrap();
+                    let wired = Dag::with_tiled_reuse(nodes, &data_buffers, reuse).unwrap();
+                    let dag64 = Dag::new_tiled_mixed_routed_reusing(
+                        &wired,
+                        &data_buffers,
+                        reuse,
+                        commands,
+                        &staged,
+                        &pool,
+                        CompactOwner { table: table_buf, depth: 128, caps: sram_b_caps },
+                    )
+                    .unwrap();
+                    assert!(dag64.window_increments().iter().all(|&n| (1..128).contains(&n)));
+                    assert!(
+                        Dag::new_tiled_mixed_routed_reusing(
+                            &wired,
+                            &data_buffers,
+                            reuse,
+                            commands,
+                            &staged,
+                            &pool,
+                            CompactOwner { table: table_buf, depth: 128, caps: CAP_ALL },
+                        )
+                        .is_err(),
+                        "SRAM-B H=64 DAG must fail closed on reports-only CompactOwner"
+                    );
+                    let no_128_caps = sram_b_caps & !CAP_COMPACT_ROWS_128;
+                    if d_exp_live == 1024 {
+                        // A pitched 128-row CompactTrain::with_layout (ldc > n, n == 1024)
+                        // succeeds with CAP_COMPACT_ROWS_128 and fails closed without it.
+                        let p_a = v2_sc_span.subspan(0, 128 * 1024).unwrap();
+                        let p_c_bytes = ((127 * 1152) + 1024) * 2;
+                        let p_c = v2_sc_span.subspan(1 << 20, p_c_bytes).unwrap();
+                        let p_r = words_buf.subspan(0, 4).unwrap();
+                        let p_b = sram_arena.subspan(0, 1024 * 1024).unwrap();
+                        let p_train = g2cf_exec::packets::dag::CompactTrain::with_layout(
+                            1024,
+                            1024,
+                            128,
+                            1,
+                            &[(1, g2cf_mme_desc::Input::Fp8_143 { bias_a: 7, bias_b: 7 })],
+                            p_a,
+                            p_b,
+                            1,
+                            1024 * 1024,
+                            p_c,
+                            p_r,
+                            g2cf_mme_desc::BLayout::Kn,
+                            [1024, 1024, 1152],
+                        )
+                        .unwrap();
+                        let p_nodes = vec![g2cf_exec::packets::dag::Node {
+                            op: Operation::CompactMme(p_train),
+                            after: vec![],
+                        }];
+                        assert!(
+                            Dag::new_tiled_mixed_routed_reusing(
+                                &p_nodes,
+                                &data_buffers,
+                                &[],
+                                commands,
+                                &staged,
+                                &pool,
+                                CompactOwner { table: table_buf, depth: 128, caps: sram_b_caps },
+                            )
+                            .is_ok()
+                        );
+                        assert!(
+                            Dag::new_tiled_mixed_routed_reusing(
+                                &p_nodes,
+                                &data_buffers,
+                                &[],
+                                commands,
+                                &staged,
+                                &pool,
+                                CompactOwner { table: table_buf, depth: 128, caps: no_128_caps },
+                            )
+                            .is_err(),
+                            "pitched 128-row CompactTrain must fail closed without CAP_COMPACT_ROWS_128"
+                        );
+                    }
+
+                    // Schedule-planning gate (`for_reading_with_caps_and_slot_h` / `v2_moe_pair_supports_compact`):
+                    // must select static `Operation::Fp32` BEFORE compilation whenever EITHER MME controller
+                    // lacks `CAP_COMPACT_ROWS_128` on H=64 (T=1024), or lacks `SRAM_B | PITCHES` on H=32/H=64,
+                    // including asymmetric controller pairs!
+                    for &(pair, h, t_probe, want_routed) in &[
+                        // Reports-only (0x7ff): static on both H=32 and H=64
+                        ([CAP_ALL, CAP_ALL], 32u32, 1024u32, false),
+                        ([CAP_ALL, CAP_ALL], 64, 1024, false),
+                        // Legacy SRAM_B + PITCHES without ROWS_128: routed on H=32 and on short T=32 (slot_rows=32),
+                        // static on H=64 T=1024 (slot_rows=64 -> M=128)!
+                        ([no_128_caps, no_128_caps], 32, 1024, true),
+                        ([no_128_caps, no_128_caps], 64, 32, true),
+                        ([no_128_caps, no_128_caps], 64, 1024, false),
+                        // Asymmetric ROWS_128 (only one controller has ROWS_128): routed on H=32, static on H=64!
+                        ([sram_b_caps, no_128_caps], 32, 1024, true),
+                        ([no_128_caps, sram_b_caps], 32, 1024, true),
+                        ([sram_b_caps, no_128_caps], 64, 1024, false),
+                        ([no_128_caps, sram_b_caps], 64, 1024, false),
+                        // Asymmetric SRAM_B / PITCHES: static on both H=32 and H=64!
+                        ([sram_b_caps, CAP_ALL], 32, 1024, false),
+                        ([CAP_ALL, sram_b_caps], 32, 1024, false),
+                        (
+                            [CAP_ALL | CAP_COMPACT_SRAM_B, CAP_ALL | CAP_COMPACT_PITCHES],
+                            32,
+                            1024,
+                            false,
+                        ),
+                        // Full symmetric SramB (0x7fff): routed on both H=32 and H=64!
+                        ([sram_b_caps, sram_b_caps], 32, 1024, true),
+                        ([sram_b_caps, sram_b_caps], 64, 1024, true),
+                    ] {
+                        let s_gated = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+                            &cfg,
+                            v2_sc_span,
+                            Some(&mut routes),
+                            pair,
+                            t_probe,
+                            opts,
+                            WideMoeBackend::V2Fp8(v2_spans),
+                            h,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            s_gated.v2_compact.is_some(),
+                            want_routed,
+                            "{label} pair={pair:#x?} H={h} T={t_probe} want_routed={want_routed}"
+                        );
+                        if !want_routed {
+                            // Verify emitted static fallback nodes contain zero CompactMme ops and compile cleanly!
+                            let rb =
+                                u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(t_probe) * 2;
+                            let fb_nodes = s_gated
+                                .emit_program(
+                                    0,
+                                    &host,
+                                    &cfg,
+                                    &w_spans,
+                                    r_bi.subspan(0, rb).unwrap(),
+                                    r_pm.subspan(0, rb).unwrap(),
+                                    r_out.subspan(0, rb).unwrap(),
+                                )
+                                .unwrap();
+                            assert!(fb_nodes.iter().all(|n| !matches!(n.op, Operation::CompactMme(_))));
+                            let fb_reuse = s_gated.reuse_spans(0);
+                            let fb_wired =
+                                Dag::with_tiled_reuse(fb_nodes, &data_buffers, fb_reuse).unwrap();
+                            assert!(Dag::tiled_window_pages(&fb_wired, fb_reuse, 128).is_ok());
+                        }
+                    }
+                }
+
+                // 2. Routed V2 CompactTrain::fp32_with_layout across T = 16, 64, 192, 300, 1024
+                //    (covering single-tile d_exp_live <= 1024, multi-tile + narrower tail 5888,
+                //    full chunks, and partial final chunks where n_waves % c_waves != 0)
+                //    for BOTH unchained and chained prefill groups.
+                let mut saw_partial_chunk = false;
+                for &t in &[16u32, 64, 192, 300, 1024] {
+                    let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(t) * 2;
+                    let streams = [
+                        r_bi.subspan(0, row_b).unwrap(),
+                        r_pm.subspan(0, row_b).unwrap(),
+                        r_out.subspan(0, row_b).unwrap(),
+                    ];
+                    let sched = WideMoeSchedule::for_reading_with_slot_h(
+                        &cfg,
+                        v2_sc_span,
+                        Some(&mut routes),
+                        t,
+                        opts,
+                        WideMoeBackend::V2Fp8(v2_spans),
+                        32,
+                    )
+                    .unwrap_or_else(|e| panic!("{label} {prec:?} live={d_exp_live} T={t}: {e}"));
+                    let vp_cur = sched.v2.unwrap().0;
+                    let vc = sched.v2_compact.expect("H=32 routed V2 compact plan");
+                    let expect_cols = super::plan_v2::v2_fp8_compact_col_tiles(
+                        vp_cur.slot_rows,
+                        vp_cur.w_exp,
+                        cfg.latent_dim,
+                        d_exp_live,
+                        vp_cur.bank_in_sram,
+                    )
+                    .unwrap();
+                    assert_eq!([vc.w1_cols, vc.w2_cols], expect_cols);
+                    if sched.v2.unwrap().0.n_waves % vc.c_waves != 0 {
+                        saw_partial_chunk = true;
+                    }
+                    assert!(sched.v2_posts_alone());
+                    let n_p = sched.program_count();
+                    assert!(n_p >= 2);
+                    assert!(sched.is_v2_compact_program(0));
+                    assert!(!sched.is_v2_compact_program(n_p - 1));
+
+                    for chain in [false, true] {
+                        let groups: Vec<_> = sched.prefill_groups(chain).collect();
+                        assert!(groups.iter().cloned().flatten().eq(0..n_p));
+                        assert_eq!(groups.last(), Some(&((n_p - 1)..n_p)));
+                        let mut routed_pages = 0usize;
+                        for group in &groups {
+                            let reuse = sched.reuse_spans(group.start);
+                            let nodes = if group.len() > 1 {
+                                sched
+                                    .emit_prefill_chain(group.clone(), &host, &cfg, &w_spans, streams)
+                                    .unwrap()
+                            } else {
+                                sched
+                                    .emit_program(
+                                        group.start,
+                                        &host,
+                                        &cfg,
+                                        &w_spans,
+                                        streams[0],
+                                        streams[1],
+                                        streams[2],
+                                    )
+                                    .unwrap()
+                            };
+                            let wired = Dag::with_tiled_reuse(nodes, &data_buffers, reuse)
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} {prec:?} live={d_exp_live} T={t} chain={chain} {group:?} with_tiled_reuse: {e:?}"
+                                    )
+                                });
+                            if sched.is_v2_compact_program(group.start) {
+                                let owner = CompactOwner {
+                                    table: table_buf,
+                                    depth: 128,
+                                    caps: sram_b_caps,
+                                };
+                                let dag = Dag::new_tiled_mixed_routed_reusing(
+                                    &wired,
+                                    &data_buffers,
+                                    reuse,
+                                    commands,
+                                    &staged,
+                                    &pool,
+                                    owner,
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} {prec:?} live={d_exp_live} T={t} chain={chain} {group:?} compile: {e:?}"
+                                    )
+                                });
+                                assert!(
+                                    dag.window_increments().iter().all(|&n| (1..128).contains(&n)),
+                                    "{label} {prec:?} live={d_exp_live} T={t}: bad window_increments {:?}",
+                                    dag.window_increments()
+                                );
+                                routed_pages += dag.command_pages();
+                                if group.start == 0 && t == 1024 && !chain {
+                                    // Reports-only (0x7ff without CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES)
+                                    // must fail closed on SRAM-B FP32 CompactTrain!
+                                    let reports_only = CompactOwner {
+                                        table: table_buf,
+                                        depth: 128,
+                                        caps: CAP_ALL,
+                                    };
+                                    assert!(
+                                        Dag::new_tiled_mixed_routed_reusing(
+                                            &wired,
+                                            &data_buffers,
+                                            reuse,
+                                            commands,
+                                            &staged,
+                                            &pool,
+                                            reports_only,
+                                        )
+                                        .is_err()
+                                    );
+                                }
+                            } else {
+                                assert!(wired.iter().all(|n| !matches!(n.op, Operation::CompactMme(_))));
+                                routed_pages +=
+                                    Dag::tiled_window_pages(&wired, reuse, 128).unwrap();
+                            }
+                        }
+                        assert!(
+                            routed_pages > 0 && routed_pages < 4096,
+                            "{label} {prec:?} live={d_exp_live} T={t} chain={chain}: bad routed_pages {routed_pages}"
+                        );
+                    }
+                }
+                assert!(
+                    saw_partial_chunk,
+                    "{label} {prec:?} live={d_exp_live}: expected at least one partial-chunk test case"
+                );
+            }
+        }
+    }
 }

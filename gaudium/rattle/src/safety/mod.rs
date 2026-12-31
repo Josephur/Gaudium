@@ -21,6 +21,7 @@ pub mod radar;
 pub mod slabs;
 pub mod snapshot_mem;
 pub mod snapshot_slots;
+pub mod v2_moe_sram;
 
 /// A number, or that there is none, as `safety.rt` has it.
 #[repr(C)]

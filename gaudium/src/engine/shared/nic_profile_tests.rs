@@ -170,7 +170,10 @@ fn a_nic_profile_does_not_relax_the_mme_gate() {
             check_reader(reader, MmeImage::Reports).is_ok(),
             reader != Reader::Compact
         );
-        assert!(check_reader(reader, MmeImage::SramB).is_err());
+        assert_eq!(
+            check_reader(reader, MmeImage::SramB).is_ok(),
+            reader != Reader::Compact
+        );
     }
 }
 

@@ -26,12 +26,53 @@ pub(crate) enum ExpertClass {
 /// and [`ExpertClass::Writing`]. Keeps `experts/wide.rs` as the sole interface seam while passing
 /// the stage's transient `sram_arena` (`0 B` persistent across phases — GDP and Sparse MQA keep
 /// nothing in SRAM across experts).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule(
     class: ExpertClass,
     cfg: &MoeBlockConfig,
     scratch: Span,
     routes: Option<&mut Routes>,
+    rows: u32,
+    sram_arena: Option<Span>,
+    scales_normal: [bool; 2],
+    v2_spans: Option<V2Fp8WeightSpans>,
+    moe_sram: bool,
+) -> Result<WideMoeSchedule, String> {
+    let slot_h = match class {
+        ExpertClass::Reading => {
+            crate::engine::nemochonk::cards::prefill_cache::PrefillOptions::from_env()?
+                .tiles
+                .slot_rows(rows)
+        }
+        ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+    };
+    open_wide_moe_schedule_with_caps(
+        class,
+        cfg,
+        scratch,
+        routes,
+        [u32::MAX, u32::MAX],
+        slot_h,
+        rows,
+        sram_arena,
+        scales_normal,
+        v2_spans,
+        moe_sram,
+    )
+}
+
+/// [`open_wide_moe_schedule`] gated directly against `[caps0, caps1]` of both MME controllers
+/// and the stage's resolved `slot_h` so schedule selection never defers a missing capability
+/// (`CAP_COMPACT_SRAM_B`, `CAP_COMPACT_PITCHES`, or `CAP_COMPACT_ROWS_128` on `H = 64`) to launch.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule_with_caps(
+    class: ExpertClass,
+    cfg: &MoeBlockConfig,
+    scratch: Span,
+    routes: Option<&mut Routes>,
+    mme_pair_caps: [u32; 2],
+    slot_h: u32,
     rows: u32,
     sram_arena: Option<Span>,
     scales_normal: [bool; 2],
@@ -52,11 +93,29 @@ pub(in crate::engine::nemochonk::cards) fn open_wide_moe_schedule(
     };
     let opts = WideMoeOptions { storage, scales_normal };
     let schedule = match class {
-        ExpertClass::Reading => {
-            let slot_h = crate::engine::nemochonk::cards::prefill_cache::PrefillOptions::from_env()?.tiles.slot_rows(rows);
-            WideMoeSchedule::for_reading_with_slot_h(cfg, scratch, routes, rows, opts, backend, slot_h)?.chain_reading()
-        }
+        ExpertClass::Reading => WideMoeSchedule::for_reading_with_caps_and_slot_h(
+            cfg,
+            scratch,
+            routes,
+            mme_pair_caps,
+            rows,
+            opts,
+            backend,
+            slot_h,
+        )?
+        .chain_reading(),
         ExpertClass::Writing => {
+            let routes = if matches!(backend, WideMoeBackend::V2Fp8(_))
+                && !crate::decisions::v2_moe_pair_supports_compact(
+                    mme_pair_caps[0],
+                    mme_pair_caps[1],
+                    crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+                )
+            {
+                None
+            } else {
+                routes
+            };
             WideMoeSchedule::for_writing(cfg, scratch, routes, rows, opts, backend)
         }
     }?;
@@ -85,7 +144,7 @@ pub(in crate::engine::nemochonk::cards) fn prepare_wide_moe_program(
     r_out: Span,
 ) -> Result<PreparedDag, String> {
     let reuse = sched.reuse_spans(prog_idx);
-    if sched.is_v2() || sched.plain_prompt(prog_idx) {
+    if (sched.is_v2() && !sched.is_v2_compact_program(prog_idx)) || sched.plain_prompt(prog_idx) {
         session
             .prepare_tiled_windows_reusing(reuse, |b| {
                 let launcher = BankLauncher { binder: b, bank };
@@ -104,13 +163,22 @@ pub(in crate::engine::nemochonk::cards) fn prepare_wide_moe_program(
             })
             .map_err(|e| format!("prepare plain WideMoe sub-program {prog_idx}: {e}"))
     } else {
+        let v2_compact = sched.is_v2_compact_program(prog_idx);
         session
             .prepare_tiled_mixed_pipeline_reusing(reuse, |b| {
                 let launcher = BankLauncher { binder: b, bank };
-                sched
+                let nodes = sched
                     .emit_program(prog_idx, &launcher, cfg, mw, r_block_in, r_post_mixer, r_out)
-                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                if v2_compact {
+                    let wired = b.with_tiled_reuse(nodes, reuse)?;
+                    #[cfg(feature = "rapid-stage")]
+                    return Ok(crate::engine::nemochonk::cards::direct_stage::rapid::issue(wired)?);
+                    #[cfg(not(feature = "rapid-stage"))]
+                    return Ok(wired);
+                }
+                Ok(nodes)
             })
-            .map_err(|e| format!("prepare BF16 WideMoe sub-program {prog_idx}: {e}"))
+            .map_err(|e| format!("prepare mixed WideMoe sub-program {prog_idx}: {e}"))
     }
 }

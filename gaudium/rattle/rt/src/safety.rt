@@ -23,6 +23,7 @@ pub(crate) mod radar;
 pub(crate) mod slabs;
 pub(crate) mod snapshot_mem;
 pub(crate) mod snapshot_slots;
+pub(crate) mod v2_moe_sram;
 
 /// A number, or that there is none.
 #[repr(C)]

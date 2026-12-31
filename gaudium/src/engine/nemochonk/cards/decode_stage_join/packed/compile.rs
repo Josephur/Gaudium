@@ -219,11 +219,16 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
                         let mw = mp.bind(fsl.bind(arena_base)?)?;
                         (mw, WideMoeBackend::Bf16Fallback(None), BankStorage::HbmDoubleBuffer)
                     };
+                    let allow_routes = !matches!(backend, WideMoeBackend::V2Fp8(_))
+                        || crate::engine::nemochonk::experts::wide::session_supports_v2_compact(
+                            session,
+                            crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+                        );
                     let sched = cached_moe_schedule(
                         ExpertClass::Writing,
                         m_cfg,
                         scratch,
-                        routes.as_deref_mut(),
+                        if allow_routes { routes.as_deref_mut() } else { None },
                         total_rows,
                         WideMoeOptions { storage, scales_normal },
                         backend,
@@ -233,8 +238,25 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
                     })?;
                     for pi in 0..sched.program_count() {
                         let reuse = sched.reuse_spans(pi);
-                        let dag = if sched.is_v2() {
+                        let is_v2_compact = sched.is_v2_compact_program(pi);
+                        let dag = if sched.is_v2() && !is_v2_compact {
                             session.prepare_tiled_windows_reusing(reuse, |b| {
+                                let launcher = BankLauncher { binder: b, bank: bank_ref };
+                                let nodes = sched
+                                    .emit_program(
+                                        pi,
+                                        &launcher,
+                                        m_cfg,
+                                        &mw,
+                                        r_block_in,
+                                        r_post_mixer,
+                                        r_out,
+                                    )
+                                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                                b.with_tiled_reuse(nodes, reuse)
+                            })
+                        } else if is_v2_compact {
+                            session.prepare_tiled_mixed_pipeline_reusing(reuse, |b| {
                                 let launcher = BankLauncher { binder: b, bank: bank_ref };
                                 let nodes = sched
                                     .emit_program(
@@ -272,7 +294,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
                         })?;
                         total_nodes += 1;
                         dags.push(dag);
-                        if !sched.is_v2() {
+                        if !sched.is_v2() || is_v2_compact {
                             session.verify_program(&dags[dags.len() - 1])
                                 .map_err(|e| format!("verify packed WideMoe blk {block_idx} T={total_rows} p={pi}: {e}"))?;
                         }

@@ -2189,6 +2189,10 @@ Generate options:
                         GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM
                         on 256/512/1024-row cached tiles and routed activations where
                         they fit in 1-8 row joined V2 steps, default 0,
+                        GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route multi-chunk V2 FP8-143 SRAM-B
+                        expert slots with Compact MME trains that skip empty slots and clip
+                        partial slot rows when both MME controllers support SRAM-B and pitches
+                        (default 1; set 0 to force static FP32 products),
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing

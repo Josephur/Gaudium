@@ -29,10 +29,36 @@ impl WideMoeSchedule {
         launcher: &dyn KernelLauncher,
         cfg: &MoeBlockConfig,
         w: &MoeWeightSpans,
+        residuals: [Span; 3],
+        chunk: V2ChunkPart,
+        joined: Option<&V2JoinedInput>,
+        prev_bank_readers: &mut [Vec<usize>; 2],
+        nodes: &mut Vec<Node>,
+    ) -> Result<V2JoinedOutput, String> {
+        self.emit_v2_chunk_with_prev(
+            launcher,
+            cfg,
+            w,
+            residuals,
+            chunk,
+            joined,
+            prev_bank_readers,
+            &mut None,
+            nodes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_v2_chunk_with_prev(
+        &self,
+        launcher: &dyn KernelLauncher,
+        cfg: &MoeBlockConfig,
+        w: &MoeWeightSpans,
         [r_block_in, r_post_mixer, r_out]: [Span; 3],
         chunk: V2ChunkPart,
         joined: Option<&V2JoinedInput>,
         prev_bank_readers: &mut [Vec<usize>; 2],
+        prev_compact_mme: &mut Option<usize>,
         nodes: &mut Vec<Node>,
     ) -> Result<V2JoinedOutput, String> {
         let steps = V2Steps::of(self, launcher, cfg, w)?;
@@ -55,7 +81,13 @@ impl WideMoeSchedule {
 
         let banks = joined.map_or([self.banks[0], self.banks[1]], |j| j.stage_banks);
         let mut banks = BankTurns::new(banks, prev_bank_readers, planned);
-        let last = steps.waves([chunk.s0, chunk.s_cnt, chunk.w0, chunk.w_cnt], &mut banks, split, nodes)?;
+        let last = steps.waves_with_prev(
+            [chunk.s0, chunk.s_cnt, chunk.w0, chunk.w_cnt],
+            &mut banks,
+            split,
+            prev_compact_mme,
+            nodes,
+        )?;
         if chunk.with_post {
             self.emit_v2_post(&steps, r_post_mixer, r_out, &last, joined, nodes)
         } else {

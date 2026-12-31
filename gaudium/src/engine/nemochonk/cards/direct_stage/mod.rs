@@ -49,7 +49,7 @@ use wire::*;
 
 use super::decode_cache::{
     batch_chunk_sizes, compile_cached_mtp_batch_program, compile_cached_mtp_program, ctx_bucket_for,
-    mtp_prime_max_rows_for_scratch, mtp_prime_only_bytes_needed, open_wide_moe_schedule,
+    mtp_prime_max_rows_for_scratch, mtp_prime_only_bytes_needed, open_wide_moe_schedule_with_caps,
     pinned_row_cat, plan_mtp_prime_only_dag, prepare_wide_moe_program, probe_mtp_prime_only_dag,
     step_ctx_bucket, CachedMtpProgram, DecodeProgramKey, ExpertClass, MtpBatchCtrlLayout,
     MtpBatchDraftInput, MtpBatchKey, MtpBatchLaneKey, MtpCtrlLayout, MtpDraftHeadMode,
@@ -581,6 +581,7 @@ pub struct DirectStageBackend {
     bank: KernelBank,
     routes: Option<Routes>,
     has_compact_mme: bool,
+    mme_pair_caps: [u32; 2],
     moe_scales_normal: BTreeMap<usize, [bool; 2]>,
     moe_v2_plans: BTreeMap<usize, V2Fp8WeightsPlan>,
     mtp_scales_normal: Vec<[bool; 2]>,

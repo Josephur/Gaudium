@@ -682,11 +682,17 @@ impl DirectStageBackend {
             return Err("low command pages during wide_moe prewarm".into());
         }
         let bank_ref = &self.bank;
-        let sched = open_wide_moe_schedule(
+        let slot_h = match expert_class {
+            ExpertClass::Reading => self.prefill_options.tiles.slot_rows(sub_rows),
+            ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+        };
+        let sched = open_wide_moe_schedule_with_caps(
             expert_class,
             &m_cfg,
             work_base,
             self.routes.as_mut(),
+            self.mme_pair_caps,
+            slot_h,
             sub_rows,
             Some(live.sram_base),
             scales_normal,
@@ -858,14 +864,21 @@ impl DirectStageBackend {
         let bank_ref = &self.bank;
 
         let sram = live.sram_base;
+        let slot_h = match expert_class {
+            ExpertClass::Reading => self.prefill_options.tiles.slot_rows(sub_rows),
+            ExpertClass::Writing => crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+        };
+        let pair_caps = self.mme_pair_caps;
         let compile_dags = |session: &mut DagSession,
                             routes: Option<&mut Routes>|
          -> Result<Vec<PreparedDag>, String> {
-            let sched = open_wide_moe_schedule(
+            let sched = open_wide_moe_schedule_with_caps(
                 expert_class,
                 &m_cfg,
                 work_base,
                 routes,
+                pair_caps,
+                slot_h,
                 sub_rows,
                 Some(sram),
                 scales_normal,
@@ -1320,6 +1333,7 @@ impl DirectStageBackend {
                 };
                 let mp_clone = mp.clone();
                 let fsl_copy = *fsl;
+                let run_before = self.step_profile.run_us;
                 self.run_cached_wide_moe(
                     wm.block_idx,
                     &mp_clone,
@@ -1332,6 +1346,7 @@ impl DirectStageBackend {
                     wm.work_base,
                     between,
                 )?;
+                self.step_profile.moe_us += (self.step_profile.run_us - run_before).max(0.0);
                 step_idx += 1;
             }
             if step_idx < step_count {

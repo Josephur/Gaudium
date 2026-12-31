@@ -67,6 +67,8 @@ impl DirectStageBackend {
         let requested = std::env::var_os(crate::engine::nemochonk::cards::dag_sched::ENV);
         let schedule = Schedule::parse(requested.as_deref())?;
         let mut prefill_chain = prefill_chain_from_env(arena.formats.v2_experts)?;
+        let want_v2_compact_mme =
+            crate::engine::nemochonk::experts::wide::v2_compact_mme_from_env()?;
         let formats = arena.formats;
         let want_v2_moe = formats.v2_experts;
         let want_idx_fastpath = {
@@ -118,7 +120,7 @@ impl DirectStageBackend {
             let root = direct_owner::routed_nic_root().ok_or("missing routed NIC images")?;
             Some(routes::Images::checked(Some(root)).map_err(|e| e.to_string())?)
         } else { None };
-        let use_compact_reports = images.is_some() || g2cf_exec::runtime::dag_report_preflight().is_ok();
+        let use_compact_reports = images.is_some() || routes::dag_routed_preflight().is_ok();
         let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
         let native = use_compact_reports && expert_blocks > 0
             && crate::engine::nemochonk::cards::placement::auto_order_layout(&spec, &arena, prefill_options.tiles);
@@ -280,6 +282,10 @@ impl DirectStageBackend {
                 let s = images.open(&[cfg.into()], &guards.1, &arcs).map_err(|e| e.to_string())?;
                 reader_lease = Some(guards);
                 s
+            } else if g2cf_exec::runtime::dag_sram_b_preflight().is_ok() {
+                routes::opened(DagSession::open_compact_mme_sram_b(cfg)
+                    .map_err(|e| format!("stage {} open_compact_mme_sram_b: {e}", arena.rank))?)
+                    .map_err(|e| format!("stage {} routes::opened: {e}", arena.rank))?
             } else {
                 routes::opened(DagSession::open_compact_mme_reports(cfg)
                     .map_err(|e| format!("stage {} open_compact_mme_reports: {e}", arena.rank))?)
@@ -457,10 +463,44 @@ impl DirectStageBackend {
         } else {
             String::new()
         };
+        let raw_mme_pair_caps = if has_compact_mme {
+            crate::engine::nemochonk::experts::wide::session_mme_pair_caps(&session)
+        } else {
+            [0, 0]
+        };
+        let mme_pair_caps = if want_v2_compact_mme {
+            raw_mme_pair_caps
+        } else {
+            [0, 0]
+        };
+        let has_v2_compact_sram_b = crate::decisions::v2_moe_pair_supports_compact(
+            mme_pair_caps[0],
+            mme_pair_caps[1],
+            crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+        );
+        let has_v2_compact_rows_128 = crate::decisions::v2_moe_pair_supports_compact(
+            mme_pair_caps[0],
+            mme_pair_caps[1],
+            64,
+        );
+        let v2_compact_route_32 = crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
+            has_compact_mme,
+            want_v2_compact_mme,
+            raw_mme_pair_caps,
+            crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+        );
+        let v2_compact_route_64 = crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
+            has_compact_mme,
+            want_v2_compact_mme,
+            raw_mme_pair_caps,
+            64,
+        );
         write_stage_stderr_line(&format!(
-            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes})\n",
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes})\n",
             arena.rank,
             if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
+            raw_mme_pair_caps[0],
+            raw_mme_pair_caps[1],
             moe_v2_plans.len(),
             moe_scales_normal.len(),
             report.moe_v2_saved_bytes as f64 / (1u64 << 30) as f64,
@@ -593,6 +633,7 @@ impl DirectStageBackend {
             bank,
             routes,
             has_compact_mme,
+            mme_pair_caps,
             moe_scales_normal,
             moe_v2_plans,
             mtp_scales_normal,

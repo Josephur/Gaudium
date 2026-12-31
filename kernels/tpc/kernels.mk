@@ -998,11 +998,15 @@ $(KDIR)/v2_plan_count_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAN_COUNT -x c++ -c $(notdir $<) -o $@
 $(KDIR)/v2_plan_place_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAN_PLACE -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_route_plan_r_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DEMIT_ROUTES -x c++ -c $(notdir $<) -o $@
+$(KDIR)/v2_plan_place_r_gaudi2.o: $(TPC_SRC)/v2_route_plan_gaudi2.c | $(KDIR)
+	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DPLAN_PLACE -DEMIT_ROUTES -x c++ -c $(notdir $<) -o $@
 $(KDIR)/v2_copy_fp8_w1_gaudi2.o: $(TPC_SRC)/v2_copy_fp8_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -x c++ -c $(notdir $<) -o $@
 $(KDIR)/v2_copy_fp8_w2_gaudi2.o: $(TPC_SRC)/v2_copy_fp8_gaudi2.c | $(KDIR)
 	cd $(TPC_SRC) && $(TPC_CC) -march=gaudi2 -O2 -DW2_COPY -x c++ -c $(notdir $<) -o $@
-NC_OBJS := $(foreach k,mxfp4_deq mxfp4_deq_sel mxfp4_deq_w1_live mxfp4_deq_w2_live mxfp4_mv_w1 mxfp4_mv_w2 nc_route nc_route_p nc_relu2 nc_relu2_p2 nc_wave_plan nc_wave_count nc_wave_sum nc_wave_place nc_wres_init nc_wres_read_norm nc_wres_write nc_wres_write2 nc_wres_read_norm_fp8 nc_relu2_fp8 nc_wres_write_s nc_wres_write2_s nc_bf16_to_fp8_row nc_fp8_descale_bf16 v2_mxfp4_deq_fp8 v2_mxfp4_deq_fp8_w2 v2_copy_fp8_w1 v2_copy_fp8_w2 v2_split_2row v2_relu2_split v2_comb_2row v2_route_plan v2_plan_count v2_plan_place,$(KDIR)/$(k)_gaudi2.o)
+NC_OBJS := $(foreach k,mxfp4_deq mxfp4_deq_sel mxfp4_deq_w1_live mxfp4_deq_w2_live mxfp4_mv_w1 mxfp4_mv_w2 nc_route nc_route_p nc_relu2 nc_relu2_p2 nc_wave_plan nc_wave_count nc_wave_sum nc_wave_place nc_wres_init nc_wres_read_norm nc_wres_write nc_wres_write2 nc_wres_read_norm_fp8 nc_relu2_fp8 nc_wres_write_s nc_wres_write2_s nc_bf16_to_fp8_row nc_fp8_descale_bf16 v2_mxfp4_deq_fp8 v2_mxfp4_deq_fp8_w2 v2_copy_fp8_w1 v2_copy_fp8_w2 v2_split_2row v2_relu2_split v2_comb_2row v2_route_plan v2_route_plan_r v2_plan_count v2_plan_place v2_plan_place_r,$(KDIR)/$(k)_gaudi2.o)
 KERNEL_OBJS += $(NC_OBJS)
 
 # ---- NemoChonk Gated DeltaProduct (GDP) recurrence (runtime H <= 64, DK=128, DV=64, 3 Householder steps, chunk 16)

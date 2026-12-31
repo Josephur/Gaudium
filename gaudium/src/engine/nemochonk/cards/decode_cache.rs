@@ -68,7 +68,9 @@ pub(super) use indexer::{
 };
 pub(super) use mtp_compile::compile_cached_mtp_program;
 pub(super) use stage_compile::{dummy_launch, ProbeLauncher};
-pub(super) use wide_moe::{open_wide_moe_schedule, prepare_wide_moe_program};
+#[cfg(test)]
+pub(super) use wide_moe::open_wide_moe_schedule;
+pub(super) use wide_moe::{open_wide_moe_schedule_with_caps, prepare_wide_moe_program};
 pub use crate::engine::multi_card::program_cache::{
     ctx_bucket_for, PreparedProgramCache, ProgramCacheStats, DEFAULT_CACHE_CAPACITY,
     MIN_FREE_CMD_PAGES_FOR_COMPILE,

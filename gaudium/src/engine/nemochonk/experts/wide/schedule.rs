@@ -74,6 +74,27 @@ pub struct V2JoinedOutput {
     pub deferred_write2: Option<DeferredV2Write2>,
 }
 
+/// Routed V2 FP8-143 `CompactTrain::fp32_with_layout` geometry active when a session provides
+/// `Routes` on `MmeImage::SramB` (`CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct V2CompactPlan {
+    pub(super) c_waves: u32,
+    pub(super) w1_cols: u32,
+    pub(super) w2_cols: u32,
+    pub(super) max_waves_per_dag: u32,
+    pub(super) total_route_words: u32,
+}
+
+impl V2CompactPlan {
+    pub(super) const fn pack_wc(self, w_exp: u32) -> u32 {
+        w_exp | (self.c_waves << 8) | (self.w1_cols << 20) | (self.w2_cols << 26)
+    }
+
+    pub(super) const fn runs_per_wave(self) -> u32 {
+        self.w1_cols + self.w2_cols
+    }
+}
+
 /// Prepared multi-program schedule for one unified Shortcut Latent MoE block (`T = 1..=1,024`),
 /// supporting both the winning V2 FP8-143 SRAM-B living-row backend (`WideMoeBackend::V2Fp8`)
 /// and the BF16 `CompactTrain` fallback switch (`WideMoeBackend::Bf16Fallback`), with explicit
@@ -98,6 +119,7 @@ pub struct WideMoeSchedule {
     pub live: Option<LiveExpertSpans>,
     /// Active V2 FP8-143 backend plan, scratch layout, and weight spans (`Some` iff V2 mode).
     pub v2: Option<(V2WidePlan, V2ScratchLayout, V2Fp8WeightSpans)>,
+    pub(super) v2_compact: Option<V2CompactPlan>,
     pub route_table_offset: u64,
     pub(super) routed_span: Span,
     pub(super) banks: Vec<Span>,
@@ -130,7 +152,44 @@ impl WideMoeSchedule {
         backend: WideMoeBackend,
         max_slot_rows: u32,
     ) -> Result<Self, String> {
-        Self::with_backend(cfg, scratch, routes, rows, opts, backend, MoeExecClass::Reading, max_slot_rows)
+        Self::for_reading_with_caps_and_slot_h(
+            cfg,
+            scratch,
+            routes,
+            [u32::MAX, u32::MAX],
+            rows,
+            opts,
+            backend,
+            max_slot_rows,
+        )
+    }
+
+    /// Builds the unified `Reading`-class schedule gated directly against `[caps0, caps1]` of both
+    /// MME controllers so a missing `CAP_COMPACT_SRAM_B`, `CAP_COMPACT_PITCHES`, or (when
+    /// `v2_plan.slot_rows == 64`) `CAP_COMPACT_ROWS_128` on either controller conservatively
+    /// selects static `Operation::Fp32` before compilation.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_reading_with_caps_and_slot_h(
+        cfg: &MoeBlockConfig,
+        scratch: Span,
+        routes: Option<&mut Routes>,
+        pair_caps: [u32; 2],
+        rows: u32,
+        opts: WideMoeOptions,
+        backend: WideMoeBackend,
+        max_slot_rows: u32,
+    ) -> Result<Self, String> {
+        Self::with_backend(
+            cfg,
+            scratch,
+            routes,
+            pair_caps,
+            rows,
+            opts,
+            backend,
+            MoeExecClass::Reading,
+            max_slot_rows,
+        )
     }
 
     /// Builds the unified `Writing`-class schedule for generated/drafted tokens (`T = 1..=64` or
@@ -148,6 +207,7 @@ impl WideMoeSchedule {
             cfg,
             scratch,
             routes,
+            [u32::MAX, u32::MAX],
             rows,
             opts,
             backend,
@@ -192,10 +252,12 @@ impl WideMoeSchedule {
         Ok(sched)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_backend(
         cfg: &MoeBlockConfig,
         scratch: Span,
         routes: Option<&mut Routes>,
+        pair_caps: [u32; 2],
         rows: u32,
         opts: WideMoeOptions,
         backend: WideMoeBackend,
@@ -203,9 +265,18 @@ impl WideMoeSchedule {
         max_slot_rows: u32,
     ) -> Result<Self, String> {
         match backend {
-            WideMoeBackend::V2Fp8(v2) => {
-                Self::new_v2_with_slot_h(cfg, scratch, rows, opts, v2, exec_class, max_slot_rows)
-            }
+            WideMoeBackend::V2Fp8(v2) => Self::new_v2_with_routes_and_caps_as(
+                cfg,
+                scratch,
+                routes,
+                pair_caps,
+                rows,
+                opts,
+                v2,
+                exec_class,
+                v2_overlap()?,
+                max_slot_rows,
+            ),
             WideMoeBackend::Bf16Fallback(live) => {
                 let r = routes.ok_or("Bf16Fallback WideMoeSchedule requires &mut Routes")?;
                 let mut s = Self::new_with_live(cfg, scratch, r, rows, opts, live)?;
@@ -215,9 +286,7 @@ impl WideMoeSchedule {
         }
     }
 
-    /// Builds the V2 FP8-143 SRAM-B (or HBM double-buffer) living-row schedule for `rows` tokens
-    /// (`T = 1..=4,096`), with explicit `max_slot_rows` in `{32, 64}` (`64` allowed only for
-    /// `Reading`; `Writing` always clamps to `32`).
+    #[cfg(test)]
     pub(crate) fn new_v2_with_slot_h(
         cfg: &MoeBlockConfig,
         scratch: Span,
@@ -230,11 +299,65 @@ impl WideMoeSchedule {
         Self::new_v2_as(cfg, scratch, rows, opts, v2, exec_class, v2_overlap()?, max_slot_rows)
     }
 
-    /// [`Self::new_v2_with_slot_h`] with `overlap` given instead of read from the setting.
+    /// [`Self::for_reading_with_slot_h`] without routes and with `overlap` given explicitly.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_v2_as(
         cfg: &MoeBlockConfig,
         scratch: Span,
+        rows: u32,
+        opts: WideMoeOptions,
+        v2: V2Fp8WeightSpans,
+        exec_class: MoeExecClass,
+        overlap: bool,
+        max_slot_rows: u32,
+    ) -> Result<Self, String> {
+        Self::new_v2_with_routes_as(
+            cfg,
+            scratch,
+            None,
+            rows,
+            opts,
+            v2,
+            exec_class,
+            overlap,
+            max_slot_rows,
+        )
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_v2_with_routes_as(
+        cfg: &MoeBlockConfig,
+        scratch: Span,
+        routes: Option<&mut Routes>,
+        rows: u32,
+        opts: WideMoeOptions,
+        v2: V2Fp8WeightSpans,
+        exec_class: MoeExecClass,
+        overlap: bool,
+        max_slot_rows: u32,
+    ) -> Result<Self, String> {
+        Self::new_v2_with_routes_and_caps_as(
+            cfg,
+            scratch,
+            routes,
+            [u32::MAX, u32::MAX],
+            rows,
+            opts,
+            v2,
+            exec_class,
+            overlap,
+            max_slot_rows,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_v2_with_routes_and_caps_as(
+        cfg: &MoeBlockConfig,
+        scratch: Span,
+        routes: Option<&mut Routes>,
+        pair_caps: [u32; 2],
         rows: u32,
         opts: WideMoeOptions,
         v2: V2Fp8WeightSpans,
@@ -284,28 +407,116 @@ impl WideMoeSchedule {
         )?
         .to_vec();
 
-        let n_chunks = v2_plan.n_chunks();
-        let mut subprogs = Vec::with_capacity(n_chunks as usize + usize::from(n_chunks > 1));
-        if v2_plan.paired {
-            subprogs.extend(paired_parts(&v2_plan).into_iter().map(SubProg::V2Paired));
-            subprogs.push(SubProg::V2PairedPost);
+        let pair_ok = crate::decisions::v2_moe_pair_supports_compact(
+            pair_caps[0],
+            pair_caps[1],
+            v2_plan.slot_rows,
+        );
+        let compact_cols = if routes.is_some() && pair_ok && rows >= 16 && !v2_plan.paired {
+            super::plan_v2::v2_fp8_compact_col_tiles(
+                v2_plan.slot_rows,
+                v2_plan.w_exp,
+                v2_plan.d_lat,
+                v2_plan.d_exp_live,
+                v2_plan.bank_in_sram,
+            )
         } else {
-            for ch in 0..n_chunks {
-                let s0 = ch * v2_plan.c_slots;
-                let s_cnt = v2_plan.c_slots.min(v2_plan.n_slots - s0);
-                subprogs.push(SubProg::V2Chunk(V2ChunkPart {
-                    s0,
-                    s_cnt,
-                    w0: s0 / v2_plan.w_exp,
-                    w_cnt: s_cnt / v2_plan.w_exp,
-                    with_pre: ch == 0,
-                    with_post: n_chunks == 1,
-                }));
-            }
-            if n_chunks > 1 {
+            None
+        };
+
+        let (v2_compact, route_table_offset, routed_span, subprogs) =
+            if let (Some(routes), Some([w1_cols, w2_cols])) = (routes, compact_cols) {
+                let runs_pw = w1_cols + w2_cols;
+                let max_waves = crate::decisions::v2_moe_max_waves_per_dag(
+                    runs_pw,
+                    2,
+                    g2cf_proto::mme_indirect::COMPACT_MAX_RUNS,
+                )
+                .ok_or("V2 compact runs_per_wave exceeds run table")?;
+                let c_waves = (v2_plan.c_slots / v2_plan.w_exp).min(max_waves).max(1);
+                let eff_c_slots = c_waves * v2_plan.w_exp;
+                let down = match cfg.latent_precision {
+                    DensePrecision::Bf16 => count_bf16_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
+                    DensePrecision::Fp8 => count_fp8_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
+                };
+                let before_plain = count_f32_nk_tiles(rows, cfg.dim, cfg.num_experts)? + down;
+                let total_route_words = crate::decisions::v2_moe_chunk_route_words(
+                    v2_plan.n_waves,
+                    v2_plan.w_exp,
+                    w1_cols,
+                    w2_cols,
+                )
+                .ok_or("V2 compact route words overflow")?;
+                let route_table_offset = routes
+                    .around(before_plain, total_route_words, 0)
+                    .map_err(|e| {
+                        format!("V2 Routes::around({before_plain}, {total_route_words}, 0): {e}")
+                    })?;
+                let route_storage =
+                    routes.storage().map_err(|e| format!("routes.storage: {e}"))?;
+                let routed_byte_off = route_table_offset + 4 * u64::from(before_plain);
+                if !routed_byte_off.is_multiple_of(CACHE_LINE) {
+                    return Err(format!(
+                        "internal: V2 routed_byte_off {routed_byte_off} not cache-line aligned"
+                    ));
+                }
+                let routed_span = route_storage
+                    .subspan(routed_byte_off, 4 * u64::from(total_route_words))
+                    .map_err(|e| format!("V2 routed_span subspan: {e}"))?;
+
+                let n_eff_chunks = v2_plan.n_slots.div_ceil(eff_c_slots);
+                let mut subprogs = Vec::with_capacity(n_eff_chunks as usize + 1);
+                for ch in 0..n_eff_chunks {
+                    let s0 = ch * eff_c_slots;
+                    let s_cnt = eff_c_slots.min(v2_plan.n_slots - s0);
+                    subprogs.push(SubProg::V2Chunk(V2ChunkPart {
+                        s0,
+                        s_cnt,
+                        w0: s0 / v2_plan.w_exp,
+                        w_cnt: s_cnt / v2_plan.w_exp,
+                        with_pre: ch == 0,
+                        with_post: false,
+                    }));
+                }
                 subprogs.push(SubProg::V2Post);
-            }
-        }
+                (
+                    Some(V2CompactPlan {
+                        c_waves,
+                        w1_cols,
+                        w2_cols,
+                        max_waves_per_dag: max_waves,
+                        total_route_words,
+                    }),
+                    route_table_offset,
+                    routed_span,
+                    subprogs,
+                )
+            } else {
+                let n_chunks = v2_plan.n_chunks();
+                let mut subprogs =
+                    Vec::with_capacity(n_chunks as usize + usize::from(n_chunks > 1));
+                if v2_plan.paired {
+                    subprogs.extend(paired_parts(&v2_plan).into_iter().map(SubProg::V2Paired));
+                    subprogs.push(SubProg::V2PairedPost);
+                } else {
+                    for ch in 0..n_chunks {
+                        let s0 = ch * v2_plan.c_slots;
+                        let s_cnt = v2_plan.c_slots.min(v2_plan.n_slots - s0);
+                        subprogs.push(SubProg::V2Chunk(V2ChunkPart {
+                            s0,
+                            s_cnt,
+                            w0: s0 / v2_plan.w_exp,
+                            w_cnt: s_cnt / v2_plan.w_exp,
+                            with_pre: ch == 0,
+                            with_post: n_chunks == 1,
+                        }));
+                    }
+                    if n_chunks > 1 {
+                        subprogs.push(SubProg::V2Post);
+                    }
+                }
+                (None, 0, scratch, subprogs)
+            };
 
         // Populate legacy `plan`/`scratch_layout` fields with a benign placeholder matching rows
         // (never read when `self.v2.is_some()`, whose tiles may be wider than this layout goes).
@@ -319,8 +530,9 @@ impl WideMoeSchedule {
             exec_class,
             live: None,
             v2: Some((v2_plan, v2_sc, v2)),
-            route_table_offset: 0,
-            routed_span: scratch,
+            v2_compact,
+            route_table_offset,
+            routed_span,
             banks,
             shared_activation: None,
             routed_activation: [None; 2],
@@ -367,6 +579,11 @@ impl WideMoeSchedule {
     /// Returns true iff this schedule uses the V2 FP8-143 tiled-reuse backend.
     pub fn is_v2(&self) -> bool {
         self.v2.is_some()
+    }
+
+    /// Returns true iff sub-program `prog_idx` emits V2 `CompactTrain::fp32_with_layout` nodes.
+    pub fn is_v2_compact_program(&self, prog_idx: usize) -> bool {
+        self.v2_compact.is_some() && matches!(self.subprogs.get(prog_idx), Some(SubProg::V2Chunk(_)))
     }
 
     /// Returns true iff this V2 schedule fits in one single chunk (`n_chunks == 1`, all `T = 1..=8`)
@@ -463,7 +680,7 @@ impl WideMoeSchedule {
         r_out: Span,
     ) -> Result<PreparedDag, String> {
         let reuse = self.reuse_spans(prog_idx);
-        if self.is_v2() || self.plain_prompt(prog_idx) {
+        if (self.is_v2() && !self.is_v2_compact_program(prog_idx)) || self.plain_prompt(prog_idx) {
             session
                 .prepare_tiled_windows_reusing(reuse, |b| {
                     let launcher = SessionLauncher { binder: b, kernels };
@@ -475,13 +692,21 @@ impl WideMoeSchedule {
                 })
                 .map_err(|e| format!("prepare plain sub-program {prog_idx}: {e}"))
         } else {
+            let v2_compact = self.is_v2_compact_program(prog_idx);
             session
                 .prepare_tiled_mixed_pipeline_reusing(reuse, |b| {
                     let launcher = SessionLauncher { binder: b, kernels };
-                    self.emit_program(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out)
-                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                    let nodes = self
+                        .emit_program(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+                    if v2_compact {
+                        b.with_tiled_reuse(nodes, reuse)
+                            .map_err(|e| -> Box<dyn std::error::Error> { format!("v2 compact with_tiled_reuse: {e:?}").into() })
+                    } else {
+                        Ok(nodes)
+                    }
                 })
-                .map_err(|e| format!("prepare BF16 sub-program {prog_idx}: {e}"))
+                .map_err(|e| format!("prepare mixed sub-program {prog_idx}: {e}"))
         }
     }
 
@@ -603,6 +828,7 @@ impl WideMoeSchedule {
             exec_class: MoeExecClass::Reading,
             live,
             v2: None,
+            v2_compact: None,
             route_table_offset,
             routed_span,
             banks,
