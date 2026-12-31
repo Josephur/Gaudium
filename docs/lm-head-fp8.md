@@ -186,3 +186,18 @@ This capture is separate from the timing and quality-suite runs.
 
 Keep BF16 as the general default. The measured gains are specific to these checkpoints and
 workloads, and DSpine needs extra HBM in either FP8-head mode.
+
+## At the model's maximum context
+
+`tools/bench/max_context.py` checks one load at the longest prompt it takes. The engine keeps 128 positions
+back, so a reply of 160 tokens leaves 261,856 of 262,144 positions for the prompt, and 40,672 of 40,960 on
+Qwen3-8B. It sends the prompt uncached and greedy, without drafts and with them. The formats must be those in
+the engine's own log, the two replies must be equal token for token, drafts must have been used, and three codes
+at 2, 50 and 96 % of the prompt must be in the reply.
+
+```bash
+python3 tools/bench/max_context.py run --server http://127.0.0.1:8090 --model q38 --context 262144 \
+  --log server.log --output q38-fp8.jsonl --weights FP8 --cache "BF16 keys, FP8 values" \
+  --head FP8 --drafter DSpine --draft-format FP8
+python3 tools/bench/max_context.py judge q38-bf16.jsonl q38-fp8.jsonl
+```
