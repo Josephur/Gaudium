@@ -4,6 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod DirectPrefix
 pub mod DraftTokens
 pub mod Retention
+pub mod VideoUnits
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Rattle.gaudium_rt.crate.proofs.DirectPrefix use
@@ -15,3 +16,5 @@ pub from Rattle.gaudium_rt.crate.proofs.DraftTokens use
     safety-draft_tokens-widest-returns-clause-none_wider
 pub from Rattle.gaudium_rt.crate.proofs.Retention use
     retention-sizing-fill-loop-i-preserved, retention-sizing-fill-returns-clause-each
+pub from Rattle.gaudium_rt.crate.proofs.VideoUnits use
+    video-units-first_marked-returns-clause-none_left_out

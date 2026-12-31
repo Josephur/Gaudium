@@ -2196,6 +2196,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mp4_boxes.rt`: MP4 / ISOBMFF box header scanner, track orientation (`tkhd`), media header (`mdhd`), video sample description (`stsd`), and H.264/HEVC codec configuration …
 - `mp4_tracks.rt`: MP4 / ISOBMFF primary video track and sample-table (`stsz`, `stts`, `ctts`, `stss`, `stco`/`co64`, `stsc`) demuxer in `#![never_panics]` Rattle
 - `probe.rt`: Untrusted video container sniffing (`is_video_file` / MP4 vs WebM/MKV detection) and pure control-node path/name helpers from `media/probe.rs` in …
+- `units.rt`: Which units of an H.264 or HEVC stream say themselves that they are damaged, as `gaudium_video::native::bits` decides it before a unit goes to a decoder core
 - `webm_ebml.rt`: WebM / Matroska EBML variable-length integer (`vint`) and iterative element/track/cluster demuxer (`RFC 8794`, `RFC 9559`) in `#![never_panics]` Rattle
 
 ### `gaudium/rattle/src/`
@@ -2284,6 +2285,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mod.rs`: Rust FFI bridge to the proved `#![never_panics]` video container parsing modules in `gaudium/rattle/rt/src/video*.rt` (`family-crates.md` Layer 1 `video` …
 - `mp4.rs`: Safe Rust wrapper for `video/mp4_tracks.rt` (`gr_mp4_demux`)
 - `probe.rs`: Safe Rust wrappers for `video/probe.rt` (untrusted container sniffing and pure control-node path/index helpers)
+- `units.rs`: Safe Rust wrappers for `video/units.rt`: which units of an H.264 or HEVC stream say that they are damaged
 - `webm.rs`: Safe Rust wrapper for `video/webm_ebml.rt` (`gr_webm_demux`)
 
 ### `tools/`
