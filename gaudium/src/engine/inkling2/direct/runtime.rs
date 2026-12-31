@@ -1439,6 +1439,9 @@ impl Engine {
                     session.free_command_pages()
                 );
             }
+            if let StepKey::Lanes(nch, 1, set) = key {
+                self.pace.joined(set.count_ones() as usize, nch, t.elapsed().as_secs_f64() * 1e3);
+            }
             self.steps.insert(at, step);
             if let Some((nch, 1, rows)) = key.wanted() {
                 self.pace.prepared(nch, rows, t.elapsed().as_secs_f64() * 1e3);

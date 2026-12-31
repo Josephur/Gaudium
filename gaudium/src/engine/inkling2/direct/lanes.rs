@@ -168,7 +168,8 @@ impl Engine {
     /// The step the lanes that ask share, if it makes more tokens a millisecond than steps of their own.
     /// One with drafts is a choice only where the lanes that draft can pay for it. Its programs name the buffers of its lanes, so there is
     /// a step for every two lanes and for each group of four, and so on ([`plan::group`]): resting lanes
-    /// fill it, which write behind the rows they keep.
+    /// fill it, which write behind the rows they keep. One without drafts that is not prepared yet has to pay for its
+    /// preparation in the steps that can follow, of lanes that draft none ([`pace::Pace::join`]).
     // TODO(proof #1217): every lane that asks has one part, and every part lies inside the context.
     fn shared(&self, asks: &[Ask<'_>], parked: &[u32]) -> Option<Shared> {
         let ctx = self.max_ctx() as u64;
@@ -183,6 +184,7 @@ impl Engine {
         let mut lanes: Vec<usize> = asks.iter().map(|a| a.lane).collect();
         lanes.sort_unstable();
         let (mut best, mut most) = (None, tokens / own);
+        let plain = asks.iter().all(|a| self.seats[a.lane].drafts.is_none());
         for (n, rows) in plan::shared_shapes(self.seats.len(), block) {
             let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
             // (a count the user named is taken, not the fastest)
@@ -201,7 +203,14 @@ impl Engine {
                 continue;
             }
             let ready = self.card.shared_ready(&turns, rows);
-            let rate = made / self.card.pace.ms(n, rows, ready, steps);
+            let ms = if plain && rows == 1 && !ready.0 {
+                let rounds = pace::rounds(asks.iter().map(|a| (a.left, a.pos)), ready.1 * self.card.model.d.chunk);
+                let Some(ms) = self.card.pace.join(n, ready.1, rounds) else { continue };
+                ms
+            } else {
+                self.card.pace.ms(n, rows, ready, steps)
+            };
+            let rate = made / ms;
             if rate <= most {
                 continue;
             }

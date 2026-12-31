@@ -36,6 +36,8 @@ impl Took {
 pub(super) struct Pace {
     steps: BTreeMap<(usize, u64, u64), Took>,
     prepared: Took,
+    /// The same of the steps of one row of each of several lanes.
+    joined: Took,
 }
 
 /// Milliseconds a shape takes before it was timed, by its rows (FP8 experts, short contexts, measured): of
@@ -50,6 +52,10 @@ const PREPARE_MS: [f64; 5] = [50.0, 55.0, 65.0, 85.0, 85.0];
 const PREPARE_SHARED_MS: [f64; 5] = [400.0, 600.0, 700.0, 900.0, 1600.0];
 /// The part more that each chunk of the context adds to the first.
 const PREPARE_CHUNK: f64 = 0.0125;
+/// Those of a step of one row of each of several lanes: of every such step, and of each lane more. Measured for
+/// two and four lanes, to 17 chunks.
+const PREPARE_JOINED_MS: [f64; 2] = [12.0, 22.0];
+const PREPARE_JOINED_CHUNK: f64 = 0.025;
 /// The most steps a preparation counts on.
 const STEPS: f64 = 64.0;
 
@@ -71,6 +77,17 @@ impl Pace {
     /// Milliseconds it takes to prepare the programs of a step, where nothing else keeps the host.
     fn preparation(n: usize, nch: u64, rows: u64) -> f64 {
         if n == 1 { by_rows(&PREPARE_MS, rows) * (1.0 + PREPARE_CHUNK * nch.saturating_sub(1) as f64) } else { by_rows(&PREPARE_SHARED_MS, n as u64 * rows) }
+    }
+
+    /// The programs of a step of one row of each of `n` lanes over `nch` chunks took `ms` to prepare.
+    pub(super) fn joined(&mut self, n: usize, nch: u64, ms: f64) {
+        self.joined.add(ms / Self::joining(n, nch));
+    }
+
+    /// Milliseconds it takes to prepare such a step, where nothing else keeps the host.
+    fn joining(n: usize, nch: u64) -> f64 {
+        let [step, lane] = PREPARE_JOINED_MS;
+        (step + lane * n as f64) * (1.0 + PREPARE_JOINED_CHUNK * nch.saturating_sub(1) as f64)
     }
 
     fn guess(n: usize, nch: u64, rows: u64) -> f64 {
@@ -102,6 +119,14 @@ impl Pace {
     /// Milliseconds of such a step, its part of the preparation included.
     pub(super) fn ms(&self, n: usize, rows: u64, at: (bool, u64), steps: f64) -> f64 {
         self.cost(n, rows, at, steps).each()
+    }
+
+    /// Milliseconds of a step of one row of each of `n` lanes over `nch` chunks that is not prepared, where `rounds`
+    /// such steps can run ([`rounds`]): its own, and its part of the preparation at what the last ones took (`None`:
+    /// none can run, so nothing would pay for it).
+    pub(super) fn join(&self, n: usize, nch: u64, rounds: u64) -> Option<f64> {
+        let slow = if self.joined.steps > 0 { self.joined.typical() } else { 1.0 };
+        (rounds > 0).then(|| self.cost(n, 1, (true, nch), 1.0).ms + Self::joining(n, nch) * slow / (rounds as f64).min(STEPS))
     }
 
     /// Who pays for the drafts of a step of `rows` rows of each of `n` lanes over `nch` chunks, where one of a
@@ -139,6 +164,13 @@ impl Pace {
     pub(super) fn steps(&self) -> impl Iterator<Item = String> + '_ {
         self.steps.iter().map(|((n, nch, rows), t)| format!("steps of {n} lanes, {nch} chunks, {rows} rows: {} at {:.2} ms", t.steps, t.ms / t.steps as f64))
     }
+}
+
+/// How many steps of one row the lanes `asks` can share at most, each with the tokens it still writes and its position,
+/// before one of them ends or leaves the first `span` rows of its context, which the programs of the step read.
+// TODO(proof #1217): each of them is at a position below span, and no lane makes more than its tokens.
+pub(super) fn rounds(asks: impl Iterator<Item = (usize, usize)>, span: u64) -> u64 {
+    asks.map(|(left, pos)| span.saturating_sub(pos as u64).min(left as u64)).min().unwrap_or(0)
 }
 
 /// What a step with `drafts` drafts makes of tokens, `left` at most.
@@ -238,6 +270,81 @@ mod tests {
         p.prepared(1, 8, 90.0 * PREPARE_MS[3]);
         assert_eq!(of(&p, 1), 4.0 * PREPARE_MS[2]);
         assert_eq!(p.cost(1, 4, (true, 1), 1.0).prepare, 0.0);
+    }
+
+    /// Two requests of 8,192 tokens that come before the idle server prepared their shared step (#1409): it is
+    /// prepared where the steps that can follow pay for it, and only there.
+    #[test]
+    fn a_shared_step_is_prepared_where_it_pays() {
+        let mut p = Pace::default();
+        (0..3).for_each(|_| p.took(1, 4, 1, 8.78));
+        // (at the load, over two chunks)
+        [54.0, 52.0, 57.0].into_iter().for_each(|ms| p.joined(2, 2, ms));
+        for nch in [2, 4, 8, 16, 32, 64] {
+            let own = 2.0 * p.ms(1, 1, (true, nch), 1.0);
+            let (each, prepare) = (p.ms(2, 1, (true, nch), 1.0), Pace::joining(2, nch) * p.joined.typical());
+            let pays = |rounds| p.join(2, nch, rounds).is_some_and(|ms| ms < own);
+            for rounds in 0..=STEPS as u64 {
+                assert_eq!(pays(rounds), rounds as f64 * (own - each) > prepare, "{nch} chunks, {rounds} rounds");
+            }
+            assert!(!pays(0) && !pays(10) && [64, 256, u64::MAX].into_iter().all(pays), "{nch} chunks");
+        }
+        // what a step was timed at counts more than its guess
+        p.took(2, 4, 1, 12.4);
+        assert!(p.join(2, 4, 14).unwrap() < 2.0 * 8.78 && p.join(2, 4, 9).unwrap() > 2.0 * 8.78);
+        p.took(2, 16, 1, 40.0);
+        assert!(p.join(2, 16, u64::MAX).unwrap() > 2.0 * p.ms(1, 1, (true, 16), 1.0));
+        // a host that takes ten times as long prepares none, and the next ones once it is quick again
+        (0..3).for_each(|_| p.joined(2, 4, 650.0));
+        assert!(p.join(2, 4, u64::MAX).unwrap() > 2.0 * 8.78);
+        (0..2).for_each(|_| p.joined(2, 4, 65.0));
+        assert!(p.join(2, 4, 64).unwrap() < 2.0 * 8.78);
+    }
+
+    /// Steps that lanes can share are counted to the end of the shortest reply or of the rows that the step's
+    /// programs read, whichever comes first.
+    #[test]
+    fn shared_rounds_end_with_a_reply_or_its_context_length() {
+        for span in [0u64, 1, 8, 16] {
+            for (a, b) in (0..14usize).flat_map(|a| (0..14usize).map(move |b| (a, b))) {
+                for (left, more) in (0..12usize).flat_map(|l| [1, 3, 40].map(|m| (l, m))) {
+                    let asks = [(left, a), (more, b)];
+                    let fits = |r: usize| asks.iter().all(|&(left, pos)| r < left && ((pos + r) as u64) < span);
+                    let counted = (0..).take_while(|&r| fits(r)).count() as u64;
+                    assert_eq!(rounds(asks.into_iter(), span), counted, "{asks:?} of {span}");
+                }
+            }
+        }
+        assert_eq!(rounds([(usize::MAX, 8192), (256, 0)].into_iter(), 4 * 4096), 256);
+        assert_eq!(rounds([(256, 16_380), (256, 9000)].into_iter(), 4 * 4096), 4);
+        assert_eq!(rounds(std::iter::empty(), 16), 0);
+    }
+
+    /// The preparations of shared plain steps change no other price: those of drafts, of a lane alone and of steps
+    /// that are ready stay to the last bit.
+    #[test]
+    fn preparing_shared_steps_changes_no_other_price() {
+        let (mut p, mut q) = (Pace::default(), Pace::default());
+        for x in [&mut p, &mut q] {
+            x.took(1, 4, 1, 8.8);
+            x.took(2, 4, 2, 18.0);
+            x.prepared(4, 1, 41.0);
+        }
+        [60.0, 900.0, 70.0].into_iter().for_each(|ms| p.joined(2, 4, ms));
+        for (n, rows) in [(1, 1), (1, 2), (1, 4), (1, 8), (2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 4)] {
+            for (at, steps) in [(true, 2), (false, 2), (true, 4), (false, 4), (false, 64)].into_iter().flat_map(|at| [(at, 1.0), (at, 256.0)]) {
+                assert_eq!(p.cost(n, rows, at, steps), q.cost(n, rows, at, steps));
+            }
+        }
+    }
+
+    /// The preparations of shared plain steps are guessed near what they took.
+    #[test]
+    fn preparations_of_shared_steps_are_near_measured_ones() {
+        for (n, nch, ms) in [(2, 2, 54.0), (2, 4, 62.0), (4, 2, 96.0), (4, 4, 104.0), (4, 16, 133.0), (4, 17, 132.0)] {
+            let guess = Pace::joining(n, nch);
+            assert!((guess / ms - 1.0).abs() < 0.1, "{n} lanes, {nch} chunks: {guess} against {ms}");
+        }
     }
 
     /// The guesses are close to what steps were measured to take from 1 to 64 chunks, so no count is ruled
