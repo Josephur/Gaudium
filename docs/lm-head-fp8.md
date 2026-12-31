@@ -108,7 +108,7 @@ Qwen3.6-35B-A3B and 0.58 GiB on Qwen3-8B (not built off-card).
 **DSpine costs memory under the FP8 readout**: the serial tail of its step scores candidates
 from BF16 rows of the matrix on the card, so a DSpine load keeps a BF16 copy of its own
 (`ds_W_lm`, a drafter weight in the memory report) beside the codes. The readout's own bytes per
-step still halve. Removing the copy needs the tail to read FP8 rows, which is not built.
+step still halve. Direct no longer keeps the copy when DSpine runs in FP8 too (see "One matrix on the card" above).
 
 ## Card runs
 
@@ -186,3 +186,25 @@ This capture is separate from the timing and quality-suite runs.
 
 Keep BF16 as the general default. The measured gains are specific to these checkpoints and
 workloads, and DSpine needs extra HBM in either FP8-head mode.
+
+## At the model's maximum context
+
+`tools/bench/max_context.py` checks a load at the longest prompt it takes. The engine keeps 128 positions back,
+for the rows a drafted step writes ahead of the reply, so a reply of 160 tokens leaves 261,856 of 262,144
+positions for the prompt, and 40,672 of 40,960 on Qwen3-8B. That is 128 + 160 = 288 positions behind the prompt:
+with 200, as #1412 first proposed, the engine would end the reply after 72 tokens.
+
+`tools/bench/qwen3_head_max.json` names the eight loads: all three models, each with both output layers and its
+own drafter. `run` sends one prompt to a loaded server, uncached and greedy, without drafts and with them. The
+server must say that it runs the planned load of the given build, and its log must show the same formats and the
+output matrix. `judge` reads the saved answers again. The two replies must be equal token for token, made by the
+planned decode method, with three codes from 2, 50 and 96 % of the prompt in their order as the whole first line. A load
+passes only beside the same load with the other output layer.
+
+All eight passed on a card at 9b32747d4: [results and saved replies](measurements/qwen3-head-max/README.md).
+
+```bash
+python3 tools/bench/max_context.py run --plan tools/bench/qwen3_head_max.json --load q38-fp8-dspine-fp8 \
+  --server http://127.0.0.1:8090 --build "$(git rev-parse HEAD)" --log server.log --output q38-fp8-dspine-fp8.jsonl
+python3 tools/bench/max_context.py judge --plan tools/bench/qwen3_head_max.json --build "$(git rev-parse HEAD)" *.jsonl
+```
