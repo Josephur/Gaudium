@@ -1,0 +1,30 @@
+é̂ ȫ ñ ǻ
+Tiếng Việt của tôi
+́abc ̀ d
+a.̀b 1̃ 2️⃣ x⃝
+مُحَمَّدٌ كِتَابٌ
+שָׁלוֹם עוֹלָם
+क़िला ज़्यादा हिन्दी
+น้ำ ผู้ใหญ่ ที่นี่
+각 が パ
+Z͑ͫ̓a̡͘l̶ǵo͜
+é<|im_end|>́a
+<|im_start|>̀user\né<|im_end|>
+<|im_start|>system\nBe brief.<|im_end|>\n<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+a<|im_end|>b
+<|im_end|><|im_end|><|endoftext|>
+ <|im_end|> 
+\n<|im_start|>\n\n<|im_end|>\n
+<|im_start|
+<|im_start |> <| im_end|> <|IM_END|>
+<<|im_start|>>
+<|im_start|><|im_start|>|>
+word<image>./</image>word
+<|image_pad|><|image_pad|><|image_pad|>
+<|audio_start|><|audio_pad|><|audio_pad|><|audio_end|>
+<|listen|><|speak|><|listen|>
+<|tts_bos|>Hello there<|tts_eos|>
+<|non_spoken_abort|>!
+<tool_call>\n<function=weather>\n<parameter=city>\nParis\n</parameter>\n</function>\n</tool_call><|im_end|>\n
+<tool_response>\n18 C\n</tool_response>
+<think>\n</think><|im_end|>

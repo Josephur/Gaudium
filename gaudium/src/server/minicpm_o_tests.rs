@@ -132,6 +132,37 @@ fn prefix_usage_and_cancellation_follow_the_shared_http_contract() {
     check_cancel_and_recovery(with_spec(harness()));
 }
 
+/// The ids of the published tokenizer are those of the reference library, where the file is at
+/// hand: for texts of several scripts, code and white space, for combining marks alone, stacked and
+/// at the borders of added tokens, and for added tokens side by side, inside words and nearly
+/// written. The ids were written by `tools/api_check/hf_tokenizer_check.py --write-ids` from
+/// `tokenizer.json` (see `docs/minicpm-o.md`), which runs nothing of the checkpoint.
+#[test]
+fn the_tokenizer_gives_the_ids_of_the_reference_library() {
+    let Some(dir) = std::env::var_os("GAUDIUM_MINICPM_O_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let spec = ModelSpec::from_config_json(CONFIG).unwrap();
+    let text = ModelText::open(&dir).unwrap();
+    let tok = text.tokenizer_for(&spec).unwrap();
+    let fixture = json::parse_json(include_str!("../../tests/data/minicpm-o-5_5-token-ids.json")).unwrap();
+    let cases = fixture.get("cases").unwrap().as_array().unwrap();
+    let (mut marks, mut added) = (0, 0);
+    for case in cases {
+        let of = |key: &str| case.get(key).unwrap();
+        let (given, decoded) = (of("text").as_str().unwrap(), of("decoded").as_str().unwrap());
+        let want: Vec<i32> = of("ids").as_array().unwrap().iter().map(|id| id.as_i64().unwrap() as i32).collect();
+        let got = tok.encode(given, true);
+        assert_eq!(got, want, "{given:?}");
+        assert!(got.iter().all(|&id| (0..spec.tokens as i32).contains(&id)), "{given:?}");
+        assert_eq!(tok.decode(&got, false), decoded, "{given:?}");
+        marks += usize::from(given.chars().any(|c| ('\u{300}'..='\u{36f}').contains(&c) || ('\u{591}'..='\u{5c7}').contains(&c) || ('\u{64b}'..='\u{65f}').contains(&c)));
+        added += usize::from(want.iter().any(|&id| id >= 248_044));
+    }
+    // (the fixture is the one of this model: its texts of both kinds are there)
+    assert!(cases.len() >= 59 && marks >= 8 && added >= 15, "{} texts, {marks} with marks, {added} with added tokens", cases.len());
+}
+
 /// The published tokenizer, chat template and tensor list, where the files are at hand.
 #[test]
 fn the_published_files_are_read_as_their_makers_wrote_them() {

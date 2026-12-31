@@ -118,6 +118,19 @@ such launch takes beside one over whole rows.
 `tokenizer.json`, as the tokenizer class of the library version the model card names does. The two
 differ only for text with combining marks.
 
+The ids are checked against the reference library without Python at test time:
+`gaudium/tests/data/minicpm-o-5_5-token-ids.json` holds the library's ids and decoded text for 59
+texts, 30 of them written for this model (`minicpm-o-5_5-token-texts.txt` beside it): combining
+marks alone, stacked, at the start of a text and at the borders of added tokens, and added tokens
+side by side, inside words and nearly written. Versions 0.23.3 and 1.0.1 of the library wrote the
+same file. The library reads `tokenizer.json` as data and runs nothing of the checkpoint.
+
+```bash
+uv run --no-project --with tokenizers python -I tools/api_check/hf_tokenizer_check.py \
+  --write-ids gaudium/tests/data/minicpm-o-5_5-token-ids.json \
+  --text-file gaudium/tests/data/minicpm-o-5_5-token-texts.txt <model_dir>
+```
+
 ## Coverage
 
 Status per area as [AGENTS.md §3c](../AGENTS.md) asks for it. "Host-tested" names the test.
@@ -140,7 +153,7 @@ No cell is card-qualified.
 | Logprobs | implemented on the tokens' scores alone, untested for this model beyond the shared tests | |
 | Streaming, cancellation and recovery, prefix reuse | implemented, host-tested with a scripted engine | `prefix_usage_and_cancellation_follow_the_shared_http_contract` |
 | Drafters (DFlash2, DSpine, MTP, prompt lookup) | missing ([#1559](https://github.com/Josephur/Gaudium/issues/1559)); the file has no MTP head | refusal host-tested |
-| Chat template, tools, thinking switch, tokenizer | implemented, host-tested against the published files | `the_published_files_are_read_as_their_makers_wrote_them` |
+| Chat template, tools, thinking switch, tokenizer | implemented, host-tested against the published files and the reference library's ids | `the_published_files_are_read_as_their_makers_wrote_them`, `the_tokenizer_gives_the_ids_of_the_reference_library` |
 | Controls on the page | unchanged: this model adds no option | |
 | Pictures, video, audio input | missing ([#1560](https://github.com/Josephur/Gaudium/issues/1560), [#1562](https://github.com/Josephur/Gaudium/issues/1562), [#1561](https://github.com/Josephur/Gaudium/issues/1561)) | refusal host-tested |
 | Speech output, duplex mode | missing ([#1563](https://github.com/Josephur/Gaudium/issues/1563), [#1564](https://github.com/Josephur/Gaudium/issues/1564)) | |
@@ -148,14 +161,16 @@ No cell is card-qualified.
 
 ## Checking against the published files
 
-Two host tests read the published files. Set `GAUDIUM_MINICPM_O_DIR` to their directory.
+Three host tests read the published files. Set `GAUDIUM_MINICPM_O_DIR` to their directory.
 
 ```bash
 cd gaudium
 # tokenizer, chat template, tensor list: needs no weights
 cargo test --locked --lib -- --exact server::http_tests::minicpm_o_tests::the_published_files_are_read_as_their_makers_wrote_them
+# the ids of 59 texts against those of the reference library: needs no weights
+cargo test --locked --lib -- --exact server::http_tests::minicpm_o_tests::the_tokenizer_gives_the_ids_of_the_reference_library
 # vocabulary matrices and two layers, in BF16 and FP8: reads about 10 GB of the weights
 cargo test --locked --lib -- --ignored --exact engine::qwen3::direct::stream::minicpm_o_packs_the_weights_of_its_layout
 ```
 
-Expect one passing test each. Without the variable the first test checks nothing.
+Expect one passing test each. Without the variable the first two tests check nothing.

@@ -60,6 +60,11 @@ For each model directory and each text of a fixed set (English, code, several sc
 of whitespace, chat markup with added tokens; more with `--text` or `--text-file`), compares the ids of
 `gaudium --tokenize` with the reference `encode(text, add_special_tokens=False)`, and the engine's decoding
 of its ids with the reference `decode`. A difference is reported with its first differing position.
+It works with the library before and since its version 1.
+
+With `--write-ids <file.json>` and one model directory it runs no engine. It writes the library's
+ids and decoded text of every text instead, for a host test that compares the engine with them
+where no Python is at hand (as `gaudium/tests/data/minicpm-o-5_5-token-ids.json`).
 
 ## Every request feature on a served model (uses the card)
 
