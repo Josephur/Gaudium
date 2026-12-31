@@ -7,6 +7,7 @@ use std::panic::{catch_unwind, resume_unwind, UnwindSafe};
 
 mod cache_pieces;
 mod cache_store;
+mod draft_head;
 mod heap_table;
 mod lanes;
 mod nic_core;

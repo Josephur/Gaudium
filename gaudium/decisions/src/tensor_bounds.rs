@@ -156,9 +156,40 @@ pub fn ds_draft_rows(asked: u64, vocab: u64, fp8_head: bool) -> u64 {
     ds_draft_rows_if(asked, vocab, ((fp8_head) && (((asked) == (0_u64)))))
 }
 
+/// Whether a block drafter reads the FP8 output matrix of its target instead of copies of its own: for its proposals
+/// and for the base scores of their candidates. Both sides hold FP8 codes with a power of two per row (`target_fp8`,
+/// `draft_fp8`), which makes them the same bytes, and the drafter proposes from every row in id order (`rows` of
+/// `vocab`), so that a row's number is its token's id in both.
+// Its twin `shares` in `gaudium/rattle/rt/src/safety/draft_head.rt` is proved: `true` only with both formats FP8 and
+// `0 < rows == vocab`, so every row a proposal can be is a row of the shared matrix. `tests/rattle/` compares the two.
+#[inline]
+pub fn ds_shares_head(target_fp8: bool, draft_fp8: bool, rows: u64, vocab: u64) -> bool {
+    target_fp8 && draft_fp8 && rows == vocab && rows > 0
+}
+
 /// Does the draft readout need the row-to-token map? Today: a non-empty proper subset of the
 /// rows (the lowest ids plus a control-token block, so a row index is not a token id).
 #[inline]
 pub fn ds_draft_mapped(nvd: u64, vocab: u64) -> bool {
     ((((nvd) > (0_u64))) && (((nvd) < (vocab))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_two_fp8_sides_over_every_row_share_the_output_matrix() {
+        let edges = [0, 1, 98_304, 248_319, 248_320, 248_321, u64::MAX];
+        for rows in edges {
+            for vocab in edges {
+                for (target, draft) in [(false, false), (false, true), (true, false), (true, true)] {
+                    let shared = ds_shares_head(target, draft, rows, vocab);
+                    assert_eq!(shared, target && draft && rows == vocab && rows != 0, "{target} {draft} {rows} {vocab}");
+                    // a shared matrix needs no map from its rows to token ids
+                    assert!(!shared || !ds_draft_mapped(rows, vocab));
+                }
+            }
+        }
+    }
 }

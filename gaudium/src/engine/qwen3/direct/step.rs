@@ -1132,9 +1132,9 @@ impl Lower<'_> {
         let small = self.v.shortlist && y.name == "blk_logits";
         let (cols, b, raw, c) = if small {
             let rows = self.v.layout.geom.draft_rows;
-            // (DSpine keeps rows of its own: FP8 ones, and BF16 ones beside an FP8 head. DFlash2 reads the head of the load)
+            // (DSpine reads an FP8 head of the load, or keeps rows of its own: FP8 ones, and BF16 ones beside an FP8 head. DFlash2 reads the head of the load)
             if (m, u64::from(k), cols, batches) != (rows, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
-                || (quant && (!matches!((n.name, w.name), ("blk_logits_gemm8", "ds_W_lmd_f8") | ("blk_logits_gemm", crate::engine::lm_head::FP8_NAME))))
+                || (quant && (!matches!((n.name, w.name), ("blk_logits_gemm8", "ds_W_lmd_f8" | crate::engine::lm_head::FP8_NAME) | ("blk_logits_gemm", crate::engine::lm_head::FP8_NAME))))
                 || (!quant && (n.name != "blk_logits_gemm" || !matches!(w.name, "W_lm" | crate::engine::shared::drafts::dspine::DS_LM)))
             {
                 return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
@@ -1176,7 +1176,7 @@ impl Lower<'_> {
             {
                 return Err("invalid scale dtype".into());
             }
-            let table = self.v.resolve(&direct_fp8::table_name(w.name))?;
+            let table = self.v.resolve(&direct_fp8::product_table(w.name, scales[0].name))?;
             let rows = 2 * 256 * u64::from(cols);
             if c.bytes() != 2 * rows {
                 return Err(format!("unexpected split projection output {}", y.name).into());
@@ -1236,7 +1236,7 @@ impl Lower<'_> {
                 return Err("invalid scale dtype".into());
             }
             use Element::Bf16;
-            let table = self.v.resolve(&direct_fp8::table_name(w.name))?;
+            let table = self.v.resolve(&direct_fp8::product_table(w.name, scales[0].name))?;
             let table = if small {
                 table.subspan(0, 2 * u64::from(DRAFT_PREFIX))?
             } else {

@@ -40,7 +40,7 @@ use crate::model_spec::checked_layers;
 use crate::sha256::Sha256;
 use crate::synapse::upload::ChunkHeads;
 use crate::decisions::{
-    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_step_rows_fit, lane256, LookupMode,
+    ds_ctx_rows, ds_draft_mapped, ds_draft_rows, ds_ring_pick, ds_ring_rows, ds_shares_head, ds_step_rows_fit, lane256, LookupMode,
 };
 
 #[path = "packer_dspine.rs"]
@@ -171,8 +171,9 @@ pub struct DSpineCfg {
     /// scale per output channel, one static cast per input site). Drafts only: the verify, the
     /// context pass and the bridge stay BF16.
     pub fp8: bool,
-    /// Run option: the draft-vocabulary readout is an FP8 GEMM too (`ds_W_lmd_f8`, the cast of
-    /// the final hidden rows as site `D<nl>_xin`). Needs `nvd > 0`, `fp8` and that site's scale.
+    /// Run option: the draft-vocabulary readout is an FP8 GEMM too (`ds_W_lmd_f8`, or the target's
+    /// own FP8 matrix, see [`reads_target_head`]; the cast of the final hidden rows as site
+    /// `D<nl>_xin`). Needs `nvd > 0`, `fp8` and that site's scale.
     pub fp8_head: bool,
     /// Run option (experiment): `(pskip, smin)` of the gated walk (`gaudium_ds_gwalk`): the
     /// drafts whose chain the walk believes right with probability above `pskip`, at least
@@ -623,10 +624,24 @@ fn drafter_layer_suffix(name: &str) -> Option<&str> {
     Some(&rest[sep + 1..])
 }
 
+/// Whether the drafter reads the target's FP8 output matrix (`W_lm8`, `W_lm8_scale`) for its
+/// proposals and for the base scores of the serial tail, and keeps no copy of either. The codes and
+/// scales are those it would make itself, one rule of [`crate::fp8`] for both
+/// (`fp8_pack::tests::the_drafters_fp8_readout_is_the_targets`). The cast of its own final rows
+/// stays its own: the two norms bound their outputs differently.
+///
+/// A BF16 drafter beside an FP8 output layer keeps its BF16 rows ([`DS_LM`]): its format is what
+/// the user named.
+pub fn reads_target_head(spec: &ModelSpec, dc: &DSpineCfg) -> bool {
+    use crate::engine::lm_head::LmHeadPrecision;
+    let target = !spec.tie_word_embeddings && spec.lm_head == LmHeadPrecision::Fp8;
+    ds_shares_head(target, dc.fp8 && dc.fp8_head, dc.nvd, spec.vocab)
+}
+
 /// The drafter's own BF16 copy of the `lm_head`, bound only when the target's readout runs FP8
-/// codes (`engine/lm_head.rs`): the serial tail's base scores (`gaudium_ds_base`) and the plain
-/// full-vocabulary block readout read BF16 rows, and no recipe of such a load may bind the
-/// target's BF16 matrix.
+/// codes (`engine/lm_head.rs`) and the drafter does not read those ([`reads_target_head`]): the
+/// serial tail's base scores (`gaudium_ds_base`) and the plain full-vocabulary block readout then
+/// read BF16 rows, and no recipe of such a load may bind the target's BF16 matrix.
 pub const DS_LM: &str = "ds_W_lm";
 
 /// The BF16 `lm_head` rows `{H, V}` the drafter reads on the device: the target's own matrix
@@ -949,6 +964,24 @@ pub(super) fn append_fp8_linear(
     site: &str,
     y_persistent: bool,
 ) -> TensorId {
+    let own = [format!("{w_name}_f8"), format!("{w_name}_f8s")];
+    append_fp8_product(gb, pfx, x, [&own[0], &own[1]], k, n, t, y_name, site, y_persistent)
+}
+
+/// [`append_fp8_linear`] over the codes and scales of these names.
+#[allow(clippy::too_many_arguments)]
+fn append_fp8_product(
+    gb: &mut NeutralGraph,
+    pfx: &str,
+    x: TensorId,
+    [codes, scales]: [&str; 2],
+    k: u64,
+    n: u64,
+    t: u64,
+    y_name: &str,
+    site: &str,
+    y_persistent: bool,
+) -> TensorId {
     use crate::graph::ops::{as_param_bytes, ConvertToFp8Params, Fp8GemmV2Params};
     let xq_name = format!("{pfx}{site}_xq8");
     let xq = match gb.find_tensor(&xq_name) {
@@ -970,8 +1003,8 @@ pub(super) fn append_fp8_linear(
         }
     };
     let sa = gb.get_or_add_persistent_tensor(format!("ds_{site}_sa"), SynDataType::Float, &[1]);
-    let w = gb.get_or_add_persistent_tensor(format!("{w_name}_f8"), SynDataType::Fp8_143, &[k, n]);
-    let sb = gb.get_or_add_persistent_tensor(format!("{w_name}_f8s"), SynDataType::Float, &[n]);
+    let w = gb.get_or_add_persistent_tensor(codes, SynDataType::Fp8_143, &[k, n]);
+    let sb = gb.get_or_add_persistent_tensor(scales, SynDataType::Float, &[n]);
     let y = if y_persistent {
         gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
     } else {
@@ -1614,7 +1647,12 @@ pub fn append_block_pass_slots(
     // ids through `ds_dv_ids`. The serial tables (base, TG, TSV) are indexed by token id either
     // way. A token outside the subset can only cost an acceptance.
     let dv = dc.nvd > 0;
-    let logits = if dv && dc.fp8 && dc.fp8_head {
+    let shared = reads_target_head(spec, dc);
+    let logits = if shared {
+        use crate::engine::lm_head::{FP8_NAME, FP8_SCALE};
+        let site = fp8_site(dc.nl, "xin");
+        append_fp8_product(gb, pfx, hf, [FP8_NAME, FP8_SCALE], hid, vocab, t, &format!("{pfx}blk_logits"), &site, true)
+    } else if dv && dc.fp8 && dc.fp8_head {
         let site = fp8_site(dc.nl, "xin");
         d_gemm_p(gb, pfx, dc, hf, "ds_W_lmd", hid, dc.nvd, t, &format!("{pfx}blk_logits"), &site)
     } else if dv {
@@ -1666,15 +1704,16 @@ pub fn append_block_pass_slots(
         let (ids_blk, cur_blk) = (sl.ids_blk, sl.cur_blk);
         let samp = (sl.samp.0.as_str(), sl.samp.1.as_str());
         let nw = gb.get_or_add_persistent_tensor("ds_nw", SynDataType::Float, &[hid]);
-        let lm = gb.get_or_add_persistent_tensor(lm_name, SynDataType::Bf16, &[hid, vocab]);
         let base = gb.add_persistent_tensor(format!("{pfx}blk_base"), SynDataType::Float, &[TOPK, t]);
-        gb.add_node(
-            "gaudium_ds_base",
-            format!("{pfx}blk_base_k"),
-            &[st.raw, nw, cand, lm],
-            &[base],
-            &[],
-        );
+        if shared {
+            use crate::engine::lm_head::{FP8_NAME, FP8_SCALE};
+            let lm = gb.get_or_add_persistent_tensor(FP8_NAME, SynDataType::Fp8_143, &[hid, vocab]);
+            let scale = gb.get_or_add_persistent_tensor(FP8_SCALE, SynDataType::Float, &[vocab]);
+            gb.add_node("gaudium_ds_base_fp8", format!("{pfx}blk_base_k"), &[st.raw, nw, cand, lm, scale], &[base], &[]);
+        } else {
+            let lm = gb.get_or_add_persistent_tensor(lm_name, SynDataType::Bf16, &[hid, vocab]);
+            gb.add_node("gaudium_ds_base", format!("{pfx}blk_base_k"), &[st.raw, nw, cand, lm], &[base], &[]);
+        }
         let r = dc.rank;
         let gbias = gb.get_or_add_persistent_tensor("ds_gb", SynDataType::Float, &[r]);
         let tsv = gb.get_or_add_persistent_tensor("ds_TSV", SynDataType::Bf16, &[2 * r, vocab]);

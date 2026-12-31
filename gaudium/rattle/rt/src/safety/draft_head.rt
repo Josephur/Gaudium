@@ -1,0 +1,23 @@
+//! Whether a block drafter reads the FP8 output matrix of its target instead of copies of its own, as
+//! `ds_shares_head` of the decision crate decides it.
+//!
+//! The drafter's candidates are row numbers of its own readout. They index the shared matrix and its scales without a
+//! map, so a wrong yes would read behind the matrix or score another token.
+#![dialect(Rust)]
+
+/// `target_fp8`, `draft_fp8`: that side's matrix holds FP8 codes with a power of two per row. `rows`: how many rows the
+/// drafter proposes from. `vocab`: the rows of the target's matrix.
+pub(crate) fn shares(target_fp8: bool, draft_fp8: bool, rows: u64, vocab: u64) -> bool
+    ensures both_formats { result ≡ true → (target_fp8 ≡ true) × (draft_fp8 ≡ true) }
+    ensures every_candidate_is_a_row { result ≡ true → (id : ℕ) → id < rows → id < vocab }
+    ensures every_row_is_a_candidate { result ≡ true → (id : ℕ) → id < vocab → id < rows }
+    ensures not_empty { result ≡ true → 0 < vocab }
+    ensures whenever_it_can { target_fp8 ≡ true → draft_fp8 ≡ true → rows ≡ vocab → 0 < vocab → result ≡ true }
+{
+    target_fp8 && draft_fp8 && rows == vocab && rows > 0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_head_shares(target_fp8: bool, draft_fp8: bool, rows: u64, vocab: u64) -> bool {
+    shares(target_fp8, draft_fp8, rows, vocab)
+}

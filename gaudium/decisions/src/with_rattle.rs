@@ -9,7 +9,7 @@
 //!
 //! What a loop asks often has its proved twin in the same folder of Rattle and is not sent there: `tests/rattle/` asks
 //! both and compares. So far these are `nic_core`, the words of a mapped block, `radar`, `insight_taps`,
-//! `prefix_reuse`, `kv_pool`, `host_cache`, `heap_meter`, `host_vision`, `inkling2_hbm` and `lanes`.
+//! `prefix_reuse`, `kv_pool`, `host_cache`, `heap_meter`, `host_vision`, `inkling2_hbm`, `lanes` and `draft_head`.
 
 #[cfg(feature = "rattle")]
 mod asked {

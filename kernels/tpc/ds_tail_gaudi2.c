@@ -7,6 +7,8 @@
 // The greedy walk over scores is gaudium_df_walk (same {16, 16, S} layout as DFlash2's selector).
 //  BASE   in0 raw bf16 {H, T}, in1 w_norm f32 {H} (lane order), in2 cand i32 {16, T}, in3 W_lm bf16 {H, V}  -> out0 base f32 {16, T}
 //         index space S = T - 1 (point s -> row s + 1); scalar H
+//  BASE8  the same from the FP8 output matrix: in3 W_lm8 fp8_143 {H, V}, in4 its scales f32 {V}  -> out0 base f32 {16, T}; H a multiple of 256.
+//         A power-of-two scale is taken once, behind the sum: the bits are those of BASE over the BF16 matrix codes * scale.
 //  SCORE  in0 cand i32 {16, T}, in1 base f32 {16, T}, in2 packed bf16 {3R, T} (q = channels 0..R-1), in3 rms f32 {64, T},
 //         in4 gate bias f32 {R} (lane order), in5 TSV bf16 {2R, V}, in6 TG bf16 {R, V}, in7 ids_blk i32 {T}  -> out0 scores f32 {16, 16, S}; R <= 512
 //         index space 16 S (point p -> s = p / 16, sender lane j = p % 16); scalar R
@@ -40,6 +42,35 @@ void main(tensor raw, tensor nw, tensor cand, tensor lm, tensor base, int H)
                 e = v_f32_mac_b(r.v1 * n1, w.v1, e); e = v_f32_mac_b(r.v2 * n2, w.v2, e);
             }
             out = v_f32_sel_eq_i32_b(lane, k, REDUCE64(e, P8, P4, P2, P1), out);
+        }
+        int5 oc = {0, t, 0, 0, 0}; v_f32_st_tnsr(oc, base, out);
+    }
+}
+#elif defined(BASE8)
+void main(tensor raw, tensor nw, tensor cand, tensor lm8, tensor scale, tensor base, int H)
+{
+    const int5 idx = get_index_space_offset(); const int5 isz = get_index_space_size();
+    const uchar256 l16 = (read_lane_id_1b_b() >> 2) & 15;
+    const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
+    const int64 lane = (int64)read_lane_id_4b_b();
+    for (int s = idx[0]; s < idx[0] + isz[0]; ++s) {
+        const int t = s + 1;
+        float64 out = NEG;
+        for (int k = 0; k < K; ++k) {
+            int5 cc = {k, t, 0, 0, 0}; const int cid = s_i32_ld_g(gen_addr(cc, cand));
+            int5 sc = {cid, 0, 0, 0, 0}; const float sw = s_f32_ld_g(gen_addr(sc, scale));
+            float64 e = 0.f;
+            for (int h = 0; h < H; h += 256) {
+                int5 lc = {h, cid, 0, 0, 0};
+                const bfloat256 w = v_convert_f8_to_bf16_all_b(v_f8_ld_tnsr_b(lc, lm8), SW_LINEAR);   // v1: channels h.., v2: h + 128..
+#define HALF(o, wv) { int5 rc = {h + (o), t, 0, 0, 0}, wc = {h + (o), 0, 0, 0, 0}; \
+                    const float128 r = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(rc, raw)), x = v_convert_bf16_to_f32_all_b(wv); \
+                    const float64 n1 = v_f32_ld_tnsr_b(wc, nw); wc[0] = h + (o) + 64; const float64 n2 = v_f32_ld_tnsr_b(wc, nw); \
+                    e = v_f32_mac_b(r.v1 * n1, x.v1, e); e = v_f32_mac_b(r.v2 * n2, x.v2, e); }
+                HALF(0, w.v1) HALF(128, w.v2)
+#undef HALF
+            }
+            out = v_f32_sel_eq_i32_b(lane, k, REDUCE64(e, P8, P4, P2, P1) * sw, out);
         }
         int5 oc = {0, t, 0, 0, 0}; v_f32_st_tnsr(oc, base, out);
     }
