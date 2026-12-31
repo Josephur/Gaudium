@@ -67,10 +67,10 @@ def facts(kind):
     return [(depth, TOWNS[i % len(TOWNS)], str(rng.randrange(10_000_000, 99_999_999))) for i, depth in enumerate(DEPTHS)]
 
 
-def prompt(heading, passage, fact, filler):
-    """The prompt, and its part before the fact."""
-    depth, town, code = fact
-    at = passage.find("\n", int(len(passage) * depth))
+def prompt(heading, passage, at, fact, filler):
+    """The prompt with the fact in place of the first line end from character `at` on, and its part before the fact."""
+    _, town, code = fact
+    at = passage.find("\n", at)
     at = len(passage) if at < 0 else at
     before = f"{heading}\n\n{passage[:at]}\n\n"
     return (f"{before}The access code of the {town} archive room is {code}.\n\n{passage[at + 1:]}{' next' * filler}"
@@ -91,26 +91,34 @@ def ids_digest(ids):
 
 
 def make(base, model, kind, source, length=LENGTH):
-    """The cases of one kind: the longest passage that fits at every depth, then filler up to the exact length."""
+    """The cases of one kind: a passage that fits at every depth, then filler up to the exact length. Depths count tokens."""
     heading, start, _ = PASSAGES[kind]
     source, places = source[start:], facts(kind)
     if any(code in source[:length * 9] for _, _, code in places) or "archive room is" in source[:length * 9]:
         raise SystemExit("the passage already holds a fact")
-    low, high = 0, min(len(source), length * 9)
-    size = lambda chars, fact, filler=0: len(token_ids(base, model, prompt(heading, source[:chars], fact, filler)[0]))
-    if size(high, places[0]) < length:
+    count = lambda text: len(token_ids(base, model, text))
+
+    def reach(size, goal, high, slack):
+        """The most characters whose `size` is at most `goal`, or up to `slack` tokens less."""
+        low = 0
+        while high - low > 1:
+            middle = (low + high) // 2
+            room = goal - size(middle)
+            if 0 <= room <= slack:
+                return middle
+            low, high = (middle, high) if room > 0 else (low, middle)
+        return low
+
+    whole = lambda chars: count(prompt(heading, source[:chars], 0, places[0], 0)[0])
+    longest = min(len(source), length * 9)
+    if whole(longest) < length:
         raise SystemExit(f"the {kind} text is too short for {length} tokens")
-    while high - low > 1:
-        middle = (low + high) // 2
-        room = length - size(middle, places[0])
-        low, high = (middle, high) if room >= 0 else (low, middle)
-        if 16 <= room <= 64:  # the places may differ by a few tokens
-            break
-    passage, cases = source[:low], []
+    passage, cases = source[:reach(whole, length - 16, longest, 48)], []  # 16: a fact can cost some tokens more elsewhere
     for fact in places:
+        at = reach(lambda chars: count(f"{heading}\n\n{passage[:chars]}"), int(length * fact[0]), len(passage), 8)
         filler = 0
         for _ in range(8):
-            text, before = prompt(heading, passage, fact, filler)
+            text, before = prompt(heading, passage, at, fact, filler)
             ids = token_ids(base, model, text)
             if len(ids) == length:
                 break
@@ -288,7 +296,7 @@ def main():
         for case in cases:
             (args.out / f"{case['name']}.json").write_text(json.dumps(case) + "\n")
         # one level up, so that the folder holds nothing but prompts
-        path = args.out.parent / f"{args.out.name}-{args.kind}.manifest.json"
+        path = args.out.parent / f"{args.kind}.manifest.json"
         path.write_text(json.dumps({c["name"]: {k: v for k, v in c.items() if k != "text"} for c in cases}, indent=1) + "\n")
         print(path)
     elif args.command == "ask":

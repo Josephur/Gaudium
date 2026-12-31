@@ -77,7 +77,7 @@ class FactDepths(unittest.TestCase):
     def setUpClass(cls):
         cls.saved = fd.PASSAGES
         fd.PASSAGES = {"code": ("Document 1.", 0, "")}
-        source = "\n".join(f"let value_{i} = {i * 7} ;" + " // odd" * (i % 5) for i in range(4000))
+        source = "\n".join(f"let value_{i} = {i * 7} ;" + " // odd" * (i // 100 % 9) for i in range(4000))
         with serve() as (_, base):
             cls.cases = fd.make(base, "m", "code", source, LENGTH)
 
@@ -104,7 +104,7 @@ class FactDepths(unittest.TestCase):
         for c in self.cases:
             self.assertEqual(len(words(c["text"])), LENGTH)
             self.assertEqual(c["text"].count(c["expected"]), 1)
-            self.assertAlmostEqual(c["fact_token"] / LENGTH, c["depth"], delta=0.03)
+            self.assertAlmostEqual(c["fact_token"] / LENGTH, c["depth"], delta=0.01)
             text = re.sub(r"\n\nThe access code of the \w+ archive room is \d{8}\.\n\n", "\n", c["text"])
             plain.add(re.sub(r"( next)*\n\nGive the access code of the \w+ ", "", text))
         self.assertEqual(len(plain), 1)
