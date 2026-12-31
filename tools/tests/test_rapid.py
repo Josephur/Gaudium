@@ -2059,6 +2059,13 @@ sys.stdin.readline()
         listed, _ = promote.parse_direct_sources(TOOLS.parent)
         self.assertEqual({o: real_scan["obj_to_pins"].get(o) for o in listed
                           if len(real_scan["obj_to_pins"].get(o, ())) != 1}, {})
+        # No pin that the scan leaves open stands in the way of a target, but for the one in the Qwen4 token graph (#1513).
+        def refused(target):
+            try:
+                promote.refuse_uncertain_pins(real_scan, [target])
+            except ValueError:
+                return True
+        self.assertEqual([o for o in listed if refused(o)], ["direct_wave_plan_gaudi2.o"])
         # The two forms of #1501, compared with the text around each site instead of a digest here.
         def around(target, name):
             sites = [s for s in real_scan["obj_to_sites"][target] if s["file"].endswith(name)]
@@ -2420,12 +2427,27 @@ sys.stdin.readline()
             constant_by_path=good.replace("A_FILE, pins[0]", "alternate::A_FILE, pins[0]"),
             object_only_further_out=good.replace("ABI.program(A_FILE, pins[0]", "load(A_FILE, ABI.program(file, pins[0])"),
             pair_in_a_macro=good.replace("ABI.program(A_FILE", "swapped!(A_FILE"),
+            # `r#name` is the same name as `name`.
+            raw_import=good.replace("    macro_rules!", "    use super::alternate::r#A_FILE;\n    macro_rules!"),
+            raw_constant=good.replace("    macro_rules!", "    const r#A_FILE: &str = NAME;\n    macro_rules!"),
+            raw_inner_module=good.replace("impl Objects {", "mod r#inner {"),
+            raw_qualified_call=good.replace(call, "cold::r#" + call),
+            raw_method_call=good.replace(call, "self.r#" + call),
+            raw_second_function=good + "mod cold { fn r#build(rows: u64) {} }\n",
+            raw_shadowed_parameter=good.replace("    Ok(match", "    let r#pins = turned(pins);\n    Ok(match"),
+            raw_use_of_the_array=good + "fn g() { let copy = r#PINS; }\n",
             disagreeing_functions=good + 'fn turn(pins: [[u8; 48]; 2]) { load(B_FILE, pins[0]); load(A_FILE, pins[1]); }\nfn h() { turn(PINS); }\n',
         )
         for name, text in cases.items():
             with self.subTest(name):
                 self.assertNotEqual(text, good)
                 self.refuse_all(*self.pin_tree(pair=text), (p1, p2))
+        # Raw spellings of the right names read the same, and an edit still lands on its own site.
+        raw = good.replace("A_FILE, pins[0]", "r#A_FILE, r#pins[0]").replace(call, "r#" + call)
+        wt, scan = self.pin_tree(pair=raw)
+        self.assertEqual(scan["obj_to_pins"], {one: [p1], two: [p2]})
+        promote._apply_pin_edits(wt, promote.plan_pin_edits(wt, scan, {two: "e" * 96}))
+        self.assertEqual((wt / "gaudium/src/engine/pair.rs").read_text(), raw.replace(p2, "e" * 96))
         # A child module can use the private array too.
         with self.subTest("used in another file"):
             self.refuse_all(*self.pin_tree(pair=good, child="use super::*;\nfn f() { cold(PINS); }\n"), (p1, p2))
@@ -2462,7 +2484,9 @@ sys.stdin.readline()
             self.assertEqual(self.pin_tree(bench=case)[1]["obj_to_pins"], {one: [p2], two: [p1]})
         # Imports from the real `std` change nothing, and the absolute path is `std` whatever is imported.
         for case in ("use std::{fmt, path::Path};\nuse ::std::io;\n" + good,
-                     "use super::shim::std;\nuse super::other::*;\n" + good.replace("std::fs::read", "::std::fs::read")):
+                     "use super::shim::std;\nuse super::other::*;\n" + good.replace("std::fs::read", "::std::fs::read"),
+                     'const NOTE: &str = "std";\n' + good, good.replace("= admit_object(", "= r#admit_object("),
+                     good.replace("&a_bytes", "&r#a_bytes")):
             self.assertEqual(self.pin_tree(bench=case)[1]["obj_to_pins"], {one: [p1], two: [p2]})
         # The file by constant and the call by its full path are the same form.
         named = ('const A_FILE: &str = "one_gaudi2.o";\n' + good.replace(f'join("{one}")', "join(A_FILE)")
@@ -2485,6 +2509,7 @@ sys.stdin.readline()
             bytes_of_a_chosen_path=good.replace(f'dir.join("{one}")', f'pick(alternate, "{one}")'),
             bytes_of_another_reader=good.replace(f'std::fs::read(dir.join("{one}"))', f'cold::read(dir.join("{one}"))'),
             bytes_changed=good.replace("let a_bytes", "let mut a_bytes").replace(f"    let auth_a = {call}", f"    a_bytes.clear();\n    let auth_a = {call}"),
+            bytes_hidden_by_a_raw_name=good.replace(f"    let auth_a = {call}", f"    let r#a_bytes = other();\n    let auth_a = {call}"),
             bytes_hidden_by_a_pattern=good.replace(f"    let auth_a = {call}", f"    let (a_bytes, n) = other();\n    let auth_a = {call}"),
             bytes_of_an_inner_block=good.replace("    let a_bytes", "    {\n    let a_bytes").replace("    let spec_a", "    }\n    let spec_a"),
             bytes_of_two_objects=good.replace(f'read(dir.join("{one}"))', f'pick(dir.join("{one}"), dir.join("{two}"))'),
@@ -2534,6 +2559,18 @@ sys.stdin.readline()
                 std_after_a_real_one="use std::{fmt, shim::std};\n" + good,
                 std_renamed="use super::shim as std;\n" + good,
                 std_module="mod std;\n" + good,
+                std_raw_module="mod r#std;\n" + good,
+                std_raw_inline_module="mod r#std { pub mod fs {} }\n" + good,
+                std_raw_import="use super::shim::r#std;\n" + good,
+                std_raw_in_a_group="use super::{shim::{r#std}, other};\n" + good,
+                std_raw_rename="use super::shim as r#std;\n" + good,
+                std_made_by_a_macro="module!(std);\n" + good,
+                raw_import=good.replace("direct_abi::admit_object", "cold::r#admit_object"),
+                raw_rename=good.replace("::admit_object;", "::admit_object;\n    use cold::check as r#admit_object;"),
+                raw_function=good + "fn r#admit_object() {}\n",
+                raw_path=good.replace("= admit_object(", "= cold::r#admit_object("),
+                raw_method=good.replace("= admit_object(", "= self.r#admit_object("),
+                spaced_path=good.replace("= admit_object(", "= cold:: admit_object("),
                 std_from_a_glob="use super::shim::*;\n" + good,
                 std_in_the_function=good.replace("    use crate", "    use super::shim::std;\n    use crate", 1),
                 std_from_a_glob_in_the_function=good.replace("    use crate", "    use super::shim::*;\n    use crate", 1),
@@ -3220,6 +3257,24 @@ sys.stdin.readline()
         args.out = self.temp / "same"
         with self.assertRaisesRegex(ValueError, "no instruction changes"):
             kernels.changes(args, repo, base, compiler)
+        # The original engine binds no pin of this target readably, but holds this very text in a site that may be the
+        # target's. That is no sign of a change, whether the site names the target or not.
+        for lost in ('fn b(dir: &Path) {\n    use crate::engine::direct_abi::admit_object;\n'
+                     f'    let bytes = std::fs::read(dir.join("{native}")).or_else(|_| std::fs::read(alternate))?;\n'
+                     f'    let spec = KernelSpec {{ text_sha384: pin("{new}"), scalar_words: 1 }};\n'
+                     f'    admit_object("{native}", spec, &bytes, None)?;\n}}\n',
+                     f'const LOST: [u8; 48] = pin("{new}");\n'):
+            (tpc / self.ASM).write_text(edited)
+            self.pin_file.write_text(lost)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qam",
+                            "base that cannot be read"], check=True)
+            base = adapter.revision(repo, "HEAD")
+            self.assertEqual(promote.scan_engine_pins(repo)["obj_to_pins"], {})
+            (tpc / self.ASM).write_text("// note\n" + edited)
+            self.commit(repo, "readable pin and a comment")
+            with self.assertRaisesRegex(ValueError, f"cannot check {native} in {base[:12]}: refusing"):
+                kernels.changes(args, repo, base, compiler)
+            self.assertFalse(args.out.exists())
 
     def test_promote_needs_the_winning_source_inside_an_assembly_object(self):
         import contextlib

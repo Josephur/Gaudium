@@ -198,16 +198,15 @@ def pin_scan(tree, rev, parent):
         return promote.scan_engine_pins(tmp)
 
 
-def bound_pins(scan, target, rev):
-    """The pins one revision binds to this target. Refuses, as live promote does, when another pin may be the target's too."""
+def bound_pins(scan, target, rev, pin):
+    """The pins one revision binds to this target, maybe none. Refuses, as live promote does, when a pin that cannot be
+    read may be the target's too, or holds the digest that was just built for it."""
     from . import promote
-    found = scan["obj_to_pins"].get(target)
-    if found:
-        try:
-            promote.refuse_uncertain_pins(scan, [target])
-        except ValueError as exc:
-            raise ValueError(f"cannot check {target} in {rev[:12]}: {exc}") from exc
-    return found
+    try:
+        promote.refuse_uncertain_pins(scan, [target], [pin])
+    except ValueError as exc:
+        raise ValueError(f"cannot check {target} in {rev[:12]}: {exc}") from exc
+    return scan["obj_to_pins"].get(target)
 
 
 def changes(args, tree, rev, compiler):
@@ -263,10 +262,10 @@ def changes(args, tree, rev, compiler):
             if name != src:
                 raise ValueError(f"kernel recipe mismatch for {target}")
             pin = compile_one(compiler, root, cmd, saved/target)
-            bound = bound_pins(new_scan, target, commit)
-            if not bound:
+            if not new_scan["obj_to_pins"].get(target):
                 raise ValueError(f"no pin in {commit[:12]} can be tied to {target}. Use kernel to test its source, "
                                  "or --active to leave it out")
+            bound = bound_pins(new_scan, target, commit, pin)
             if bound != [pin]:
                 raise ValueError(f"{target} did not reproduce its pin in {commit[:12]}. Built {pin[:16]}, the engine binds "
                                  f"{', '.join(p[:16] for p in bound)}. Check the pin of this target, the toolchain and flags")
@@ -276,7 +275,7 @@ def changes(args, tree, rev, compiler):
                 raise ValueError(f"failed to look up the original pin for {target}")
             if old.returncode == 0:
                 old_scan = old_scan or pin_scan(tree, rev, root)
-                if bound_pins(old_scan, target, rev) == [pin]:
+                if bound_pins(old_scan, target, rev, pin) == [pin]:
                     print(f"Unchanged text. Excluding {target}")
                     continue
             info = dict(target=target, source=src, object=target, pin=pin,

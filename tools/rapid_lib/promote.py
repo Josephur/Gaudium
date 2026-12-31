@@ -38,6 +38,9 @@ ARR_INDEX_RE = re.compile(r'^([A-Z][A-Z0-9_]*)\s*\[\s*(\d+)\s*\]$')
 LET_READ_OBJ_RE = re.compile(r'let\s+([a-z_][a-z0-9_]*)\s*=\s*[^;]*?"([a-zA-Z0-9_.-]+_gaudi2\.o)"[^;]*;')
 AUTH_ELF_VAR_RE = re.compile(r'\.authenticate\s*\(\s*Elf::elf\s*\(\s*&([a-z_][a-z0-9_]*)\s*,')
 
+RAW_NAME_RE = re.compile(r'(?<![\w"])r#(?=[A-Za-z_])')
+# Character and string literals, to look at code without what it says in quotes.
+QUOTED_RE = re.compile(r"""'(?:\\.|[^\\'])'|"(?:\\.|[^"\\])*\"""", re.DOTALL)
 PIN_ARRAY_TYPE_RE = re.compile(r"\[\s*\[\s*u8\s*;\s*48\s*\]\s*;\s*(\d+)\s*\]")
 
 MODEL_FAMILIES = {
@@ -609,6 +612,11 @@ def _only_function(txt, name):
     return [a[2].strip() for a in _split_top_level_commas(txt[params[0] + 1:params[1] - 1]) if a[2].strip()], body
 
 
+def _plain_names(src):
+    """Write `r#name` as `  name`. Rust takes both as the same name, and every offset stays."""
+    return RAW_NAME_RE.sub("  ", src)
+
+
 def _leaves_module_scope(txt, pos):
     """True when a block around pos is an inner module or has a glob import, so that a plain name may mean another item."""
     while True:
@@ -704,6 +712,9 @@ def _std_may_be_another(txt, pos):
     """True when a plain `std::` at pos may be another module: a glob import can bring one, or an item or import has that name."""
     if re.search(r"\b(?:as|mod)\s+std\b", txt) or _leaves_module_scope(txt, pos):
         return True
+    # Any other mention that does not start a path can bind the name too, such as an argument of a macro that makes a module.
+    if re.search(r"\bstd\b(?!\s*::)", QUOTED_RE.sub(" ", txt)):
+        return True
     for m in re.finditer(r"\buse\b([^;]*);", txt):
         # Only the first segment of an import is the crate. `shim::std` and `shim::{std}` bind the name.
         if re.search(r"\bstd\b", re.sub(r"^\s*(?:::\s*)?std\s*::", "", m.group(1))):
@@ -732,9 +743,11 @@ def _read_object(source, txt, pos, fobjs):
 
 def _calls_our_admit(txt, start):
     """True when the call whose parenthesis is at `start` surely reaches `direct_abi::admit_object`."""
-    fm = re.search(r"(?<![\w:.])((?:\w+::)*)admit_object\s*$", txt[:start])
-    if not fm or fm.group(1):
-        return bool(fm) and fm.group(1) == "crate::engine::direct_abi::"
+    fm = re.search(r"\b((?:\w+\s*::\s*)*)admit_object\s*$", txt[:start])
+    if not fm or txt[:fm.start()].rstrip().endswith((":", ".")):
+        return False
+    if fm.group(1):
+        return re.sub(r"\s", "", fm.group(1)) == "crate::engine::direct_abi::"
     imports = list(re.finditer(r"\buse\s+crate::engine::direct_abi::(?:admit_object|\{[^{};]*\badmit_object\b[^{};]*\})\s*;", txt))
     for m in re.finditer(r"\badmit_object\b", txt):
         if any(i.start() < m.start() < i.end() for i in imports):
@@ -781,7 +794,7 @@ def scan_engine_pins(worktree):
         raise ValueError(f"not a Gaudium worktree (missing {engine_dir})")
     obj_to_source, source_to_objs = parse_direct_sources(wt)
     rs_files = sorted(engine_dir.rglob("*.rs"))
-    clean = {p: _strip_comments_preserve_offsets(p.read_text(encoding="utf-8", errors="replace")) for p in rs_files}
+    clean = {p: _plain_names(_strip_comments_preserve_offsets(p.read_text(encoding="utf-8", errors="replace"))) for p in rs_files}
 
     file_obj_consts = {}
     file_arr_objs = {}
@@ -1193,17 +1206,18 @@ def update_direct_sources(worktree):
     return ds_path
 
 
-def refuse_uncertain_pins(scan, targets):
+def refuse_uncertain_pins(scan, targets, pins=()):
     """Refuse when a pin the scan could not tie to one kernel may belong to one of these targets.
 
     A promotion and `rapid changes` both ask this. One site that matches says nothing about another that cannot be read.
+    `pins` are further digests that count as pins of these targets, for a revision that may bind none of them readably.
     """
     all_moved = set(targets)
     moved_old_pins = {
         site["pin"]
         for target in all_moved
         for site in scan["obj_to_sites"].get(target, ())
-    }
+    } | set(pins)
     ambiguous = scan.get("ambiguous_consts") or []
     for entry in ambiguous:
         entry_objs = set(entry.get("objects") or ())
