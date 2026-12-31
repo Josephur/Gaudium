@@ -5,9 +5,10 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 
-from . import kernels, plans
+from . import kernels, plans, sequences
 
 SESSION_RE = re.compile(r"^rapid-[0-9]{12}-[0-9a-f]{6}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -653,6 +654,17 @@ def _operand_object(txt, expr, fobjs):
     return fobjs[name] if declared == 1 else None
 
 
+def _used_in_another_file(path, name, clean):
+    """True when a file other than `path` may mean this constant. One that declares its own and names no path to it does not."""
+    word = re.compile(rf"\b{re.escape(name)}\b")
+    own = re.compile(rf"\bconst\s+{re.escape(name)}\b")
+    for other, txt in clean.items():
+        if other != path and name in txt and word.search(txt):
+            if not own.search(txt) or re.search(rf"::\s*{re.escape(name)}\b", txt):
+                return True
+    return False
+
+
 def _forwarded_array_objs(path, arr_m, clean, fobjs):
     """Objects of a private pin array that is only handed to one function of its own file, or None (#1501).
 
@@ -665,13 +677,9 @@ def _forwarded_array_objs(path, arr_m, clean, fobjs):
         return None
     if arr_m.group(0).startswith("pub") or _find_enclosing(txt, arr_m.start(), "{", "}"):
         return None
-    word = re.compile(rf"\b{re.escape(arr_name)}\b")
-    own = re.compile(rf"\bconst\s+{re.escape(arr_name)}\b")
-    for other, otxt in clean.items():
-        if other != path and arr_name in otxt and word.search(otxt):
-            if not own.search(otxt) or re.search(rf"::\s*{re.escape(arr_name)}\b", otxt):
-                return None
-    calls = [m for m in word.finditer(txt) if not arr_m.start() <= m.start() < arr_m.end()]
+    if _used_in_another_file(path, arr_name, clean):
+        return None
+    calls = [m for m in re.finditer(rf"\b{re.escape(arr_name)}\b", txt) if not arr_m.start() <= m.start() < arr_m.end()]
     results = []
     for use in calls:
         call = _call_argument(txt, use.start())
@@ -708,16 +716,16 @@ def _forwarded_array_objs(path, arr_m, clean, fobjs):
     return results[0]
 
 
-def _std_may_be_another(txt, pos):
-    """True when a plain `std::` at pos may be another module: a glob import can bring one, or an item or import has that name."""
-    if re.search(r"\b(?:as|mod)\s+std\b", txt) or _leaves_module_scope(txt, pos):
+def _crate_may_be_another(txt, pos, crate):
+    """True when a plain `crate::` at pos may be another module: a glob import can bring one, or an item or import has that name."""
+    if re.search(rf"\b(?:as|mod)\s+{crate}\b", txt) or _leaves_module_scope(txt, pos):
         return True
     # Any other mention that does not start a path can bind the name too, such as an argument of a macro that makes a module.
-    if re.search(r"\bstd\b(?!\s*::)", QUOTED_RE.sub(" ", txt)):
+    if re.search(rf"\b{crate}\b(?!\s*::)", QUOTED_RE.sub(" ", txt)):
         return True
     for m in re.finditer(r"\buse\b([^;]*);", txt):
-        # Only the first segment of an import is the crate. `shim::std` and `shim::{std}` bind the name.
-        if re.search(r"\bstd\b", re.sub(r"^\s*(?:::\s*)?std\s*::", "", m.group(1))):
+        # Only the first segment of an import is the crate. `shim::name` and `shim::{name}` bind the name.
+        if re.search(rf"\b{crate}\b", re.sub(rf"^\s*(?:::\s*)?{crate}\s*::", "", m.group(1))):
             return True
         if "*" in m.group(1) and not _find_enclosing(txt, m.start(), "{", "}"):
             return True
@@ -728,7 +736,7 @@ def _read_object(source, txt, pos, fobjs):
     """Object whose file `source` at pos reads: `std::fs::read(dir.join(FILE))`, then only error handling. Otherwise None."""
     head = re.match(r"\s*(::\s*)?std::fs::read\s*\(", source)
     span = _find_enclosing(source, head.end(), "(", ")") if head else None
-    if not span or (not head.group(1) and _std_may_be_another(txt, pos)):
+    if not span or (not head.group(1) and _crate_may_be_another(txt, pos, "std")):
         return None
     path = re.fullmatch(r"\s*&?\s*[a-z_]\w*(?:\.[a-z_]\w*)*\s*\.\s*join\s*\((.+)\)[\s,]*", source[span[0] + 1:span[1] - 1], re.DOTALL)
     rest = source[span[1]:]
@@ -784,6 +792,46 @@ def _admitted_spec_obj(txt, spec_end, block, vname, fobjs):
             return None
         found.add(obj)
     return next(iter(found)) if len(found) == 1 else None
+
+
+def _is_sequence_digest(path, name, clean):
+    """True when the pin constant `name` is surely a digest over the texts of several kernels, and so the pin of none (#1513).
+
+    The only form that counts: a private constant whose one use refuses a sequence, `if found != NAME {.. return Err(..`,
+    right behind `let found = g2cf_proto::crypto::sha384(&buffer);`. The buffer is a new local that takes nothing
+    but text digests, in a loop, and counts.
+    """
+    txt = clean[path]
+    mentions = list(re.finditer(rf"\b{re.escape(name)}\b", txt))
+    if len(mentions) != 2 or _used_in_another_file(path, name, clean):
+        return False
+    declared, used = mentions
+    if (not re.search(r"(?:^|[;}\]])\s*const\s+$", txt[:declared.start()]) or _find_enclosing(txt, declared.start(), "{", "}")
+            or not re.match(r"\s*:\s*\[u8;\s*48\]\s*=\s*(?:\w+::)*pin\s*\(\s*\"[0-9a-f]{96}\"\s*,?\s*\)\s*;", txt[declared.end():])):
+        return False
+    check = re.search(r"\blet\s+([a-z_]\w*)\s*=\s*g2cf_proto::crypto::sha384\s*\(\s*&\s*([a-z_]\w*)\s*\)\s*;\s*"
+                      r"if\s+\1\s*!=\s*$", txt[:used.start()])
+    opening = re.match(r"\s*\{", txt[used.end():])
+    body = _find_enclosing(txt, used.start(), "{", "}")
+    if not check or not opening or not body or _crate_may_be_another(txt, check.start(), "g2cf_proto"):
+        return False
+    refusal = _find_enclosing(txt, used.end() + opening.end(), "{", "}")
+    if not refusal or not re.search(r"\breturn\s+Err\s*\([^;]*;\s*\}$", txt[refusal[0]:refusal[1]]):
+        return False
+    buffer = re.escape(check.group(2))
+    uses = [body[0] + m.start() for m in re.finditer(rf"\b{buffer}\b", txt[body[0]:check.start()])]
+    if (not uses or not re.search(r"\blet\s+mut\s+$", txt[body[0]:uses[0]]) or _find_enclosing(txt, uses[0], "{", "}") != body
+            or not re.match(rf"{buffer}\s*=\s*Vec::new\(\)\s*;", txt[uses[0]:])):
+        return False
+    texts = 0
+    for pos in uses[1:]:
+        added = re.match(rf"{buffer}\s*\.\s*extend_from_slice\s*\(\s*&\s*[a-z_]\w*(?:\.[a-z_]\w*)*\.(text_sha384|to_le_bytes\(\))\s*\)\s*;",
+                         txt[pos:])
+        loop = _find_enclosing(txt, pos, "{", "}")
+        if not added or not re.search(r"\bfor\s[^{};]*\sin\s[^{};]*$", txt[:loop[0]]):
+            return False
+        texts += added.group(1) == "text_sha384"
+    return texts > 0
 
 
 def scan_engine_pins(worktree):
@@ -910,6 +958,7 @@ def scan_engine_pins(worktree):
     pin_to_files = {}
     ambiguous_consts = []
     unbound_pins = []
+    sequence_digests = []
 
     for p, txt in clean.items():
         wt_rel = str(p.relative_to(wt))
@@ -1043,6 +1092,9 @@ def scan_engine_pins(worktree):
             span = (pm.start(), pm.end())
             phex = pm.group(1)
             obj, kind = None, None
+            if span in pin_const_by_span and _is_sequence_digest(p, pin_const_by_span[span], clean):
+                sequence_digests.append({"file": wt_rel, "const": pin_const_by_span[span], "pin": phex})
+                continue
             if span in enum_pin_map:
                 obj, kind = enum_pin_map[span], "enum"
             elif span in arr_pin_map:
@@ -1139,15 +1191,57 @@ def scan_engine_pins(worktree):
 
     for sites in obj_to_sites.values():
         sites.sort(key=lambda s: (s["file"], s["start"]))
+    obj_to_pins = {k: sorted({s["pin"] for s in v}) for k, v in obj_to_sites.items()}
+    for digest in sequence_digests:
+        digest["members"] = sequences.members(digest["file"], digest["const"], digest["pin"], obj_to_pins)
     return {
         "obj_to_source": obj_to_source,
         "source_to_objs": source_to_objs,
         "obj_to_sites": obj_to_sites,
-        "obj_to_pins": {k: sorted({s["pin"] for s in v}) for k, v in obj_to_sites.items()},
+        "obj_to_pins": obj_to_pins,
         "pin_to_files": {k: sorted(v) for k, v in pin_to_files.items()},
         "ambiguous_consts": ambiguous_consts,
         "unbound_pins": unbound_pins,
+        "sequence_digests": sequence_digests,
+        "unrecognized_sequences": sequences.unrecognized(sequence_digests),
     }
+
+
+def _only_digests_changed(repo, base, commit):
+    """True when gaudium/ holds the same files as at `base`, but for the digits of 96-digit digests. `commit` None is the worktree."""
+    names = kernels.adapter.git(repo, "diff", "--no-renames", "--name-status", "-z", base, *([commit] if commit else []),
+                                "--", "gaudium").decode().split("\0")[:-1]
+    for status, name in zip(names[::2], names[1::2]):
+        if status != "M" or not name.endswith(".rs"):
+            return False
+        old = kernels.adapter.git(repo, "show", f"{base}:{name}").decode(errors="replace")
+        new = (kernels.adapter.git(repo, "show", f"{commit}:{name}").decode(errors="replace") if commit
+               else (Path(repo) / name).read_bytes().decode(errors="replace"))
+        if PIN_LITERAL_RE.sub('""', old) != PIN_LITERAL_RE.sub('""', new):
+            return False
+    return True
+
+
+def sequence_members(repo, scan, commit=None):
+    """Kernels of each sequence digest in `scan`, for those where they are certain (#1513).
+
+    The value in this tree proves nothing about its graph, which may have changed with the value left behind. On main the
+    suite holds the value to the graph. So the kernels are those of the last common commit with origin/main, and only as
+    long as nothing in the engine but digests differs from it. `scan` is that of `commit`, or of the worktree.
+    """
+    if not scan["sequence_digests"]:
+        return {}
+    try:
+        base = kernels.adapter.git(repo, "merge-base", "refs/remotes/origin/main", commit or "HEAD").decode().strip()
+        if not _only_digests_changed(repo, base, commit):
+            return {}
+        found = scan["sequence_digests"]
+        if any(d["members"] is None or f'"{d["pin"]}"' not in kernels.adapter.git(repo, "show", f"{base}:{d['file']}").decode()
+               for d in found):
+            found = kernels.pin_scan(repo, base, tempfile.gettempdir())["sequence_digests"]
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return {}
+    return {(d["file"], d["const"]): d["members"] for d in found}
 
 
 def _atomic_write(path, content):
@@ -1233,6 +1327,10 @@ def refuse_uncertain_pins(scan, targets, pins=()):
                 f"refusing potentially incomplete promotion: ambiguous pin constant {entry['const']} "
                 f"in {entry['file']} cannot be resolved cleanly"
             )
+    for digest in scan.get("sequence_digests") or ():
+        if digest["pin"] in moved_old_pins:
+            raise ValueError(f"refusing pin update: {digest['const']} in {digest['file']} is a digest over a kernel sequence "
+                             "and holds the same value as a moved kernel pin")
     for ub in scan.get("unbound_pins") or ():
         if ub["pin"] in moved_old_pins:
             raise ValueError(
@@ -1244,6 +1342,13 @@ def refuse_uncertain_pins(scan, targets, pins=()):
             raise ValueError(
                 f"refusing automatic pin edit: unresolved/forwarded pin {ub['pin'][:12]} in {ub['file']} "
                 f"cannot be proved disjoint from moved target(s) {hit_objs}; use live export-kernels and update pins manually"
+            )
+    for lost in scan.get("unrecognized_sequences") or ():
+        hit_objs = sorted(set(lost["objects"]) & all_moved)
+        if hit_objs:
+            raise ValueError(
+                f"refusing automatic pin edit: the digest {lost['const']} over a kernel sequence was not recognized in {lost['file']}, "
+                f"and {hit_objs} was in it; update tools/rapid_lib/sequences.py to the engine, or update pins manually"
             )
 
 
@@ -1499,6 +1604,10 @@ def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, 
     planned_edits = plan_pin_edits(wt, scan, target_new_pins, moved_targets=all_affected_targets)
     direct_sources_body = plan_direct_sources(wt, planned_sources)
 
+    # A digest over a whole sequence is no pin to replace. A sibling that was not rebuilt may have moved too.
+    moved = {t for t in all_affected_targets if t not in target_new_pins or obj_to_pins[t] != [target_new_pins[t]]}
+    sequence_reviews = sequences.reviews(scan, moved, sequence_members(wt, scan))
+
     # Apply edits only after all preflight checks pass.
     copied_sources = []
     for canonical_src, info in sorted(planned_sources.items()):
@@ -1535,12 +1644,13 @@ def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, 
         "kernels": promoted_records,
         "siblings": sibling_records,
         "affected_families": all_families,
+        "sequence_reviews": sequence_reviews,
         "warnings": warnings,
-        "next_commands": next_commands_for_worktree(wt.name, all_families),
+        "next_commands": next_commands_for_worktree(wt.name, all_families, sequence_reviews),
     }
 
 
-def next_commands_for_worktree(wt_name, affected_families=()):
+def next_commands_for_worktree(wt_name, affected_families=(), sequence_reviews=()):
     """Return concrete shell steps to verify and land a promoted kernel worktree."""
     extra_fam = [f for f in affected_families if f != "nemochonk"]
     fam_note = (
@@ -1548,6 +1658,7 @@ def next_commands_for_worktree(wt_name, affected_families=()):
         if extra_fam else "All promoted kernels are NemoChonk-only."
     )
     return [
+        *(f"0. Before the build: {sequences.review_text(r)}." for r in sequence_reviews),
         f"1. Rebuild kernels and stage the worktree binary (never lay live .o files over an existing release's --kernels): g2r stage {wt_name} --quick (or rebuild kernels + tools/rattle/native)",
         f"2. Run full-model token verification against control in every format that loads these kernels (FP8 and BF16, without and with drafts). {fam_note}",
         f"3. Commit on a branch, open an issue and draft PR (AGENTS.md §9).",
@@ -1579,6 +1690,8 @@ def format_promote_report(rep):
             state = f"updated pin {s['new_pin'][:12]}" if s["updated"] else "NEEDS REBUILD + PIN UPDATE"
             fams = ", ".join(s["families"]) or "unknown"
             lines.append(f"    - {s['target']} ({s['canonical_source']}): {state} ({fams})")
+    for r in rep["sequence_reviews"]:
+        lines.append(f"  REVIEW BY HAND: {r['const']} in {r['file']} ({', '.join(r['targets'])}). See step 0")
     for w in rep["warnings"]:
         lines.append(f"  WARN: {w}")
     lines.append("  Next steps to main:")
