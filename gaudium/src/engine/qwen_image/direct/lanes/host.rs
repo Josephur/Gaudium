@@ -71,7 +71,7 @@ struct Held {
 }
 
 impl Held {
-    fn wait(&self, cancel: &dyn Fn() -> bool) {
+    fn announce_and_hold(&self, cancel: &dyn Fn() -> bool) {
         let _ = self.reached.send(());
         let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while self.until_stopped && !cancel() {
@@ -220,7 +220,7 @@ impl BatchOps for Script<'_> {
     fn start_lane(&mut self, i: usize, job: &ImageJob) -> Result<()> {
         let held = self.probe.held(i, Hold::Prompt);
         let look = || {
-            held.iter().for_each(|h| h.wait(&*job.cancel));
+            held.iter().for_each(|h| h.announce_and_hold(&*job.cancel));
             (job.cancel)()
         };
         prompt_projection(&look, held.as_ref().is_some_and(|h| h.fault))
@@ -279,7 +279,7 @@ impl BatchOps for Script<'_> {
             matches!(paired, Step::Paired(_)),
         ));
         let held = (step == 1).then(|| self.probe.held(i, Hold::SecondStep)).flatten();
-        held.iter().for_each(|h| h.wait(&*job.cancel));
+        held.iter().for_each(|h| h.announce_and_hold(&*job.cancel));
         Ok(held.filter(|h| h.fault).map(|_| unrecordable()))
     }
 
