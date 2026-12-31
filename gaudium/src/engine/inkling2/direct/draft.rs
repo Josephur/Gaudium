@@ -291,17 +291,65 @@ pub(super) mod tests {
             }
             (spent, plain)
         };
-        for (counts, starts, most) in [(&[6, 4][..], &[1, 1, 0][..], 16), (&[5, 2], &[0, 0, 0], 8), (&[5, 2], &[1, 0, 0], 56), (&COUNTS, &[0, 0, 0], 48)] {
+        for (counts, starts, most) in [(&[6, 4][..], &[1, 1, 0][..], 16), (&[5, 2], &[0, 0, 0], 16), (&[5, 2], &[1, 0, 0], 64), (&COUNTS, &[0, 0, 0], 56)] {
             let of = || DraftBudget::new(counts).unwrap();
             let ((stuck, never), (back, plain)) = (reply(of(), starts), reply(of().trying(), starts));
             assert!(never >= 250, "{counts:?} behind {starts:?} without a trial: {never} plain steps, {stuck} ms");
             assert!(plain <= most && back < 0.7 * stuck, "{counts:?} behind {starts:?}: {plain} plain steps, {back} ms against {stuck}");
-            // a text that is good from its first step has the same steps
-            assert_eq!(reply(of(), &[]), reply(of().trying(), &[]));
+            // a text that is good from its first step has the same steps, or longer ones
+            assert!(reply(of().trying(), &[]).0 <= reply(of(), &[]).0, "{counts:?}");
         }
     }
 
-    /// Behind one failed step and eight plain ones, eight tokens into a new context length: near the end of a reply no
+    /// Two replies as the card wrote them, 14 tokens before the end of a context length: how many of 7 drafts each token
+    /// kept. However long the host takes to prepare a step, and where a step of 8 rows takes 1 % more or less, they find the
+    /// draft counts that pay. With trials behind 8 plain steps alone, and none of more drafts, the longer text took 10 plain
+    /// steps, 84 with 2 drafts and 3 with 5: 154 tokens a second for 206 on the card, 155.6 in this replay (#1534).
+    #[test]
+    fn recorded_code_finds_its_drafts_however_slow_the_host() {
+        const AT_32K: &str = "010100543210054321035232143254777777777777765770777777777777777777777777777777754476777777765437777777765477777777176543277777777477777654277777654321077776477777654343217776747632321037765432104374777776543210707776543260654321767777654327754343277777776";
+        const AT_64K: &str = "010106543210154321065432143214777777777777765770777777777777777777777777777777767476777777765431177777765477777777177653377777777454377654710777654321077776477777654354217777777732132107767477177777777777777777777777654766532277777776654516543210221076543";
+        // (milliseconds of steps of 1, 2, 4 and 8 rows, measured before the end of the context length and behind it)
+        type Times = [[f64; 4]; 2];
+        let at_32k: Times = [[8.86, 12.50, 15.5, 21.45], [9.13, 12.96, 15.88, 22.06]];
+        let at_64k: Times = [[9.37, 12.9, 15.5, 22.57], [10.03, 14.0, 17.57, 23.84]];
+        let reply = |counts: &[u64], text: &str, chunks: [u64; 2], ms: &Times, load: f64, wide: f64| {
+            let (mut b, mut pace) = (DraftBudget::new(counts).unwrap().trying(), Pace::default());
+            let prepare = |rows: u64| load * [50.0, 55.0, 65.0, 85.0][rows.ilog2() as usize] * (1.0 + 0.0125 * (chunks[1] - 1) as f64);
+            // the same prompt was answered without drafts before
+            for (&nch, ms) in chunks.iter().zip(ms) {
+                pace.prepared(nch, 1, prepare(1));
+                (0..3).for_each(|_| pace.took(1, nch, 1, ms[0]));
+            }
+            let mut ready = std::collections::BTreeSet::new();
+            let (mut made, mut spent, mut charged) = (1usize, 0.0, 0.0);
+            while made < 256 {
+                let at = |rows: u64| usize::from(made as u64 + rows > 15);
+                let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready.contains(&(at(step_rows(n)), step_rows(n))), chunks[at(step_rows(n))]));
+                let rows = step_rows(n);
+                if n > 0 && ready.insert((at(rows), rows)) {
+                    pace.prepared(chunks[at(rows)], rows, prepare(rows));
+                }
+                let step = ms[at(rows)][rows.ilog2() as usize] * if rows == 8 { wide } else { 1.0 };
+                let took = pace.charge(rows, [chunks[at(rows)], chunks[at(1)]], step);
+                let kept = usize::from(text.as_bytes()[made - 1] - b'0').min(n as usize).min(255 - made);
+                b.saw(n, kept, Some(took));
+                (made, spent, charged) = (made + kept + 1, spent + step, charged + took.ms / took.plain);
+                assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+            }
+            255e3 / spent
+        };
+        // Tokens a second of the slowest of all. Main before #1534 wrote 108 at 32K with 5,2, 6,4 and 4,1, and 204, 226 and
+        // 100 at 64K. Its 226 and 204 with 7,3,1 were the prices of a slow host.
+        for (counts, least_32k, least_64k) in [(&[5, 2][..], 150.0, 203.0), (&[6, 4], 120.0, 218.0), (&[4, 1], 145.0, 176.0), (&COUNTS, 255.0, 235.0)] {
+            let hosts = || (14..=40).flat_map(|x| (0..5).map(move |y| (f64::from(x) / 20.0, 0.99 + 0.005 * f64::from(y))));
+            let slowest = |text, chunks, ms: &Times| hosts().map(|(load, wide)| reply(counts, text, chunks, ms, load, wide)).fold(f64::MAX, f64::min);
+            let slowest = [slowest(AT_32K, [8, 12], &at_32k), slowest(AT_64K, [16, 24], &at_64k)];
+            assert!(slowest[0] >= least_32k && slowest[1] >= least_64k, "{counts:?}: {slowest:.1?} tokens a second");
+        }
+    }
+
+    /// Behind one failed step and nine plain ones, nine tokens into a new context length: near the end of a reply no
     /// step is prepared that could not win its preparation back, though the drafts seen so far let expect many steps.
     #[test]
     fn a_trial_is_not_prepared_for_the_last_tokens() {
@@ -310,7 +358,7 @@ pub(super) mod tests {
             let widest = counts[0];
             let price = pace.charge(step_rows(widest), [16; 2], pace.spent(step_rows(widest), [16; 2]).ms);
             b.saw(widest, 0, Some(price));
-            for _ in 0..8 {
+            for _ in 0..9 {
                 let ms = pace.spent(1, [24; 2]).ms;
                 b.saw(0, 0, Some(pace.charge(1, [24; 2], ms)));
             }
