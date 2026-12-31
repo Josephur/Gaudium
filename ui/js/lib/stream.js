@@ -101,18 +101,22 @@ function addLogprobs(seg, entries) {
   }
 }
 
-// Apply one parsed SSE `data` payload to the segment. Returns the segment (mutated) and whether text changed.
-// `now` = client clock in ms (performance.now()), used for TTFT and the live sample list.
+// Apply one SSE `data` payload to the segment of a reply with one answer (several: lib/answers.js). Returns the segment (mutated)
+// and whether text changed. `now` = client clock in ms (performance.now()), used for TTFT and the live sample list.
 export function applyChunk(seg, data, now = 0) {
   if (data === '[DONE]') { seg.done = true; return { seg, changed: false, done: true }; }
   let j;
   try { j = JSON.parse(data); } catch { return { seg, changed: false, bad: true }; }
+  return applyEvent(seg, j, j.choices && j.choices[0], now);
+}
+
+// Apply one event `j` to a segment. `ch`: the entry of its `choices` that belongs to this segment, if any.
+export function applyEvent(seg, j, ch, now = 0) {
   if (j.error) { seg.error = { message: j.error.message || String(j.error), code: j.error.code, type: j.error.type }; return { seg, changed: true, error: true }; }
   let changed = false;
   if (seg.startedAt == null) seg.startedAt = now;   // the first chunk: the engine took the request (after any wait for the card)
   if (j.id && !seg.id) seg.id = j.id;
   if (j.prompt_progress) seg.progress = j.prompt_progress;
-  const ch = j.choices && j.choices[0];
   if (ch) {
     const d = ch.delta || ch.message || {};
     if (typeof d.reasoning_content === 'string' && d.reasoning_content) { seg.reasoning += d.reasoning_content; changed = true; }

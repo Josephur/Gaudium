@@ -107,6 +107,18 @@ pub(super) mod cases {
         assert!(r.get("gaudium").and_then(|g| g.get("choices")).is_none());
     }
 
+    /// `/props` names the bound a request's `n` is held to, the default and a configured one.
+    #[test]
+    fn props_name_the_most_choices_of_a_request() {
+        for (h, most) in [(harness(), crate::server::choices::DEFAULT_MAX_CHOICES), (configured_harness(|c| c.max_choices = 2), 2)] {
+            let (status, text) = h.get("/props");
+            assert_eq!(status, 200, "{text}");
+            assert_eq!(at(&json::parse_json(&text).unwrap(), &["max_choices"]).as_u64(), Some(most));
+            let (status, r) = h.chat(&format!(r#","n":{}"#, most + 1));
+            assert_eq!(status, 400, "{}", r.dump());
+        }
+    }
+
     /// A streamed request with `n` choices: every chunk names its choice, each choice ends with its
     /// own finish reason, and the last chunk carries the usage of all of them.
     #[test]
