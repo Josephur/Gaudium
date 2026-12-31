@@ -155,6 +155,7 @@ fn run(args: &[String]) -> Result<(), String> {
     );
     check_host(&m, o.images.as_ref(), [])?;
     let mut e = Engine::open(&o, m, &Default::default())?;
+    let left = std::cell::Cell::new(Left::Whole);
     let run = |e: &mut Engine, differ: &mut Vec<String>| {
         let mut replies = Replies::new(1, None, batch.out.as_deref())?;
         // Every request with the way it is written: with `--draft-check` both.
@@ -343,16 +344,21 @@ fn run(args: &[String]) -> Result<(), String> {
             }
         }
         if let Some(dir) = &profile {
-            // The results stand without it: a program the tracer refuses is reported only.
+            // The results stand without it: a program the session has no place for is reported only. Behind
+            // any other failure the session takes no more work, and the command ends with the reason.
             let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
             eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
-            if let Err(why) = e.profile(pos, dir) {
-                eprintln!("[ik2-direct] profile: {why}");
+            let missing = e.profile(pos, dir).map_err(|failed| {
+                left.set(failed.left());
+                String::from(failed)
+            })?;
+            for why in missing {
+                eprintln!("[ik2-direct] profile without {why}");
             }
         }
         Ok(())
     };
-    run_and_close(&mut e, run, |e| e.close(Left::Whole))
+    run_and_close(&mut e, run, |e| e.close(left.get()))
 }
 
 fn run_and_close<E>(

@@ -158,6 +158,11 @@ impl Failed {
         if told { self } else { Self { why: format!("{}{READING}{rows} positions of the prompt", self.why), ..self } }
     }
 
+    /// What a command that ends with this error leaves of its session.
+    pub(crate) fn left(&self) -> Left {
+        self.well.unwrap_or(Left::Whole)
+    }
+
     /// Whether the owner leaves its loop as behind its last request, and closes by the same checks.
     /// Otherwise it ends with this error.
     // TODO(proof #1217): only a refused report of a finished step, a refused route word, scores of

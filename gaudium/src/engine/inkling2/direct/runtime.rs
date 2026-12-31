@@ -929,9 +929,6 @@ fn picture_runs(pictures: &[(u32, &[u16])], rows: u64) -> Vec<(u32, Vec<u16>)> {
 /// A logit no pick can choose: the most negative finite BF16.
 const MASKED: u16 = 0xff7f;
 
-/// Command pages kept free for a trace: one plain program and its marked image.
-const PROFILE_PAGES: usize = 4096;
-
 /// Bytes of one transfer while zeroing (the SDK's SRAM zero tile).
 const ZERO_BYTES: u64 = ZERO_TILE;
 
@@ -1147,175 +1144,6 @@ impl Engine {
             out.push(format!("step at {pos} with {n} drafts: {:.2} ms", median(&mut ms)));
         }
         Ok(out)
-    }
-
-    /// Runs the programs of the step at position `pos`, of a drafting step there and of the last prompt
-    /// tile once each with queue markers and writes every dispatch (program, engine, start and end in
-    /// microseconds, nodes, operations) to `dir/step.tsv`, `dir/draft.tsv` and `dir/prompt.tsv`, and [`Self::chain`] to `dir/chain.tsv`. All of them
-    /// launch as listed, whatever the load's [`StepOrder`]. The caches keep what the runs write: for the end of a measurement.
-    pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        let bucket = self.bucket(pos);
-        // A trace needs the command pages; what the caches of programs hold is prepared again.
-        while !self.prompt.is_empty() && self.session().free_command_pages() < PROFILE_PAGES {
-            self.evict(&[], 0, 0)?;
-        }
-        let max_ctx = self.model.plan.max_ctx;
-        let mut parts = Vec::new();
-        let drafting = self.model.drafter.as_ref().map(|g| Self::drafting(bucket, g.c.block));
-        for key in drafting.into_iter().flatten().chain([StepKey::One(bucket)]) {
-            let (l, what) = self.step_graph(key)?;
-            let names = self.step_names((None, key), &l)?;
-            parts.push((if key == StepKey::One(bucket) { "step" } else { "draft" }, what, l, names, true));
-        }
-        let typical = [Some(self.model.d.n_apps / 2), self.model.d.apps.iter().rposition(|a| !a.sliding)];
-        for key in self.last_keys.clone() {
-            let (d, g) = (&self.model.d, self.model.drafter.as_ref());
-            let (l, what) = prompt_graph(d, g, max_ctx, key)?;
-            let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
-            let timed = match key {
-                PromptKey::App(a, ..) => typical.contains(&Some(a)),
-                _ => true,
-            };
-            parts.push(("prompt", what, l, names, timed));
-        }
-        let mut out: BTreeMap<&str, String> = BTreeMap::new();
-        for (file, what, l, names, timed) in parts {
-            let spans = bind::spans(&l, &names, self.scratch)?;
-            let edges = bind::edges(&l, &spans)?;
-            if timed {
-                *out.entry("chain").or_default() += &self.chain(&what, &l, &spans, &edges)?;
-            }
-            let programs = program::plain(&l, &spans)?;
-            program::own_bytes(&l, &spans, &programs)?;
-            for (i, p) in programs.iter().enumerate() {
-                let labels = program::labels(&l, &spans, p)?;
-                let session = self.session.as_mut().expect("an open engine has a session");
-                let (_, words) = program::place(&l, &spans, p, &mut self.routes)?;
-                let traced = session
-                    .prepare(|b| Ok(program::nodes(&l, &spans, &edges, p, words, &mut launcher(&self.kernels, b))?))
-                    .map_err(s)
-                    .and_then(|prog| {
-                        let shot = direct_trace::capture(session, &prog).map_err(s);
-                        session.release(prog).map_err(s)?;
-                        shot
-                    });
-                let text = out.entry(file).or_default();
-                let (split, steps) = match traced {
-                    Ok(v) => v,
-                    Err(why) => {
-                        // Too many dispatches for a trace: the program's own time, launch and
-                        // drain included.
-                        let prog = match session.prepare_tiled_mixed_pipeline(|b| {
-                            Ok(program::nodes(&l, &spans, &edges, p, words, &mut launcher(&self.kernels, b))?)
-                        }) {
-                            Ok(prog) => prog,
-                            Err(e) => {
-                                *text += &format!("# {what} program {i}: neither traced ({why}) nor timed ({e})\n");
-                                continue;
-                            }
-                        };
-                        let mut us = Vec::new();
-                        for _ in 0..5 {
-                            let t = Instant::now();
-                            direct_trace::run_marked(session, &[&prog], false, "ik2 profile").map_err(s)?;
-                            us.push(t.elapsed().as_secs_f64() * 1e6);
-                        }
-                        session.release(prog).map_err(s)?;
-                        us.sort_by(f64::total_cmp);
-                        let mut names = labels;
-                        names.dedup();
-                        *text += &format!("{what}/{i}\trun\t0.00\t{:.2}\t{}\t{}\n", us[2], p.nodes, names.join(","));
-                        continue;
-                    }
-                };
-                *text += &format!("# {what} program {i}: {split}\n");
-                for d in steps {
-                    let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
-                    names.dedup();
-                    *text += &format!(
-                        "{what}/{i}\t{}\t{:.2}\t{:.2}\t{}\t{}\n",
-                        d.engine, d.start as f64 / 50.0, d.end as f64 / 50.0, d.nodes.len(), names.join(",")
-                    );
-                }
-            }
-        }
-        for (file, text) in out {
-            let path = dir.join(format!("{file}.tsv"));
-            std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
-        }
-        Ok(())
-    }
-
-    /// The median time in microseconds of `runs` runs of one program of the first `keep` nodes of
-    /// operations `ops`, launch and drain included, or none if they do not fit one.
-    fn median(&mut self, l: &lower::Lowered, spans: &[Span], edges: &[Vec<usize>], ops: std::ops::Range<usize>, keep: usize) -> Result<Option<f64>> {
-        const RUNS: usize = 21;
-        let nodes = l.ops[ops.clone()].iter().map(|o| program::Size::of(o, spans).map(|z| z.nodes)).sum::<Result<usize>>()?;
-        let p = program::Program { ops, nodes };
-        let (_, words) = program::place(l, spans, &p, &mut self.routes)?;
-        let (kernels, session) = (&self.kernels, self.session.as_mut().expect("an open engine has a session"));
-        let prog = session.prepare_tiled_mixed_pipeline(|b| {
-            let mut nodes = program::nodes(l, spans, edges, &p, words, &mut launcher(kernels, b))?;
-            nodes.truncate(keep);
-            Ok(nodes)
-        });
-        let Ok(prog) = prog else { return Ok(None) };
-        let mut us = Vec::new();
-        for _ in 0..RUNS {
-            let t = Instant::now();
-            direct_trace::run_marked(session, &[&prog], false, "ik2 chain").map_err(s)?;
-            us.push(t.elapsed().as_secs_f64() * 1e6);
-        }
-        session.release(prog).map_err(s)?;
-        us.sort_by(f64::total_cmp);
-        Ok(Some(us[RUNS / 2]))
-    }
-
-    /// Times one application of each kind as the step runs it (windowed programs, grouped lists;
-    /// a trace has neither): for every operation, the median time of the program that ends with
-    /// it and what it adds to the one before, in microseconds, launch and drain included.
-    fn chain(&mut self, what: &str, l: &lower::Lowered, spans: &[Span], edges: &[Vec<usize>]) -> Result<String> {
-        let app = |op: &lower::Op| op.node.strip_prefix('A').and_then(|n| n.split('_').next()?.parse::<usize>().ok());
-        let mut text = String::new();
-        // One sliding and one global application, or the graph's only one.
-        let global = self.model.d.apps.iter().rposition(|a| !a.sliding);
-        let mut picks: Vec<Option<usize>> = vec![Some(self.model.d.n_apps / 2), global];
-        if l.ops.iter().filter_map(&app).max().is_none() {
-            picks = vec![None];
-        }
-        for pick in picks {
-            let Some(first) = l.ops.iter().position(|o| app(o) == pick) else { continue };
-            let end = l.ops.iter().rposition(|o| app(o) == pick).unwrap_or(first);
-            let mut before = 0.0;
-            let mut unfit = vec![];
-            for last in first..=end {
-                match self.median(l, spans, edges, first..last + 1, usize::MAX)? {
-                    Some(us) => {
-                        text += &format!("{what}\t{}\t{us:.1}\t{:+.1}\n", l.ops[last].node, us - before);
-                        before = us;
-                    }
-                    None => unfit.push(last),
-                }
-            }
-            // What does not fit one window without the experts behind it is timed with them.
-            let Some(experts) = l.ops[first..=end].iter().position(|o| matches!(o.work, lower::Work::Experts(_))) else { continue };
-            let at = first + experts;
-            let (mut before, mut n) = (0.0, 0);
-            while let Some(us) = self.median(l, spans, edges, at..at + 1, n + 1)?.filter(|_| n < program::Size::of(&l.ops[at], spans).map_or(0, |z| z.nodes)) {
-                n += 1;
-                text += &format!("{what} experts\t{n}\t{us:.1}\t{:+.1}\n", us - before);
-                before = us;
-            }
-            let mut after = 0.0;
-            for from in unfit.into_iter().chain([at]).rev() {
-                if let Some(us) = self.median(l, spans, edges, from..at + 1, usize::MAX)? {
-                    text += &format!("{what} to the experts\t{}\t{us:.1}\t{:+.1}\n", l.ops[from].node, us - after);
-                    after = us;
-                }
-            }
-        }
-        Ok(text)
     }
 
     fn session(&mut self) -> &mut DagSession {
@@ -2930,5 +2758,6 @@ mod tests {
     }
 }
 
+mod profile;
 #[cfg(feature = "rapid-family")]
 pub(crate) mod rapid;
