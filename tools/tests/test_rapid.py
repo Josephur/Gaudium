@@ -1052,7 +1052,7 @@ sys.stdin.readline()
                                     ("muse","decode","fills 1,048,576 positions in 256 blocks of 4,096: reads 1,040,384 tokens wide, generates 32"),
                                     ("inkling2","prefill","reads 1,040,384"),("flash","prefill","fills 1,048,576")):
             self.assertIn(words,run("plan",phase,"--model",model,"--replay","max","--count",1))
-        # A replay longer than any that ran on a card for the model says so before a card is taken, with what was tried.
+        # A replay longer than any that ran on a card for the model says so before a card is taken.
         self.assertNotIn("ON A CARD",text)
         self.assertIn("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of flash that ran to its end filled 8,192 positions.",
                       run("plan","prefill","--model","flash","--replay",16384))
@@ -1061,11 +1061,11 @@ sys.stdin.readline()
         with patch.dict(plans.REPLAYED, {"flash": 0}):
             self.assertIn("NO REPLAY OF flash HAS RUN ON A CARD.", plans.replay_reach("flash", 8192))
         far = run("plan","both","--model","qwen4","--replay","max","--count",1)
-        self.assertEqual(far.count("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of qwen4 that ran to its end filled 262,144 positions. "
-                                   "At 1,048,576 positions the engine refused the load on the card for want of command pages (issue 748)."),1)
-        self.assertIsNone(plans.replay_reach("qwen4",262144))
+        self.assertIn("fills 1,048,576 positions",far)
+        self.assertNotIn("ON A CARD",far)
+        far = run("plan","both","--model","muse","--replay","max","--count",1)
+        self.assertEqual(far.count("NOT RUN ON A CARD AT THIS LENGTH. The longest replay of muse that ran to its end filled 262,144 positions."),1)
         self.assertTrue(all(0 < rows <= plans.RATED[model] and rows % plans.BLOCK == 0 for model, rows in plans.REPLAYED.items()))
-        self.assertTrue(all(plans.REPLAYED.get(model,0) < rows <= plans.RATED[model] for model, (rows, _) in plans.STOPPED.items()))
         # A given length takes the smallest context of the model that holds it.
         self.assertIn("8192 context",run("plan","prefill","--model","gemma4","--replay",8192))
         self.assertIn("8192 context",run("plan","prefill","--model","muse","--replay",4096))

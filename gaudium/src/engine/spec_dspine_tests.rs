@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use crate::engine::shared::drafts::dspine::tests::*;
 use crate::engine::shared::drafts::dspine::*;
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use crate::graph::GraphBuilder;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
@@ -387,8 +387,8 @@ fn a_full_vocabulary_readout_reads_the_matrix_itself_and_a_subset_a_copy() {
         assert!(draft_rows_of(Cow::Borrowed(&full[..]), &[bad], size).is_err());
     }
     let rows_of = |ids: &[i32]| draft_rows_of(Cow::Borrowed(&full[..]), ids, row).unwrap();
-    // every row in id order, whatever the EOS ids are (including the last 127): the matrix itself
-    for eos in [vec![], vec![7], vec![500, 600], vec![896], vec![897], vec![1000], vec![1023]] {
+    // every row in id order, wherever the control tokens are (#1518): the matrix itself
+    for eos in [vec![], vec![7], vec![500, 600], vec![896], vec![897], vec![1000], vec![1023], vec![1023, 1010]] {
         spec.eos_token_ids = eos.clone();
         let ids = draft_vocab::draft_vocab_ids(&spec, spec.vocab);
         assert_eq!(ids, (0..1024).collect::<Vec<i32>>(), "{eos:?}");
@@ -396,14 +396,16 @@ fn a_full_vocabulary_readout_reads_the_matrix_itself_and_a_subset_a_copy() {
         assert!(matches!(rows, Cow::Borrowed(_)));
         assert_eq!((rows.as_ptr(), rows.len()), (full.as_ptr(), full.len()));
     }
-    // a proper subset whose control block runs past the last id repeats the last row: a copy
+    // in a subset, a control block that would run past the last id repeats the last row: a copy
     spec.eos_token_ids = vec![1000];
-    let ids = draft_vocab::draft_vocab_ids(&spec, 512);
-    assert_eq!((ids[383], ids[384], ids[511]), (383, 1000, 1023));
-    assert_eq!(ids.iter().filter(|&&i| i == 1023).count(), 105);
-    let rows = rows_of(&ids);
-    assert!(matches!(rows, Cow::Owned(_)));
-    assert_eq!(rows, gathered(&ids));
+    for nvd in [512usize, 1023] {
+        let ids = draft_vocab::draft_vocab_ids(&spec, nvd as u64);
+        assert_eq!((ids[nvd - 129], ids[nvd - 128], ids[nvd - 1]), (nvd as i32 - 129, 1000, 1023));
+        assert_eq!(ids.iter().filter(|&&i| i == 1023).count(), 105);
+        let rows = rows_of(&ids);
+        assert!(matches!(rows, Cow::Owned(_)));
+        assert_eq!(rows, gathered(&ids));
+    }
     // a subset (lowest ids, then the control block), a prefix, one row out of place
     spec.eos_token_ids = vec![900];
     let sub = draft_vocab::draft_vocab_ids(&spec, 512);
@@ -454,25 +456,25 @@ fn draft_vocabulary_and_fp8_layers_change_only_the_drafter() {
     // the block readout streams the draft rows; candidates map back to token ids
     assert_eq!(
         d1("ds_W_lmd"),
-        Some((SynDataType::Bf16, vec![5120, 98_304]))
+        Some((DataType::Bf16, vec![5120, 98_304]))
     );
     assert_eq!(
         d1("blk_logits"),
-        Some((SynDataType::Bf16, vec![98_304, 16]))
+        Some((DataType::Bf16, vec![98_304, 16]))
     );
-    assert_eq!(d1("ds_dv_ids"), Some((SynDataType::Int32, vec![1, 98_304])));
-    assert_eq!(d1("blk_cand_l"), Some((SynDataType::Int32, vec![16, 16])));
-    assert_eq!(d1("blk_cand"), Some((SynDataType::Int32, vec![16, 16])));
+    assert_eq!(d1("ds_dv_ids"), Some((DataType::Int32, vec![1, 98_304])));
+    assert_eq!(d1("blk_cand_l"), Some((DataType::Int32, vec![16, 16])));
+    assert_eq!(d1("blk_cand"), Some((DataType::Int32, vec![16, 16])));
     // the verify readout keeps the full head
-    assert_eq!(d1("logits"), Some((SynDataType::Bf16, vec![248_320, 8])));
+    assert_eq!(d1("logits"), Some((DataType::Bf16, vec![248_320, 8])));
     // FP8 layers: codes + per-channel scales per matrix, one cast per input site
     assert_eq!(
         d1("D0_W_gate_f8"),
-        Some((SynDataType::Fp8_143, vec![5120, 17_408]))
+        Some((DataType::Fp8_143, vec![5120, 17_408]))
     );
     assert_eq!(
         d1("D0_W_gate_f8s"),
-        Some((SynDataType::Float, vec![17_408]))
+        Some((DataType::Float, vec![17_408]))
     );
     let all1 = g1.all_tensor_specs();
     let d1_all = |n: &str| {
@@ -482,11 +484,11 @@ fn draft_vocabulary_and_fp8_layers_change_only_the_drafter() {
     };
     assert_eq!(
         d1_all("D2_h2_xq8"),
-        Some((SynDataType::Fp8_143, vec![5120, 16]))
+        Some((DataType::Fp8_143, vec![5120, 16]))
     );
     assert_eq!(all1.iter().filter(|t| t.0 == "D2_h2_xq8").count(), 1);
     assert_eq!(d1("D2_h2_xq8"), None);
-    assert_eq!(d1("ds_D4_m_cs"), Some((SynDataType::Float, vec![1])));
+    assert_eq!(d1("ds_D4_m_cs"), Some((DataType::Float, vec![1])));
     // the context pass keeps the BF16 key / value projections; the other BF16 layer
     // matrices are gone from the graph (and from the device plan)
     assert!(d1("D0_W_k").is_some() && d1("D0_W_v").is_some());

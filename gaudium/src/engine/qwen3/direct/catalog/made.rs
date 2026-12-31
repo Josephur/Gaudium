@@ -11,6 +11,7 @@ use crate::engine::{direct_abi::{Sig, HALVES, ONE}, direct_gdn::graph::{GDN_ONE,
 use std::{collections::BTreeMap, sync::RwLock};
 
 const ADD_NORM_FP8C_PIN: [u8; 48] = pin("5c4cb0a43b1d69ed62d35f6e0c9fb8b77a3fbc9e7a025525f0cbe7d98a94929c04091c44ba40c047a3d01906cb5cb666");
+const DS_BASE8_PIN: [u8; 48] = pin("1531f739843bcf371bc8b6afa608887cd4ef2188fda2f59d557d7ad28ce4b7b49f2bfd8db42208e1c3e15223c46eee19");
 const GDN_PREPGSC_PIN: [u8; 48] = pin("8af3a6b86a1965a6839aa90a6ca441d2bc24421b3dc1083b65ba5d3a68bd3a6fb4b994b7687a3187adcf6dbf3d6b0710");
 const GDN_POSTD_FP8C_PIN: [u8; 48] = pin("e1d8587e86adb32fd599b3421e98d4eff9c56265b6ade952ec935d8718783c352aa28146aeebbfa18cba85cecc9ae508");
 const ADD_NORM_FP8YC_PIN: [u8; 48] = pin("0b1c916534593ea14c85555ef29239d63fa0fa37edfd4d5d2af8832d3a590bd4807106eac41474509cbbf4b1618c9dc1");
@@ -215,6 +216,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
     const OF: Operand = Output(F32);
     const OI: Operand = Output(I32);
     const O8: Operand = Output(Fp8_143);
+    const I8: Operand = Input(Fp8_143);
     let shape = |file, text, ops, scalars: &[u32], space: Option<IndexSpace>| {
         Some(Shape { file, text, ops, scalars: scalars.to_vec(), space: space? })
     };
@@ -532,6 +534,11 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         ("gaudium_ds_base", [], [&[h, 16], &[w], &[16, 16], &[a, _], &[16, 16]]) if whole(h) && [w, a] == [h; 2] => {
             shape("ds_base_gaudi2.o", DS_BASE_PIN, ops![B, F, I, B, OF], &[h], line(15))
         }
+        // the same from the FP8 output matrix, whose rows have a scale each
+        // TODO(proof #1217): every candidate is a row of the matrix and of its scales.
+        ("gaudium_ds_base_fp8", [], [&[h, 16], &[w], &[16, 16], &[a, v], &[s], &[16, 16]]) if h > 0 && h.is_multiple_of(256) && [w, a] == [h; 2] && s == v => {
+            shape("ds_base8_gaudi2.o", DS_BASE8_PIN, ops![B, F, I, I8, F, OF], &[h], line(15))
+        }
         ("gaudium_ds_codes", [], [&[c, 16], &[a, _], &[16], &[b, 16]]) if whole(c) && [a, b] == [c; 2] => {
             shape("ds_codes_gaudi2.o", DS_CODES_PIN, ops![B, B, I, OB], &[c, (c as f32).sqrt().to_bits()], line(16))
         }
@@ -673,6 +680,19 @@ mod tests {
             gaudium_fused_add_norm_fp8 gaudium_gdn_gate gaudium_gdn_post gaudium_gdn_post_fp8 gaudium_samp_bmax gaudium_samp_final gaudium_samp_gumbel gaudium_samp_init gaudium_samp_part gaudium_samp_red \
             mult_fwd_bf16 rms_norm_fwd_bf16 scale silu_fwd_bf16";
         assert_eq!(seen.into_iter().collect::<Vec<_>>(), want.split_whitespace().collect::<Vec<_>>());
+    }
+
+    /// The base scores from an FP8 output matrix: a scale for every row of it, and channels in whole FP8 vectors.
+    #[test]
+    fn the_fp8_base_scores_take_a_scale_for_every_row() {
+        let of = |h: u32, v: u32, scales: u32| rule("gaudium_ds_base_fp8", &[], &[&[h, 16], &[h], &[16, 16], &[h, v], &[scales], &[16, 16]]);
+        for (h, v) in [(5120, 248_320), (4096, 151_936), (256, 128)] {
+            let made = of(h, v, v).unwrap();
+            assert_eq!((made.file, made.scalars, made.space.grid), ("ds_base8_gaudi2.o", vec![h], [15, 1, 1, 1, 1]));
+        }
+        for (h, v, scales) in [(5120, 248_320, 248_319), (5120, 248_320, 98_304), (5120, 248_320, 1), (5248, 248_320, 248_320), (0, 8, 8)] {
+            assert!(of(h, v, scales).is_none(), "{h} {v} {scales}");
+        }
     }
 
     /// The kernels of the 35B's own sizes run at every width of a step, each over its whole

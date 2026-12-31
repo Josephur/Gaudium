@@ -5,7 +5,7 @@ use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{direct_owner, listed_pick, mem_report::MemReport, rope::RopeScaling, qwen3::{self, direct as ds}},
-    graph::DataType as SynDataType,
+    graph::DataType,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::spec::{DraftTokens, SpecInfo, SpecConfig, SpecMethod};
@@ -296,8 +296,8 @@ impl Client {
             tree: None,
             drafter_matrix: match self.source {
                 Source::Seed => None,
-                Source::Block { fp8: true, .. } => Some(SynDataType::Fp8_143),
-                Source::Block { .. } => Some(SynDataType::Bf16),
+                Source::Block { fp8: true, .. } => Some(DataType::Fp8_143),
+                Source::Block { .. } => Some(DataType::Bf16),
             },
         })
     }

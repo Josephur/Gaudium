@@ -1,7 +1,7 @@
 //! The hyper-connection programs of one row: which kernels they use, and the
 //! operands of the step graph they accept.
 use super::experts::ONE;
-use crate::graph::{DataType as SynDataType, GraphBuilder, NodeIoView, TensorId};
+use crate::graph::{DataType, GraphBuilder, NodeIoView, TensorId};
 use g2cf_exec::{
     packets::PacketError,
     tpc::{
@@ -179,7 +179,7 @@ impl Node {
         {
             if t.dims != dim.map(u64::from)
                 || t.bytes != bytes(*dim)
-                || g.tensor_dtype(TensorId(t.id)) != SynDataType::Bf16
+                || g.tensor_dtype(TensorId(t.id)) != DataType::Bf16
                 || t.persistent != (kind.weight() == Some(i))
             {
                 return Err(format!("unexpected HC operand {}", t.name));

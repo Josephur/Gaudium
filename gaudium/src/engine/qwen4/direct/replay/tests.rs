@@ -9,7 +9,7 @@ use crate::{
         },
         tests::spec_35b,
     },
-    graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, NodeIoView, TensorId},
+    graph::{ops::u32_params, DataType, GraphBuilder, NodeIoView, TensorId},
 };
 use g2cf_exec::{
     arena::{Arena, Span, SRAM_BYTES},
@@ -101,9 +101,9 @@ fn cases(plan: &RowsPlan) -> BTreeMap<String, (Program, Vec<Tensor>)> {
             .enumerate()
             .map(|(i, t)| {
                 let element = match graph.tensor_dtype(TensorId(t.id)) {
-                    SynDataType::Bf16 => Bf16,
-                    SynDataType::Float => F32,
-                    SynDataType::Int32 => I32,
+                    DataType::Bf16 => Bf16,
+                    DataType::Float => F32,
+                    DataType::Int32 => I32,
                     _ => panic!("unexpected dtype for {}", t.name),
                 };
                 if i < node.inputs.len() {

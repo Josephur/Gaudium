@@ -137,6 +137,7 @@ def run(base, model, case, pid, backend):
     reasoning = []
     usage = {}
     timings = {}
+    details = {}
     finish = None
     try:
         with post(base, "/v1/chat/completions", request) as stream:
@@ -151,6 +152,7 @@ def run(base, model, case, pid, backend):
                     raise ValueError(chunk["error"])
                 usage = chunk.get("usage") or usage
                 timings = chunk.get("timings") or timings
+                details = chunk.get("gaudium") or details
                 for choice in chunk.get("choices", []):
                     delta = choice.get("delta", {})
                     answer = delta.get("content") or ""
@@ -190,6 +192,13 @@ def run(base, model, case, pid, backend):
             ),
             cached_tokens=timings.get("cache_n"),
         )
+        if "tokens" in details:  # only when the request asks for its token ids
+            result.update(
+                tokens=details["tokens"],
+                engine_method=details.get("engine_method"),
+                drafted=timings.get("draft_n"),
+                accepted=timings.get("draft_n_accepted"),
+            )
     except urllib.error.HTTPError as exc:
         result.update(outcome="http_error", status=exc.code, error=exc.read().decode())
     except (OSError, ValueError) as exc:

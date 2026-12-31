@@ -17,6 +17,7 @@ use crate::engine::{
     fp8_pack::ExtPacker,
     packer::WeightPacker,
     qwen3::{direct::Drafter, spec::{dflash2::{self, DFlash2}, dspine::{self, DSpine}}},
+    shared::drafts::draft_vocab::readout_cache_name,
     step_opts::StepOpts,
 };
 use crate::safetensors::SafetensorsStore;
@@ -405,7 +406,7 @@ fn weight_steps_with_pack_threads(
                     } else {
                         0
                     };
-                    let quant = if has_dspine_fp8_cache(f8_dir, "ds_W_lmd", dc.nvd, emitted.hidden)
+                    let quant = if has_dspine_fp8_cache(f8_dir, readout_cache_name(&emitted, dc.nvd), dc.nvd, emitted.hidden)
                     {
                         0
                     } else {
@@ -794,6 +795,53 @@ fn a_damaged_or_changed_checkpoint_is_refused() {
     assert!(files.unchanged().unwrap_err().to_string().contains("changed after its header was checked"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
+/// An entry of a version that put a whole vocabulary out of order (#1518) is never read for one in id order, though the
+/// key cannot tell them apart: neither by the load nor by the count of the host memory it needs.
+#[cfg(test)]
+#[test]
+fn an_old_cache_of_reordered_rows_is_not_used() {
+    use crate::engine::shared::drafts::draft_vocab::draft_vocab_ids;
+    let dir = std::env::temp_dir().join(format!("gaudium-q3-reordered-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (vocab, k) = (1024usize, 4096usize);
+    let mut spec = ModelSpec { vocab: vocab as u64, hidden: k as u64, ..super::tests::model_8b_in(true).0 };
+    // rows with the same first bytes, which are all that the key takes of a row
+    let value = |id: usize, c: usize| if c < 16 { 0x3f80u16 } else { 0x3c00 + ((id * 7 + c) % 512) as u16 };
+    let rows = |ids: &[i32]| -> Vec<u8> { ids.iter().flat_map(|&id| (0..k).flat_map(move |c| value(id as usize, c).to_le_bytes())).collect() };
+    let old_ids: Vec<i32> = (0..896).chain((1000..1128).map(|id: i32| id.min(1023))).collect();
+    let load = |name: &str, rows: &[u8]| {
+        let (codes, scales, hit) = dspine::fp8_through_cache(Some(&dir), name, rows, vocab, k, None).unwrap();
+        (codes.as_bytes().to_vec(), scales, hit)
+    };
+    let old = load("ds_W_lmd", &rows(&old_ids));
+    // a model without the fault reads the entry it has
+    for eos in [vec![], vec![7], vec![896, 1023]] {
+        spec.eos_token_ids = eos;
+        assert_eq!(readout_cache_name(&spec, 1024), "ds_W_lmd");
+    }
+    spec.eos_token_ids = vec![1010, 1000];
+    let ordered = rows(&draft_vocab_ids(&spec, 1024));
+    assert_ne!(ordered, rows(&old_ids));
+    // under the old name the old rows would come back for the new ones
+    let wrong = load("ds_W_lmd", &ordered);
+    assert!(wrong.2 && wrong.0 == old.0);
+    let name = readout_cache_name(&spec, 1024);
+    assert!(has_dspine_fp8_cache(Some(&dir), "ds_W_lmd", 1024, k as u64) && !has_dspine_fp8_cache(Some(&dir), name, 1024, k as u64));
+    let made = load(name, &ordered);
+    let (codes, scales, _) = dspine::fp8_through_cache(None, name, &ordered, vocab, k, None).unwrap();
+    assert!(!made.2 && made.0 == codes.as_bytes() && made.1 == scales && made.0 != old.0);
+    // and the next load finds its own
+    assert!(has_dspine_fp8_cache(Some(&dir), name, 1024, k as u64));
+    let again = load(name, &ordered);
+    assert!(again.2 && again.0 == made.0 && again.1 == made.1);
+    // the first id of the range, and a shorter list, whose order has not changed
+    for (eos, rows, name) in [(897, 1024, "ds_W_lmd_in_order"), (896, 1024, "ds_W_lmd"), (1000, 512, "ds_W_lmd")] {
+        spec.eos_token_ids = vec![eos];
+        assert_eq!(readout_cache_name(&spec, rows), name);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[cfg(test)]
 #[test]
 fn input_scale_rounds_once_before_the_product() {

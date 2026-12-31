@@ -556,7 +556,7 @@ fn prompt_and_graph_planners_accept_data_but_reject_family_and_device_aliases() 
         "sampler",
     ] {
         let body = r#"
-            use crate::graph::{GraphBuilder, DataType as SynDataType, ops::u32_params};
+            use crate::graph::{GraphBuilder, DataType, ops::u32_params};
             use crate::model_spec::{ModelSpec, nemochonk::NemoChonkSpec};
             use g2cf_exec::{arena::Span, packets::dag::Node};
             use crate::engine::qwen4::direct::MAX_ROWS as MAX;

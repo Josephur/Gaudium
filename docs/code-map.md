@@ -1946,6 +1946,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `compare.py`: Summarise and compare bench records (tools/bench/bench.py, docs/bench.md)
 - `direct_prefill.py`: Screen a Direct DSpine change and qualify survivors on long synthetic prompts
 - `eos_queue.py`: Matched pairs of streaming requests for the Qwen EOS scheduling experiment
+- `fact_depths.py`: One fact at 12 depths of one long prompt: make the prompts, ask them of a server, pair two weight formats
 - `host_gap.py`: Streaming runs for the host-gap baseline (docs/measurements/host-gap/README.md)
 - `host_gap_report.py`: Summarises a host-gap baseline run (docs/measurements/host-gap/README.md)
 - `live_lanes.py`: Check engine JSONL records against independent streaming client intervals
@@ -2167,9 +2168,11 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
 - `draft_budget.rt`: What failing drafts may cost a request, as `engine/shared/spec/budget.rs` counts it: whether a guess beside a plain step or a step with drafts may run, who …
+- `draft_head.rt`: Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of its target instead of a copy, as …
 - `draft_tokens.rt`: The number of draft tokens that a request names, as `engine/shared/spec/length.rs` decides it: whether the drafter can do it, which of the loaded widths its …
 - `heap_table.rt`: The table in which the heap meter records its blocks, and what a frame is charged, as `gaudium_decisions::heap_meter` decides it
 - `lanes.rt`: Several requests in one engine, as `gaudium_decisions::lanes` runs them: the life of a slot, the rows of a step, and the memory of all slots together
+- `load_parts.rt`: What a load does about a program it added and that found no room, as `gaudium_decisions::load_parts` decides it: whether it goes on without the program, and …
 - `nic_core.rt`: What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it: the state of a core and when it reads the …
 - `prefix_park.rt`: Prefix parking of `gaudium_base::prefix_park`: what the options may ask for, how many slots a load plans and where their pieces lie, which slot the next prompt …
 - `prefix_reuse.rt`: Which rows and which kept state of an earlier prompt a new one may go on from, as `gaudium_decisions` decides it in `prefix_reuse`, `kv_pool` and …
@@ -2261,9 +2264,11 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
 - `draft_budget.rs`: What failing drafts may cost a request, as `rt/src/safety/draft_budget.rt` decides it, in whole billionths of a plain step, and in `f64` as the engine counts it
+- `draft_head.rs`: Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of its target, as …
 - `draft_tokens.rs`: What a load makes of the number of draft tokens a request names, as `rt/src/safety/draft_tokens.rt` decides it
 - `heap_table.rs`: The table of the heap meter and what a frame is charged, as `rt/src/safety/heap_table.rt` decides it
 - `lanes.rs`: The life, the rows and the memory of the slots of an engine, as `rt/src/safety/lanes.rt` decides them
+- `load_parts.rs`: What a load does about a program that found no room, as `rt/src/safety/load_parts.rt` decides it
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says
 - `nic_core.rs`: What a network core with our firmware is given, as `rt/src/safety/nic_core.rt` decides it
 - `prefix_park.rs`: Prefix parking, as `rt/src/safety/prefix_park.rt` decides it
@@ -2461,6 +2466,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `lib.rs`: The decision functions of the engine, the one place where every crate takes them from: plain functions of numbers, one file per topic
 - `lifecycle.rs`: The states of a request and a cache slot, and which step each allows
 - `lm_head.rs`: Which format the readout matrix gets, or why a load is refused
+- `load_parts.rs`: What a load does about a program it added and that found no room: whether it goes on without the program, and how many bytes of route words a step takes that …
 - `logprobs.rs`: Log probabilities of tokens: how many alternatives are allowed and where their rows lie
 - `loop_guard.rs`: When the server cuts a reply that repeats itself
 - `mcp_proxy.rs`: The MCP proxy: which addresses, redirects, headers and sizes pass

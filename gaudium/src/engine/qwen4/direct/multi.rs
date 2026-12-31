@@ -16,7 +16,7 @@ use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, Slo
 use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::engine::shared::lease::Lease;
-use crate::graph::{DataType as SynDataType, NodeIoView, TensorView};
+use crate::graph::{DataType, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,
@@ -427,7 +427,7 @@ pub(super) struct Bound<'a> {
 
 /// Whether `n` writes or reads the values of an attention as FP8 codes ([`super::values`]).
 fn codes(n: &NodeIoView<'_>) -> bool {
-    n.inputs.iter().chain(&n.outputs).any(|t| t.name.ends_with("vcache") && t.dtype == SynDataType::Fp8_143)
+    n.inputs.iter().chain(&n.outputs).any(|t| t.name.ends_with("vcache") && t.dtype == DataType::Fp8_143)
 }
 
 impl Bound<'_> {
