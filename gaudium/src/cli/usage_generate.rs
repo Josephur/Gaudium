@@ -174,7 +174,11 @@ pub(super) fn print_tail() {
          \x20                       on a Direct model, every other one runs unchanged while the\n\
          \x20                       card notes when each vector core starts and stops, and the\n\
          \x20                       others give the times of their queues. Programs with eDMA\n\
-         \x20                       and no TPC signal always give queue times. Each process writes\n\
+         \x20                       and no TPC signal always give queue times. So does a program\n\
+         \x20                       that no marked step ran before, or that ran under 500 us:\n\
+         \x20                       the check of the card's clock against the host's is not\n\
+         \x20                       reliable for so short a capture. Start each window at an\n\
+         \x20                       even step, e.g. 0,2;14,2. Each process writes\n\
          \x20                       <file>.<process id>, a line of JSON a program. Marked steps\n\
          \x20                       take longer, their tokens are the same, and the load does not\n\
          \x20                       count its memory traffic. The matrix engines give no signals:\n\

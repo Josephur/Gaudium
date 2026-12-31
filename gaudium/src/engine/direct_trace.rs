@@ -15,9 +15,11 @@ use g2cf_exec::{
 };
 use crate::engine::{direct_close::{located, Failed}, insight::direct::observer::Reports};
 use crate::live_profile::{self, Phase};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -207,6 +209,8 @@ pub(crate) struct Marked {
     total: Split,
     kinds: BTreeMap<String, Split>,
     ops: BTreeMap<String, OpTime>,
+    /// Programs of a step for the core trace that gave queue times: too short for it, or not timed before.
+    short: usize,
 }
 
 /// The dispatches of one kind of operation, in ticks: how many, how long their windows are, and how
@@ -268,9 +272,11 @@ fn kind_of(name: &str) -> String {
 /// of the machine; it includes what the trace itself costs), `run` the microseconds from its submission
 /// to its end, `span` and all other times ticks of 20 ns from its start on the card, and `ops` the names
 /// of its operations in node order, where the engine gives them:
-/// - `engines`: `units` has the spells of work of each vector core, 1 to 24.
+/// - `engines`: `units` has the spells of work of each vector core, 1 to 24, and `bracket` the clock
+///   check of the capture: the card's ticks and the host's nanoseconds between its two clock reads.
 /// - `queues`: `steps` has engine class, start, end and operations of each dispatch.
-///   A copy program without a TPC signal uses this record even on an odd call.
+///   A copy program without a TPC signal uses this record even on an odd call, and so does a program
+///   that no marked step timed before or that ran shorter than [`WATCHED`].
 pub(crate) const ENGINES: &str = crate::live_report::DIRECT_ENGINE_TRACE_ENV;
 
 /// The units whose work is noted, numbered from 1: the vector cores of a kernel, quarter by quarter.
@@ -294,14 +300,47 @@ fn spells(events: impl Iterator<Item = (u8, bool, u64)>, origin: u64) -> BTreeMa
     out
 }
 
+/// The shortest run of a program that the core trace takes. The SDK reads the card's clock and the host's
+/// once before and once after the program, and refuses a capture whose two intervals differ by more than
+/// 2.5 %. The host's clock is read after the card's answer has crossed the bus, so each end has an error
+/// that does not shrink with the program: the refused captures of issue #1208 were 7 to 9.5 us off in
+/// brackets of 86 to 190 us, which allow 2 to 5 us. This length allows 12.5 us.
+const WATCHED: Duration = Duration::from_micros(500);
+
+thread_local! {
+    /// The shortest marked run of each program of this load, by [`program_key`].
+    static RAN: RefCell<BTreeMap<u64, Duration>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+/// What tells one program of a load from another: its name, its operations and its signals.
+fn program_key(name: &str, ops: &[String], signals: [[u32; 2]; 2]) -> u64 {
+    let mut key = std::hash::DefaultHasher::new();
+    (name, ops, signals).hash(&mut key);
+    key.finish()
+}
+
+/// The shortest marked run of program `key` so far, if there was one.
+fn ran_before(key: u64) -> Option<Duration> {
+    RAN.with_borrow(|ran| ran.get(&key).copied())
+}
+
+/// Notes that program `key` ran for `took`.
+fn note_run(key: u64, took: Duration) {
+    RAN.with_borrow_mut(|ran| {
+        let shortest = ran.entry(key).or_insert(took);
+        *shortest = took.min(*shortest);
+    });
+}
+
 /// Room for the card's notes of one program.
 const NOTES: u64 = 4 << 20;
 
 /// The card memory a load adds to its plan for the engine trace: none unless it is asked for. (A session of
-/// `direct_owner::stock_config` has room beside its plan.) A new load starts with new notes.
+/// `direct_owner::stock_config` has room beside its plan.) A new load starts with new notes and times.
 // TODO(proof #1217): the room of the notes belongs to the session that runs the program.
 pub(crate) fn notes_room() -> u64 {
     ROOM.set(None);
+    RAN.with_borrow_mut(BTreeMap::clear);
     notes_bytes()
 }
 
@@ -351,6 +390,11 @@ fn heading(call: u64, name: &str, kind: &str, since: u128, report: &RunReport, s
     format!("{{\"call\":{call},\"program\":{name:?},\"kind\":{kind:?},\"host\":[{since},{}],\"run\":{:.1},\"span\":{span}", clock(), report.submit_to_drain.as_secs_f64() * 1e6)
 }
 
+/// What the core trace asks of the SDK. Its check of the two clocks stays as the SDK sets it.
+fn watch_config() -> Result<CoreSightConfig, Error> {
+    Ok(CoreSightConfig { sources: noted()?, ..CoreSightConfig::compute_mme_tpc_edma()? })
+}
+
 /// Runs `dag` as it is, and notes when its engines worked.
 fn watched(s: &mut DagSession, call: u64, name: &str, ops: &[String], dag: &PreparedDag) -> Result<(Split, RunReport), Error> {
     let room = match ROOM.get() {
@@ -358,27 +402,42 @@ fn watched(s: &mut DagSession, call: u64, name: &str, ops: &[String], dag: &Prep
         None => s.alloc_hbm_aligned(NOTES, 4096)?,
     };
     ROOM.set(Some(room));
-    let config = CoreSightConfig { sources: noted()?, ..CoreSightConfig::compute_mme_tpc_edma()? };
+    let config = watch_config()?;
     let since = clock();
     let run = s.run_sequence_coresight(&[dag], room, &config)?;
     let report = run.profile.runs.first().map(|r| r.report).ok_or("a watched run without its report")?;
     let origin = run.report.coverage.origin;
     let units = spells(run.report.events.iter().map(|e| (e.trace_id, e.is_open, e.common_tick)), origin);
     let units: Vec<_> = units.iter().map(|(unit, spells)| format!("\"{unit}\":{spells:?}")).collect();
-    note(format!("{},\"ops\":{ops:?},\"units\":{{{}}}}}", heading(call, name, "engines", since, &report, run.report.coverage.span_ticks), units.join(",")))?;
+    let bracket = [run.capture.after_ticks.wrapping_sub(run.capture.before_ticks).into(), run.capture.elapsed.as_nanos()];
+    note(format!(
+        "{},\"bracket\":{bracket:?},\"ops\":{ops:?},\"units\":{{{}}}}}",
+        heading(call, name, "engines", since, &report, run.report.coverage.span_ticks),
+        units.join(",")
+    ))?;
     Ok((Split::of(run.report.coverage.span_ticks, &run.report.coverage.ticks), report))
 }
 
 impl Marked {
     fn new(call: u64) -> Self {
-        Self { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new() }
+        Self { call, since: std::time::Instant::now(), total: Split::default(), kinds: BTreeMap::new(), ops: BTreeMap::new(), short: 0 }
     }
 
+    /// Whether this step is for the core trace and the program has signals for it.
     /// Copy-only programs give no events from the sources in `noted`. A zero TPC
     /// signal alone is inconclusive (a final kernel need not signal a consumer).
     /// For copies without a TPC signal, use queue timing even on a mixed list.
     fn watches(&self, copies: u32, [_, tpc]: [u32; 2]) -> bool {
         self.call % 2 == 1 && (copies == 0 || tpc != 0)
+    }
+
+    /// Chooses the trace of a program before it is submitted, from what its earlier marked runs took: the core
+    /// trace for one that is long enough for the clock check, else the times of its queues.
+    fn chooses_cores(&mut self, copies: u32, signals: [u32; 2], before: Option<Duration>) -> bool {
+        let wanted = self.watches(copies, signals);
+        let long = before.is_some_and(|took| took >= WATCHED);
+        self.short += usize::from(wanted && !long);
+        wanted && long
     }
 
     /// One drained submission with the ordinary completion checks, timed by queue markers.
@@ -396,15 +455,18 @@ impl Marked {
     /// The report is the caller's to check, as that of an ordinary run.
     pub(crate) fn run_ops(&mut self, s: &mut DagSession, name: &str, ops: &[String], dag: &PreparedDag) -> Result<RunReport, Error> {
         // Select the trace before submitting. A failed capture may already have executed the program.
-        if traced() && self.watches(dag.edma_workers(), dag.counters()) {
+        let key = traced().then(|| program_key(name, ops, [dag.counters(), dag.edma_counters()]));
+        if let Some(key) = key.filter(|&key| self.chooses_cores(dag.edma_workers(), dag.counters(), ran_before(key))) {
             let (split, report) = watched(s, self.call, name, ops, dag).map_err(|e| located(format!("watched {name}"), e))?;
+            note_run(key, report.submit_to_drain);
             self.add(name, &split);
             return Ok(report);
         }
         let since = clock();
         let (split, steps, report) = captured(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
         self.add(name, &split);
-        if traced() {
+        if let Some(key) = key {
+            note_run(key, report.submit_to_drain);
             let label = |i: &usize| ops.get(*i).cloned().unwrap_or_default();
             let steps: Vec<_> = steps.iter().map(|s| format!("[{:?},{},{},{:?}]", s.engine, s.start, s.end, s.nodes.iter().map(label).collect::<Vec<_>>())).collect();
             note(format!("{},\"steps\":[{}]}}", heading(self.call, name, "queues", since, &report, split.span), steps.join(",")))?;
@@ -422,10 +484,13 @@ impl Marked {
     }
 
     pub(crate) fn finish(self, what: &str) {
-        let Self { call, since, total, kinds, ops } = self;
+        let Self { call, since, total, kinds, ops, short } = self;
         eprintln!("[direct-step] call={call} {what}: {total} (host and trace {:.3} ms)", since.elapsed().as_secs_f64() * 1e3);
         for (kind, split) in kinds {
             eprintln!("[direct-step] call={call}   {kind}: {split}");
+        }
+        if short > 0 {
+            eprintln!("[direct-step] call={call}   {short} programs gave queue times: not timed before, or under {} us", WATCHED.as_micros());
         }
         let mut ops: Vec<_> = ops.into_iter().collect();
         ops.sort_by_key(|(_, t)| std::cmp::Reverse(t.moved));
@@ -864,7 +929,7 @@ fn culprit(nodes: &[Node], at: usize, marks: &[(usize, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use g2cf_exec::trace::activity::coresight::live::check_reference_bracket;
 
     /// A program's time reaches one reader: the observer of the one request, or that of the lanes.
     #[test]
@@ -971,6 +1036,65 @@ mod tests {
         assert!(odd.watches(5, [2, 24]));
         assert!(odd.watches(0, [0, 0]));
         assert!(!Marked::new(2).watches(0, [2, 24]));
+    }
+
+    #[test]
+    fn a_short_or_unknown_program_never_gets_the_core_trace() {
+        let us = Duration::from_micros;
+        let mut odd = Marked::new(1);
+        for before in [None, Some(us(60)), Some(WATCHED - Duration::from_nanos(1))] {
+            assert!(!odd.chooses_cores(0, [2, 24], before), "{before:?}");
+        }
+        assert_eq!(odd.short, 3);
+        assert!(odd.chooses_cores(0, [2, 24], Some(WATCHED)));
+        // (a copy program or an even step is not for the core trace, however long it is)
+        assert!(!odd.chooses_cores(5, [0, 0], Some(us(5000))));
+        assert_eq!(odd.short, 3);
+        let mut even = Marked::new(2);
+        assert!(!even.chooses_cores(0, [2, 24], Some(us(5000))) && !even.chooses_cores(0, [2, 24], None));
+        assert_eq!(even.short, 0);
+    }
+
+    #[test]
+    fn the_shortest_marked_run_of_a_program_counts_until_the_next_load() {
+        let us = Duration::from_micros;
+        let ops = ["dot", "post"].map(String::from);
+        let key = program_key("verify step", &ops, [[2, 24], [0, 0]]);
+        assert_eq!(key, program_key("verify step", &ops, [[2, 24], [0, 0]]));
+        for other in [
+            program_key("verify step 2", &ops, [[2, 24], [0, 0]]),
+            program_key("verify step", &ops[..1], [[2, 24], [0, 0]]),
+            program_key("verify step", &ops, [[2, 24], [5, 0]]),
+        ] {
+            assert_ne!(key, other);
+        }
+        notes_room();
+        assert_eq!(ran_before(key), None);
+        for took in [900, 480, 700] {
+            note_run(key, us(took));
+        }
+        assert_eq!(ran_before(key), Some(us(480)));
+        assert_eq!(ran_before(key + 1), None);
+        notes_room();
+        assert_eq!(ran_before(key), None);
+    }
+
+    /// Refused captures behind issue #1208: ticks of the card, nanoseconds of the host.
+    #[test]
+    fn the_clock_check_is_the_sdk_s_and_the_shortest_watched_program_passes_it() {
+        let config = watch_config().unwrap();
+        assert_eq!((config.expected_hz, config.tolerance_ppm), (50_000_000, 25_000));
+        let check = |ticks: u64, ns: u64| check_reference_bracket(1_000, 1_000 + ticks, Duration::from_nanos(ns), config.expected_hz, config.tolerance_ppm);
+        let shortest = WATCHED.as_nanos() as u64;
+        for (ticks, ns) in [(4_705, 85_742), (9_248, 175_642), (9_197, 176_887), (9_050, 190_440)] {
+            assert!(check(ticks, ns).is_err(), "{ticks} ticks in {ns} ns");
+            // The same error at the ends of the shortest bracket that is chosen.
+            assert!(check((shortest + ticks * 20 - ns) / 20, shortest).is_ok(), "{ticks} ticks in {ns} ns");
+        }
+        // A clock that really runs 3 % fast is refused at every length.
+        for ns in [shortest, 10 * shortest, 100 * shortest] {
+            assert!(check(ns / 20 * 103 / 100, ns).is_err());
+        }
     }
 
     #[test]
