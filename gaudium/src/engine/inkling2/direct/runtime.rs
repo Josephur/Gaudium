@@ -873,10 +873,8 @@ pub(crate) struct Engine {
     pub follow: bool,
     /// What the last step took, without preparing its programs.
     pub step_ms: f64,
-    /// The context chunks it read, and those a step of one row reads there.
-    step_chunks: [u64; 2],
-    /// Whether the drafter guessed beside the last step.
-    guessed: bool,
+    /// What its request is charged for it, of a step of one lane alone ([`Pace::charge`]).
+    price: StepTook,
     /// The same of every step by its shape, for the choice of the next ones.
     pub(super) pace: Pace,
     /// Rows of the last step, of each lane that had a part in it.
@@ -1025,8 +1023,7 @@ impl Engine {
             markov: 0,
             follow: false,
             step_ms: 0.0,
-            step_chunks: [1; 2],
-            guessed: false,
+            price: StepTook { ms: 1.0, plain: 1.0 },
             pace: Pace::default(),
             width: 0,
             readers: OneLane::default(),
@@ -2066,8 +2063,8 @@ impl Engine {
         if n == 0 {
             self.took(1, [nch; 2], 1, t);
         } else {
-            (self.width, self.guessed) = (1, true);
-            (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, [nch; 2]);
+            (self.width, self.step_ms) = (1, t.elapsed().as_secs_f64() * 1e3);
+            self.price = StepTook::beside(self.step_ms, self.pace.spent(1, [nch; 2]).plain);
         }
         let tok = picks.first().copied().ok_or("a step without its token")?;
         Ok((tok, ids.into_iter().skip(1).collect()))
@@ -2112,9 +2109,12 @@ impl Engine {
     /// A step of `rows` rows of each of `n` lanes ran since `t` over `chunks` context chunks, the second
     /// what one row reads there.
     fn took(&mut self, n: usize, chunks: [u64; 2], rows: u64, t: Instant) {
-        (self.width, self.guessed) = (rows as u32, false);
-        (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, chunks);
-        self.pace.took(n, chunks[0], rows, self.step_ms);
+        (self.width, self.step_ms) = (rows as u32, t.elapsed().as_secs_f64() * 1e3);
+        if n == 1 {
+            self.price = self.pace.charge(rows, chunks, self.step_ms);
+        } else {
+            self.pace.took(n, chunks[0], rows, self.step_ms);
+        }
     }
 
     /// The drafts of a step at `pos` that the lane (`at`; `None`: the only one) takes alone, `room` at
@@ -2129,11 +2129,10 @@ impl Engine {
         seen.map_or(0, |b| b.look(room as u64, left, ready()))
     }
 
-    /// What the last step, of one lane alone, took of its request's time ([`Pace::spent`]); one with guesses
-    /// beside it what it was measured to take, half as long again as a plain one at most.
+    /// What the last step, of one lane alone, is charged of its request's time: the price it was chosen at
+    /// ([`Pace::charge`]), or with guesses beside it what it was measured to take ([`StepTook::beside`]).
     pub(super) fn spent(&self) -> StepTook {
-        let took = self.pace.spent(self.width.into(), self.step_chunks);
-        if self.guessed { StepTook { ms: self.step_ms.clamp(took.plain, 1.5 * took.plain), ..took } } else { took }
+        self.price
     }
 
     /// Of the step at position `pos` that ran last `rows` rows are part of the reply: the readers take
