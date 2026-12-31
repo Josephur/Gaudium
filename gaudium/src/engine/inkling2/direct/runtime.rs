@@ -45,7 +45,7 @@ use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner
 use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_refusal::{left_something, preparation_failed};
 use crate::engine::shared::lease::Lease;
-use crate::engine::shared::spec::{DraftBudget, StepTook};
+use crate::engine::shared::spec::{DraftBudget, StepClock, StepTook};
 use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::decisions::mtp_ctx_seen;
@@ -873,6 +873,8 @@ pub(crate) struct Engine {
     pub follow: bool,
     /// What the last step took, without preparing its programs.
     pub step_ms: f64,
+    /// Those that the own programs of the last step with drafts took to prepare before it, by the clock.
+    prepared_ms: f64,
     /// What its request is charged for it, of a step of one lane alone ([`Pace::charge`]).
     price: StepTook,
     /// The same of every step by its shape, for the choice of the next ones.
@@ -1020,6 +1022,7 @@ impl Engine {
             markov: 0,
             follow: false,
             step_ms: 0.0,
+            prepared_ms: 0.0,
             price: StepTook { ms: 1.0, plain: 1.0 },
             pace: Pace::default(),
             width: 0,
@@ -1919,7 +1922,9 @@ impl Engine {
         let rows = draft::step_rows(n);
         let nch = self.step_chunks(pos + rows - 1);
         let keys = Self::drafting(nch, rows);
+        let before = self.programs.spent;
         self.ensure(&keys)?;
+        self.prepared_ms = (self.programs.spent - before).as_secs_f64() * 1e3;
         let t = Instant::now();
         self.upload(&words.each_ref().map(|(n, w)| (*n, w.as_slice())))?;
         self.run_steps(&keys, "ik2 drafting step").map_err(|e| e.at(format_args!("drafting step at {pos}")))?;
@@ -1962,6 +1967,11 @@ impl Engine {
     /// ([`Pace::charge`]), or with guesses beside it what it was measured to take ([`StepTook::beside`]).
     pub(super) fn spent(&self) -> StepTook {
         self.price
+    }
+
+    /// What the last step with drafts, of one lane alone, took by the clock.
+    pub(super) fn clock(&self) -> StepClock {
+        StepClock { ms: self.step_ms, prepared: self.prepared_ms }
     }
 
     /// Of the step at position `pos` that ran last `rows` rows are part of the reply: the readers take

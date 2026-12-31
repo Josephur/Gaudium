@@ -9,7 +9,7 @@ use super::runtime::{check_host, describe, experts, profile::Sheets, weights, En
 use crate::engine::direct_close::{Failed, Left};
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
 use crate::engine::direct_owner::finish_command;
-use crate::engine::shared::spec::{DraftBudget, SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{DraftBudget, SpecConfig, SpecMethod, StepClock};
 use crate::engine::GenReport;
 use crate::engine::shared::sampling::dev_params;
 use crate::live_profile::{during, Phase};
@@ -248,7 +248,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 if room == 0 {
                     next = during(Phase::Verify, || e.step(next, pos))?;
                     if let Some(p) = &mut policy {
-                        p.saw(0, 0, Some(e.spent()));
+                        p.saw_by(0, 0, e.spent(), StepClock { ms: e.step_ms, prepared: 0.0 });
                         let of = ran.entry(0).or_default();
                         *of = (of.0 + 1, of.1 + e.step_ms);
                     }
@@ -267,7 +267,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 e.kept(row + 1);
                 drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.saw(room as u64, row, Some(e.spent()));
+                    p.saw_by(room as u64, row, e.spent(), e.clock());
                 }
                 let of = ran.entry(room as u64).or_default();
                 *of = (of.0 + 1, of.1 + e.step_ms);

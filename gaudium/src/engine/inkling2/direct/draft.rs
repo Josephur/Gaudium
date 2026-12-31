@@ -216,7 +216,7 @@ pub(super) fn weights(store: &SafetensorsStore, g: &MtpGeom, names: &[&str], hea
 pub(super) mod tests {
     use super::super::{pace::Pace, plan, reuse};
     use super::*;
-    use crate::engine::shared::spec::DraftBudget;
+    use crate::engine::shared::spec::{DraftBudget, StepClock};
     use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, IK_CHUNK};
 
     /// The Mini with its drafter.
@@ -279,12 +279,14 @@ pub(super) mod tests {
                 let at = |n: u64| (if made as u64 + step_rows(n) > 15 { 24 } else { 16 }, step_rows(n));
                 let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (ready.contains(&at(n)), at(n).0));
                 let (nch, rows) = at(n);
+                let mut prepared = 0.0;
                 if ready.insert((nch, rows)) {
                     pace.prepared(nch, rows, 80.0);
+                    prepared = if n > 0 { 80.0 } else { 0.0 };
                 }
                 let took = pace.charge(rows, [nch, at(0).0], ms(nch, rows));
                 let kept = starts.get(steps).copied().unwrap_or(7).min(n as usize).min(255 - made);
-                b.saw(n, kept, Some(took));
+                b.saw_by(n, kept, took, StepClock { ms: ms(nch, rows), prepared });
                 (made, steps, plain) = (made + kept + 1, steps + 1, plain + usize::from(n == 0));
                 (spent, charged) = (spent + ms(nch, rows), charged + took.ms / took.plain);
                 assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
@@ -333,7 +335,7 @@ pub(super) mod tests {
         while made < 256 {
             let at = |rows: u64| usize::from(made as u64 + rows > 15);
             let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready.contains(&(at(step_rows(n)), step_rows(n))), chunks[at(step_rows(n))]));
-            let rows = step_rows(n);
+            let (rows, mut own) = (step_rows(n), 0.0);
             if ready.insert((at(rows), rows)) {
                 // (a plain step that follows the drafter's context is another than the one without)
                 if n > 0 {
@@ -342,11 +344,12 @@ pub(super) mod tests {
                 }
                 pace.prepared(chunks[at(rows)], rows, prepare(at(rows), rows));
                 prepared += prepare(at(rows), rows);
+                own = if n > 0 { host.block + prepare(at(rows), rows) } else { 0.0 };
             }
             let step = ms[at(rows)][rows.ilog2() as usize] * if rows == 8 { host.wide } else { 1.0 };
             let took = pace.charge(rows, [chunks[at(rows)], chunks[at(1)]], step);
             let had = kept(made - 1).min(n as usize).min(255 - made);
-            b.saw(n, had, Some(took));
+            b.saw_by(n, had, took, StepClock { ms: step, prepared: own });
             (made, steps, charged) = (made + had + 1, steps + step, charged + took.ms / took.plain);
             assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
         }
@@ -379,7 +382,8 @@ pub(super) mod tests {
 
     /// What the trials may cost where they are of no use, preparations included: against the same request without them, a
     /// reply whose text keeps the same number of drafts all the time, none, or fails behind a good start or before a good
-    /// end, takes at most two and a half preparations of 8 rows longer.
+    /// end, takes at most four and a half preparations of 8 rows longer. That is where
+    /// a slow host has used up what may be owed before the text turns good. Elsewhere it is three.
     #[test]
     fn trials_that_bring_nothing_cost_a_few_preparations() {
         let mut worst = (0.0, String::new());
@@ -400,7 +404,7 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(worst.0 <= 2.5, "{worst:?}");
+        assert!(worst.0 <= 4.5, "{worst:?}");
     }
 
     /// Behind one failed step and nine plain ones, nine tokens into a new context length: near the end of a reply no

@@ -8,6 +8,7 @@ pub mod lookup;
 pub mod method;
 pub mod share;
 pub mod stats;
+pub mod trials;
 pub mod width;
 
 pub use budget::{DraftBudget, StepCost, StepTook};
@@ -16,4 +17,5 @@ pub use length::DraftTokens;
 pub use method::{OracleRequest, SpecConfig, SpecMethod, SPEC_MAX_ROWS};
 pub use share::{LaneShare, SharedWidth};
 pub use stats::SpecStats;
+pub use trials::StepClock;
 pub use width::WidthPolicy;

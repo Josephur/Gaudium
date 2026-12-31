@@ -514,6 +514,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mod.rs`: Speculative decoding as every family configures and counts it
 - `share.rs`: The one width the lanes of a block share: what each lane would choose, and what the block pays for it
 - `stats.rs`: What speculation did over a request: steps, drafts offered and drafts accepted
+- `trials.rs`: What a request that may have programs prepared for a trial of drafts can still lose by that, by the clock
 - `width.rs`: How many drafts the next step verifies: the measured cost of each width against what it has been accepting
 
 ### `gaudium/src/engine/shared/spec/budget/`
