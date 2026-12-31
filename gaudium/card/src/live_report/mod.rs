@@ -63,6 +63,11 @@
 //!   engine reports prefill progress. While such an engine prefills, `context_pos` is the prefill
 //!   cursor instead of `prompt_tokens + gen_tokens`.
 //! - `outcome`: how the last request ended, while the phase is `idle`.
+//! - `published`: the phases this process has already published, each with the `ts`, `request_seq`
+//!   and `gen_tokens` of its newest record: `{"decode":{"ts":...,"request_seq":4,"gen_tokens":256}}`.
+//!   `phase` is only the state of this moment, so a reader that looks every few seconds never sees
+//!   a decode that starts and ends between two looks. It finds that decode here. An entry is made
+//!   after the record's file was replaced, never for a write that failed.
 //! - `progress_at`: wall-clock seconds of the process's last unit of real work: a status change
 //!   an engine reported (phase, request, prefill tile, launch, HBM figures) or the end of an
 //!   operation marked with [`busy`]. The 1-second heartbeat refreshes `ts` but never this field,

@@ -1947,6 +1947,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `host_gap.py`: Streaming runs for the host-gap baseline (docs/measurements/host-gap/README.md)
 - `host_gap_report.py`: Summarises a host-gap baseline run (docs/measurements/host-gap/README.md)
 - `live_lanes.py`: Check engine JSONL records against independent streaming client intervals
+- `live_phases.py`: Check that one engine process was seen in every required phase, also in phases shorter than the dashboard's interval
 - `needle.py`: Run a reproducible Qwen4 needle grid, or replay its chat fixtures
 - `q4_direct_pair.py`: Check completed Qwen4 Direct-SCAL logs in ABBA or ABBA BAAB order
 - `q4_direct_profile.py`: Check and summarize consecutive Qwen4 K=0 decode rows from --profile-steps

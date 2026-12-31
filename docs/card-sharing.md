@@ -254,6 +254,13 @@ if a wrapper drops all environment variables or sets `GAUDI_LIVE=0`. A distinct 
 and tests retain their own destinations. Only install the link where jobs consent to sharing
 model names, progress and resource use. The link never supplies a card owner or a lock grant.
 
+`phase` is the state of the moment a record was written, and a dashboard may look only every few
+seconds. A short reply can start and end between two looks. `published` therefore names every phase
+this process has put into the live directory, with the `ts`, `request_seq` and `gen_tokens` of its
+newest record. A job that must show that its engine generated accepts a `decode` entry from a fresh
+record of the same PID, written after the job started (`tools/bench/live_phases.py`). It takes one more
+look after the last reply, before it stops the engine.
+
 For overlapping lanes, `lane_session: true` marks aggregate generation and decode rates since
 the first admission. Each lane's first token counts in generation and is excluded from decode.
 `requests_running` follows occupied slots. Context during decode is the longest active sequence.
