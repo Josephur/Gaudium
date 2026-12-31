@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import socket
 import struct
 import tempfile
 import unittest
@@ -55,17 +56,19 @@ if args[0] == "--generate-image":
     if FAULT == "crash":
         sys.exit("no card")
     opened(1, precision)
-    programs(12 if replay else 0, 3)
+    steps = 3 if FAULT == "few-steps" else int(opts.get("--steps", ["3"])[0])
+    programs(12 if replay else 0, steps)
     precision_loaded = "fp8" if FAULT == "format" else precision
-    say(f"image timing precision={precision_loaded} native_fp8=false load_us=9 condition_us=2 step_us=[5, 3, 3] capture_us=1 vae_png_us=4 wall_us=20")
+    say(f"image timing precision={precision_loaded} native_fp8=false load_us=9 condition_us=2 step_us={[5] + [3] * (steps - 1)} capture_us=1 vae_png_us=4 wall_us=20")
     w, h = map(int, size.split("x"))
+    edit = hashlib.sha256(open(opts["--image"][0], "rb").read()).hexdigest() if "--image" in opts else None
     latent = array.array("f", [i % 7 for i in range(w * h // 4)])
     if replay and FAULT == "latent":
         latent[3] += 1
     if FAULT == "nan":
         latent[3] = float("nan")
     open(opts["--image-latents"][0], "wb").write(latent.tobytes())
-    open(opts["--output"][0], "wb").write(png(size, precision, replay and FAULT == "png"))
+    open(opts["--output"][0], "wb").write(png(size, precision, int(opts["--seed"][0]), opts["--prompt"][0], edit, int(replay and FAULT == "png"), 0))
     sys.exit("Error: device close unconfirmed" if FAULT == "close" else 0)
 formats = dict(v.split("=") for v in opts["--precision"])
 count = int(opts["--parallel"][0].split("=")[1])
@@ -101,11 +104,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             state["loaded"] = None
             return self.reply({"success": True})
         if self.path.endswith("edits"):
-            q = {"edit": hashlib.sha256(data).hexdigest()}
+            q = {}
             for part in data.split(b"--gaudium-image-check")[1:-1]:
                 head, value = part.split(b"\r\n\r\n", 1)
                 name = head.split(b'name="')[1].split(b'"')[0].decode()
-                if name != "image[]": q[name] = value[:-2].decode()
+                if name == "image[]": q["edit"] = hashlib.sha256(value[:-2]).hexdigest()
+                else: q[name] = value[:-2].decode()
         else:
             q = json.loads(data)
         # Requests that wait for the turn at the same time run as one group. The first of them takes it.
@@ -159,7 +163,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if count == 1: programs(kept, steps)
         stale = state["renders"] if FAULT == "stale" else 0
         mixed = self.group["size"] if FAULT == "mixed" else 0
-        picture = png(q["size"], formats[q["model"]], q["seed"], q["prompt"], q.get("edit"), stale, mixed)
+        picture = png(q["size"], formats[q["model"]], int(q["seed"]), q["prompt"], q.get("edit"), stale, mixed)
         with lock: self.group["pictures"] += 1
         self.event(json.dumps({"data": [{"b64_json": base64.b64encode(picture).decode()}]}))
         self.event("[DONE]"); self.wfile.write(b"0\r\n\r\n")
@@ -197,8 +201,8 @@ class ImageReplayCheck(unittest.TestCase):
         return self.run_check("serve", "--models", "full=m:bf16", "--models", "compact=m:fp8", "--size", "32x32",
                               "--other-size", "32x48", "--image", "ROOT/input.png", *extra, **kw)
 
-    def lanes(self, **kw):
-        return self.run_check("lanes", "--models", "full=m:bf16", "--size", "32x32", "--other-size", "32x48", **kw)
+    def lanes(self, *extra, **kw):
+        return self.run_check("lanes", "--models", "full=m:bf16", "--size", "32x32", "--other-size", "32x48", *extra, **kw)
 
     def test_pair_accepts_equal_arms_and_keeps_the_numbers(self):
         for order in ("off,on", "on,off"):
@@ -228,7 +232,7 @@ class ImageReplayCheck(unittest.TestCase):
             self.assertRaises(check.Failed, check.check_path, dict(clean, **{key: 1}), False, 8)
 
     def test_pair_options_that_must_hold(self):
-        self.assertIn("asked for 40", self.pair("--steps", "40")[1]["failure"])
+        self.assertIn("asked for 40", self.pair("--steps", "40", fault="few-steps")[1]["failure"])
         self.assertIn("the card is not free", self.pair("--after", "false")[1]["failure"])
         self.assertIn("not with the expected PNG", self.pair("--expect", "ROOT/input.png")[1]["failure"])
         with tempfile.TemporaryDirectory() as live:
@@ -283,6 +287,24 @@ class ImageReplayCheck(unittest.TestCase):
                 code, r = self.serve("--expect", f"square={self.saved_pair(**change)}")
                 self.assertEqual(code, 1)
                 self.assertIn(why, r["failure"])
+
+    def test_serve_agrees_with_real_pair_runs(self):
+        folders = {}
+        for name, options in {"square": ["--size", "32x32"], "wide": ["--size", "32x48", "--seed", "7"],
+                              "edit": ["--size", "32x32", "--image", "red-square"], "second": ["--size", "32x32", "--precision", "fp8"]}.items():
+            code, r = self.pair("--steps", "8", *options)
+            self.assertEqual(code, 0, r)
+            folders[name] = self.root / "out"
+        code, r = self.serve("--image", "red-square", *[x for k, v in folders.items() for x in ("--expect", f"{k}={v}")])
+        self.assertEqual((code, r["compared_with_command"], r["not_compared_with_command"]), (0, ["edit", "second", "square", "wide"], []), r)
+
+    def test_two_runs_after_each_other_on_one_port(self):
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = str(s.getsockname()[1])
+        for _ in range(2):
+            code, r = self.lanes("--port", port)
+            self.assertEqual(code, 0, r)
 
     def test_lanes_accept_a_sound_engine(self):
         code, r = self.lanes()

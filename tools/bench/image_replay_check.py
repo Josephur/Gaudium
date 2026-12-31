@@ -388,6 +388,8 @@ class Stream:
 class Server(Engine):
     def __init__(self, args, aliases, lanes):
         with socket.socket() as s:
+            # The port may have just served another run.
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind(("127.0.0.1", args.port))
             self.port = s.getsockname()[1]
         command = ["--serve", "--host", "127.0.0.1", "--port", str(self.port), "--kernels", args.kernels, "--idle-park", "0"]
