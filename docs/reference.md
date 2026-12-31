@@ -2389,6 +2389,10 @@ Generate options:
                         prompt tile with its engine and times, and prints the time of
                         that step; --profile-at <pos> takes the step at another
                         position (its result is meaningless, its work is not).
+                        Each of chain.tsv, step.tsv, draft.tsv and prompt.tsv is
+                        written as it is measured and ends with "# complete", or
+                        with "# incomplete: <reason>". A failure on the card stops
+                        the profile and the command exits with an error.
                         --time-at <pos,...> times the widest prompt tile at
                         each position, its graphs by kind and the steps by draft
                         count, without reading up to there.

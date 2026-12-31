@@ -3,8 +3,8 @@
 //! A graph is measured in pieces that the engine never runs alone. A piece that begins in the middle reads
 //! results of the operations before it, and those lie in a scratch that later operations and other graphs
 //! use too. [`Stored`] knows what is still there, and what is missing is computed again before the piece
-//! runs. An expert pass on leftover bytes would take its expert numbers from them, and the firmware refuses
-//! the first one that names no expert (#1209).
+//! runs. A router on leftover bytes names whatever expert they give, none at all where its scores are not
+//! finite, and the firmware refuses the route word (#1209).
 //!
 //! A piece the session refuses while it plans was never sent, so the rest goes on. Behind any other failure
 //! nothing more is sent. The files keep what was measured until then and say why they end.
@@ -543,12 +543,12 @@ mod tests {
         (at, prefixes.chain(alone).chain((app.start..at).rev().map(|from| from..at + 1)).collect())
     }
 
-    /// #1209: every expert pass of a profile takes its expert numbers from the router of its own graph. Without
-    /// what [`Part::before`] runs, the pass alone finds what the operations behind it, or another graph, left.
+    /// #1209: every expert pass of a profile runs on the routes of its own graph's rows. Without what
+    /// [`Part::before`] runs, an application in the middle of a step takes as its rows what another graph left.
     #[test]
     fn an_expert_pass_of_a_profile_reads_its_own_routes() {
         let (d, graphs) = graphs();
-        let (mut stale, mut again) = (0, 0);
+        let (mut stale, mut again) = (BTreeMap::new(), 0);
         for mut part in graphs {
             let apps = part.applications(&d);
             assert!(!apps.is_empty(), "{}", part.what);
@@ -568,7 +568,7 @@ mod tests {
                             let outside = part.stored.from[i].iter().any(|&w| w < ops.start);
                             outside && !before.hold(&part, i)
                         });
-                        stale += usize::from(first);
+                        *stale.entry((part.what.clone(), if ops.start == at { "the pass alone" } else { "from before it" })).or_insert(0) += usize::from(first);
                     }
                     before.run(&part, ops.clone());
                     // as it is
@@ -594,8 +594,9 @@ mod tests {
                 part.stored.ran(p.ops, true);
             }
         }
-        eprintln!("{stale} pieces with an expert pass read what others left, {again} programs run ahead of pieces");
-        assert!(stale > 0 && again > 0);
+        eprintln!("pieces with an expert pass that read what others left: {stale:?}; {again} programs run ahead of pieces");
+        let from = |what: &str| stale[&(what.to_string(), "from before it")];
+        assert!(from("step") > 0 && from("draft") > 0 && from("prompt") == 0 && again > 0);
     }
 
     /// Results count as there from the end of the operation until one byte of them is written by another.
