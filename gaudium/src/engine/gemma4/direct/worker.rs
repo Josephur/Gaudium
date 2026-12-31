@@ -866,6 +866,7 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
         Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
             r.log_plan();
             r.publish_live(&owner.live);
+            crate::engine::mem_report::note_sram_peak(&owner.live, &resident.session);
         }
         _ => {
             let why = direct_owner::load_failed("Gemma 4 Direct memory plan changed during loading".into(), resident.close());

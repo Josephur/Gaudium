@@ -697,6 +697,14 @@ impl DirectStageBackend {
                 self.prewarm_hot_prefill_programs()?;
             }
         }
+        // The prewarmed load's planned SRAM peak, for the dashboard's SRAM bar.
+        // Later requests prepare more programs into the same session; the bar
+        // keeps this load-time snapshot, like the observatory's sram footprint.
+        if let Ok(guard) = self.shared.lock() {
+            if let Some(card) = guard.as_ref() {
+                crate::engine::mem_report::note_sram_peak(&self.live, &card.session);
+            }
+        }
         Ok(())
     }
 }

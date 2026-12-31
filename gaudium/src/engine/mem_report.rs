@@ -12,9 +12,24 @@ use std::collections::BTreeMap;
 use crate::core::hbm::HbmLedgerGuard;
 use crate::json::quote_json;
 use crate::decisions::HbmCat;
+use g2cf_exec::runtime::dag::DagSession;
 
 const GB: f64 = 1e9;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const MIB: f64 = 1024.0 * 1024.0;
+
+/// Stamps the live record's `sram` field with the planned footprint of every
+/// program prepared in the session so far (MiB). Call once the load's
+/// programs are prepared, with the session that prepared them. An empty
+/// session publishes nothing, so the dashboard reads "not reported" instead
+/// of a zero that looks measured.
+pub fn note_sram_peak(live: &crate::live_report::LiveReporter, session: &DagSession) {
+    let peak = session.prepared_sram_peak();
+    if peak.is_empty() {
+        return;
+    }
+    live.set_sram_mib(peak.used_bytes() as f64 / MIB, peak.capacity_bytes() as f64 / MIB);
+}
 
 /// The live protocol's key of a category, in ledger order.
 const CAT_KEYS: [&str; 5] = ["weights_gb", "kv_gb", "state_gb", "scratch_gb", "other_gb"];

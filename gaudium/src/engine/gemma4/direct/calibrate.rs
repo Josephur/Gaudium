@@ -87,6 +87,9 @@ pub fn calibrate(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box
             return Err(closed_behind(why, m, &teardown));
         }
     }
+    if let Some(res) = m.res.as_ref() {
+        crate::engine::mem_report::note_sram_peak(&m.owner.live, &res.session);
+    }
     m.owner.live.set_phase("idle", "ready");
     Ok(Box::new(m))
 }

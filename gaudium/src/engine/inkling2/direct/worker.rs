@@ -816,6 +816,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
             Ok(capture) => capture,
             Err(e) => return Err(engine.ends(e)),
         };
+        engine.note_sram_peak();
         engine.owner.live.set_phase("idle", "ready");
         let pictures = options.images.map(|i| Pictures::new(cfg, 1, i.spec));
         Ok(Self {
