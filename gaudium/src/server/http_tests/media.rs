@@ -1610,13 +1610,13 @@ mod cases {
         assert!(images.unload().unwrap());
     }
 
-    /// A lane whose observation cannot be published fails its group, also when its client leaves or
-    /// the server is asked to end while that step runs. Without the error the same two reasons stop
-    /// a lane and nothing else.
+    /// A lane whose observation cannot be published, or whose projection cannot be released, fails its
+    /// group, also when its client leaves or the server is asked to end at that moment. Without the
+    /// error the same two reasons stop a lane and nothing else, and its healthy neighbour goes on.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn qwen_image_failed_observation_is_not_hidden_by_a_stop() {
-        use crate::engine::qwen_image::host::{Event::Open, Probe};
+    fn qwen_image_failure_and_stop_of_a_lane_are_told_apart() {
+        use crate::engine::qwen_image::host::{Event::Open, Hold::{self, *}, Probe};
         static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         #[derive(Clone, Copy, Debug, PartialEq)]
         enum By {
@@ -1654,18 +1654,24 @@ mod cases {
             split_response(&raw).2
         };
         let mut resident = false;
-        for (n, (by, invalid, left, right)) in [
-            (By::Nothing, true, "1/3 ended=error", "1/3 ended=error"),
-            (By::Client, true, "1/3 ended=error", "1/3 ended=error"),
-            (By::Shutdown, true, "1/3 ended=error", "1/3 ended=error"),
-            (By::Client, false, "2/3 ended=client-cancelled", "3/3 ended=complete"),
-            (By::Shutdown, false, "2/3 ended=shutdown", "1/3 ended=shutdown"),
-        ]
+        let cases: [(Hold, By, bool, &str, &str); 10] = [
+            (SecondStep, By::Nothing, true, "1/3 ended=error", "1/3 ended=error"),
+            (SecondStep, By::Client, true, "1/3 ended=error", "1/3 ended=error"),
+            (SecondStep, By::Shutdown, true, "1/3 ended=error", "1/3 ended=error"),
+            (SecondStep, By::Client, false, "2/3 ended=client-cancelled", "3/3 ended=complete"),
+            (SecondStep, By::Shutdown, false, "2/3 ended=shutdown", "1/3 ended=shutdown"),
+            (Prompt, By::Client, false, "0/3 ended=client-cancelled", "3/3 ended=complete"),
+            (Prompt, By::Shutdown, false, "0/3 ended=shutdown", "0/3 ended=shutdown"),
+            (Prompt, By::Nothing, true, "0/3 ended=error", "0/3 ended=error"),
+            (Prompt, By::Client, true, "0/3 ended=error", "0/3 ended=error"),
+            (Prompt, By::Shutdown, true, "0/3 ended=error", "0/3 ended=error"),
+        ];
+        for (n, (at, by, fault, left, right)) in cases
         .into_iter()
         .enumerate()
         {
             let seed = 500 + 10 * n as u64;
-            let reached = probe.hold_second_step(by != By::Nothing, invalid);
+            let reached = probe.hold(at, by != By::Nothing, fault);
             h.state.turns.set_gate(true);
             let first = send_raw(&h.state, PATH, &body(seed));
             wait_until("first image ticket", || images.waiting("observed") == 1);
@@ -1684,7 +1690,7 @@ mod cases {
                 }
                 By::Nothing => Some(first),
             };
-            let case = format!("{by:?} invalid={invalid}");
+            let case = format!("{at:?} {by:?} fault={fault}");
             assert_eq!((ended(seed).as_str(), ended(seed + 1).as_str()), (left, right), "{case}");
             for (client, how) in [(first, left), (Some(second), right)] {
                 let Some(client) = client else { continue };
@@ -1698,10 +1704,10 @@ mod cases {
             // A failed group closes its worker, and the next one opens another. A stop keeps it.
             let opens = probe.events.lock().unwrap().drain(..).filter(|e| matches!(e, Open(_))).count();
             assert_eq!(opens, usize::from(!resident), "{case}");
-            resident = !invalid;
+            resident = !fault;
             wait_until("worker after the group", || images.resident() == resident);
             assert!(!images.closed(), "{case}");
         }
-        assert!(images.unload().unwrap());
+        assert_eq!(images.unload().unwrap(), resident);
     }
 }

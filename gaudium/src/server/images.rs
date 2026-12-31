@@ -323,36 +323,55 @@ fn one_lane_ends_as_its_result_says_whatever_stops_it_later() {
         .request;
     let root = crate::engine::test_dir::TestDir::new("image_one_lane");
     let live = crate::live_report::LiveReporter::in_dir(&*root, "engine", "test", "engine", false);
-    let released = || Ok(());
-    let stuck = || Err("release: queue timeout".to_string());
-    // What happens, and when: `At(n)` at the look before step n, `Reader` while the reply writes
+    // What goes wrong in the render itself, if anything.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        Nothing,
+        /// The observation of step 2 cannot be published.
+        Observation,
+        /// The program of a prompt projection cannot be released.
+        Projection,
+        /// The kept programs cannot be released at the end.
+        Release,
+    }
+    use Fault::*;
+    // What happens, and when: `Prompt` before the prompt, `Dispatch` between the preparation and the
+    // start of its projection, `At(n)` at the look before step n, `Reader` while the reply writes
     // step 2, `Late` once the render has failed or painted its last step.
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum When {
         Never,
+        Prompt,
+        Dispatch,
         At(usize),
         Reader,
         Late,
     }
     use When::*;
-    let bad = Some(2);
-    for (case, (invalid, release, what, when, dashboard, line)) in [
-        (None, released(), 0, Never, "complete", "3/3 ended=complete"),
-        (bad, released(), 0, Never, "error", "1/3 ended=error"),
-        (bad, released(), CLIENT, Late, "error", "1/3 ended=error"),
-        (bad, released(), SHUTDOWN, Late, "error", "1/3 ended=error"),
-        (None, stuck(), 0, Never, "error", "3/3 ended=error"),
-        (None, stuck(), CLIENT, Late, "error", "3/3 ended=error"),
-        (None, stuck(), SHUTDOWN, Late, "error", "3/3 ended=error"),
-        (None, stuck(), CLIENT, At(2), "error", "1/3 ended=error"),
-        (None, released(), CLIENT, At(2), "cancelled", "1/3 ended=client-cancelled"),
-        (None, released(), SHUTDOWN, At(2), "cancelled", "1/3 ended=shutdown"),
-        (None, released(), CLIENT, At(1), "cancelled", "0/3 ended=client-cancelled"),
+    for (case, (fault, what, when, dashboard, line)) in [
+        (Nothing, 0, Never, "complete", "3/3 ended=complete"),
+        (Observation, 0, Never, "error", "1/3 ended=error"),
+        (Observation, CLIENT, Late, "error", "1/3 ended=error"),
+        (Observation, SHUTDOWN, Late, "error", "1/3 ended=error"),
+        (Release, 0, Never, "error", "3/3 ended=error"),
+        (Release, CLIENT, Late, "error", "3/3 ended=error"),
+        (Release, SHUTDOWN, Late, "error", "3/3 ended=error"),
+        (Release, CLIENT, At(2), "error", "1/3 ended=error"),
+        (Nothing, CLIENT, At(2), "cancelled", "1/3 ended=client-cancelled"),
+        (Nothing, SHUTDOWN, At(2), "cancelled", "1/3 ended=shutdown"),
+        (Nothing, CLIENT, At(1), "cancelled", "0/3 ended=client-cancelled"),
         // The reply ends while the owner is in step 3, which then finds that nobody listens any more.
-        (None, released(), CLIENT, Reader, "cancelled", "3/3 ended=client-cancelled"),
-        (None, released(), 0, Reader, "cancelled", "3/3 ended=stopped"),
+        (Nothing, CLIENT, Reader, "cancelled", "3/3 ended=client-cancelled"),
+        (Nothing, 0, Reader, "cancelled", "3/3 ended=stopped"),
         // A picture that is done stays complete.
-        (None, released(), CLIENT, Late, "complete", "3/3 ended=complete"),
+        (Nothing, CLIENT, Late, "complete", "3/3 ended=complete"),
+        (Nothing, CLIENT, Dispatch, "cancelled", "0/3 ended=client-cancelled"),
+        (Nothing, SHUTDOWN, Dispatch, "cancelled", "0/3 ended=shutdown"),
+        (Projection, 0, Never, "error", "0/3 ended=error"),
+        (Projection, CLIENT, Dispatch, "error", "0/3 ended=error"),
+        (Projection, SHUTDOWN, Dispatch, "error", "0/3 ended=error"),
+        // A client that leaves before the prompt never comes to it.
+        (Nothing, CLIENT, Prompt, "cancelled", "0/3 ended=client-cancelled"),
     ]
     .into_iter()
     .enumerate()
@@ -364,8 +383,12 @@ fn one_lane_ends_as_its_result_says_whatever_stops_it_later() {
         let (events, rx) = mpsc::sync_channel(0);
         let looks = AtomicUsize::new(0);
         let left = || {
-            // One look before every step and one after the last.
-            if when == At(looks.fetch_add(1, Ordering::AcqRel) + 1) {
+            let now = match looks.fetch_add(1, Ordering::AcqRel) {
+                0 => Prompt,
+                1 => Dispatch,
+                n => At(n - 1),
+            };
+            if when == now {
                 NOW.store(what, Ordering::Release);
             }
             is(CLIENT)
@@ -394,8 +417,13 @@ fn one_lane_ends_as_its_result_says_whatever_stops_it_later() {
                         }
                         e
                     };
+                    let invalid = (fault == Observation).then_some(2);
+                    let release = match fault {
+                        Release => Err("release: queue timeout".to_string()),
+                        _ => Ok(()),
+                    };
                     let look = || cancel();
-                    one_lane(live, invalid, || late(release), &look, progress)
+                    one_lane(live, invalid, fault == Projection, || late(release), &look, progress)
                 })
             });
             let result = follow(rx, ending, |step, _| {
@@ -410,7 +438,7 @@ fn one_lane_ends_as_its_result_says_whatever_stops_it_later() {
             drop(gone);
             result
         });
-        let case = format!("{case}: {what} {when:?} {result:?}");
+        let case = format!("{case}: {fault:?} {what} {when:?} {result:?}");
         assert_eq!(result.is_ok(), dashboard == "complete", "{case}");
         // After the late stop, as the old question would have been asked.
         assert!(when != Late || stop.asked(|| is(CLIENT)), "{case}");

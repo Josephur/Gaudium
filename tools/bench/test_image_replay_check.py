@@ -642,10 +642,47 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertRegex(r["failure"], "(?s)square-again: the same picture as before; then shutdown: engine exit 1")
 
+    def quits(self, arrange):
+        """A server that ends with exit 0 in its third request. `arrange` sets what the check sees as it begins to drain."""
+        children, start, leave = [], subprocess.Popen, check.Engine.__exit__
+
+        def popen(*a, **kw):
+            children.append(start(*a, **kw))
+            return children[-1]
+
+        def drain(engine, *why):
+            arrange(engine.child)
+            return leave(engine, *why)
+        with mock.patch.object(check.subprocess, "Popen", popen), mock.patch.object(check.Engine, "__exit__", drain):
+            code, r = self.serve(fault="quits")
+        self.assertEqual((code, r["ok"], len(children), len(r["shutdowns"])), (1, False, 1, 1), r)
+        # The first error stays the first, and the process is really gone and collected.
+        self.assertRegex(r["failure"], "^(Failed: )+stream failed: ")
+        self.assertEqual((children[0].returncode, r["shutdowns"][0]["exit"]), (0, 0))
+        self.assertRaises(ChildProcessError, os.waitpid, children[0].pid, os.WNOHANG)
+        self.assertEqual(list(r["pictures"]), ["square", "other-grid"])
+        return r
+
     def test_an_engine_that_ends_early_fails_even_with_exit_0(self):
-        code, r = self.serve(fault="quits")
-        self.assertEqual(code, 1)
-        self.assertIn("ended before it was asked to", r["failure"])
+        # The process can be collected by the time the check drains it.
+        r = self.quits(lambda child: child.wait())
+        self.assertIn("then shutdown: the engine ended before it was asked to", r["failure"])
+        self.assertFalse(r["shutdowns"][0]["ok"])
+
+    def test_an_engine_whose_socket_closes_before_it_ends_fails_as_well(self):
+        # The kernel closes the connection first, so the first look still finds a process.
+        looks = []
+
+        def running_once(child):
+            real = child.poll
+
+            def poll():
+                looks.append(None if not looks else real())
+                return looks[-1]
+            child.poll = poll
+        r = self.quits(running_once)
+        self.assertEqual((looks[0], looks[-1]), (None, 0))
+        self.assertNotIn("shutdown", r["failure"])
 
     def test_a_signal_only_leaves_a_note(self):
         before = signal.getsignal(signal.SIGTERM)

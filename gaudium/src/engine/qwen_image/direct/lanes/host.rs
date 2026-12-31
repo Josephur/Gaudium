@@ -52,25 +52,104 @@ pub(crate) struct Probe {
     held: Arc<Mutex<Option<Held>>>,
 }
 
-/// What the second step of lane 0 does once.
+/// Where lane 0 is held once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Hold {
+    /// Between the preparation and the dispatch of a projection of its prompt. Its fault is a
+    /// program that cannot be released.
+    Prompt,
+    /// In the second step. Its fault is an observation that no record can hold.
+    SecondStep,
+}
+
 struct Held {
+    at: Hold,
     reached: mpsc::Sender<()>,
-    /// Hold the step until its request is asked to stop.
+    /// Hold the lane until its request is asked to stop.
     until_stopped: bool,
-    /// Return an observation that no record can hold.
-    invalid: bool,
+    fault: bool,
+}
+
+impl Held {
+    fn wait(&self, cancel: &dyn Fn() -> bool) {
+        let _ = self.reached.send(());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while self.until_stopped && !cancel() {
+            assert!(std::time::Instant::now() < until, "missing stop");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
+
+/// A device without a card. Its projections take the way of `Device` through `Dispatch`.
+struct Cardless<'a> {
+    /// The look between preparation and dispatch.
+    cancel: &'a dyn Fn() -> bool,
+    stuck: bool,
+    ran: usize,
+    released: usize,
+}
+
+impl Dispatch for Cardless<'_> {
+    type Program = ();
+    fn ready(&self) -> Result<()> {
+        if (self.cancel)() {
+            return Err(CANCELLED.into());
+        }
+        Ok(())
+    }
+    fn execute(&mut self, _: &str, _: &()) -> Result<()> {
+        self.ran += 1;
+        Ok(())
+    }
+    fn release(&mut self, _: ()) -> Result<()> {
+        self.released += 1;
+        if self.stuck {
+            return Err("release: queue timeout".into());
+        }
+        Ok(())
+    }
+}
+
+/// One projection of a prompt that is prepared already.
+fn prompt_projection(cancel: &dyn Fn() -> bool, stuck: bool) -> Result<()> {
+    let mut device = Cardless {
+        cancel,
+        stuck,
+        ran: 0,
+        released: 0,
+    };
+    let place = Tile {
+        key: "prompt.weight",
+        first: 0,
+        count: 4,
+    };
+    let result = device.run_projection(&place, ());
+    assert_eq!(device.released, 1);
+    // A failure names the projection, and a cancellation keeps its one text.
+    match &result {
+        Err(e) if e == CANCELLED => assert!(device.ran == 0 && !stuck),
+        Err(e) => assert_eq!(e, "image projection prompt.weight at 0+4: release: queue timeout"),
+        Ok(()) => assert_eq!(device.ran, 1),
+    }
+    result
 }
 
 impl Probe {
-    /// Says when lane 0 is in its second step, after the last look at its cancellation.
-    pub fn hold_second_step(&self, until_stopped: bool, invalid: bool) -> mpsc::Receiver<()> {
+    /// Says when lane 0 is there, after the last look at its cancellation.
+    pub fn hold(&self, at: Hold, until_stopped: bool, fault: bool) -> mpsc::Receiver<()> {
         let (reached, rx) = mpsc::channel();
         *self.held.lock().unwrap() = Some(Held {
+            at,
             reached,
             until_stopped,
-            invalid,
+            fault,
         });
         rx
+    }
+
+    fn held(&self, lane: usize, at: Hold) -> Option<Held> {
+        self.held.lock().unwrap().take_if(|h| lane == 0 && h.at == at)
     }
 
     pub fn watch_second_pair(&self) -> mpsc::Receiver<Event> {
@@ -103,11 +182,14 @@ fn unrecordable() -> Observation {
     }
 }
 
-/// Three steps on one lane with the looks, the progress and the end of `ResidentSession::render`.
-/// `invalid` is the step whose observation no record can hold.
+/// A prompt and three steps on one lane with the looks, the progress and the end of
+/// `ResidentSession::render`. It looks before the prompt, before its projection starts, before each
+/// step and after the last. `invalid` is the step whose observation no record can hold, and
+/// `stuck` a projection that cannot be released.
 pub(crate) fn one_lane(
     live: &crate::live_report::LiveReporter,
     invalid: Option<usize>,
+    stuck: bool,
     release: impl FnOnce() -> Result<()>,
     cancel: &(dyn Fn() -> bool + Sync),
     progress: &mut dyn FnMut(usize, usize, Option<Observation>) -> Result<()>,
@@ -115,6 +197,8 @@ pub(crate) fn one_lane(
     let check = || if cancel() { Err(CANCELLED.to_string()) } else { Ok(()) };
     live.begin_request(4, "flow", "encoding image prompt");
     let result = (|| {
+        check()?;
+        prompt_projection(&|| cancel(), stuck)?;
         for step in 1..=3 {
             check()?;
             progress(step, 3, (invalid == Some(step)).then(unrecordable))?;
@@ -133,8 +217,13 @@ struct Script<'a> {
 }
 
 impl BatchOps for Script<'_> {
-    fn start_lane(&mut self, _: usize, _: &ImageJob) -> Result<()> {
-        Ok(())
+    fn start_lane(&mut self, i: usize, job: &ImageJob) -> Result<()> {
+        let held = self.probe.held(i, Hold::Prompt);
+        let look = || {
+            held.iter().for_each(|h| h.wait(&*job.cancel));
+            (job.cancel)()
+        };
+        prompt_projection(&look, held.as_ref().is_some_and(|h| h.fault))
     }
 
     fn batch_time(&mut self, sigmas: &[f32]) -> Result<()> {
@@ -189,19 +278,9 @@ impl BatchOps for Script<'_> {
             step,
             matches!(paired, Step::Paired(_)),
         ));
-        if (i, step) != (0, 1) {
-            return Ok(None);
-        }
-        let Some(held) = self.probe.held.lock().unwrap().take() else {
-            return Ok(None);
-        };
-        let _ = held.reached.send(());
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while held.until_stopped && !(job.cancel)() {
-            assert!(std::time::Instant::now() < until, "missing stop");
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        Ok(held.invalid.then(unrecordable))
+        let held = (step == 1).then(|| self.probe.held(i, Hold::SecondStep)).flatten();
+        held.iter().for_each(|h| h.wait(&*job.cancel));
+        Ok(held.filter(|h| h.fault).map(|_| unrecordable()))
     }
 
     fn finish_lane(&mut self, _: usize, job: &ImageJob) -> Result<Vec<u8>> {
