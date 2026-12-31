@@ -550,7 +550,7 @@ fn check_tap_files() {
     let o = gaudium::nic::options::get();
     for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
         // (probes a model calibrates itself are made and read at its load)
-        if gaudium::nic::options::probes_auto(file) {
+        if gaudium::nic::options::probes_auto(file) || gaudium::nic::options::probes_off(file) {
             continue;
         }
         if let Err(e) = gaudium::nic::probes::load(file) {

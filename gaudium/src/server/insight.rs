@@ -208,18 +208,10 @@ const NOT_CALIBRATED: &str = "this model's probes are made when it first loads (
 /// What `/props` says of the mind reader for model `id`, whose load left `off`: the layer and,
 /// for each probe of the model's own file, what it tells apart and what it was measured to be
 /// worth on held-out prompts; or why the model was loaded without it.
-fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
-    let o = options::get();
-    if !o.asks_probes() {
-        return "{\"enabled\":false}".to_string();
-    }
-    if off_reason(off, options::PROBES_FLAG).is_some() {
-        return feature_json(true, off, options::PROBES_FLAG);
-    }
-    let Some(set) = crate::nic::probes::of_model(Some(id)) else {
-        let why = if o.probes_for(Some(id)).is_some_and(|p| options::probes_auto(&p)) { NOT_CALIBRATED } else { NO_PROBES };
-        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(why));
-    };
+/// Why a model with `--mind-reader <id>=off` has no mind reader.
+const PROBES_OFF_WHY: &str = "turned off for this model (--mind-reader <model id>=off)";
+
+fn format_mind_reader_enabled(set: &crate::nic::probes::ProbeSet) -> String {
     let probes: Vec<String> = set
         .probes
         .iter()
@@ -237,7 +229,26 @@ fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
             )
         })
         .collect();
-    format!("{{\"enabled\":true,\"layer\":{},\"probes\":[{}]}}", set.layer, probes.join(","))
+    let origin = if set.fingerprint.is_none() { ",\"origin\":\"unknown\"" } else { "" };
+    format!("{{\"enabled\":true,\"layer\":{}{origin},\"probes\":[{}]}}", set.layer, probes.join(","))
+}
+
+fn mind_reader_json(off: Option<&[Unavailable]>, id: &str) -> String {
+    let o = options::get();
+    if o.probes_off_for(id) {
+        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(PROBES_OFF_WHY));
+    }
+    if !o.asks_probes() {
+        return "{\"enabled\":false}".to_string();
+    }
+    if off_reason(off, options::PROBES_FLAG).is_some() {
+        return feature_json(true, off, options::PROBES_FLAG);
+    }
+    let Some(set) = crate::nic::probes::of_model(Some(id)) else {
+        let why = if o.probes_for(Some(id)).is_some_and(|p| options::probes_auto(&p)) { NOT_CALIBRATED } else { NO_PROBES };
+        return format!("{{\"enabled\":false,\"unavailable\":{}}}", crate::json::quote_json(why));
+    };
+    format_mind_reader_enabled(&set)
 }
 
 /// Why `flag`, asked for, is off for a model whose load left `off` (`None`: the model has not been
@@ -704,6 +715,18 @@ mod tests {
     fn a_model_without_probes_of_its_own_says_so() {
         // (the options are the process's: none here, so the mind reader is not asked for)
         assert_eq!(mind_reader_json(None, "m"), "{\"enabled\":false}");
+        let raw = crate::nic::probes::tests::file(24, 1);
+        let unfp = crate::nic::probes::ProbeSet::parse(&raw).unwrap();
+        assert!(unfp.fingerprint.is_none());
+        let json_unfp = format_mind_reader_enabled(&unfp);
+        assert!(json_unfp.contains("\"origin\":\"unknown\""), "{json_unfp}");
+        let with_fp = crate::nic::probes::ProbeSet::parse(
+            &raw.replacen('{', "{\"calibration\":{\"fingerprint\":\"abc123\"},", 1),
+        )
+        .unwrap();
+        assert_eq!(with_fp.fingerprint.as_deref(), Some("abc123"));
+        let json_fp = format_mind_reader_enabled(&with_fp);
+        assert!(!json_fp.contains("\"origin\""), "{json_fp}");
     }
 
     #[test]

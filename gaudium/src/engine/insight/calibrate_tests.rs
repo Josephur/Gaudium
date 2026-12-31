@@ -203,3 +203,51 @@ fn a_stop_during_calibration_leaves_no_file_no_failure_and_opens_nothing_more() 
     assert_eq!(opens.load(Ordering::Relaxed), 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn named_probes_check_matches_refuses_mismatch_and_accepts_unknown_origin() {
+    use crate::engine::fp8_graph::WeightPrecision;
+    let (dir, mut cfg) = checkpoint("named_fp");
+    cfg.precision = WeightPrecision::Bf16;
+    let file = dir.join("named.json");
+    let raw = crate::nic::probes::tests::file(24, 2);
+
+    // 1. Matching checkpoint fingerprint: kept with no unavailable note.
+    let key = fingerprint(&cfg).unwrap();
+    std::fs::write(
+        &file,
+        raw.replacen('{', &format!("{{\"calibration\":{{\"fingerprint\":\"{key}\"}},"), 1),
+    )
+    .unwrap();
+    crate::nic::probes::forget(&file);
+    cfg.probes_file = Some(file.clone());
+    let kept = options::planned_apart(|| {
+        let out = super::check_named_probes(&cfg);
+        assert!(!options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(kept.probes_file.as_deref(), Some(file.as_path()));
+
+    // 2. Mismatched checkpoint fingerprint (edited checkpoint with same shapes): refused with an
+    // unavailable note, leaving probes_file = None so the model still loads.
+    std::fs::write(cfg.model_dir.join("config.json"), "{\"edited\":true}").unwrap();
+    let refused = options::planned_apart(|| {
+        let out = super::check_named_probes(&cfg);
+        assert!(options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(refused.probes_file, None);
+
+    // 3. Older file without a fingerprint: accepted (unknown origin).
+    std::fs::write(&file, &raw).unwrap();
+    crate::nic::probes::forget(&file);
+    let legacy = options::planned_apart(|| {
+        let out = super::check_named_probes(&cfg);
+        assert!(!options::has_load_note(options::PROBES_FLAG));
+        out
+    });
+    assert_eq!(legacy.probes_file.as_deref(), Some(file.as_path()));
+    assert!(crate::nic::probes::load(&file).unwrap().fingerprint.is_none());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
