@@ -144,7 +144,16 @@ pub(in crate::engine::nemochonk::cards) fn prepare_wide_moe_program(
     r_out: Span,
 ) -> Result<PreparedDag, String> {
     let reuse = sched.reuse_spans(prog_idx);
-    if (sched.is_v2() && !sched.is_v2_compact_program(prog_idx)) || sched.plain_prompt(prog_idx) {
+    if sched.is_v2_edma_program(prog_idx) {
+        session
+            .prepare(|b| {
+                let launcher = BankLauncher { binder: b, bank };
+                sched
+                    .emit_program(prog_idx, &launcher, cfg, mw, r_block_in, r_post_mixer, r_out)
+                    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+            })
+            .map_err(|e| format!("prepare route-copy WideMoe sub-program {prog_idx}: {e}"))
+    } else if (sched.is_v2() && !sched.is_v2_compact_program(prog_idx)) || sched.plain_prompt(prog_idx) {
         session
             .prepare_tiled_windows_reusing(reuse, |b| {
                 let launcher = BankLauncher { binder: b, bank };

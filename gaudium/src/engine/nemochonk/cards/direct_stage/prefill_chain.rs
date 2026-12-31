@@ -18,7 +18,7 @@ pub(super) fn prepare(
     streams: [Span; 3],
 ) -> Result<PreparedDag, String> {
     let priority = order.expert_priority();
-    if group.len() == 1 && priority.is_none() {
+    if (group.len() == 1 && priority.is_none()) || sched.is_v2_edma_program(group.start) {
         let [input, mixer, out] = streams;
         return prepare_wide_moe_program(
             session,

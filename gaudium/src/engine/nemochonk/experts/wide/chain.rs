@@ -74,6 +74,9 @@ impl WideMoeSchedule {
     pub(crate) fn prefill_groups(&self, chain: bool) -> impl Iterator<Item = Range<usize>> {
         let count = self.program_count();
         if let Some(vc) = self.v2_compact {
+            if vc.staged_routes.is_some() {
+                return (0..count).map(|i| i..i + 1).collect::<Vec<_>>().into_iter();
+            }
             let can_chain = chain
                 && self.exec_class == MoeExecClass::Reading
                 && count > 2

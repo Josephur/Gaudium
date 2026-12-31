@@ -212,6 +212,74 @@ pub(crate) fn pair_supports_compact(caps0: u64, caps1: u64, slot_rows: u64) -> u
     YES
 }
 
+/// Largest positive wave count `c_waves <= max_c_waves` whose per-chunk 4-byte route words
+/// (`c_waves * words_per_wave`) form an exact multiple of 32 words (128-byte eDMA cache line).
+pub(crate) fn staged_chunk_waves(max_c_waves: u64, words_per_wave: u64) -> Option<u64>
+    ensures positive_bounded {
+        (w : ℕ) → result ≡ Some w → (0 < words_per_wave) × (0 < w) × (w ≤ max_c_waves)
+    }
+    ensures line_aligned_words {
+        (w : ℕ) → result ≡ Some w → (w * words_per_wave) % 32 ≡ 0
+    }
+{
+    if words_per_wave == 0 {
+        return None;
+    }
+    if words_per_wave % 32 == 0 {
+        if max_c_waves < 1 { return None; }
+        return Some(max_c_waves);
+    }
+    if words_per_wave % 16 == 0 {
+        if max_c_waves < 2 { return None; }
+        return Some((max_c_waves / 2) * 2);
+    }
+    if words_per_wave % 8 == 0 {
+        if max_c_waves < 4 { return None; }
+        return Some((max_c_waves / 4) * 4);
+    }
+    if words_per_wave % 4 == 0 {
+        if max_c_waves < 8 { return None; }
+        return Some((max_c_waves / 8) * 8);
+    }
+    if words_per_wave % 2 == 0 {
+        if max_c_waves < 16 { return None; }
+        return Some((max_c_waves / 16) * 16);
+    }
+    if max_c_waves < 32 {
+        return None;
+    }
+    Some((max_c_waves / 32) * 32)
+}
+
+/// 128-byte-aligned eDMA transfer length in bytes covering `chunk_words` (`1..=max_chunk_words`)
+/// inside an active route window of `max_chunk_words` words (`max_chunk_words % 32 == 0`).
+pub(crate) fn staged_copy_bytes(chunk_words: u64, max_chunk_words: u64) -> Option<u64>
+    ensures valid_inputs {
+        (b : ℕ) → result ≡ Some b →
+        (0 < chunk_words) × (chunk_words ≤ max_chunk_words) × (max_chunk_words % 32 ≡ 0)
+    }
+    ensures aligned_and_bounded {
+        (b : ℕ) → result ≡ Some b →
+        (0 < b) × (b % 128 ≡ 0) × (4 * chunk_words ≤ b) × (b ≤ 4 * max_chunk_words) × (b ≤ 4294967295)
+    }
+{
+    if chunk_words == 0 || chunk_words > max_chunk_words || max_chunk_words % 32 != 0 {
+        return None;
+    }
+    let rem = chunk_words % 32;
+    let aligned_words = if rem == 0 {
+        chunk_words
+    } else {
+        let Some(w) = sum(chunk_words, 32 - rem) else { return None };
+        w
+    };
+    let Some(bytes) = times(aligned_words, 4) else { return None };
+    if bytes > 4294967295 {
+        return None;
+    }
+    Some(bytes)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_v2_moe_pair_supports_compact(
     caps0: u64,
@@ -266,4 +334,14 @@ pub extern "C" fn gr_v2_moe_wave_route_off(
     is_w2: bool,
 ) -> Num {
     num(wave_route_off(before_plain, wave, waves, w_exp, w1_cols, w2_cols, is_w2))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_staged_chunk_waves(max_c_waves: u64, words_per_wave: u64) -> Num {
+    num(staged_chunk_waves(max_c_waves, words_per_wave))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_v2_moe_staged_copy_bytes(chunk_words: u64, max_chunk_words: u64) -> Num {
+    num(staged_copy_bytes(chunk_words, max_chunk_words))
 }

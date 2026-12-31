@@ -30,6 +30,8 @@ extern "C" {
         w2_cols: u64,
         is_w2: bool,
     ) -> Num;
+    fn gr_v2_moe_staged_chunk_waves(max_c_waves: u64, words_per_wave: u64) -> Num;
+    fn gr_v2_moe_staged_copy_bytes(chunk_words: u64, max_chunk_words: u64) -> Num;
 }
 
 // SAFETY, for every call of this file: the Rattle library takes plain integer values, keeps no state, and never panics.
@@ -124,6 +126,28 @@ pub fn wave_route_off(
             u64::from(w2_cols),
             is_w2,
         )
+    }
+    .get()?;
+    u32::try_from(v).ok()
+}
+
+/// Largest positive wave count `c_waves <= max_c_waves` whose per-chunk 4-byte route words
+/// (`c_waves * words_per_wave`) form an exact multiple of 32 words (128-byte eDMA cache line).
+#[inline]
+pub fn staged_chunk_waves(max_c_waves: u32, words_per_wave: u32) -> Option<u32> {
+    let v = unsafe {
+        gr_v2_moe_staged_chunk_waves(u64::from(max_c_waves), u64::from(words_per_wave))
+    }
+    .get()?;
+    u32::try_from(v).ok()
+}
+
+/// 128-byte-aligned eDMA transfer length in bytes covering `chunk_words` (`1..=max_chunk_words`)
+/// inside an active route window of `max_chunk_words` words (`max_chunk_words % 32 == 0`).
+#[inline]
+pub fn staged_copy_bytes(chunk_words: u32, max_chunk_words: u32) -> Option<u32> {
+    let v = unsafe {
+        gr_v2_moe_staged_copy_bytes(u64::from(chunk_words), u64::from(max_chunk_words))
     }
     .get()?;
     u32::try_from(v).ok()

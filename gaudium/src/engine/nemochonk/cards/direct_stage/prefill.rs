@@ -677,12 +677,20 @@ impl DirectStageBackend {
         } else {
             MIN_FREE_CMD_PAGES_FOR_COMPILE + 2048
         };
+        let is_secondary_width = sub_rows < self.max_wide_sub_rows();
         let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         let live = guard
             .as_mut()
             .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
         if live.session.free_command_pages() < floor {
             return Err("low command pages during wide_moe prewarm".into());
+        }
+        if is_secondary_width
+            && live.session.total_compact_table_runs() > 0
+            && live.session.free_compact_table_runs()
+                < g2cf_proto::mme_indirect::COMPACT_MAX_RUNS as usize
+        {
+            return Err("low Compact MME table runs during secondary wide_moe prewarm".into());
         }
         let bank_ref = &self.bank;
         let slot_h = match expert_class {
@@ -734,6 +742,8 @@ impl DirectStageBackend {
             &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
             |old| gone.note(release(&mut live.session, old)),
         );
+        self.wide_moe_v2_kinds
+            .retain(|k, _| self.wide_moe_cache.contains(k));
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
         if let Some(kind) = v2_kind {
             self.wide_moe_v2_kinds.insert(key, kind);
@@ -968,6 +978,8 @@ impl DirectStageBackend {
                     &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
                     |old| gone.note(release(&mut live.session, old)),
                 );
+                self.wide_moe_v2_kinds
+                    .retain(|k, _| self.wide_moe_cache.contains(k));
                 inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
                 if let Some(kind) = v2_kind {
                     self.wide_moe_v2_kinds.insert(key, kind);

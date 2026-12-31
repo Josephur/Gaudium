@@ -158,6 +158,20 @@ image, put the SDK's configuration with the larger area beside it as
 `config-wide.json`. Without that file such a load prepares its programs again
 more often and is slower.
 
+NemoChonk (`--nemochonk-direct`) prefers the G2R1 `sram-b` MME profile when
+staged and falls back to `reports` otherwise. When both MME controllers
+advertise `CAP_COMPACT_SRAM_B` and `CAP_COMPACT_PITCHES` (and
+`CAP_COMPACT_ROWS_128` for 64-row slots), `16+`-row `WideMoeSchedule` passes
+route V2 FP8-143 `SRAM-B` expert slots with `CompactTrain` trains that skip
+empty slots and clip partial slot rows, staging per-chunk route words so full
+chunks of a block share one Compact run table and reclaiming only idle
+Compact-table holders when the 512 KiB run-table pool fills across widths.
+Joined writing plans keep single-chunk blocks (`top_k = 10` up to `4 × 4`
+packed lanes/rows or 16 unified rows) embedded static; set
+`GAUDIUM_NEMO_V2_COMPACT_MME=0` to force static FP32 products on all widths.
+At teardown each stage logs `v2_moe_prefill`, `v2_moe_writing` and
+`v2_moe_selection` counts alongside `route_arena_bytes`.
+
 Past the first 3,072 positions a step of this model (one row, or the eight
 rows that verify a DFlash2 block) is two programs:
 the whole step with its attention over the first groups of 16,384 positions,

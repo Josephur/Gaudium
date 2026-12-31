@@ -74,7 +74,10 @@ use super::prefill_cache::{
     SHORT_TILE_ROWS,
 };
 use super::live_bench::spawn_scoped_card_process;
-use super::window_fit::{inserted, settled, try_single_or_flush, undone, Admission, PrepareError, ReclaimMode, Released};
+use super::window_fit::{
+    inserted, settled, try_single_or_flush, try_single_or_flush_with_tables, undone, Admission,
+    PrepareError, ReclaimMode, ReclaimTarget, Released,
+};
 use crate::engine::multi_card::telemetry::cluster_reporter;
 use super::pci::{parse_pci_list, resolve_pci_cards};
 use super::stage_loader::compact;
@@ -1014,6 +1017,95 @@ fn reclaim_step_pages(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reclaim_step_compact_tables(
+    live: &mut LiveCardSession,
+    mode: ReclaimMode,
+    before: (usize, usize),
+    rank: usize,
+    reason: &str,
+    profile_enabled: bool,
+    wide: &mut PreparedProgramCache<WideMoeCacheKey, Vec<PreparedDag>>,
+    prefill: &mut PreparedProgramCache<PrefillProgramKey, CachedPrefillProgram>,
+    decode: &mut PreparedProgramCache<DecodeProgramKey, CachedUnifiedWritingProgram>,
+    mtp: &mut PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
+    packed: &mut DecodePackedCache,
+    beside: &[MtpProgramKey],
+) -> Result<bool, String> {
+    let ev_before = wide.stats().evictions
+        + prefill.stats().evictions
+        + decode.stats().evictions
+        + mtp.stats().evictions
+        + packed.stats().evictions;
+    let flight = &live.sram_guard;
+    let session = &mut live.session;
+    let gone = Released::default();
+    let progressed = |s: &DagSession| {
+        gone.failed()
+            || s.free_compact_table_runs() > before.0
+            || s.largest_compact_table_runs() > before.1
+    };
+    let release_wide = |s: &mut DagSession, old: Vec<PreparedDag>| gone.note(release(s, old));
+    let mut ok = gone.behind(reclaim::idle_compact_tables(
+        mode,
+        flight,
+        session,
+        progressed,
+        wide,
+        prefill,
+        decode,
+        mtp,
+        &[],
+        beside,
+        |dags| dags.iter().any(|d| d.compact_records().is_some()),
+        CachedPrefillProgram::holds_compact_tables,
+        |p| p.dags.iter().any(|d| d.compact_records().is_some()),
+        |m| m.dags.iter().any(|d| d.compact_records().is_some()),
+        release_wide,
+        |s, old| gone.note(old.release(s)),
+        |s, old| release_wide(s, old.dags),
+        |s, old| release_wide(s, old.dags),
+    ))?;
+    if (!ok || matches!(mode, ReclaimMode::Full))
+        && matches!(mode, ReclaimMode::Incremental(_) | ReclaimMode::Full)
+    {
+        let all = matches!(mode, ReclaimMode::Full);
+        let packed_gone = Released::default();
+        let packed_room = |s: &DagSession| {
+            !all
+                && (packed_gone.failed()
+                    || s.free_compact_table_runs() > before.0
+                    || s.largest_compact_table_runs() > before.1)
+        };
+        let packed_ok = packed_gone.behind(packed.make_room_matching_if_idle(
+            flight,
+            |p| p.dags.iter().any(|d| d.compact_records().is_some()),
+            session,
+            packed_room,
+            |s, old| packed_gone.note(old.release(s)),
+        ))?;
+        ok = ok || packed_ok;
+    }
+    let ev_after = wide.stats().evictions
+        + prefill.stats().evictions
+        + decode.stats().evictions
+        + mtp.stats().evictions
+        + packed.stats().evictions;
+    let freed = ev_after.saturating_sub(ev_before);
+    if profile_enabled && freed > 0 {
+        write_stage_stderr_line(&format!(
+            "[PROFILE evict_tables stage {rank} reason={reason}] freed={freed} free_runs={} largest_runs={} wide={} prefill={} decode={} mtp={} tier={mode:?}\n",
+            session.free_compact_table_runs(),
+            session.largest_compact_table_runs(),
+            wide.stats().entries,
+            prefill.stats().entries,
+            decode.stats().entries,
+            mtp.stats().entries,
+        ));
+    }
+    Ok(ok)
+}
+
 /// Single plain windows use the actual owner allocation. Discovery can decline before staging
 /// anything. Split programs keep their own lowering and release all partial DAGs on failure.
 // TODO(proof #1217): only a pure discovery refusal can enter the conservative path after a probe.
@@ -1033,23 +1125,56 @@ fn prepare_stage_program<T>(
     mut compile: impl FnMut(&mut DagSession, Admission) -> Result<T, PrepareError>,
 ) -> Result<T, String> {
     // (ahead of a prompt, prompt programs stay and the wide ones go; the pool pin gives up prompts first)
-    let mut reclaim = |live: &mut LiveCardSession, request: ReclaimMode| {
-        let gone = Released::default();
-        if matches!((&request, &mode), (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true }))
-            && gone.behind(prefill.release_unpinned_if_idle(&live.sram_guard, &[], |old| gone.note(old.release(&mut live.session))))? > 0
-        {
-            return Ok(true);
+    let mut reclaim = |live: &mut LiveCardSession, target: ReclaimTarget| match target {
+        ReclaimTarget::CommandPages(request) => {
+            let gone = Released::default();
+            if matches!(
+                (&request, &mode),
+                (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true })
+            ) && gone.behind(prefill.release_unpinned_if_idle(
+                &live.sram_guard,
+                &[],
+                |old| gone.note(old.release(&mut live.session)),
+            ))? > 0
+            {
+                return Ok(true);
+            }
+            reclaim_step_pages(
+                live,
+                request,
+                rank,
+                reason,
+                profile_enabled,
+                wide,
+                prefill,
+                decode,
+                mtp,
+                packed,
+                beside,
+                !matches!(mode, PrepareMode::Prompt),
+            )
         }
-        reclaim_step_pages(
-            live, request, rank, reason, profile_enabled, wide, prefill, decode, mtp, packed, beside,
-            !matches!(mode, PrepareMode::Prompt),
-        )
+        ReclaimTarget::CompactTables { mode: request, before } => reclaim_step_compact_tables(
+            live,
+            request,
+            before,
+            rank,
+            reason,
+            profile_enabled,
+            wide,
+            prefill,
+            decode,
+            mtp,
+            packed,
+            beside,
+        ),
     };
     if matches!(mode, PrepareMode::Step { demand: true }) {
-        if let Some(program) = try_single_or_flush(
+        if let Some(program) = try_single_or_flush_with_tables(
             live,
             |s| &s.sram_guard,
             |s| s.session.free_command_pages(),
+            |s| (s.session.free_compact_table_runs(), s.session.largest_compact_table_runs()),
             |s| compile(&mut s.session, Admission::Single),
             &mut reclaim,
         )? {
@@ -1058,13 +1183,15 @@ fn prepare_stage_program<T>(
     }
     // Split compilers stage before preparing DAGs and release partial programs on failure.
     // TODO(proof #1217): retry a released sequence only on a room refusal, keeping the same pinned and spared keys.
-    try_single_or_flush(
+    try_single_or_flush_with_tables(
         live,
         |s| &s.sram_guard,
         |s| s.session.free_command_pages(),
+        |s| (s.session.free_compact_table_runs(), s.session.largest_compact_table_runs()),
         |s| compile(&mut s.session, Admission::Conservative),
         reclaim,
-    )?.ok_or_else(|| "unexpected split during conservative preparation".into())
+    )?
+    .ok_or_else(|| "unexpected split during conservative preparation".into())
 }
 
 /// Releases every unpinned, non-spared entry across all four stage caches as a last-resort retry
@@ -1109,3 +1236,8 @@ fn release_all_caches_sparing(
 #[cfg(feature = "rapid-stage")]
 #[path = "../../../rapid/mod.rs"]
 pub mod rapid;
+
+#[cfg(test)]
+pub(in crate::engine::nemochonk) mod reclaim_for_tests {
+    pub(in crate::engine::nemochonk) use super::reclaim::idle_compact_tables;
+}

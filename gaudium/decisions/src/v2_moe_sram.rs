@@ -124,3 +124,46 @@ pub fn v2_moe_wave_route_off(
     let off = w2_base.checked_add(rel)?;
     u32::try_from(off).ok()
 }
+
+/// Largest positive wave count `c_waves <= max_c_waves` whose per-chunk 4-byte route words
+/// (`c_waves * words_per_wave`) form an exact multiple of 32 words (128-byte eDMA cache line).
+#[inline]
+pub const fn v2_moe_staged_chunk_waves(max_c_waves: u32, words_per_wave: u32) -> Option<u32> {
+    if words_per_wave == 0 {
+        return None;
+    }
+    let step = if words_per_wave % 32 == 0 {
+        1
+    } else if words_per_wave % 16 == 0 {
+        2
+    } else if words_per_wave % 8 == 0 {
+        4
+    } else if words_per_wave % 4 == 0 {
+        8
+    } else if words_per_wave % 2 == 0 {
+        16
+    } else {
+        32
+    };
+    if max_c_waves < step {
+        return None;
+    }
+    Some((max_c_waves / step) * step)
+}
+
+/// 128-byte-aligned eDMA transfer length in bytes covering `chunk_words` (`1..=max_chunk_words`)
+/// inside an active route window of `max_chunk_words` words (`max_chunk_words % 32 == 0`).
+#[inline]
+pub fn v2_moe_staged_copy_bytes(chunk_words: u32, max_chunk_words: u32) -> Option<u32> {
+    if chunk_words == 0 || chunk_words > max_chunk_words || max_chunk_words % 32 != 0 {
+        return None;
+    }
+    let rem = chunk_words % 32;
+    let aligned_words = if rem == 0 {
+        u64::from(chunk_words)
+    } else {
+        u64::from(chunk_words) + u64::from(32 - rem)
+    };
+    let bytes = aligned_words.checked_mul(4)?;
+    u32::try_from(bytes).ok()
+}

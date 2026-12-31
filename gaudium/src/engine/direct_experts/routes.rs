@@ -115,6 +115,9 @@ pub(crate) struct Routes {
     /// Growable `[lead, cap_routed, at]` slab per user for programs whose routed run sits at the
     /// end (`behind == 0`), so ragged sweeps share one bounded slab regardless of `routed` count.
     trailing: BTreeMap<RouteUser, [u64; 3]>,
+    /// Growable `[cap_words, at]` staging slab per user for multi-chunk route tables written once
+    /// by the pre-routing planner and copied per chunk into `trailing` via eDMA.
+    staging: BTreeMap<RouteUser, [u64; 2]>,
     user: RouteUser,
 }
 
@@ -291,6 +294,52 @@ impl Routes {
         self.taken += bytes;
         self.trailing.insert(key, [lead, cap_routed, at]);
         Ok(at + 4 * (lead - u64::from(before)))
+    }
+
+    /// Growable 128-byte-aligned staging slab inside the route arena for multi-chunk route words
+    /// written once by a pre-routing kernel and copied per chunk into [`Self::trailing`]. Never
+    /// bound directly as a `CompactTrain::routes()` span, and strictly disjoint from [`Self::table`],
+    /// [`Self::around`], and [`Self::trailing`].
+    // TODO(proof #1217): `[at .. at + bytes)` is 128-byte aligned, has `bytes >= 4 * words`,
+    // never overlaps any `trailing`, `around`, or `tables` span, and never exceeds the route arena.
+    pub(crate) fn staging(&mut self, words: u32) -> Result<Span> {
+        let line = CACHE_LINE / 4;
+        let need = u64::from(words).max(1).next_multiple_of(line);
+        let key = self.user;
+        let storage = self.storage()?;
+        if let Some([cap_words, at]) = self.staging.get(&key).copied() {
+            if cap_words >= need {
+                let bytes = (4 * need).next_multiple_of(CACHE_LINE);
+                return Ok(storage.subspan(at, bytes)?);
+            }
+        }
+        let prev = self.staging.get(&key).map_or(0, |r| r[0]);
+        let seed = 8_192u64.max(line);
+        let grown = need.max(2 * prev).max(seed);
+        let limit = storage.bytes();
+        let bytes_of = |w: u64| w.checked_mul(4).map(|b| b.next_multiple_of(CACHE_LINE));
+        let (cap_words, bytes) = match bytes_of(grown)
+            .and_then(|b| self.taken.checked_add(b).map(|end| (b, end)))
+            .filter(|&(_, end)| end <= limit)
+        {
+            Some((b, _)) => (grown, b),
+            None => {
+                let b = bytes_of(need).ok_or_else(|| format!("overflow in {NO_WORDS}"))?;
+                let end = self
+                    .taken
+                    .checked_add(b)
+                    .ok_or_else(|| format!("overflow in {NO_WORDS}"))?;
+                if end > limit {
+                    return Err(format!("{end} bytes of {NO_WORDS}").into());
+                }
+                (need, b)
+            }
+        };
+        let at = self.taken;
+        self.taken += bytes;
+        self.staging.insert(key, [cap_words, at]);
+        let req_bytes = (4 * need).next_multiple_of(CACHE_LINE);
+        Ok(storage.subspan(at, req_bytes)?)
     }
 
     /// Bytes reserved in the route arena so far.

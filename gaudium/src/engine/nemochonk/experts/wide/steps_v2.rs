@@ -196,6 +196,13 @@ impl<'a> V2Steps<'a> {
         }
     }
 
+    /// Output span where `V2RoutePlanR` / `V2PlanPlaceR` publishes all `vc.total_route_words`
+    /// (`staging` when multi-chunk route staging is active, otherwise `routed_span` directly).
+    fn route_plan_output(&self) -> Option<(V2CompactPlan, Span)> {
+        self.v2_compact
+            .map(|(vc, active)| (vc, vc.staged_routes.unwrap_or(active)))
+    }
+
     /// Picks the experts of every row and plans the slots, up to the last pass where there are three.
     pub(super) fn route(&self, router: Vec<usize>, nodes: &mut Vec<Node>) -> Result<SlotPlan, String> {
         let (cfg, vp, sc) = (self.cfg, &self.vp, &self.sc);
@@ -210,7 +217,7 @@ impl<'a> V2Steps<'a> {
         )?;
         let routed = push(nodes, l, router);
         if !vp.use_3pass_plan {
-            let l = if let Some((vc, routed_span)) = self.v2_compact {
+            let l = if let Some((vc, route_out)) = self.route_plan_output() {
                 self.launcher.launch(
                     K::V2RoutePlanR,
                     &[
@@ -221,7 +228,7 @@ impl<'a> V2Steps<'a> {
                         (self.bind(sc.slot_map)?, &[4, kr, rows]),
                         (rw_sorted, &[kr, rows]),
                         (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                        (routed_span, &[vc.total_route_words]),
+                        (route_out, &[vc.total_route_words]),
                     ],
                     &[vp.h_shift | (vp.d_lat << 16), vp.n_slots, vc.pack_wc(vp.w_exp)],
                     space_1d(1)?,
@@ -273,7 +280,7 @@ impl<'a> V2Steps<'a> {
         let g = WIDE_GROUP_CORES.min(rows);
         let pack_hd = vp.h_shift | (vp.d_lat << 16);
         let pack_ts = rows.div_ceil(g) | (vp.n_slots.div_ceil(g) << 16);
-        let l = if let Some((vc, routed_span)) = self.v2_compact {
+        let l = if let Some((vc, route_out)) = self.route_plan_output() {
             self.launcher.launch(
                 K::V2PlanPlaceR,
                 &[
@@ -283,7 +290,7 @@ impl<'a> V2Steps<'a> {
                     (self.bind(sc.row_map)?, &[vp.m_total()]),
                     (self.bind(sc.slot_map)?, &[4, kr, rows]),
                     (self.bind(sc.slot_meta)?, &[4, vp.n_slots]),
-                    (routed_span, &[vc.total_route_words]),
+                    (route_out, &[vc.total_route_words]),
                 ],
                 &[pack_hd, vp.n_slots, pack_ts, vc.pack_wc(vp.w_exp)],
                 space_1d(g)?,
@@ -543,13 +550,17 @@ impl<'a> V2Steps<'a> {
         let Some((vc, routed_span)) = self.v2_compact else {
             return Ok(None);
         };
-        let chunk_word_base = crate::decisions::v2_moe_chunk_route_words(
-            w0,
-            self.vp.w_exp,
-            vc.w1_cols,
-            vc.w2_cols,
-        )
-        .ok_or("V2 chunk route base overflow")?;
+        let chunk_word_base = if vc.staged_routes.is_some() {
+            0
+        } else {
+            crate::decisions::v2_moe_chunk_route_words(
+                w0,
+                self.vp.w_exp,
+                vc.w1_cols,
+                vc.w2_cols,
+            )
+            .ok_or("V2 chunk route base overflow")?
+        };
         let wave_word_off = crate::decisions::v2_moe_wave_route_off(
             chunk_word_base,
             dw,

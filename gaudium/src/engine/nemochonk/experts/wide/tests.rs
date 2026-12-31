@@ -2209,11 +2209,14 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                     // At H=64 (M=128) with Rows::Short, both w1 and w2 collapse to 1 column tile,
                     // and compilation requires CAP_COMPACT_ROWS_128.
                     assert_eq!([vc64.w1_cols, vc64.w2_cols], [1, 1]);
-                    let reuse = s_h64.reuse_spans(0);
+                    let compact_pi = (0..s_h64.program_count())
+                        .find(|&pi| s_h64.is_v2_compact_program(pi))
+                        .expect("H=64 schedule must emit at least one Compact MME sub-program");
+                    let reuse = s_h64.reuse_spans(compact_pi);
                     let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
                     let nodes = s_h64
                         .emit_program(
-                            0,
+                            compact_pi,
                             &host,
                             &cfg,
                             &w_spans,
@@ -2413,7 +2416,13 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                     assert!(sched.v2_posts_alone());
                     let n_p = sched.program_count();
                     assert!(n_p >= 2);
-                    assert!(sched.is_v2_compact_program(0));
+                    if vc.staged_routes.is_some() {
+                        assert!(!sched.is_v2_compact_program(0));
+                        assert!(sched.is_v2_edma_program(1));
+                        assert!(sched.is_v2_compact_program(2));
+                    } else {
+                        assert!(sched.is_v2_compact_program(0));
+                    }
                     assert!(!sched.is_v2_compact_program(n_p - 1));
 
                     for chain in [false, true] {
@@ -2421,6 +2430,7 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                         assert!(groups.iter().cloned().flatten().eq(0..n_p));
                         assert_eq!(groups.last(), Some(&((n_p - 1)..n_p)));
                         let mut routed_pages = 0usize;
+                        let mut checked_reports_reject = false;
                         for group in &groups {
                             let reuse = sched.reuse_spans(group.start);
                             let nodes = if group.len() > 1 {
@@ -2446,7 +2456,23 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                                         "{label} {prec:?} live={d_exp_live} T={t} chain={chain} {group:?} with_tiled_reuse: {e:?}"
                                     )
                                 });
-                            if sched.is_v2_compact_program(group.start) {
+                            if sched.is_v2_edma_program(group.start) {
+                                assert_eq!(group.len(), 1);
+                                let edma_dag = Dag::new(
+                                    &wired,
+                                    &data_buffers,
+                                    commands,
+                                    &staged,
+                                    &pool,
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} {prec:?} live={d_exp_live} T={t} {group:?} edma compile: {e:?}"
+                                    )
+                                });
+                                assert_eq!(edma_dag.compact_records(), None);
+                                routed_pages += edma_dag.command_pages();
+                            } else if sched.is_v2_compact_program(group.start) {
                                 let owner = CompactOwner {
                                     table: table_buf,
                                     depth: 128,
@@ -2472,7 +2498,8 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
                                     dag.window_increments()
                                 );
                                 routed_pages += dag.command_pages();
-                                if group.start == 0 && t == 1024 && !chain {
+                                if !checked_reports_reject && t == 1024 && !chain {
+                                    checked_reports_reject = true;
                                     // Reports-only (0x7ff without CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES)
                                     // must fail closed on SRAM-B FP32 CompactTrain!
                                     let reports_only = CompactOwner {
@@ -2622,4 +2649,557 @@ fn v2_compact_ragged_sweep_preserves_route_arena_and_falls_back_when_full() {
     )
     .unwrap();
     assert!(!fallback.has_v2_compact(), "exhausted route arena must fall back cleanly to static V2");
+}
+
+/// Regression for #1584: reproduces Flash Stage 0 (`9` MoE blocks with 9 distinct `d_exp_live`
+/// widths up to `7,168` at `T = 1,024`) against a faithful 128-byte-line best-fit + refcounted
+/// `share_identical_tables` model of the SDK's `512 KiB` (`4,096`-line / `8,192`-run) Compact MME
+/// table pool, AND exercises constrained-pool mid-block rollback, idle table-only reclamation, and
+/// fragmentation coalescing without evicting pinned live work or zero-table programs.
+#[test]
+fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
+    use super::pieces::SubProg;
+    use crate::engine::multi_card::{
+        program_cache::PreparedProgramCache, sram_guard::SramFlightGuard,
+    };
+    use crate::engine::nemochonk::cards::{
+        decode_cache::{
+            DecodeProgramKey, ExpertClass, MtpDraftHeadMode, MtpProgramKey, MtpProgramKind,
+            WideMoeCacheKey,
+        },
+        direct_stage::reclaim_for_tests::idle_compact_tables,
+        prefill_cache::PrefillProgramKey,
+        window_fit_for_tests::{
+            try_single_or_flush_with_tables, undone, PrepareError, ReclaimTarget,
+        },
+    };
+    use g2cf_exec::packets::{dag::CompactOwner, PacketError, SyncPool};
+    use std::ops::Range;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TableSig {
+        d_exp_live: u32,
+        records: u32,
+        route_base: u64,
+        w_cnt: u32,
+        with_pre: bool,
+    }
+
+    struct SimTableSlot {
+        id: u64,
+        lines: Range<usize>,
+        sig: TableSig,
+        refcount: usize,
+    }
+
+    struct SimSession {
+        guard: SramFlightGuard,
+        pool: SimCompactTablePool,
+    }
+
+    struct SimCompactTablePool {
+        owner: Vec<u64>,
+        slots: Vec<SimTableSlot>,
+        next_id: u64,
+        free_cmd_pages: usize,
+    }
+
+    impl SimCompactTablePool {
+        fn new(total_runs: usize) -> Self {
+            assert_eq!(total_runs % 2, 0);
+            Self {
+                owner: vec![0; total_runs / 2],
+                slots: Vec::new(),
+                next_id: 1,
+                free_cmd_pages: 21_947,
+            }
+        }
+
+        fn holes(&self) -> Vec<Range<usize>> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < self.owner.len() {
+                if self.owner[i] == 0 {
+                    let start = i;
+                    while i < self.owner.len() && self.owner[i] == 0 {
+                        i += 1;
+                    }
+                    out.push(start..i);
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        fn free_runs(&self) -> usize {
+            self.holes().iter().map(Range::len).sum::<usize>() * 2
+        }
+
+        fn largest_runs(&self) -> usize {
+            let lines = self.holes().iter().map(Range::len).max().unwrap_or(0);
+            (lines * 2).min(512)
+        }
+
+        fn alloc(&mut self, sig: TableSig) -> Result<u64, PacketError> {
+            if let Some(slot) = self
+                .slots
+                .iter_mut()
+                .find(|s| s.refcount > 0 && s.sig == sig)
+            {
+                slot.refcount += 1;
+                return Ok(slot.id);
+            }
+            let need_lines = (sig.records as usize).div_ceil(2);
+            let hole = self
+                .holes()
+                .into_iter()
+                .filter(|h| h.len() >= need_lines)
+                .min_by_key(Range::len)
+                .ok_or(PacketError::CompactTableSpace)?;
+            let id = self.next_id;
+            self.next_id += 1;
+            let lines = hole.start..hole.start + need_lines;
+            self.owner[lines.clone()].fill(id);
+            self.slots.push(SimTableSlot {
+                id,
+                lines,
+                sig,
+                refcount: 1,
+            });
+            Ok(id)
+        }
+
+        fn release_handle(&mut self, id: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
+            let Some(id) = id else {
+                return Ok(());
+            };
+            let pos = self
+                .slots
+                .iter()
+                .position(|s| s.id == id && s.refcount > 0)
+                .ok_or("double or unknown Compact table release")?;
+            self.slots[pos].refcount -= 1;
+            if self.slots[pos].refcount == 0 {
+                let lines = self.slots[pos].lines.clone();
+                self.owner[lines].fill(0);
+                self.slots.remove(pos);
+            }
+            Ok(())
+        }
+
+        fn release_bundle(
+            &mut self,
+            handles: Vec<Option<u64>>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            for h in handles {
+                self.release_handle(h)?;
+            }
+            Ok(())
+        }
+    }
+
+    let spec = flash_spec_for_tests();
+    let moe_block = spec
+        .blocks
+        .iter()
+        .find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+        .expect("Flash MoE block");
+    let cfg = MoeBlockConfig::from_block_with_precision(&spec, moe_block, DensePrecision::Bf16).unwrap();
+    let sram_arena = Arena::sram(SRAM_SIZE)
+        .unwrap()
+        .backing()
+        .subspan(0, 46 << 20)
+        .unwrap();
+    let opts = WideMoeOptions {
+        storage: BankStorage::SramBDoubleBuffer { sram_arena },
+        scales_normal: [true, true],
+    };
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+
+    let auth = host_table(&DEFS, None).unwrap();
+    let code = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let staged: Vec<_> = auth
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+        .collect();
+    let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
+    let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
+    let words_buf = control.persistent(ROUTE_ARENA, 4096).unwrap();
+    let table_buf = control.persistent(512 << 10, 4096).unwrap();
+    let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24).unwrap();
+
+    let mut data = Arena::hbm(0x1001_6020_0000_0000, 128 << 30).unwrap();
+    let max_sc = super::chain::chained_scratch(&cfg, 1024, 32).unwrap();
+    let sc_span = data.persistent(max_sc, CACHE_LINE).unwrap();
+    let row_max = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+    let r_bi = data.persistent(row_max, CACHE_LINE).unwrap();
+    let r_pm = data.persistent(row_max, CACHE_LINE).unwrap();
+    let r_out = data.persistent(row_max, CACHE_LINE).unwrap();
+    let w_span = data
+        .persistent(cfg.weights_plan.total_bytes, CACHE_LINE)
+        .unwrap();
+    let w_spans = cfg.weights_plan.bind(w_span).unwrap();
+
+    // 9 distinct Stage-0 `d_exp_live` widths (worst-case distinctness across all 9 Stage-0 blocks).
+    let stage0_blocks: [(usize, u32); 9] = [
+        (0, 7168),
+        (2, 6144),
+        (5, 6656),
+        (7, 6912),
+        (9, 6400),
+        (10, 5888),
+        (11, 5632),
+        (12, 5376),
+        (13, 5120),
+    ];
+    let block_v2: Vec<(usize, u32, V2Fp8WeightSpans)> = stage0_blocks
+        .into_iter()
+        .map(|(blk, d_live)| (blk, d_live, v2_weights(&mut data, &cfg, d_live, false)))
+        .collect();
+    let data_buffers = [data.backing(), sram_arena, words_buf];
+    let launch_buffers = [data.backing(), sram_arena, words_buf, code];
+    let host = HostLauncher {
+        buffers: &launch_buffers,
+        code_base: code,
+        auth: &auth,
+    };
+
+    // Build and compile every sub-program of `(blk, d_live, rows)` through the real SDK offline
+    // builders, returning the exact sequence of `Option<TableSig>` per sub-program.
+    let mut routes = Routes::new(words_buf);
+    let compile_sigs = |routes: &mut Routes, d_live: u32, v2s: V2Fp8WeightSpans, rows: u32| -> Vec<Option<TableSig>> {
+        let sched = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+            &cfg,
+            sc_span,
+            Some(routes),
+            [sram_b_caps, sram_b_caps],
+            rows,
+            opts,
+            WideMoeBackend::V2Fp8(v2s),
+            32,
+        )
+        .unwrap();
+        assert!(sched.has_v2_compact());
+        let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(rows) * 2;
+        let streams = [
+            r_bi.subspan(0, row_b).unwrap(),
+            r_pm.subspan(0, row_b).unwrap(),
+            r_out.subspan(0, row_b).unwrap(),
+        ];
+        let owner = CompactOwner {
+            table: table_buf,
+            depth: 128,
+            caps: sram_b_caps,
+        };
+        let mut sigs = Vec::with_capacity(sched.program_count());
+        for pi in 0..sched.program_count() {
+            let reuse = sched.reuse_spans(pi);
+            let nodes = sched
+                .emit_program(pi, &host, &cfg, &w_spans, streams[0], streams[1], streams[2])
+                .unwrap();
+            let wired = Dag::with_tiled_reuse(nodes, &data_buffers, reuse).unwrap();
+            if sched.is_v2_edma_program(pi) {
+                let dag = Dag::new(&wired, &data_buffers, commands, &staged, &pool).unwrap();
+                assert_eq!(dag.compact_records(), None);
+                sigs.push(None);
+            } else if sched.is_v2_compact_program(pi) {
+                let dag = Dag::new_tiled_mixed_routed_reusing(
+                    &wired,
+                    &data_buffers,
+                    reuse,
+                    commands,
+                    &staged,
+                    &pool,
+                    owner,
+                )
+                .unwrap();
+                let records = dag.compact_records().expect("Compact records");
+                let SubProg::V2Chunk(chunk) = sched.subprogs[pi] else {
+                    panic!("expected V2Chunk");
+                };
+                sigs.push(Some(TableSig {
+                    d_exp_live: d_live,
+                    records,
+                    route_base: sched.routed_span.address(),
+                    w_cnt: chunk.w_cnt,
+                    with_pre: chunk.with_pre,
+                }));
+            } else {
+                let _ = Dag::tiled_window_pages(&wired, reuse, 128).unwrap();
+                sigs.push(None);
+            }
+        }
+        sigs
+    };
+
+    // 1. Precompute authentic SDK-compiled table signatures for all 9 Stage-0 blocks at T=1024
+    //    plus tail widths T=512 and T=256.
+    let sigs_1024: Vec<(usize, Vec<Option<TableSig>>)> = block_v2
+        .iter()
+        .map(|&(blk, d_live, v2s)| (blk, compile_sigs(&mut routes, d_live, v2s, 1024)))
+        .collect();
+    let sigs_512: Vec<(usize, Vec<Option<TableSig>>)> = block_v2[..4]
+        .iter()
+        .map(|&(blk, d_live, v2s)| (blk, compile_sigs(&mut routes, d_live, v2s, 512)))
+        .collect();
+    let sigs_256: Vec<(usize, Vec<Option<TableSig>>)> = block_v2[..4]
+        .iter()
+        .map(|&(blk, d_live, v2s)| (blk, compile_sigs(&mut routes, d_live, v2s, 256)))
+        .collect();
+    assert!(
+        routes.taken_bytes() <= 128 * 1024,
+        "staged multi-chunk routes used {} B (expected <= 128 KiB)",
+        routes.taken_bytes()
+    );
+
+    // 2. Verify ALL 9 distinct Stage-0 blocks at T=1024 fit simultaneously inside the real
+    //    8,192-run (512 KiB) SDK Compact table pool with comfortable headroom!
+    {
+        let mut full_pool = SimCompactTablePool::new(8_192);
+        let mut all_handles = Vec::new();
+        for (blk, sigs) in &sigs_1024 {
+            let mut handles = Vec::with_capacity(sigs.len());
+            for (pi, sig) in sigs.iter().enumerate() {
+                let h = match sig {
+                    Some(s) => Some(
+                        full_pool
+                            .alloc(s.clone())
+                            .unwrap_or_else(|e| panic!("8,192-run pool failed at blk {blk} p={pi}: {e}")),
+                    ),
+                    None => None,
+                };
+                handles.push(h);
+            }
+            all_handles.push(handles);
+        }
+        let used_runs = 8_192 - full_pool.free_runs();
+        assert!(
+            used_runs <= 6_400,
+            "9 distinct Stage-0 blocks at T=1024 used {used_runs} runs (expected <= 6,400 of 8,192)"
+        );
+        for h in all_handles {
+            full_pool.release_bundle(h).unwrap();
+        }
+        assert_eq!(full_pool.free_runs(), 8_192);
+    }
+
+    // 3. Constrained-pool stress (2,048 runs = 1/4 of SDK pool): forces genuine mid-block
+    //    `PacketError::CompactTableSpace` after partial sub-programs have already allocated lines,
+    //    verifying clean rollback of partial sub-programs, zero eviction of pinned or zero-table
+    //    caches, and clean fragmentation coalescing across T=1024 -> T=512 -> T=256 -> T=1024.
+    let mut tight_session = SimSession {
+        guard: SramFlightGuard::default(),
+        pool: SimCompactTablePool::new(2_048),
+    };
+    let mut wide_cache: PreparedProgramCache<WideMoeCacheKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(32);
+    let mut prompt_cache: PreparedProgramCache<PrefillProgramKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(16);
+    let mut decode_cache: PreparedProgramCache<DecodeProgramKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(32);
+    let mut mtp_cache: PreparedProgramCache<MtpProgramKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(16);
+
+    // Populate zero-table prompt, hot writing decode, and MTP entries: none of these may be evicted!
+    let p_key_1024 = PrefillProgramKey {
+        full_only: false,
+        lane: 0,
+        sub_rows: 1024,
+        border_row_offset: 0,
+        ctx_bucket: 8192,
+        state_parity: 0,
+        conv_slot_in: 0,
+        want_all_hidden: false,
+        want_last_row_head: false,
+        expert_class: ExpertClass::Reading,
+    };
+    prompt_cache.insert_miss(p_key_1024, vec![None], |_| {});
+    prompt_cache.pin(p_key_1024);
+    for sub_rows in [1u32, 3, 4] {
+        decode_cache.insert_miss(
+            DecodeProgramKey {
+                lane: 0,
+                sub_rows,
+                border_row_offset: 0,
+                ctx_bucket: 8192,
+                want_all_logits: false,
+                expert_class: ExpertClass::Writing,
+            },
+            vec![None],
+            |_| {},
+        );
+    }
+    mtp_cache.insert_miss(
+        MtpProgramKey {
+            lane: 0,
+            ctx_bucket: 8192,
+            kind: MtpProgramKind::DraftChain {
+                depth: 3,
+                head_mode: MtpDraftHeadMode::FullFp8,
+                searched: false,
+            },
+        },
+        vec![None],
+        |_| {},
+    );
+
+    let mut partial_rollbacks = 0usize;
+    let run_pass = |sess: &mut SimSession,
+                    wide: &mut PreparedProgramCache<WideMoeCacheKey, Vec<Option<u64>>>,
+                    prompt: &mut PreparedProgramCache<PrefillProgramKey, Vec<Option<u64>>>,
+                    decode: &mut PreparedProgramCache<DecodeProgramKey, Vec<Option<u64>>>,
+                    mtp: &mut PreparedProgramCache<MtpProgramKey, Vec<Option<u64>>>,
+                    sub_rows: u32,
+                    blocks: &[(usize, Vec<Option<TableSig>>)],
+                    rollbacks: &mut usize| {
+        for (blk, sigs) in blocks {
+            let key = WideMoeCacheKey {
+                block_idx: *blk,
+                sub_rows,
+                expert_class: ExpertClass::Reading,
+                r_block_in_addr: r_bi.address(),
+                r_post_mixer_addr: r_pm.address(),
+                r_out_addr: r_out.address(),
+                scratch_addr: sc_span.address(),
+            };
+            if !wide.contains(&key) {
+                let handles = try_single_or_flush_with_tables(
+                    sess,
+                    |s| &s.guard,
+                    |s| s.pool.free_cmd_pages,
+                    |s| (s.pool.free_runs(), s.pool.largest_runs()),
+                    |s| {
+                        let free_before = s.pool.free_runs();
+                        let mut built = Vec::with_capacity(sigs.len());
+                        for (pi, sig) in sigs.iter().enumerate() {
+                            match sig {
+                                Some(ts) => match s.pool.alloc(ts.clone()) {
+                                    Ok(id) => built.push(Some(id)),
+                                    Err(e) => {
+                                        let had_partial = built.iter().any(Option::is_some);
+                                        let msg = undone(
+                                            format!(
+                                                "WideMoe blk {blk} T={sub_rows} p={pi}/{}: prepare mixed WideMoe sub-program {pi}: {e}",
+                                                sigs.len()
+                                            ),
+                                            s.pool.release_bundle(built),
+                                        );
+                                        if had_partial {
+                                            *rollbacks += 1;
+                                            assert_eq!(
+                                                s.pool.free_runs(),
+                                                free_before,
+                                                "partial sub-program rollback leaked Compact table runs"
+                                            );
+                                        }
+                                        return Err(PrepareError::released(msg));
+                                    }
+                                },
+                                None => built.push(None),
+                            }
+                        }
+                        Ok(built)
+                    },
+                    |s, target| match target {
+                        ReclaimTarget::CommandPages(_) => {
+                            panic!("unexpected command-page reclaim during CompactTableSpace")
+                        }
+                        ReclaimTarget::CompactTables { mode, before } => idle_compact_tables(
+                            mode,
+                            &s.guard,
+                            &mut s.pool,
+                            |p| p.free_runs() > before.0 || p.largest_runs() > before.1,
+                            wide,
+                            prompt,
+                            decode,
+                            mtp,
+                            &[],
+                            &[],
+                            |v| v.iter().any(Option::is_some),
+                            |v| v.iter().any(Option::is_some),
+                            |v| v.iter().any(Option::is_some),
+                            |v| v.iter().any(Option::is_some),
+                            |p, old| p.release_bundle(old).unwrap(),
+                            |p, old| p.release_bundle(old).unwrap(),
+                            |p, old| p.release_bundle(old).unwrap(),
+                            |p, old| p.release_bundle(old).unwrap(),
+                        ),
+                    },
+                )
+                .unwrap_or_else(|e| panic!("constrained pool failed at blk {blk} T={sub_rows}: {e}"))
+                .unwrap();
+                wide.try_insert_miss(key, handles, &[], |old| {
+                    tight_pool_unreachable(old);
+                })
+                .unwrap();
+            }
+            // Pin while "executing" so live work cannot be evicted, then unpin after execution.
+            wide.pin(key);
+            assert!(wide.get_hit(&key).is_some());
+            wide.unpin(key);
+        }
+    };
+    fn tight_pool_unreachable(_: Vec<Option<u64>>) {
+        panic!("wide_cache capacity 32 exceeded unexpectedly");
+    }
+
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        1024,
+        &sigs_1024,
+        &mut partial_rollbacks,
+    );
+    prompt_cache.unpin(p_key_1024);
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        512,
+        &sigs_512,
+        &mut partial_rollbacks,
+    );
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        256,
+        &sigs_256,
+        &mut partial_rollbacks,
+    );
+    prompt_cache.pin(p_key_1024);
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        1024,
+        &sigs_1024,
+        &mut partial_rollbacks,
+    );
+    prompt_cache.unpin(p_key_1024);
+
+    assert!(
+        partial_rollbacks > 0,
+        "expected constrained 2,048-run pool to exercise mid-block partial rollback"
+    );
+    assert!(wide_cache.stats().evictions > 0);
+    assert_eq!(prompt_cache.stats().evictions, 0, "zero-table prompt_cache must never be evicted");
+    assert_eq!(decode_cache.stats().evictions, 0, "zero-table decode_cache must never be evicted");
+    assert_eq!(mtp_cache.stats().evictions, 0, "zero-table mtp_cache must never be evicted");
+
+    wide_cache.release_all(|old| tight_session.pool.release_bundle(old).unwrap());
+    assert_eq!(tight_session.pool.free_runs(), 2_048);
 }

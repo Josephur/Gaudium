@@ -83,6 +83,7 @@ pub(super) struct V2CompactPlan {
     pub(super) w2_cols: u32,
     pub(super) max_waves_per_dag: u32,
     pub(super) total_route_words: u32,
+    pub(super) staged_routes: Option<Span>,
 }
 
 impl V2CompactPlan {
@@ -462,19 +463,22 @@ impl WideMoeSchedule {
         let compact_attempt = if let (Some(routes), Some([w1_cols, w2_cols])) = (routes, compact_cols)
         {
             let runs_pw = w1_cols + w2_cols;
-            let max_waves = crate::decisions::v2_moe_max_waves_per_dag(
+            let words_pw = v2_plan
+                .w_exp
+                .checked_mul(runs_pw)
+                .ok_or("V2 compact words_per_wave overflow")?;
+            let max_waves_with_pre = crate::decisions::v2_moe_max_waves_per_dag(
                 runs_pw,
                 2,
                 g2cf_proto::mme_indirect::COMPACT_MAX_RUNS,
             )
             .ok_or("V2 compact runs_per_wave exceeds run table")?;
-            let c_waves = (v2_plan.c_slots / v2_plan.w_exp).min(max_waves).max(1);
-            let eff_c_slots = c_waves * v2_plan.w_exp;
-            let down = match cfg.latent_precision {
-                DensePrecision::Bf16 => count_bf16_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
-                DensePrecision::Fp8 => count_fp8_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
-            };
-            let before_plain = count_f32_nk_tiles(rows, cfg.dim, cfg.num_experts)? + down;
+            let max_waves_no_pre = crate::decisions::v2_moe_max_waves_per_dag(
+                runs_pw,
+                0,
+                g2cf_proto::mme_indirect::COMPACT_MAX_RUNS,
+            )
+            .ok_or("V2 compact runs_per_wave exceeds run table")?;
             let total_route_words = crate::decisions::v2_moe_chunk_route_words(
                 v2_plan.n_waves,
                 v2_plan.w_exp,
@@ -482,50 +486,147 @@ impl WideMoeSchedule {
                 w2_cols,
             )
             .ok_or("V2 compact route words overflow")?;
-            if let Ok(route_table_offset) = routes.trailing(before_plain, total_route_words) {
-                let route_storage =
-                    routes.storage().map_err(|e| format!("routes.storage: {e}"))?;
-                let routed_byte_off = route_table_offset + 4 * u64::from(before_plain);
-                if !routed_byte_off.is_multiple_of(CACHE_LINE) {
-                    return Err(format!(
-                        "internal: V2 routed_byte_off {routed_byte_off} not cache-line aligned"
-                    ));
-                }
-                let routed_span = route_storage
-                    .subspan(routed_byte_off, 4 * u64::from(total_route_words))
-                    .map_err(|e| format!("V2 routed_span subspan: {e}"))?;
-
-                let n_eff_chunks = v2_plan.n_slots.div_ceil(eff_c_slots);
-                let mut subprogs = Vec::with_capacity(n_eff_chunks as usize + 1);
-                for ch in 0..n_eff_chunks {
-                    let s0 = ch * eff_c_slots;
-                    let s_cnt = eff_c_slots.min(v2_plan.n_slots - s0);
-                    subprogs.push(SubProg::V2Chunk(V2ChunkPart {
-                        s0,
-                        s_cnt,
-                        w0: s0 / v2_plan.w_exp,
-                        w_cnt: s_cnt / v2_plan.w_exp,
-                        with_pre: ch == 0,
-                        with_post: false,
-                    }));
-                }
-                subprogs.push(SubProg::V2Post);
-                Some((
-                    Some(V2CompactPlan {
-                        c_waves,
-                        w1_cols,
-                        w2_cols,
-                        max_waves_per_dag: max_waves,
-                        total_route_words,
-                    }),
-                    route_table_offset,
-                    routed_span,
-                    subprogs,
-                ))
+            let raw_no_pre = (v2_plan.c_slots / v2_plan.w_exp).min(max_waves_no_pre).max(1);
+            let staged_c_waves = if exec_class == MoeExecClass::Reading {
+                crate::decisions::v2_moe_staged_chunk_waves(raw_no_pre, words_pw)
+                    .filter(|&cw| v2_plan.n_waves >= 2 * cw)
             } else {
-                // Route arena is full: fall back cleanly to static Operation::Fp32 rather than
-                // failing mid-request compilation.
                 None
+            };
+            if let Some(c_waves) = staged_c_waves {
+                let max_chunk_words = crate::decisions::v2_moe_chunk_route_words(
+                    c_waves,
+                    v2_plan.w_exp,
+                    w1_cols,
+                    w2_cols,
+                )
+                .ok_or("V2 staged chunk route words overflow")?;
+                if let (Ok(route_table_offset), Ok(staging_span)) = (
+                    routes.trailing(0, max_chunk_words),
+                    routes.staging(total_route_words),
+                ) {
+                    let route_storage =
+                        routes.storage().map_err(|e| format!("routes.storage: {e}"))?;
+                    if !route_table_offset.is_multiple_of(CACHE_LINE) {
+                        return Err(format!(
+                            "internal: V2 staged route_table_offset {route_table_offset} not cache-line aligned"
+                        ));
+                    }
+                    let routed_span = route_storage
+                        .subspan(route_table_offset, 4 * u64::from(max_chunk_words))
+                        .map_err(|e| format!("V2 staged routed_span subspan: {e}"))?;
+                    if routed_span.overlaps(staging_span) {
+                        return Err("internal: V2 staged route window overlaps staging slab".into());
+                    }
+                    let eff_c_slots = c_waves * v2_plan.w_exp;
+                    let n_eff_chunks = v2_plan.n_slots.div_ceil(eff_c_slots);
+                    let mut subprogs = Vec::with_capacity(2 * n_eff_chunks as usize + 2);
+                    subprogs.push(SubProg::V2Pre);
+                    for ch in 0..n_eff_chunks {
+                        let s0 = ch * eff_c_slots;
+                        let s_cnt = eff_c_slots.min(v2_plan.n_slots - s0);
+                        let w0 = s0 / v2_plan.w_exp;
+                        let w_cnt = s_cnt / v2_plan.w_exp;
+                        let word_off = crate::decisions::v2_moe_chunk_route_words(
+                            w0,
+                            v2_plan.w_exp,
+                            w1_cols,
+                            w2_cols,
+                        )
+                        .ok_or("V2 staged chunk route offset overflow")?;
+                        let chunk_words = crate::decisions::v2_moe_chunk_route_words(
+                            w_cnt,
+                            v2_plan.w_exp,
+                            w1_cols,
+                            w2_cols,
+                        )
+                        .ok_or("V2 staged chunk route words overflow")?;
+                        let copy_bytes = crate::decisions::v2_moe_staged_copy_bytes(
+                            chunk_words,
+                            max_chunk_words,
+                        )
+                        .ok_or("V2 staged copy_bytes alignment check failed")?;
+                        subprogs.push(SubProg::V2RouteCopy { word_off, copy_bytes });
+                        subprogs.push(SubProg::V2Chunk(V2ChunkPart {
+                            s0,
+                            s_cnt,
+                            w0,
+                            w_cnt,
+                            with_pre: false,
+                            with_post: false,
+                        }));
+                    }
+                    subprogs.push(SubProg::V2Post);
+                    Some((
+                        Some(V2CompactPlan {
+                            c_waves,
+                            w1_cols,
+                            w2_cols,
+                            max_waves_per_dag: max_waves_no_pre,
+                            total_route_words,
+                            staged_routes: Some(staging_span),
+                        }),
+                        route_table_offset,
+                        routed_span,
+                        subprogs,
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                let c_waves = (v2_plan.c_slots / v2_plan.w_exp).min(max_waves_with_pre).max(1);
+                let eff_c_slots = c_waves * v2_plan.w_exp;
+                let down = match cfg.latent_precision {
+                    DensePrecision::Bf16 => count_bf16_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
+                    DensePrecision::Fp8 => count_fp8_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
+                };
+                let before_plain = count_f32_nk_tiles(rows, cfg.dim, cfg.num_experts)? + down;
+                if let Ok(route_table_offset) = routes.trailing(before_plain, total_route_words) {
+                    let route_storage =
+                        routes.storage().map_err(|e| format!("routes.storage: {e}"))?;
+                    let routed_byte_off = route_table_offset + 4 * u64::from(before_plain);
+                    if !routed_byte_off.is_multiple_of(CACHE_LINE) {
+                        return Err(format!(
+                            "internal: V2 routed_byte_off {routed_byte_off} not cache-line aligned"
+                        ));
+                    }
+                    let routed_span = route_storage
+                        .subspan(routed_byte_off, 4 * u64::from(total_route_words))
+                        .map_err(|e| format!("V2 routed_span subspan: {e}"))?;
+
+                    let n_eff_chunks = v2_plan.n_slots.div_ceil(eff_c_slots);
+                    let mut subprogs = Vec::with_capacity(n_eff_chunks as usize + 1);
+                    for ch in 0..n_eff_chunks {
+                        let s0 = ch * eff_c_slots;
+                        let s_cnt = eff_c_slots.min(v2_plan.n_slots - s0);
+                        subprogs.push(SubProg::V2Chunk(V2ChunkPart {
+                            s0,
+                            s_cnt,
+                            w0: s0 / v2_plan.w_exp,
+                            w_cnt: s_cnt / v2_plan.w_exp,
+                            with_pre: ch == 0,
+                            with_post: false,
+                        }));
+                    }
+                    subprogs.push(SubProg::V2Post);
+                    Some((
+                        Some(V2CompactPlan {
+                            c_waves,
+                            w1_cols,
+                            w2_cols,
+                            max_waves_per_dag: max_waves_with_pre,
+                            total_route_words,
+                            staged_routes: None,
+                        }),
+                        route_table_offset,
+                        routed_span,
+                        subprogs,
+                    ))
+                } else {
+                    // Route arena is full: fall back cleanly to static Operation::Fp32 rather than
+                    // failing mid-request compilation.
+                    None
+                }
             }
         } else {
             None
@@ -634,6 +735,11 @@ impl WideMoeSchedule {
         self.v2_compact.is_some() && matches!(self.subprogs.get(prog_idx), Some(SubProg::V2Chunk(_)))
     }
 
+    /// Returns true iff sub-program `prog_idx` is a pure 1-node compute eDMA route-staging copy.
+    pub fn is_v2_edma_program(&self, prog_idx: usize) -> bool {
+        matches!(self.subprogs.get(prog_idx), Some(SubProg::V2RouteCopy { .. }))
+    }
+
     /// Returns true iff this V2 schedule fits in one single chunk (`n_chunks == 1`, all `T = 1..=8`)
     /// and can therefore be embedded directly into a whole-stage joined `PreparedDag`.
     pub fn v2_is_single_chunk(&self) -> bool {
@@ -728,7 +834,15 @@ impl WideMoeSchedule {
         r_out: Span,
     ) -> Result<PreparedDag, String> {
         let reuse = self.reuse_spans(prog_idx);
-        if (self.is_v2() && !self.is_v2_compact_program(prog_idx)) || self.plain_prompt(prog_idx) {
+        if self.is_v2_edma_program(prog_idx) {
+            session
+                .prepare(|b| {
+                    let launcher = SessionLauncher { binder: b, kernels };
+                    self.emit_program(prog_idx, &launcher, cfg, w, r_block_in, r_post_mixer, r_out)
+                        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })
+                })
+                .map_err(|e| format!("prepare route-copy sub-program {prog_idx}: {e}"))
+        } else if (self.is_v2() && !self.is_v2_compact_program(prog_idx)) || self.plain_prompt(prog_idx) {
             session
                 .prepare_tiled_windows_reusing(reuse, |b| {
                     let launcher = SessionLauncher { binder: b, kernels };

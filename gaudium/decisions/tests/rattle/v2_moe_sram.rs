@@ -93,6 +93,43 @@ fn v2_moe_sram_decisions_match_rattle() {
         );
         seen.note("pair supports compact", sup);
         seen.note("pair refuses compact", !sup);
+
+        let max_cw = [0u32, 1, 15, 16, 21, 25, 31, 32, 42, 56, 63, 64, pick32(&mut d, 200)][d.below(13)];
+        let words_pw = [0u32, 1, 2, 4, 8, 16, 18, 21, 24, 25, 32, pick32(&mut d, 96)][d.below(12)];
+        let scw = alike(
+            || v::v2_moe_staged_chunk_waves(max_cw, words_pw),
+            || rt::staged_chunk_waves(max_cw, words_pw),
+        );
+        seen.note("staged chunk waves ok", scw.is_some());
+        seen.note("staged chunk waves refused", scw.is_none());
+
+        let max_chunk_w = [
+            0u32,
+            18,
+            32,
+            64,
+            864,
+            1024,
+            1_073_741_824,
+            (pick32(&mut d, 4096) / 32) * 32,
+            num(&mut d) as u32,
+        ][d.below(9)];
+        let chunk_w = [
+            0u32,
+            1,
+            18,
+            32,
+            432,
+            max_chunk_w,
+            max_chunk_w.saturating_add(1),
+            pick32(&mut d, 2048),
+        ][d.below(8)];
+        let scb = alike(
+            || v::v2_moe_staged_copy_bytes(chunk_w, max_chunk_w),
+            || rt::staged_copy_bytes(chunk_w, max_chunk_w),
+        );
+        seen.note("staged copy bytes ok", scb.is_some());
+        seen.note("staged copy bytes refused", scb.is_none());
     }
     seen.each_at_least(500);
 }

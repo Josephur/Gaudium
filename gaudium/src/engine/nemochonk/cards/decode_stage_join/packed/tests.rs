@@ -1274,7 +1274,6 @@ fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::p
     };
     use crate::engine::nemochonk::cards::direct_stage::{V2MoeProgramKind, V2MoeSelectionStats};
     use crate::engine::nemochonk::cards::lossless::programs::plan_unified_stage_writing as plan_unified_live;
-    use crate::engine::nemochonk::experts::direct_kernels::K;
     use g2cf_exec::packets::{dag::CompactOwner, SyncPool};
     use g2cf_proto::mme_indirect::{
         CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_ROWS_128, CAP_COMPACT_SRAM_B,
@@ -1291,23 +1290,6 @@ fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::p
             .unwrap_or_else(|e| panic!("TableTexts::load({}): {e}", dir.display()))
     });
     let n2_auth = host_table(&DEFS, table_read.as_ref()).expect("host_table(DEFS)");
-    if kernels_dir.is_some() {
-        for k in [
-            K::NcRoute,
-            K::V2RoutePlan,
-            K::V2PlanPlace,
-            K::V2RoutePlanR,
-            K::V2PlanPlaceR,
-            K::NcBf16ToFp8Row,
-            K::NcFp8DescaleBf16,
-        ] {
-            assert!(
-                !n2_auth[k.idx()].needs_h6(),
-                "{} must bind real ELF text without H6 substitution",
-                k.file()
-            );
-        }
-    }
     let n2_code = Arena::hbm(0x1001_60f8_0000_0000, n2_auth.len() as u64 * KERNEL_BYTES)
         .unwrap()
         .backing();
@@ -1697,10 +1679,12 @@ fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::p
     }
     assert_eq!(total_flash_v2, 36);
 
-    // 2. Live 1-card Nano (top_k = 16) packed 4 lanes x 4 rows (total_rows = 16):
-    //    `n_slots * 16 = 258 * 16 = 4,128 > 4,096` (`vp.n_chunks() == 2`), so every V2 MoE block
-    //    splits into `StageDecodeUnit::WideMoe`, selecting routed `CompactTrain::fp32_with_layout`
-    //    when MME SRAM-B caps are ON and falling back to `static_wide` when caps are OFF.
+    // 2. Live 1-card Nano (`top_k = 10`) packed 4 lanes x 4 rows (`total_rows = 16`) stays
+    //    single-chunk embedded static (`n_slots * 16 <= 2,592 <= 4,096`, `vp.n_chunks() == 1`)
+    //    and binds all real pinned `.o` objects. Below that, a synthetic `top_k = 16` planner
+    //    fixture (`n_slots * 16 = 258 * 16 = 4,128 > 4,096`, `vp.n_chunks() == 2`) verifies
+    //    `StageDecodeUnit::WideMoe` selection inside `PACKED_MAX_ROWS = 16` together with
+    //    expected `nc_route_gaudi2.o` (`top_k == 10`) launch-bind rejection.
     let nano = nano_spec_for_tests();
     let nano_budgets = vec![CardBudget::from_dram_bytes(
         PciAddr::parse("01:00.0").unwrap(),
@@ -1916,17 +1900,181 @@ fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::p
 
     if let Some(dir) = kernels_dir {
         let texts = pinned_texts.borrow();
-        assert!(
-            !texts.files.is_empty() && !texts.pinned.is_empty(),
-            "real-object boundary run must authenticate pinned kernel .o files from {}",
-            dir.display()
+        let pinned_auth = build_staged_pinned(&texts);
+        audit_real_bound_objects(dir, &n2_auth, &texts, &pinned_auth);
+    }
+}
+
+fn audit_real_bound_objects(
+    dir: &std::path::Path,
+    n2_auth: &[g2cf_exec::tpc::Authenticated<'_>],
+    texts: &crate::engine::direct_abi::Texts,
+    pinned_auth: &[g2cf_exec::tpc::Authenticated<'_>],
+) {
+    use crate::engine::direct_abi::admit_object;
+    use crate::engine::nemochonk::experts::direct_kernels::K;
+    use g2cf_exec::{kernel::Kernel, tpc::KernelSpec};
+    use std::collections::BTreeSet;
+
+    let dummy_image = Kernel::binary(&[0u8; 32]).unwrap().image();
+    assert_eq!(n2_auth.len(), DEFS.len());
+    assert_eq!(pinned_auth.len(), texts.pinned.len());
+    assert!(
+        !texts.files.is_empty() && !texts.pinned.is_empty(),
+        "real-object boundary run must authenticate pinned kernel .o files from {}",
+        dir.display()
+    );
+
+    let mut table_direct = BTreeSet::new();
+    let mut table_h6 = BTreeSet::new();
+    for (i, def) in DEFS.iter().enumerate() {
+        let blob = std::fs::read(dir.join(def.file))
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.join(def.file).display()));
+        let elf =
+            Kernel::elf(&blob, ".text").unwrap_or_else(|e| panic!("Kernel::elf {}: {e}", def.file));
+        let elf_image = elf.image();
+        assert_ne!(
+            elf_image, dummy_image,
+            "{} ELF .text must not match empty stand-in",
+            def.file
         );
-        eprintln!(
-            "[packed_v2_real_objects] authenticated {} table .o + {} pinned .o files ({} launch slots) from {}",
-            n2_auth.len(),
-            texts.files.len(),
-            texts.pinned.len(),
-            dir.display()
+        let spec = KernelSpec {
+            text_sha384: def.pin,
+            operands: def.operands,
+            scalar_words: def.scalars,
+            validate: def.validate,
+        };
+        // Check `needs_h6()` on the authentic `.o` BEFORE `host_kernel` can substitute `[0; 32]`.
+        let pre_sub = admit_object(def.file, spec, &blob, None)
+            .unwrap_or_else(|e| panic!("pre-substitution admit_object {}: {e}", def.file));
+        assert_eq!(pre_sub.image(), elf_image, "{} pre-sub image != ELF .text", def.file);
+        if pre_sub.needs_h6() {
+            assert_eq!(
+                n2_auth[i].image(),
+                dummy_image,
+                "{} genuinely needs H6; host_kernel must substitute stand-in offline",
+                def.file
+            );
+            table_h6.insert(def.file);
+        } else {
+            assert!(!n2_auth[i].needs_h6(), "{} bound needs_h6 mismatch", def.file);
+            assert_eq!(
+                n2_auth[i].image(),
+                elf_image,
+                "{} bound Authenticated.image() must match pinned ELF .text byte-for-byte",
+                def.file
+            );
+            table_direct.insert(def.file);
+        }
+    }
+
+    // All V2 FP8-143 routed/static MoE, router, MXFP4 dequant, and FP8 quant/descale kernels use
+    // zero SFU lookups (`!pre_sub.needs_h6()`) and bind their exact pinned ELF `.text` bytes.
+    for k in [
+        K::NcRoute,
+        K::V2DeqFp8W1,
+        K::V2DeqFp8W2,
+        K::V2Split2Row,
+        K::V2Relu2Split,
+        K::V2Comb2Row,
+        K::V2RoutePlan,
+        K::V2PlanCount,
+        K::V2PlanPlace,
+        K::V2CopyFp8W1,
+        K::V2CopyFp8W2,
+        K::NcBf16ToFp8Row,
+        K::NcFp8DescaleBf16,
+        K::V2RoutePlanR,
+        K::V2PlanPlaceR,
+    ] {
+        assert!(
+            table_direct.contains(k.file()) && !table_h6.contains(k.file()),
+            "{} must be verified !needs_h6 before substitution and bind real ELF .text",
+            k.file()
         );
     }
+
+    let mut pinned_direct = BTreeSet::new();
+    let mut pinned_h6 = BTreeSet::new();
+    for (slot, &(p, words)) in texts.pinned.iter().enumerate() {
+        let disk_blob = std::fs::read(dir.join(p.file))
+            .unwrap_or_else(|e| panic!("read pinned {}: {e}", dir.join(p.file).display()));
+        let blob = &texts.files[p.file];
+        assert_eq!(blob, &disk_blob, "cached pinned bytes != disk bytes for {}", p.file);
+        let elf = Kernel::elf(blob, ".text")
+            .unwrap_or_else(|e| panic!("Kernel::elf pinned {}: {e}", p.file));
+        let elf_image = elf.image();
+        assert_ne!(
+            elf_image, dummy_image,
+            "pinned {} ELF .text must not match empty stand-in",
+            p.file
+        );
+        // Check `needs_h6()` on the authentic `Pinned` `.o` BEFORE `host_kernel` substitution.
+        let pre_sub = p
+            .authenticate(blob, words)
+            .unwrap_or_else(|e| panic!("pre-substitution Pinned::authenticate {}: {e}", p.file));
+        assert_eq!(pre_sub.image(), elf_image, "pinned {} pre-sub image != ELF .text", p.file);
+        if pre_sub.needs_h6() {
+            assert_eq!(
+                pinned_auth[slot].image(),
+                dummy_image,
+                "pinned {} (slot {slot}) genuinely needs H6; host_kernel must substitute stand-in offline",
+                p.file
+            );
+            pinned_h6.insert(p.file);
+        } else {
+            assert!(
+                !pinned_auth[slot].needs_h6(),
+                "pinned {} (slot {slot}) bound needs_h6 mismatch",
+                p.file
+            );
+            assert_eq!(
+                pinned_auth[slot].image(),
+                elf_image,
+                "pinned {} (slot {slot}) bound Authenticated.image() must match pinned ELF .text byte-for-byte",
+                p.file
+            );
+            pinned_direct.insert(p.file);
+        }
+    }
+    assert!(
+        !pinned_direct.is_empty(),
+        "expected non-H6 staged Pinned kernels to bind real ELF .text directly"
+    );
+    // Any `Pinned` kernel must be either byte-identical direct `.text` or genuinely `needs_h6`, never both.
+    assert!(pinned_direct.is_disjoint(&pinned_h6));
+    assert!(table_direct.is_disjoint(&table_h6));
+    assert_eq!(
+        table_h6,
+        BTreeSet::from([
+            "ga_rmsnorm_gaudi2.o",
+            "mxfp4_mv_w1_gaudi2.o",
+            "nc_relu2_fp8_gaudi2.o",
+            "nc_relu2_gaudi2.o",
+            "nc_relu2_p2_gaudi2.o",
+        ]),
+        "unexpected change in table DEFS H6 SFU stand-in set"
+    );
+    assert_eq!(
+        pinned_h6,
+        BTreeSet::from([
+            "dsa_idx_prep_gaudi2.o",
+            "dsa_layernorm_gaudi2.o",
+            "dsa_out_gaudi2.o",
+            "gdp_gate_gaudi2.o",
+            "gdp_post_gaudi2.o",
+            "gdp_preps_gaudi2.o",
+        ]),
+        "unexpected change in staged Pinned H6 SFU stand-in set"
+    );
+
+    eprintln!(
+        "[packed_v2_real_objects] table: {}/{} direct .text (h6_standin={table_h6:?}); pinned: {}/{} files ({} launch slots) direct .text (h6_standin={pinned_h6:?}) from {}",
+        table_direct.len(),
+        DEFS.len(),
+        pinned_direct.len(),
+        texts.files.len(),
+        texts.pinned.len(),
+        dir.display()
+    );
 }

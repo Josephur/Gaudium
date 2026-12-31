@@ -134,4 +134,54 @@ impl WideMoeSchedule {
         let out = steps.write(r_post_mixer, r_out, written, nodes)?;
         Ok(V2JoinedOutput { out_tails: vec![out], deferred_write2: None })
     }
+
+    /// Emits the standalone plain pre-routing + `V2Split2Row` sub-program ahead of staged V2 chunks.
+    pub(super) fn emit_v2_pre_only(
+        &self,
+        launcher: &dyn KernelLauncher,
+        cfg: &MoeBlockConfig,
+        w: &MoeWeightSpans,
+        r_block_in: Span,
+        nodes: &mut Vec<Node>,
+    ) -> Result<(), String> {
+        let steps = V2Steps::of(self, launcher, cfg, w)?;
+        let (h_shortcut, read) = steps.read_shortcut(r_block_in, Vec::new(), nodes)?;
+        let [router, mut down] = steps.router_and_down(h_shortcut, &read, nodes)?;
+        let plan = steps.route(router, nodes)?;
+        let plan = steps.place(plan, nodes)?;
+        down.push(plan);
+        let _ = steps.split(down, nodes)?;
+        Ok(())
+    }
+
+    /// Emits one 128-byte-aligned compute eDMA copy staging chunk route words from `staged_routes`
+    /// into `routed_span` before the chunk's `CompactTrain` DAG runs.
+    pub(super) fn emit_v2_route_copy(
+        &self,
+        word_off: u32,
+        copy_bytes: u32,
+        nodes: &mut Vec<Node>,
+    ) -> Result<(), String> {
+        let vc = self.v2_compact.ok_or("V2RouteCopy without V2CompactPlan")?;
+        let staging = vc.staged_routes.ok_or("V2RouteCopy without staged_routes span")?;
+        let src = staging
+            .subspan(4 * u64::from(word_off), u64::from(copy_bytes))
+            .map_err(|e| format!("V2RouteCopy src: {e}"))?;
+        let dst = self
+            .routed_span
+            .subspan(0, u64::from(copy_bytes))
+            .map_err(|e| format!("V2RouteCopy dst: {e}"))?;
+        let edma = g2cf_exec::packets::dag::EdmaTransfer::linear(
+            src,
+            dst,
+            copy_bytes,
+            g2cf_exec::tpc::Element::U32,
+        )
+        .map_err(|e| format!("V2RouteCopy EdmaTransfer::linear: {e:?}"))?;
+        nodes.push(Node {
+            op: g2cf_exec::packets::dag::Operation::Edma(edma),
+            after: Vec::new(),
+        });
+        Ok(())
+    }
 }

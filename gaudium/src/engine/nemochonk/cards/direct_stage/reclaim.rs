@@ -96,5 +96,200 @@ pub(super) fn idle<S, W, P, D, M>(
     mtp.make_room_by_age_if_idle(decode, flight, spare_mtp, &[], owner, &room, release_mtp, release_decode)
 }
 
+/// Frees idle, unpinned, unspared programs **that actually hold Compact MME run tables** across
+/// tiers, leaving stock-only prompt, writing, and draft programs completely untouched.
+// TODO(proof #1217): only idle, unpinned, unspared entries with `*_holds(v) == true` are evicted
+// (never a zero-table entry and never a pinned in-flight entry), each released at most once.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::engine::nemochonk) fn idle_compact_tables<S, W, P, D, M>(
+    mode: ReclaimMode,
+    flight: &SramFlightGuard,
+    owner: &mut S,
+    room: impl Fn(&S) -> bool,
+    wide: &mut PreparedProgramCache<WideMoeCacheKey, W>,
+    prompt: &mut PreparedProgramCache<PrefillProgramKey, P>,
+    decode: &mut PreparedProgramCache<DecodeProgramKey, D>,
+    mtp: &mut PreparedProgramCache<MtpProgramKey, M>,
+    spare_prompt: &[PrefillProgramKey],
+    spare_mtp: &[MtpProgramKey],
+    wide_holds: impl Fn(&W) -> bool,
+    prompt_holds: impl Fn(&P) -> bool,
+    decode_holds: impl Fn(&D) -> bool,
+    mtp_holds: impl Fn(&M) -> bool,
+    mut release_wide: impl FnMut(&mut S, W),
+    mut release_prompt: impl FnMut(&mut S, P),
+    mut release_decode: impl FnMut(&mut S, D),
+    mut release_mtp: impl FnMut(&mut S, M),
+) -> Result<bool, String> {
+    let widest = prompt
+        .iter()
+        .map(|(k, _)| k.sub_rows)
+        .chain(wide.iter().map(|(k, _)| k.sub_rows))
+        .max();
+    let running: Vec<_> = prompt
+        .iter()
+        .filter(|(k, _)| prompt.is_pinned(k))
+        .map(|(k, _)| k.sub_rows)
+        .collect();
+    let stays = |rows: u32| Some(rows) == widest || shared_width(rows) || running.contains(&rows);
+    let one_off = |rows: u32| Some(rows) != widest && !shared_width(rows);
+
+    match mode {
+        ReclaimMode::Tails(_) | ReclaimMode::TailsAll => {
+            let all = matches!(mode, ReclaimMode::TailsAll);
+            let step_room = |s: &S| !all && room(s);
+            let any = wide.iter().any(|(k, v)| one_off(k.sub_rows) && wide_holds(v))
+                || prompt.iter().any(|(k, v)| one_off(k.sub_rows) && prompt_holds(v));
+            let _ = wide.make_room_matching_if_idle(
+                flight,
+                &[],
+                |k, v| !stays(k.sub_rows) && wide_holds(v),
+                owner,
+                &step_room,
+                &mut release_wide,
+            )?;
+            let _ = prompt.make_room_matching_if_idle(
+                flight,
+                spare_prompt,
+                |k, v| !stays(k.sub_rows) && prompt_holds(v),
+                owner,
+                &step_room,
+                &mut release_prompt,
+            )?;
+            if !all || !any || room(owner) {
+                return Ok(room(owner));
+            }
+            let _ = decode.make_room_matching_if_idle(
+                flight,
+                &[],
+                |k, v| !hot(k) && decode_holds(v),
+                owner,
+                |_| false,
+                &mut release_decode,
+            )?;
+            Ok(room(owner))
+        }
+        ReclaimMode::Optional => {
+            let is_other_width = |rows: u32| {
+                if running.is_empty() {
+                    Some(rows) != widest
+                } else {
+                    !running.contains(&rows)
+                }
+            };
+            let _ = wide.make_room_matching_if_idle(
+                flight,
+                &[],
+                |k, v| is_other_width(k.sub_rows) && wide_holds(v),
+                owner,
+                &room,
+                &mut release_wide,
+            )?;
+            let _ = prompt.make_room_matching_if_idle(
+                flight,
+                spare_prompt,
+                |k, v| is_other_width(k.sub_rows) && prompt_holds(v),
+                owner,
+                &room,
+                &mut release_prompt,
+            )?;
+            Ok(room(owner))
+        }
+        ReclaimMode::Reading(_) | ReclaimMode::ReadingAll => {
+            let all = matches!(mode, ReclaimMode::ReadingAll);
+            let step_room = |s: &S| !all && room(s);
+            let _ = wide.make_room_matching_if_idle(
+                flight,
+                &[],
+                |_, v| wide_holds(v),
+                owner,
+                &step_room,
+                &mut release_wide,
+            )?;
+            let _ = prompt.make_room_matching_if_idle(
+                flight,
+                spare_prompt,
+                |_, v| prompt_holds(v),
+                owner,
+                &step_room,
+                &mut release_prompt,
+            )?;
+            Ok(room(owner))
+        }
+        ReclaimMode::Cold => {
+            let _ = wide.make_room_matching_if_idle(
+                flight,
+                &[],
+                |_, v| wide_holds(v),
+                owner,
+                |_| false,
+                &mut release_wide,
+            )?;
+            let _ = prompt.make_room_matching_if_idle(
+                flight,
+                spare_prompt,
+                |_, v| prompt_holds(v),
+                owner,
+                |_| false,
+                &mut release_prompt,
+            )?;
+            let _ = decode.make_room_matching_if_idle(
+                flight,
+                &[],
+                |k, v| !hot(k) && decode_holds(v),
+                owner,
+                |_| false,
+                &mut release_decode,
+            )?;
+            Ok(room(owner))
+        }
+        ReclaimMode::Incremental(_) | ReclaimMode::Full => {
+            let all = matches!(mode, ReclaimMode::Full);
+            let step_room = |s: &S| !all && room(s);
+            let _ = wide.make_room_matching_if_idle(
+                flight,
+                &[],
+                |_, v| wide_holds(v),
+                owner,
+                &step_room,
+                &mut release_wide,
+            )?;
+            let _ = prompt.make_room_matching_if_idle(
+                flight,
+                spare_prompt,
+                |_, v| prompt_holds(v),
+                owner,
+                &step_room,
+                &mut release_prompt,
+            )?;
+            let _ = decode.make_room_matching_if_idle(
+                flight,
+                &[],
+                |k, v| !hot(k) && decode_holds(v),
+                owner,
+                &step_room,
+                &mut release_decode,
+            )?;
+            let _ = mtp.make_room_matching_if_idle(
+                flight,
+                spare_mtp,
+                |_, v| mtp_holds(v),
+                owner,
+                &step_room,
+                &mut release_mtp,
+            )?;
+            let _ = decode.make_room_matching_if_idle(
+                flight,
+                &[],
+                |_, v| decode_holds(v),
+                owner,
+                &step_room,
+                &mut release_decode,
+            )?;
+            Ok(room(owner))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
