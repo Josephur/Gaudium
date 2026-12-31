@@ -258,8 +258,10 @@ model names, progress and resource use. The link never supplies a card owner or 
 seconds. A short reply can start and end between two looks. `published` therefore names every phase
 this process has put into the live directory, with the `ts`, `request_seq` and `gen_tokens` of its
 newest record. A job that must show that its engine generated accepts a `decode` entry from a fresh
-record of the same PID, written after the job started (`tools/bench/live_phases.py`). It takes one more
-look after the last reply, before it stops the engine.
+record of the same PID, written after the job started and with at least one generated token
+(`tools/bench/live_phases.py`). It takes one more look after the last reply, before it stops the
+engine. `published` is the history of the first destination, the machine's directory if there is one.
+The copy in `GAUDI_LIVE_DIR` holds the same record, so it says nothing about writes of the copy.
 
 For overlapping lanes, `lane_session: true` marks aggregate generation and decode rates since
 the first admission. Each lane's first token counts in generation and is excluded from decode.

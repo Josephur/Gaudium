@@ -4,13 +4,15 @@
 RECORDS is JSONL of [seen_at_s, record], both on the Unix clock, saved by a
 job that reads the dashboard (live.primary) or the live directory. --since is
 the time the job started its engine. A record counts only when it comes from
-that process's engine and was fresh when it was seen.
+that process's engine and was fresh when it was seen. A decode counts only
+with a positive number of generated tokens, in a look and in "published".
 
 A dashboard that looks every three seconds can miss a reply of two seconds
 in every look. The engine therefore names in "published" each phase whose
 record it has already put in place, with that record's own time. Such an entry
 counts from a fresh record of the same process. Older engines have no
-"published", and for them only a look during the phase counts.
+"published", and for them only a look during the phase counts. A copy in a
+second live directory carries the publication history of the first one.
 
 Before stopping the engine, wait for a look taken after the last reply, or
 nothing can show that reply.
@@ -30,6 +32,12 @@ def number(x):
     return type(x) in (int, float) and math.isfinite(x)
 
 
+def proves(phase, entry):
+    """A decode without a token shows no generation. The other phases need no count."""
+    tokens = entry.get("gen_tokens")
+    return phase != "decode" or (type(tokens) is int and tokens > 0)
+
+
 def phases(seen_at, record, pid, since):
     """{phase: how it was seen} of one look: "look" for the phase itself, "published" for an earlier one."""
     ts = record.get("ts")
@@ -40,9 +48,10 @@ def phases(seen_at, record, pid, since):
     found = {}
     for phase, p in (record.get("published") or {}).items():
         # an entry from before the start, or newer than its own record, is not this run's
-        if number(p.get("ts")) and since - CLOCK_S <= p["ts"] <= ts:
+        if number(p.get("ts")) and since - CLOCK_S <= p["ts"] <= ts and proves(phase, p):
             found[phase] = "published"
-    found[record.get("phase")] = "look"
+    if proves(record.get("phase"), record):
+        found[record.get("phase")] = "look"
     return found
 
 
