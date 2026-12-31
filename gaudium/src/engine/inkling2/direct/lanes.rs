@@ -12,6 +12,7 @@
 //! [`pace::Pace`] takes the way that makes the most tokens a millisecond, by what the steps took.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+use super::draft::step_rows;
 use super::image::Pictures;
 use super::pace;
 use super::plan::{self, kept_name, Place, Plan, CARRY};
@@ -23,7 +24,6 @@ use crate::engine::direct_close::{both, Left};
 use crate::engine::direct_refusal::preparation_failed;
 use crate::engine::direct_batch_pick::{HostRows, Lane};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, LaneServer, Reply, Stepped};
-use crate::engine::direct_experts::pieces;
 use crate::engine::direct_files::Files;
 use crate::engine::direct_host::{self, Copies, HostSide};
 use crate::engine::direct_image::ImageLimits;
@@ -177,7 +177,7 @@ impl Engine {
         let steps = asks.iter().map(|a| a.left as f64 / self.seats[a.lane].tokens(self.own_drafts(a), a.left)).fold(f64::MAX, f64::min);
         for a in asks {
             let n = self.own_drafts(a);
-            own += self.card.pace.ms(1, n + 1, self.card.own_ready(Some(Place::Lane(a.lane)), a.pos as u64, n), steps);
+            own += self.card.pace.own(n, self.card.own_ready(Some(Place::Lane(a.lane)), a.pos as u64, n), steps).each();
             tokens += self.seats[a.lane].tokens(n, a.left);
         }
         let mut lanes: Vec<usize> = asks.iter().map(|a| a.lane).collect();
@@ -292,12 +292,7 @@ impl Engine {
         self.planes = StepPlanes::Own { width: self.card.width, odd: false };
         if let Some(d) = dose {
             if let Some(st) = self.steer.as_mut().filter(|st| st.should_verify()) {
-                let verify_rows = if n == 0 {
-                    1u32
-                } else {
-                    pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1) as u32
-                };
-                self.card.verify_steer_step(verify_rows, &[d])?;
+                self.card.verify_steer_step(step_rows(n) as u32, &[d])?;
                 st.bump_verified();
             }
         }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use super::draft::step_rows;
 use crate::engine::shared::spec::{DraftBudget, StepCost, StepTook};
 
 /// The steps of one shape: how many there were, their milliseconds, and those of the last three.
@@ -104,6 +105,12 @@ impl Pace {
         self.cost(n, rows, at, steps).each()
     }
 
+    /// What the step takes that a lane takes alone with `drafts` drafts: the price of the rows it runs with
+    /// ([`step_rows`]), at which it is admitted and charged.
+    pub(super) fn own(&self, drafts: u64, at: (bool, u64), steps: f64) -> StepCost {
+        self.cost(1, step_rows(drafts), at, steps)
+    }
+
     /// Who pays for the drafts of a step of `rows` rows of each of `n` lanes over `nch` chunks, where one of a
     /// row each reads `plain` ([`DraftBudget::share`]), whose programs' preparation counts in the choice of the step alone.
     pub(super) fn share(&self, n: usize, [nch, plain]: [u64; 2], rows: u64, seen: &[Option<&DraftBudget>]) -> Option<Vec<Option<f64>>> {
@@ -115,7 +122,7 @@ impl Pace {
     /// whether its programs are prepared, and the context chunks they read.
     // TODO(proof #1217): the count is one of the request's and at most room, or 0.
     pub(super) fn drafts(&self, seen: Option<&DraftBudget>, room: u64, left: usize, ready: &dyn Fn(u64) -> (bool, u64)) -> u64 {
-        seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.cost(1, n + 1, ready(n), left as f64 / tokens)))
+        seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.own(n, ready(n), left as f64 / tokens)))
     }
 
     /// A step of `rows` rows of one lane over `nch` chunks took `ms`: what its request is charged for it, the
@@ -149,6 +156,9 @@ pub(super) fn tokens(seen: Option<&DraftBudget>, drafts: u64, left: usize) -> f6
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rows that a step with 0 to 7 drafts runs with.
+    const ROWS: [u64; 8] = [1, 2, 4, 4, 8, 8, 8, 8];
 
     /// Shapes that were not timed are guessed, by what the others took too, a preparation counts for the
     /// steps that follow, and what was timed stands.
@@ -186,23 +196,54 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 33) % below
         };
-        let mut drafted = 0;
-        for _ in 0..500 {
-            let (mut p, mut b) = (Pace::default(), DraftBudget::new(&[7, 3, 1]).unwrap());
-            let (mut charged, mut steps) = (0.0, 0.0);
-            for i in 0..120usize {
-                let nch = 1 + i as u64 / 40;
-                let n = p.drafts(Some(&b), 7, 500 - i, &|n| (true, nch + u64::from(n > 0 && i % 40 > 32)));
-                let chunks = [nch + u64::from(n > 0 && i % 40 > 32), nch];
-                let ms = by_rows(&OWN_MS, n + 1) * (0.9 + random(20) as f64 / 100.0) * if random(6) == 0 { 2.0 } else { 1.0 };
-                let took = p.charge(n + 1, chunks, ms);
-                b.saw(n, 0, Some(took));
-                drafted += u64::from(n > 0);
-                (charged, steps) = (charged + took.ms / took.plain, steps + 1.0);
-                assert!(charged - steps <= DraftBudget::limit(charged), "{charged} for {steps}");
+        // (the default counts, then some between the widths of the steps, which run in the next wider one: #1534)
+        for counts in [&[7, 3, 1][..], &[5, 2], &[6, 4], &[4, 1], &[2, 1], &[7, 6, 5, 4, 3, 2, 1]] {
+            let mut drafted = 0;
+            for _ in 0..500 {
+                let (mut p, mut b) = (Pace::default(), DraftBudget::new(counts).unwrap());
+                let (mut charged, mut steps) = (0.0, 0.0);
+                for i in 0..120usize {
+                    let nch = 1 + i as u64 / 40;
+                    let at = |n: u64| (true, nch + u64::from(n > 0 && i % 40 > 32));
+                    let room = if random(8) == 0 { random(8) } else { 7 };
+                    let n = p.drafts(Some(&b), room, 500 - i, &at);
+                    assert!(n == 0 || n <= room && counts.contains(&n), "{n} of {counts:?} in {room}");
+                    let rows = ROWS[n as usize];
+                    let ms = by_rows(&OWN_MS, rows) * (0.9 + random(20) as f64 / 100.0) * if random(6) == 0 { 2.0 } else { 1.0 };
+                    let admitted = p.own(n, at(n), 1.0).ms;
+                    let took = p.charge(rows, [at(n).1, nch], ms);
+                    assert_eq!(took.ms, admitted, "{n} drafts");
+                    b.saw(n, 0, Some(took));
+                    drafted += u64::from(n > 0);
+                    (charged, steps) = (charged + took.ms / took.plain, steps + 1.0);
+                    assert!(charged - steps <= DraftBudget::limit(charged), "{counts:?}: {charged} for {steps}");
+                }
+            }
+            assert!(drafted > 1000, "{counts:?}: {drafted}");
+        }
+    }
+
+    /// What the steps of a width took is the price of every count that runs in it. A count that the balance does not
+    /// pay for is left out, one that the user named alone is not.
+    #[test]
+    fn a_count_between_two_widths_costs_the_wider_one() {
+        for n in 1..=7u64 {
+            let mut p = Pace::default();
+            for _ in 0..3 {
+                p.took(1, 1, 1, OWN_MS[0]);
+                p.took(1, 1, ROWS[n as usize], 5.0 * OWN_MS[0]);
+            }
+            let step = p.own(n, (true, 1), 9.0);
+            assert_eq!((step.ms, step.prepare, step.timed), (5.0 * OWN_MS[0], 0.0, true), "{n} drafts");
+            assert_eq!(p.own(n, (false, 1), 9.0).prepare, by_rows(&PREPARE_MS, ROWS[n as usize]));
+            // (4 plain steps are lost where 3.5 may be: a narrower count is taken, or none)
+            let of = |counts: &[u64], room| p.drafts(DraftBudget::new(counts).as_ref(), room, 500, &|_| (true, 1));
+            assert_eq!(of(&[n], 7), n);
+            assert_eq!(of(&[n], n - 1), 0);
+            if let Some(narrower) = (1..n).rev().find(|&k| ROWS[k as usize] < ROWS[n as usize]) {
+                assert_eq!(of(&[n, narrower], 7), narrower);
             }
         }
-        assert!(drafted > 1000, "{drafted}");
     }
 
     /// From a nanosecond to all that a clock counts, for steps and for the ones that others are guessed by, a plain step's

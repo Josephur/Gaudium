@@ -1914,8 +1914,7 @@ impl Engine {
         let fits = (1..=self.drafts_at(pos) as u64).contains(&n);
         let g = self.model.drafter.as_ref().filter(|_| fits).ok_or_else(|| format!("no {n} drafts at position {pos}"))?;
         let words = Self::drafting_words(g, tok, pos, self.markov)?;
-        // (the experts have no pass of every width)
-        let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).ok_or("no step that wide")?;
+        let rows = draft::step_rows(n);
         let nch = self.step_chunks(pos + rows - 1);
         let keys = Self::drafting(nch, rows);
         self.ensure(&keys)?;
@@ -2074,7 +2073,7 @@ impl Engine {
 
     /// The same of a step at `pos` with `n` drafts that the lane takes alone.
     pub(super) fn own_ready(&self, lane: Option<Place>, pos: u64, n: u64) -> (bool, u64) {
-        let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1);
+        let rows = draft::step_rows(n);
         let nch = self.step_chunks(pos + rows - 1);
         let ready = |k: &StepKey| self.steps.contains_key(&(lane, *k));
         (if n == 0 { [StepKey::Kept(nch), StepKey::One(nch)].iter().any(ready) } else { Self::drafting(nch, rows).iter().all(ready) }, nch)

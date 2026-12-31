@@ -60,6 +60,13 @@ fn widest(loaded: &[u64]) -> u64 {
     loaded.iter().copied().max().unwrap_or(0)
 }
 
+/// The narrowest of the `loaded` widths with room for `n`, `None` where none has it.
+// Its twin `cover` in `draft_tokens.rt` is proved: the width is a loaded one with room for n, and no loaded one with
+// room is narrower. So there is one answer, whatever the order of the widths.
+pub fn cover(loaded: &[u64], n: u64) -> Option<u64> {
+    loaded.iter().copied().filter(|&k| k >= n).min()
+}
+
 /// The widths of the `loaded` ones that the request's steps may have, in their order: for a number `n` the narrowest
 /// that covers it, and for "at most `n`" those narrower than `n` too.
 // Its twin `choose` in `draft_tokens.rt` is proved: the cover is a loaded width with room for n, no loaded one with
@@ -72,7 +79,7 @@ fn chosen_in_rust(wish: DraftTokens, loaded: &[u64]) -> Result<Vec<u64>, Refused
         DraftTokens::UpTo(n) => (u64::from(n), true),
     };
     allowed_in_rust(wish, widest(loaded))?;
-    let cover = loaded.iter().copied().filter(|&k| k >= n).min().ok_or(Refused::OutOfRange)?;
+    let cover = cover(loaded, n).ok_or(Refused::OutOfRange)?;
     Ok(loaded.iter().copied().filter(|&k| k == cover || (below && k < n)).collect())
 }
 
@@ -311,6 +318,10 @@ mod tests {
             if !loaded.is_empty() && dice.below(4) == 0 {
                 loaded.push(loaded[dice.below(loaded.len())]);
             }
+            if dice.below(8) == 0 {
+                // (the rows of the expert passes, of which a drafting step takes the narrowest with room)
+                loaded = crate::engine::direct_experts::pieces::WIDTHS.to_vec();
+            }
             let near = if loaded.is_empty() { 1 } else { loaded[dice.below(loaded.len())] };
             let n = match dice.below(6) {
                 0 => near as u32,
@@ -331,6 +342,7 @@ mod tests {
             // the cover that Rattle names is a loaded width at its place, and what Rust runs
             let cover = rattle::cover_in_rattle(wish, &loaded);
             assert_eq!(cover.is_some(), kind >= 2 && got.0.is_ok());
+            assert!(kind < 2 || n == 0 || cover.map(|c| c.1) == super::cover(&loaded, n.into()), "{wish:?} of {loaded:?}");
             if let (Some((at, width)), Ok(runs)) = (cover, &got.0) {
                 assert!(loaded[at] == width && width >= u64::from(n) && runs.contains(&width), "{wish:?} of {loaded:?}");
                 assert_eq!(runs.iter().copied().filter(|&k| k >= u64::from(n)).min(), Some(width));

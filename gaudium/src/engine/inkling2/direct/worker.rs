@@ -15,7 +15,7 @@
 //! before the card is touched.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::draft::COUNTS;
+use super::draft::{step_rows, COUNTS};
 use super::image::{Images, Pictures};
 use super::plan;
 use super::reuse;
@@ -23,7 +23,6 @@ use crate::engine::direct_state::Prompts;
 use super::runtime::{check_host, describe, describe_tiled, Engine, Model, Options};
 use crate::engine::direct_batch_pick::{take_rows, Block, HostRows, Lane, StepRows, Taken};
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, BatchLaneServer, BatchLaneStepResult, Environment, Features, LaneServer, Reply, Stepped, WorkerProfile};
-use crate::engine::direct_experts::pieces;
 use crate::engine::direct_image::ImageLimits;
 use crate::engine::direct_lanes::{lanes_config, LaneKeep};
 use crate::engine::direct_prefix::{Kept, MAX_SLOTS};
@@ -527,7 +526,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                 Ok((Vec::new(), vec![pick], 1))
             }
             n => {
-                let rows = pieces::WIDTHS.into_iter().find(|&w| w > n).unwrap_or(1) as u32;
+                let rows = step_rows(n) as u32;
                 let (drafts, picks) = self.engine.draft_step(last, pos, n)?;
                 Ok((drafts, picks, rows))
             }

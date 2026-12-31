@@ -14,11 +14,13 @@
 use super::lower::{self, Lowered};
 use super::plan::Plan;
 use super::prompt::Slot;
+use crate::engine::direct_experts::pieces;
 use crate::engine::inkling2::{
     ik_graph, ik_linear,
     mtp::{self, MtpConfig, MtpGeom, MtpPacker, MtpTap, StMtp, MTP_FILE},
     IkDims,
 };
+use crate::engine::shared::spec::length;
 use crate::graph::{DataType, GraphBuilder};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::arena::Span;
@@ -30,6 +32,16 @@ type Result<T> = std::result::Result<T, String>;
 /// The draft counts of a load that is asked for none: checks of 8, 4 and 2 rows. A check step reads up
 /// to eight experts a row, so one of fewer rows is much cheaper.
 pub(super) const COUNTS: [u64; 3] = crate::engine::inkling2::DIRECT_MTP_WIDTHS;
+
+/// The rows of the step that a lane takes alone with `drafts` drafts: those of the narrowest expert pass with one for
+/// its token and one for each draft. A step is priced, prepared, run and charged with these rows, so a count between
+/// two passes, such as 5, costs what the wider one does (#1534). A count that no pass has room for keeps rows of its
+/// own, which no program can be made for.
+// `cover` is proved as `draft_tokens.rt` has it.
+pub(super) fn step_rows(drafts: u64) -> u64 {
+    let rows = drafts.saturating_add(1);
+    length::cover(&pieces::WIDTHS, rows).unwrap_or(rows)
+}
 
 /// Rows of the unembedding one run of the fold multiplies: its products fit one completion window.
 pub(super) const FOLD_ROWS: u64 = 32768;
@@ -204,7 +216,6 @@ pub(super) fn weights(store: &SafetensorsStore, g: &MtpGeom, names: &[&str], hea
 pub(super) mod tests {
     use super::super::{pace::Pace, plan, reuse};
     use super::*;
-    use crate::engine::direct_experts::pieces;
     use crate::engine::shared::spec::DraftBudget;
     use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, IK_CHUNK};
 
@@ -245,6 +256,20 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    /// Every count of drafts up to a block's runs in the narrowest pass with room for it and its token, and the
+    /// counts of a load that is asked for none fill theirs.
+    #[test]
+    fn a_step_has_the_rows_of_the_narrowest_pass_with_room() {
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7].map(step_rows), [1, 2, 4, 4, 8, 8, 8, 8]);
+        assert_eq!(COUNTS.map(step_rows), COUNTS.map(|n| n + 1));
+        for n in 0..1024 {
+            let rows = step_rows(n);
+            assert!(pieces::WIDTHS.contains(&rows) && rows > n && pieces::WIDTHS.iter().all(|&w| w <= n || w >= rows), "{n}: {rows}");
+        }
+        // no pass is that wide, and none is named in its place
+        assert_eq!([1024, u64::MAX].map(step_rows), [1025, u64::MAX]);
     }
 
     /// The plan is made with the step of a whole block: a check of fewer rows has no buffer beyond it.

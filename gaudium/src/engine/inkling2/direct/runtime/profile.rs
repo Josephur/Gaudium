@@ -304,7 +304,7 @@ impl Engine {
         let drafting = if drafts > 0 {
             self.draft_step(0, pos, drafts)?;
             self.kept(1);
-            let rows = pieces::WIDTHS.into_iter().find(|&w| w > drafts).ok_or("no step that wide")?;
+            let rows = draft::step_rows(drafts);
             Self::drafting(self.step_chunks(pos + rows - 1), rows).to_vec()
         } else {
             Vec::new()
