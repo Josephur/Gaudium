@@ -2004,6 +2004,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `promote.py`: Promote and export verified Rapid live kernel winners to a Gaudium worktree (#1407)
 - `results.py`: Validate the complete event stream before ranking warm stage measurements
 - `scope.py`: What Rapid can show and what it cannot
+- `sequences.py`: Kernel sequences that the engine pins with one digest over all their texts, and who is in them (#1513)
 
 ## Host programs beside the engine
 

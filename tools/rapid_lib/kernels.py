@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import sys
 
-from . import adapter, captures, plans
+from . import adapter, captures, plans, sequences
 
 
 # The assembler runs no preprocessor. It takes a line that starts with # as a comment, so an
@@ -285,6 +285,11 @@ def changes(args, tree, rev, compiler):
             print(f"{target}  {pin[:16]}  matched {commit[:12]}",flush=True)
         if not variants:
             raise ValueError("no instruction changes")
+        # The pins of the commit prove who is in a sequence digest only when its value is up to date.
+        if any(d["members"] is None for d in new_scan["sequence_digests"]):
+            old_scan = old_scan or pin_scan(tree, rev, root)
+        for review in sequences.reviews(new_scan, [v["kernel"]["target"] for v in variants], old_scan):
+            print(f"REVIEW BY HAND: {sequences.review_text(review)}")
         if len(variants) > 1:
             variants.append({"id":"combined", "kernels":[v["kernel"] for v in variants]})
         (saved/"variants.json").write_text(json.dumps(variants, indent=2)+"\n")
