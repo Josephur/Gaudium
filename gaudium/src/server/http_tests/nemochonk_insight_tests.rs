@@ -527,13 +527,23 @@ fn mind_reader_per_model_start_option_model_page_and_props_status() {
     check_props(&h, "short", false, Some("--mind-reader <model id>=off"));
     check_props(&h, "long", true, None);
 
+    let check_stream = |model: &str, mind_reader: bool| {
+        let sock = send_raw(&h.state, CHAT, &request(model, "hello", 8, true, true, false));
+        read_stream(sock, vec![], true, 8, mind_reader);
+        // The stream can close before the lane session returns the engine. A tap change
+        // during that interval correctly returns 409.
+        wait_until("lane session did not return the engine after streaming", || {
+            let slot = h.state.slot.lock().unwrap();
+            slot.active_requests == 0 && slot.engine.is_some() && slot.switching_for.is_none()
+        });
+    };
+
     // 3. Load `short` with its startup default (`short=off`): 0 probe frames, and `/props?model=long`
     //    stays `enabled: true` even while `short` (with mind reader disabled) is resident!
     load(&h, 0);
     check_props(&h, "short", false, Some("--mind-reader <model id>=off"));
     check_props(&h, "long", true, None);
-    let sock = send_raw(&h.state, CHAT, &request("short", "hello", 8, true, true, false));
-    read_stream(sock, vec![], true, 8, false);
+    check_stream("short", false);
 
     // 4. Turn mind reader ON for `short` from the model page (`disabled_taps: 0`) and reload.
     let settle = |h: &Harness, id: &str| {
@@ -558,8 +568,7 @@ fn mind_reader_per_model_start_option_model_page_and_props_status() {
     assert_eq!(code, 200, "{body}");
     settle(&h, "short");
     check_props(&h, "short", true, None);
-    let sock = send_raw(&h.state, CHAT, &request("short", "hello", 8, true, true, false));
-    read_stream(sock, vec![], true, 8, true);
+    check_stream("short", true);
 
     // 5. Turn mind reader OFF for `long` from the model page (`disabled_taps: 4`) and reload:
     //    `long` reports `enabled: false` ("turned off for this model") and emits 0 probe frames,
@@ -572,6 +581,5 @@ fn mind_reader_per_model_start_option_model_page_and_props_status() {
     settle(&h, "long");
     check_props(&h, "long", false, Some("turned off for this model"));
     check_props(&h, "short", true, None);
-    let sock = send_raw(&h.state, CHAT, &request("long", "hello", 8, true, true, false));
-    read_stream(sock, vec![], true, 8, false);
+    check_stream("long", false);
 }
