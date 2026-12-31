@@ -3,9 +3,10 @@
 //!
 //! The rules of that limit exist in Rattle too (`gaudium/rattle/rt/src/safety/draft_budget.rt`), where contracts with
 //! proofs say that neither a guess beside a plain step nor a step whose drafts are all rejected overdraws a balance.
-//! They count in whole billionths of a plain step, the functions here in `f64`, whose rounding is not proved (#1510):
-//! an admitted step leaves 0.007 plain steps at least, and the rounding is some 1e-14 of one. The tests compare the two.
-//! A decode loop holds a card, so it asks the functions here alone.
+//! They count in whole billionths of a plain step, and a second time in `f64` as the functions here do, operation by
+//! operation. Those contracts are about the rounded numbers themselves: a step charged at the price it was admitted at
+//! leaves 0.007 plain steps less 2^-46 at least, and its charge is short by 2^-41 plain steps at most. The tests ask both
+//! languages for the same bits. A decode loop holds a card, so it asks the functions here alone.
 
 #[cfg(all(test, feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 mod rattle;
@@ -147,9 +148,9 @@ impl DraftBudget {
     /// The guesses to make beside the next step, a plain one, where `room` drafts fit, `left` tokens are still
     /// to be made and `ready` says whether a step with drafts is prepared: 0 or the most of the counts.
     // Its twin `after_look` in `draft_budget.rt` is proved: a look runs only where the balance is at least LOOK_MOST, and
-    // whatever it takes, its charge overdraws none.
+    // whatever it takes, its charge overdraws none. `after_look_ms` says so of the f64 here, for a plain step of 2^-1000 to
+    // 2^1000 ms.
     // TODO(proof #1217): a guess is made only where no step with drafts is prepared.
-    // TODO(proof #1510): the same in f64.
     pub fn look(&self, room: u64, left: usize, ready: bool) -> u64 {
         let most = self.counts[0];
         if !self.looking || self.counts.len() == 1 || ready || most > room || left <= Self::REST as usize {
@@ -213,9 +214,9 @@ impl DraftBudget {
     /// `cost(n, tokens)` is what a step with `n` drafts that makes `tokens` takes.
     // Its twins `pays` and `after_rejected` in `draft_budget.rt` are proved: one of several counts is taken only where its
     // loss is at most the balance, which then pays for it though all its drafts are rejected. A fixed count has no limit.
+    // `after_step_ms` says so of the f64 here.
     // TODO(proof #1217): the count is one of the request's and at most room, or 0, and programs are prepared for
     // one only where that pays.
-    // TODO(proof #1510): the same in f64.
     pub fn choose(&self, room: u64, left: usize, cost: &dyn Fn(u64, f64) -> StepCost) -> u64 {
         if let [only] = self.counts[..] {
             return if only <= room { only } else { 0 };
@@ -261,8 +262,8 @@ impl DraftBudget {
     /// have equal parts of the whole. The plain steps each payer gives (`None` for the others: one without a
     /// balance may draft along, as the step takes no longer for that); no list where nobody can pay.
     // Its twins `share` and `after_shared` in `draft_budget.rt` are proved: the parts cover seen.len() * (ms / plain - 1),
-    // and none is above its budget's balance unless the count is fixed, so that none is overdrawn.
-    // TODO(proof #1510): the same in f64.
+    // and none is above its budget's balance unless the count is fixed, so that none is overdrawn. `after_part_ms` says of
+    // the f64 here that a part within the balance overdraws none; that the rounded parts cover the loss is tested alone.
     pub fn share(seen: &[Option<&Self>], ms: f64, plain: f64) -> Option<Vec<Option<f64>>> {
         let funds = |b: &Self| if b.counts.len() == 1 { f64::INFINITY } else { b.balance };
         let mut most: Vec<f64> = seen.iter().flatten().map(|b| funds(b)).collect();
@@ -278,8 +279,7 @@ impl DraftBudget {
     // Its twin `after` in `draft_budget.rt` is proved: where a step is charged what it was admitted at, the balance of a
     // request with several counts pays for it, and no charge is forgiven. So what its steps are charged beyond a plain step
     // a token is at most START plain steps and SHARE of all that was charged. Time by the clock and preparations are not
-    // limited by that.
-    // TODO(proof #1510): the same in f64.
+    // limited by that. The three twins in f64 charge with this very sum (`after_ms`).
     pub fn saw(&mut self, n: u64, kept: usize, took: Option<StepTook>) {
         let kept = kept.min(n as usize);
         if n == 0 {
@@ -605,13 +605,16 @@ mod tests {
         trial.choose(7, 900, &|n, _| StepCost { ms: if n == 0 { plain } else { ms }, prepare: 0.0, steps: 1.0, timed: true }) > 0
     }
 
+    /// `SHARE` less 2^-46, exact in `f64`: `margin` of `draft_budget.rt`.
+    const MARGIN: f64 = DraftBudget::SHARE - 1.0 / (1u64 << 46) as f64;
+
     fn with(balance: f64) -> DraftBudget {
         DraftBudget { balance, ..DraftBudget::new(&[3, 7]).unwrap().looking() }
     }
 
     /// Steps of any length at the very edge of what the balance admits, all of whose drafts are rejected, looks at
-    /// their dearest, and parts of shared steps leave nearly all of the 0.7 % that their charge brings in. The
-    /// rounding of `f64`, which no proof covers (#1510), is far below that.
+    /// their dearest, and parts of shared steps leave the 0.7 % that their charge brings in, less 2^-46 at most: the margin
+    /// that `draft_budget.rt` proves for every `f64` (#1510).
     #[test]
     fn rounding_stays_far_below_the_margin() {
         let mut seed = 1510u64;
@@ -619,7 +622,7 @@ mod tests {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             (seed >> 11) as f64 / (1u64 << 53) as f64 * below
         };
-        let margin = |b: &DraftBudget| assert!(b.balance >= DraftBudget::SHARE - 1e-12, "{}", b.balance);
+        let margin = |b: &DraftBudget| assert!(b.balance >= MARGIN, "{}", b.balance);
         let mut payers = 0;
         for _ in 0..50_000 {
             let plain = 0.01 + random(300.0);
@@ -648,6 +651,112 @@ mod tests {
             }
         }
         assert!(payers > 100_000, "{payers}");
+    }
+
+    /// The same at the ends of what an `f64` holds: a step of any two finite times above 0, and a look beside a plain step
+    /// of 2^-1000 to 2^1000 ms, far beyond what a clock gives. Below that range 1.5 times a plain step may round to 2 of it,
+    /// which the balance kept back for a look does not pay for. A time that is no time is not charged.
+    #[test]
+    fn the_smallest_and_largest_times_overdraw_nothing() {
+        let tiny = f64::from_bits(1);
+        let times = [tiny, 3.0 * tiny, f64::MIN_POSITIVE.next_down(), f64::MIN_POSITIVE, 1e-300, 0.1, 8.4, 1e300, f64::MAX];
+        let mut taken = 0;
+        for balance in [0.0, tiny, 1e-17, 0.007, 0.5, 1.0, 3.5, 15.0f64.next_up(), DraftBudget::MOST] {
+            for plain in times {
+                for ms in times.into_iter().chain([plain * (1.0 + balance), (plain * (1.0 + balance)).next_up(), (plain * (1.0 + balance)).next_down()]) {
+                    if !(ms > 0.0 && ms.is_finite() && admits(&with(balance), ms, plain)) {
+                        continue;
+                    }
+                    for kept in [0, 7] {
+                        let mut b = with(balance);
+                        b.saw(7, kept, Some(StepTook { ms, plain }));
+                        assert!((MARGIN..=DraftBudget::MOST).contains(&b.balance), "{} behind {ms} for {plain} at {balance}", b.balance);
+                    }
+                    taken += 1;
+                }
+            }
+        }
+        assert!(taken > 300, "{taken}");
+        let looked = |ms: f64, plain: f64| {
+            let mut b = with(DraftBudget::LOOK_MOST);
+            b.saw(0, 0, Some(StepTook::beside(ms, plain)));
+            b.balance
+        };
+        for plain in [2f64.powi(-1000), 2f64.powi(-1000).next_up(), 0.1, 8.4, 2f64.powi(1000).next_down(), 2f64.powi(1000)] {
+            for ms in [0.0, tiny, plain, plain.next_up(), 1.5 * plain, 2.0 * plain, f64::MAX, f64::INFINITY] {
+                assert!(looked(ms, plain) >= MARGIN, "{ms} for {plain}");
+            }
+        }
+        assert!(looked(1.0, tiny) < 0.0);
+        for no_time in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut b = with(1.0);
+            b.saw(7, 0, Some(StepTook { ms: no_time, plain: 1.0 }));
+            b.saw(7, 0, Some(StepTook { ms: 1.0, plain: no_time }));
+            assert_eq!(b.balance, 1.0);
+        }
+    }
+
+    /// The rules in `f64` asked of both languages, for balances and times of any kind: the same bits. So what is proved of
+    /// the functions in Rattle is what the ones here compute.
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn rust_and_rattle_round_alike() {
+        use gaudium_base::both::{self, Dice, Part, Same};
+        let mut dice = Dice(1510);
+        let odd = [0.0, -0.0, f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX, f64::INFINITY, f64::NAN, -1.0];
+        let mut seen = [0u32; 6];
+        for turn in 0..200_000 {
+            let part_of = |dice: &mut Dice, most: f64| dice.below(1 << 53) as f64 / (1u64 << 53) as f64 * most;
+            let balance = match dice.below(8) {
+                0 => [0.0, 0.007, 0.5f64.next_down(), 0.5, 1.0, 3.5, 16.0f64.next_down(), 16.0][dice.below(8)],
+                _ => part_of(&mut dice, 16.0),
+            };
+            let plain = match dice.below(16) {
+                0 => odd[dice.below(8)],
+                1 => f64::from_bits(dice.below(0x7ff0_0000_0000_0000) as u64),
+                _ => 0.01 + part_of(&mut dice, 300.0),
+            };
+            let edge = plain * (1.0 + balance);
+            let ms = match dice.below(8) {
+                0 => odd[dice.below(8)],
+                1 => f64::from_bits(dice.below(0x7ff0_0000_0000_0000) as u64),
+                2 | 3 => [edge.next_down(), edge, edge.next_up()][dice.below(3)],
+                _ => plain * part_of(&mut dice, 20.0),
+            };
+            let kept = dice.below(8);
+            let b = with(balance);
+            let saw = |kept: usize, took: StepTook| {
+                let mut b = b.clone();
+                b.saw(7, kept, Some(took));
+                Same(b.balance.to_bits())
+            };
+            // (the test alone: `choose` would leave out a step whose rate is no number)
+            let taken = !(ms / plain - 1.0 > balance);
+            if [ms, plain].iter().all(|t| t.is_finite() && *t > 1e-200 && *t < 1e200) {
+                assert_eq!(taken, admits(&b, ms, plain), "{ms} for {plain} at {balance}");
+            }
+            let step = || if taken { saw(kept, StepTook { ms, plain }) } else { saw(0, StepTook { ms: plain, plain }) };
+            assert!(both::compare(Part::SafetyCore, 24, step, || Same(rattle::after_step_ms(balance, ms, plain, kept as u64).to_bits())).1, "turn {turn}: {ms} for {plain} at {balance}, {kept} kept");
+            seen[usize::from(taken)] += 1;
+
+            // (`clamp` ends the process where a plain step has no time, or one below 0)
+            if plain >= 0.0 {
+                let looks = b.look(7, 900, false) > 0;
+                let look = || saw(0, if looks { StepTook::beside(ms, plain) } else { StepTook { ms: plain, plain } });
+                assert!(both::compare(Part::SafetyCore, 24, look, || Same(rattle::after_look_ms(balance, ms, plain).to_bits())).1, "turn {turn}: a look of {ms} for {plain} at {balance}");
+                seen[2 + usize::from(looks)] += 1;
+            }
+
+            // (one request alone: its part is all that is lost, the balance itself or just beside it now and then)
+            let whole = [1.0 + balance, (1.0 + balance).next_up(), 1.0 + part_of(&mut dice, 20.0)][dice.below(3)];
+            let part = whole - 1.0;
+            let paid = DraftBudget::share(&[Some(&b)], whole, 1.0).map(|parts| parts[0].unwrap());
+            assert!(paid.is_none_or(|p| p == part));
+            let shared = || paid.map_or(Same(balance.to_bits()), |part| saw(kept, StepTook { ms: 1.0 + part, plain: 1.0 }));
+            assert!(both::compare(Part::SafetyCore, 24, shared, || Same(rattle::after_part_ms(balance, part, kept as u64).to_bits())).1, "turn {turn}: a part of {part} at {balance}, {kept} kept");
+            seen[4 + usize::from(paid.is_some())] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 5_000), "steps, looks and parts, each refused and taken: {seen:?}");
     }
 
     /// Every rule of the limit asked of both languages. Amounts are multiples of 1/512 plain step, which are exact in
