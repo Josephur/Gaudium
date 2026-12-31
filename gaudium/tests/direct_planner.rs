@@ -19,7 +19,7 @@ mod protocol;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, ExitStatus, Stdio};
 
 /// The number of requests, and the digests of their lines and of the lines of their answers. A
 /// change of the planner that changes an answer changes the last one: run
@@ -1019,7 +1019,7 @@ fn an_impossible_load_ends_the_program_with_the_planners_words() {
 const ROOM: u64 = 384 << 10;
 
 /// What `program` writes for these lines within [`ROOM`], and how it ends.
-fn run(program: &std::ffi::OsStr, lines: &[String]) -> (Vec<String>, String, std::process::ExitStatus) {
+fn run(program: &std::ffi::OsStr, lines: &[String]) -> (Vec<String>, String, ExitStatus) {
     let limited = format!("ulimit -v {ROOM} && exec \"$0\"");
     let mut child = Command::new("sh").arg("-c").arg(limited).arg(program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the planner starts");
     let mut input = child.stdin.take().unwrap();

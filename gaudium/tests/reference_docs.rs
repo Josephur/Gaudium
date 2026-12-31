@@ -29,7 +29,7 @@ use source_literals::{is_env_name, is_ident, is_project_name, is_test_file, lite
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// The variable to set to `1` to rewrite the help block of `docs/reference.md` from the binary.
 const UPDATE_VAR: &str = "GAUDIUM_UPDATE_REFERENCE";
