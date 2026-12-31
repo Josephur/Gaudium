@@ -15,9 +15,6 @@ use crate::engine::direct_refusal::{of_planning, Session};
 use std::io::Write;
 use std::ops::Range;
 
-/// Command pages kept free for a trace: one plain program and its marked image.
-const PROFILE_PAGES: usize = 4096;
-
 /// Runs of a piece whose median is its time.
 const RUNS: usize = 21;
 
@@ -313,10 +310,7 @@ impl Engine {
             Vec::new()
         };
         self.step(0, pos)?;
-        // A trace needs the command pages; what the caches of programs hold is prepared again.
-        while !self.prompt.is_empty() && self.session().free_command_pages() < PROFILE_PAGES {
-            self.evict(&[], 0, 0)?;
-        }
+        self.release_prepared()?;
         let max_ctx = self.model.plan.max_ctx;
         let typical = [Some(self.model.d.n_apps / 2), self.model.d.apps.iter().rposition(|a| !a.sliding)];
         let mut gaps = Gaps::default();
@@ -355,6 +349,18 @@ impl Engine {
             missing.extend(why.map(|why| format!("{file}.tsv: {why}")));
         }
         Ok(missing)
+    }
+
+    /// Releases every program the engine keeps ready, of steps and prompt tiles alike: `--time-at` alone
+    /// prepares those of every depth and draft count it visits, and a load of one lane never gives a step's
+    /// back. The last run is drained. What a profile measures it prepares again from the graphs, and the
+    /// scratch and every buffer stay. The logits of the last step are not read any more.
+    fn release_prepared(&mut self) -> std::result::Result<(), Failed> {
+        self.last_logits = None;
+        let (session, routes) = (self.session.as_mut().expect("an open engine has a session"), &mut self.routes);
+        let (gone, released) = emptied(&mut self.steps, &mut self.prompt, |step| step.release(session, routes));
+        self.programs.gone += gone as u64;
+        released.map_err(|e| Failed::from(e).at("release the prepared programs"))
     }
 
     /// [`Self::chain`] of `part`.
@@ -520,6 +526,14 @@ impl Engine {
     }
 }
 
+/// Empties both tables of prepared programs through `release`: how many there were, and every error.
+// TODO(proof #1217): every program is released once, also behind one whose release failed, and no key is
+// left without its program.
+fn emptied<A, B, P>(steps: &mut BTreeMap<A, P>, prompt: &mut BTreeMap<B, P>, release: impl FnMut(P) -> Result<()>) -> (usize, std::result::Result<(), Boxed>) {
+    let of: Vec<P> = std::mem::take(steps).into_values().chain(std::mem::take(prompt).into_values()).collect();
+    (of.len(), all(of.into_iter().map(release)))
+}
+
 /// Why there is no prompt tile to measure, if the engine read none (`last_keys`).
 fn no_tile(last_keys: &[PromptKey]) -> Option<String> {
     last_keys.is_empty().then(|| "no prompt tile ran: the prompt went through the step".into())
@@ -648,7 +662,7 @@ mod tests {
     }
 
     /// #1209 without a card: what the pieces of a whole profile read of the scratch that all of its graphs share.
-    /// `before`: with the programs ahead of a piece, or as it was without them. Which operations read what another
+    /// `timed` ran whole ahead of it. `before`: with the programs ahead of a piece, or as it was without them. Which operations read what another
     /// graph wrote, and in how many pieces with an expert pass behind them.
     fn replay(d: &IkDims, graphs: &[Part], timed: &Part, before: bool) -> (usize, BTreeSet<String>) {
         let (mut bytes, mut wrong, mut readers) = (Bytes::default(), 0, BTreeSet::new());
@@ -685,16 +699,19 @@ mod tests {
         let g = draft::geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
         let p = Plan { max_ctx, tile: 1024, lanes: 1, ..Default::default() };
         for nch in [1, plan::chunks(&d, max_ctx)] {
+            // (a request that drafts is followed by steps that keep the drafter's context, the timed ones too)
+            let kept = part("kept", draft::step(&g, &d, &p, nch, 1).unwrap());
             let step = || part("step", plan::lane_lower(&d, &p, nch, 1).unwrap());
             let block = part("block", draft::block(&g, nch, g.c.block, 1).unwrap());
             let check = part("check", draft::step(&g, &d, &p, nch, g.c.block).unwrap());
             let plain = replay(&d, &[step()], &step(), false);
             let graphs = [block, check, step()];
-            let drafted = replay(&d, &graphs, &step(), false);
+            let drafted = replay(&d, &graphs, &kept, false);
             eprintln!("{nch} chunks: pieces that sent an expert pass behind another graph's bytes: {plain:?} without a drafter, {drafted:?} with one");
             assert_eq!(plain.0, 0, "the step alone found its own rows");
             assert!(drafted.0 > 0);
-            assert_eq!(replay(&d, &graphs, &step(), true).0, 0);
+            assert!(replay(&d, &graphs, &step(), false).0 > 0, "nor behind a plain step");
+            assert_eq!(replay(&d, &graphs, &kept, true).0, 0);
         }
     }
 
@@ -789,6 +806,33 @@ mod tests {
         // a refused route word: nothing more is asked of the session, and the close learns of it
         let (out, calls) = run(false, Ok(()), Err(sent(Failed::refused_route_word("fault 4"))));
         assert!(matches!(out, Err(Miss::Ends(e)) if e.left() == Left::Refused) && calls == ["prepare", "run"]);
+    }
+
+    /// What `--time-at` left prepared made 61 rows of a table go without a time: only prompt programs were
+    /// released, and none of a step. All command pages are free ahead of the first piece, also where a release
+    /// fails, and the graphs to measure are still known.
+    #[test]
+    fn a_profile_starts_with_no_program_prepared() {
+        const PAGES: usize = 1000;
+        let depths = [1u64, 12, 32, 64];
+        let steps = || -> BTreeMap<StepUse, usize> { depths.iter().flat_map(|&n| [StepKey::One(n), StepKey::Kept(n), StepKey::Block(n, 8), StepKey::Check(n, 8)]).map(|k| ((None, k), 60)).collect() };
+        let keys = [PromptKey::Embed(256), PromptKey::App(24, 256, 0), PromptKey::App(47, 256, 64)];
+        let prompt = || -> BTreeMap<PromptKey, usize> { keys.iter().map(|&k| (k, 10)).collect() };
+        for fails in [None, Some(2)] {
+            let (mut steps, mut prompt) = (steps(), prompt());
+            let mut free = PAGES - steps.values().chain(prompt.values()).sum::<usize>();
+            assert!(free < 100 && free + prompt.values().sum::<usize>() < 100, "without the steps' pages there is no room");
+            let (count, mut seen) = (steps.len() + prompt.len(), 0);
+            let (gone, released) = emptied(&mut steps, &mut prompt, |pages| {
+                free += pages;
+                seen += 1;
+                if Some(seen) == fails { Err("a release failed".into()) } else { Ok(()) }
+            });
+            assert_eq!((free, gone, seen), (PAGES, count, count));
+            assert!(steps.is_empty() && prompt.is_empty());
+            assert_eq!(released.err().map(|e| e.to_string()), fails.map(|_| "a release failed".to_string()));
+        }
+        assert_eq!(no_tile(&keys), None, "the tile's graphs are named apart from their programs");
     }
 
     /// `--step-prompt` without `--time-at` runs no tile, so there is none to measure.
