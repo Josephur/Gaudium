@@ -310,7 +310,8 @@ The owner projects all active timesteps together each round. By default
 it then runs the remaining transformer work one lane at a time. Conditioning
 and VAE decoding are serial. Each writer has room for the start, all requested
 progress events and the final image. A disconnect stops only that job. A
-device error ends the group and drains the worker.
+device error ends the group and drains the worker. So does a
+watched step whose observation cannot be published.
 
 ### Experimental paired projections
 

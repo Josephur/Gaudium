@@ -71,6 +71,7 @@ pub(crate) struct ImageJob {
     pub request: Request,
     pub prepared: Prepared,
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Fails with `CANCELLED` when only this request has to end. Any other error fails the group.
     pub progress: Box<dyn FnMut(usize, Option<Observation>) -> Result<()> + Send>,
     pub done: Box<dyn FnOnce(Result<Vec<u8>>) + Send>,
 }
@@ -389,8 +390,7 @@ impl Model {
                             }
                             let sample = device.denoise_lane(i, row, step, job, paired)?;
                             live.step(1, 0, 0);
-                            (job.progress)(step + 1, sample)
-                                .map_err(|_| "image request cancelled")?;
+                            (job.progress)(step + 1, sample)?;
                             if step + 1 < job.prepared.steps() {
                                 return Ok(None);
                             }

@@ -30,12 +30,11 @@ const REFERENCE_PIXELS: u64 = 1024 * 1024;
 fn threads() -> usize {
     crate::vision::host_vit::host_vision_threads()
 }
+/// The error of a render that was asked to stop.
+pub(crate) const CANCELLED: &str = "image request cancelled";
 /// Whether a render with this error was asked to stop. Any other error is a failure.
 pub(crate) fn cancelled(e: &str) -> bool {
-    matches!(
-        e,
-        "image request cancelled" | "cancelled during reference encoding"
-    )
+    matches!(e, CANCELLED | "cancelled during reference encoding")
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()

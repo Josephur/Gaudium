@@ -49,9 +49,30 @@ pub(crate) struct Probe {
     pub events: Arc<Mutex<Vec<Event>>>,
     pub interrupt: Arc<AtomicBool>,
     second_pair: Arc<Mutex<Option<mpsc::Sender<Event>>>>,
+    held: Arc<Mutex<Option<Held>>>,
+}
+
+/// What the second step of lane 0 does once.
+struct Held {
+    reached: mpsc::Sender<()>,
+    /// Hold the step until its request is asked to stop.
+    until_stopped: bool,
+    /// Return an observation that no record can hold.
+    invalid: bool,
 }
 
 impl Probe {
+    /// Says when lane 0 is in its second step, after the last look at its cancellation.
+    pub fn hold_second_step(&self, until_stopped: bool, invalid: bool) -> mpsc::Receiver<()> {
+        let (reached, rx) = mpsc::channel();
+        *self.held.lock().unwrap() = Some(Held {
+            reached,
+            until_stopped,
+            invalid,
+        });
+        rx
+    }
+
     pub fn watch_second_pair(&self) -> mpsc::Receiver<Event> {
         let (tx, rx) = mpsc::channel();
         *self.second_pair.lock().unwrap() = Some(tx);
@@ -137,7 +158,24 @@ impl BatchOps for Script<'_> {
             step,
             matches!(paired, Step::Paired(_)),
         ));
-        Ok(None)
+        if (i, step) != (0, 1) {
+            return Ok(None);
+        }
+        let Some(held) = self.probe.held.lock().unwrap().take() else {
+            return Ok(None);
+        };
+        let _ = held.reached.send(());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while held.until_stopped && !(job.cancel)() {
+            assert!(std::time::Instant::now() < until, "missing stop");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // More layers than one record has room for.
+        Ok(held.invalid.then(|| Observation {
+            elapsed: Default::default(),
+            first_row: vec![0; 200 * 2 * D],
+            layers: 200,
+        }))
     }
 
     fn finish_lane(&mut self, _: usize, job: &ImageJob) -> Result<Vec<u8>> {

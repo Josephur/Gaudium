@@ -151,7 +151,7 @@ impl Service {
             Err(e) => return write_error(io, 400, "invalid_request_error", &e),
         };
         let stream = input.stream;
-        let stop = Arc::new(Stop::new(crate::signals::term_requested));
+        let stop = Arc::new(Stop::new(self.shutdown));
         let (events, rx) = response_channel(stream, total);
         let Some(drive) = self.pending.join(
             id,
@@ -227,15 +227,13 @@ impl Service {
             let precision = m.precision();
             let tx = events.clone();
             let progress = Box::new(move |step, sample: Option<Observation>| {
-                if let Some(sample) = sample {
-                    crate::observatory::publish(sample.record(&run, &alias, precision, step)?)?;
-                }
+                observe(sample, &run, &alias, precision, step)?;
                 slot.publish(step);
                 steps.step(step);
                 if stream {
                     tx.try_send(Event::Step(step)).map_err(|_| {
                         stop.give_up();
-                        "image stream unavailable".to_string()
+                        crate::engine::qwen_image::CANCELLED.to_string()
                     })?;
                 }
                 Ok(())

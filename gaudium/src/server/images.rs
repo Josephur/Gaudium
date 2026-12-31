@@ -106,10 +106,11 @@ impl Worker {
         p: Prepared,
         watch: Conn,
         ending: Arc<Ending>,
-        mut progress: impl FnMut(usize, usize, Option<Observation>) -> Result<(), String>,
+        observe: impl Fn(usize, Option<Observation>) -> Result<(), String> + Send + 'static,
+        mut progress: impl FnMut(usize, usize) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
         enum Event {
-            Step(usize, usize, Option<Observation>),
+            Step(usize, usize),
             End(Result<Vec<u8>, String>),
         }
         let (events, rx) = mpsc::sync_channel(0);
@@ -121,9 +122,10 @@ impl Worker {
                     p,
                     &|| owner.stop.asked(|| watch.peer_closed()),
                     |i, n, sample| {
+                        observe(i, sample)?;
                         owner.step(i);
                         events
-                            .send(Event::Step(i, n, sample))
+                            .send(Event::Step(i, n))
                             .map_err(|_| READER_GONE.to_string())
                     },
                 );
@@ -134,8 +136,8 @@ impl Worker {
         for event in rx {
             match event {
                 Event::End(result) => return result,
-                Event::Step(i, n, sample) => {
-                    if let Err(e) = progress(i, n, sample) {
+                Event::Step(i, n) => {
+                    if let Err(e) = progress(i, n) {
                         // Before the receiver goes, because the owner may notice that first.
                         ending.stop.give_up();
                         return Err(e);
@@ -145,6 +147,21 @@ impl Worker {
         }
         Err("image worker ended without a reply".into())
     }
+}
+
+/// Publishes what a watched step showed. The owner of the card calls it, so an error is the end of
+/// the request and is not taken for a client that leaves at the same time.
+fn observe(
+    sample: Option<Observation>,
+    run: &str,
+    alias: &str,
+    precision: &str,
+    step: usize,
+) -> Result<(), String> {
+    if let Some(sample) = sample {
+        crate::observatory::publish(sample.record(run, alias, precision, step)?)?;
+    }
+    Ok(())
 }
 
 /// Why a request ends early: the first reason that was seen. Nothing that happens while it cleans
@@ -298,6 +315,8 @@ pub(super) struct Service {
     operation: Mutex<()>,
     loaded: Mutex<Option<String>>,
     failed: Arc<AtomicBool>,
+    /// Whether the process was asked to end.
+    shutdown: fn() -> bool,
     slot: lanes::Slots,
     pending: lanes::Pending,
     #[cfg(test)]
@@ -404,6 +423,7 @@ impl Service {
             operation: Mutex::default(),
             loaded: Mutex::default(),
             failed: Arc::default(),
+            shutdown: crate::signals::term_requested,
             slot: Default::default(),
             pending: Default::default(),
             #[cfg(test)]
@@ -965,14 +985,12 @@ impl Service {
         }
         let run = crate::observatory::new_id();
         let slot = self.slot.start(0, &run, id, steps);
-        let stop = Arc::new(Stop::new(crate::signals::term_requested));
+        let stop = Arc::new(Stop::new(self.shutdown));
         let ending = Arc::new(Ending::new(&run, id, &request, steps, stop.clone()));
+        let (alias, precision) = (id.to_owned(), m.precision());
+        let watched = move |step, sample| observe(sample, &run, &alias, precision, step);
         let result = self.execute(app, id, &watch, |w| {
-            w.run(request, prepared, client, ending, |step, total, observation| {
-                if let Some(sample) = observation {
-                    let frame = sample.record(&run, id, m.precision(), step)?;
-                    crate::observatory::publish(frame)?;
-                }
+            w.run(request, prepared, client, ending, watched, |step, total| {
                 slot.publish(step);
                 if stream {
                     if let Err(e) = Self::progress(io, step, total) {
@@ -1078,6 +1096,12 @@ impl Service {
     pub(super) fn contains(&self, id: &str) -> bool {
         self.models.contains_key(id)
     }
+    /// Lets a test ask one service to end without a signal to the whole process.
+    #[cfg(test)]
+    pub(super) fn shutdown_by(&mut self, shutdown: fn() -> bool) {
+        self.shutdown = shutdown;
+    }
+
     pub(super) fn resident(&self) -> bool {
         self.loaded.lock().unwrap().is_some()
     }
