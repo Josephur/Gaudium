@@ -849,13 +849,17 @@ def control_note(result, batch):
         return "Control as served: named by the plan, which is not here (baseline given)."
     if batch.get("switches_off"):
         return "Control: without chain or time order, as the plan of an older client means it."
+    # A replay can carry the load's format marker without a separate settings record.
+    served_mode = result.get("formats", {}).get("served")
+    if served_mode == "flash-mtp-wide-tiles":
+        return ("The Rapid control omits MTP and uses the 128 MiB common area. "
+                "Four-card serving keeps MTP resident even at K=0. "
+                "Within the wide area chosen at load time, the tile width changes "
+                "from 1,024 to 4,096 rows above 65,536 unread tokens.")
     if result.get("resolved"):
         # (a NemoChonk load the engine would serve from its wide command area runs here in the common one)
-        served_mode = result.get("formats", {}).get("served")
         if served_mode == "wide-tiles":
             return "Control: the engine's program in the common command area, not the one it serves by itself (see above)."
-        if served_mode == "flash-mtp-wide-tiles":
-            return "Control: the engine's K=0 non-MTP program in the common command area (1,024-row tiles); served Flash with active built-in MTP and --draft-head fp8 uses the wide command area above 65,536 tokens (see above)."
         return "Control: the engine's own program."
     return None
 
