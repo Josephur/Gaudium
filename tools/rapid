@@ -140,8 +140,8 @@ Use order, kernel or changes to generate lists for code experiments."""
                            help="runner binary to build (default: rapid-stage)")
         if name == "kernel":
             a.add_argument("target", help="original filename, for example gdp_gate_gaudi2.o")
-            a.add_argument("sources", nargs="+", help="one or more alternative .c implementations")
-            a.add_argument("--sweep", help="compile one source for each selector, for example UNROLL=1,2,4")
+            a.add_argument("sources", nargs="+", help="one or more alternative .c or .s implementations")
+            a.add_argument("--sweep", help="compile one .c source for each selector, for example UNROLL=1,2,4")
             a.add_argument("--out", required=True, help="new output directory for objects, source and manifest")
         if name == "changes":
             a.add_argument("--active", metavar="TSV", help="only rebuild targets used in this kernels-NNN.tsv control capture")
@@ -203,14 +203,14 @@ Use order, kernel or changes to generate lists for code experiments."""
     ls.add_argument("--prepare-only", action="store_true")
     ls.add_argument("--reload", action="store_true", help="automatically reload after clean queue yields (exit 75/143) when health passes")
     lc = lcmds.add_parser("check", help="off-card TPC assembly audit (spills, NOPs, set_indx, .text size, loop depth, Small-VLM)")
-    lc.add_argument("specs", nargs="*", metavar="TARGET.o:SOURCE.c",
-                    help="one or more TARGET.o:SOURCE.c kernel edits to compile and audit off card")
-    lc.add_argument("--kernel", "-k", action="append", default=[], metavar="TARGET.o:SOURCE.c",
-                    help="additional TARGET.o:SOURCE.c kernel spec (repeatable)")
+    lc.add_argument("specs", nargs="*", metavar="TARGET.o:SOURCE",
+                    help="one or more TARGET.o:SOURCE kernel edits (.c or .s) to compile and audit off card")
+    lc.add_argument("--kernel", "-k", action="append", default=[], metavar="TARGET.o:SOURCE",
+                    help="additional TARGET.o:SOURCE kernel spec (repeatable)")
     lc.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
                     help="extra -D compiler define(s)")
     lc.add_argument("--engine", help="engine revision for kernel headers and recipes")
-    lc.add_argument("--save-asm", metavar="PATH", help="save generated .s assembly to this file or directory")
+    lc.add_argument("--save-asm", metavar="PATH", help="save the assembly generated from .c sources to this file or directory")
     lc.add_argument("--json", action="store_true", help="print machine-readable JSON audit summary")
     for name, help_text in (
         ("workload", "set phase, prefix, rows, prompt and control cadence on a live session"),
@@ -246,10 +246,10 @@ Use order, kernel or changes to generate lists for code experiments."""
             la.add_argument("--priority", help='JSON priority weights, e.g. \'{"matrix":128}\'')
             la.add_argument("--order", help="path to a checked .order TSV file")
             la.add_argument("--kernel", action="append", metavar="TARGET:PATH",
-                            help="replacement kernel TARGET.o:SOURCE.c or TARGET.o:OBJECT.o (repeatable)")
+                            help="replacement kernel TARGET.o:SOURCE.c, TARGET.o:SOURCE.s or TARGET.o:OBJECT.o (repeatable)")
             la.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
                             help="extra -D compiler define(s) when --kernel names a .c source")
-            la.add_argument("--engine", help="engine revision for compiling .c kernels")
+            la.add_argument("--engine", help="engine revision for compiling .c and .s kernels")
             la.add_argument("--samples", type=int)
             la.add_argument("--force", action="store_true", help="re-measure even if program signature matches an earlier try")
             la.add_argument("--force-control", action="store_true", help="run a paired control check immediately after this try")
@@ -261,7 +261,7 @@ Use order, kernel or changes to generate lists for code experiments."""
     lexp.add_argument("out", help="output directory for exported .o files, sources, SHA256SUMS, and MANIFEST.md")
     lexp.add_argument("--force", action="store_true", help="allow exporting a non-exact try or overwriting a non-empty directory")
     lexp.add_argument("--json", action="store_true", help="print machine-readable export summary")
-    lpro = lcmds.add_parser("promote", help="copy winning .c kernel sources into a worktree and update Rust pins + direct_sources.txt")
+    lpro = lcmds.add_parser("promote", help="copy winning .c or .s kernel sources into a worktree and update Rust pins + direct_sources.txt")
     lpro.add_argument("session", help="live session ID, session directory, or client-ledger.jsonl path")
     lpro.add_argument("selector", help="try sequence number (e.g. 12) or candidate id")
     lpro.add_argument("worktree", help="target Gaudium worktree directory")
@@ -435,7 +435,7 @@ def main():
         if args.live_cmd == "check":
             raw_specs = [*args.specs, *args.kernel]
             if not raw_specs:
-                raise ValueError("provide at least one TARGET.o:SOURCE.c kernel to check")
+                raise ValueError("provide at least one TARGET.o:SOURCE.c or .s kernel to check")
             tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
             defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools() / "rapid-site").is_file() else {}
             rev = adapter.revision(tree, args.engine or defaults.get("engine", "HEAD"))

@@ -8,7 +8,7 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 
 **Good at. Use it first for these.**
 
-- Screening many versions of one prefill or decode program on one model load: operation order (`priority` weights or a custom Python scheduler via `order`) on every model, plus chaining, issue order, tile width, tiles in flight, and replaced `.c` TPC kernels on NemoChonk.
+- Screening many versions of one prefill or decode program on one model load: operation order (`priority` weights or a custom Python scheduler via `order`) on every model, plus chaining, issue order, tile width, tiles in flight, and replaced `.c` and `.s` TPC kernels on NemoChonk.
 - Rejecting a wrong program in seconds (bit-exact final-logit check against the control on real tokens) and deduplicating candidates that compile to the same program.
 - Screening a changed program over a long real text (`--replay`, `1 + N` checked positions per 4,096-token block, 33 by default) and getting a first closeness screen for new arithmetic (equal-token share, KL lower bound, perplexity ratio).
 

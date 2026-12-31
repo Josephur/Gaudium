@@ -1,6 +1,7 @@
 //! Proved `#![never_panics]` video container parsing core (`family-crates.md` Layer 1 `video`):
 //! container sniffing & probe helpers (`probe.rt`), MP4 box/codec-config parsers (`mp4_boxes.rt`),
-//! MP4 track/sample-table demuxer (`mp4_tracks.rt`), and WebM/EBML demuxer (`webm_ebml.rt`).
+//! MP4 track/sample-table demuxer (`mp4_tracks.rt`), the damage mark of a stream's units (`units.rt`), and
+//! WebM/EBML demuxer (`webm_ebml.rt`).
 //!
 //! Every `extern "C"` entrypoint validates all arguments without `requires`. Every loop is
 //! iterative with bounded work and zero recursion. The caller owns all output buffers.
@@ -9,6 +10,7 @@
 mod mp4_boxes;
 mod mp4_tracks;
 mod probe;
+mod units;
 mod webm_ebml;
 
 pub(super) const STATUS_OK: u8 = 0;

@@ -790,6 +790,24 @@ mod tests {
         }
     }
 
+    /// The first bit of a unit says that it is damaged. The check refuses it in every kind of unit, also
+    /// where all the rest is whole: the decoder on the processor still reads such a file.
+    #[test]
+    fn a_unit_with_its_first_bit_set_is_refused() {
+        for hex in [INTER, CAVLC_INTER, DEEP, TEMPORAL] {
+            let good = packets(hex);
+            assert_eq!((check_h264(&good), decode(&good)), (Ok(good.len()), Ok(())));
+            for k in 0..good.len() {
+                for n in 0..units(&good[k]).len() {
+                    let mut p = good.clone();
+                    p[k] = units(&good[k]).iter().enumerate().flat_map(|(i, u)| [&[0, 0, 0, 1, u[0] ^ if i == n { 0x80 } else { 0 }][..], &u[1..]].concat()).collect();
+                    let e = format!("picture {k}: damaged video: the first bit of a unit is set");
+                    assert_eq!((check_h264(&p), decode(&p)), (Err(e), Ok(())), "picture {k}, unit {n}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_missing_or_repeated_slice_is_refused() {
         let good = packets(INTER);

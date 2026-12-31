@@ -248,13 +248,11 @@ def prepare_order(order_file, check_order=None):
 
 
 def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()):
-    """Compile one edited TPC .c source for live replacement and return its kernel descriptor."""
+    """Compile one edited TPC .c or .s source for live replacement and return its kernel descriptor."""
     if not plans.NAME.fullmatch(target) or not target.endswith(".o"):
         raise ValueError("choose a target ending in .o from tools/rapid kernels")
     src_path = Path(source).resolve()
-    if not src_path.is_file() or src_path.stat().st_size > 2 << 20 or src_path.suffix != ".c":
-        raise ValueError(f"{src_path} must be a .c file below 2 MiB")
-    content = src_path.read_bytes()
+    content = kernels.read_source(src_path)
     out = Path(out_dir).resolve()
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out) as tmp:
@@ -263,13 +261,13 @@ def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()
             subprocess.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise ValueError("could not export kernel sources")
-        src_name, cmd = kernels.command(root, target)
-        (root / "kernels/tpc" / src_name).write_bytes(content)
+        _, cmd = kernels.place(root, target, src_path.suffix, content)
         tmp_obj = root / target
-        pin = kernels.compile_one(compiler, root, [*cmd, *defines], tmp_obj)
-        dest_obj = out / f"{pin}.o"
+        pin = kernels.compile_one(compiler, root, kernels.with_defines(cmd, defines), tmp_obj)
+        # Sources that differ only in comments share a pin but not an object, which holds its source.
+        blob = tmp_obj.read_bytes()
+        dest_obj = out / f"{pin}-{hashlib.sha256(blob).hexdigest()}.o"
         if not dest_obj.exists():
-            blob = tmp_obj.read_bytes()
             fd, tmp_name = tempfile.mkstemp(prefix=f".{pin}.", suffix=".tmp", dir=str(out))
             try:
                 with os.fdopen(fd, "wb") as tmp_file:
@@ -295,7 +293,7 @@ def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()
 
 
 def parse_kernel_arg(spec):
-    """Parse TARGET:PATH where PATH is either a .c source or a precompiled .o object."""
+    """Parse TARGET:PATH where PATH is either a .c or .s source or a precompiled .o object."""
     if ":" not in spec:
         raise ValueError(f"expected TARGET:PATH for --kernel, got {spec!r}")
     target, path = spec.split(":", 1)
@@ -474,7 +472,7 @@ def analyze_assembly(asm_text, diagnostics=""):
                 vlm_reg_ops += 1
     body = "\n".join(code_lines)
     set_indx = len(re.findall(r"\bset_indx\b", body))
-    nops = len(re.findall(r"\bnop\b", body))
+    nops = len(re.findall(r"\bnop\b", body, re.IGNORECASE))
     lut_ops = len(re.findall(r"\b(?:lookup|calc_fp_special)\b", body))
     small_vlm_error = bool(re.search(
         r"Detect Small VLM size usage|only 16384 is available|exceeds.*vlm|small[\s_-]*vlm",
@@ -551,13 +549,11 @@ def _run_tpc_step(compiler, root, cmd, output):
 
 
 def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=None):
-    """Compile a candidate .c TPC kernel off card with exact kernels.mk flags (-S and -c) and audit it (#1405)."""
+    """Compile a candidate .c or .s TPC kernel off card with the engine's own flags and audit it (#1405)."""
     if not plans.NAME.fullmatch(target) or not target.endswith(".o"):
         raise ValueError("choose a target ending in .o from tools/rapid kernels")
     src_path = Path(source).resolve()
-    if not src_path.is_file() or src_path.stat().st_size > 2 << 20 or src_path.suffix != ".c":
-        raise ValueError(f"{src_path} must be a .c file below 2 MiB")
-    content = src_path.read_bytes()
+    content = kernels.read_source(src_path)
     source_sha256 = hashlib.sha256(content).hexdigest()
     warnings, errors = [], []
     saved_asm_path = None
@@ -567,14 +563,23 @@ def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=
             subprocess.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise ValueError("could not export kernel sources")
-        src_name, cmd = kernels.command(root, target)
-        (root / "kernels/tpc" / src_name).write_bytes(content)
-        full_cmd = [*cmd, *defines]
-        asm_cmd = ["-S" if a == "-c" else a for a in full_cmd]
-        asm_out = root / (target + ".s")
-        rc_s, diag_s = _run_tpc_step(compiler, root, asm_cmd, asm_out)
-        asm_text = asm_out.read_text(errors="replace") if asm_out.is_file() else ""
-        if save_asm and asm_text:
+        _, cmd = kernels.place(root, target, src_path.suffix, content)
+        full_cmd = kernels.with_defines(cmd, defines)
+        assembly = src_path.suffix == ".s"
+        rc_s, diag_s, asm_text = 0, "", ""
+        if assembly:
+            # The source is the assembly. Audit it as written and assemble it once.
+            asm_text = content.decode("utf-8", errors="replace")
+            if save_asm:
+                warnings.append("--save-asm wrote nothing for this kernel, its source is the assembly")
+            if re.search(r"^\s*\.(?:macro|rept|irpc?)\b", asm_text, re.MULTILINE):
+                warnings.append("the counts and the loop depth are those of the source before macros and repeats expand")
+        else:
+            asm_cmd = ["-S" if a == "-c" else a for a in full_cmd]
+            asm_out = root / (target + ".s")
+            rc_s, diag_s = _run_tpc_step(compiler, root, asm_cmd, asm_out)
+            asm_text = asm_out.read_text(errors="replace") if asm_out.is_file() else ""
+        if save_asm and asm_text and not assembly:
             dest = resolve_asm_save_paths([target], save_asm)[0]
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(asm_text, encoding="utf-8")
@@ -584,7 +589,7 @@ def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=
         pin = None
         obj_sha256 = None
         diag_c = ""
-        if rc_s != 0 or not asm_out.is_file():
+        if rc_s != 0 or not (assembly or asm_out.is_file()):
             errors.append(f"tpc-clang -S failed (exit {rc_s})")
         else:
             obj_out = root / target
@@ -592,10 +597,13 @@ def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=
             if diag_c:
                 stats = analyze_assembly(asm_text, diag_s + "\n" + diag_c)
             if rc_c != 0 or not obj_out.is_file():
-                errors.append(f"tpc-clang -c failed (exit {rc_c})")
+                errors.append(f"tpc-clang {'-cc1as' if assembly else '-c'} failed (exit {rc_c})")
             else:
                 blob = obj_out.read_bytes()
                 obj_sha256 = hashlib.sha256(blob).hexdigest()
+                gap = kernels.source_gap(blob, content) if assembly else None
+                if gap:
+                    warnings.append(kernels.promotion_warning(gap, cmd[-1]))
                 try:
                     text_bytes = len(plans.elf_text_section(blob))
                 except ValueError:
@@ -610,6 +618,9 @@ def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=
             "Small VLM (16 KiB) limit triggered: any SFU LUT intrinsic (e.g. v_rsqrt_f32 / v_reciprocal_f32) "
             "caps VLM at 16,384 B (not 80 KiB); keep __local__ buffers + spills <= 16 KiB or use a table-free approximation"
         )
+    if assembly and stats["lut_ops"] and stats["vlm_ops"]:
+        warnings.append("this source uses SFU lookup tables and vector local memory. The assembler does not check the "
+                        "16,384 B limit that then holds, count the bytes yourself")
     if stats["max_loop_depth"] >= 4:
         warnings.append(
             f"hardware loop nesting depth is {stats['max_loop_depth']} (>= 4): Gaudi 2 4-deep loop nests "
