@@ -726,12 +726,15 @@ WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For on
              "engine reads prompts in wider tiles from its wide command area. Rapid ran the common command area with tiles of 1,024 rows: "
              "the engine with GAUDIUM_NEMO_WIDE_COMMANDS=0. A lead here is a lead over that program only.")
 
-# Four-card Flash: Rapid runs the K=0 trunk without MTP (matching a non-MTP K=0 engine load in the common area),
-# whereas served one-lane Flash with active built-in MTP and --draft-head fp8 uses the wide command area.
+# Four-card Flash: Rapid omits the MTP block and runs trunk-only in the 128 MiB common area,
+# whereas served four-card Flash always stages MTP on the last rank and chooses its command area at load time.
 FLASH_MTP_WIDE_AREA = (
-    "RAPID RAN THE K=0 TRUNK WITHOUT MTP IN THE COMMON COMMAND AREA (1,024-ROW TILES), MATCHING A NON-MTP K=0 ENGINE LOAD. "
-    "Served one-lane four-card Flash with active built-in MTP and a full FP8 draft head (--draft-head fp8) reads prompts >65,536 tokens "
-    "in 4,096-row tiles beside co-resident 1,024-row tiles from its wide command area (GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the common one)."
+    "RAPID OMITTED THE MTP BLOCK AND RAN TRUNK-ONLY IN THE 128 MIB COMMON COMMAND AREA (1,024-ROW TILES). "
+    "Served four-card Flash always keeps the MTP block resident on the last rank (different last-rank memory and placement inputs): "
+    "a load with MTP disabled (--draft-model <id>=off) chooses the 128 MiB common area (1,024-row tiles) at load time, whereas "
+    "an eligible one-lane load with active built-in MTP and --draft-head fp8 chooses the 224 MiB wide command area at load time "
+    "(selecting 1,024-row tiles for unread lengths <=65,536 and 4,096-row tiles above 65,536 within that area; a K=0 request on "
+    "that active-MTP load uses the very same plan as K=3, and GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the common area)."
 )
 
 

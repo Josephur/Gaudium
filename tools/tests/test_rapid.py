@@ -1196,16 +1196,19 @@ sys.stdin.readline()
         self.assertIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
         self.assertIn("GAUDIUM_NEMO_WIDE_COMMANDS=0",shown)
         self.assertIn("Formats of this load, as the engine resolved them: weights bf16, kv bf16.",shown)
-        # Four-card Flash: Rapid runs the K=0 trunk without MTP (matching a non-MTP K=0 engine load),
-        # while served Flash with active built-in MTP and --draft-head fp8 uses the wide command area.
+        # Four-card Flash: distinguish Rapid's trunk-only run omitting MTP, served MTP-disabled Flash
+        # with resident last-rank MTP in the 128 MiB common area, and eligible active-MTP Flash choosing
+        # the 224 MiB wide area at load time (with K=0 requests using the same plan as K=3).
         path.write_text(raw.replace("\tkv=bf16\n","\tkv=bf16\tserved=flash-mtp-wide-tiles\n"))
         shown = run("report",path)
-        self.assertIn("RAPID RAN THE K=0 TRUNK WITHOUT MTP IN THE COMMON COMMAND AREA (1,024-ROW TILES), MATCHING A NON-MTP K=0 ENGINE LOAD.",shown)
-        self.assertIn("Served one-lane four-card Flash with active built-in MTP and a full FP8 draft head (--draft-head fp8)",shown)
+        self.assertIn("RAPID OMITTED THE MTP BLOCK AND RAN TRUNK-ONLY IN THE 128 MIB COMMON COMMAND AREA (1,024-ROW TILES).",shown)
+        self.assertIn("always keeps the MTP block resident on the last rank (different last-rank memory and placement inputs)",shown)
+        self.assertIn("a K=0 request on that active-MTP load uses the very same plan as K=3",shown)
         self.assertNotIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
         flash_plan = run("plan","prefill","--model","flash","--count","2")
-        self.assertIn("Flash in Rapid runs the K=0 trunk without MTP in the 128 MiB common command area",flash_plan)
-        self.assertIn("active built-in MTP and --draft-head fp8 uses the 224 MiB wide command area",flash_plan)
+        self.assertIn("Flash in Rapid omits the MTP block and runs trunk-only in the 128 MiB common command area",flash_plan)
+        self.assertIn("keeps MTP resident on the last rank (different last-rank memory and placement inputs)",flash_plan)
+        self.assertIn("a K=0 request on that active-MTP load uses the very same plan as K=3",flash_plan)
         # Programs of a candidate that took turns on the card: its time includes preparing them again, so no speed is printed.
         path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\ttook-turns\t3\nRAPID\tcomplete"))
         shown = run("report",path)
