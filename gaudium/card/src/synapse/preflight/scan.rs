@@ -1,4 +1,4 @@
-//! What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs and the PCS counters.
+//! What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs, the PCS counters and the free blocks of memory.
 use super::*;
 
 pub(super) fn read_kernel_release(proc_root: &Path) -> Option<String> {
@@ -335,4 +335,50 @@ pub fn scan_pcs_toggles(sys_root: &Path) -> Vec<PcsPortCounter> {
         }
     }
     out
+}
+
+/// Whether `node` is in a kernel list like `0-1,3`. None if the text is no such list.
+fn in_list(list: &str, node: u32) -> Option<bool> {
+    let mut found = false;
+    for part in list.trim().split(',') {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        found |= (first.parse::<u32>().ok()?..=last.parse::<u32>().ok()?).contains(&node);
+    }
+    Some(found)
+}
+
+/// Counts the free blocks an open of the card can use, from `<proc_root>/buddyinfo`, on the memory nodes this process
+/// may use.
+///
+/// Only zone Normal counts. The driver's allocation prefers it, and the kernel keeps a reserve of the lower zones back:
+/// in a failed open DMA32 still listed 153 blocks of 2 MiB or more, and DMA always lists some.
+pub fn scan_free_blocks(proc_root: &Path, page_bytes: u64) -> Result<FreeBlocks, String> {
+    let order = hp_open_block_order(page_bytes).ok_or_else(|| format!("a page size of {page_bytes} bytes"))?;
+    let read = |name: &str| fs::read_to_string(proc_root.join(name)).map_err(|e| format!("/proc/{name}: {e}"));
+    let status = read("self/status")?;
+    // A kernel without cpusets writes no such line and allows every node.
+    let allowed = status.lines().find_map(|l| l.strip_prefix("Mems_allowed_list:"));
+    let mut nodes = Vec::new();
+    for line in read("buddyinfo")?.lines() {
+        let bad = || format!("/proc/buddyinfo has the line {line:?}");
+        // Node 0, zone   Normal  255871 173213 ...: the free blocks of each order from 0
+        let (node, zone) = line.strip_prefix("Node ").and_then(|l| l.split_once(", zone ")).ok_or_else(bad)?;
+        let node = node.trim().parse::<u32>().map_err(|_| bad())?;
+        let mut words = zone.split_whitespace();
+        if words.next() != Some("Normal") {
+            continue;
+        }
+        if let Some(list) = allowed {
+            if !in_list(list, node).ok_or_else(|| format!("/proc/self/status allows the memory nodes {list:?}"))? {
+                continue;
+            }
+        }
+        let counts = words.map(str::parse::<u64>).collect::<Result<Vec<_>, _>>().map_err(|_| bad())?;
+        let large = counts.get(order as usize..).filter(|c| !c.is_empty()).ok_or_else(bad)?;
+        nodes.push((node, large.iter().fold(0, |sum: u64, n| sum.saturating_add(*n))));
+    }
+    if nodes.is_empty() {
+        return Err("no zone Normal on the memory nodes this process may use".into());
+    }
+    Ok(FreeBlocks { page_bytes, order, nodes })
 }

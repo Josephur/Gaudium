@@ -2775,7 +2775,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/card/src/synapse/preflight/`
 
 - `report.rs`: What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor
-- `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs and the PCS counters
+- `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs, the PCS counters and the free blocks of memory
 
 ### `gaudium/card/src/synapse/upload/`
 

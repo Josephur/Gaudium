@@ -33,6 +33,7 @@ impl Fixture {
                 sys_root,
                 dev_root,
                 self_pid: 99999,
+                page_bytes: 4096,
             },
         }
     }
@@ -428,4 +429,91 @@ fn proc_version_is_the_fallback_and_an_unreadable_process_is_skipped() {
     assert_eq!(r_pt.iommu_domain, HpIommuDomain::HpDomUnknown);
     assert_eq!(r_pt.iommu_verdict, HpIommuVerdict::HpIommuOk);
     assert!(r_pt.is_clean());
+}
+
+/// Two nodes as `/proc/buddyinfo` lists them, the lower zones with large blocks as in a failed open.
+fn buddyinfo(node0: &str, node1: &str) -> String {
+    format!(
+        "Node 0, zone      DMA      1      1      1      1      1      1      1      1      0      1      2 \n\
+         Node 0, zone    DMA32   1722   1546    614    495     90     50     25      9     38    131     22 \n\
+         Node 0, zone   Normal {node0} \n\
+         Node 1, zone   Normal {node1} \n"
+    )
+}
+
+const NO_LARGE: &str = "46600 43392 29411 28324 18105 12228 6690 3147 380 0 0";
+
+fn free_blocks(name: &str, page_bytes: u64, buddy: Option<&str>, status: Option<&str>) -> (Result<FreeBlocks, String>, Vec<String>, PreflightReport) {
+    let mut fx = Fixture::new(name);
+    fx.paths.page_bytes = page_bytes;
+    fs::create_dir_all(fx.paths.proc_root.join("self")).unwrap();
+    for (file, text) in [("buddyinfo", buddy), ("self/status", status)] {
+        if let Some(text) = text {
+            fs::write(fx.paths.proc_root.join(file), text).unwrap();
+        }
+    }
+    let report = run_preflight(&fx.paths, PreflightOptions::doctor(false));
+    (scan_free_blocks(&fx.paths.proc_root, page_bytes), open_notice(&fx.paths), report)
+}
+
+#[test]
+fn free_blocks_count_from_two_mib_up_on_the_allowed_nodes() {
+    let large = "9 9 9 9 9 9 9 9 9 3 4";
+    for (name, list, node1, nodes) in [
+        ("both", "Mems_allowed_list:\t0-1\n", large, vec![(0, 0), (1, 7)]),
+        ("only_4_mib", "Mems_allowed_list:\t0,1\n", "0 0 0 0 0 0 0 0 0 0 1", vec![(0, 0), (1, 1)]),
+        ("other_node", "Mems_allowed_list:\t0\n", large, vec![(0, 0)]),
+        ("none", "Mems_allowed_list:\t0-1\n", NO_LARGE, vec![(0, 0), (1, 0)]),
+        // a kernel without cpusets
+        ("every_node", "Name:\tgaudium\n", large, vec![(0, 0), (1, 7)]),
+    ] {
+        let warns = nodes.iter().all(|(_, n)| *n == 0);
+        let (blocks, notice, report) = free_blocks(name, 4096, Some(&buddyinfo(NO_LARGE, node1)), Some(list));
+        assert_eq!(blocks, Ok(FreeBlocks { page_bytes: 4096, order: 9, nodes }), "{name}");
+        assert_eq!(notice.len(), 1 + usize::from(warns), "{name}: {notice:?}");
+        assert!(notice[0].contains("node 0 has 0"), "{name}: {notice:?}");
+        // it warns, and never blocks an open
+        assert_eq!(report.overall, if warns { HpOverall::HpWarn } else { HpOverall::HpPass }, "{name}");
+        assert!(!report.blocks_open());
+        assert_eq!(report.warning_lines().len(), usize::from(warns), "{name}");
+        let tag = if warns { "[WARN]" } else { "[PASS]" };
+        let text = report.format_doctor(&HostTuningSnapshot::default());
+        assert!(text.contains(&format!("{tag} free host blocks of 2 MiB or more: node 0 has 0")), "{name}: {text}");
+    }
+}
+
+#[test]
+fn free_blocks_follow_the_page_size() {
+    let counts = "1 2 4 8 16 32 64 128 256 512 1024";
+    let one_node = format!("Node 0, zone   Normal {counts}\n");
+    for (page, order, free) in [(4096, 9, 1536), (16 << 10, 7, 1920), (64 << 10, 5, 2016), (2 << 20, 0, 2047), (4 << 20, 0, 2047)] {
+        let (blocks, ..) = free_blocks("page", page, Some(&one_node), Some("Mems_allowed_list:\t0\n"));
+        assert_eq!(blocks, Ok(FreeBlocks { page_bytes: page, order, nodes: vec![(0, free)] }));
+    }
+}
+
+#[test]
+fn free_blocks_that_are_not_known_do_not_warn() {
+    let (good, all) = (buddyinfo(NO_LARGE, NO_LARGE), "Mems_allowed_list:\t0-1\n");
+    let short = buddyinfo(NO_LARGE, "1 2 3 4 5 6 7 8 9");
+    let word = buddyinfo(NO_LARGE, "1 2 3 4 5 6 7 8 9 x 1");
+    for (name, page, buddy, status) in [
+        ("no_buddyinfo", 4096, None, Some(all)),
+        ("no_status", 4096, Some(good.as_str()), None),
+        ("empty", 4096, Some(""), Some(all)),
+        ("no_normal", 4096, Some("Node 0, zone    DMA32 1 1 1 1 1 1 1 1 1 1 1\n"), Some(all)),
+        ("no_such_node", 4096, Some(&good), Some("Mems_allowed_list:\t7\n")),
+        ("bad_list", 4096, Some(&good), Some("Mems_allowed_list:\t0-\n")),
+        ("short", 4096, Some(&short), Some(all)),
+        ("word", 4096, Some(&word), Some(all)),
+        ("text", 4096, Some("nothing\n"), Some(all)),
+        ("page_0", 0, Some(&good), Some(all)),
+        ("page_odd", 5000, Some(&good), Some(all)),
+    ] {
+        let (blocks, notice, report) = free_blocks(name, page, buddy, status);
+        assert!(blocks.is_err(), "{name}: {blocks:?}");
+        assert!(notice.len() == 1 && notice[0].contains("not known: "), "{name}: {notice:?}");
+        assert!(report.is_clean(), "{name}");
+        assert!(report.format_doctor(&HostTuningSnapshot::default()).contains("[INFO] free host blocks of 2 MiB or more: not known"));
+    }
 }

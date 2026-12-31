@@ -347,8 +347,9 @@ Usage:
   gaudium --doctor                          Check Gaudi 2 host readiness without opening the
                                             card (kernel >= 6.8 iommu=pt, wedged D-state
                                             /dev/accel/accel* holders, /dev/infiniband/uverbs*
-                                            accessibility, NIC pcs_link_toggles, and host
-                                            sysctl/THP summary; respects --no-comm-layer).
+                                            accessibility, NIC pcs_link_toggles, free 2 MiB
+                                            blocks of host memory, and host sysctl/THP
+                                            summary; respects --no-comm-layer).
                                             Exit 0 clean, 2 warnings, 1 blocked
   gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card
                                             with the compiled kernels, checked bit for bit

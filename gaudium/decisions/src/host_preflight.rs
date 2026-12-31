@@ -158,6 +158,39 @@ pub fn hp_pcs_warns(v: HpPcsVerdict) -> bool {
     }
 }
 
+/// What the driver allocates in one piece of host memory each time the card opens: its internal command buffer pool.
+pub const HP_OPEN_BLOCK_BYTES: u64 = 2 << 20;
+
+/// The first order of the kernel's free lists whose blocks hold [`HP_OPEN_BLOCK_BYTES`], for pages of `page_bytes`.
+/// None if that is no page size.
+#[inline]
+pub fn hp_open_block_order(page_bytes: u64) -> Option<u32> {
+    page_bytes.is_power_of_two().then(|| HP_OPEN_BLOCK_BYTES.div_ceil(page_bytes).trailing_zeros())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HpBlocksVerdict {
+    HpBlocksFree,
+    HpBlocksNone,
+    HpBlocksUnknown,
+}
+
+/// Assess the free blocks that are large enough for an open, over all nodes it may take them from. None: not known.
+#[inline]
+pub fn hp_blocks_check(free: Option<u64>) -> HpBlocksVerdict {
+    match free {
+        None => HpBlocksVerdict::HpBlocksUnknown,
+        Some(0) => HpBlocksVerdict::HpBlocksNone,
+        Some(_) => HpBlocksVerdict::HpBlocksFree,
+    }
+}
+
+/// Only a warning: the kernel may still make a block free when the driver asks for it.
+#[inline]
+pub fn hp_blocks_warns(v: HpBlocksVerdict) -> bool {
+    v == HpBlocksVerdict::HpBlocksNone
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HpOverall {
     HpPass,
@@ -177,8 +210,13 @@ pub(crate) fn hp_overall_if(block: bool, warn: bool) -> HpOverall {
 }
 
 #[inline]
-pub fn hp_overall(accel: HpAccelVerdict, iommu: HpIommuVerdict, uverbs: HpUverbsVerdict, pcs: HpPcsVerdict) -> HpOverall {
-    hp_overall_if(hp_accel_blocks(accel), ((((hp_accel_warns(accel)) || (hp_iommu_warns(iommu)))) || (((hp_uverbs_needs_attention(uverbs)) || (hp_pcs_warns(pcs))))))
+pub fn hp_overall(accel: HpAccelVerdict, iommu: HpIommuVerdict, uverbs: HpUverbsVerdict, pcs: HpPcsVerdict, blocks: HpBlocksVerdict) -> HpOverall {
+    let warn = hp_accel_warns(accel)
+        || hp_iommu_warns(iommu)
+        || hp_uverbs_needs_attention(uverbs)
+        || hp_pcs_warns(pcs)
+        || hp_blocks_warns(blocks);
+    hp_overall_if(hp_accel_blocks(accel), warn)
 }
 
 #[inline]

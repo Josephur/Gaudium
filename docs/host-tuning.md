@@ -155,6 +155,23 @@ HTTP/SSE serving latency on dedicated Gaudi 2 Linux hosts.
 > avoiding severe host memory pressure prevents long-term pins from stalling while migrating pages
 > out of movable/CMA pageblocks.
 
+### A free 2 MiB block for each open of the card
+
+Each time the card opens, the driver allocates 2 MiB of host memory in one piece for its command buffer pool. A host with
+plenty of free memory can have none in one piece, most often after a large checkpoint filled the page cache. The open then
+fails with `Cannot allocate memory`, and the kernel log says `page allocation failure: order:9` and `Failed to create
+context -12`. The engines try such an open again a few times. This is not a shortage of the card's HBM.
+
+`gaudium --doctor` and the log line `free host blocks of 2 MiB or more before the card opens` show the free blocks per
+memory node, and warn when there is none:
+
+- They count the kernel's free lists (`/proc/buddyinfo`) from the order that holds 2 MiB: 9 with 4 KiB pages, 5 with
+  64 KiB pages.
+- They count the memory nodes this process may use (`Mems_allowed_list`), and there only the zone `Normal`. The kernel
+  keeps a reserve of `DMA` and `DMA32` back, so large blocks listed there may be out of reach.
+- It is a snapshot and stops nothing. The kernel may free a block in time, or another process may take the last one. If
+  the lists cannot be read, the report says `not known` and does not warn.
+
 ### CPU Governor, NVMe Storage, and HTTP/SSE Networking
 
 | Subsystem | Recommended Value | Why |
