@@ -18,9 +18,8 @@ use std::collections::{BTreeMap};
 use std::path::Path;
 
 use crate::engine::fp8_graph::WeightPrecision;
-use crate::engine::fp8_pack::{act_path_of, load_act_table_kept, load_hybrid_moe_act_table, ExtPacker};
+use crate::engine::fp8_pack::{act_path_of, load_act_table_kept, load_hybrid_moe_act_table};
 use crate::engine::mme_moe;
-use crate::engine::packer::WeightPacker;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, Qwen4Ple};
 use crate::engine::shared::drafts::dflash2::{self, DFlash2};
 use crate::engine::shared::kv::KV_CHUNK;

@@ -411,6 +411,13 @@ completion increments before readback or teardown.
 
 ## Reproduction
 
+These steps belong to the build that took the measurements. Current builds
+record none of these captures. They still replay an existing version 2
+expert capture. The commands for the W12-only comparison, the 40-layer
+projection check and the mixed residual graph are removed (issue #1074).
+Commit `32bcf727709ebe669f6a197150b66636fb71d156` is the last one with their
+source and instructions.
+
 Use the pinned 1.24.2 SDK on Linux x86-64 with an exclusive queue that sets
 `GAUDI_CARD_OWNER` and exposes its holder record under `GAUDI_CARDLOCK_DIR`.
 Use a new private capture path. Obtain the full SRAM patch from the pinned
@@ -434,39 +441,7 @@ Use `--q4-direct-dag "$CAPTURE" "$KERNELS"` in place of
 `--q4-direct-experts "$CAPTURE" "$KERNELS"` to compare the resident
 joined and split graphs in one process.
 
-Use `--q4-direct-w12 "$CAPTURE"` instead for the W12-only measurement.
-That command also accepts the original version 1 capture. Expert replay
-requires a new version 2 capture. Delete the capture after the last replay.
-
-### Reproduce the 40-layer projection check
-
-Use the capture command above with `GAUDIUM_Q4_CAPTURE_HOT="$HOT_CAPTURE"`
-in place of `GAUDIUM_Q4_CAPTURE_W12="$CAPTURE"`. Use a fresh private path
-and the exact checkpoint used to generate the reference. Once that process
-has drained, run the following under a separate lease.
-
-```sh
-gaudi-card run --owner dev/q4-hot --lease 30 --wait 240 -- \
-  env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" \
-  gaudium --q4-direct-hot "$HOT_CAPTURE" "$MODEL"
-```
-
-Version 3 adds the residual and mixer rows, for 54,464,024 private
-bytes including KV and prompt-derived data. The MME-only projection
-check also accepts version 2 (51,322,392 bytes) and version 1 (original
-projection subset only).
-
-To run the mixed residual graph, use version 3 and supply an authorized
-private 819,200-byte H6 table from 1.24.2-481. The SDK checks its version,
-length and digest before installation. Keep the table and capture private.
-
-```sh
-gaudi-card run --owner dev/q4-hc --lease 30 --wait 240 -- \
-  env SCAL_CFG_OVERRIDE_PATH="$FULL_SRAM_PATCH" \
-  gaudium --q4-direct-hc "$HOT_CAPTURE" "$MODEL" "$KERNELS" "$H6"
-```
-
-Delete the capture after the final replay.
+Both need a version 2 capture. Delete it after the last replay.
 
 ## Offline projection and storage plan
 

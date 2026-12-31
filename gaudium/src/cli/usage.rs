@@ -148,15 +148,12 @@ pub(super) fn print_operator_reference() {
          \x20                                           model is loaded; docs/nic-cores.md).\n\
          \x20                                           --nic-selftest-worker is its internal second\n\
          \x20                                           process\n\
-         \x20 gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on\n\
-         \x20                                           stock SCAL with SRAM and HBM weights.\n\
-         \x20                                           Requires Linux x86-64, an exclusive lease,\n\
+         \x20 gaudium --q4-direct-experts <capture> <kernels>\n\
+         \x20                                           Replay Qwen4 BF16 experts through the layer 0\n\
+         \x20                                           sum on stock SCAL. Requires pinned kernels,\n\
+         \x20                                           Linux x86-64, an exclusive lease,\n\
          \x20                                           GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the\n\
          \x20                                           pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.\n\
-         \x20 gaudium --q4-direct-experts <capture> <kernels>\n\
-         \x20                                           Replay BF16 experts through the layer 0 sum.\n\
-         \x20                                           Requires a new capture, pinned kernels\n\
-         \x20                                           and the same lease and SCAL setup as above.\n\
          \x20 gaudium --q4-direct-dag <capture> <kernels>\n\
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
@@ -180,16 +177,11 @@ pub(super) fn print_operator_reference() {
          \x20                                           Verify full BF16 output rows and greedy IDs\n\
          \x20                                           with a separate V5 Compact lease and the\n\
          \x20                                           same checkpoint as --q4-save-readout.\n\
-         \x20 gaudium --q4-direct-hot <capture> <model>\n\
-         \x20                                           Check Qwen4 projections and attention from\n\
-         \x20                                           a capture with the same checkpoint and lease.\n\
-         \x20 gaudium --q4-direct-hc <capture> <model> <kernels> <H6>\n\
-         \x20                                           Replay BF16 hyper-connections with a private\n\
-         \x20                                           H6 table under a separate stock SCAL lease.\n\
          \x20 GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12\n\
          \x20                                           Retired: a start that has one says so and goes\n\
          \x20                                           on. No build records a <capture> of the Qwen4\n\
-         \x20                                           replays above any more. They read existing files.\n\
+         \x20                                           expert replays above any more. They read\n\
+         \x20                                           existing files.\n\
          \x20 gaudium --apply-template <model_dir> <request.json|->\n\
          \x20                                           Print the prompt a chat request renders to with\n\
          \x20                                           the model's own chat template (host only; a GGUF\n\

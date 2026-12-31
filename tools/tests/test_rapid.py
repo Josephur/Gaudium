@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -19,7 +20,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, facts, kernels, live, orders, placement, plans, promote, results, scope
+from rapid_lib import adapter, captures, facts, kernels, live, orders, placement, plans, promote, results, scope, sequences
 
 
 def run(*args, success=True):
@@ -2059,13 +2060,32 @@ sys.stdin.readline()
         listed, _ = promote.parse_direct_sources(TOOLS.parent)
         self.assertEqual({o: real_scan["obj_to_pins"].get(o) for o in listed
                           if len(real_scan["obj_to_pins"].get(o, ())) != 1}, {})
-        # No pin that the scan leaves open stands in the way of a target, but for the one in the Qwen4 token graph (#1513).
+        # No pin that the scan leaves open stands in the way of a target.
         def refused(target):
             try:
                 promote.refuse_uncertain_pins(real_scan, [target])
             except ValueError:
                 return True
-        self.assertEqual([o for o in listed if refused(o)], ["direct_wave_plan_gaudi2.o"])
+        self.assertEqual([o for o in listed if refused(o)], [])
+        # The digest of the Qwen4 token graph is known, and the order on record still gives its value (#1513). When this
+        # fails, the graph or the form of its check changed: update sequences.py with the calls that `visits` returns.
+        self.assertEqual([(d["file"], d["const"]) for d in real_scan["sequence_digests"]], list(sequences.RECORDED))
+        self.assertEqual(real_scan["unrecognized_sequences"], [])
+        self.assertEqual(sum(map(len, sequences.RECORDED.values())), 600)
+        inside = real_scan["sequence_digests"][0]["members"]
+        self.assertIsNotNone(inside)
+        outside = ["moe_act_fp8_gaudi2.o", "direct_embedp_gaudi2.o", "qsa_pack_gaudi2.o", "ga_rmsnorm_gaudi2.o"]
+        self.assertFalse(set(inside) & set(outside))
+        known = self.recorded(real_scan)
+        self.assertEqual(sequences.reviews(real_scan, outside, known), [])
+        # One kernel that the file names and one that it does not. Each is named, and only its own pins are planned.
+        for target in ("direct_wave_plan_gaudi2.o", "hc_mix_gaudi2.o"):
+            review, = sequences.reviews(real_scan, [target, *outside], known)
+            self.assertEqual((review["const"], review["targets"], review["members_proven"]), ("VISITS", [target], True))
+            planned = promote.plan_pin_edits(TOOLS.parent, real_scan, {target: "f" * 96})
+            self.assertEqual([(e["file"], e["start"]) for e in planned],
+                             [(s["file"], s["start"]) for s in real_scan["obj_to_sites"][target]])
+            self.assertNotIn(review["digest"], {e["old_pin"] for e in planned})
         # The two forms of #1501, compared with the text around each site instead of a digest here.
         def around(target, name):
             sites = [s for s in real_scan["obj_to_sites"][target] if s["file"].endswith(name)]
@@ -2335,7 +2355,9 @@ sys.stdin.readline()
         (wt / "kernels/tpc/direct_sources.txt").write_text(
             "".join(f"object {o}_gaudi2.o {o}_gaudi2.c\n" for o in ("one", "two", "three")))
         for name, text in files.items():
-            (engine / f"{name}.rs").write_text(text)
+            path = engine / f"{name}.rs"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
         return wt, promote.scan_engine_pins(wt)
 
     def refuse_all(self, wt, scan, pins):
@@ -2580,6 +2602,335 @@ sys.stdin.readline()
             with self.subTest(name):
                 self.assertNotEqual(text, good)
                 self.refuse_all(*self.pin_tree(bench=text), (p1, p2))
+
+    GRAPH = "qwen4/direct/graph"
+    GRAPH_FILE = f"gaudium/src/engine/{GRAPH}.rs"
+
+    def on_record(self, *launches):
+        """Record this order for the digest SEEN of the test graph."""
+        return patch.dict(sequences.RECORDED, {(self.GRAPH_FILE, "SEEN"): list(launches)}, clear=True)
+
+    @staticmethod
+    def recorded(scan):
+        """Who is in each digest when the graph is known to be the one on record."""
+        return {(d["file"], d["const"]): d["members"] for d in scan["sequence_digests"]}
+
+    @staticmethod
+    def sequence(*launches):
+        return hashlib.sha384(b"".join(bytes.fromhex(p) + struct.pack("<I", n) for p, n in launches)).hexdigest()
+
+    @staticmethod
+    def graph(digest, names="one_gaudi2.o"):
+        """A Rust file that refuses a kernel sequence, in the form of the engine, and names one kernel."""
+        return (
+            '// Rechecking the placements is up to a person.\n'
+            f'const SEEN: [u8; 48] = super::super::abi::pin(\n    "{digest}",\n);\n\n'
+            'fn seen(g: &Graph<\'_>) -> Result<()> {\n'
+            '    let mut profile = Vec::new();\n'
+            '    for name in g.levels.iter().flatten() {\n'
+            '        let Some(p) = contract(name) else {\n            continue;\n        };\n'
+            '        profile.extend_from_slice(&p.spec.text_sha384);\n'
+            '        profile.extend_from_slice(&workers.to_le_bytes());\n'
+            '    }\n'
+            '    let found = g2cf_proto::crypto::sha384(&profile);\n'
+            '    if found != SEEN {\n'
+            '        let hex: String = found.iter().map(|b| format!("{b:02x}")).collect();\n'
+            '        return Err(format!("unqualified sequence {hex}").into());\n'
+            '    }\n    Ok(())\n}\n'
+            f'fn publisher(p: &Program) -> bool {{ p.file == "{names}" }}\n')
+
+    def test_a_sequence_digest_is_known_and_never_a_pin(self):
+        p1, p2, p3 = (hashlib.sha384(x).hexdigest() for x in (b"1", b"2", b"3"))
+        one, two, three = "one_gaudi2.o", "two_gaudi2.o", "three_gaudi2.o"
+        pins = "".join(f'fn f{i}() {{ load("{o}", pin("{p}")); }}\n' for i, (o, p) in enumerate(((one, p1), (two, p2), (three, p3))))
+        digest = self.sequence((p1, 4), (p2, 1), (p1, 4))
+        good = self.graph(digest)
+        with self.on_record((one, 4), (two, 1), (one, 4)):
+            wt, scan = self.pin_tree(pins=pins, **{self.GRAPH: good})
+            self.assertEqual(scan["unbound_pins"], [])
+            self.assertEqual(scan["sequence_digests"], [{"file": self.GRAPH_FILE, "const": "SEEN", "pin": digest, "members": [one, two]}])
+            self.assertEqual(scan["obj_to_pins"], {one: [p1], two: [p2], three: [p3]})
+            # Without git nobody can tell whether the graph is still the one on record.
+            self.assertEqual(promote.sequence_members(wt, scan), {})
+            # Inside, whether the file names the kernel or not, and outside.
+            self.assertEqual(sequences.reviews(scan, [three], self.recorded(scan)), [])
+            for target in (one, two):
+                review, = sequences.reviews(scan, [target, three], self.recorded(scan))
+                self.assertEqual((review["targets"], review["members_proven"]), ([target], True))
+                edits = promote.plan_pin_edits(wt, scan, {target: "e" * 96})
+                self.assertEqual([e["file"] for e in edits], ["gaudium/src/engine/pins.rs"])
+            # The value of the digest at a kernel would be moved with it. That is refused.
+            _, same = self.pin_tree(pins=pins.replace(p3, digest), **{self.GRAPH: good})
+            with self.assertRaisesRegex(ValueError, "refusing pin update: SEEN"):
+                promote.refuse_uncertain_pins(same, [three])
+            with self.assertRaisesRegex(ValueError, "refusing pin update: SEEN"):
+                promote.refuse_uncertain_pins(scan, [three], [digest])
+
+            # A name that the scan would otherwise take for the pin of a kernel is not one either.
+            named = good.replace("SEEN", "TEXT") + f'const FILE: &str = "{one}";\n'
+            _, scan = self.pin_tree(pins=pins, **{self.GRAPH: named})
+            self.assertEqual([d["const"] for d in scan["sequence_digests"]], ["TEXT"])
+            self.assertEqual(scan["obj_to_pins"][one], [p1])
+
+            # Another value, another order, or a pin that cannot be read: nobody is proven to be outside.
+            for case, files in dict(
+                value={"pins": pins, self.GRAPH: self.graph("a" * 96)},
+                order={"pins": pins, self.GRAPH: self.graph(self.sequence((p2, 1), (p1, 4), (p1, 4)))},
+                cores={"pins": pins, self.GRAPH: self.graph(self.sequence((p1, 4), (p2, 2), (p1, 4)))},
+                moved={"pins": pins.replace(p2, "b" * 96), self.GRAPH: good},
+                two_pins={"pins": pins + f'fn g() {{ load("{one}", pin("{"c" * 96}")); }}\n', self.GRAPH: good},
+                no_pin={"pins": pins.replace(two, three), self.GRAPH: good},
+            ).items():
+                with self.subTest(unproven=case):
+                    _, unproven = self.pin_tree(**files)
+                    self.assertEqual([d["members"] for d in unproven["sequence_digests"]], [None])
+                    review, = sequences.reviews(unproven, [three], self.recorded(unproven))
+                    self.assertEqual((review["targets"], review["members_proven"]), ([three], False))
+                    self.assertIn("may cover three_gaudi2.o", sequences.review_text(review))
+        # A digest without a record is still no pin, and covers anybody.
+        with patch.dict(sequences.RECORDED, clear=True):
+            _, scan = self.pin_tree(pins=pins, **{self.GRAPH: good})
+            self.assertEqual(scan["unbound_pins"], [])
+            self.assertEqual(sequences.reviews(scan, [three], self.recorded(scan))[0]["members_proven"], False)
+
+        loop = "profile.extend_from_slice(&p.spec.text_sha384);"
+        use = "if found != SEEN {"
+        hashed = "g2cf_proto::crypto::sha384(&profile)"
+        cases = dict(
+            public=good.replace("const SEEN", "pub(super) const SEEN"),
+            second_use=good + "fn again() { let _ = SEEN; }\n",
+            spec_use=good.replace(use, "admit(SEEN); " + use),
+            second_constant=good + "fn inner() { const SEEN: [u8; 48] = other(); }\n",
+            inner_module="mod inner {\n" + good + "}\n",
+            wrapped_value=good.replace("super::super::abi::pin(", "twist("),
+            equality=good.replace(use, "if found == SEEN {"),
+            wider_condition=good.replace(use, "if strict && found != SEEN {"),
+            narrower_condition=good.replace(use, "if found != SEEN && strict {"),
+            no_refusal=good.replace("return Err(format!(\"unqualified sequence {hex}\").into());", "warn(hex);"),
+            other_value=good.replace(use, "if text != SEEN {"),
+            code_between=good.replace("    " + use, "    let found = text;\n    " + use),
+            other_hash=good.replace(hashed, "digest(&profile)"),
+            hash_of_text=good.replace(hashed, "g2cf_proto::crypto::sha384(&text)"),
+            shadowed_crate="use super::shim::g2cf_proto;\n" + good,
+            renamed_crate="use super::shim as g2cf_proto;\n" + good,
+            glob_import="use super::shim::*;\n" + good,
+            raw_bytes=good.replace(loop, "profile.extend_from_slice(&text);"),
+            no_text=good.replace(loop, ""),
+            one_text=good.replace(loop, "").replace("    let found", f"    {loop}\n    let found"),
+            changed_buffer=good.replace("    let found", "    trim(&mut profile);\n    let found"),
+            given_buffer=good.replace("let mut profile = Vec::new();", "let mut profile = text.to_vec();"),
+        )
+        in_bytes = ", ".join(f"0x{b:02x}" for b in bytes.fromhex(digest))
+        cases.update(
+            byte_array=re.sub(r"super::super::abi::pin\([^)]*\)", f"[{in_bytes}]", good),
+            upper_case=good.replace(digest, digest.upper()),
+            split_text=good.replace(digest, digest[:48] + "\\\n" + digest[48:]),
+            included='const SEEN: [u8; 48] = *include_bytes!("seen.bin");\n' + good[good.index("fn seen"):],
+            renamed=good.replace("SEEN", "VIEWED"),
+            removed="// nothing left\n",
+        )
+        with self.on_record((one, 4), (two, 1), (one, 4)):
+            for case, text in cases.items():
+                with self.subTest(refused=case):
+                    self.assertNotEqual(text, good)
+                    wt, scan = self.pin_tree(pins=pins, **{self.GRAPH: text})
+                    self.assertEqual([d["const"] for d in scan["sequence_digests"]], ["VIEWED"] * (case == "renamed"))
+                    self.assertEqual([d["objects"] for d in scan["unrecognized_sequences"]], [[one, two]])
+                    # Whoever is not on record may have come in since.
+                    review = sequences.reviews(scan, [three], {})[-1]
+                    self.assertEqual((review["const"], review["targets"], review["members_proven"]), ("SEEN", [three], False))
+                    # The kernel in the file and the one only on record are both refused, never let through unseen.
+                    for target in (one, two):
+                        with self.assertRaisesRegex(ValueError, "refusing"):
+                            promote.plan_pin_edits(wt, scan, {target: "e" * 96})
+            self.assertEqual(len(self.pin_tree(pins=pins)[1]["unrecognized_sequences"]), 1)  # the file is gone
+            wt, scan = self.pin_tree(pins=pins, other="use super::graph::SEEN;\n", **{self.GRAPH: good})
+            self.assertEqual(scan["sequence_digests"], [])
+            self.assertEqual(len(scan["unbound_pins"]), 1)
+
+    def main_is(self, repo, message, commit=False):
+        """Commit the tree, with fresh pins if `commit`, and let origin/main be there."""
+        if commit:
+            self.commit(repo, message)
+        else:
+            for args in (["add", "-A"], ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", message]):
+                subprocess.run(["git", "-C", repo, *args], check=True)
+        subprocess.run(["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+        return adapter.revision(repo, "HEAD")
+
+    def test_promote_names_a_sequence_digest_and_leaves_it_alone(self):
+        repo, compiler = self.assembly_repo()
+        native, other = self.ASM[:-2] + ".o", "nc_relu2_gaudi2.o"
+        old = self.fake_pin((repo / "kernels/tpc" / self.ASM).read_text())
+        relu = self.fake_pin((repo / "kernels/tpc/nc_relu2_gaudi2.c").read_text())
+        rev = adapter.revision(repo, "HEAD")
+        graph = repo / self.GRAPH_FILE
+        graph.parent.mkdir(parents=True)
+        digest = self.sequence((old, 24), (old, 1))
+        text = self.graph(digest, native)
+
+        def tree():
+            return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+
+        def win(target, body, name):
+            source = self.temp / name
+            source.write_text(body)
+            spec = live.compile_kernel(repo, rev, target, source, self.temp / "cache", compiler)
+            path = self.temp / f"{name}.jsonl"
+            path.write_text(json.dumps(live.enrich_ledger_entry(
+                dict(ok=True, cmd="try", seq=1, id="win", status="ok", exact=True),
+                live.build_try_request("win", kernel_specs=[spec]))) + "\n")
+            return path, spec["pin"]
+        inside, new = win(native, self.asm("halt", self.ASM), "win.s")
+        outside, _ = win(other, "void main(void) { /* edit */ }\n", "win.c")
+        same, _ = win(native, "// note\n" + self.asm("nop", self.ASM), "same.s")
+        start = self.pin_file.read_text()
+        with self.on_record((native, 24), (native, 1)):
+            graph.write_text(text)
+            self.main_is(repo, "graph")
+            before = tree()
+            rep = promote.promote_try(outside, "1", repo, compiler=compiler)
+            self.assertEqual(rep["sequence_reviews"], [])
+            self.assertNotIn("SEEN", promote.format_promote_report(rep))
+            for path, body in before.items():
+                path.write_bytes(body)
+            # The same instructions leave the digest as it is.
+            self.assertEqual(promote.promote_try(same, "1", repo, compiler=compiler)["sequence_reviews"], [])
+            for path, body in before.items():
+                path.write_bytes(body)
+
+            rep = promote.promote_try(inside, "1", repo, compiler=compiler)
+            self.assertEqual(rep["sequence_reviews"], [{"file": self.GRAPH_FILE, "const": "SEEN", "digest": digest,
+                                                        "targets": [native], "members_proven": True}])
+            self.assertEqual(self.pin_file.read_text(), start.replace(old, new))
+            self.assertEqual(graph.read_text(), text)
+            said = promote.format_promote_report(rep)
+            self.assertIn(f"REVIEW BY HAND: SEEN in {self.GRAPH_FILE} ({native})", said)
+            self.assertRegex(rep["next_commands"][0], "^0. Before the build: SEEN .*Recheck the placements.*by hand")
+            # Nobody renewed the value yet. Only pins have moved since main, so the other kernel is still outside.
+            self.assertEqual(promote.promote_try(outside, "1", repo, compiler=compiler)["sequence_reviews"], [])
+            for path, body in before.items():
+                path.write_bytes(body)
+
+            # The worktree adds the other kernel to the graph and leaves the value behind. The record still gives that value,
+            # but not who is in the graph now. The same holds for a change in another engine file, and without main.
+            library = graph.with_name("library.rs")
+            for change in (lambda: graph.write_text(text + f'const MORE: &str = "{other}";\n'),
+                           lambda: (library.write_text("// new\n"), subprocess.run(["git", "-C", repo, "add", "-A"], check=True)),
+                           lambda: subprocess.run(["git", "-C", repo, "update-ref", "-d", "refs/remotes/origin/main"], check=True)):
+                change()
+                self.assertEqual(promote.scan_engine_pins(repo)["sequence_digests"][0]["members"], [native])
+                rep = promote.promote_try(outside, "1", repo, compiler=compiler)
+                self.assertEqual([(r["targets"], r["members_proven"]) for r in rep["sequence_reviews"]], [([other], False)])
+                self.assertIn(f"it may cover {other}", rep["next_commands"][0])
+                library.unlink(missing_ok=True)
+                for path, body in before.items():
+                    path.write_bytes(body)
+                subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
+
+            # The same value as bytes leaves nothing for the scan to see. The kernel on record is refused, the other one named.
+            as_bytes = "[" + ", ".join(str(b) for b in bytes.fromhex(digest)) + "]"
+            graph.write_text(re.sub(r"super::super::abi::pin\([^)]*\)", as_bytes, self.graph(digest, "third_gaudi2.o")))
+            left = tree()
+            self.assertEqual([promote.scan_engine_pins(repo)[k] for k in ("sequence_digests", "unbound_pins")], [[], []])
+            with self.assertRaisesRegex(ValueError, "digest SEEN .*was not recognized"):
+                promote.promote_try(inside, "1", repo, compiler=compiler)
+            self.assertEqual(tree(), left)
+            rep = promote.promote_try(outside, "1", repo, compiler=compiler)
+            self.assertEqual([(r["targets"], r["members_proven"]) for r in rep["sequence_reviews"]], [([other], False)])
+            for path, body in before.items():
+                path.write_bytes(body)
+
+            # A form that is not known is refused before a write, and so is every kernel on record.
+            graph.write_text(self.graph(digest, "third_gaudi2.o").replace("if found != SEEN", "if found == SEEN"))
+            before = tree()
+            with self.assertRaisesRegex(ValueError, "refusing automatic pin edit"):
+                promote.promote_try(inside, "1", repo, compiler=compiler)
+            self.assertEqual(tree(), before)
+
+        # A sibling that could not be rebuilt may have moved as well.
+        table = repo / "kernels/tpc/direct_sources.txt"
+        table.write_text("object nc_relu2_twin_gaudi2.o nc_relu2_gaudi2.c\n" + table.read_text())
+        twin = "nc_relu2_twin_gaudi2.o"
+        self.pin_file.write_text(start + f'fn twin() {{ load("{twin}", pin("{relu}")); }}\n')
+        graph.write_text(self.graph(self.sequence((relu, 8)), twin))
+        self.main_is(repo, "twin")
+        with self.on_record((twin, 8)), patch.object(shutil, "which", return_value=None):
+            self.assertEqual(promote.scan_engine_pins(repo)["sequence_digests"][0]["members"], [twin])
+            rep = promote.promote_try(outside, "1", repo)
+            self.assertEqual([r["targets"] for r in rep["sequence_reviews"]], [[twin]])
+            self.assertIn(self.sequence((relu, 8)), graph.read_text())
+
+    def test_changes_names_a_sequence_digest(self):
+        import argparse
+        import contextlib
+        import io
+        repo, compiler = self.assembly_repo()
+        tpc = repo / "kernels/tpc"
+        native = self.ASM[:-2] + ".o"
+        old = self.fake_pin((tpc / self.ASM).read_text())
+        edited = self.asm("halt", self.ASM)
+        new = self.fake_pin(edited)
+        graph = repo / self.GRAPH_FILE
+        graph.parent.mkdir(parents=True)
+        graph.write_text(self.graph(self.sequence((old, 24)), native))
+        base = self.main_is(repo, "graph", commit=True)
+
+        def said(name, engine=base):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                kernels.changes(argparse.Namespace(commit="HEAD", active=None, out=self.temp / name), repo, engine, compiler)
+            return out.getvalue()
+        with self.on_record((native, 24)):
+            # Outside: the value still holds.
+            (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) { /* edit */ }\n")
+            self.commit(repo, "outside")
+            self.assertNotIn("REVIEW", said("outside"))
+            subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+            # The same kernel, but the commit also puts it into the graph and leaves the value behind. The record still gives
+            # that value, so only the changed engine file shows that the graph may be another one.
+            more = 'const MORE: &str = "nc_relu2_gaudi2.o";\n'
+            for case, native_too in (("added", False), ("added-and-moved", True)):
+                (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) { /* edit */ }\n")
+                if native_too:
+                    (tpc / self.ASM).write_text(edited)
+                graph.write_text(graph.read_text() + more)
+                self.commit(repo, case)
+                text = said(case)
+                self.assertIn("it may cover " + ", ".join([native] * native_too + ["nc_relu2_gaudi2.o"]) + ".", text)
+                subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+            # The graph changed in an earlier commit of the branch.
+            graph.write_text(graph.read_text() + more)
+            engine = self.commit(repo, "graph first")
+            (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) { /* edit */ }\n")
+            self.commit(repo, "kernel next")
+            self.assertIn("it may cover nc_relu2_gaudi2.o.", said("earlier"))
+            self.assertIn("it may cover nc_relu2_gaudi2.o.", said("earlier-engine", engine))
+            subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+            # The value as bytes. The kernel on record is refused, another one is named.
+            as_bytes = "[" + ", ".join(str(b) for b in bytes.fromhex(self.sequence((old, 24)))) + "]"
+            for source, body in ((self.ASM, edited), ("nc_relu2_gaudi2.c", "void main(void) { /* edit */ }\n")):
+                graph.write_text(re.sub(r"super::super::abi::pin\([^)]*\)", as_bytes, self.graph("0" * 96, "third_gaudi2.o")))
+                (tpc / source).write_text(body)
+                self.commit(repo, "bytes")
+                if source == self.ASM:
+                    with self.assertRaisesRegex(ValueError, f"cannot check {native} .*digest SEEN .*was not recognized"):
+                        said("bytes")
+                    self.assertFalse((self.temp / "bytes").exists())
+                else:
+                    self.assertIn("it may cover nc_relu2_gaudi2.o.", said("bytes-other"))
+                subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+            # Inside, with the old value: main proves who is in it.
+            (tpc / self.ASM).write_text(edited)
+            self.commit(repo, "inside")
+            text = said("inside")
+            self.assertIn(f"REVIEW BY HAND: SEEN in {self.GRAPH_FILE}", text)
+            self.assertIn(f"It covers {native}.", text)
+            # A renewed value is still named, since only a person can say that the placements were rechecked.
+            graph.write_text(self.graph(self.sequence((new, 24)), native))
+            subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qam", "renewed",
+                            "--amend"], check=True)
+            self.assertIn(f"It covers {native}.", said("renewed"))
 
     def test_promote_manifest_failure_leaves_worktree_unmodified_and_export_reserves_unique_names(self):
         # 1. #1458: a winning .c source that #includes a header absent in the target worktree must fail

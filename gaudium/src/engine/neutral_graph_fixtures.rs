@@ -187,10 +187,12 @@ fn qwen4_direct_producers_preserve_wave_sentinels_planning_and_failures() {
     );
     assert_eq!(plan.attention.len(), 30);
     assert!(plan.unsupported.is_empty());
+    // The plan of 6d5b63c0e (74294ee3...) without its `hc` field, the 165 hyper-connection nodes
+    // that only a removed replay read (#1074). Every other byte is the same.
     check_snapshot(
         "qwen4 direct decode",
         "Direct plan",
         plan,
-        "74294ee3d1556a0806e2e2312fd51ae268b03e981bc0f9e876369fd392c4c461",
+        "c9c9bfbe47ffb820ea3796dd585a24dae1d2ad8d592cc9d2410a6286a766514d",
     );
 }

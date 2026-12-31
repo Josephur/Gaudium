@@ -1215,6 +1215,81 @@ fn read_metadata_fifo(root: &Path) -> fs::File {
 }
 
 #[test]
+fn a_stall_is_charged_to_its_part_and_to_the_update_that_waited() {
+    let (root, dir) = lock_root("stall-parts");
+    hold(&root, OWNER);
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    let before = writer.path_writes_for_test();
+    block_metadata(&root);
+    rep.set_phase("prefill", "holds the writer");
+    writer.wait_path_writes_for_test(before + 1); // its record is in place, the holder note blocks
+    rep.set_phase("decode", "waits for the writer");
+    let stall = Duration::from_millis(60);
+    thread::sleep(stall);
+    let _reader = read_metadata_fifo(&root);
+    rep.flush_for_test();
+
+    let tally = writer.tally_for_test.lock().unwrap().clone();
+    let (longest, _) = tally.longest.unwrap();
+    assert!(tally.slow >= 1 && longest.of(timing::Part::Holder) >= stall, "{tally:?}");
+    assert!(longest.of(timing::Part::Rename) < longest.of(timing::Part::Holder), "{tally:?}");
+    assert!(tally.forced_longest >= stall, "{tally:?}");
+    assert!(tally.oldest >= stall, "{tally:?}");
+    drop_and_retire(rep);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_slow_wake_before_a_fast_publication_is_told() {
+    let (root, dir) = lock_root("slow-wake");
+    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    let delay = Duration::from_millis(60);
+    writer.request_with_slow_wake_for_test(delay);
+    rep.flush_for_test();
+    let tally = writer.tally_for_test.lock().unwrap().clone();
+    assert!(tally.wake_longest >= delay / 2 && tally.forced_longest >= delay, "{tally:?}");
+    drop_and_retire(rep);
+    writer.wait_closed_for_test();
+    let line = writer.closing_for_test.lock().unwrap().clone();
+    assert!(line.contains("writer awake after"), "{line}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_update_asked_for_before_the_state_is_read_counts_for_that_record() {
+    let (root, dir) = lock_root("early-update");
+    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    let before = writer.tally_for_test.lock().unwrap().clone();
+    let shared = Arc::clone(rep.shared.as_ref().unwrap());
+    let target;
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.phase = "prefill".into();
+        writer::request_write(&shared, true);
+        let start = Instant::now();
+        while writer.pending_for_test() > 0 {
+            assert!(start.elapsed() < writer::TEST_WATCHDOG, "the writer did not take the update");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // taken, and the writer waits for the state: this one is in the same record
+        writer::request_write(&shared, true);
+        target = writer.requested_for_test();
+    }
+    writer.wait_completed_for_test(target);
+    let after = writer.tally_for_test.lock().unwrap().clone();
+    assert_eq!(after.publications, before.publications + 2, "{after:?}");
+    assert_eq!(after.forced, before.forced + 1, "the second write held no new update: {after:?}");
+    drop_and_retire(rep);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state() {
     use std::sync::mpsc;
 
