@@ -22,9 +22,11 @@ use crate::engine::nemochonk::cards::window_fit::{Admission, PrepareError};
 use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::experts::dense::DenseFfnConfig;
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
-use crate::engine::nemochonk::experts::weights::V2Fp8WeightsPlan;
+use crate::engine::nemochonk::experts::weights::{
+    MoeWeightSpans, V2Fp8WeightSpans, V2Fp8WeightsPlan,
+};
 use crate::engine::nemochonk::experts::wide::{
-    BankStorage, WideMoeBackend, WideMoeOptions, V2_COMPACT_MIN_ROWS,
+    BankStorage, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
 };
 use crate::engine::nemochonk::recurrent::GdpGeometry;
 use crate::engine::nemochonk::sparse::DsaGeometry;
@@ -188,6 +190,65 @@ pub(in crate::engine::nemochonk::cards) fn shape_digest(shape: &[(bool, Vec<usiz
     let mut hex = crate::sha256::sha256_hex(format!("{shape:?}").as_bytes());
     hex.truncate(12);
     hex
+}
+
+/// Resolves one [`StageDecodeUnit::WideMoe`] unit's weights and [`WideMoeSchedule`] under
+/// `mme_pair_caps` and records its actual selection in `v2_moe_counts` and `wide_v2_blocks`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn open_writing_wide_moe_unit(
+    class: ExpertClass,
+    rows: u32,
+    stage_block_idx: usize,
+    block_idx: usize,
+    scratch: Span,
+    arena: &StageArenaPlan,
+    arena_base: Span,
+    sram_arena: Option<Span>,
+    moe_scales_normal: &BTreeMap<usize, [bool; 2]>,
+    moe_cfgs: &BTreeMap<usize, MoeBlockConfig>,
+    v2_weights: &BTreeMap<usize, (MoeWeightSpans, V2Fp8WeightSpans)>,
+    routes: Option<&mut Routes>,
+    mme_pair_caps: [u32; 2],
+    v2_moe_counts: &mut V2MoeBlockCounts,
+    wide_v2_blocks: &mut usize,
+) -> Result<(MoeWeightSpans, WideMoeSchedule), String> {
+    let blk_plan = &arena.blocks[stage_block_idx];
+    let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) = (&blk_plan.ffn_slice, &blk_plan.ffn) else {
+        return Err(format!("block {block_idx} missing ShortcutMoe weights"));
+    };
+    let m_cfg = &moe_cfgs[&block_idx];
+    let scales_normal = moe_scales_normal
+        .get(&block_idx)
+        .copied()
+        .unwrap_or([false, false]);
+    let (mw, backend, storage) = if let Some(&(v2_mw, v2s)) = v2_weights.get(&block_idx) {
+        let st = if let Some(sram) = sram_arena {
+            BankStorage::SramBDoubleBuffer { sram_arena: sram }
+        } else {
+            BankStorage::HbmDoubleBuffer
+        };
+        (v2_mw, WideMoeBackend::V2Fp8(v2s), st)
+    } else {
+        let mw = mp.bind(fsl.bind(arena_base)?)?;
+        (mw, WideMoeBackend::Bf16Fallback(None), BankStorage::HbmDoubleBuffer)
+    };
+    let is_v2_block = matches!(backend, WideMoeBackend::V2Fp8(_));
+    let sched = cached_moe_schedule_with_caps(
+        class,
+        m_cfg,
+        scratch,
+        routes,
+        mme_pair_caps,
+        rows,
+        WideMoeOptions { storage, scales_normal },
+        backend,
+    )
+    .map_err(|e| format!("WideMoeSchedule blk {block_idx} T={rows}: {e}"))?;
+    if is_v2_block {
+        *wide_v2_blocks += 1;
+        v2_moe_counts.note_wide_unit(rows, sched.has_v2_compact());
+    }
+    Ok((mw, sched))
 }
 
 /// Compiles a [`CachedUnifiedWritingProgram`] onto a live [`DagSession`].
@@ -364,53 +425,24 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
                     r_out,
                     scratch,
                 } => {
-                    let blk_plan = &arena.blocks[stage_block_idx];
-                    let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) =
-                        (&blk_plan.ffn_slice, &blk_plan.ffn)
-                    else {
-                        return Err(format!("block {block_idx} missing ShortcutMoe weights").into());
-                    };
                     let m_cfg = &moe_cfgs[&block_idx];
-                    let scales_normal = moe_scales_normal
-                        .get(&block_idx)
-                        .copied()
-                        .unwrap_or([false, false]);
-                    let (mw, backend, storage) = if let Some(&(v2_mw, v2s)) = v2_weights.get(&block_idx)
-                    {
-                        let st = if let Some(sram) = sram_arena {
-                            BankStorage::SramBDoubleBuffer { sram_arena: sram }
-                        } else {
-                            BankStorage::HbmDoubleBuffer
-                        };
-                        (v2_mw, WideMoeBackend::V2Fp8(v2s), st)
-                    } else {
-                        let mw = mp.bind(fsl.bind(arena_base)?)?;
-                        (mw, WideMoeBackend::Bf16Fallback(None), BankStorage::HbmDoubleBuffer)
-                    };
-                    let is_v2_block = matches!(backend, WideMoeBackend::V2Fp8(_));
-                    let sched = cached_moe_schedule_with_caps(
+                    let (mw, sched) = open_writing_wide_moe_unit(
                         key.expert_class,
-                        m_cfg,
+                        key.sub_rows,
+                        stage_block_idx,
+                        block_idx,
                         scratch,
+                        arena,
+                        arena_base,
+                        sram_arena,
+                        moe_scales_normal,
+                        moe_cfgs,
+                        v2_weights,
                         routes.as_deref_mut(),
                         mme_pair_caps,
-                        key.sub_rows,
-                        WideMoeOptions { storage, scales_normal },
-                        backend,
-                    )
-                    .map_err(|e| {
-                        format!("WideMoeSchedule blk {block_idx} T={}: {e}", key.sub_rows)
-                    })?;
-                    if is_v2_block {
-                        wide_v2_blocks += 1;
-                        if sched.has_v2_compact() {
-                            v2_moe_counts.routed += 1;
-                        } else if key.sub_rows >= V2_COMPACT_MIN_ROWS {
-                            v2_moe_counts.static_wide += 1;
-                        } else {
-                            v2_moe_counts.static_short += 1;
-                        }
-                    }
+                        &mut v2_moe_counts,
+                        &mut wide_v2_blocks,
+                    )?;
                     if let Some(p) = arena.packed.as_ref().filter(|_| arena.formats.lbf16_trunk) {
                         let prepared = p.prepare_wide(
                             session, bank_ref, arena_base, &sched, m_cfg, &mw,
@@ -502,12 +534,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_unified_stage_writing(
         return Err(e.rolled_back(release(session, dags)));
     }
 
-    let embedded_v2 = v2_weights.len().saturating_sub(wide_v2_blocks) as u32;
-    if key.sub_rows >= V2_COMPACT_MIN_ROWS {
-        v2_moe_counts.static_wide += embedded_v2;
-    } else {
-        v2_moe_counts.static_short += embedded_v2;
-    }
+    v2_moe_counts.finish_with_embedded(v2_weights.len(), wide_v2_blocks);
 
     Ok(CachedUnifiedWritingProgram {
         ctrl: ctrl_out,

@@ -80,12 +80,31 @@ pub(super) fn cached_moe_schedule_with_caps(
 }
 
 /// Per-program counts of V2 FP8-143 MoE blocks compiled as routed `CompactTrain`, static wide
-/// (`rows >= 16`), or static short (`rows < 16`).
+/// (`StageDecodeUnit::WideMoe` with `rows >= 16` falling back to static `Operation::Fp32`), or
+/// static short (single-chunk embedded `vp.n_chunks() == 1` or `rows < 16`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct V2MoeBlockCounts {
     pub routed: u32,
     pub static_wide: u32,
     pub static_short: u32,
+}
+
+impl V2MoeBlockCounts {
+    pub(super) fn note_wide_unit(&mut self, rows: u32, routed: bool) {
+        if routed {
+            self.routed += 1;
+        } else if rows >= crate::engine::nemochonk::experts::wide::V2_COMPACT_MIN_ROWS {
+            self.static_wide += 1;
+        } else {
+            self.static_short += 1;
+        }
+    }
+
+    pub(super) fn finish_with_embedded(&mut self, total_v2_blocks: usize, wide_v2_blocks: usize) {
+        // Single-chunk embedded blocks (`vp.n_chunks() == 1`, e.g. Flash top-k=10 up to 16 rows)
+        // stay static inside `StageDecodeUnit::Plain` by design rather than falling back from wide.
+        self.static_short += total_v2_blocks.saturating_sub(wide_v2_blocks) as u32;
+    }
 }
 
 /// Maximum row width supported by [`plan_unified_stage_writing`].

@@ -669,7 +669,7 @@ impl DirectStageBackend {
             ),
             wide_moe_cache: PreparedProgramCache::new(if prefill_buckets { 192 } else { 64 }),
             wide_moe_v2_kinds: BTreeMap::new(),
-            v2_moe_selection: V2MoeSelectionStats::default(),
+            v2_moe_selection: V2MoeStageSelection::default(),
             mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(mtp_capacity)),
             bypass_decode_cache,
             packed_step_enabled,

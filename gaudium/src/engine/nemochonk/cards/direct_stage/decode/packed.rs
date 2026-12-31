@@ -254,7 +254,7 @@ impl DirectStageBackend {
                 &gone,
             );
             inserted("decode_packed_cache", kept, &gone, |p| p.release(&mut live.session))?;
-            self.v2_moe_selection.note_compiled_counts(v2_counts);
+            self.v2_moe_selection.of_mut(ExpertClass::Writing).note_compiled_counts(v2_counts);
             if self.profile_enabled {
                 write_stage_stderr_line(&format!(
                     "[PROFILE packed-cache stage {}] MISS lanes={} rows={total_rows} | dags={dags_n} nodes={nodes} pages={prog_pages} prep={:.2}ms | cache_entries={} cache_pages={} free_pages={}\n",
@@ -354,7 +354,7 @@ impl DirectStageBackend {
                 &refs,
             )?;
         }
-        self.v2_moe_selection.note_executed_counts(v2_moe_counts);
+        self.v2_moe_selection.of_mut(ExpertClass::Writing).note_executed_counts(v2_moe_counts);
         self.step_profile.run_us += t_run.elapsed().as_secs_f64() * 1e6;
         self.step_profile.dag_count += dag_count;
 

@@ -535,7 +535,7 @@ impl DirectStageBackend {
                     .try_insert_miss(key, prog, &[], |old| gone.note(old.release(&mut live.session)))
                     .map(drop);
                 inserted("prewarm short-reading decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
-                self.v2_moe_selection.note_compiled_counts(v2_counts);
+                self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
                 compiled += 1;
             }
         }
@@ -737,7 +737,7 @@ impl DirectStageBackend {
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
         if let Some(kind) = v2_kind {
             self.wide_moe_v2_kinds.insert(key, kind);
-            self.v2_moe_selection.note_compiled(kind, 1);
+            self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
         }
         Ok(())
     }
@@ -971,7 +971,7 @@ impl DirectStageBackend {
                 inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
                 if let Some(kind) = v2_kind {
                     self.wide_moe_v2_kinds.insert(key, kind);
-                    self.v2_moe_selection.note_compiled(kind, 1);
+                    self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
                 }
             }
             if pinned_wide.is_none() {
@@ -982,12 +982,14 @@ impl DirectStageBackend {
                 .wide_moe_cache
                 .get_hit(&key)
                 .ok_or("cached WideMoe program vanished")?;
-            let upto = if one { from + 1 } else { dags.len() };
+            let dags_len = dags.len();
+            let upto = if one { from + 1 } else { dags_len };
             let refs: Vec<&PreparedDag> = dags
                 .get(from..upto)
                 .ok_or_else(|| format!("WideMoe blk {block_idx} has no program {from}"))?
                 .iter()
                 .collect();
+            let refs_len = refs.len() as u32;
             let t_r0 = Instant::now();
             live.run_sequence_guarded(
                 &format!("wide_moe_cached_blk{block_idx}_T{sub_rows}"),
@@ -997,12 +999,12 @@ impl DirectStageBackend {
             )?;
             if from == 0 {
                 if let Some(&kind) = self.wide_moe_v2_kinds.get(&key) {
-                    self.v2_moe_selection.note_executed(kind, 1);
+                    self.v2_moe_selection.of_mut(expert_class).note_executed(kind, 1);
                 }
             }
             self.step_profile.run_us += t_r0.elapsed().as_secs_f64() * 1e6;
-            self.step_profile.dag_count += refs.len() as u32;
-            return Ok((upto < dags.len()).then_some(upto));
+            self.step_profile.dag_count += refs_len;
+            return Ok((upto < dags_len).then_some(upto));
         }
 
         // Programs that do not stay: compile, run, release.
@@ -1016,7 +1018,7 @@ impl DirectStageBackend {
             |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
         )?;
         if let Some(kind) = v2_kind {
-            self.v2_moe_selection.note_compiled(kind, 1);
+            self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
         }
         let t_p1 = Instant::now();
         let refs: Vec<&PreparedDag> = dags.iter().collect();
@@ -1036,7 +1038,7 @@ impl DirectStageBackend {
         self.step_profile.dag_count += n_dags;
         both(run_res, rel_res).map_err(|e| e.to_string())?;
         if let Some(kind) = v2_kind {
-            self.v2_moe_selection.note_executed(kind, 1);
+            self.v2_moe_selection.of_mut(expert_class).note_executed(kind, 1);
         }
         Ok(None)
     }

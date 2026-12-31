@@ -1,10 +1,8 @@
 //! Live `DagSession` compilation for packed multi-lane trunk writing programs.
 
-use super::super::compile::{order_shape, shape_digest, StageOrder};
+use super::super::compile::{open_writing_wide_moe_unit, order_shape, shape_digest, StageOrder};
 use super::super::helpers::WritingPart;
-use super::super::layout::{
-    bind_stage_v2_weights, cached_moe_schedule_with_caps, V2MoeBlockCounts,
-};
+use super::super::layout::{bind_stage_v2_weights, V2MoeBlockCounts};
 use super::layout::{CachedPackedWritingProgram, PackedProgramKey, PlannedPackedWriting};
 use super::plan::plan_packed_stage_writing;
 use crate::engine::direct_experts::routes::Routes;
@@ -12,15 +10,12 @@ use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, ProbeLauncher, 
 use crate::engine::nemochonk::cards::direct_stage::{
     write_stage_stderr_line, BankLauncher, KernelBank,
 };
-use crate::engine::nemochonk::cards::stage_loader::{FfnWeightsPlan, StageArenaPlan};
+use crate::engine::nemochonk::cards::stage_loader::StageArenaPlan;
 use crate::engine::nemochonk::cards::window_fit::{Admission, PrepareError};
 use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::experts::dense::DenseFfnConfig;
 use crate::engine::nemochonk::experts::moe::MoeBlockConfig;
 use crate::engine::nemochonk::experts::weights::V2Fp8WeightsPlan;
-use crate::engine::nemochonk::experts::wide::{
-    BankStorage, WideMoeBackend, WideMoeOptions, V2_COMPACT_MIN_ROWS,
-};
 use crate::engine::nemochonk::recurrent::GdpGeometry;
 use crate::engine::nemochonk::sparse::DsaGeometry;
 use crate::engine::nemochonk::spec::NemoChonkSpec;
@@ -203,53 +198,25 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
                     r_out,
                     scratch,
                 } => {
-                    let blk_plan = &arena.blocks[stage_block_idx];
-                    let (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) =
-                        (&blk_plan.ffn_slice, &blk_plan.ffn)
-                    else {
-                        return Err(format!("block {block_idx} missing ShortcutMoe weights").into());
-                    };
                     let m_cfg = &moe_cfgs[&block_idx];
-                    let scales_normal = moe_scales_normal
-                        .get(&block_idx)
-                        .copied()
-                        .unwrap_or([false, false]);
-                    let (mw, backend, storage) = if let Some(&(v2_mw, v2s)) = v2_weights.get(&block_idx)
-                    {
-                        let st = if let Some(sram) = sram_arena {
-                            BankStorage::SramBDoubleBuffer { sram_arena: sram }
-                        } else {
-                            BankStorage::HbmDoubleBuffer
-                        };
-                        (v2_mw, WideMoeBackend::V2Fp8(v2s), st)
-                    } else {
-                        let mw = mp.bind(fsl.bind(arena_base)?)?;
-                        (mw, WideMoeBackend::Bf16Fallback(None), BankStorage::HbmDoubleBuffer)
-                    };
-                    let is_v2_block = matches!(backend, WideMoeBackend::V2Fp8(_));
-                    let sched = cached_moe_schedule_with_caps(
+                    let (mw, sched) = open_writing_wide_moe_unit(
                         ExpertClass::Writing,
-                        m_cfg,
+                        total_rows,
+                        stage_block_idx,
+                        block_idx,
                         scratch,
+                        arena,
+                        arena_base,
+                        sram_arena,
+                        moe_scales_normal,
+                        moe_cfgs,
+                        v2_weights,
                         routes.as_deref_mut(),
                         mme_pair_caps,
-                        total_rows,
-                        WideMoeOptions { storage, scales_normal },
-                        backend,
+                        &mut v2_moe_counts,
+                        &mut wide_v2_blocks,
                     )
-                    .map_err(|e| {
-                        format!("packed WideMoeSchedule blk {block_idx} T={total_rows}: {e}")
-                    })?;
-                    if is_v2_block {
-                        wide_v2_blocks += 1;
-                        if sched.has_v2_compact() {
-                            v2_moe_counts.routed += 1;
-                        } else if total_rows >= V2_COMPACT_MIN_ROWS {
-                            v2_moe_counts.static_wide += 1;
-                        } else {
-                            v2_moe_counts.static_short += 1;
-                        }
-                    }
+                    .map_err(|e| format!("packed {e}"))?;
                     for pi in 0..sched.program_count() {
                         let reuse = sched.reuse_spans(pi);
                         let is_v2_compact = sched.is_v2_compact_program(pi);
@@ -334,12 +301,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_packed_stage_writing(
         return Err(e.rolled_back(release(session, dags)));
     }
 
-    let embedded_v2 = v2_weights.len().saturating_sub(wide_v2_blocks) as u32;
-    if total_rows >= V2_COMPACT_MIN_ROWS {
-        v2_moe_counts.static_wide += embedded_v2;
-    } else {
-        v2_moe_counts.static_short += embedded_v2;
-    }
+    v2_moe_counts.finish_with_embedded(v2_weights.len(), wide_v2_blocks);
 
     let command_pages = dags.iter().map(PreparedDag::command_pages).sum();
     Ok(CachedPackedWritingProgram {

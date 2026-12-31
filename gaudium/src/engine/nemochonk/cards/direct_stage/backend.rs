@@ -749,10 +749,15 @@ impl CardStageBackend for DirectStageBackend {
         }
         if !self.moe_v2_plans.is_empty() || self.profile_enabled {
             let route_arena_bytes = self.routes.as_ref().map_or(0, Routes::taken_bytes);
-            let line = self
-                .v2_moe_selection
-                .format_close_line(self.arena.rank, route_arena_bytes);
-            write_stage_stderr_line(&line);
+            let total = self.v2_moe_selection.total();
+            for (label, stats) in [
+                ("v2_moe_prefill", self.v2_moe_selection.prefill),
+                ("v2_moe_writing", self.v2_moe_selection.writing),
+                ("v2_moe_selection", total),
+            ] {
+                let line = stats.format_named_close_line(self.arena.rank, label, route_arena_bytes);
+                write_stage_stderr_line(&line);
+            }
         }
         let mut closed = self.observations.take().map_or(Ok(()), |o| o.close().map_err(Into::into));
         closed = finish_stage_tap_writer(closed, self.tap_writer.as_mut());
@@ -975,23 +980,34 @@ mod close_tests {
         assert_eq!(V2MoeProgramKind::of(15, false), V2MoeProgramKind::StaticShort);
         assert_eq!(V2MoeProgramKind::of(1, false), V2MoeProgramKind::StaticShort);
 
-        let mut stats = V2MoeSelectionStats::default();
-        stats.note_compiled(V2MoeProgramKind::Routed, 9);
-        stats.note_executed(V2MoeProgramKind::Routed, 72);
-        stats.note_compiled(V2MoeProgramKind::StaticWide, 2);
-        stats.note_executed(V2MoeProgramKind::StaticWide, 4);
-        stats.note_compiled_counts(V2MoeBlockCounts {
+        let mut prefill = V2MoeSelectionStats::default();
+        prefill.note_compiled(V2MoeProgramKind::Routed, 9);
+        prefill.note_executed(V2MoeProgramKind::Routed, 72);
+        prefill.note_compiled(V2MoeProgramKind::StaticWide, 2);
+        prefill.note_executed(V2MoeProgramKind::StaticWide, 4);
+
+        let mut writing = V2MoeSelectionStats::default();
+        writing.note_compiled_counts(V2MoeBlockCounts {
             routed: 0,
             static_wide: 0,
             static_short: 9,
         });
-        stats.note_executed_counts(V2MoeBlockCounts {
+        writing.note_executed_counts(V2MoeBlockCounts {
             routed: 0,
             static_wide: 0,
             static_short: 864,
         });
 
-        let line = stats.format_close_line(3, 33_280);
+        let total = prefill.plus(writing);
+        assert_eq!(
+            prefill.format_named_close_line(3, "v2_moe_prefill", 33_280),
+            "[stage 3] v2_moe_prefill: compiled_routed=9 compiled_static_wide=2 compiled_static_short=0 executed_routed=72 executed_static_wide=4 executed_static_short=0 route_arena_bytes=33280\n"
+        );
+        assert_eq!(
+            writing.format_named_close_line(3, "v2_moe_writing", 33_280),
+            "[stage 3] v2_moe_writing: compiled_routed=0 compiled_static_wide=0 compiled_static_short=9 executed_routed=0 executed_static_wide=0 executed_static_short=864 route_arena_bytes=33280\n"
+        );
+        let line = total.format_close_line(3, 33_280);
         assert_eq!(
             line,
             "[stage 3] v2_moe_selection: compiled_routed=9 compiled_static_wide=2 compiled_static_short=9 executed_routed=72 executed_static_wide=4 executed_static_short=864 route_arena_bytes=33280\n"

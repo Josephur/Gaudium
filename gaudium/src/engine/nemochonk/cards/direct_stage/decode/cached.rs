@@ -130,7 +130,7 @@ impl DirectStageBackend {
                 .try_insert_miss(key, prog, &[], |old| gone.note(old.release(&mut live.session)))
                 .map(drop);
             inserted("prewarm decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
-            self.v2_moe_selection.note_compiled_counts(v2_counts);
+            self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
             compiled_count += 1;
         }
 
@@ -287,7 +287,7 @@ impl DirectStageBackend {
             |old| gone.note(old.release(&mut live.session)),
         );
         inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
-        self.v2_moe_selection.note_compiled_counts(v2_counts);
+        self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);
             let raw_bf16 = self.dsa_geom.decode_raw_bf16(ak);
@@ -449,7 +449,7 @@ impl DirectStageBackend {
                 &refs,
             )?;
         }
-        self.v2_moe_selection.note_executed_counts(v2_moe_counts);
+        self.v2_moe_selection.of_mut(expert_class).note_executed_counts(v2_moe_counts);
         self.step_profile.run_us += t_run.elapsed().as_secs_f64() * 1e6;
         self.step_profile.dag_count += dag_count;
         if let Some(words) = expert_words {

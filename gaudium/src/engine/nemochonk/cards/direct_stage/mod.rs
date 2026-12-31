@@ -286,9 +286,25 @@ impl V2MoeSelectionStats {
         self.executed_static_short += u64::from(counts.static_short);
     }
 
-    pub(crate) fn format_close_line(&self, rank: usize, route_arena_bytes: u64) -> String {
+    pub(crate) fn plus(self, other: Self) -> Self {
+        Self {
+            compiled_routed: self.compiled_routed + other.compiled_routed,
+            compiled_static_wide: self.compiled_static_wide + other.compiled_static_wide,
+            compiled_static_short: self.compiled_static_short + other.compiled_static_short,
+            executed_routed: self.executed_routed + other.executed_routed,
+            executed_static_wide: self.executed_static_wide + other.executed_static_wide,
+            executed_static_short: self.executed_static_short + other.executed_static_short,
+        }
+    }
+
+    pub(crate) fn format_named_close_line(
+        &self,
+        rank: usize,
+        label: &str,
+        route_arena_bytes: u64,
+    ) -> String {
         format!(
-            "[stage {rank}] v2_moe_selection: compiled_routed={} compiled_static_wide={} compiled_static_short={} executed_routed={} executed_static_wide={} executed_static_short={} route_arena_bytes={route_arena_bytes}\n",
+            "[stage {rank}] {label}: compiled_routed={} compiled_static_wide={} compiled_static_short={} executed_routed={} executed_static_wide={} executed_static_short={} route_arena_bytes={route_arena_bytes}\n",
             self.compiled_routed,
             self.compiled_static_wide,
             self.compiled_static_short,
@@ -296,6 +312,11 @@ impl V2MoeSelectionStats {
             self.executed_static_wide,
             self.executed_static_short,
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn format_close_line(&self, rank: usize, route_arena_bytes: u64) -> String {
+        self.format_named_close_line(rank, "v2_moe_selection", route_arena_bytes)
     }
 }
 
@@ -686,7 +707,7 @@ pub struct DirectStageBackend {
     prefill_cache: PreparedProgramCache<PrefillProgramKey, CachedPrefillProgram>,
     wide_moe_cache: PreparedProgramCache<WideMoeCacheKey, Vec<PreparedDag>>,
     wide_moe_v2_kinds: BTreeMap<WideMoeCacheKey, V2MoeProgramKind>,
-    v2_moe_selection: V2MoeSelectionStats,
+    v2_moe_selection: V2MoeStageSelection,
     mtp_cache: PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
     bypass_decode_cache: bool,
     packed_step_enabled: bool,
@@ -723,6 +744,26 @@ pub struct DirectStageBackend {
 /// Every last-stage tile runs the head and an attached drafter needs all hidden rows.
 fn tile_outputs(last_stage: bool, has_mtp: bool) -> (bool, bool) {
     (last_stage, last_stage && has_mtp)
+}
+
+/// Per-stage V2 FP8-143 MoE selection split between reading/prefill and writing/decode passes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct V2MoeStageSelection {
+    pub prefill: V2MoeSelectionStats,
+    pub writing: V2MoeSelectionStats,
+}
+
+impl V2MoeStageSelection {
+    pub(crate) fn of_mut(&mut self, class: ExpertClass) -> &mut V2MoeSelectionStats {
+        match class {
+            ExpertClass::Reading => &mut self.prefill,
+            ExpertClass::Writing => &mut self.writing,
+        }
+    }
+
+    pub(crate) fn total(&self) -> V2MoeSelectionStats {
+        self.prefill.plus(self.writing)
+    }
 }
 
 fn wide_moe_key(
