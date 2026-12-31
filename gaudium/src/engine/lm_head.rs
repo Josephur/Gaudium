@@ -26,7 +26,7 @@
 
 use crate::fp8::{ActScale, FP8_MAX};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
+use crate::graph::{DataType, GraphBuilder, TensorId};
 use crate::decisions::{lm_head_is_fp8, lm_head_plan, lm_head_refused, LmHeadPlan};
 
 /// The BF16 readout matrix `{H, V}` of an untied model.
@@ -198,13 +198,13 @@ pub(crate) fn add_lm_head(
     }
     assert_eq!(
         gb.tensor_dtype(x),
-        SynDataType::Bf16,
+        DataType::Bf16,
         "the FP8 readout casts BF16 rows: '{}' is not BF16",
         gb.tensor_name(x)
     );
     let site = gb.tensor_name(x).to_owned();
-    let cs = gb.get_or_add_persistent_tensor(CAST_CS, SynDataType::Float, &[1]);
-    let sa = gb.get_or_add_persistent_tensor(CAST_SA, SynDataType::Float, &[1]);
+    let cs = gb.get_or_add_persistent_tensor(CAST_CS, DataType::Float, &[1]);
+    let sa = gb.get_or_add_persistent_tensor(CAST_SA, DataType::Float, &[1]);
     let xq = crate::engine::fp8_graph::cast_to_fp8(
         gb,
         x,
@@ -378,25 +378,25 @@ mod tests {
         resolve(LmHeadPrecision::Fp8, &mut s, false).unwrap();
         let (hid, vocab) = (s.hidden, s.vocab);
         let mut gb = GraphBuilder::new("t");
-        let h = gb.add_persistent_tensor("h_final", SynDataType::Bf16, &[hid, 3]);
+        let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, 3]);
         let y = add_lm_head(&mut gb, &s, h, 3, "logits", true);
         // a second reader of the same rows shares the cast
         let y2 = add_lm_head(&mut gb, &s, h, 3, "logits_b", false);
         assert_ne!(y, y2);
         let p = gb.persistent_tensor_specs();
         let all = gb.all_tensor_specs();
-        let find = |v: &[(String, SynDataType, Vec<u64>, u64)], n: &str| {
+        let find = |v: &[(String, DataType, Vec<u64>, u64)], n: &str| {
             v.iter().find(|s| s.0 == n).map(|s| (s.1, s.2.clone(), s.3))
         };
-        assert_eq!(find(&p, FP8_NAME), Some((SynDataType::Fp8_143, vec![hid, vocab], hid * vocab)));
-        assert_eq!(find(&p, FP8_SCALE), Some((SynDataType::Float, vec![vocab], vocab * 4)));
-        assert_eq!(find(&p, CAST_CS), Some((SynDataType::Float, vec![1], 4)));
-        assert_eq!(find(&p, CAST_SA), Some((SynDataType::Float, vec![1], 4)));
+        assert_eq!(find(&p, FP8_NAME), Some((DataType::Fp8_143, vec![hid, vocab], hid * vocab)));
+        assert_eq!(find(&p, FP8_SCALE), Some((DataType::Float, vec![vocab], vocab * 4)));
+        assert_eq!(find(&p, CAST_CS), Some((DataType::Float, vec![1], 4)));
+        assert_eq!(find(&p, CAST_SA), Some((DataType::Float, vec![1], 4)));
         assert_eq!(find(&p, BF16_NAME), None);
-        assert_eq!(find(&p, "logits"), Some((SynDataType::Bf16, vec![vocab, 3], vocab * 3 * 2)));
+        assert_eq!(find(&p, "logits"), Some((DataType::Bf16, vec![vocab, 3], vocab * 3 * 2)));
         assert_eq!(find(&p, "logits_b"), None);
         assert_eq!(all.iter().filter(|s| s.0 == "h_final_lmq").count(), 1);
-        assert_eq!(find(&all, "h_final_lmq"), Some((SynDataType::Fp8_143, vec![hid, 3], hid * 3)));
+        assert_eq!(find(&all, "h_final_lmq"), Some((DataType::Fp8_143, vec![hid, 3], hid * 3)));
         let views = gb.node_io_views();
         let guid = |g: &str| views.iter().filter(|n| n.guid == g).count();
         assert_eq!(guid("convert_to_fp8_bf16"), 1);
@@ -405,10 +405,10 @@ mod tests {
         // the BF16 twin: one plain GEMM over W_lm, none of the FP8 tensors
         s.lm_head = LmHeadPrecision::Bf16;
         let mut gb = GraphBuilder::new("t");
-        let h = gb.add_persistent_tensor("h_final", SynDataType::Bf16, &[hid, 3]);
+        let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, 3]);
         add_lm_head(&mut gb, &s, h, 3, "logits", true);
         let p = gb.persistent_tensor_specs();
-        assert_eq!(find(&p, BF16_NAME), Some((SynDataType::Bf16, vec![hid, vocab], hid * vocab * 2)));
+        assert_eq!(find(&p, BF16_NAME), Some((DataType::Bf16, vec![hid, vocab], hid * vocab * 2)));
         assert!(p.iter().all(|s| !is_fp8_tensor(&s.0)));
     }
 
@@ -500,16 +500,16 @@ mod tests {
         ] {
             let p = gb.persistent_tensor_specs();
             let dims = |n: &str| p.iter().find(|t| t.0 == n).map(|t| (t.1, t.2.clone()));
-            assert_eq!(dims(FP8_NAME), Some((SynDataType::Fp8_143, vec![hid, vocab])));
-            assert_eq!(dims(FP8_SCALE), Some((SynDataType::Float, vec![vocab])));
+            assert_eq!(dims(FP8_NAME), Some((DataType::Fp8_143, vec![hid, vocab])));
+            assert_eq!(dims(FP8_SCALE), Some((DataType::Float, vec![vocab])));
             assert_eq!(dims(BF16_NAME), None);
         }
         // the traffic model reads the head's dtype from the matrix the step binds
         let d = crate::engine::qwen3_traffic::step_dtypes(&s).unwrap();
-        assert_eq!(d.head, Some(SynDataType::Fp8_143));
+        assert_eq!(d.head, Some(DataType::Fp8_143));
         s.lm_head = LmHeadPrecision::Bf16;
         let d = crate::engine::qwen3_traffic::step_dtypes(&s).unwrap();
-        assert_eq!(d.head, Some(SynDataType::Bf16));
+        assert_eq!(d.head, Some(DataType::Bf16));
     }
 
     #[test]

@@ -15,7 +15,7 @@
 //! that lays caches out per lane allocates either kind from the same graph shapes.
 
 use super::*;
-use crate::graph::{DataType as SynDataType, GraphBuilder};
+use crate::graph::{DataType, GraphBuilder};
 use crate::core::kv_cache::{
     Kv8Layer, KV8_TABLE_LEN,
 };
@@ -58,11 +58,11 @@ pub struct AttnKv {
     /// Verified cache dtype (`KvBf16`, `KvFp8`, or `KvK8v4`).
     pub dtype: KvDtype,
     /// Element type of the q block and the K cache (`fp8_143` for `fp8` and `k8v4`, else `bf16`).
-    pub dt: SynDataType,
+    pub dt: DataType,
     /// Element type of the V cache (`u8` packed nibbles for `k8v4`, `fp8_143` for `fp8`, else `bf16`).
-    pub v_dt: SynDataType,
+    pub v_dt: DataType,
     /// Element type of softmax probabilities `P` (`fp8_143` for `fp8`, `bf16` for `bf16` and `k8v4`).
-    pub p_dt: SynDataType,
+    pub p_dt: DataType,
     /// The layer's scale table (`fp8` and `k8v4`): the last input of `attn_prep` and of the softmax.
     pub kv8: Option<TensorId>,
 }
@@ -74,7 +74,7 @@ impl AttnKv {
         let kv8 = if kv_uses_fp8_qk(d) {
             Some(gb.get_or_add_persistent_tensor(
                 format!("{lpfx}{KV8_SUFFIX}"),
-                SynDataType::Float,
+                DataType::Float,
                 &[KV8_TABLE_LEN],
             ))
         } else {
@@ -83,25 +83,25 @@ impl AttnKv {
         if kv_is_k8v4(d) {
             Self {
                 dtype: d,
-                dt: SynDataType::Fp8_143,
-                v_dt: SynDataType::Uint8,
-                p_dt: SynDataType::Bf16,
+                dt: DataType::Fp8_143,
+                v_dt: DataType::Uint8,
+                p_dt: DataType::Bf16,
                 kv8,
             }
         } else if kv_is_fp8(d) {
             Self {
                 dtype: d,
-                dt: SynDataType::Fp8_143,
-                v_dt: SynDataType::Fp8_143,
-                p_dt: SynDataType::Fp8_143,
+                dt: DataType::Fp8_143,
+                v_dt: DataType::Fp8_143,
+                p_dt: DataType::Fp8_143,
                 kv8,
             }
         } else {
             Self {
                 dtype: d,
-                dt: SynDataType::Bf16,
-                v_dt: SynDataType::Bf16,
-                p_dt: SynDataType::Bf16,
+                dt: DataType::Bf16,
+                v_dt: DataType::Bf16,
+                p_dt: DataType::Bf16,
                 kv8: None,
             }
         }
@@ -162,7 +162,7 @@ pub fn table_bytes_rows(spec: &ModelSpec, l: usize, qn_w: &[u8], kn_w: &[u8], ga
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::graph::{DataType as SynDataType, GraphBuilder};
+    use crate::graph::{DataType, GraphBuilder};
     use crate::decisions::{kv_batch_off, kv_tile_rows};
 
     fn spec_27b(kv: KvDtype) -> ModelSpec {
@@ -193,7 +193,7 @@ mod tests {
         s
     }
 
-    fn tensor(gb: &GraphBuilder, name: &str) -> Option<(SynDataType, Vec<u64>, u64)> {
+    fn tensor(gb: &GraphBuilder, name: &str) -> Option<(DataType, Vec<u64>, u64)> {
         gb.persistent_tensor_specs()
             .into_iter()
             .find(|t| t.0 == name)
@@ -224,10 +224,10 @@ mod tests {
             ),
         ] {
             let (dt, dims, bytes) = tensor(&gb8, "L3_kcache").unwrap();
-            assert_eq!((dt, dims), (SynDataType::Fp8_143, vec![256, KV_CHUNK, 8]));
+            assert_eq!((dt, dims), (DataType::Fp8_143, vec![256, KV_CHUNK, 8]));
             assert_eq!(bytes * 2, tensor(&gb16, "L3_kcache").unwrap().2);
-            assert_eq!(tensor(&gb8, "L3_vcache").unwrap().0, SynDataType::Fp8_143);
-            assert_eq!(tensor(&gb8, "L3_qb").unwrap().0, SynDataType::Fp8_143);
+            assert_eq!(tensor(&gb8, "L3_vcache").unwrap().0, DataType::Fp8_143);
+            assert_eq!(tensor(&gb8, "L3_qb").unwrap().0, DataType::Fp8_143);
             let p8_bytes = gb8
                 .node_io_views()
                 .into_iter()
@@ -243,7 +243,7 @@ mod tests {
             assert_eq!(p8_bytes * 2, p16_bytes);
             assert_eq!(
                 tensor(&gb8, "L3_kv8").unwrap(),
-                (SynDataType::Float, vec![KV8_TABLE_LEN], KV8_TABLE_LEN * 4)
+                (DataType::Float, vec![KV8_TABLE_LEN], KV8_TABLE_LEN * 4)
             );
             assert!(tensor(&gb16, "L3_kv8").is_none());
             assert!(tensor(&gb8, "L0_kv8").is_none(), "a DeltaNet layer has no K/V table");
@@ -364,11 +364,11 @@ mod tests {
             ] {
                 let batch = 4 * nch;
                 let (kdt, kdims, kbytes) = tensor(&gbk4, "L3_kcache").unwrap();
-                assert_eq!((kdt, kdims), (SynDataType::Fp8_143, vec![256, KV_CHUNK, batch]));
+                assert_eq!((kdt, kdims), (DataType::Fp8_143, vec![256, KV_CHUNK, batch]));
                 let (vdt, vdims, vbytes) = tensor(&gbk4, "L3_vcache").unwrap();
-                assert_eq!((vdt, vdims), (SynDataType::Uint8, vec![128, KV_CHUNK, batch]));
+                assert_eq!((vdt, vdims), (DataType::Uint8, vec![128, KV_CHUNK, batch]));
                 let (sdt, sdims, sbytes) = tensor(&gbk4, "L3_vscale").unwrap();
-                assert_eq!((sdt, sdims), (SynDataType::Bf16, vec![4, KV_CHUNK, batch]));
+                assert_eq!((sdt, sdims), (DataType::Bf16, vec![4, KV_CHUNK, batch]));
                 assert_eq!(kbytes * 2, tensor(&gb16, "L3_kcache").unwrap().2);
                 assert_eq!(vbytes * 4, tensor(&gb16, "L3_vcache").unwrap().2);
                 // 392 B/pos/head vs 512 fp8 / 1024 bf16
@@ -462,13 +462,13 @@ mod tests {
         let k4 = spec_27b(KvDtype::KvK8v4);
         let gb =
             spec::dflash2_step::build_step_graph_as(&k4, &dc, 8192, 2, dc.block, dc.block, &[], false);
-        assert_eq!(tensor(&gb, "L3_kcache").unwrap().0, SynDataType::Fp8_143);
-        assert_eq!(tensor(&gb, "L3_vcache").unwrap().0, SynDataType::Uint8);
-        assert_eq!(tensor(&gb, "L3_vscale").unwrap().0, SynDataType::Bf16);
+        assert_eq!(tensor(&gb, "L3_kcache").unwrap().0, DataType::Fp8_143);
+        assert_eq!(tensor(&gb, "L3_vcache").unwrap().0, DataType::Uint8);
+        assert_eq!(tensor(&gb, "L3_vscale").unwrap().0, DataType::Bf16);
         assert!(tensor(&gb, "L3_kv8").is_some());
         // Drafter context caches stay BF16 (non-trunk D<l>_ prefix).
-        assert_eq!(tensor(&gb, "D0_kcache").unwrap().0, SynDataType::Bf16);
-        assert_eq!(tensor(&gb, "D0_vcache").unwrap().0, SynDataType::Bf16);
+        assert_eq!(tensor(&gb, "D0_kcache").unwrap().0, DataType::Bf16);
+        assert_eq!(tensor(&gb, "D0_vcache").unwrap().0, DataType::Bf16);
         assert!(tensor(&gb, "D0_vscale").is_none());
         let views = gb.node_io_views();
         assert!(views.iter().any(|n| n.guid == "gaudium_attn_v4dq"));

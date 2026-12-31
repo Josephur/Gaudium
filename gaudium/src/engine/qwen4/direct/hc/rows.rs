@@ -8,7 +8,7 @@ use super::{
     super::{abi::grid, point::rows::Rows, Program},
     bytes, Kind, Node,
 };
-use crate::graph::{DataType as SynDataType, GraphBuilder, NodeIoView, TensorId};
+use crate::graph::{DataType, GraphBuilder, NodeIoView, TensorId};
 use g2cf_exec::{
     arena::CACHE_LINE,
     packets::PacketError,
@@ -167,7 +167,7 @@ impl Node {
         for (i, (t, dim)) in n.inputs.iter().chain(&n.outputs).zip(dims).enumerate() {
             if t.dims != dim.map(u64::from)
                 || t.bytes != bytes(dim)
-                || g.tensor_dtype(TensorId(t.id)) != SynDataType::Bf16
+                || g.tensor_dtype(TensorId(t.id)) != DataType::Bf16
                 || t.persistent != (kind.weight() == Some(i))
             {
                 return Err(format!("unexpected HC operand {}", t.name));

@@ -3,7 +3,7 @@
 
 use crate::engine::qwen3::{build_decode_step_graph, KV_CHUNK};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 
 /// Device data types and sizes the decode step graph of a model declares, by role: what a
 /// description of the loaded model reports as its precision. Read off the graph description the
@@ -11,13 +11,13 @@ use crate::graph::DataType as SynDataType;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepDtypes {
     /// The projection / MLP matrices (layer 0's gate matrix).
-    pub matrix: Option<SynDataType>,
+    pub matrix: Option<DataType>,
     /// The readout matrix (`lm_head`, or the tied embedding table).
-    pub head: Option<SynDataType>,
+    pub head: Option<DataType>,
     /// Attention keys (`None` for no full attention). The values differ for k8v4.
-    pub kv: Option<SynDataType>,
+    pub kv: Option<DataType>,
     /// Recurrent state of the linear-attention layers (`None`: the model has none).
-    pub state: Option<SynDataType>,
+    pub state: Option<DataType>,
     /// Bytes of the MLP matrices of every layer; for a mixture-of-experts model these are the
     /// expert matrices (routed experts and the shared expert).
     pub mlp_bytes: u64,
@@ -187,9 +187,9 @@ mod tests {
     #[test]
     fn step_dtypes_follow_the_run_precision_and_the_layer_kinds() {
         let dense = step_dtypes(&qwen3_8b_spec()).unwrap();
-        assert_eq!(dense.matrix, Some(SynDataType::Bf16));
-        assert_eq!(dense.head, Some(SynDataType::Bf16));
-        assert_eq!(dense.kv, Some(SynDataType::Bf16));
+        assert_eq!(dense.matrix, Some(DataType::Bf16));
+        assert_eq!(dense.head, Some(DataType::Bf16));
+        assert_eq!(dense.kv, Some(DataType::Bf16));
         assert_eq!(
             dense.state, None,
             "no linear-attention layer, no recurrent state"
@@ -199,17 +199,17 @@ mod tests {
 
         let mut hybrid = qwen38_27b_spec();
         let bf = step_dtypes(&hybrid).unwrap();
-        assert_eq!(bf.matrix, Some(SynDataType::Bf16));
-        assert_eq!(bf.state, Some(SynDataType::Float));
+        assert_eq!(bf.matrix, Some(DataType::Bf16));
+        assert_eq!(bf.state, Some(DataType::Float));
         hybrid.fp8_weights = true;
         let f8 = step_dtypes(&hybrid).unwrap();
-        assert_eq!(f8.matrix, Some(SynDataType::Fp8_143));
+        assert_eq!(f8.matrix, Some(DataType::Fp8_143));
         assert_eq!(
             f8.head,
-            Some(SynDataType::Bf16),
+            Some(DataType::Bf16),
             "the readout matrix stays BF16"
         );
-        assert_eq!(f8.kv, Some(SynDataType::Bf16));
+        assert_eq!(f8.kv, Some(DataType::Bf16));
         assert_eq!(f8.mlp_bytes * 2, bf.mlp_bytes);
     }
 }
