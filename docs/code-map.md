@@ -1101,7 +1101,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `check.rs`: The check of the load on several cards (`--nemochonk-load-check`): the parent's side
 - `enqueue.rs`: The same weights built on host threads and queued for the card
 - `stage.rs`: The load of a whole stage: every block's weights to their places, and the samples read back from the card
-- `upload.rs`: The uploads of one kind of weights each: padded matrices and vectors, the mixers, the draft head, and what an upload reports
+- `upload.rs`: Readback verification, draft head upload helpers, and MTP upload results
 
 ### `gaudium/src/engine/nemochonk/experts/`
 
@@ -1110,7 +1110,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `dense.rs`: Dense clamped squared-ReLU FFN blocks (`-`, in BF16 or Gaudi 2 FP8-143), S-stream wide-residual primitives (init, read+norm, write), token embedding …
 - `direct_kernels.rs`: Pinned Direct-SCAL TPC kernel catalog for MXFP4 experts, NemoChonk routing, clamped squared-ReLU activation, S-stream wide residuals (BF16 & FP8), and reused …
 - `mod.rs`: NemoChonk (Mistral 5) MXFP4 routed experts, routing, dense FFN (BF16 & FP8), single-stream MTP MoE, S-stream wide residuals, final readout/norm, and FP32 LM …
-- `storage.rs`: Optional resident FP8 expert matrices on top of the ordinary checkpoint placement
 - `wide.rs`: Unified MXFP4 MoE execution for ALL widths `T = 1..=1,024` using ONE arithmetic path …
 
 ### `gaudium/src/engine/nemochonk/experts/blocks_check/`
@@ -1142,7 +1141,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/nemochonk/experts/moe/`
 
-- `block.rs`: The expert block behind the interface that all blocks share, and the kernels it needs
 - `config.rs`: Geometry of an expert block and the scratch memory of a tile of rows
 - `mod.rs`: Shortcut Latent MoE block (`E`) and single-stream MTP MoE layer (`mtp_layers.0`) on the Direct-SCAL engine for any geometry described by `NemoChonkSpec` (Nano …
 - `mtp.rs`: The expert block of the drafter: geometry, scratch memory and nodes
