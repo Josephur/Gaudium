@@ -283,6 +283,12 @@ mod tests {
 
     #[test]
     #[should_panic]
+    fn all_categories_past_64_bits_together_end_the_process() {
+        hbm_ledger_total(HbmLedger(MOST, 1, 0, 0, 0));
+    }
+
+    #[test]
+    #[should_panic]
     fn a_margin_past_64_bits_ends_the_process() {
         hbm_fit_reconstruct_lhs(HbmFits(5), MOST - 4, 0);
     }
