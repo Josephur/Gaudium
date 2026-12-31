@@ -156,7 +156,13 @@ class Stop:
 
 
 class Engine:
-    """One engine process. Leaving the block asks it to drain and waits. It is never killed."""
+    """One engine process. Leaving the block asks it to drain and waits. It is never killed.
+
+    How it ended counts as much as its pictures: the engine returns the result of its
+    last device close as its exit status, so any other end fails the run.
+    """
+
+    done = False  # ended by itself after a complete render, not by a request to stop
 
     def __init__(self, args, log, command, replay):
         self.args, self.path, self.phases = args, log, set()
@@ -169,16 +175,32 @@ class Engine:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, kind, earlier, _):
         self.args.stop.draining = True
+        wrong = []
         try:
             if self.child.poll() is None:
                 self.child.terminate()
-            self.child.wait()
+            elif not self.done:
+                wrong.append("the engine ended before it was asked to")
+            while self.child.poll() is None:
+                self.look()
+                time.sleep(.1)
+            if self.child.returncode != 0:
+                wrong.append(f"engine exit {self.child.returncode}: {self.log()[-1500:]}")
             if self.args.after:
-                subprocess.run(shlex.split(self.args.after), check=True)
+                after = subprocess.run(shlex.split(self.args.after)).returncode
+                if after:
+                    wrong.append(f"the card is not free: {self.args.after} exit {after}")
         finally:
             self.args.stop.draining = False
+        self.args.results.setdefault("shutdowns", []).append(
+            {"log": str(self.path.relative_to(self.args.out)), "exit": self.child.returncode, "after_exit": after if self.args.after else None,
+             "unloading_seen": "unloading" in self.phases, "ok": not wrong})
+        if wrong:
+            why = "shutdown: " + "; ".join(wrong)
+            # Keep the first failure and the one of the shutdown.
+            raise Failed(f"{type(earlier).__name__}: {earlier}; then {why}" if earlier else why) from earlier
         self.args.stop.check()
 
     def log(self, start=0):
@@ -203,7 +225,8 @@ class Engine:
         while self.child.poll() is None:
             self.look()
             time.sleep(.1)
-        need(self.child.returncode == 0, f"engine exit {self.child.returncode}: {self.log()[-1500:]}")
+        self.done = True
+        need(self.child.returncode == 0, f"render ended with exit {self.child.returncode}")
         return time.monotonic() - self.start
 
 

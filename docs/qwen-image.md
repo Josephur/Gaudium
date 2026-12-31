@@ -178,7 +178,8 @@ of the render used one-off preparation. The picture is the same either way.
 
 `tools/bench/image_replay_check.py` compares pictures and reads these lines.
 Run it under an exclusive card grant with a new output directory. It exits
-nonzero on the first check that fails and writes `results.json`.
+nonzero on the first check that fails and writes `results.json`. A server
+that ends early, or whose last device close fails, also fails the run.
 
 ```sh
 python3 tools/bench/image_replay_check.py pair --engine gaudium \

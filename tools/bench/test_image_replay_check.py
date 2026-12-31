@@ -58,7 +58,7 @@ if args[0] == "--generate-image":
         latent[3] = float("nan")
     open(opts["--image-latents"][0], "wb").write(latent.tobytes())
     open(opts["--output"][0], "wb").write(png(size, precision, replay and FAULT == "png"))
-    sys.exit(0)
+    sys.exit("Error: device close unconfirmed" if FAULT == "close" else 0)
 formats = dict(v.split("=") for v in opts["--precision"])
 count = int(opts["--parallel"][0].split("=")[1])
 lock, turn = threading.Lock(), threading.Lock()
@@ -116,6 +116,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if count == 1 or FAULT == "serial" or state["users"] <= 1:
                 turn.release()
     def render(self, q):
+        if FAULT == "quits" and state["renders"] == 2:
+            os._exit(0)
         with lock:
             if state["loaded"] != q["model"]:
                 opened(count); state["loaded"] = q["model"]
@@ -145,7 +147,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with lock: state["slots"] -= 1
 server = http.server.ThreadingHTTPServer(("127.0.0.1", int(opts["--port"][0])), Handler)
 server.daemon_threads = True
-signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+def close(*_):
+    if FAULT == "close":
+        say("Error: device close unconfirmed")
+    os._exit(1 if FAULT == "close" else 0)
+signal.signal(signal.SIGTERM, close)
 server.serve_forever()
 '''
 
@@ -186,7 +192,7 @@ class ImageReplayCheck(unittest.TestCase):
 
     def test_pair_catches_every_fault(self):
         for fault, why in {"latent": "final latents differ", "png": "PNGs differ", "nan": "NaN", "idle": "replay did not run",
-                           "fallback": "replay did not run", "format": "loaded as fp8", "crash": "engine exit 1"}.items():
+                           "fallback": "replay did not run", "format": "loaded as fp8", "crash": "render ended with exit 1"}.items():
             with self.subTest(fault):
                 code, r = self.pair(fault=fault)
                 self.assertEqual((code, r["ok"]), (1, False))
@@ -194,7 +200,7 @@ class ImageReplayCheck(unittest.TestCase):
 
     def test_pair_options_that_must_hold(self):
         self.assertIn("asked for 40", self.pair("--steps", "40")[1]["failure"])
-        self.assertIn("CalledProcessError", self.pair("--after", "false")[1]["failure"])
+        self.assertIn("the card is not free", self.pair("--after", "false")[1]["failure"])
         self.assertIn("not with the expected PNG", self.pair("--expect", "ROOT/input.png")[1]["failure"])
         with tempfile.TemporaryDirectory() as live:
             code, r = self.pair(live=live)
@@ -207,6 +213,7 @@ class ImageReplayCheck(unittest.TestCase):
         code, r = self.serve()
         self.assertEqual(code, 0, r)
         self.assertEqual(len(r["pictures"]), 9)
+        self.assertEqual([(x["exit"], x["ok"]) for x in r["shutdowns"]], [(0, True)])
         self.assertEqual(r["pictures"]["first-alias-again"]["opens"], 4)
         self.assertTrue(all(r["checks"].values()))
         self.assertEqual((r["edits"], r["compared_with_command"]), (True, []))
@@ -239,6 +246,31 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertEqual(check.png_size(check.red_square()), (256, 256))
         self.assertEqual(self.pair("--image", "red-square")[0], 0)
         self.assertEqual((self.root / "out/red-square.png").read_bytes(), check.red_square())
+
+    def test_a_failed_shutdown_fails_every_mode(self):
+        # Every picture is right and complete here. Only the last device close goes wrong.
+        for run, last in ((self.pair, None), (self.serve, "first-alias-again"), (self.lanes, "other-after-reload")):
+            with self.subTest(run.__name__):
+                code, r = run(fault="close")
+                self.assertEqual((code, r["ok"], r["shutdowns"][-1]["ok"], r["shutdowns"][-1]["exit"]), (1, False, False, 1))
+                self.assertIn("shutdown: engine exit 1", r["failure"])
+                self.assertIn("device close unconfirmed", r["failure"])
+                if last:
+                    self.assertTrue(all(r["checks"].values()))
+                    self.assertIn(last, r["pictures"])
+        code, r = self.serve("--after", "false")
+        self.assertEqual((code, r["shutdowns"][0]["exit"], r["shutdowns"][0]["after_exit"]), (1, 0, 1))
+        self.assertIn("the card is not free", r["failure"])
+
+    def test_a_failed_shutdown_does_not_hide_the_first_failure(self):
+        code, r = self.serve("--expect", "square=ROOT/input.png", fault="close")
+        self.assertEqual(code, 1)
+        self.assertRegex(r["failure"], "(?s)replay-off command; then shutdown: engine exit 1")
+
+    def test_an_engine_that_ends_early_fails_even_with_exit_0(self):
+        code, r = self.serve(fault="quits")
+        self.assertEqual(code, 1)
+        self.assertIn("ended before it was asked to", r["failure"])
 
     def test_a_stop_waits_for_the_drain(self):
         stop = check.Stop()
