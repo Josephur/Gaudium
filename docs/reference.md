@@ -918,7 +918,7 @@ Serve options:
                         one behind the turn before; then that whole conversation.
                         /props counts both. A budget that does
                         not fit in what is available is refused at start with the
-                        numbers. While a model is loaded, 256 MiB of pinned transfer
+                        numbers. While a model is loaded, 90 MiB of transfer
                         buffers come on top, and 128 MiB for a moment at each load;
                         all of it is asked for against what the host has left at that
                         moment, and an engine that cannot have it serves without the

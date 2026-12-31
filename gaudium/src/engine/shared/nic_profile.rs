@@ -10,7 +10,7 @@ use crate::{
         VerifiedArcs,
     },
     nic::{layout as fw, start::check_image},
-    synapse::scal_fw::STOCK_DIR,
+    scal_fw::STOCK_DIR,
 };
 use g2cf_exec::{
     firmware::{Base, Deployment, MmeImage, Overrides, Plan, Role},

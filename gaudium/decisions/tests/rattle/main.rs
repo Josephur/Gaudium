@@ -12,12 +12,14 @@ mod free_blocks;
 mod draft_head;
 mod heap_table;
 mod lanes;
+mod lm_head;
 mod load_parts;
 mod nic_core;
 mod prefix_reuse;
 mod radar;
 mod slabs;
 mod snapshot_mem;
+mod snapshot_slots;
 mod v2_moe_sram;
 
 const EDGES: [u64; 22] = [

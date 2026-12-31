@@ -1101,7 +1101,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `check.rs`: The check of the load on several cards (`--nemochonk-load-check`): the parent's side
 - `enqueue.rs`: The same weights built on host threads and queued for the card
 - `stage.rs`: The load of a whole stage: every block's weights to their places, and the samples read back from the card
-- `upload.rs`: The uploads of one kind of weights each: padded matrices and vectors, the mixers, the draft head, and what an upload reports
+- `upload.rs`: Readback verification, draft head upload helpers, and MTP upload results
 
 ### `gaudium/src/engine/nemochonk/experts/`
 
@@ -1110,7 +1110,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `dense.rs`: Dense clamped squared-ReLU FFN blocks (`-`, in BF16 or Gaudi 2 FP8-143), S-stream wide-residual primitives (init, read+norm, write), token embedding …
 - `direct_kernels.rs`: Pinned Direct-SCAL TPC kernel catalog for MXFP4 experts, NemoChonk routing, clamped squared-ReLU activation, S-stream wide residuals (BF16 & FP8), and reused …
 - `mod.rs`: NemoChonk (Mistral 5) MXFP4 routed experts, routing, dense FFN (BF16 & FP8), single-stream MTP MoE, S-stream wide residuals, final readout/norm, and FP32 LM …
-- `storage.rs`: Optional resident FP8 expert matrices on top of the ordinary checkpoint placement
 - `wide.rs`: Unified MXFP4 MoE execution for ALL widths `T = 1..=1,024` using ONE arithmetic path …
 
 ### `gaudium/src/engine/nemochonk/experts/blocks_check/`
@@ -1142,7 +1141,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/nemochonk/experts/moe/`
 
-- `block.rs`: The expert block behind the interface that all blocks share, and the kernels it needs
 - `config.rs`: Geometry of an expert block and the scratch memory of a tile of rows
 - `mod.rs`: Shortcut Latent MoE block (`E`) and single-stream MTP MoE layer (`mtp_layers.0`) on the Direct-SCAL engine for any geometry described by `NemoChonkSpec` (Nano …
 - `mtp.rs`: The expert block of the drafter: geometry, scratch memory and nodes
@@ -1792,6 +1790,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `ui/e2e/`
 
 - `a2ui.mjs`: Interactive interfaces (A2UI) in the real page: a scripted reply holds an interface with every component, which is filled in, sent back and updated; then a …
+- `answers.mjs`: Several answers to one message in a real headless browser, against a small stand-in server that streams the chunks of `/v1/chat/completions` with `n` as the …
 - `browser.mjs`: A headless Chromium driven over the DevTools protocol on a pipe, for the end-to-end checks beside this file (no extra packages)
 - `observatory.mjs`: Runs inside the browser via the existing DevTools pipe
 - `recorder.mjs`: The Web UI's microphone, end to end: a real headless browser records a speech clip, the page converts and sends it, and a served audio model answers
@@ -1808,6 +1807,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `a2ui.js`: A2UI 1.0 (agent-to-user-interface) on the client: finding the model's interface blocks in a reply, checking and applying their messages to surfaces, data …
 - `a2ui_functions.js`: The evaluation half of A2UI 1.0 (lib/a2ui.js holds the messages and surfaces): JSON Pointers and the data model, dynamic values, the basic catalog's functions …
+- `answers.js`: Several answers to one message (`n` of a chat request): the one stream of the server, told apart by `choices[].index`, and the branches the answers become
 - `api.js`: The server API: OpenAI-compatible endpoints and Gaudium extensions
 - `attachments.js`: Files the user attaches: images (sent to the vision tower), animated images and video files (sent as a video: models with video input), text files (sent as …
 - `audio.js`: Audio clips for a model with audio input (/props modalities.audio)
@@ -1950,6 +1950,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `fact_depths.py`: One fact at 12 depths of one long prompt: make the prompts, ask them of a server, pair two weight formats
 - `host_gap.py`: Streaming runs for the host-gap baseline (docs/measurements/host-gap/README.md)
 - `host_gap_report.py`: Summarises a host-gap baseline run (docs/measurements/host-gap/README.md)
+- `image_replay_check.py`: Check that Qwen-Image program replay changes no picture: matched renders, serving, cancellation and lanes
 - `live_lanes.py`: Check engine JSONL records against independent streaming client intervals
 - `live_phases.py`: Check that one engine process was seen in every required phase, also in phases shorter than the dashboard's interval
 - `max_context.py`: Ask a served model the longest prompt its context takes, without drafts and with them, and judge the replies
@@ -2174,6 +2175,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `draft_tokens.rt`: The number of draft tokens that a request names, as `engine/shared/spec/length.rs` decides it: whether the drafter can do it, which of the loaded widths its …
 - `heap_table.rt`: The table in which the heap meter records its blocks, and what a frame is charged, as `gaudium_decisions::heap_meter` decides it
 - `lanes.rt`: Several requests in one engine, as `gaudium_decisions::lanes` runs them: the life of a slot, the rows of a step, and the memory of all slots together
+- `lm_head.rt`: Which format the output layer of a load gets, or why the load is refused, and the bytes that a program takes for rows of the output layer, as …
 - `load_parts.rt`: What a load does about a program it added and that found no room, as `gaudium_decisions::load_parts` decides it: whether it goes on without the program, and …
 - `nic_core.rt`: What a network core that runs our firmware is given, as `gaudium_decisions::nic_core` and `device_block` decide it: the state of a core and when it reads the …
 - `prefix_park.rt`: Prefix parking of `gaudium_base::prefix_park`: what the options may ask for, how many slots a load plans and where their pieces lie, which slot the next prompt …
@@ -2271,6 +2273,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `draft_tokens.rs`: What a load makes of the number of draft tokens a request names, as `rt/src/safety/draft_tokens.rt` decides it
 - `heap_table.rs`: The table of the heap meter and what a frame is charged, as `rt/src/safety/heap_table.rt` decides it
 - `lanes.rs`: The life, the rows and the memory of the slots of an engine, as `rt/src/safety/lanes.rt` decides them
+- `lm_head.rs`: Which format the output layer of a load gets, or why the load is refused, and the bytes that a program takes for rows of it, as `rt/src/safety/lm_head.rt` …
 - `load_parts.rs`: What a load does about a program that found no room, as `rt/src/safety/load_parts.rt` decides it
 - `mod.rs`: The decisions that keep a card safe, made by the library in Rattle (`rt/src/safety/`), where each is proved never to panic and to keep what its contract says
 - `nic_core.rs`: What a network core with our firmware is given, as `rt/src/safety/nic_core.rt` decides it
@@ -2750,6 +2753,10 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `lib.rs`: Card access beside the G2CFirm SDK: the NIC cores, live telemetry, and the checks before a card is opened
 - `live_profile.rs`: Level-0 live profiling for the live-stats record's optional `profile` block
+- `preflight.rs`: Host readiness and pre-open Gaudi 2 preflight diagnostics
+- `profiler.rs`: The launch windows `--profile-steps` names
+- `scal_fw.rs`: Where the stock engine firmware is installed, and private directories of this process
+- `xfer.rs`: What a copy between device memory and host memory moves (`Piece`), and its counters (`XferStats`)
 
 ### `gaudium/card/src/live_profile/`
 
@@ -2787,20 +2794,12 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `observe.rs`: What the firmware observes: the summary of the radar, the products of the probes, and the values that are not finite
 - `steer.rs`: The steering of the firmware: the reading of a cell, the rule of the dose, a lane's state and the control table
 
-### `gaudium/card/src/synapse/`
-
-- `mod.rs`: Host-side parts of card access that are not a feature of their own: the readiness checks before a card is opened, direct reads of weight files, places of the …
-- `preflight.rs`: Host readiness and pre-open Gaudi 2 preflight diagnostics
-- `profiler.rs`: The launch windows `--profile-steps` names
-- `scal_fw.rs`: Where the stock engine firmware is installed, and private directories of this process
-- `xfer.rs`: What a copy between device memory and host memory moves (`Piece`), and its counters (`XferStats`)
-
-### `gaudium/card/src/synapse/preflight/`
+### `gaudium/card/src/preflight/`
 
 - `report.rs`: What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor
 - `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs, the PCS counters and the free blocks of memory
 
-### `gaudium/card/src/synapse/upload/`
+### `gaudium/card/src/upload/`
 
 - `direct_io.rs`: Reads a mapped checkpoint past the page cache: finds the file behind a slice and reads it in parallel
 - `heads.rs`: Samples of a slice, taken while an upload stages it (`ChunkHeads`)

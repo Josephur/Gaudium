@@ -1765,3 +1765,15 @@ fn step_timed_with_records_busy_pct_and_clamps_queue_ahead() {
     drop_and_retire(rep);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_job_tag_wins_over_the_fallback_unless_it_is_empty() {
+    use std::os::unix::ffi::OsStrExt;
+    let of = |tag: Option<OsString>| {
+        job_tag_in(&move |k| (k == "GAUDI_LIVE_TAG").then(|| tag.clone()).flatten(), "tool")
+    };
+    assert_eq!(of(Some(OsString::from("ig-20261226-1"))), "ig-20261226-1");
+    assert_eq!(of(Some(OsString::from(""))), "tool");
+    assert_eq!(of(Some(std::ffi::OsStr::from_bytes(b"bad\xff").to_os_string())), "tool");
+    assert_eq!(of(None), "tool");
+}

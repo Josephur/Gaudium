@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use crate::synapse::profiler::ProfileWindow;
+use crate::profiler::ProfileWindow;
 
 /// Draft-vocabulary rows of an on-card block drafter's readout when nothing else is asked for:
 /// the lowest token ids (BPE merge order, most frequent first) plus the control-token block.

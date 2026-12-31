@@ -13,6 +13,7 @@ pub mod draft_head;
 pub mod draft_tokens;
 pub mod heap_table;
 pub mod lanes;
+pub mod lm_head;
 pub mod load_parts;
 pub mod nic_core;
 pub mod prefix_park;

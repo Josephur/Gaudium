@@ -1732,8 +1732,10 @@ sys.stdin.readline()
         self.assertIn("[G2-001]", full)
         recent = run("facts", "--recent", "3")
         self.assertEqual(len(recent.strip().splitlines()), 3)
-        verified = json.loads(run("facts", "--state", "verified", "--json"))
-        self.assertEqual(len(verified), len(entries))
+        for state in facts.STATES:
+            with self.subTest(state=state):
+                filtered = json.loads(run("facts", "--state", state, "--json"))
+                self.assertEqual(filtered, [e for e in entries if e["state"] == state])
         banner = facts.startup_banner(doc, recent=3)
         self.assertIn(str(doc), banner)
         self.assertIn(entries[-1]["id"], banner)
@@ -1804,6 +1806,14 @@ sys.stdin.readline()
         parsed = facts.load_entries(scratch)
         self.assertEqual(len(parsed), 26)
         self.assertEqual([e["num"] for e in parsed], list(range(1, 27)))
+        # Exercise every filter even when the tracked guide has only verified entries.
+        run("facts", "add", "--path", scratch, "--title", "Rejected hypothesis", "--fact", "Guess",
+            "--guidance", "Keep the control", "--numbers", "none", "--evidence", "D",
+            "--source", "counterexample", "--state", "disproved")
+        for state, expected in (("suspected", [1]), ("verified", list(range(2, 27))), ("disproved", [27])):
+            with self.subTest(scratch_state=state):
+                filtered = json.loads(run("facts", "--path", scratch, "--state", state, "--json"))
+                self.assertEqual([e["num"] for e in filtered], expected)
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
     def test_live_kernel_provenance_recorded_in_reply_and_ledger(self):

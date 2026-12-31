@@ -256,6 +256,7 @@ a { color: var(--link); }
 .tool-sec pre { margin: 0; font-family: var(--font-mono); font-size: 12.5px; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow-y: auto; color: var(--fg2); }
 .tool-ask { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 12px; border-top: 1px solid var(--line); background: var(--warn-bg); font-size: var(--t-s); }
 .tool-ask span { flex: 1; min-width: 160px; }
+.tool-ask.held { border: 1px solid var(--line); border-radius: 8px; margin-top: 8px; }
 .tool.error .tool-head .st { color: var(--bad); }
 
 .err { border: 1px solid var(--bad); background: var(--bad-bg); color: var(--fg); border-radius: var(--r-m); padding: 10px 12px; font-size: var(--t-m); }

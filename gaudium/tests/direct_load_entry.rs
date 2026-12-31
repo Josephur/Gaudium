@@ -1501,7 +1501,7 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         q4_batch_prof.lanes = 2;
         q4_batch_prof.precision = WeightPrecision::Fp8All;
         q4_batch_prof.step.profile =
-            vec![gaudium::synapse::profiler::ProfileWindow::parse("1-2").unwrap()];
+            vec![gaudium::profiler::ProfileWindow::parse("1-2").unwrap()];
         let err = DirectLoad::with_h6(&h6)
             .prepare(&q4_batch_prof)
             .err()

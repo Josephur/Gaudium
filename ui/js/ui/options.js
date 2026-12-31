@@ -3,7 +3,8 @@
 import { html, cx } from './h.js';
 import { Field, Seg, Changed } from './fields.js';
 import { DraftPick } from './drafts.js';
-import { GROUPS, OPTIONS, wrongValue, blocked } from '../lib/options.js';
+import { GROUPS, OPTIONS, wrongValue, blocked, answersNote } from '../lib/options.js';
+import { answersMax } from '../lib/answers.js';
 import { draftHelp } from '../lib/drafts.js';
 import { thinkingFixed } from '../lib/model.js';
 import { methodInfo, greedyOnly } from '../lib/stats.js';
@@ -22,7 +23,8 @@ function NumberOption({ o, value, dflt, changed, set, why }) {
       placeholder=${o.empty || (dflt != null ? `default: ${dflt}` : 'default')} onInput=${(e) => set(o.key, e.target.value)} /></${Field}>`;
 }
 
-export function ReplyOptions({ settings: s, set, props, model, changed, idle = [], onReset, tools = 0, methods, efforts, greedyOnlyList, greedyMethod, sampledMethod, drafts, onDrafts }) {
+export function ReplyOptions({ settings, set, props, model, changed, idle = [], onReset, tools = 0, methods, efforts, greedyOnlyList, greedyMethod, sampledMethod, drafts, onDrafts, greedy = false, ghost = false, insight = false }) {
+  const most = answersMax(props), s = { ...settings, answersMax: most };
   const def = (props && props.default_generation_settings && props.default_generation_settings.params) || {};
   const guard = (props && props.loop_guard) || {};
   const guardDefault = (key) => ({ loopRepeats: guard.repeats || null, loopTokens: guard.tokens || null })[key];
@@ -40,6 +42,10 @@ export function ReplyOptions({ settings: s, set, props, model, changed, idle = [
   };
   const field = (o) => {
     if (special[o.key]) return special[o.key](o);
+    if (o.key === 'answers') {   // the range is the server's own (an older one does not say it)
+      const note = answersNote({ ...s, ghost, insight }, { tools, greedy });
+      o = { ...o, ...(most > 1 ? { max: most } : {}), help: html`${note ? html`<span role="status">${note}</span> ` : null}${o.help}` };
+    }
     const why = blocked(o.key, s, { tools }), c = isChanged(o.key);
     if (o.choices) return row(o, html`<${Seg} label=${o.label} value=${s[o.key]} disabled=${!!why} onChange=${(v) => set(o.key, v)} options=${o.choices} />`, why || o.help);
     if (o.kind) return html`<${TextOption} key=${o.key} o=${o} value=${s[o.key]} changed=${c} set=${set} />`;

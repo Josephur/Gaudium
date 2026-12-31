@@ -1519,10 +1519,6 @@ pub(crate) fn open_live_for_alias(
     } else { None };
 
     let h6_bytes = crate::engine::direct_load::load_h6(h6).map_err(|e| e.to_string())?;
-    let base_tag = std::env::var("GAUDI_LIVE_TAG")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "nemochonk".to_owned());
 
     let (cluster, placement) =
         crate::engine::nemochonk::cards::direct_stage::spawn_with_readers(
@@ -1540,7 +1536,7 @@ pub(crate) fn open_live_for_alias(
                 transport_kind: cfg.nemochonk_transport.kind,
                 allow_network_firmware: cfg.nemochonk_transport.allow_network_firmware,
                 tap_cfg,
-                live_tag_prefix: base_tag,
+                live_tag_prefix: crate::live_report::job_tag("nemochonk"),
                 kv_format: Some(kv_format),
                 indexer_format,
                 vision_max_patches,

@@ -704,7 +704,7 @@ pub(super) fn print_operator_reference() {
          \x20                       one behind the turn before; then that whole conversation.\n\
          \x20                       /props counts both. A budget that does\n\
          \x20                       not fit in what is available is refused at start with the\n\
-         \x20                       numbers. While a model is loaded, 256 MiB of pinned transfer\n\
+         \x20                       numbers. While a model is loaded, 90 MiB of transfer\n\
          \x20                       buffers come on top, and 128 MiB for a moment at each load;\n\
          \x20                       all of it is asked for against what the host has left at that\n\
          \x20                       moment, and an engine that cannot have it serves without the\n\

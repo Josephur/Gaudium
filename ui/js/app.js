@@ -28,7 +28,8 @@ import { loadInfo } from './lib/setup.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
-import { newSegment } from './lib/stream.js';
+import { newSegment, wholeCalls } from './lib/stream.js';
+import { answersIn, answersMax, newAnswers, endAnswers, addAnswers, dropAnswers, shownAnswer, ofFirst, recordOf, holdCalls, heldCalls } from './lib/answers.js';
 import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { ownPage, isOld, keepForReload, takeKept, lossText } from './lib/oldpage.js';
 import { OldPageNotice } from './ui/oldpage.js';
@@ -256,7 +257,7 @@ function sendSettings(convId = S().conv.id) {
   // a reply under way keeps the day it began with, however long its tools take (forTurn settled it)
   if (c) s = { ...s, day: st && st.convId === convId ? c.conv.day : chatDay(c.conv, c.messages) };
   if (s.xray && !xrayOffered()) s = { ...s, xray: false };
-  return { ...requestMethodSettings(s, methodPlan(s)), draftSent: draftNow().sent };
+  return { ...requestMethodSettings(s, methodPlan(s)), draftSent: draftNow().sent, answersMax: answersMax(S().props) };
 }
 function defaultMethod(snap) {
   const e = engineInfo(); const g = snap && snap.greedy != null ? snap.greedy : predictedGreedy(snap || {});
@@ -303,31 +304,44 @@ function finishSegment(seg, live, offered) {
   return g;
 }
 
+// The state of a segment under way after an event: `v` is the stream's state, or that of one answer of several.
+function follow(v, g, kind = null) {
+  v.seg = g; v.started = true;
+  const inR = !!g.reasoning && !g.content && !g.toolCalls.length;
+  if (v.inReasoning && !inR && g.reasoning && g.reasoningMs == null && g.firstTokenAt != null) g.reasoningMs = performance.now() - g.firstTokenAt;
+  v.inReasoning = inR;
+  v.phase = g.firstTokenAt == null ? 'prefill' : kind ? 'compacting' : g.toolCalls.length ? 'tool call' : inR ? 'thinking' : 'answering';
+  if (g.gaudium && g.gaudium.switch_step != null && g.gaudium.switch_step >= 0) v.switchStep = g.gaudium.switch_step;
+  if (g.progress && g.firstTokenAt == null) v.progressText = `${fmtInt(g.progress.processed)} of ${fmtInt(g.progress.total)} tokens${g.progress.cache ? ` (${fmtInt(g.progress.cache)} reused)` : ''}`;
+  const u = usedLive(g); if (u != null) v.ctxUsed = u;   // the ring follows the stream
+}
+function findJob(st, g) { if (!st.jobExact && g.id && jobById.has(g.id)) { st.job = jobById.get(g.id); st.jobExact = true; } }
+function beginPass(st, seg, kind = null) {
+  Object.assign(st, { seg, started: false, switchStep: null, rec: null, sections: null, job: null, jobExact: false, phase: 'sending', kind }); bump();
+}
+// an interface sent as a tool call is an interface all the same (lib/a2ui.js); `known`: the surfaces the chat has
+function adoptInterfaces(seg, known) {
+  const ad = adoptCalls(seg.content, seg.toolCalls, known);
+  if (ad.moved) { seg.content = ad.content; seg.toolCalls = ad.calls; if (!ad.calls.length && seg.finish === 'tool_calls') seg.finish = 'stop'; }
+}
+
 // One streamed completion into `targetId` (an assistant turn, or a compaction node): appends the finished segment.
 // kind 'compaction': a summary (marked on the segment; the prefill the request continued from is put back in front of it).
 async function streamPass(st, convId, targetId, body, { kind = null, compacted = 0, canCompact = true, initialSeg = null } = {}) {
   const signal = st.abort.signal;
   const mark = (g) => { if (g && kind) { g.kind = kind; g.prefill = SUMMARY_PREFILL; g.compacted = compacted; } return g; };
-  st.seg = mark(initialSeg || newSegment()); st.started = false; st.switchStep = null; st.rec = null; st.sections = null; st.job = null; st.jobExact = false; st.phase = 'sending'; st.kind = kind; bump();
+  beginPass(st, mark(initialSeg || newSegment()), kind);
   let seg = null, err = null;
   try {
     seg = await api.streamChat(body, {
       signal,
       initialSeg: st.seg,
       onUpdate: (g, res) => {
-        mark(g); st.seg = g; st.started = true;
-        if (!st.jobExact && g.id && jobById.has(g.id)) { st.job = jobById.get(g.id); st.jobExact = true; }
-        const inR = !!g.reasoning && !g.content && !g.toolCalls.length;
-        if (st.inReasoning && !inR && g.reasoning && g.reasoningMs == null && g.firstTokenAt != null) g.reasoningMs = performance.now() - g.firstTokenAt;
-        st.inReasoning = inR;
-        st.phase = g.firstTokenAt == null ? 'prefill' : kind ? 'compacting' : g.toolCalls.length ? 'tool call' : inR ? 'thinking' : 'answering';
-        if (g.gaudium && g.gaudium.switch_step != null && g.gaudium.switch_step >= 0) st.switchStep = g.gaudium.switch_step;
-        if (g.progress && g.firstTokenAt == null) st.progressText = `${fmtInt(g.progress.processed)} of ${fmtInt(g.progress.total)} tokens${g.progress.cache ? ` (${fmtInt(g.progress.cache)} reused)` : ''}`;
-        const u = usedLive(g); if (u != null) st.ctxUsed = u;   // the ring follows the stream
-        bump();
+        mark(g); findJob(st, g); follow(st, g, kind); bump();
       },
     });
   } catch (e) { err = e; seg = st.seg; }
+  if (seg) wholeCalls(seg);
   const aborted = signal.aborted;
   if (seg && !seg.finish && aborted) seg.finish = 'cancelled';
   if (err && !aborted) seg = { ...(seg || newSegment()), error: friendlyError(err, { canCompact }) };
@@ -336,20 +350,50 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
   const hasAny = !!(seg && (seg.content || seg.reasoning || seg.toolCalls.length || seg.error || seg.timings));
   const segIndex = (getConv(convId).messages[targetId].segments || []).length;
   if (hasAny) {
-    if (seg.toolCalls.length && !aborted) {   // an interface sent as a tool call is an interface all the same (lib/a2ui.js)
-      const ad = adoptCalls(seg.content, seg.toolCalls, new Set(a2uiRt ? a2uiRt.surfaces.keys() : []));
-      if (ad.moved) { seg.content = ad.content; seg.toolCalls = ad.calls; if (!ad.calls.length && seg.finish === 'tool_calls') seg.finish = 'stop'; }
-    }
+    if (seg.toolCalls.length && !aborted) adoptInterfaces(seg, new Set(a2uiRt ? a2uiRt.surfaces.keys() : []));
     if (seg.toolCalls.length) for (const c of seg.toolCalls) c.status = aborted ? 'skipped' : 'pending';
     const fin = finishSegment(seg, st, insightOffered(S().props));
     if (kind && fin.content) fin.content = SUMMARY_PREFILL + fin.content;
     delete fin.prefill;
     mutate(convId, (c, m) => ({ messages: update(m, targetId, (n) => ({ segments: [...(n.segments || []), fin] })) }));
   }
-  if (hasAny && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgId: targetId, seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
+  if (hasAny && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgIds: [targetId], seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
   if (seg && seg.firstTokenAt != null) st.prevSeg = seg;   // the docked readout keeps this turn's numbers while tools run
   st.seg = newSegment(); st.kind = null;
   return { seg, aborted, segIndex, hasAny, overflow: !!(seg && seg.error && seg.error.overflow) };
+}
+
+// The first request of a reply that asks for `n` answers: the first goes into `aid`, the others become branches beside it as soon as
+// the server took the request (lib/answers.js). Each ends by itself; no tool runs here.
+async function answersPass(st, convId, aid, body, n, { canCompact = true } = {}) {
+  const signal = st.abort.signal, segs = newAnswers(n), offered = insightOffered(S().props);
+  beginPass(st, segs[0]);
+  let err = null;
+  try {
+    await api.streamAnswers(body, segs, {
+      signal,
+      onOpen: () => {
+        const nodes = segs.slice(1).map(() => ({ ...newAssistant(), request: getConv(convId).messages[aid].request }));
+        mutate(convId, (c, m) => ({ messages: addAnswers(m, aid, nodes) }));
+        st.answers = [aid, ...nodes.map((x) => x.id)].map((id, i) => ({ id, seg: segs[i], started: false, inReasoning: false, phase: 'sending', progressText: '', ctxUsed: st.ctxUsed }));
+      },
+      onUpdate: (i) => { findJob(st, segs[i]); follow(st.answers[i], segs[i]); bump(); },
+    });
+  } catch (e) { err = e; }
+  const aborted = signal.aborted;
+  const several = endAnswers(segs, { aborted, error: err && !aborted ? friendlyError(err, { canCompact }) : null });
+  const ids = st.answers ? st.answers.map((a) => a.id) : [aid];
+  if (!several && ids.length > 1) mutate(convId, (c, m) => ({ messages: dropAnswers(m, aid, ids.slice(1)) }));   // it failed as a whole, or was stopped before any began
+  const kept = several ? ids : ids.slice(0, 1);
+  kept.forEach((id, i) => {
+    const seg = segs[i], x = getConv(convId); if (!x || !x.messages[id]) return;
+    if (seg.toolCalls.length && !aborted) adoptInterfaces(seg, new Set(syncRuntime(null, blocksOfPath(pathTo(x.messages, id), { id, seg })).surfaces.keys()));
+    holdCalls(seg);
+    const fin = finishSegment(seg, { rec: recordOf(seg, i, st.rec) }, offered);
+    mutate(convId, (c, m) => ({ messages: update(m, id, { segments: [fin] }) }));
+  });
+  if (several && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgIds: kept.filter((_, i) => ofFirst(segs[i], i)), seg: 0, job: st.job, until: Date.now() + 6000 };
+  return { seg: segs[0], aborted, segIndex: 0, hasAny: true, overflow: !several && !!(segs[0].error && segs[0].error.overflow) };
 }
 
 function newStreamState(convId, msgId, ctl, snap) {
@@ -359,11 +403,13 @@ function newStreamState(convId, msgId, ctl, snap) {
 }
 // the stream ended: the ring keeps the last live number until the next count of the new state arrives (no flash back)
 function endStream(convId, st) {
-  set({ streaming: null, ...(S().conv.id === convId && st.ctxUsed != null ? { ctxBase: { convId, key: 'pending', used: st.ctxUsed, exact: false } } : {}) });
+  const used = S().conv.id === convId ? shownAnswer(st, activePath(S().messages, S().conv.root)).ctxUsed : null;
+  set({ streaming: null, ...(used != null ? { ctxBase: { convId, key: 'pending', used, exact: false } } : {}) });
   scheduleSave(convId, 0); scheduleCtx(0);
 }
 
-async function run(convId, aid, { compactFirst = false } = {}) {
+// `held`: the reply is one of several answers and waits with tool calls that have not run: they run first (lib/answers.js).
+async function run(convId, aid, { compactFirst = false, held = false } = {}) {
   const ctl = new AbortController();
   const snap = (getConv(convId).messages[aid] || {}).request || requestSnapshot();
   const st = newStreamState(convId, aid, ctl, snap);
@@ -371,6 +417,11 @@ async function run(convId, aid, { compactFirst = false } = {}) {
   const s = chosen();
   let retried = false;
   try {
+    if (held) {
+      st.phase = 'running tools'; st.started = true; bump();
+      await runTools(convId, aid, getConv(convId).messages[aid].segments.length - 1, collectTools().map, ctl.signal);
+      if (ctl.signal.aborted) return;
+    }
     for (let turn = 0; turn < Math.max(1, s.maxToolTurns); turn++) {
       // room for this pass: compact first when the projection passes the threshold (or "Compact and retry" asked for it)
       const room = await ensureRoom(st, convId, aid, { force: compactFirst });
@@ -403,14 +454,17 @@ async function run(convId, aid, { compactFirst = false } = {}) {
       const body = api.buildBody(apiMsgs, sendSettings(convId), tools.defs, {
         supportsLogprobs: supportsLp,
         continueFinal: !!fork,
+        answers: !fork && !(curNode.segments || []).length,
       });
       const can = !fork && canCompactFor(convId, aid);
-      const r = await streamPass(st, convId, aid, body, { canCompact: can, initialSeg });
+      const n = answersIn(body);
+      const r = n > 1 ? await answersPass(st, convId, aid, body, n, { canCompact: can }) : await streamPass(st, convId, aid, body, { canCompact: can, initialSeg });
       if (r.overflow && !r.aborted && !retried && can && S().settings.autoCompact) {   // the server said there is no room: compact once, send again
         retried = true; compactFirst = true;
         if (r.hasAny) mutate(convId, (c, m) => ({ messages: update(m, aid, (n) => ({ segments: n.segments.filter((_, i) => i !== r.segIndex) })) }));
         turn--; continue;
       }
+      if (n > 1) break;
       const seg = r.seg;
       if (r.aborted || !seg || seg.error || seg.finish !== 'tool_calls' || !seg.toolCalls.length) break;
       st.phase = 'running tools'; st.started = true; bump();
@@ -653,6 +707,13 @@ const act = {
     const { conv, messages } = forTurn(); const n = messages[aid]; if (!n) return;
     const a = newAssistant(); commit(conv, addChild(messages, n.parent, a)); run(conv.id, a.id);
   },
+  // go on with one of several answers that asks for tools: only now do they run, under the rules of every tool call
+  runHeld: (aid) => {
+    if (S().streaming) return;
+    const { conv, messages } = forTurn(); if (!heldCalls(messages[aid])) return;
+    commit(conv, messages, { save: false, now: false });
+    run(conv.id, aid, { held: true });
+  },
   forkToken: (aid, segIndex, tokIdx, alt) => {
     if (S().streaming || !xrayOffered()) return;
     const { conv, messages } = forTurn();
@@ -793,7 +854,7 @@ function onEvent(ev) {
       else if (pendingLive && hasStepProfile(ev.record) && (pendingLive.job == null || ev.job === pendingLive.job) && Date.now() < pendingLive.until) {   // the engine's final record arrived after [DONE]
         const p = pendingLive;
         if (ev.final || !hasStepProfile(st && st.rec)) pendingLive = null;
-        mutate(p.convId, (c, m) => ({ messages: update(m, p.msgId, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasStepProfile(g.live)) ? { ...g, live: ev.record } : g)) })) }), { now: false });
+        mutate(p.convId, (c, m) => ({ messages: p.msgIds.reduce((all, id) => update(all, id, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasStepProfile(g.live)) ? { ...g, live: ev.record } : g)) })), m) }), { now: false });
       }
       break;
     case 'switch': if (st && (st.job == null || ev.job === st.job)) { st.switchStep = ev.step; bump(); } break;
@@ -912,7 +973,7 @@ export function App() {
   const s = S();
   const scroller = useRef(null);
   const path = activePath(s.messages, s.conv.root);
-  const st = s.streaming && s.streaming.convId === s.conv.id ? s.streaming : null;
+  const st = s.streaming && s.streaming.convId === s.conv.id ? shownAnswer(s.streaming, path) : null;   // (of several answers, the one on the screen)
   const busy = !!s.streaming;
   const down = serverDown(s) || !!(s.job && !s.job.ended && s.job.waiting === 'server'), loading = loadInfo(s.engine, api.tabId(), s.engineAt, Math.max(s.now || 0, s.engineAt || 0));
   const ei = engineInfo();
@@ -931,7 +992,7 @@ export function App() {
   const limits = useMemo(() => { setVisionLimits(s.props); setAudioLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
   const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
-  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), telemetry: s.telemetry } : view;
+  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !st.answers && !!(s.hello ? s.hello.supports_inject : true), telemetry: s.telemetry } : view;
   // the chat follows the stream while the reader is at the bottom (a new chat or a new turn starts there)
   const streamedHere = useRef(false);   // the open chat had a stream in the last render
   const glide = streamedHere.current && !st; streamedHere.current = !!st;
@@ -1045,7 +1106,7 @@ export function App() {
       </div>` : null}
     </div>
     ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props}
-        reply=${{ tools: toolCount, model: desc.name || servedModel(), changed, idle: idleOptions(s.settings, servedModel()), onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
+        reply=${{ tools: toolCount, greedy: predictedGreedy(mine) || (methodPlan(mine) || {}).kind === 'greedy', ghost: ghostWanted(s.props, mine), insight: insightWanted(s.props, mine), model: desc.name || servedModel(), changed, idle: idleOptions(s.settings, servedModel()), onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
     ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}

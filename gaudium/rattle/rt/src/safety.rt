@@ -15,6 +15,7 @@ pub(crate) mod draft_head;
 pub(crate) mod draft_tokens;
 pub(crate) mod heap_table;
 pub(crate) mod lanes;
+pub(crate) mod lm_head;
 pub(crate) mod load_parts;
 pub(crate) mod nic_core;
 pub(crate) mod prefix_park;

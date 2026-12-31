@@ -22,7 +22,7 @@ use crate::engine::{
 };
 use crate::safetensors::SafetensorsStore;
 use crate::hostmem::Stage;
-use crate::synapse::upload::ChunkHeads;
+use crate::upload::ChunkHeads;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},

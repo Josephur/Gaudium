@@ -2894,7 +2894,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
 #[test]
 fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
     use crate::engine::qwen4::direct;
-    use crate::synapse::profiler::ProfileWindow;
+    use crate::profiler::ProfileWindow;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
     let root = TempDir::new("q4-batch-profile");

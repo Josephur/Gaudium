@@ -25,7 +25,7 @@ use crate::cache_ram::{digest128, EngineId, SavedPrompt, SharedCache};
 use crate::checkpoint_id::hash_checkpoint;
 use crate::prompt_store::{kernels_id, switches, Body, Card, Config, Fault, SaveAt, Store, FLAG_DIR, FLAG_SAVE};
 use crate::sha256::{sha256_hex, Sha256};
-use crate::synapse::xfer::Piece;
+use crate::xfer::Piece;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},

@@ -25,7 +25,7 @@ use crate::{
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
-    synapse::profiler::ProfileWindow,
+    profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::qwen_vl::{self, Early, Site};

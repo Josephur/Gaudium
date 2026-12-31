@@ -10,7 +10,7 @@ use crate::graph::GraphBuilder;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::sha256::Sha256;
-use crate::synapse::upload::ChunkHeads;
+use crate::upload::ChunkHeads;
 use crate::decisions::LookupMode;
 
 /// The configuration of the 27B model's DSpine drafter.
