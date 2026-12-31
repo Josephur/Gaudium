@@ -3306,10 +3306,7 @@ fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
             match s.pool.alloc(probe) {
                 Ok(id) => {
                     s.pool.release_handle(Some(id)).unwrap();
-                    Err(PrepareError::released(format!(
-                        "probe force exhaustion: {}",
-                        PacketError::CompactTableSpace
-                    )))
+                    Ok(())
                 }
                 Err(e) => Err(PrepareError::released(format!(
                     "WideMoe exhausted pool: {e}"

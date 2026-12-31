@@ -509,9 +509,9 @@ impl DirectStageBackend {
                             wm.r_post_mixer,
                             wm.r_out,
                             wm.work_base,
-                            optional_secondary,
                         ) {
-                            Ok(Some(entry)) => newly_warmed.push(entry),
+                            Ok(Some(entry)) if optional_secondary => newly_warmed.push(entry),
+                            Ok(Some(entry)) => self.record_warmed_moe(entry),
                             Ok(None) => {}
                             Err(e) => {
                                 // (optional, but nothing goes on behind a program that could not be released)
@@ -545,13 +545,8 @@ impl DirectStageBackend {
                         }
                     }
                     if ok_all && optional_secondary {
-                        for (k, kind) in newly_warmed {
-                            if let Some(kind) = kind {
-                                self.wide_moe_v2_kinds.insert(k, kind);
-                                self.v2_moe_selection
-                                    .of_mut(ExpertClass::Reading)
-                                    .note_compiled(kind, 1);
-                            }
+                        for entry in newly_warmed {
+                            self.record_warmed_moe(entry);
                         }
                     }
                     wide_moe_warmed = ok_all;
@@ -763,19 +758,22 @@ impl DirectStageBackend {
         r_out: Span,
         work_base: Span,
     ) -> Result<(), String> {
-        self.prewarm_wide_moe_entry_with_reserve(
-            block_idx,
-            mp,
-            ffn_slice,
-            sub_rows,
-            expert_class,
-            r_block_in,
-            r_post_mixer,
-            r_out,
-            work_base,
-            false,
-        )
-        .map(drop)
+        // Prepare-ahead commits one entry at a time. The bulk prewarmer instead defers
+        // accounting until the entire optional width succeeds and can no longer roll back.
+        if let Some(entry) = self.prewarm_wide_moe_entry_with_reserve(
+            block_idx, mp, ffn_slice, sub_rows, expert_class,
+            r_block_in, r_post_mixer, r_out, work_base,
+        )? {
+            self.record_warmed_moe(entry);
+        }
+        Ok(())
+    }
+
+    fn record_warmed_moe(&mut self, (key, kind): (WideMoeCacheKey, Option<V2MoeProgramKind>)) {
+        if let Some(kind) = kind {
+            self.wide_moe_v2_kinds.insert(key, kind);
+            self.v2_moe_selection.of_mut(key.expert_class).note_compiled(kind, 1);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -790,8 +788,10 @@ impl DirectStageBackend {
         r_post_mixer: Span,
         r_out: Span,
         work_base: Span,
-        optional_secondary: bool,
     ) -> Result<Option<(WideMoeCacheKey, Option<V2MoeProgramKind>)>, String> {
+        // Both speculative callers must leave room for a full Compact table. Determine
+        // that here so a caller cannot exempt a secondary width from the reserve.
+        let optional_secondary = sub_rows < self.max_wide_sub_rows();
         let key = wide_moe_key(
             block_idx, sub_rows, expert_class, [r_block_in, r_post_mixer, r_out, work_base],
         );
@@ -913,12 +913,6 @@ impl DirectStageBackend {
         self.wide_moe_v2_kinds
             .retain(|k, _| self.wide_moe_cache.contains(k));
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
-        if !optional_secondary {
-            if let Some(kind) = v2_kind {
-                self.wide_moe_v2_kinds.insert(key, kind);
-                self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
-            }
-        }
         Ok(Some((key, v2_kind)))
     }
 
@@ -1750,6 +1744,18 @@ fn secondary_wide_moe_prewarm_enforces_post_admission_contiguous_reserve_and_rol
     assert!(!called, "fragmented <512 contiguous pool must stop before compile");
     assert!(!left_something(&err));
     assert_eq!(frag.free_runs(), 600);
+
+    // Prepare-ahead must leave the 500-run hole alone even though the next table fits.
+    let mut ahead_pool = ContiguousPool::new(8_192, &[500]);
+    let err = admit_secondary_wide_moe_with_reserve(
+        true,
+        &mut ahead_pool,
+        |p| (p.total_runs, p.largest_contiguous_runs()),
+        |_| -> Result<u64, String> { panic!("prepare-ahead consumed the reserve") },
+        |p, id| p.release(id),
+    ).unwrap_err();
+    assert!(!left_something(&err));
+    assert_eq!(ahead_pool.largest_contiguous_runs(), 500);
 
     // 2. S1 exact case: 600 contiguous runs free before compile, secondary width allocates 432
     //    runs leaving 168 < 512 -> rejected post-admission AND immediately rolled back to 600.
