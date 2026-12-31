@@ -700,11 +700,24 @@ def _forwarded_array_objs(path, arr_m, clean, fobjs):
     return results[0]
 
 
-def _read_object(source, txt, fobjs):
-    """Object whose file `source` reads: `std::fs::read(dir.join(FILE))`, then only error handling. Otherwise None."""
-    head = re.match(r"\s*(?:::)?std::fs::read\s*\(", source)
+def _std_may_be_another(txt, pos):
+    """True when a plain `std::` at pos may be another module: a glob import can bring one, or an item or import has that name."""
+    if re.search(r"\b(?:as|mod)\s+std\b", txt) or _leaves_module_scope(txt, pos):
+        return True
+    for m in re.finditer(r"\buse\b([^;]*);", txt):
+        # Only the first segment of an import is the crate. `shim::std` and `shim::{std}` bind the name.
+        if re.search(r"\bstd\b", re.sub(r"^\s*(?:::\s*)?std\s*::", "", m.group(1))):
+            return True
+        if "*" in m.group(1) and not _find_enclosing(txt, m.start(), "{", "}"):
+            return True
+    return False
+
+
+def _read_object(source, txt, pos, fobjs):
+    """Object whose file `source` at pos reads: `std::fs::read(dir.join(FILE))`, then only error handling. Otherwise None."""
+    head = re.match(r"\s*(::\s*)?std::fs::read\s*\(", source)
     span = _find_enclosing(source, head.end(), "(", ")") if head else None
-    if not span or re.search(r"\b(?:as|mod)\s+std\b", txt):
+    if not span or (not head.group(1) and _std_may_be_another(txt, pos)):
         return None
     path = re.fullmatch(r"\s*&?\s*[a-z_]\w*(?:\.[a-z_]\w*)*\s*\.\s*join\s*\((.+)\)[\s,]*", source[span[0] + 1:span[1] - 1], re.DOTALL)
     rest = source[span[1]:]
@@ -753,7 +766,8 @@ def _admitted_spec_obj(txt, spec_end, block, vname, fobjs):
         read = re.search(rf"\blet\s+{bm.group(1)}\s*(?::[^=;]+)?=([^;]*);", before)
         if not read or len(re.findall(rf"\b{bm.group(1)}\b", before)) != 1:
             return None
-        if _find_enclosing(txt, block[0] + read.start(), "{", "}") != block or _read_object(read.group(1), txt, fobjs) != obj:
+        pos = block[0] + read.start()
+        if _find_enclosing(txt, pos, "{", "}") != block or _read_object(read.group(1), txt, pos, fobjs) != obj:
             return None
         found.add(obj)
     return next(iter(found)) if len(found) == 1 else None
@@ -1179,10 +1193,12 @@ def update_direct_sources(worktree):
     return ds_path
 
 
-def plan_pin_edits(worktree, scan, target_new_pins, *, moved_targets=None):
-    """Validate and plan exact-site Rust pin replacements before writing any file (#1452)."""
-    wt = Path(worktree).resolve()
-    all_moved = set(target_new_pins) | set(moved_targets or ())
+def refuse_uncertain_pins(scan, targets):
+    """Refuse when a pin the scan could not tie to one kernel may belong to one of these targets.
+
+    A promotion and `rapid changes` both ask this. One site that matches says nothing about another that cannot be read.
+    """
+    all_moved = set(targets)
     moved_old_pins = {
         site["pin"]
         for target in all_moved
@@ -1215,6 +1231,12 @@ def plan_pin_edits(worktree, scan, target_new_pins, *, moved_targets=None):
                 f"refusing automatic pin edit: unresolved/forwarded pin {ub['pin'][:12]} in {ub['file']} "
                 f"cannot be proved disjoint from moved target(s) {hit_objs}; use live export-kernels and update pins manually"
             )
+
+
+def plan_pin_edits(worktree, scan, target_new_pins, *, moved_targets=None):
+    """Validate and plan exact-site Rust pin replacements before writing any file (#1452)."""
+    wt = Path(worktree).resolve()
+    refuse_uncertain_pins(scan, set(target_new_pins) | set(moved_targets or ()))
 
     file_cache = {}
     planned = []

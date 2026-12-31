@@ -2460,6 +2460,10 @@ sys.stdin.readline()
                      late.replace('.o", spec_a', "@").replace('.o", spec_b', '.o", spec_a').replace("@", '.o", spec_b')):
             self.assertNotIn(case, (good, late))
             self.assertEqual(self.pin_tree(bench=case)[1]["obj_to_pins"], {one: [p2], two: [p1]})
+        # Imports from the real `std` change nothing, and the absolute path is `std` whatever is imported.
+        for case in ("use std::{fmt, path::Path};\nuse ::std::io;\n" + good,
+                     "use super::shim::std;\nuse super::other::*;\n" + good.replace("std::fs::read", "::std::fs::read")):
+            self.assertEqual(self.pin_tree(bench=case)[1]["obj_to_pins"], {one: [p1], two: [p2]})
         # The file by constant and the call by its full path are the same form.
         named = ('const A_FILE: &str = "one_gaudi2.o";\n' + good.replace(f'join("{one}")', "join(A_FILE)")
                  .replace(f'admit_object("{one}"', "crate::engine::direct_abi::admit_object(A_FILE"))
@@ -2523,6 +2527,16 @@ sys.stdin.readline()
                 imported_elsewhere=good.replace("    use crate::engine::direct_abi::admit_object;\n", "")
                 + "fn g() { use crate::engine::direct_abi::admit_object; }\n",
                 parameter=good.replace("dir: &Path", "dir: &Path, admit_object: F"),
+                # `std` is a name like any other. Each of these can make std::fs::read open another file.
+                std_imported="use super::shim::std;\n" + good,
+                std_in_a_group="use super::shim::{other, std};\n" + good,
+                std_in_a_nested_group="use super::{\n    shim::{std},\n    other,\n};\n" + good,
+                std_after_a_real_one="use std::{fmt, shim::std};\n" + good,
+                std_renamed="use super::shim as std;\n" + good,
+                std_module="mod std;\n" + good,
+                std_from_a_glob="use super::shim::*;\n" + good,
+                std_in_the_function=good.replace("    use crate", "    use super::shim::std;\n    use crate", 1),
+                std_from_a_glob_in_the_function=good.replace("    use crate", "    use super::shim::*;\n    use crate", 1),
                 renamed=good.replace("::admit_object;", "::admit_object;\n    use cold::check as admit_object;"),
                 local=good + "fn admit_object() {}\n",
                 variable=good.replace("::admit_object;", "::admit_object;\n    let admit_object = other;")).items():
@@ -3172,6 +3186,24 @@ sys.stdin.readline()
                         "--amend"], check=True)
         with self.assertRaisesRegex(ValueError, f"can be tied to {native}"):
             kernels.changes(args, repo, base, compiler)
+        self.assertFalse(args.out.exists())
+        # A site that matches does not clear another one of this target that cannot be read, whatever pin that one holds.
+        # live promote refuses the same scan.
+        for held in (old, new):
+            self.pin_file.write_text(
+                f'fn a() {{ load("{native}", pin("{new}")); }}\n'
+                'fn b(dir: &Path) {\n    use crate::engine::direct_abi::admit_object;\n'
+                f'    let bytes = std::fs::read(dir.join("{native}")).or_else(|_| std::fs::read(alternate))?;\n'
+                f'    let spec = KernelSpec {{ text_sha384: pin("{held}"), scalar_words: 1 }};\n'
+                f'    admit_object("{native}", spec, &bytes, None)?;\n}}\n')
+            subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qa",
+                            "--amend", "-m", f"unread site with {held[:8]}"], check=True)
+            scan = promote.scan_engine_pins(repo)
+            self.assertEqual(scan["obj_to_pins"][native], [new])
+            with self.assertRaisesRegex(ValueError, "refusing"):
+                promote.plan_pin_edits(repo, scan, {native: "e" * 96})
+            with self.assertRaisesRegex(ValueError, f"cannot check {native} in .*refusing"):
+                kernels.changes(args, repo, base, compiler)
         self.assertFalse(args.out.exists())
         # The original engine had this text at another kernel. For this target it is still a change.
         subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
