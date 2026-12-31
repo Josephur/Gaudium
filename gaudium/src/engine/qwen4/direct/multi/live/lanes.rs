@@ -2852,7 +2852,7 @@ mod tests {
         assert_eq!((c.max_ctx, c.direct_tall, c.prefix_slots), (32_768, Some(true), 3));
         assert!(memory.planned() <= hbm_limit().unwrap());
         // places for parked prompts come behind all of that, as many as their bytes and the card hold
-        let park = Some(crate::prefix_park::Config { bytes: 4 << 30, rows: 16_384, copy: Default::default() });
+        let park = Some(crate::prefix_park::Config { bytes: 4 << 30, rows: 16_384 });
         let (c, parked, _) = planned(&EngineConfig { park, ..cfg(16, 32_768, 3) }, &spec, false).unwrap();
         let (n, rows) = c.park_told.unwrap();
         assert!(n > 0 && rows == 16_384 && parked.planned() <= hbm_limit().unwrap() && parked.planned() - memory.planned() <= 4 << 30, "{n}");

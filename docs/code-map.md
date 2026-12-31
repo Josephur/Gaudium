@@ -2559,7 +2559,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `logit_row.rs`: One row of BF16 logits, read in plain loops the compiler turns into wide lanes
 - `openrattle_media.rs`: The host modules needed for media decoding, without the device SDK
 - `own_files.rs`: A folder that belongs to one process among several that work in the same place, and to a program it starts for as long as that runs
-- `prefix_park.rs`: `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy`: prefix parking, off by default
+- `prefix_park.rs`: `--prefix-park-gb`, `--prefix-park-rows`: prefix parking, off by default
 - `rattle_bounds.rs`: Proved Gaudi 2 HBM, DMA window, alignment, and step-position bounds
 - `sha256.rs`: SHA-256 (FIPS 180-4) without dependencies
 - `signals.rs`: The process's signals (`gaudium_both::signals`), and the two calls that need the SDK

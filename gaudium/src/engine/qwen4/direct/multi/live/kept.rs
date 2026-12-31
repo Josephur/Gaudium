@@ -593,7 +593,7 @@ mod tests {
             for tile in [64, 128] {
                 assert_eq!(parked.plan(&r, tile, 128 * 9, 3).unwrap().unwrap().bytes(), parked.bytes(&l, ctx, 128 * 9).unwrap());
             }
-            let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1, copy: Default::default() };
+            let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1 };
             assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 0, None).unwrap(), Parked { slots: 2, rows: KV_CHUNK });
             assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 100, Some(200)).unwrap(), Parked::default());
             // host memory and files take the same caches, by rows

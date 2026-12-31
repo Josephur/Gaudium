@@ -1884,7 +1884,7 @@ fn the_8b_keeps_and_parks_prompts_at_its_largest_context() -> Result<()> {
         let mut cfg = EngineConfig::new("model".into(), "kernels".into());
         (cfg.max_ctx, cfg.vision_max_patches, cfg.direct_tall) = (ctx, 0, Some(true));
         cfg.prefix_slots = 1;
-        cfg.park = Some(crate::prefix_park::Config { bytes: 40 << 30, rows: ctx, copy: Default::default() });
+        cfg.park = Some(crate::prefix_park::Config { bytes: 40 << 30, rows: ctx });
         let park = runtime::park_plan(&cfg, &s, &source, false)?.ok_or("nothing parked")?;
         assert!(park.slots > 0);
         (cfg.park, cfg.park_told) = (None, Some((park.slots, park.slot_rows())));
@@ -1904,7 +1904,7 @@ fn a_context_that_fits_alone_is_never_refused_for_prompt_reuse() -> Result<()> {
     let source = engine::Proposals::Drafter { draft: "draft".into(), block: Drafter::DSpine(dc) };
     let mut cfg = EngineConfig::new("model".into(), "kernels".into());
     (cfg.max_ctx, cfg.vision_max_patches, cfg.prefix_slots, cfg.prefix_cache_asked) = (4 * LONG, 0, 1, true);
-    cfg.park = Some(crate::prefix_park::Config { bytes: 15 << 30, rows: 100_000, copy: Default::default() });
+    cfg.park = Some(crate::prefix_park::Config { bytes: 15 << 30, rows: 100_000 });
     let park = |c: &EngineConfig| runtime::park_plan(c, &s, &source, false).map_err(|e| e.to_string());
     let plan = |c: &EngineConfig| {
         let told = EngineConfig { park: None, park_told: park(c)?.map(|p| (p.slots, p.slot_rows())), ..c.clone() };
@@ -1976,7 +1976,7 @@ fn settles(fp8: bool, kv8: bool, ctx: u64) -> Result<()> {
     let card = crate::engine::direct_hbm::limit()?;
     let mut seen = [false; 2];
     for (gib, chunks) in [(2, 1), (40, 5), (40, 7)] {
-        let park = crate::prefix_park::Config { bytes: gib << 30, rows: chunks * 16_384, copy: Default::default() };
+        let park = crate::prefix_park::Config { bytes: gib << 30, rows: chunks * 16_384 };
         let cfg = EngineConfig { park: Some(park), ..cfg.clone() };
         let made = std::cell::RefCell::new(std::collections::BTreeMap::new());
         let both = |c: &EngineConfig| -> engine::Reply<[u64; 2]> {

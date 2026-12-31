@@ -753,7 +753,6 @@ mod cases {
         for expected in [
             "--observatory",
             "--direct-nic",
-            "--prefix-park-copy edma",
         ] {
             assert!(member.contains(expected), "options_off missing {expected}: {member}");
         }

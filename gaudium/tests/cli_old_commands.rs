@@ -111,7 +111,7 @@ fn s(p: &Path) -> &str {
 ///   for both 1 model and 2 models.
 /// - `--busy-wait` is accepted with a one-line notice on `--serve`, `serve`, `--generate`, `run`
 ///   for both 1 model and 2 models.
-/// - `--prefix-park-gb` / `--prefix-park-rows` / `--prefix-park-copy` are accepted on `--serve` / `serve`
+/// - `--prefix-park-gb` / `--prefix-park-rows` are accepted on `--serve` / `serve`
 ///   for both 1 model and 2 models, and refused by name on `--generate` / `run`.
 /// - `--nic-firmware` and `--mme-firmware` are refused by name with `--direct-nic` / `--q4-direct-nic`
 ///   (and `--steer` needs no firmware) on both 1 model and 2 models (`--serve` and `--generate`).

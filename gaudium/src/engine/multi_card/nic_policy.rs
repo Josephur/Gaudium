@@ -13,7 +13,7 @@
 //!     disabled for this model and recorded in [`NicPolicyDecision::options_off`]
 //!     (`Vec<crate::nic::options::Unavailable>`) for logs, `/props`, and the Web UI — never silent.
 //!   - Host/TPC-only counterparts (TPC-only steering without ARC 48
-//!     readout, and `--prefix-park-copy d2d`) remain allowed.
+//!     readout, and prefix parking) remain allowed.
 
 use super::transport::TransportKind;
 use crate::nic::options::Unavailable;
@@ -31,18 +31,15 @@ pub enum NicCoreFeature {
     SteeringNic,
     /// `--direct-nic` / `--q4-direct-nic` staged NIC tap profile.
     DirectNic,
-    /// `--prefix-park-copy edma` (network eDMAs, reserved on `>= 2` cards; no engine reads the value now).
-    PrefixParkEdma,
 }
 
 impl NicCoreFeature {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 5] = [
         Self::MindReader,
         Self::ContextRadarNic,
         Self::Observatory,
         Self::SteeringNic,
         Self::DirectNic,
-        Self::PrefixParkEdma,
     ];
 
     /// Canonical CLI flag shown in error messages, logs, `/props`, and the UI.
@@ -53,7 +50,6 @@ impl NicCoreFeature {
             Self::Observatory => "--observatory",
             Self::SteeringNic => "--steer",
             Self::DirectNic => "--direct-nic",
-            Self::PrefixParkEdma => "--prefix-park-copy edma",
         }
     }
 
@@ -65,7 +61,6 @@ impl NicCoreFeature {
             Self::Observatory => "NIC observatory core (ARC 49)",
             Self::SteeringNic => "NIC steering core (ARC 48)",
             Self::DirectNic => "Direct NIC tap firmware image",
-            Self::PrefixParkEdma => "network eDMA engines",
         }
     }
 }
@@ -92,7 +87,6 @@ pub struct NicCoreFeatureRequest {
     pub observatory: FeatureAsk,
     pub steering_nic: FeatureAsk,
     pub direct_nic: FeatureAsk,
-    pub prefix_park_edma: FeatureAsk,
     // Non-NIC counterparts tracked explicitly so callers and tests verify they remain allowed:
     pub steering_tpc_only: bool,
     pub prefix_park_d2d: bool,
@@ -107,7 +101,6 @@ impl NicCoreFeatureRequest {
             NicCoreFeature::Observatory => self.observatory,
             NicCoreFeature::SteeringNic => self.steering_nic,
             NicCoreFeature::DirectNic => self.direct_nic,
-            NicCoreFeature::PrefixParkEdma => self.prefix_park_edma,
         }
     }
 
@@ -119,7 +112,6 @@ impl NicCoreFeatureRequest {
             NicCoreFeature::Observatory => self.observatory = ask,
             NicCoreFeature::SteeringNic => self.steering_nic = ask,
             NicCoreFeature::DirectNic => self.direct_nic = ask,
-            NicCoreFeature::PrefixParkEdma => self.prefix_park_edma = ask,
         }
         self
     }
@@ -134,7 +126,6 @@ impl NicCoreFeatureRequest {
         observatory: bool,
         steering_nic: bool,
         direct_nic: bool,
-        prefix_park_edma: bool,
     ) -> Self {
         let ask = |on: bool| {
             if !on {
@@ -151,7 +142,6 @@ impl NicCoreFeatureRequest {
             observatory: ask(observatory),
             steering_nic: ask(steering_nic),
             direct_nic: ask(direct_nic),
-            prefix_park_edma: ask(prefix_park_edma),
             ..Self::default()
         }
     }
@@ -266,8 +256,6 @@ pub fn check_and_note_process_nic_policy(
     } else {
         ask_global(opts.steer_file.is_some())
     };
-    let park_edma = crate::prefix_park::config_for(Some(model_id))
-        .is_some_and(|c| c.copy == crate::prefix_park::CopyPath::Edma);
 
     let req = NicCoreFeatureRequest {
         mind_reader,
@@ -275,7 +263,6 @@ pub fn check_and_note_process_nic_policy(
         observatory: ask_global(opts.observatory),
         steering_nic,
         direct_nic: ask_global(direct_nic_configured),
-        prefix_park_edma: ask_global(park_edma),
         ..NicCoreFeatureRequest::default()
     };
     let decision = check_nic_core_features(world_size, transport, model_id, &req)?;

@@ -5948,7 +5948,7 @@ mod tests {
         // A worker, which is told the positions and the shelves alone, settles what its parent did.
         let shelved = |c: &EngineConfig| Ok(plan(c)? + (c.park_told.unwrap_or_default().0 << 30));
         for (card, shelves) in [(48, 3), (60, 8), (45, 0), (42, 0)] {
-            let park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 8192, copy: Default::default() });
+            let park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 8192 });
             let parent = lanes_config(&EngineConfig { park, ..asked.clone() }, card << 30, shelved).unwrap();
             assert_eq!(parent.park_told.unwrap_or_default().0, shelves, "{card}");
             let told = EngineConfig { prefix_slots: parent.prefix_slots, park_told: Some(parent.park_told.unwrap_or_default()), ..config(4, 40_960) };
