@@ -12,9 +12,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::decisions::{
-    hp_accel_admit, hp_accel_blocks, hp_accel_warns, hp_iommu_check, hp_iommu_warns, hp_overall,
+    hp_accel_admit, hp_accel_blocks, hp_accel_warns, hp_blocks_check, hp_blocks_warns, hp_free_blocks, hp_iommu_check, hp_iommu_warns, hp_overall,
     hp_overall_blocks, hp_overall_passes, hp_pcs_check, hp_pcs_warns, hp_uverbs_check,
-    hp_uverbs_needs_attention, HpAccelVerdict, HpIommuDomain, HpIommuVerdict, HpOverall,
+    hp_uverbs_needs_attention, HpAccelVerdict, HpBlocksUnknown, HpBlocksVerdict, HpFreeBlocks, HpIommuDomain, HpIommuVerdict, HpOverall,
     HpPcsVerdict, HpUverbsVerdict,
 };
 
@@ -22,6 +22,7 @@ mod report;
 mod scan;
 #[cfg(test)]
 mod tests;
+use self::report::open_notice;
 pub use self::scan::*;
 
 /// Minimum Linux kernel `(major, minor)` where `iommu=pt` / an `identity` IOMMU domain is
@@ -50,6 +51,7 @@ struct RLimit {
 unsafe extern "C" {
     fn access(pathname: *const c_char, mode: c_int) -> c_int;
     fn geteuid() -> u32;
+    fn getpagesize() -> c_int;
     #[cfg(target_os = "linux")]
     fn getrlimit(resource: c_int, rlim: *mut RLimit) -> c_int;
 }
@@ -61,6 +63,7 @@ pub struct PreflightPaths {
     pub sys_root: PathBuf,
     pub dev_root: PathBuf,
     pub self_pid: u32,
+    pub page_bytes: u64,
 }
 
 impl PreflightPaths {
@@ -70,6 +73,8 @@ impl PreflightPaths {
             sys_root: PathBuf::from("/sys"),
             dev_root: PathBuf::from("/dev"),
             self_pid: std::process::id(),
+            // SAFETY: getpagesize has no arguments or side effects.
+            page_bytes: u64::try_from(unsafe { getpagesize() }).unwrap_or(0),
         }
     }
 }
@@ -148,6 +153,11 @@ pub struct PreflightReport {
     pub pcs_max_toggles: u64,
     pub pcs_verdict: HpPcsVerdict,
 
+    /// Or why they are not known.
+    pub free_blocks: Result<HpFreeBlocks, String>,
+    pub page_bytes: u64,
+    pub blocks_verdict: HpBlocksVerdict,
+
     pub overall: HpOverall,
 }
 
@@ -215,6 +225,18 @@ pub fn run_doctor(links: bool) -> (PreflightReport, HostTuningSnapshot) {
     (report, tuning)
 }
 
+/// Writes to the log how many free blocks large enough for an open the host has, and warns if there is none. A
+/// snapshot that decides nothing: the open that follows asks the kernel itself.
+pub fn note_free_blocks() {
+    for line in open_notice(&PreflightPaths::live()) {
+        eprintln!("[gaudium] {line}");
+    }
+}
+
+fn blocks_verdict(blocks: &Result<HpFreeBlocks, String>) -> HpBlocksVerdict {
+    hp_blocks_check(blocks.as_ref().ok().map(HpFreeBlocks::total))
+}
+
 /// Runs host preflight against injectable `proc`/`sys`/`dev` roots using the decision crate.
 pub fn run_preflight(paths: &PreflightPaths, opts: PreflightOptions) -> PreflightReport {
     let kernel_release = read_kernel_release(&paths.proc_root);
@@ -258,7 +280,10 @@ pub fn run_preflight(paths: &PreflightPaths, opts: PreflightOptions) -> Prefligh
         opts.pcs_warn_threshold,
     );
 
-    let overall = hp_overall(accel_verdict, iommu_verdict, uverbs_verdict, pcs_verdict);
+    let free_blocks = scan_free_blocks(&paths.proc_root, paths.page_bytes);
+    let blocks_verdict = blocks_verdict(&free_blocks);
+
+    let overall = hp_overall(accel_verdict, iommu_verdict, uverbs_verdict, pcs_verdict, blocks_verdict);
 
     PreflightReport {
         kernel_release,
@@ -280,6 +305,9 @@ pub fn run_preflight(paths: &PreflightPaths, opts: PreflightOptions) -> Prefligh
         pcs_ports,
         pcs_max_toggles,
         pcs_verdict,
+        free_blocks,
+        page_bytes: paths.page_bytes,
+        blocks_verdict,
         overall,
     }
 }
