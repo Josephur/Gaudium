@@ -11,7 +11,7 @@ use crate::engine::{direct_abi::{Sig, HALVES, ONE}, direct_gdn::graph::{GDN_ONE,
 use std::{collections::BTreeMap, sync::RwLock};
 
 const ADD_NORM_FP8C_PIN: [u8; 48] = pin("5c4cb0a43b1d69ed62d35f6e0c9fb8b77a3fbc9e7a025525f0cbe7d98a94929c04091c44ba40c047a3d01906cb5cb666");
-const DS_BASE8_PIN: [u8; 48] = pin("7cc8c96bca6ffb0d56937c2079261b1fff2cc5bb123678107a33c16ae2f73f4b81cc878fc8f02e992db01c26453d1afe");
+const DS_BASE8_PIN: [u8; 48] = pin("1531f739843bcf371bc8b6afa608887cd4ef2188fda2f59d557d7ad28ce4b7b49f2bfd8db42208e1c3e15223c46eee19");
 const GDN_PREPGSC_PIN: [u8; 48] = pin("8af3a6b86a1965a6839aa90a6ca441d2bc24421b3dc1083b65ba5d3a68bd3a6fb4b994b7687a3187adcf6dbf3d6b0710");
 const GDN_POSTD_FP8C_PIN: [u8; 48] = pin("e1d8587e86adb32fd599b3421e98d4eff9c56265b6ade952ec935d8718783c352aa28146aeebbfa18cba85cecc9ae508");
 const ADD_NORM_FP8YC_PIN: [u8; 48] = pin("0b1c916534593ea14c85555ef29239d63fa0fa37edfd4d5d2af8832d3a590bd4807106eac41474509cbbf4b1618c9dc1");

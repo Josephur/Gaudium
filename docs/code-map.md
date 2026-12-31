@@ -2162,7 +2162,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `card_queue.rt`: Who has the card: the server as a member of the card queue, as `gaudium_decisions::card_share` decides it
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
-- `draft_head.rt`: Whether a block drafter reads the FP8 output matrix of its target instead of copies of its own, as `ds_shares_head` of the decision crate decides it
+- `draft_head.rt`: Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of its target instead of a copy, as …
 - `draft_tokens.rt`: The number of draft tokens that a request names, as `engine/shared/spec/length.rs` decides it: whether the drafter can do it, which of the loaded widths its …
 - `heap_table.rt`: The table in which the heap meter records its blocks, and what a frame is charged, as `gaudium_decisions::heap_meter` decides it
 - `lanes.rt`: Several requests in one engine, as `gaudium_decisions::lanes` runs them: the life of a slot, the rows of a step, and the memory of all slots together
@@ -2255,7 +2255,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `card_queue.rs`: Who has the card, as `rt/src/safety/card_queue.rt` decides it
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
-- `draft_head.rs`: Whether a block drafter reads the FP8 output matrix of its target, as `rt/src/safety/draft_head.rt` decides it
+- `draft_head.rs`: Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of its target, as …
 - `draft_tokens.rs`: What a load makes of the number of draft tokens a request names, as `rt/src/safety/draft_tokens.rt` decides it
 - `heap_table.rs`: The table of the heap meter and what a frame is charged, as `rt/src/safety/heap_table.rt` decides it
 - `lanes.rs`: The life, the rows and the memory of the slots of an engine, as `rt/src/safety/lanes.rt` decides them

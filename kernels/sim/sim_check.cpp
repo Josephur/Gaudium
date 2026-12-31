@@ -4782,7 +4782,7 @@ static std::string case_direct_swiglu(Glue& g) {
 // DSpine's base scores from the FP8 output matrix: the bits of the BF16 build over the same matrix written out as codes * scale (every
 // FP8 code times a power of two is a BF16 value), and the formula in double precision. Ids at both ends of the vocabulary and the ids
 // that a neighbour row takes too, scales from 2^-14 to 2^3, rows of zeros, and a NaN wherever the kernel must not look: the anchor
-// row's candidates and state, and the rows of the matrix and the scales that no candidate names.
+// row's candidates and state, and the rows of the matrix and the scales that no candidate names. Then the same with ids that are no row.
 static std::string case_direct_ds_base8(Glue& g) {
     std::mt19937 rng(1317);
     std::normal_distribution<float> normal(0.f, 1.f);
@@ -4839,6 +4839,16 @@ static std::string case_direct_ds_base8(Glue& g) {
                 }
                 if (!(std::fabs(got.f32()[t * 16 + k] - sum) <= 1e-5 * size)) return "the formula differs in row " + std::to_string(t) + " candidate " + std::to_string(k);
             }
+        // ids that are no row score the least and change nothing beside them: the mark of the top-16, the first id behind the matrix, -1
+        const int32_t none[3] = {0x7fffffff, static_cast<int32_t>(V), -1};
+        for (uint64_t i = 16; i < 16 * T; i += 7) {
+            cand.i32()[i] = none[i % 3];
+            want.f32()[i] = -3.0e38f;
+        }
+        e = simulate(g, "ds_base8", {&raw, &nw, &cand, &lm8, &scale}, {&got}, width, nullptr, false, T - 1);
+        if (!e.empty()) return e;
+        for (uint64_t i = 0; i < 16 * T; ++i)
+            if (got.u32()[i] != want.u32()[i]) return "beside ids that are no row, place " + std::to_string(i) + ": " + std::to_string(got.f32()[i]) + " for " + std::to_string(want.f32()[i]);
     }
     g_note = "15 rows of 5120 channels: " + std::to_string(cycles[0]) + " cycles from BF16, " + std::to_string(cycles[1]) + " from FP8";
     return "";

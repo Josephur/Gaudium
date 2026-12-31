@@ -387,8 +387,8 @@ fn a_full_vocabulary_readout_reads_the_matrix_itself_and_a_subset_a_copy() {
         assert!(draft_rows_of(Cow::Borrowed(&full[..]), &[bad], size).is_err());
     }
     let rows_of = |ids: &[i32]| draft_rows_of(Cow::Borrowed(&full[..]), ids, row).unwrap();
-    // every row in id order (control tokens far below the end, or none): the matrix itself
-    for eos in [vec![], vec![7], vec![500, 600], vec![896]] {
+    // every row in id order, wherever the control tokens are (#1518): the matrix itself
+    for eos in [vec![], vec![7], vec![500, 600], vec![896], vec![897], vec![1000], vec![1023, 1010]] {
         spec.eos_token_ids = eos.clone();
         let ids = draft_vocab::draft_vocab_ids(&spec, spec.vocab);
         assert_eq!(ids, (0..1024).collect::<Vec<i32>>(), "{eos:?}");
@@ -396,10 +396,10 @@ fn a_full_vocabulary_readout_reads_the_matrix_itself_and_a_subset_a_copy() {
         assert!(matches!(rows, Cow::Borrowed(_)));
         assert_eq!((rows.as_ptr(), rows.len()), (full.as_ptr(), full.len()));
     }
-    // a control block that would run past the last id repeats the last row: a copy
+    // in a subset, a control block that would run past the last id repeats the last row: a copy
     spec.eos_token_ids = vec![1000];
-    let ids = draft_vocab::draft_vocab_ids(&spec, spec.vocab);
-    assert_eq!((ids[895], ids[896], ids[1023]), (895, 1000, 1023));
+    let ids = draft_vocab::draft_vocab_ids(&spec, 1023);
+    assert_eq!((ids[894], ids[895], ids[1022]), (894, 1000, 1023));
     assert_eq!(ids.iter().filter(|&&i| i == 1023).count(), 105);
     let rows = rows_of(&ids);
     assert!(matches!(rows, Cow::Owned(_)));

@@ -9,6 +9,8 @@
 //         index space S = T - 1 (point s -> row s + 1); scalar H
 //  BASE8  the same from the FP8 output matrix: in3 W_lm8 fp8_143 {H, V}, in4 its scales f32 {V}  -> out0 base f32 {16, T}; H a multiple of 256.
 //         A power-of-two scale is taken once, behind the sum: the bits are those of BASE over the BF16 matrix codes * scale.
+//         A candidate that is no row of the matrix (gaudium_df_topk2 writes 0x7fffffff for scores that are no numbers) scores NEG and
+//         nothing is read for it: the scale is a scalar load, which has no padding.
 //  SCORE  in0 cand i32 {16, T}, in1 base f32 {16, T}, in2 packed bf16 {3R, T} (q = channels 0..R-1), in3 rms f32 {64, T},
 //         in4 gate bias f32 {R} (lane order), in5 TSV bf16 {2R, V}, in6 TG bf16 {R, V}, in7 ids_blk i32 {T}  -> out0 scores f32 {16, 16, S}; R <= 512
 //         index space 16 S (point p -> s = p / 16, sender lane j = p % 16); scalar R
@@ -53,11 +55,13 @@ void main(tensor raw, tensor nw, tensor cand, tensor lm8, tensor scale, tensor b
     const uchar256 l16 = (read_lane_id_1b_b() >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);
     const int64 lane = (int64)read_lane_id_4b_b();
+    const unsigned V = get_dim_size(scale, 0);
     for (int s = idx[0]; s < idx[0] + isz[0]; ++s) {
         const int t = s + 1;
         float64 out = NEG;
         for (int k = 0; k < K; ++k) {
             int5 cc = {k, t, 0, 0, 0}; const int cid = s_i32_ld_g(gen_addr(cc, cand));
+            if ((unsigned)cid >= V) continue;
             int5 sc = {cid, 0, 0, 0, 0}; const float sw = s_f32_ld_g(gen_addr(sc, scale));
             float64 e = 0.f;
             for (int h = 0; h < H; h += 256) {

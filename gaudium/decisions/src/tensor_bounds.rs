@@ -156,15 +156,34 @@ pub fn ds_draft_rows(asked: u64, vocab: u64, fp8_head: bool) -> u64 {
     ds_draft_rows_if(asked, vocab, ((fp8_head) && (((asked) == (0_u64)))))
 }
 
+/// Rows at the end of a shortened draft vocabulary for the control tokens from the lowest EOS id on.
+pub const DS_DRAFT_TAIL: u64 = 128;
+
+/// The token whose weights row `row` of a draft vocabulary of `rows` rows holds: the lowest ids, and in the last
+/// [`DS_DRAFT_TAIL`] rows the block of control tokens from the lowest EOS id `eos` on, when that block ends beyond the
+/// rows. A list of every row is in id order whatever the ids of its control tokens are: nothing maps its rows back.
+// Its twin `token` in `gaudium/rattle/rt/src/safety/draft_head.rt` is proved: a list of the whole vocabulary is in id
+// order, and every row of a shorter one holds a token of the vocabulary.
+#[inline]
+pub fn ds_draft_token(row: u64, rows: u64, vocab: u64, eos: Option<u64>) -> u64 {
+    let Some(first) = rows.checked_sub(DS_DRAFT_TAIL).filter(|_| rows < vocab) else { return row };
+    match eos {
+        Some(eos) if eos > first && eos < vocab && row >= first => eos + (row - first).min(vocab - 1 - eos),
+        _ => row,
+    }
+}
+
 /// Whether a block drafter reads the FP8 output matrix of its target instead of copies of its own: for its proposals
 /// and for the base scores of their candidates. Both sides hold FP8 codes with a power of two per row (`target_fp8`,
-/// `draft_fp8`), which makes them the same bytes, and the drafter proposes from every row in id order (`rows` of
-/// `vocab`), so that a row's number is its token's id in both.
+/// `draft_fp8`), which makes them the same bytes, and the drafter proposes from every row (`rows` of `vocab`), whose
+/// order is then that of the ids ([`ds_draft_token`]), so that a row's number is its token's id in both. A candidate is
+/// an `i32`: a row, or `i32::MAX` where the scores were no numbers, which is never a row.
 // Its twin `shares` in `gaudium/rattle/rt/src/safety/draft_head.rt` is proved: `true` only with both formats FP8 and
-// `0 < rows == vocab`, so every row a proposal can be is a row of the shared matrix. `tests/rattle/` compares the two.
+// `0 < rows == vocab <= i32::MAX`, so a candidate below `rows` is a row of the shared matrix and the mark for none is not.
+// `tests/rattle/` compares the two.
 #[inline]
 pub fn ds_shares_head(target_fp8: bool, draft_fp8: bool, rows: u64, vocab: u64) -> bool {
-    target_fp8 && draft_fp8 && rows == vocab && rows > 0
+    target_fp8 && draft_fp8 && rows == vocab && rows > 0 && vocab <= i32::MAX as u64
 }
 
 /// Does the draft readout need the row-to-token map? Today: a non-empty proper subset of the
@@ -178,6 +197,25 @@ pub fn ds_draft_mapped(nvd: u64, vocab: u64) -> bool {
 mod tests {
     use super::*;
 
+    /// A shorter list has the control tokens at its end. A whole one is in id order, also where a lowest EOS id among
+    /// the last 127 would put the block past the end.
+    #[test]
+    fn a_whole_draft_vocabulary_is_in_id_order() {
+        let list = |rows: u64, vocab: u64, eos| (0..rows).map(|r| ds_draft_token(r, rows, vocab, eos)).collect::<Vec<_>>();
+        for vocab in [1, 127, 128, 129, 1024] {
+            let order: Vec<u64> = (0..vocab).collect();
+            for eos in (0..vocab + 2).map(Some).chain([None, Some(u64::MAX)]) {
+                assert_eq!(list(vocab, vocab, eos), order, "{vocab} {eos:?}");
+            }
+        }
+        assert_eq!(ds_draft_token(151_808, 151_936, 151_936, Some(151_900)), 151_808);
+        let short = list(512, 1024, Some(1000));
+        assert_eq!((short[383], short[384], short[407], short[408], short[511]), (383, 1000, 1023, 1023, 1023));
+        // (a block that lies inside the lowest ids, and lists too short for one)
+        assert_eq!(list(512, 1024, Some(384)), (0..512).collect::<Vec<_>>());
+        assert_eq!(list(100, 1024, Some(1000)), (0..100).collect::<Vec<_>>());
+    }
+
     #[test]
     fn only_two_fp8_sides_over_every_row_share_the_output_matrix() {
         let edges = [0, 1, 98_304, 248_319, 248_320, 248_321, u64::MAX];
@@ -185,7 +223,7 @@ mod tests {
             for vocab in edges {
                 for (target, draft) in [(false, false), (false, true), (true, false), (true, true)] {
                     let shared = ds_shares_head(target, draft, rows, vocab);
-                    assert_eq!(shared, target && draft && rows == vocab && rows != 0, "{target} {draft} {rows} {vocab}");
+                    assert_eq!(shared, target && draft && rows == vocab && (1..1 << 31).contains(&rows), "{target} {draft} {rows} {vocab}");
                     // a shared matrix needs no map from its rows to token ids
                     assert!(!shared || !ds_draft_mapped(rows, vocab));
                 }
