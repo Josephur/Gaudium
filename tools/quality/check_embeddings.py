@@ -168,6 +168,19 @@ def rate(client, clients, seed, vocab, tokens=48, requests=160, rounds=5):
                 p95_ms=round(waits[len(waits) * 95 // 100], 1))
 
 
+def reference(path, seed, vocab, poolings, lengths, longs):
+    """The record of another load, and why it cannot vouch for all these vectors ("" if it can). It may hold more."""
+    with open(path) as f:
+        other = json.load(f)
+    if (other["seed"], other["vocab"]) != (seed, vocab):
+        return other, "it is of other texts"
+    if not other["passed"]:
+        return other, "its own load failed"
+    lacks = [f"{p} {n}" for p in poolings for n in lengths if not other["vectors"].get(p, {}).get(str(n))]
+    lacks += [f"long {n}" for n in longs if not other["long"].get(str(n), {}).get("vector")]
+    return other, "it lacks " + ", ".join(lacks) if lacks else ""
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--url", required=True, help="the server, for example http://127.0.0.1:8080")
@@ -184,8 +197,17 @@ def main(argv=None):
     parser.add_argument("--rate", action="store_true", help="measure short texts from 1, 4 and 16 clients")
     parser.add_argument("--rate-only", action="store_true", help="the measurement without the comparisons")
     parser.add_argument("--out", help="write what was loaded, compared and measured to this file")
-    parser.add_argument("--same-as", help="the vectors must have the bits of those in this file of another load")
+    parser.add_argument("--same-as", help="the vectors must have the bits of those in this file of another load, which must hold all of them")
     a = parser.parse_args(argv)
+    if a.same_as and a.rate_only:
+        parser.error("--same-as compares vectors, which --rate-only does not read")
+    poolings, longs = a.pooling.split(","), [int(x) for x in a.long.split(",") if x]
+    lengths = [n for n in LENGTHS if n <= a.max_tokens]
+    if a.same_as:
+        other, why = reference(a.same_as, a.seed, a.vocab, poolings, lengths, longs)
+        if why:
+            print(f"WRONG REFERENCE {a.same_as}: {why}")
+            return 1
     client, bad = Client(a.url, a.model, 900), 0
     record = dict(seed=a.seed, vocab=a.vocab, checks=[], vectors={}, long={}, rates=[])
 
@@ -202,10 +224,9 @@ def main(argv=None):
         if a.slots not in (None, plan["context"]["slots"]) or a.precision not in (None, plan["precision"]):
             print(f"WRONG LOAD: asked for {a.slots} slots, {a.precision}")
             return 1
-    lengths = [n for n in LENGTHS if n <= a.max_tokens]
     if not a.rate_only:
         alone = {}
-        for pooling in a.pooling.split(","):
+        for pooling in poolings:
             alone[pooling], done = check(client, pooling, lengths, a.orders, a.clients, a.seed, a.vocab)
             record["vectors"][pooling] = {str(n): digest(v) for n, v in zip(lengths, alone[pooling])}
             for what, count, differ in done:
@@ -215,7 +236,7 @@ def main(argv=None):
         if refused != wanted:
             bad += 1
             print(f"only {refused} of {wanted} wrong requests were REFUSED")
-        for n in [int(x) for x in a.long.split(",") if x]:
+        for n in longs:
             text, begin = texts_of([n], a.seed, a.vocab), time.perf_counter()
             first = client.embed(text)
             ms = (time.perf_counter() - begin) * 1e3
@@ -234,18 +255,13 @@ def main(argv=None):
         for clients in (1, 4, 16):
             record["rates"].append(rate(client, clients, a.seed, a.vocab))
             print("rate:", json.dumps(record["rates"][-1]), flush=True)
-    if a.same_as and not a.rate_only:
-        with open(a.same_as) as f:
-            other = json.load(f)
-        if (other["seed"], other["vocab"]) != (a.seed, a.vocab):
-            raise SystemExit("--same-as: that file is of other texts")
+    if a.same_as:
         for pooling, mine in record["vectors"].items():
-            theirs = other["vectors"].get(pooling, {})
-            both = [n for n in mine if n in theirs]
-            tell(f"{pooling}, against the other load", len(both), [int(n) for n in both if mine[n] != theirs[n]])
-        both = [n for n in record["long"] if n in other["long"]]
-        if both:
-            tell("long texts, against the other load", len(both), [int(n) for n in both if record["long"][n]["vector"] != other["long"][n]["vector"]])
+            theirs = other["vectors"][pooling]
+            tell(f"{pooling}, against the other load", len(mine), [int(n) for n in mine if mine[n] != theirs[n]])
+        if longs:
+            mine, theirs = record["long"], other["long"]
+            tell("long texts, against the other load", len(mine), [int(n) for n in mine if mine[n]["vector"] != theirs[n]["vector"]])
     record["passed"] = not bad
     if a.out:
         with open(a.out, "w") as f:

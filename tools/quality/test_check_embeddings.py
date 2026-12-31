@@ -94,6 +94,41 @@ class CheckEmbeddings(unittest.TestCase):
             status, out = self.run_against(False, "--same-as", one, shift=1)
             self.assertEqual((status, out.count("DIFFER")), (1, 3), out)
 
+    def test_a_reference_that_lacks_a_vector_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            whole, part = os.path.join(d, "whole.json"), os.path.join(d, "part.json")
+            self.assertEqual(self.run_against(False, "--long", "1024,2048", "--out", whole)[0], 0)
+            with open(whole) as f:
+                text = f.read()
+
+            def refused(change, why, *more):
+                record = json.loads(text)
+                change(record)
+                with open(part, "w") as f:
+                    json.dump(record, f)
+                status, out = self.run_against(False, "--same-as", part, *more)
+                self.assertEqual((status, out.count("WRONG REFERENCE"), out.count("all equal")), (1, 1, 0), out)
+                self.assertIn(why, out)
+
+            refused(lambda r: r["vectors"]["mean"].pop("1"), "it lacks mean 1\n")
+            refused(lambda r: r["vectors"].pop("cls"), "cls 1100")
+            refused(lambda r: None, "it lacks long 4096\n", "--long", "2048,4096")
+            refused(lambda r: r["long"]["2048"].pop("vector"), "it lacks long 2048\n", "--long", "2048")
+            refused(lambda r: r.update(passed=False), "its own load failed")
+            refused(lambda r: r.update(seed=12), "it is of other texts")
+            # one that holds more than is asked for is enough, and a long text that differs is found
+            status, out = self.run_against(False, "--same-as", whole, "--long", "2048", "--pooling", "last", "--max-tokens", "300")
+            self.assertEqual((status, out.count("against the other load")), (0, 2), out)
+            status, out = self.run_against(False, "--same-as", whole, "--long", "2048", shift=1)
+            self.assertIn("long texts, against the other load: 1 vectors, texts of these lengths DIFFER: [2048]", out)
+            self.assertEqual(status, 1)
+
+    def test_a_measurement_alone_compares_nothing(self):
+        with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()) as why:
+            check_embeddings.main(["--url", "http://127.0.0.1:1", "--rate-only", "--same-as", "x.json"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertIn("--same-as", why.getvalue())
+
     def test_a_load_with_other_slots_or_another_format_is_no_evidence(self):
         for wrong in (["--slots", "1"], ["--precision", "bf16"]):
             status, out = self.run_against(False, *wrong)
