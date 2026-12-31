@@ -511,9 +511,9 @@ fn device_destination_survives_job_overrides_and_missing_environment() {
     fs::create_dir_all(&site).unwrap();
     fs::create_dir_all(&job).unwrap();
     for (live, tag) in [("1", "override"), ("0", ".hidden"), ("", "")] {
-        let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+        let mut cmd = gaudium_base::process::Command::new(env::current_exe().unwrap());
         cmd.args(["--ignored", "--exact", "live_report::tests::device_child"])
-            .current_dir(&root).env_remove("GAUDIUM_LIVE_ROOT")
+            .env("GAUDIUM_TEST_DEST_ROOT", &root).env_remove("GAUDIUM_LIVE_ROOT")
             .env_remove("GAUDI_LIVE").env_remove("GAUDI_LIVE_DIR").env_remove("GAUDI_LIVE_TAG");
         if !live.is_empty() {
             cmd.env("GAUDI_LIVE_DIR", &job).env("GAUDI_LIVE", live).env("GAUDI_LIVE_TAG", tag);
@@ -530,13 +530,16 @@ fn device_destination_survives_job_overrides_and_missing_environment() {
 #[test]
 #[ignore = "invoked in a subprocess with private destination directories"]
 fn device_child() {
-    if !Path::new("site").is_dir() || !Path::new("job").is_dir() { return; }
-    let rep = LiveReporter::device_in(Path::new("site"), live_dir_from_env(), false);
+    let Some(root) = env::var_os("GAUDIUM_TEST_DEST_ROOT").map(PathBuf::from) else { return; };
+    let site = root.join("site");
+    let job = root.join("job");
+    if !site.is_dir() || !job.is_dir() { return; }
+    let rep = LiveReporter::device_in(&site, live_dir_from_env(), false);
     rep.set_model("example");
     let path = rep.path().unwrap();
     assert!(!path.file_name().unwrap().to_string_lossy().starts_with('.'));
     assert_eq!(read_record(&rep, path).get("model").unwrap().as_str(), Some("example"));
-    let copy = Path::new("job").join(path.file_name().unwrap());
+    let copy = job.join(path.file_name().unwrap());
     assert_eq!(copy.exists(), env::var("GAUDI_LIVE").as_deref() == Ok("1"));
     if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(&copy).unwrap()); }
     let path = path.to_owned();
@@ -1205,7 +1208,7 @@ fn stalled_metadata(name: &str) -> (PathBuf, PathBuf) {
 fn block_metadata(root: &Path) {
     let meta = root.join(".meta");
     fs::remove_file(&meta).unwrap();
-    assert!(std::process::Command::new("mkfifo").arg(&meta).status().unwrap().success());
+    assert!(gaudium_base::process::Command::new("mkfifo").arg(&meta).status().unwrap().success());
 }
 
 fn read_metadata_fifo(root: &Path) -> fs::File {
@@ -1486,10 +1489,10 @@ fn stalled_exit_child() {
 fn a_blocked_writer_does_not_hold_the_process_open() {
     let (root, dir) = lock_root("stalled-exit");
     hold(&root, OWNER);
-    let mut child = std::process::Command::new(env::current_exe().unwrap())
+    let mut child = gaudium_base::process::Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "live_report::tests::stalled_exit_child"])
         .env("GAUDIUM_TEST_STALLED_EXIT", &root)
-        .stdout(std::process::Stdio::piped())
+        .stdout(gaudium_base::process::Stdio::piped())
         .spawn().unwrap();
     let start = Instant::now();
     let exited = loop {
