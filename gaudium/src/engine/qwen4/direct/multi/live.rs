@@ -25,7 +25,7 @@ use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
 use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
-use crate::engine::direct_refusal::{left_something, CODE_WINDOW_REFUSALS};
+use crate::{decisions, engine::direct_refusal::{left_something, CODE_WINDOW_REFUSALS}};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -482,7 +482,7 @@ impl<'a> Pair<'a> {
     fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<bool> {
         // ([`Self::serve_all`] cannot do without the same programs, so the want of a code window is only
         // passed over here)
-        let made = if_room(self.step_to(s, code, lease, buf, lib, reach, steer))?.flatten();
+        let made = if_room(self.step_to(s, code, lease, buf, lib, reach, steer, None))?.flatten();
         let Some(Made { programs, words, published }) = made else { return Ok(false) };
         match watch.map(|w| w.program(s, self.plan.rows, 1 + self.fronts.len(), words, &published)).transpose() {
             Ok(observer) => {
@@ -500,7 +500,8 @@ impl<'a> Pair<'a> {
     }
 
     /// Prepares the programs of the whole context again, in the pages of the ones there are, so that
-    /// they serve every position.
+    /// they serve every position. They write into the route words of those: the arena of the words gives nothing
+    /// back, and what the front that found no room took may have been the last of it.
     // TODO(proof #1217): afterwards the pair serves every step inside the context, and its
     // observer reads the words these programs write, or the load fails.
     #[allow(clippy::too_many_arguments)]
@@ -512,7 +513,7 @@ impl<'a> Pair<'a> {
         let old = std::mem::take(&mut self.programs);
         let lens = old.each_ref().map(Vec::len);
         super::cleanup::release_all(old.into_iter().flatten().map(|part| part.program).chain(self.observer.take()), |p| s.release(p))?;
-        let made = self.step_to(s, code, lease, buf, lib, reach, steer)?.ok_or("no command pages for the reply steps of the whole context")?;
+        let made = self.step_to(s, code, lease, buf, lib, reach, steer, Some(self.storage))?.ok_or("no command pages for the reply steps of the whole context")?;
         (self.programs, self.storage, self.published) = (made.programs, made.words, made.published);
         self.observer = watch.map(|w| w.program(s, self.plan.rows, 0, self.storage, &self.published)).transpose()?;
         if self.programs.each_ref().map(Vec::len) != lens {
@@ -522,15 +523,17 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    /// The programs of [`Self::add_front`] (`None`: no command pages for them).
+    /// The programs of [`Self::add_front`] (`None`: no command pages or route words for them). `own`: the
+    /// route words of a step that is prepared again.
     #[allow(clippy::too_many_arguments)]
-    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>) -> Result<Option<Made>> {
+    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>, own: Option<ResidentBuffer>) -> Result<Option<Made>> {
         let p = self.plan;
         if self.cores.contains(&true) || !self.forms.is_empty() || p.prompt_only {
             return Err("a front belongs to a step in whole programs of both parities".into());
         }
         // (an arena without room for the route words refuses and stays as it is)
-        let Ok(storage) = s.alloc_compact_routes(reach_route_bytes(p, reach)?) else { return Ok(None) };
+        let words = route_words(own, |b| b.bytes(), reach_route_bytes(p, reach)?, |bytes| s.alloc_compact_routes(bytes))?;
+        let Some(storage) = words else { return Ok(None) };
         let clear = vec![0; storage.bytes() as usize];
         s.upload(storage, &clear)?;
         if s.download(storage)? != clear {
@@ -2346,10 +2349,11 @@ fn short_of_pages(e: &str) -> bool {
 }
 /// Whether programs found no room beside all others: neither their commands, nor the code of their
 /// kernels, which goes to the top of the command pages.
-// TODO(proof #1217): only what the session refuses before it changes anything counts; an upload, a check
-// or a release that failed ends the load.
+/// The session says both before it changes anything. An upload, a check or a release that failed ends the load
+/// ([`decisions::part_left_out`], proved in `safety/load_parts.rt`).
 fn no_room(e: &str) -> bool {
-    short_of_pages(e) || !left_something(e) && CODE_WINDOW_REFUSALS.iter().any(|why| e.contains(why))
+    let window = CODE_WINDOW_REFUSALS.iter().any(|why| e.contains(why));
+    decisions::part_left_out(short_of_pages(e), window, left_something(e))
 }
 /// What was made of a part that a load can do without, `None` where it found no room ([`no_room`]). For
 /// such parts only: a load that lacks the code of a program it needs is refused.
@@ -2358,6 +2362,18 @@ fn if_room<T>(made: Result<T>) -> Result<Option<T>> {
         Ok(made) => Ok(Some(made)),
         Err(e) if no_room(&e.to_string()) => Ok(None),
         Err(e) => Err(e),
+    }
+}
+
+/// The route words of a step that needs `needed` bytes of them: its `own`, where it is prepared again, or those
+/// that `take` gets from the arena (`None`: the arena is full). [`decisions::route_words_to_take`], proved in
+/// `safety/load_parts.rt`.
+fn route_words<W>(own: Option<W>, bytes: impl Fn(&W) -> u64, needed: u64, take: impl FnOnce(u64) -> Result<W>) -> Result<Option<W>> {
+    let more = decisions::route_words_to_take(own.as_ref().map_or(0, bytes), needed, own.is_some());
+    let more = more.ok_or("the route words of a step do not hold it a second time")?;
+    match own {
+        Some(own) => Ok(Some(own)),
+        None => block::optional_routes(take(more)),
     }
 }
 
@@ -2959,6 +2975,43 @@ mod setup_tests {
         for why in CODE_WINDOW_REFUSALS {
             assert!(!short_of_pages(why) && !short_of_pages(&format!("Direct prompt width T64: {why}")), "{why}");
         }
+    }
+
+    /// The front that the steps of the whole context stand behind took the last route words and found no room
+    /// for its code. Those steps are prepared again over the whole context, in the words they have.
+    #[test]
+    fn steps_prepared_again_need_no_words_beside_those_a_lost_front_took() -> Result<()> {
+        let ctx = 1 << 20;
+        for spec in [crate::engine::qwen4::tests::spec_35b(), super::super::super::decode::resolved_fp8_spec(true)] {
+            for rows in [1, 2, 4, 8] {
+                let mut p = RowsPlan::build_replay_ctx(&spec, rows, ctx)?;
+                p.group(in_place::positions(ctx))?;
+                let p = &p;
+                assert!(behind(p).is_some(), "T{rows} needs a front");
+                let front = Reach { until: step_fronts(ctx).last().unwrap(), ..Reach::whole(p) };
+                let [table, short, whole] = [route_bytes(p)?, reach_route_bytes(p, front)?, reach_route_bytes(p, Reach::whole(p))?];
+                let [model, scratch, id_lines, space] = step_spans(p, ROUTE_ARENA)?;
+                let mut arena = Arena::hbm(space.address(), table + short)?;
+                let mut take = |bytes| Ok(arena.persistent(bytes, CACHE_LINE)?);
+                let own = route_words(None, |s: &Span| s.bytes(), table, &mut take)?.unwrap();
+                let lost = route_words(None, |s: &Span| s.bytes(), short, &mut take)?.unwrap();
+                assert!(!own.overlaps(lost));
+                // nothing is left, so a second table for the whole context finds no place
+                assert!(route_words(None, |s: &Span| s.bytes(), whole, &mut take)?.is_none(), "T{rows}");
+                let again = route_words(Some(own), |s| s.bytes(), whole, |_| Err("a step prepared again took words".into()))?;
+                assert_eq!(again, Some(own));
+                for odd in [false, true] {
+                    let step = Bound { p, b: p.bind(model, scratch)?, odd, id_lines, prefill_commit: true }.lower_paired(own, Reach::whole(p))?;
+                    let words: u64 = step.ops.iter().map(|op| u64::from(op.wds())).sum();
+                    assert!(4 * words <= own.bytes(), "T{rows} odd={odd}");
+                }
+                assert!(route_words(Some(own), |_| whole - CACHE_LINE, whole, |_| unreachable!()).is_err());
+            }
+        }
+        // any other failure of the arena ends the load
+        let broken = route_words::<()>(None, |_| 0, 128, |_| Err("DAG session tainted by previous hardware or transfer error".into()));
+        assert!(broken.is_err());
+        Ok(())
     }
 
     #[test]

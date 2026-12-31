@@ -28,7 +28,7 @@ pub(super) fn readout_enabled(spec: &ModelSpec, flag: std::result::Result<String
 
 // TODO(proof #1217): only a route arena capacity error permits narrow tiles.
 // Session health and private reservation checks must still fail the load.
-fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
+pub(super) fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
     match allocation {
         Ok(words) => Ok(Some(words)),
         Err(e) if e.downcast_ref() == Some(&g2cf_exec::arena::Error::Capacity) => Ok(None),

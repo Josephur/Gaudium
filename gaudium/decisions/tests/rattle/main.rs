@@ -9,6 +9,7 @@ mod cache_pieces;
 mod cache_store;
 mod heap_table;
 mod lanes;
+mod load_parts;
 mod nic_core;
 mod prefix_reuse;
 mod radar;
