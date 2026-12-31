@@ -135,6 +135,8 @@ struct TestSyncState {
     flushes: u64,
     completed: u64,
     retired: bool,
+    /// The closing line was written, if there was one.
+    closed: bool,
     hold_after_flush: bool,
     held_after_flush: bool,
     drop_mode: TestDropMode,
@@ -161,7 +163,7 @@ struct Wake {
     stop: bool,
     requested: u64,
     taken: u64,
-    /// When the first forced update that is not taken yet was asked for.
+    /// When the first forced update that no record holds yet was asked for.
     asked: Option<Instant>,
     #[cfg(any(test, feature = "test-support"))]
     completed: u64,
@@ -187,6 +189,8 @@ pub(super) struct Writer {
     pub(super) last_writer: Mutex<Option<std::thread::ThreadId>>,
     #[cfg(test)]
     pub(super) tally_for_test: Mutex<Tally>,
+    #[cfg(test)]
+    pub(super) closing_for_test: Mutex<String>,
     #[cfg(test)]
     test_sync: (Mutex<TestSyncState>, Condvar),
 }
@@ -228,6 +232,8 @@ impl Writer {
             #[cfg(test)]
             tally_for_test: Mutex::new(Tally::default()),
             #[cfg(test)]
+            closing_for_test: Mutex::new(String::new()),
+            #[cfg(test)]
             test_sync: (
                 Mutex::new(TestSyncState {
                     hold_after_flush: test_cfg.hold_after_flush,
@@ -249,8 +255,8 @@ impl Writer {
         let mut wake = self.lock_wake();
         let was_empty = wake.requested == wake.taken;
         wake.requested = wake.requested.saturating_add(1);
+        wake.asked.get_or_insert_with(Instant::now);
         if was_empty {
-            wake.asked = Some(Instant::now());
             self.changed.notify_one();
         }
     }
@@ -298,6 +304,16 @@ impl Writer {
         .join();
         assert!(res.is_err());
         assert!(self.wake.lock().is_err(), "wake mailbox must be poisoned");
+    }
+
+    /// A forced update whose wake-up comes `delay` late: the waiting writer cannot run before that.
+    #[cfg(test)]
+    pub(super) fn request_with_slow_wake_for_test(&self, delay: Duration) {
+        let mut wake = self.lock_wake();
+        wake.requested += 1;
+        wake.asked.get_or_insert_with(Instant::now);
+        self.changed.notify_one();
+        std::thread::sleep(delay);
     }
 
     #[cfg(test)]
@@ -354,6 +370,11 @@ impl Writer {
     #[cfg(test)]
     pub(super) fn wait_retired_for_test(&self) {
         self.wait_test_sync("writer retirement", |st| st.retired);
+    }
+
+    #[cfg(test)]
+    pub(super) fn wait_closed_for_test(&self) {
+        self.wait_test_sync("the writer's closing line", |st| st.closed);
     }
 
     #[cfg(test)]
@@ -423,9 +444,7 @@ impl Writer {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn flush_for_test(&self) {
         let mut wake = self.lock_wake();
-        if wake.requested == wake.taken {
-            wake.asked = Some(Instant::now());
-        }
+        wake.asked.get_or_insert_with(Instant::now);
         wake.requested = wake.requested.saturating_add(1);
         let requested = wake.requested;
         self.changed.notify_one();
@@ -480,7 +499,7 @@ impl Writer {
             drop(wake);
 
             // Neither the mailbox nor the state lock is held by any filesystem operation.
-            let done = flush(self, pending > 0, &mut published);
+            let done = flush(self, pending > 0, &mut published, &mut asked);
             #[cfg(test)]
             self.after_flush_for_test();
             if let Some(done) = done {
@@ -517,12 +536,23 @@ impl Writer {
         drop(retirement);
         let cleanup = cleanup_start.elapsed();
         drop(record_guard);
-        if failed > 0 || tally.slow > 0 || cleanup > SLOW_WRITE {
+        if failed > 0 || tally.late() || cleanup > SLOW_WRITE {
             let failure = last_error.map_or_else(String::new, |err| format!(" (last error: {err})"));
-            eprintln!(
+            let line = format!(
                 "[gaudium] live reporter: {failed} record writes failed{failure}, {coalesced} updates coalesced, {}, cleanup {:.1} ms",
                 tally.text(), ms(cleanup),
             );
+            eprintln!("{line}");
+            #[cfg(test)]
+            {
+                *self.closing_for_test.lock().unwrap() = line;
+            }
+        }
+        #[cfg(test)]
+        {
+            let (lock, cv) = &self.test_sync;
+            lock.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+            cv.notify_all();
         }
     }
 
@@ -587,7 +617,14 @@ struct Flushed {
 }
 
 /// Publishes the state of now. `None`: an unforced write so soon after the last one is left out.
-fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> Option<Flushed> {
+/// `asked` is when the first forced update of the record was asked for. An update asked for after
+/// the mailbox was taken and before the state was read is in this record, so it counts here and not
+/// for the next write. (the state lock is held for that; nobody takes it while holding the mailbox)
+/// An engine call changes the state first and asks second: between the two, the update is already in
+/// this record and counts for the next one, so its time is never too short.
+fn flush(
+    writer: &Writer, force: bool, published: &mut PublishedPhases, asked: &mut Option<Instant>,
+) -> Option<Flushed> {
     #[cfg(test)]
     {
         *writer.last_writer.lock().unwrap() = Some(std::thread::current().id());
@@ -609,6 +646,8 @@ fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> Optio
             return None;
         }
         st.last_write_s = t;
+        let early = writer.lock_wake().asked.take();
+        *asked = asked.or(early);
 
         let mut j = String::with_capacity(768);
         j.push_str("{\"schema\":1,\"engine\":");

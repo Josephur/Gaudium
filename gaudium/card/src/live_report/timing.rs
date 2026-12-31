@@ -1,8 +1,8 @@
 //! Where the time of a live record's publication goes: its parts, the wait for a CPU, the wait of
 //! forced updates and the age of the record that a new one replaces.
 //!
-//! All of it runs on the writer thread. The engine's calls add one clock read, and only when they
-//! find the mailbox empty.
+//! All of it runs on the writer thread. The engine's calls add one clock read, and only for the first
+//! forced update that no record holds yet.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -124,7 +124,7 @@ pub(super) struct Tally {
     slow_sum: Split,
     /// The longest publication, with the wall clock of its record.
     pub(super) longest: Option<(Split, f64)>,
-    forced: u64,
+    pub(super) forced: u64,
     forced_sum: Duration,
     pub(super) forced_longest: Duration,
     /// The longest an idle writer took to run after a forced update was asked for.
@@ -166,6 +166,11 @@ impl Tally {
         if let Some(before) = self.newest.replace(read) {
             self.oldest = self.oldest.max(placed.saturating_duration_since(before));
         }
+    }
+
+    /// Whether anything waited long enough to be told: a publication, a forced update or a wake-up.
+    pub(super) fn late(&self) -> bool {
+        self.slow > 0 || self.forced_longest > SLOW_WRITE || self.wake_longest > SLOW_WRITE
     }
 
     pub(super) fn text(&self) -> String {
