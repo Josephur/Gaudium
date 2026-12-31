@@ -839,7 +839,7 @@ whole budget, and a Direct alias serves the lanes asked or refuses to start. The
 admits and reports with the per-slot figure; the slots together never exceed the total. A split that
 leaves part of the budget unused (whole chunks per slot) is logged at start with the nearest totals that
 split exactly. A total below one chunk per slot is refused at start with the smallest total that works.
-An embedding model's context is its input limit and is not split.
+An embedding model's context is split the same way: a slot's share is the longest input it takes.
 
 The API reports the split: `context_length` in `GET /v1/models` and `n_ctx` elsewhere are one slot's
 share, and `meta.context_budget` (also in `info` of `GET /gaudium/engine`) is
@@ -928,4 +928,13 @@ python3 tools/quality/check_embeddings.py --url http://127.0.0.1:8080 --model my
 ```
 
 Clients that send one text after the other share tiles too: behind an answer the card waits up to 3 ms for the
-clients just answered. A client alone never waits.
+clients just answered. A client alone never waits. At most `--parallel` requests share a read: with one slot
+every request is read by itself, and its texts still share tiles. The slots cost no card memory of their own;
+the context of one slot does.
+
+To compare two loads, keep the record of the first and check the second against it:
+
+```bash
+python3 tools/quality/check_embeddings.py --url $URL --slots 1 --clients 16 --out one.json
+python3 tools/quality/check_embeddings.py --url $URL --slots 16 --clients 16 --same-as one.json --rate
+```
