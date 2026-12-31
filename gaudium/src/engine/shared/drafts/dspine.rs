@@ -2546,7 +2546,7 @@ impl DSpine {
                         } else {
                             // the FP8 readout: one power-of-two scale per draft row
                             let (w8, sc, hit) = self.fp8_quantise(
-                                "ds_W_lmd",
+                                super::draft_vocab::readout_cache_name(spec, self.cfg.nvd),
                                 &dst,
                                 self.cfg.nvd as usize,
                                 spec.hidden as usize,

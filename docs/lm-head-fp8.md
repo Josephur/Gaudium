@@ -24,7 +24,8 @@ BF16 remains the default. The default recipes retain their previous fingerprints
 - **One matrix on the card.** DFlash2 always reads the matrix of the load. DSpine reads it when both run FP8
   (`--draft-fp8`), for its proposals and for the base scores of its serial refinement. It keeps its own
   cast scale and a channel table of 2 bytes a row. A BF16 DSpine beside an FP8 output layer keeps a BF16 copy
-  of the matrix, because its format is what the load named.
+  of the matrix, because its format is what the load named. Qwen3-8B takes that mix. Qwen3.8-27B with FP8 weights
+  refuses a BF16 DSpine and asks for `--draft-fp8 1`.
 - **The grid.** Gaudi 2's `fp8_143` is the 4-bit-exponent, 3-bit-mantissa format with bias 7 and
   largest finite value 240 (the top exponent is reserved). Gaudi Grimoire classifies the vendor
   bridge source as tier B. Its `maxFp8Val` and bias helper agree with Intel's format and scaling
