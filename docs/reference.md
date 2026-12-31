@@ -1595,7 +1595,12 @@ Engine environment variables:
                         on a Direct model, every other one runs unchanged while the
                         card notes when each vector core starts and stops, and the
                         others give the times of their queues. Programs with eDMA
-                        and no TPC signal always give queue times. Each process writes
+                        and no TPC signal always give queue times. So does a program
+                        that no marked step timed by its queues before, or that
+                        took under 500 us on the card: the check of the card's
+                        clock against the host's is not reliable for so short a
+                        capture. Start each window at an even step, e.g.
+                        0,2;14,2. Each process writes
                         <file>.<process id>, a line of JSON a program. Marked steps
                         take longer, their tokens are the same, and the load does not
                         count its memory traffic. The matrix engines give no signals:
