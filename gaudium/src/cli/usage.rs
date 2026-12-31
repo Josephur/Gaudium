@@ -133,8 +133,9 @@ pub(super) fn print_operator_reference() {
          \x20 gaudium --doctor                          Check Gaudi 2 host readiness without opening the\n\
          \x20                                           card (kernel >= 6.8 iommu=pt, wedged D-state\n\
          \x20                                           /dev/accel/accel* holders, /dev/infiniband/uverbs*\n\
-         \x20                                           accessibility, NIC pcs_link_toggles, and host\n\
-         \x20                                           sysctl/THP summary; respects --no-comm-layer).\n\
+         \x20                                           accessibility, NIC pcs_link_toggles, free 2 MiB\n\
+         \x20                                           blocks of host memory, and host sysctl/THP\n\
+         \x20                                           summary; respects --no-comm-layer).\n\
          \x20                                           Exit 0 clean, 2 warnings, 1 blocked\n\
          \x20 gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card\n\
          \x20                                           with the compiled kernels, checked bit for bit\n\

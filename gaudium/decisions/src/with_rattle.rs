@@ -1,6 +1,7 @@
 //! The decisions that a load makes while it plans its memory, and that exist in Rattle too
 //! (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` and `snapshot_slots.rt`). There each is proved never to panic and
-//! to keep what its contract says: bytes add up, what is granted fits, and one more would not.
+//! to keep what its contract says: bytes add up, what is granted fits, and one more would not. Beside them the free
+//! blocks of host memory that the preflight reports (`hostmem/free_blocks.rt`), which only ever warn.
 //!
 //! With the feature `rattle` the function of the topic asks here, and `GAUDIUM_RATTLE` says which language answers
 //! ([`gaudium_both::both`]). Without the feature its `_in_rust` twin answers alone, as it does from the moment the process
@@ -15,6 +16,7 @@
 mod asked {
     use gaudium_both::both::{self, Part, Same};
     use crate as v;
+    use gaudium_rattle::hostmem::free_blocks::{self as blocks, Unknown};
     use gaudium_rattle::safety::{snapshot_mem as mem, snapshot_slots as slots};
 
     /// What the Rust functions say where a number does not fit 64 bits. The library in Rattle answers that there is
@@ -51,6 +53,39 @@ mod asked {
 
     pub fn hc_budget_fits(budget: u64, pinned: u64, available: u64) -> bool {
         both::run(Part::SafetyCore, 24, || Same(v::hc_budget_fits_in_rust(budget, pinned, available)), || Same(mem::host_budget_fits(budget, pinned, available))).0
+    }
+
+    pub fn hp_free_blocks(status: &[u8], lists: &[u8], page_bytes: u64) -> Result<v::HpFreeBlocks, v::HpBlocksUnknown> {
+        let in_rattle = || match blocks::nodes(status, lists, page_bytes) {
+            Ok((order, nodes)) => Ok(v::HpFreeBlocks { order, nodes }),
+            Err(Unknown::PageSize) => Err(v::HpBlocksUnknown::PageSize),
+            Err(Unknown::Status) => Err(v::HpBlocksUnknown::Status),
+            Err(Unknown::Lists) => Err(v::HpBlocksUnknown::Lists),
+            Err(Unknown::NoZone) => Err(v::HpBlocksUnknown::NoZone),
+        };
+        both::run(Part::SafetyCore, status.len() + lists.len(), || Same(v::hp_free_blocks_in_rust(status, lists, page_bytes)), || Same(in_rattle())).0
+    }
+
+    pub fn hp_blocks_total(nodes: &[(u64, u64)]) -> u64 {
+        both::run(Part::SafetyCore, 16 * nodes.len(), || Same(v::hp_blocks_total_in_rust(nodes)), || Same(blocks::total(nodes))).0
+    }
+
+    pub fn hp_blocks_check(free: Option<u64>) -> v::HpBlocksVerdict {
+        let in_rattle = || match blocks::check(free) {
+            0 => v::HpBlocksVerdict::HpBlocksFree,
+            1 => v::HpBlocksVerdict::HpBlocksNone,
+            _ => v::HpBlocksVerdict::HpBlocksUnknown,
+        };
+        both::run(Part::SafetyCore, 8, || Same(v::hp_blocks_check_in_rust(free)), || Same(in_rattle())).0
+    }
+
+    pub fn hp_overall_of(block: bool, warn: bool, free: v::HpBlocksVerdict) -> v::HpOverall {
+        let in_rattle = || match blocks::overall(block, warn, free as u8) {
+            0 => v::HpOverall::HpPass,
+            1 => v::HpOverall::HpWarn,
+            _ => v::HpOverall::HpBlock,
+        };
+        both::run(Part::SafetyCore, 3, || Same(v::hp_overall_of_in_rust(block, warn, free)), || Same(in_rattle())).0
     }
 }
 

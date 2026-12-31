@@ -2129,6 +2129,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/rattle/rt/src/hostmem/`
 
 - `admission.rt`: Shared pre-load host memory admission arithmetic (`gaudium_base::hostmem::admission`)
+- `free_blocks.rt`: Whether the host has a free block of memory for an open of the card, as `gaudium_decisions::host_preflight` reads it from the texts of `/proc/self/status` and …
 
 ### `gaudium/rattle/rt/src/media/`
 
@@ -2230,7 +2231,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/rattle/src/hostmem/`
 
 - `admission.rs`: The host memory admission decisions of `gaudium_base::hostmem::admission`, as `rt/src/hostmem/admission.rt` implements and proves them
-- `mod.rs`: Pre-load host memory admission decisions from `rt/src/hostmem.rt`
+- `free_blocks.rs`: The free blocks of host memory of `gaudium_decisions::host_preflight`, as `rt/src/hostmem/free_blocks.rt` reads and judges them
+- `mod.rs`: Pre-load host memory admission decisions, and the free blocks for an open, from `rt/src/hostmem.rt`
 
 ### `gaudium/rattle/src/media/`
 
@@ -2437,7 +2439,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `hbm_budget.rs`: Whether a load fits in the card's memory, and the ledger of what each category uses
 - `heap_meter.rs`: Which counter a freed or resized heap block is charged to
 - `host_cache.rs`: The prompt cache in host memory: what is saved, read, evicted and restored, and how copies are packed
-- `host_preflight.rs`: Whether the host is ready before the card is opened
+- `host_preflight.rs`: Whether the host is ready before the card is opened, and what the kernel lists of its free blocks of memory
 - `host_vision.rs`: The vision tower on the host processor: placement, working memory and admission
 - `inkling2.rs`: Inkling 2: the schedule of its looped layers, residual states, rings, dimension checks and row sizes
 - `inkling2_fp8.rs`: Inkling 2 with FP8 weights, FP8 K/V cache and FP8 drafter: rows, lanes and the choice of layers
@@ -2780,7 +2782,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/card/src/synapse/preflight/`
 
 - `report.rs`: What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor
-- `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs and the PCS counters
+- `scan.rs`: What the preflight reads of the host: the kernel release, the IOMMU domain, the holders of the device, uverbs, the PCS counters and the free blocks of memory
 
 ### `gaudium/card/src/synapse/upload/`
 
