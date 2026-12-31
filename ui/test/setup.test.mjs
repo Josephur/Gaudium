@@ -36,6 +36,19 @@ test('features carry the server\'s spare NIC mark, whether or not the profile of
     ['Mind reader', true, false, false],
   ]);
   assert.ok(features({ taps:7 }).every(f => f.on && !f.spareNic), 'an older server sends no mark');
+  // a model started with `--mind-reader <id>=off` arrives with bit 4 in `taps` and `disabled`:
+  // Mind reader is available and unchecked, and toggling bit 4 switches it on and off
+  const startOff = { taps:7, disabled:4 };
+  assert.deepEqual(features(startOff, startOff.disabled, 7).map(f => [f.label, f.available, f.on]), [
+    ['Context radar', true, true],
+    ['Observatory', true, true],
+    ['Mind reader', true, false],
+  ]);
+  assert.deepEqual(features(startOff, startOff.disabled ^ 4, 7).map(f => [f.label, f.available, f.on]), [
+    ['Context radar', true, true],
+    ['Observatory', true, true],
+    ['Mind reader', true, true],
+  ]);
 });
 test('a load waits for a busy engine, can be stopped, and reports every other error at once', async () => {
   const fail = status => Object.assign(new Error('HTTP ' + status), { status });

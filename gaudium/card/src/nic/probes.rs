@@ -224,10 +224,21 @@ pub fn of_configured(id: Option<&str>) -> Option<Arc<ProbeSet>> {
     of_options(super::options::configured(), id)
 }
 
-fn of_options(o: &super::options::Options, id: Option<&str>) -> Option<Arc<ProbeSet>> {
+/// [`of_model`] when model `id`'s mind-reader switch on the model screen is on.
+pub fn of_when_enabled(id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    let path = super::options::configured().probes_when_enabled(id)?;
+    of_path(&path, id)
+}
+
+/// [`of_model`] evaluated against explicit options `o` (for per-model `/props`).
+pub fn of_options(o: &super::options::Options, id: Option<&str>) -> Option<Arc<ProbeSet>> {
     let path = o.probes_for(id)?;
-    if !super::options::probes_auto(&path) {
-        return loaded(&path);
+    of_path(&path, id)
+}
+
+fn of_path(path: &Path, id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    if !super::options::probes_auto(path) {
+        return loaded(path);
     }
     let made = CALIBRATED.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id.map(str::to_string)).cloned()?;
     loaded(&made)

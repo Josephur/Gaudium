@@ -244,12 +244,7 @@ pub fn check_and_note_process_nic_policy(
             FeatureAsk::ExplicitForModel
         }
     };
-    let probes_explicit = opts.probes_by_model.iter().any(|(m, _)| m == model_id);
-    let mind_reader = if probes_explicit {
-        FeatureAsk::ExplicitForModel
-    } else {
-        ask_global(opts.probes_file.is_some())
-    };
+    let mind_reader = mind_reader_ask(opts, crate::nic::options::configured(), model_id, several);
     let steer_explicit = opts.steer_by_model.iter().any(|(m, _)| m == model_id);
     let steering_nic = if steer_explicit {
         FeatureAsk::ExplicitForModel
@@ -270,6 +265,27 @@ pub fn check_and_note_process_nic_policy(
         crate::nic::options::note_off(u.flag, u.why.clone());
     }
     Ok(decision)
+}
+
+fn mind_reader_ask(
+    active: &crate::nic::options::Options,
+    configured: &crate::nic::options::Options,
+    model_id: &str,
+    several: bool,
+) -> FeatureAsk {
+    if active.probes_for(Some(model_id)).is_none() {
+        FeatureAsk::Off
+    } else if configured
+        .probes_by_model
+        .iter()
+        .any(|(m, p)| m == model_id && !crate::nic::options::probes_off(p))
+    {
+        FeatureAsk::ExplicitForModel
+    } else if several {
+        FeatureAsk::ServerDefault
+    } else {
+        FeatureAsk::ExplicitForModel
+    }
 }
 
 #[cfg(test)]
@@ -347,5 +363,30 @@ mod tests {
             assert!(!dec.nic_cores_available_for_tools);
             assert!(dec.options_off.is_empty());
         }
+    }
+
+    #[test]
+    fn per_model_mind_reader_off_and_on_map_to_expected_rule8_feature_asks() {
+        use crate::nic::options::{for_disabled, Options, PROBES_AUTO, PROBES_OFF, PROBES_ON};
+        let cfg = Options {
+            probes_file: Some(PROBES_AUTO.into()),
+            probes_by_model: vec![
+                ("flash".into(), PROBES_OFF.into()),
+                ("pinned".into(), PROBES_ON.into()),
+            ],
+            ..Options::default()
+        };
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "flash", true), FeatureAsk::Off);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "flash", false), FeatureAsk::Off);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "nano", true), FeatureAsk::ServerDefault);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "nano", false), FeatureAsk::ExplicitForModel);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "pinned", true), FeatureAsk::ExplicitForModel);
+
+        let global_off = Options {
+            probes_file: Some(PROBES_OFF.into()),
+            ..Options::default()
+        };
+        assert_eq!(mind_reader_ask(&global_off, &global_off, "flash", false), FeatureAsk::Off);
+        assert_eq!(mind_reader_ask(for_disabled(4), &cfg, "pinned", true), FeatureAsk::Off);
     }
 }

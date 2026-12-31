@@ -1336,6 +1336,11 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             return gaudium::server::images::serve(cfg, &serve_flags);
         }
     }
+    if !managed_registry {
+        for (id, _) in &gaudium::nic::options::configured().probes_by_model {
+            gaudium::server::require_model_alias(&cfg.models, id)?;
+        }
+    }
     // Live managed starts check the installed patches once the registry has bound every owner.
     if !managed_registry || cfg.mock_engine.is_some() {
         gaudium::weight_patch::options().validate_aliases(&cfg, direct.ids.each_ref().map(Vec::as_slice))?;

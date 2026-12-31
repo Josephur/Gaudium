@@ -337,7 +337,7 @@ pub(super) fn print_operator_reference() {
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
          \x20                       default: the one nearest to four fifths of the depth)\n\
-         \x20 --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]\n\
+         \x20 --mind-reader [on | auto | off | <probes file> | <model id>=on|auto|off|<probes file>]\n\
          \x20                       Off by default. Needs a staged NIC profile:\n\
          \x20                       --direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
@@ -351,11 +351,14 @@ pub(super) fn print_operator_reference() {
          \x20                       are not for, is handled the same way; graphs as for\n\
          \x20                       --context-radar), tokens and speed stay as they are. A plain file is\n\
          \x20                       for every model it was made for; <model id>=<file>\n\
-         \x20                       (repeatable, one per id) gives a model probes of its own, and a\n\
-         \x20                       model with neither has the mind reader off (/props says why).\n\
+         \x20                       (repeatable, one per id) gives a model probes of its own,\n\
+         \x20                       <model id>=on turns it on for that model (taking the plain file\n\
+         \x20                       when one fits, else auto), <model id>=off leaves it off at start,\n\
+         \x20                       and the model page can switch it on or off per model (/props\n\
+         \x20                       reports each model's state).\n\
          \x20                       A one-lane Direct model that the plain file does not fit, or\n\
          \x20                       that it was not calibrated for, runs as with auto. With no file, or with\n\
-         \x20                       auto, a Direct model makes its own probes the first time\n\
+         \x20                       on or auto, a Direct model makes its own probes the first time\n\
          \x20                       gaudium --serve loads it (at most 160 built-in prompts and\n\
          \x20                       300 s, before the load is ready; never inside a request) and\n\
          \x20                       keeps them in <model dir>-gaudium-pc/probes.json, keyed on the\n\

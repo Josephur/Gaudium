@@ -493,7 +493,12 @@ pub(super) fn restore_with(
     // TODO(proof #1217): every alias the command line names is served or was skipped as
     // an accepted registration, no saved record alone fails a start, and a start refused here arms
     // no trial for `commit`.
-    let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
+    let mut named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
+    for (id, _) in &crate::nic::options::configured().probes_by_model {
+        if !named.iter().any(|n| n == id) {
+            named.push(id.clone());
+        }
+    }
     let trial = restore_checked(cfg, &base, selection, &context::capacity_for, &|cfg, selection, skipped| {
         let was_skipped = |id: &str| skipped.iter().any(|entry| entry.id == id);
         for id in &named {

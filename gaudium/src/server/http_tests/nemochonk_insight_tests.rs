@@ -420,3 +420,158 @@ fn nemochonk_http_staggered_insight_switch_and_reuse() {
         assert_eq!(h.state.slot.lock().unwrap().switches, 2);
     }
 }
+
+#[test]
+fn mind_reader_per_model_start_option_model_page_and_props_status() {
+    if !in_interleave_child() {
+        return;
+    }
+    let dir = super::nemochonk::checkpoint(NANO_PARAMS);
+    let h_probe = service(1, &dir.0);
+    let hidden = crate::engine::insight::hidden_width(&h_probe.state.models[0].spec);
+    drop(h_probe);
+    let mut h = service(1, &dir.0);
+    {
+        let st = Arc::get_mut(&mut h.state).unwrap();
+        let ids = ["short".to_owned(), "long".to_owned()];
+        let h6 = dir.0.join("h6");
+        std::fs::write(&h6, []).unwrap();
+        for (_, own) in &mut st.cfg.per_model {
+            own.cards = Some("01:00.0".into());
+            own.direct_family = None;
+            own.test_load = Some(|m, cfg| {
+                assert_eq!(
+                    cfg.probes_file.is_some(),
+                    options::get().probes_for(Some(&m.id)).is_some(),
+                    "engine_config_of probes_file must agree with active model options for {}",
+                    m.id
+                );
+                open(m, cfg).0
+            });
+        }
+        let aliases = crate::server::direct::DirectAliases {
+            ids: &ids,
+            h6,
+            profile: None,
+        };
+        crate::server::direct::prepare(&mut st.cfg, [None, None, None, None, None, Some(&aliases)]).unwrap();
+        let routes = crate::server::direct::routes_of(
+            &st.cfg,
+            [None, None, None, None, None, Some(aliases)],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        st.comparison = Some(crate::server::direct::Comparison::Aliases(routes));
+    }
+
+    let file = std::env::temp_dir().join(crate::observatory::new_id());
+    std::fs::write(&file, crate::nic::probes::tests::file(hidden as usize, 1)).unwrap();
+    crate::nic::probes::load(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    options::configure(options::Options {
+        radar: true,
+        observatory: true,
+        probes_file: Some(file),
+        probes_by_model: vec![("short".into(), options::PROBES_OFF.into())],
+        ..Default::default()
+    });
+    // Also verify `with_configured_for` scopes startup / speculative planning per alias cleanly:
+    options::begin_load();
+    options::with_configured_for("short", || {
+        assert!(!options::get().asks_probes());
+        assert_eq!(options::get().probes_for(Some("short")), None);
+    });
+    options::with_configured_for("long", || {
+        assert!(options::get().asks_probes());
+        assert!(options::get().probes_for(Some("long")).is_some());
+    });
+    assert!(options::load_notes().is_empty());
+
+    // 1. Model page (`setup`): `short` offers mind reader (`taps == 7`) unchecked (`disabled == 4`),
+    //    while `long` offers mind reader (`taps == 7`) checked (`disabled == 0`).
+    let (code, setup_raw) = h.post("/gaudium/engine", r#"{"action":"setup"}"#);
+    assert_eq!(code, 200, "{setup_raw}");
+    let setup_json = json::parse_json(&setup_raw).unwrap();
+    let profiles = at(&setup_json, &["profiles"]).as_array().unwrap();
+    assert_eq!(at(&profiles[0], &["taps"]).as_u64(), Some(7));
+    assert_eq!(at(&profiles[0], &["disabled"]).as_u64(), Some(4));
+    assert_eq!(at(&profiles[1], &["taps"]).as_u64(), Some(7));
+    assert_eq!(at(&profiles[1], &["disabled"]).as_u64(), Some(0));
+
+    let check_props = |h: &Harness, model: &str, want_on: bool, want_why: Option<&str>| {
+        let (st, raw) = h.get(&format!("/props?model={model}"));
+        assert_eq!(st, 200, "{raw}");
+        let p = json::parse_json(&raw).unwrap();
+        assert_eq!(
+            at(&p, &["insight", "mind_reader", "enabled"]).as_bool(),
+            Some(want_on),
+            "{model}: {raw}"
+        );
+        match want_why {
+            Some(substr) => assert!(
+                s(&p, &["insight", "mind_reader", "unavailable"]).contains(substr),
+                "{model}: {raw}"
+            ),
+            None => assert!(
+                at(&p, &["insight", "mind_reader", "probes"])
+                    .as_array()
+                    .is_some_and(|a| !a.is_empty()),
+                "{model}: {raw}"
+            ),
+        }
+    };
+
+    // 2. Before any load, `/props` reports each model's own mind-reader state.
+    check_props(&h, "short", false, Some("--mind-reader <model id>=off"));
+    check_props(&h, "long", true, None);
+
+    // 3. Load `short` with its startup default (`short=off`): 0 probe frames, and `/props?model=long`
+    //    stays `enabled: true` even while `short` (with mind reader disabled) is resident!
+    load(&h, 0);
+    check_props(&h, "short", false, Some("--mind-reader <model id>=off"));
+    check_props(&h, "long", true, None);
+    let sock = send_raw(&h.state, CHAT, &request("short", "hello", 8, true, true, false));
+    read_stream(sock, vec![], true, 8, false);
+
+    // 4. Turn mind reader ON for `short` from the model page (`disabled_taps: 0`) and reload.
+    let settle = |h: &Harness, id: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, body) = h.get("/gaudium/engine");
+            let e = json::parse_json(&body).unwrap();
+            if s(&e, &["resident"]) == id
+                && s(&e, &["state"]) == "ready"
+                && at(&e, &["load", "active"]).as_bool() == Some(false)
+            {
+                return;
+            }
+            assert!(Instant::now() < deadline, "{body}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let (code, body) = h.post(
+        "/gaudium/engine",
+        r#"{"action":"load","model":"short","disabled_taps":0,"client":"tab-1"}"#,
+    );
+    assert_eq!(code, 200, "{body}");
+    settle(&h, "short");
+    check_props(&h, "short", true, None);
+    let sock = send_raw(&h.state, CHAT, &request("short", "hello", 8, true, true, false));
+    read_stream(sock, vec![], true, 8, true);
+
+    // 5. Turn mind reader OFF for `long` from the model page (`disabled_taps: 4`) and reload:
+    //    `long` reports `enabled: false` ("turned off for this model") and emits 0 probe frames,
+    //    while `/props?model=short` still reports `short` as `enabled: true`!
+    let (code, body) = h.post(
+        "/gaudium/engine",
+        r#"{"action":"load","model":"long","disabled_taps":4,"client":"tab-1"}"#,
+    );
+    assert_eq!(code, 200, "{body}");
+    settle(&h, "long");
+    check_props(&h, "long", false, Some("turned off for this model"));
+    check_props(&h, "short", true, None);
+    let sock = send_raw(&h.state, CHAT, &request("long", "hello", 8, true, true, false));
+    read_stream(sock, vec![], true, 8, false);
+}

@@ -1177,7 +1177,9 @@ pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Re
         prepare(cfg, one.each_ref().map(Option::as_ref))?;
         super::super::check_draft_format_of(cfg, id)?;
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
-        Ok(engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0)
+        Ok(crate::nic::options::with_configured_for(id, || {
+            engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0
+        }))
     })())
 }
 
@@ -1259,7 +1261,9 @@ fn plan_as_set_with(
         super::super::check_draft_format_of(cfg, id).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
-        let engine = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0;
+        let engine = crate::nic::options::with_configured_for(id, || {
+            engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0
+        });
         let pending = scales_to_come(cfg, &engine);
         let routes = crate::engine::fp8_pack::with_tables_to_come(pending.clone(), || {
             planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], lanes_ready, capacity)
@@ -1269,7 +1273,9 @@ fn plan_as_set_with(
         if pending.is_some() {
             crate::engine::first_scales::check_calibration_plan(&engine, &format!("Direct alias {id}"), capacity)?;
         }
-        let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
+        let (mut engine, _) = crate::nic::options::with_configured_for(id, || {
+            engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir))
+        });
         route.configure(&mut engine);
         Ok(Plan { bytes, engine })
     }))
@@ -1428,17 +1434,25 @@ fn log_prefill_commit(q4: &[String]) -> Result<(), String> {
 pub(super) fn choose_probes(cfg: &ServerConfig, id: &str) -> Result<(), String> {
     use crate::nic::options;
     let o = options::configured();
-    let Some(file) = o.probes_file.as_deref().filter(|p| !options::probes_auto(p)) else {
+    let Some(file) = o
+        .probes_file
+        .as_deref()
+        .filter(|p| !options::probes_auto(p) && !options::probes_on(p) && !options::probes_off(p))
+    else {
         return Ok(());
     };
-    if o.probes_by_model.iter().any(|(m, _)| m == id) {
+    if o.probes_by_model
+        .iter()
+        .any(|(m, p)| m == id && !options::probes_off(p) && !options::probes_on(p))
+    {
         return Ok(());
     }
     let entry = cfg.models.iter().find(|m| m.id == id).ok_or("missing Direct alias")?;
     let spec = crate::engine::model_spec(&entry.dir)?;
     let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, served_max_ctx(cfg, id, &entry.dir));
     let why = crate::engine::insight::calibrate::foreign(&qcfg, file, crate::engine::insight::hidden_width(&spec), spec.n_layers)?;
-    if let (true, Some(why)) = (options::set_own_probes(id, why.is_some()), why) {
+    let changed = options::set_own_probes(id, why.is_some());
+    if let (true, false, Some(why)) = (changed, o.probes_off_for(id), why) {
         eprintln!("[server] model {id}: {} {} is not for this model ({why}); it makes its own probes at its first load", options::PROBES_FLAG, file.display());
     }
     Ok(())
@@ -1882,34 +1896,37 @@ pub(in crate::server) fn routes_of(
         }
         let mut profiles = std::collections::BTreeSet::new();
         for id in *ids {
-            let entry = cfg
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or("missing Direct alias")?;
-            let plan = q3_config(cfg, id, &entry.dir)?;
-            let profile = nic_profile_of(cfg, id, profile.clone());
-            let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
-            profiles.extend(profile.clone().map(|p| (p, routed)));
-            if routed {
-                crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
-            }
-            if plan.lanes > 1 && !plan.embed_mode {
-                let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
-                routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
-                continue;
-            }
-            let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some());
-            let images = plan.vision_max_patches > 0;
-            routes.insert(
-                id.clone(),
-                Route::planned(id, bytes, |bytes| Route::DSpine {
-                    h6: h6.clone(),
-                    profile: profile.clone(),
-                    images,
-                    bytes,
-                })?,
-            );
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                let plan = q3_config(cfg, id, &entry.dir)?;
+                let profile = nic_profile_of(cfg, id, profile.clone());
+                let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
+                profiles.extend(profile.clone().map(|p| (p, routed)));
+                if routed {
+                    crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
+                }
+                if plan.lanes > 1 && !plan.embed_mode {
+                    let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
+                    routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
+                    return Ok(());
+                }
+                let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some());
+                let images = plan.vision_max_patches > 0;
+                routes.insert(
+                    id.clone(),
+                    Route::planned(id, bytes, |bytes| Route::DSpine {
+                        h6: h6.clone(),
+                        profile: profile.clone(),
+                        images,
+                        bytes,
+                    })?,
+                );
+                Ok(())
+            })?;
         }
         for (p, routed) in profiles.iter().filter(|_| preflight) {
             direct::worker::preflight_dspine(h6, p, *routed)?;
@@ -1921,36 +1938,39 @@ pub(in crate::server) fn routes_of(
         }
         let mut need_preflight = false;
         for id in ids {
-            let entry = cfg
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or("missing Direct alias")?;
-            need_preflight = true;
-            let (plan, mut spec) = q4_config(cfg, id, &entry.dir)?;
-            direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let profile = profile.clone();
-            if plan.lanes > 1 {
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                need_preflight = true;
+                let (plan, mut spec) = q4_config(cfg, id, &entry.dir)?;
+                direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
+                let profile = profile.clone();
+                if plan.lanes > 1 {
+                    routes.insert(
+                        id.clone(),
+                        Route::planned(id, direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some()), |(bytes, beside)| Route::Q4Batch {
+                            h6: h6.clone(),
+                            profile,
+                            bytes,
+                            beside: Some(beside),
+                        })?,
+                    );
+                    return Ok(());
+                }
+                let options = q4_options
+                    .get(id)
+                    .and_then(|o| *o)
+                    .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
+                let bytes = options.verifier_bytes(&spec, &plan, profile.is_some());
                 routes.insert(
                     id.clone(),
-                    Route::planned(id, direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some()), |(bytes, beside)| Route::Q4Batch {
-                        h6: h6.clone(),
-                        profile,
-                        bytes,
-                        beside: Some(beside),
-                    })?,
+                    Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
                 );
-                continue;
-            }
-            let options = q4_options
-                .get(id)
-                .and_then(|o| *o)
-                .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
-            let bytes = options.verifier_bytes(&spec, &plan, profile.is_some());
-            routes.insert(
-                id.clone(),
-                Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
-            );
+                Ok(())
+            })?;
         }
         if need_preflight && preflight {
             // (lanes without a profile are checked behind [`leave_out_images`], which may add some)
@@ -1964,15 +1984,18 @@ pub(in crate::server) fn routes_of(
             return Err("--mg-direct-model needs an H6 file".into());
         }
         for id in ids {
-            let entry = cfg
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or("missing Direct alias")?;
-            let qcfg = mg_config(cfg, id, &entry.dir)?;
-            use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
-            let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
-            routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                let qcfg = mg_config(cfg, id, &entry.dir)?;
+                use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
+                let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
+                routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+                Ok(())
+            })?;
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -1983,12 +2006,15 @@ pub(in crate::server) fn routes_of(
             return Err("--g4-direct-model needs an H6 file".into());
         }
         for id in ids {
-            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            use crate::engine::gemma4::direct::{serving_bytes, serving_lanes};
-            let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) };
-            routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let ctx = served_max_ctx(cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+                use crate::engine::gemma4::direct::{serving_bytes, serving_lanes};
+                let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) };
+                routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+                Ok(())
+            })?;
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -1999,13 +2025,16 @@ pub(in crate::server) fn routes_of(
             return Err("--ik2-direct-model needs an H6 file".into());
         }
         for id in ids {
-            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let nic = nic_profile_of(cfg, id, profile.clone());
-            let bytes = crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some());
-            routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let ctx = served_max_ctx(cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+                crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
+                let nic = nic_profile_of(cfg, id, profile.clone());
+                let bytes = crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some());
+                routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
+                Ok(())
+            })?;
         }
     }
     if let Some(DirectAliases { ids, h6, profile }) = nc {
@@ -2014,85 +2043,88 @@ pub(in crate::server) fn routes_of(
         }
         use crate::engine::nemochonk::runtime::engine as nc_engine;
         for id in ids {
-            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
-                o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
-            }) {
-                return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
-            }
-            if !own.is_some_and(|o| o.own_mtp) && own.and_then(|o| o.draft_model.as_deref()).is_some() {
-                return Err(format!(
-                    "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
-                ));
-            }
-            let explicit_budgets = if cfg.mock_engine.is_some()
-                || (cfg!(test) && !crate::engine::direct_hbm::has_test_probes())
-            {
-                let pci_list = nc_engine::resolve_cards_list(qcfg.cards.as_deref())
-                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
-                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
-                Some(
-                    parsed
-                        .into_iter()
-                        .map(crate::engine::nemochonk::cards::placement::CardBudget::test_hl225)
-                        .collect(),
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+                let ctx = served_max_ctx(cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+                if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
+                    o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
+                }) {
+                    return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
+                }
+                if !own.is_some_and(|o| o.own_mtp) && own.and_then(|o| o.draft_model.as_deref()).is_some() {
+                    return Err(format!(
+                        "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
+                    ));
+                }
+                let explicit_budgets = if cfg.mock_engine.is_some()
+                    || (cfg!(test) && !crate::engine::direct_hbm::has_test_probes())
+                {
+                    let pci_list = nc_engine::resolve_cards_list(qcfg.cards.as_deref())
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    Some(
+                        parsed
+                            .into_iter()
+                            .map(crate::engine::nemochonk::cards::placement::CardBudget::test_hl225)
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                // before any card is opened, like the rule for the network engines below
+                let mut unhonoured = crate::engine::option_support::check_direct_served(
+                    &qcfg,
+                    crate::engine::option_support::DirectEngine::NemoChonk,
+                    &server_wide_options(cfg),
+                    crate::nic::options::several_models(),
                 )
-            } else {
-                None
-            };
-            // before any card is opened, like the rule for the network engines below
-            let mut unhonoured = crate::engine::option_support::check_direct_served(
-                &qcfg,
-                crate::engine::option_support::DirectEngine::NemoChonk,
-                &server_wide_options(cfg),
-                crate::nic::options::several_models(),
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            for u in &unhonoured {
-                eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
-            }
-            // Share the exact admission and placement inputs used by standalone Rust, CLI, and
-            // live launch (`nc_engine::place_load`), so registry admission and server routes never
-            // diverge on verify width, MTP staging, formats, or per-card budgets.
-            let plan = nc_engine::place_load(&qcfg, profile.as_deref(), id, false, explicit_budgets);
-            routes.insert(
-                id.clone(),
-                Route::planned(id, plan, |placed| {
-                    for u in &placed.nic_policy.options_off {
-                        eprintln!(
-                            "[server] model '{id}' ({}-card): disabling {} ({})",
-                            placed.cards, u.flag, u.why
-                        );
-                    }
-                    let per_card_bytes = placed.per_card_bytes();
-                    let per_card_usable = placed.per_card_usable();
-                    let bytes = placed.card_bytes();
-                    let route_profile = if placed.nic_policy.nic_cores_available_for_tools {
-                        profile.clone()
-                    } else {
-                        None
-                    };
-                    Route::NemoChonk {
-                        formats: placed.formats,
-                        alias: id.clone(),
-                        h6: h6.clone(),
-                        profile: route_profile,
-                        bytes,
-                        per_card_bytes,
-                        per_card_usable,
-                        cards: placed.plan.cards,
-                        transport: placed.plan.transport,
-                        options_off: {
-                            unhonoured.extend(placed.nic_policy.options_off);
-                            unhonoured
-                        },
-                    }
-                })?,
-            );
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                for u in &unhonoured {
+                    eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
+                }
+                // Share the exact admission and placement inputs used by standalone Rust, CLI, and
+                // live launch (`nc_engine::place_load`), so registry admission and server routes never
+                // diverge on verify width, MTP staging, formats, or per-card budgets.
+                let plan = nc_engine::place_load(&qcfg, profile.as_deref(), id, false, explicit_budgets);
+                routes.insert(
+                    id.clone(),
+                    Route::planned(id, plan, |placed| {
+                        for u in &placed.nic_policy.options_off {
+                            eprintln!(
+                                "[server] model '{id}' ({}-card): disabling {} ({})",
+                                placed.cards, u.flag, u.why
+                            );
+                        }
+                        let per_card_bytes = placed.per_card_bytes();
+                        let per_card_usable = placed.per_card_usable();
+                        let bytes = placed.card_bytes();
+                        let route_profile = if placed.nic_policy.nic_cores_available_for_tools {
+                            profile.clone()
+                        } else {
+                            None
+                        };
+                        Route::NemoChonk {
+                            formats: placed.formats,
+                            alias: id.clone(),
+                            h6: h6.clone(),
+                            profile: route_profile,
+                            bytes,
+                            per_card_bytes,
+                            per_card_usable,
+                            cards: placed.plan.cards,
+                            transport: placed.plan.transport,
+                            options_off: {
+                                unhonoured.extend(placed.nic_policy.options_off);
+                                unhonoured
+                            },
+                        }
+                    })?,
+                );
+                Ok(())
+            })?;
         }
     }
     Ok(routes)
