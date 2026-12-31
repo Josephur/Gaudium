@@ -660,18 +660,24 @@ fn own_span(buf: Buffers, p: &RowsPlan) -> Result<Span> {
 }
 
 /// The instruction windows a session holds, by their bytes. Each takes 16 command pages for as long
-/// as the session lives, and the forms of a step launch the same kernels.
-#[derive(Default)]
-struct Code(Vec<(Vec<u8>, StagedKernel)>);
+/// as the session lives, and the forms of a step launch the same kernels. The windows a part had before it
+/// found no room stay here too, for the parts behind it.
+struct Code<W = StagedKernel>(Vec<(Vec<u8>, W)>);
 
 impl Code {
-    // TODO(proof #1217): two kernels share a window exactly when their bytes are equal.
     fn stage(&mut self, s: &mut DagSession, k: &Authenticated<'_>) -> Result<StagedKernel> {
-        let image = k.image();
+        self.window(k.image(), || s.stage_kernel(k))
+    }
+}
+
+impl<W: Copy> Code<W> {
+    /// The window that holds `image`: the one there is, or the one that `stage` makes.
+    // TODO(proof #1217): two kernels share a window exactly when their bytes are equal.
+    fn window(&mut self, image: Vec<u8>, stage: impl FnOnce() -> Result<W>) -> Result<W> {
         if let Some((_, held)) = self.0.iter().find(|(bytes, _)| *bytes == image) {
             return Ok(*held);
         }
-        let staged = s.stage_kernel(k)?;
+        let staged = stage()?;
         self.0.push((image, staged));
         Ok(staged)
     }
@@ -1872,7 +1878,7 @@ impl Setup {
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
-        let (mut pairs, mut code) = (vec![], Code::default());
+        let (mut pairs, mut code) = (vec![], Code(vec![]));
         // (lanes that decode apart have verify widths of their own)
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| self.lanes.is_none() && !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
@@ -2365,6 +2371,13 @@ fn if_room<T>(made: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// The prompt block of a load, as [`block::Block::prepare`] `made` it: `None` where its route words, its commands
+/// or the code of its kernels found no room. Every prompt is then read tile by tile.
+fn block_if_room<T>(rows: u64, made: Result<Option<T>>) -> Result<Option<T>> {
+    let made = if_room(made).map_err(|e| format!("Direct prompt block of {rows} rows: {e}"))?;
+    Ok(made.flatten())
+}
+
 /// The route words of a step that needs `needed` bytes of them: its `own`, where it is prepared again, or those
 /// that `take` gets from the arena (`None`: the arena is full). [`decisions::route_words_to_take`], proved in
 /// `safety/load_parts.rt`.
@@ -2565,8 +2578,9 @@ impl<'a, 'b> Resident<'a, 'b> {
         Ok(all)
     }
 
-    /// The prompt block, behind everything else: a load without the command pages for it reads its
-    /// prompts tile by tile.
+    /// The prompt block, behind every program a load needs: a load without room for its commands or the code
+    /// of its kernels reads its prompts tile by tile. Its programs are gone then. The route words and the windows
+    /// it had by then stay taken, no more of either than a block that loads takes.
     fn add_block(&mut self, setup: &Setup, loaded: &[u64]) -> Result<()> {
         let Some(own) = &setup.block else { return Ok(()) };
         let Some(tile) = own.tile(&setup.plans, loaded) else {
@@ -2577,16 +2591,14 @@ impl<'a, 'b> Resident<'a, 'b> {
         s.lease.verify()?;
         let before = s.s.free_command_pages();
         let rows = own.rows();
-        match block::Block::prepare(s, tile, own, matches!(self.draft, Proposer::Flash(_))) {
-            Ok(block) => {
-                s.block = Some(block);
-                let free = s.s.free_command_pages();
-                eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: {} command pages, {free} free", before.saturating_sub(free));
-            }
-            Err(e) if short_of_pages(&e.to_string()) => {
-                eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room in the command pages ({before} free), left out");
-            }
-            Err(e) => return Err(format!("Direct prompt block of {rows} rows: {e}").into()),
+        let made = block::Block::prepare(s, tile, own, matches!(self.draft, Proposer::Flash(_)));
+        s.block = block_if_room(rows, made)?;
+        let free = s.s.free_command_pages();
+        let taken = before.saturating_sub(free);
+        if s.block.is_some() {
+            eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: {taken} command pages, {free} free");
+        } else {
+            eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room in the command pages ({before} free), left out ({taken} pages hold code of its kernels)");
         }
         Ok(())
     }
@@ -2974,6 +2986,60 @@ mod setup_tests {
         // (the programs a load needs have no such way out: the refusal reaches the load, and gives the card back)
         for why in CODE_WINDOW_REFUSALS {
             assert!(!short_of_pages(why) && !short_of_pages(&format!("Direct prompt width T64: {why}")), "{why}");
+        }
+    }
+
+    /// A prompt block that finds room for some of its kernels only: the load goes on without it, the windows it
+    /// had by then serve the parts behind it, and nothing is staged twice. A block that fails for any other
+    /// reason, or leaves something behind, ends the load.
+    #[test]
+    fn a_prompt_block_without_room_for_its_code_is_left_out() {
+        // a session with `room` windows left, which refuses the next one before it changes anything
+        struct Pool { room: usize, made: usize }
+        impl Pool {
+            fn stage(&mut self, code: &mut Code<usize>, kernels: &[u8], why: &str) -> Result<Vec<usize>> {
+                let windows = kernels.iter().map(|&k| code.window(vec![k], || {
+                    self.room = self.room.checked_sub(1).ok_or(why)?;
+                    self.made += 1;
+                    Ok(self.made)
+                }));
+                windows.collect()
+            }
+        }
+        const TILE: [u8; 2] = [1, 2];
+        const BLOCK: [u8; 4] = [2, 3, 4, 5];
+        for why in CODE_WINDOW_REFUSALS {
+            for room in 0..=3 {
+                let (mut pool, mut code) = (Pool { room: 2 + room, made: 0 }, Code(vec![]));
+                let tile = pool.stage(&mut code, &TILE, why).unwrap();
+                let block = block_if_room(2048, pool.stage(&mut code, &BLOCK, why).map(Some)).unwrap();
+                assert_eq!(block.is_some(), room == 3, "{room} windows");
+                // what it had stays, and no more than a block that loads takes
+                assert_eq!((pool.room, pool.made, code.0.len()), (0, 2 + room, 2 + room));
+                // the tiles have their code, and a part behind it takes none for what is there
+                assert_eq!(pool.stage(&mut code, &TILE, why).unwrap(), tile);
+                assert_eq!(pool.stage(&mut code, &BLOCK[..1 + room], why).unwrap().len(), 1 + room);
+                assert_eq!(pool.made, 2 + room);
+            }
+        }
+        assert_eq!(block_if_room::<()>(2048, Ok(None)).unwrap(), None);
+        assert_eq!(block_if_room::<()>(2048, Err(format!("prepare block: {NO_PAGES}").into())).unwrap(), None);
+        for why in [
+            "TPC kernel code readback mismatch",
+            "route words of a prompt block differ",
+            "a prompt block without its workspace or its state copies",
+            "block of 2048 rows, launch 3: unexpected completion plan: []",
+            "DAG session tainted by previous hardware or transfer error",
+            "kernel digest mismatch",
+            STOPPED_BETWEEN_PROGRAMS,
+        ] {
+            let e = block_if_room::<()>(2048, Err(why.into())).unwrap_err().to_string();
+            assert_eq!(e, format!("Direct prompt block of 2048 rows: {why}"));
+        }
+        for why in CODE_WINDOW_REFUSALS.into_iter().chain([NO_PAGES]) {
+            let lost = super::super::cleanup::finish(Err(why.into()), "release a prompt block", Err("a program is lost".into()));
+            let e = block_if_room::<()>(2048, lost).unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains("a program is lost"), "{e}");
         }
     }
 

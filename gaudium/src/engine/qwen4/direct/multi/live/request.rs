@@ -1430,6 +1430,34 @@ mod tests {
         }
     }
 
+    // The kept positions are prepared before the prompt block, on whole blocks. A load that then finds no room for
+    // the block reads the same rows tile by tile, keeps the same positions and resumes at them.
+    #[test]
+    fn a_prompt_without_its_block_is_read_tile_by_tile() {
+        const TILES: [usize; 4] = [32, 64, 128, 512];
+        const WITH: [usize; 5] = [32, 64, 128, 512, 2048];
+        let limit = 262_144;
+        for len in (1..6_000).step_by(173).chain([2_048, 4_096, 6_144, 8_192, 65_536, 200_000, limit]) {
+            let prompt: Vec<i32> = (0..len).map(|i| (i % 91) as i32).collect();
+            let [with, without] = [&WITH[..], &TILES].map(|wide| {
+                let mut kept = table(&WITH);
+                [0, 1].map(|_| read(&mut kept, &prompt, &[], wide, limit))
+            });
+            for ((resume, blocks), (from, tiles)) in with.iter().zip(&without) {
+                assert_eq!(resume, from, "{len} rows");
+                assert!(tiles.iter().all(|t| t.1 <= 512), "{len} rows");
+                // every row once and in order, up to the prompt's end
+                for pass in [blocks, tiles] {
+                    assert_eq!(pass.iter().fold(*from, |at, t| { assert_eq!(t.0, at); at + t.2 }), len);
+                }
+                // the tiles end wherever a block does, so the state there is the same
+                let ends: BTreeSet<usize> = tiles.iter().map(|t| t.0 + t.2).collect();
+                assert!(blocks.iter().all(|b| ends.contains(&(b.0 + b.2))), "{len} rows");
+            }
+            assert!(len < 40_000 || with[0].1.iter().any(|b| b.1 == 2048), "{len} rows");
+        }
+    }
+
     // The next turn's opening ends on any row, so its last stop lies behind it. A request that arrives
     // waits for one block, and the turn itself goes on as behind a cold read.
     #[test]
