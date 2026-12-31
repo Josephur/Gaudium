@@ -413,6 +413,9 @@ mod tests {
         // `main` hands `term_flag()` to cancellable generation, `on_term_signal` writes
         // `TERM_FLAG` and `term_requested` reads it: all three must be the same atomic (the test
         // never sets it, other tests in this process read it)
+        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        assert!(std::ptr::eq(term_flag(), &SIGNAL_STATE.term_flag));
+        #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
         assert!(std::ptr::eq(term_flag(), &TERM_FLAG));
     }
 
@@ -461,7 +464,7 @@ mod tests {
         const ALONE: &str = "TEST_KEPT_SIGNALS";
         if std::env::var_os(ALONE).is_none() {
             // (the actions hold for the whole process)
-            let run = std::process::Command::new(std::env::current_exe().unwrap())
+            let run = crate::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", std::thread::current().name().unwrap()])
                 .env(ALONE, "1")
                 .output()

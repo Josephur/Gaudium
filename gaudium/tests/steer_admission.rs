@@ -5,6 +5,9 @@
 //! Never opens a card: pins a nonexistent card control node and clears grant variables.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::model_spec::ModelFamily;
 use gaudium::steer::{apply_status_for, apply_status_for_direct};
@@ -166,7 +169,7 @@ impl Scratch {
     }
 
     fn stderr(&self, args: &[&str]) -> (Option<i32>, String) {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)

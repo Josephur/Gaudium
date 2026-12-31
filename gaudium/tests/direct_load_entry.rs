@@ -1,6 +1,9 @@
 //! Hardware-free integration tests for the shared standalone Direct loader (`engine::load_engine`
 //! and `engine::DirectLoad`) matched against the CLI standalone modes.
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::direct_target::DirectTarget;
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
@@ -101,7 +104,7 @@ impl Drop for Scratch {
 }
 
 fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -156,11 +159,12 @@ impl Children {
             let dir = std::env::temp_dir().join(format!("gaudium-direct-entry-child-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let (path, log) = (dir.join("gaudium"), dir.join("started"));
-            let real = env!("CARGO_BIN_EXE_gaudium");
+            let real = bin_path::gaudium();
             fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n",
+                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n",
+                    real.display(),
                     log.display(),
                 ),
             )
@@ -759,7 +763,7 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
     assert!(said.contains("REFUSED") && said.contains("is not the gaudium program of this build"), "{said}");
     assert_eq!(runs(), 2);
 
-    let gaudium = PathBuf::from(env!("CARGO_BIN_EXE_gaudium"));
+    let gaudium = bin_path::gaudium();
     let said = client(&dir, &h6, &[("GAUDIUM_CHILD_PROGRAM", &gaudium)]);
     assert!(said.contains("ADMITTED"), "{said}");
     assert_eq!(runs(), 1);
