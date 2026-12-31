@@ -149,7 +149,9 @@ class CheckEmbeddings(unittest.TestCase):
 
     def test_a_wrong_request_must_be_refused_for_its_token(self):
         few = ("--pooling", "last", "--max-tokens", "16")
-        for wrong in (dict(message="the card is busy"), dict(type="worker_error", code=500), dict(type="worker_error"), dict(code=500),
+        right = "input[1][0] token id -1 is out of vocabulary range 0..9"
+        other = [[right], {"why": right}, right.replace("[1][0]", "[0][0]"), right.replace("-1", "-10"), right[:-1], right + " or busy", "no: " + right]
+        for wrong in (*(dict(message=m) for m in other), dict(message="the card is busy"), dict(type="worker_error", code=500), dict(type="worker_error"), dict(code=500),
                       dict(code="400"), dict(code=400.0), dict(type=None), dict(message=None)):
             status, out = self.run_against(False, *few, wrong_id=wrong)
             self.assertEqual((status, out.count("a wrong token id: only 0 of 4 requests were refused for it")), (1, 1), (wrong, out))

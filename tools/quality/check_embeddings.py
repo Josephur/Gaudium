@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import json
 import random
+import re
 import statistics
 import sys
 import time
@@ -139,7 +140,7 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
     """Clients at once with a pooling each, one to three texts a request, and between them requests that are
     refused or abandoned. `alone`: the vectors of every pooling. Returns the vectors compared, the lengths that
     differ and the requests that were refused as they should be."""
-    rnd, wrong = random.Random(seed + 2), "token id -1 is out of vocabulary range"
+    rnd, wrong = random.Random(seed + 2), re.compile(r"input\[1\]\[0\] token id -1 is out of vocabulary range 0\.\.[1-9][0-9]*")
     texts, poolings = texts_of(lengths, seed, vocab), list(alone)
     jobs = [(turn, rnd.choice(poolings), rnd.sample(range(len(texts)), rnd.randint(1, min(3, len(texts))))) for turn in range(clients * 8)]
 
@@ -152,7 +153,7 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
             try:
                 client.embed([texts[order[0]], [-1]], pooling)
             except Refused as e:
-                return 0, [], int(e.says(type="invalid_request_error") and wrong in str(e.error.get("message")))
+                return 0, [], int(e.says(type="invalid_request_error") and isinstance(why := e.error.get("message"), str) and bool(wrong.fullmatch(why)))
             return 0, [], 0
         got = client.embed([texts[i] for i in order], pooling)
         return len(order), differing(lengths, order, got, alone[pooling]), 0
