@@ -387,8 +387,8 @@ pub(super) mod tests {
 
     /// Code at 65,522 tokens keeps few drafts in its first three steps and most of them from there on. With the most drafts in
     /// every step it is fast, as it was before steps were priced by their rows: at the true price the balance does not pay for
-    /// the fourth one. A request that then takes plain steps, or fewer drafts, prepares programs for that: 9, 8 and 7 % longer
-    /// on the card for 5,2 / 4,1 / 6,4 with preparations (#1534). Now it takes no longer than with the most drafts alone, however
+    /// the fourth one. A request that then takes plain steps, or fewer drafts, prepares programs for that: 9, 7 and 6 % longer
+    /// on the card for 5,2 / 6,4 / 4,1 with preparations (#1534). Now it takes no longer than with the most drafts alone, however
     /// far the end of the context length is. Two cases are left: 4,1 where one draft looks better behind the three poor steps,
     /// and 6,4 where too few tokens are left at the length to be sure of the preparation.
     #[test]
