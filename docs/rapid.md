@@ -22,7 +22,7 @@ Use the exact `--model` selector below on `plan`, `init`, and `run` (`next` inhe
 
 | `--model` | Checkpoint (cards) | Resolved formats | What you can change | Default rows / ctx | Replay mode (longest card-verified) |
 |---|---|---|---|---|---|
-| `nano` | NemoChonk Nano (1) | FP8-V2 experts, BF16 elsewhere | Order, `tile`, `pipeline`, `chain`, `time`, `--baseline`, `.c` TPC kernels | 1,024 / 8,192 | Quick (1,048,576) |
+| `nano` | NemoChonk Nano (1) | FP8-V2 experts, BF16 elsewhere | Order, `tile`, `pipeline`, `chain`, `time`, `--baseline`, `.c` and `.s` TPC kernels | 1,024 / 8,192 | Quick (1,048,576) |
 | `flash` | NemoChonk Flash (4) | FP8-V2 experts, BF16 elsewhere | Same as `nano` | 1,024 / 8,192 | Quick (8,192) |
 | `gemma4` | Gemma 4 E2B (1) | BF16 weights & KV | Order (`priority` or `order`) only | 1,024 / 4,096 | Whole fill (131,072) |
 | `gemma4-e4b` | Gemma 4 E4B (1) | BF16 weights & KV | Order only | 1,024 / 4,096 | Whole fill (131,072) |
@@ -160,14 +160,26 @@ Set `GAUDIUM_DIRECT_PLANNER` to a trusted local build (`tools/rattle/planner bui
 ```sh
 tools/rapid kernels
 tools/rapid kernel nc_relu2_gaudi2.o edit1.c edit2.c --out "$work/k"
+# Hand-scheduled assembly, also in the place of a C kernel:
+tools/rapid kernel nc_relu2_gaudi2.o edit1.c edit1.s --out "$work/ka"
 # Or sweep a C macro on one source:
 tools/rapid kernel nc_relu2_gaudi2.o edit.c --sweep UNROLL=1,2,4 --out "$work/ks"
-# Or build all changed TPC .c files from a commit active in a capture:
+# Or build all changed TPC .c and .s files from a commit active in a capture:
 tools/rapid changes "$KERNEL_COMMIT" --active "$KERNELS_TSV" --out "$work/kc"
 tools/rapid run prefill --model nano --variants "$work/k/variants.json" --prepare-only
 ```
 
-Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are supported (`.s` assembly is not yet supported). Targets absent from the latest matching control capture are refused unless `--allow-unbound` is passed.
+Keep generated `build` records intact. Sources are single `.c` or `.s` files under 2 MiB. Targets absent from the latest matching control capture are refused unless `--allow-unbound` is passed.
+
+**Assembly sources (`.s`).** `kernel`, `changes`, `live check` and `live try` take them, and the objects go through the same `.text` limit, `S0` hazard scan and SHA-384 pin as those from C.
+
+- A target that `kernels.mk` builds from a `.s` file keeps its own recipe. A `.s` file for a target built from C gets the assembler flags of the engine's own assembly kernels (`tpc-clang -cc1as`). A `.c` file for an assembly target is refused.
+- Put everything into one file. The assembler has no preprocessor and reads a line such as `#include` or `#if` as a comment, so Rapid refuses those, `.include` and `-D` selectors (`--sweep`, `--define`). Write one file for each version.
+- The only file a source may name is itself, `.incbin "TARGET_gaudi2.s"` in `.section .source`. See `kernels/tpc/lbf16_4e_asm_pf_gaudi2.s`. You can test a source without that line, with a warning, but `live promote` refuses it before it writes anything, also with `--force`, because the pin check of the engine reads the source from the object.
+- `changes` compares each object with the pin that the commit binds to that target. The same digest elsewhere in the engine does not count.
+- The output of `live check --save-asm` shows how the compiler scheduled a kernel, but it does not assemble as it is. The assembler wants one instruction a line with four slots (`load; scalar; vector; store`, `nop` for an empty one) and registers without `%`.
+- The compiler keeps the distance in instructions between a result and its use, the assembler does not. No check here finds a use that comes too early, and the [simulator](kernel-sim.md) models the numerics, not the timing. Rapid finds only a read of `S0` right behind a load-unit move into it, for C and assembly alike, and the engine checks scalar addresses again at load. The card's exact output check decides.
+- `live promote` copies a `.s` winner over a `.s` kernel. It refuses to change a kernel's language and names the steps: add the file, change its rule in `kernels.mk`, update the pin.
 
 ### Commands and key options
 
@@ -193,7 +205,7 @@ Keep generated `build` records intact. Only `.c` TPC sources under 2 MiB are sup
 
 ## Live session (all models, single-card & multi-card real-time mode)
 
-For interactive or adaptive search without a 20-candidate batch cap, keep a model loaded on a yielding card grant and send one candidate at a time (one command in, one compact JSON line out). `nano` and `flash` run on `rapid-stage` across `1..8` cards (`--cards`, `--pipeline`, switches, orders, and TPC `.c`/`.o` kernels); all other Direct models (`gemma4`, `gemma4-e4b`, `gemma4-12b`, `gemma4-31b`, `inkling2`, `muse`, `qwen3`, `qwen3.6`, `qwen3.8`, `holo4-27b`, `holo4-35b`, `qwen4`) run on `rapid-family` on 1 card in BF16 (priority weights and captured `.order` schedules; unsupported switches, kernels, or `--cards > 1` are refused cleanly).
+For interactive or adaptive search without a 20-candidate batch cap, keep a model loaded on a yielding card grant and send one candidate at a time (one command in, one compact JSON line out). `nano` and `flash` run on `rapid-stage` across `1..8` cards (`--cards`, `--pipeline`, switches, orders, and TPC `.c`/`.s`/`.o` kernels); all other Direct models (`gemma4`, `gemma4-e4b`, `gemma4-12b`, `gemma4-31b`, `inkling2`, `muse`, `qwen3`, `qwen3.6`, `qwen3.8`, `holo4-27b`, `holo4-35b`, `qwen4`) run on `rapid-family` on 1 card in BF16 (priority weights and captured `.order` schedules; unsupported switches, kernels, or `--cards > 1` are refused cleanly).
 
 **1. Start a session** (use `--prepare-only` first to verify off card; add `--reload` to reload automatically after clean queue yields when health passes):
 ```bash
@@ -215,12 +227,12 @@ tools/rapid live workload <SID> prefill --prefix 245760 --rows 1024 --samples 3 
 tools/rapid live workload <SID> prefill --prefix 0 --rows 4096 --tile 1024 --pipeline 4 --samples 3
 ```
 
-**3. Audit `.c` kernel edits off card before spending a try** (`tpc-clang -S` with exact `kernels.mk` `-x c++` flags: checks `.text` bytes vs 64 KiB cap, VLM local-memory `st_l_v`/`ld_l_v` counts separated by immediate vs register addressing, `set_indx`, `nop`, hardware loop depth `>= 4` `#1321` risk, and Small-VLM 16 KiB errors; pass a directory to `--save-asm` when checking multiple kernels):
+**3. Audit `.c` and `.s` kernel edits off card before spending a try** (`tpc-clang -S` with exact `kernels.mk` `-x c++` flags, or the `.s` source as written: checks `.text` bytes vs 64 KiB cap, VLM local-memory `st_l_v`/`ld_l_v` counts separated by immediate vs register addressing, `set_indx`, `nop`, hardware loop depth `>= 4` `#1321` risk, and Small-VLM 16 KiB errors; pass a directory to `--save-asm` when checking multiple kernels):
 ```bash
 tools/rapid live check v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c [--save-asm /tmp/asm] [--json]
 ```
 
-**4. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.o` kernel — combinable):
+**4. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.s`/`.o` kernel — combinable):
 ```bash
 tools/rapid live try <SID> --id pri-m128 --priority '{"matrix":128,"depth":32}'
 tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
@@ -234,13 +246,13 @@ tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/e
 tools/rapid live control <SID>
 tools/rapid live status <SID>
 tools/rapid live stop <SID>
-# Export winning .o + .c + SHA256SUMS + MANIFEST.md from a verified exact try:
+# Export winning .o + source + SHA256SUMS + MANIFEST.md from a verified exact try:
 tools/rapid live export-kernels <SID> <seq-or-id> <out-dir>
-# Promote winning .c sources into a clean worktree, update Rust .text pins & direct_sources.txt, and list affected families:
+# Promote winning .c or .s sources into a clean worktree, update Rust .text pins & direct_sources.txt, and list affected families:
 tools/rapid live promote <SID> <seq-or-id> <worktree>
 ```
 
-> **Pin authentication rule:** Compiled `.o` objects from a live session cannot be laid over `--kernels` of an already-built release — the server refuses any kernel whose `.text` SHA-384 pin differs from the binary's Rust pins. Always confirm twice with a fresh control (reversed order + held-out prompt), run `tools/rapid live promote <SID> <seq> <worktree>` to copy the `.c` sources and update all Rust pins and `kernels/tpc/direct_sources.txt`, build a staged release (`g2r stage <worktree> --quick`), verify full-model token equality in every format and model family that loads the kernel (FP8 and BF16, without and with drafts), open an issue and draft PR, run the `AGENTS.md §5` ladder (`8K..250K`, both orders), run the suite, get review, and merge. Both `live-top20.md`, `live stop`, and `tools/rapid report` print these steps whenever an exact candidate beats control beyond drift.
+> **Pin authentication rule:** Compiled `.o` objects from a live session cannot be laid over `--kernels` of an already-built release — the server refuses any kernel whose `.text` SHA-384 pin differs from the binary's Rust pins. Always confirm twice with a fresh control (reversed order + held-out prompt), run `tools/rapid live promote <SID> <seq> <worktree>` to copy the sources and update all Rust pins and `kernels/tpc/direct_sources.txt`, build a staged release (`g2r stage <worktree> --quick`), verify full-model token equality in every format and model family that loads the kernel (FP8 and BF16, without and with drafts), open an issue and draft PR, run the `AGENTS.md §5` ladder (`8K..250K`, both orders), run the suite, get review, and merge. Both `live-top20.md`, `live stop`, and `tools/rapid report` print these steps whenever an exact candidate beats control beyond drift.
 
 ---
 
@@ -255,7 +267,7 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 
 **Good at. Use it first for these.**
 
-- Screening many versions of one prefill or decode program on one model load: operation order (`priority` weights or a custom Python scheduler via `order`) on every model, plus chaining, issue order, tile width, tiles in flight, and replaced `.c` TPC kernels on NemoChonk.
+- Screening many versions of one prefill or decode program on one model load: operation order (`priority` weights or a custom Python scheduler via `order`) on every model, plus chaining, issue order, tile width, tiles in flight, and replaced `.c` and `.s` TPC kernels on NemoChonk.
 - Rejecting a wrong program in seconds (bit-exact final-logit check against the control on real tokens) and deduplicating candidates that compile to the same program.
 - Screening a changed program over a long real text (`--replay`, `1 + N` checked positions per 4,096-token block, 33 by default) and getting a first closeness screen for new arithmetic (equal-token share, KL lower bound, perplexity ratio).
 

@@ -19,7 +19,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
     os.environ.pop(name, None)
 sys.path.insert(0, str(TOOLS))
-from rapid_lib import adapter, captures, facts, live, orders, placement, plans, promote, results, scope
+from rapid_lib import adapter, captures, facts, kernels, live, orders, placement, plans, promote, results, scope
 
 
 def run(*args, success=True):
@@ -44,6 +44,25 @@ def elf(bits=32, symbol=b".text", code=b"Z"*64):
         struct.pack_into("<II",data,offset,index-1,3 if index==1 else 1)
         struct.pack_into("<II" if bits==32 else "<QQ",data,offset+(16 if bits==32 else 24),start,len(content))
     return bytes(data)
+
+
+def assembled(code, source=None):
+    """An object with the sections that tpc-clang -cc1as writes. It holds a source only when the .s file embeds one."""
+    parts = [(b"", 0, b""), (b".strtab", 3, b""), (b".text", 1, code), (b".tpc_compiler", 1, b"tpc-clang -cc1as"),
+             (b".KernelInfo", 1, b"KERNELINFOBEGIN KERNELINFOEND"), (b".tpc_metadata", 1, bytes(262))]
+    if source is not None:
+        parts.append((b".source", 1, source))
+    parts.append((b".symtab", 2, bytes(32)))
+    names = b"".join(name + b"\0" for name, _, _ in parts)
+    parts[1] = (b".strtab", 3, names)
+    body, table = bytearray(52), b""
+    for name, kind, content in parts:
+        body += bytes(-len(body) % 16)
+        table += struct.pack("<10I", names.index(name + b"\0"), kind, 0, 0, len(body) if kind else 0, len(content), 0, 0, 1, 0)
+        body += content
+    body += bytes(-len(body) % 16)
+    body[:52] = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 1, 0, 1, 0, 0, len(body), 0, 52, 0, 0, 40, len(parts), 1)
+    return bytes(body) + table
 
 
 def log(status="ok", times="90000,90001", end="100010,100020"):
@@ -2737,6 +2756,331 @@ sys.stdin.readline()
         self.assertIn("Next Steps: Lead Confirmed Win(s) to `main`", s_cmd.stderr)
         self.assertIn(f"tools/rapid live export-kernels {sid} 1", s_cmd.stderr)
         self.assertIn(f"tools/rapid live promote {sid} 1", s_cmd.stderr)
+
+    def assembly_repo(self):
+        """A committed engine tree with one C and one assembly kernel, and a stand-in for tpc-clang."""
+        repo = self.temp / "asm-repo"
+        tpc = repo / "kernels/tpc"
+        engine = repo / "gaudium/src/engine"
+        tpc.mkdir(parents=True)
+        engine.mkdir(parents=True)
+        for name in ("kernels/Makefile", "kernels/tpc/kernels.mk"):
+            (repo / name).write_bytes((TOOLS.parent / name).read_bytes())
+        # The rules name headers as prerequisites, which make looks for.
+        for hdr in (TOOLS.parent / "kernels/tpc").glob("*.h"):
+            (tpc / hdr.name).write_bytes(hdr.read_bytes())
+        (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) {}\n")
+        (tpc / self.ASM).write_text(self.asm("nop", self.ASM))
+        (tpc / "direct_sources.txt").write_text(
+            f"object {self.ASM[:-2]}.o {self.ASM}\nobject nc_relu2_gaudi2.o nc_relu2_gaudi2.c\n"
+            + "".join(f"source {hashlib.sha256((tpc/n).read_bytes()).hexdigest()} {n}\n"
+                      for n in (self.ASM, "nc_relu2_gaudi2.c")))
+        # The object's text follows the code of the source that the command names, not its comments.
+        compiler = self.temp / "fake-tpc-clang"
+        compiler.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, json, pathlib, re, sys\n"
+            f"sys.path.insert(0, {str(TOOLS / 'tests')!r})\n"
+            "from test_rapid import RapidTest, assembled, elf\n"
+            "tpc, out, *cmd = sys.argv[1:]\n"
+            f"with open({str(self.temp / 'commands')!r}, 'a') as f: f.write(json.dumps(cmd) + '\\n')\n"
+            "names = [a for a in cmd if a.endswith(('.c', '.s'))]\n"
+            "assert len(names) == 1 and (names[0][-1] == 's') == (cmd[1] == '-cc1as'), cmd\n"
+            "source = (pathlib.Path(tpc) / names[0]).read_bytes()\n"
+            "code = RapidTest.fake_code(source.decode())\n"
+            "held = re.search(r'^\\s*\\.incbin \"(.+)\"$', source.decode(), re.M)\n"
+            "held = (pathlib.Path(tpc) / held[1]).read_bytes() if held else None\n"
+            "blob = assembled(code, held) if names[0].endswith('.s') else elf(code=code)\n"
+            "pathlib.Path(out).write_bytes(b'NOP' if '-S' in cmd else blob)\n")
+        compiler.chmod(0o755)
+        self.pin_file = engine / "pins.rs"
+        self.commit(repo, "base")
+        return repo, compiler
+
+    ASM = "lbf16_4e_asm_pf_gaudi2.s"
+    ASSEMBLE = "tpc-clang -cc1as -triple tpc -target-cpu gaudi2 -filetype obj -instr-compress".split()
+
+    @staticmethod
+    def asm(body, name):
+        return f"\t.text\nmain:\n\t{body}\n.section .source\n\t.incbin \"{name}\"\n"
+
+    @staticmethod
+    def fake_code(source):
+        return hashlib.sha256(re.sub(r"//.*\n", "", source).encode()).digest() * 2
+
+    @classmethod
+    def fake_pin(cls, source):
+        return hashlib.sha384(cls.fake_code(source)).hexdigest()
+
+    def commit(self, repo, message, pins=None):
+        # One pin for each source as the stand-in compiles it, unless the test binds others.
+        made = {p.stem + ".o": self.fake_pin(p.read_text()) for p in sorted((repo / "kernels/tpc").glob("*.[cs]"))}
+        self.pin_file.write_text("".join(f'def("{obj}", pin("{pin}"));\n' for obj, pin in {**made, **(pins or {})}.items()))
+        git = ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+        if not (repo / ".git").exists():
+            subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "add", "-A"], check=True)
+        subprocess.run([*git, "commit", "-qm", message], check=True)
+        return adapter.revision(repo, "HEAD")
+
+    def test_stale_s0_scan_matches_the_engine_check(self):
+        # The words of a_read_of_s0_right_behind_a_move_into_it_is_found in gaudium/tests/direct_kernel_sources.rs.
+        def word(lo, hi):
+            return lo.to_bytes(16, "little") + hi.to_bytes(16, "little")
+        move_lo, load_lo = 0x18_0011_0000_0000_00fc, 0x3f_0000_0000_0007_e000_4dbf_9b24
+        move_s0, move_s3 = (word(move_lo, hi) for hi in (0x3_e000_0000_0015_0170, 0x3_e000_0000_0015_0d70))
+        load_s0, load_s3 = (word(load_lo, hi) for hi in (0x3_e000_0040_0038_1100, 0x3_e000_0040_0038_110c))
+        store_s0 = word(0x7_e000_0000_00fc, 0x400_e008_0000_007c_0000)
+        idle = word(0x7_e000_0000_00fc, 0x3_e000_0000_007c_0000)
+        self.assertEqual(plans.stale_s0(idle + move_s0 + load_s0), 64)
+        self.assertEqual(plans.stale_s0(move_s0 + store_s0), 32)
+        for good in (move_s3 + load_s3 + idle, move_s0 + idle + load_s0, move_s3 + load_s0 + store_s0):
+            self.assertIsNone(plans.stale_s0(good))
+            self.assertEqual(plans.machine_text(elf(code=good)), good)
+        # Two half instructions in one word, as tpc-clang -instr-compress assembled this pair.
+        half_move, half_load = 0x3 | 5 << 18 | 0x40 << 10, 0x3 | 0x40 << 2
+        self.assertEqual(plans.stale_s0(word(half_move, half_load)), 0)
+        bad = self.temp / "bad.o"
+        bad.write_bytes(elf(code=move_s0 + load_s0))
+        with self.assertRaisesRegex(ValueError, "reads S0 at 0x20"):
+            live.precompiled_kernel("nc_relu2_gaudi2.o", bad)
+
+    def test_assembly_kernels_build_next_to_c(self):
+        import argparse
+        repo, compiler = self.assembly_repo()
+        rev = adapter.revision(repo, "HEAD")
+        edit_c, edit_s, native = self.temp / "edit.c", self.temp / "edit.s", self.temp / "native.s"
+        edit_c.write_text("void main(void) { /* edit */ }\n")
+        # Comments may name what the assembler would not read.
+        edit_s.write_text("// #include \"x.h\"\n/* .include \"y\"\n#if 0 */\n" + self.asm("halt", "nc_relu2_gaudi2.s"))
+        native.write_text(self.asm("halt", self.ASM))
+
+        def build(target, *sources, sweep=None):
+            out = self.temp / f"out{len(list(self.temp.glob('out*')))}"
+            kernels.build(argparse.Namespace(target=target, sources=sources, sweep=sweep, out=out), repo, rev, compiler)
+            items = json.loads((out / "variants.json").read_text())
+            for item in items:
+                self.assertEqual(plans.kernel_files(item["kernel"], out)[1], item["kernel"]["pin"])
+            return [item["kernel"] for item in items]
+
+        made = build("nc_relu2_gaudi2.o", edit_c, edit_s)
+        self.assertEqual([k["source"] for k in made], ["k01.c", "k02.s"])
+        self.assertEqual([k["build"].split()[1] for k in made], ["kernels/tpc/nc_relu2_gaudi2.c"] * 2)
+        self.assertEqual(made[1]["build"].split()[2:], [*self.ASSEMBLE, "nc_relu2_gaudi2.s"])
+        self.assertEqual(made[1]["pin"], self.fake_pin(edit_s.read_text()))
+        self.assertEqual(build(self.ASM[:-2] + ".o", native)[0]["build"].split()[1:],
+                         ["kernels/tpc/" + self.ASM, *self.ASSEMBLE, self.ASM])
+        self.assertEqual(len(build("nc_relu2_gaudi2.o", edit_c)), 1)
+
+        with self.assertRaisesRegex(ValueError, "built from the assembly source"):
+            build(self.ASM[:-2] + ".o", edit_c)
+        with self.assertRaisesRegex(ValueError, "no -D selectors"):
+            build("nc_relu2_gaudi2.o", edit_s, sweep="A=1,2")
+        good = edit_s.read_text()
+        for line in ('#include "x.h"', " # if 0", '.include "x.s"', 'main2: .incbin "x"', f'.incbin "{self.ASM}"',
+                     '.incbin "nc_relu2_gaudi2.s", 4'):
+            edit_s.write_text(good + line + "\n")
+            with self.subTest(line=line), self.assertRaisesRegex(ValueError, "line 9 of the assembly source"):
+                build("nc_relu2_gaudi2.o", edit_s)
+        for name in ("edit.S", "edit.asm"):
+            (self.temp / name).write_text(good)
+            with self.assertRaisesRegex(ValueError, "must be a .c or .s file"):
+                build("nc_relu2_gaudi2.o", self.temp / name)
+
+    def test_changes_takes_assembly_edits_and_only_kernel_edits(self):
+        import argparse
+        repo, compiler = self.assembly_repo()
+        rev = adapter.revision(repo, "HEAD")
+        tpc = repo / "kernels/tpc"
+        out = self.temp / "changed"
+        args = argparse.Namespace(commit="HEAD", active=None, out=out)
+        (tpc / self.ASM).write_text(self.asm("halt", self.ASM))
+        (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) { /* edit */ }\n")
+        self.commit(repo, "edit both")
+        kernels.changes(args, repo, rev, compiler)
+        items = json.loads((out / "variants.json").read_text())
+        self.assertEqual([i["id"] for i in items], [self.ASM.removesuffix("_gaudi2.s"), "nc_relu2", "combined"])
+        for kernel in items[2]["kernels"]:
+            plans.kernel_files(kernel, out)
+        self.assertEqual(items[0]["kernel"]["build"].split()[1:12],
+                         ["kernels/tpc/" + self.ASM, *self.ASSEMBLE, self.ASM])
+        base = adapter.revision(repo, "HEAD")
+        args.out = self.temp / "refused"
+        (tpc / self.ASM).write_text('#include "x.h"\n' + self.asm("halt", self.ASM))
+        self.commit(repo, "needs a header")
+        with self.assertRaisesRegex(ValueError, "#include"):
+            kernels.changes(args, repo, base, compiler)
+        base = adapter.revision(repo, "HEAD")
+        (tpc / self.ASM).write_text(self.asm("nop", self.ASM))
+        with (tpc / "kernels.mk").open("a") as f:
+            f.write("# edit\n")
+        self.commit(repo, "recipe too")
+        with self.assertRaisesRegex(ValueError, "unchanged headers and recipes"):
+            kernels.changes(args, repo, base, compiler)
+
+    def test_changes_checks_the_pin_at_the_target_itself(self):
+        import argparse
+        repo, compiler = self.assembly_repo()
+        tpc = repo / "kernels/tpc"
+        native, other = self.ASM[:-2] + ".o", "nc_relu2_gaudi2.o"
+        base = adapter.revision(repo, "HEAD")
+        old = self.fake_pin((tpc / self.ASM).read_text())
+        edited = self.asm("halt", self.ASM)
+        new = self.fake_pin(edited)
+        args = argparse.Namespace(commit="HEAD", active=None, out=self.temp / "bound")
+        # The new digest is in the engine, but at another kernel. The edited one keeps its stale pin.
+        (tpc / self.ASM).write_text(edited)
+        self.commit(repo, "pin at the wrong target", {native: old, other: new})
+        with self.assertRaisesRegex(ValueError, f"{native} did not reproduce its pin.*{new[:16]}.*binds {old[:16]}"):
+            kernels.changes(args, repo, base, compiler)
+        # A pin that no kernel can be tied to does not count either.
+        self.pin_file.write_text(f'const LOST: [u8; 48] = pin("{new}");\n')
+        subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qam", "unbound",
+                        "--amend"], check=True)
+        with self.assertRaisesRegex(ValueError, f"can be tied to {native}"):
+            kernels.changes(args, repo, base, compiler)
+        self.assertFalse(args.out.exists())
+        # The original engine had this text at another kernel. For this target it is still a change.
+        subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+        (repo / "note").write_text("x")
+        base = self.commit(repo, "text known elsewhere", {other: new})
+        (tpc / self.ASM).write_text(edited)
+        self.commit(repo, "edit", {other: new})
+        kernels.changes(args, repo, base, compiler)
+        self.assertEqual([v["kernel"]["pin"] for v in json.loads((args.out / "variants.json").read_text())], [new])
+        # Only a comment changed, so this target runs the same text.
+        base = adapter.revision(repo, "HEAD")
+        (tpc / self.ASM).write_text("// note\n" + edited)
+        self.commit(repo, "comment", {other: new})
+        args.out = self.temp / "same"
+        with self.assertRaisesRegex(ValueError, "no instruction changes"):
+            kernels.changes(args, repo, base, compiler)
+
+    def test_promote_needs_the_winning_source_inside_an_assembly_object(self):
+        import contextlib
+        import io
+        repo, compiler = self.assembly_repo()
+        rev = adapter.revision(repo, "HEAD")
+        target = self.ASM[:-2] + ".o"
+        cache = self.temp / "cache"
+        plain = self.asm("halt", self.ASM)
+
+        def attempt(text, name="win.s"):
+            source = self.temp / name
+            source.write_text(text)
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                spec = live.compile_kernel(repo, rev, target, source, cache, compiler)
+            return spec, said.getvalue()
+
+        def ledger(spec):
+            path = self.temp / "win.jsonl"
+            path.write_text(json.dumps(live.enrich_ledger_entry(
+                dict(ok=True, cmd="try", seq=1, id="win", status="ok", exact=True),
+                live.build_try_request("win", kernel_specs=[spec]))) + "\n")
+            return path
+
+        def tree():
+            return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+        before = tree()
+
+        def refused(spec, reason):
+            for force in (False, True):
+                with self.assertRaisesRegex(ValueError, f"refusing to promote {target}.*{reason}"):
+                    promote.promote_try(ledger(spec), "1", repo, compiler=compiler, force=force)
+            self.assertEqual(tree(), before)
+
+        # Without the .source section: built for a test with a warning, never promoted.
+        bare, said = attempt("\t.text\nmain:\n\thalt\n", "bare.s")
+        self.assertIn("live promote refuses it", said)
+        self.assertIn(f'.incbin "{self.ASM}"', said)
+        refused(bare, "does not hold its source")
+        out = promote.export_kernels(ledger(bare), "1", self.temp / "export")
+        self.assertIn("cannot be promoted", Path(out["manifest"]).read_text())
+
+        # Two versions that differ in a comment have one pin and keep an object each.
+        first, said = attempt("// first\n" + plain, "first.s")
+        self.assertEqual(said, "")
+        second, _ = attempt("// second\n" + plain, "second.s")
+        self.assertEqual(first["pin"], second["pin"])
+        self.assertNotEqual(first["path"], second["path"])
+        for spec in (first, second):
+            self.assertEqual(plans.elf_section(Path(spec["path"]).read_bytes(), ".source"), Path(spec["source"]).read_bytes())
+        self.assertEqual(attempt("// first\n" + plain, "first.s")[0], first)
+
+        # The object of one version with the source of the other, as the shared cache once made it.
+        mixed = dict(second, path=first["path"], object_sha256=first["object_sha256"])
+        refused(mixed, "differs from the source file")
+        # The file changed after the try. --force skips the digest of the ledger, not this.
+        Path(first["source"]).write_text("// later\n" + plain)
+        with self.assertRaisesRegex(ValueError, "refusing to promote"):
+            promote.promote_try(ledger(first), "1", repo, compiler=compiler, force=True)
+        self.assertEqual(tree(), before)
+        promote.promote_try(ledger(second), "1", repo, compiler=compiler)
+        self.assertEqual((repo / "kernels/tpc" / self.ASM).read_bytes(), Path(second["source"]).read_bytes())
+
+    def test_live_assembly_check_try_export_and_promote(self):
+        repo, compiler = self.assembly_repo()
+        rev = adapter.revision(repo, "HEAD")
+        cross, native = self.temp / "cross.s", self.temp / "native.s"
+        cross.write_text(self.asm("lookup V1, V2; nop; nop; st_l_v 0x40, V1", "nc_relu2_gaudi2.s"))
+        native.write_text(self.asm("halt; nop; nop; nop", self.ASM))
+        native_o = self.ASM[:-2] + ".o"
+
+        # The source itself is audited, with one assembler run and no -S.
+        report = live.check_kernel(repo, rev, "nc_relu2_gaudi2.o", cross, compiler=compiler, save_asm=self.temp / "asm")
+        self.assertTrue(report["ok"], report)
+        self.assertEqual((report["nops"], report["st_l_v"], report["saved_asm"]), (2, 1, None))
+        self.assertFalse((self.temp / "asm").exists())
+        self.assertRegex(" ".join(report["warnings"]), "--save-asm wrote nothing.*16,384 B")
+        commands = [json.loads(line) for line in (self.temp / "commands").read_text().splitlines()]
+        self.assertEqual(commands, [[*self.ASSEMBLE, "nc_relu2_gaudi2.s"]])
+        bare = self.temp / "bare.s"
+        bare.write_text("main:\n\t.rept 2\n\tnop\n\t.endr\n")
+        warned = " ".join(live.check_kernel(repo, rev, "nc_relu2_gaudi2.o", bare, compiler=compiler)["warnings"])
+        self.assertRegex(warned, 'live promote refuses it.*.incbin "nc_relu2_gaudi2.s"')
+        self.assertIn("before macros", warned)
+        # The compiler writes NOP for C kernels.
+        self.assertEqual(live.check_kernel(repo, rev, "nc_relu2_gaudi2.o", repo / "kernels/tpc/nc_relu2_gaudi2.c",
+                                           compiler=compiler)["nops"], 1)
+        with self.assertRaisesRegex(ValueError, "no -D selectors"):
+            live.compile_kernel(repo, rev, "nc_relu2_gaudi2.o", cross, self.temp / "cache", compiler, ["-DA=1"])
+
+        specs = [live.compile_kernel(repo, rev, target, source, self.temp / "cache", compiler)
+                 for target, source in ((native_o, native), ("nc_relu2_gaudi2.o", cross))]
+        self.assertEqual([s["pin"] for s in specs], [self.fake_pin(p.read_text()) for p in (native, cross)])
+        ledger = self.temp / "ledger.jsonl"
+        with ledger.open("w") as f:
+            for seq, spec in enumerate(specs, 1):
+                f.write(json.dumps(live.enrich_ledger_entry(
+                    dict(ok=True, cmd="try", seq=seq, id=f"asm-{seq}", status="ok", exact=True),
+                    live.build_try_request(f"asm-{seq}", kernel_specs=[spec]))) + "\n")
+            both = [dict(specs[0], source=str(native)), dict(specs[1])]
+            f.write(json.dumps(dict(ok=True, cmd="try", seq=3, id="both", status="ok", exact=True,
+                                    kernels=live.kernel_provenance(both))) + "\n")
+        # Two sources with one name keep their language when the export renames the second.
+        (self.temp / "other").mkdir()
+        same = self.temp / "other/native.s"
+        same.write_bytes(cross.read_bytes())
+        self.assertEqual(promote._plan_export_source_names(
+            [dict(target=native_o, source=native), dict(target="nc_relu2_gaudi2.o", source=same)]),
+            ["native.s", "nc_relu2_gaudi2.s"])
+        out = promote.export_kernels(ledger, "both", self.temp / "export")
+        self.assertEqual([k["exported_source"] for k in out["kernels"]], ["sources/native.s", "sources/cross.s"])
+
+        # A winner in assembly never lands in a .c file, alone or beside a good one.
+        def tree():
+            return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+        before = tree()
+        for selector in ("2", "both"):
+            for force in (False, True):
+                with self.assertRaisesRegex(ValueError, "does not change the language"):
+                    promote.promote_try(ledger, selector, repo, compiler=compiler, force=force)
+        self.assertEqual(tree(), before)
+        promote.promote_try(ledger, "1", repo, compiler=compiler)
+        self.assertEqual((repo / "kernels/tpc" / self.ASM).read_bytes(), native.read_bytes())
+        self.assertIn(specs[0]["pin"], self.pin_file.read_text())
+        self.assertIn(f"source {specs[0]['source_sha256']} {self.ASM}", (repo / "kernels/tpc/direct_sources.txt").read_text())
 
     def test_live_start_multicard_and_all_models_resolution(self):
         # Default model/card pairing mirrors plan/run: 1..3 -> nano, 4..8 -> flash, flash -> 4 cards.
