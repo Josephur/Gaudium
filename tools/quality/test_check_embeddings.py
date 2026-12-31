@@ -93,6 +93,7 @@ class CheckEmbeddings(unittest.TestCase):
             self.assertEqual((status, out.count("against the other load"), out.count("rate:")), (0, 4, 3), out)
             with open(many) as f:
                 record = json.load(f)
+            self.assertEqual(record["wrong_token"], dict(sent=4, refused=4))
             self.assertEqual((record["passed"], record["plan"]["context"]["slots"], len(record["vectors"]["mean"])), (True, 16, 48))
             # every vector of the other load is another one
             status, out = self.run_against(False, "--same-as", one, shift=1)
@@ -139,11 +140,11 @@ class CheckEmbeddings(unittest.TestCase):
         # without a text of the slot's whole length nothing is said about its end
         status, out = self.run_against(False, *few[:-1], "2048")
         self.assertEqual((status, out.count("NOT CHECKED"), out.count("are refused as too long")), (0, 1, 0), out)
-        self.assertIn("no text of 4096", check_embeddings.check_limit(None, 4096, False, 1, 9))
+        self.assertIn("no text of 4096", check_embeddings.check_limit(None, 4096, False, 1, 9)[0])
 
     def test_a_wrong_request_must_be_refused_for_its_token(self):
         status, out = self.run_against(False, "--pooling", "last", "--max-tokens", "16", wrong_id="the card is busy")
-        self.assertEqual((status, out.count("only 0 of 4 wrong requests were REFUSED")), (1, 1), out)
+        self.assertEqual((status, out.count("a wrong token id: only 0 of 4 requests were refused for it")), (1, 1), out)
 
     def test_a_measurement_alone_compares_nothing(self):
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()) as why:

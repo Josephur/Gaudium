@@ -158,17 +158,17 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
 
 
 def check_limit(client, limit, read, seed, vocab):
-    """What is wrong with the end of a slot of `limit` tokens ("" if nothing): a text of that length was answered,
+    """What is wrong with the end of a slot of `limit` tokens ("" if nothing), and the server's error: a text of that length was answered,
     `read`, and one token more is refused for just that reason, with both numbers."""
     if not read:
-        return f"no text of {limit} tokens was read before"
+        return f"no text of {limit} tokens was read before", {}
     try:
         client.embed(texts_of([limit + 1], seed, vocab))
     except Refused as e:
         want = dict(code=400, type="exceed_context_size_error", n_prompt_tokens=limit + 1, n_ctx=limit)
         got = {k: e.error.get(k) for k in want}
-        return "" if e.status == 400 and got == want else f"{limit + 1} tokens were refused for another reason: {e}"
-    return f"{limit + 1} tokens were NOT refused"
+        return "" if e.status == 400 and got == want else f"{limit + 1} tokens were refused for another reason: {e}", e.error
+    return f"{limit + 1} tokens were NOT refused", {}
 
 
 def rate(client, clients, seed, vocab, tokens=48, requests=160, rounds=5):
@@ -260,9 +260,9 @@ def main(argv=None):
                 tell(f"{pooling}, {what}", count, differ)
         count, differ, refused, wanted = check_isolation(client, alone, lengths, a.clients, a.seed, a.vocab)
         tell("poolings mixed, beside refused and abandoned requests", count, differ)
-        if refused != wanted:
-            bad += 1
-            print(f"only {refused} of {wanted} wrong requests were REFUSED")
+        record["wrong_token"] = dict(sent=wanted, refused=refused)
+        bad += refused != wanted
+        print(f"a wrong token id: {'only ' if refused != wanted else ''}{refused} of {wanted} requests were refused for it", flush=True)
         for n in longs:
             text, begin = texts_of([n], a.seed, a.vocab), time.perf_counter()
             first = client.embed(text)
@@ -272,9 +272,9 @@ def main(argv=None):
         if longs:
             limit = record["plan"]["context"]["per_slot"]
             if limit in longs:
-                why = check_limit(client, limit, str(limit) in record["long"], a.seed, a.vocab)
+                why, error = check_limit(client, limit, str(limit) in record["long"], a.seed, a.vocab)
                 bad += bool(why)
-                record["limit"] = dict(tokens=limit, passed=not why)
+                record["limit"] = dict(tokens=limit, passed=not why, error=error)
                 print("the end of a slot: " + (f"WRONG, {why}" if why else f"{limit} tokens are read, {limit + 1} are refused as too long"), flush=True)
             else:
                 print(f"the end of a slot is NOT CHECKED: --long does not name its {limit} tokens", flush=True)
