@@ -2075,10 +2075,11 @@ sys.stdin.readline()
         self.assertIsNotNone(inside)
         outside = ["moe_act_fp8_gaudi2.o", "direct_embedp_gaudi2.o", "qsa_pack_gaudi2.o", "ga_rmsnorm_gaudi2.o"]
         self.assertFalse(set(inside) & set(outside))
-        self.assertEqual(sequences.reviews(real_scan, outside), [])
+        known = self.recorded(real_scan)
+        self.assertEqual(sequences.reviews(real_scan, outside, known), [])
         # One kernel that the file names and one that it does not. Each is named, and only its own pins are planned.
         for target in ("direct_wave_plan_gaudi2.o", "hc_mix_gaudi2.o"):
-            review, = sequences.reviews(real_scan, [target, *outside])
+            review, = sequences.reviews(real_scan, [target, *outside], known)
             self.assertEqual((review["const"], review["targets"], review["members_proven"]), ("VISITS", [target], True))
             planned = promote.plan_pin_edits(TOOLS.parent, real_scan, {target: "f" * 96})
             self.assertEqual([(e["file"], e["start"]) for e in planned],
@@ -2609,6 +2610,11 @@ sys.stdin.readline()
         return patch.dict(sequences.RECORDED, {(self.GRAPH_FILE, "SEEN"): list(launches)}, clear=True)
 
     @staticmethod
+    def recorded(scan):
+        """Who is in each digest when the graph is known to be the one on record."""
+        return {(d["file"], d["const"]): d["members"] for d in scan["sequence_digests"]}
+
+    @staticmethod
     def sequence(*launches):
         return hashlib.sha384(b"".join(bytes.fromhex(p) + struct.pack("<I", n) for p, n in launches)).hexdigest()
 
@@ -2643,10 +2649,12 @@ sys.stdin.readline()
             self.assertEqual(scan["unbound_pins"], [])
             self.assertEqual(scan["sequence_digests"], [{"file": self.GRAPH_FILE, "const": "SEEN", "pin": digest, "members": [one, two]}])
             self.assertEqual(scan["obj_to_pins"], {one: [p1], two: [p2], three: [p3]})
+            # Without git nobody can tell whether the graph is still the one on record.
+            self.assertEqual(promote.sequence_members(wt, scan), {})
             # Inside, whether the file names the kernel or not, and outside.
-            self.assertEqual(sequences.reviews(scan, [three]), [])
+            self.assertEqual(sequences.reviews(scan, [three], self.recorded(scan)), [])
             for target in (one, two):
-                review, = sequences.reviews(scan, [target, three])
+                review, = sequences.reviews(scan, [target, three], self.recorded(scan))
                 self.assertEqual((review["targets"], review["members_proven"]), ([target], True))
                 edits = promote.plan_pin_edits(wt, scan, {target: "e" * 96})
                 self.assertEqual([e["file"] for e in edits], ["gaudium/src/engine/pins.rs"])
@@ -2675,17 +2683,14 @@ sys.stdin.readline()
                 with self.subTest(unproven=case):
                     _, unproven = self.pin_tree(**files)
                     self.assertEqual([d["members"] for d in unproven["sequence_digests"]], [None])
-                    review, = sequences.reviews(unproven, [three])
+                    review, = sequences.reviews(unproven, [three], self.recorded(unproven))
                     self.assertEqual((review["targets"], review["members_proven"]), ([three], False))
                     self.assertIn("may cover three_gaudi2.o", sequences.review_text(review))
-            # The engine before the change can still prove them.
-            self.assertEqual(sequences.reviews(self.pin_tree(pins=pins.replace(p2, "b" * 96), **{self.GRAPH: good})[1], [three],
-                                               self.pin_tree(pins=pins, **{self.GRAPH: good})[1]), [])
         # A digest without a record is still no pin, and covers anybody.
         with patch.dict(sequences.RECORDED, clear=True):
             _, scan = self.pin_tree(pins=pins, **{self.GRAPH: good})
             self.assertEqual(scan["unbound_pins"], [])
-            self.assertEqual(sequences.reviews(scan, [three])[0]["members_proven"], False)
+            self.assertEqual(sequences.reviews(scan, [three], self.recorded(scan))[0]["members_proven"], False)
 
         loop = "profile.extend_from_slice(&p.spec.text_sha384);"
         use = "if found != SEEN {"
@@ -2728,6 +2733,16 @@ sys.stdin.readline()
             self.assertEqual(scan["sequence_digests"], [])
             self.assertEqual(len(scan["unbound_pins"]), 1)
 
+    def main_is(self, repo, message, commit=False):
+        """Commit the tree, with fresh pins if `commit`, and let origin/main be there."""
+        if commit:
+            self.commit(repo, message)
+        else:
+            for args in (["add", "-A"], ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", message]):
+                subprocess.run(["git", "-C", repo, *args], check=True)
+        subprocess.run(["git", "-C", repo, "update-ref", "refs/remotes/origin/main", "HEAD"], check=True)
+        return adapter.revision(repo, "HEAD")
+
     def test_promote_names_a_sequence_digest_and_leaves_it_alone(self):
         repo, compiler = self.assembly_repo()
         native, other = self.ASM[:-2] + ".o", "nc_relu2_gaudi2.o"
@@ -2757,6 +2772,7 @@ sys.stdin.readline()
         start = self.pin_file.read_text()
         with self.on_record((native, 24), (native, 1)):
             graph.write_text(text)
+            self.main_is(repo, "graph")
             before = tree()
             rep = promote.promote_try(outside, "1", repo, compiler=compiler)
             self.assertEqual(rep["sequence_reviews"], [])
@@ -2776,11 +2792,26 @@ sys.stdin.readline()
             said = promote.format_promote_report(rep)
             self.assertIn(f"REVIEW BY HAND: SEEN in {self.GRAPH_FILE} ({native})", said)
             self.assertRegex(rep["next_commands"][0], "^0. Before the build: SEEN .*Recheck the placements.*by hand")
-            # Nobody renewed the value yet, so the next promotion can prove no kernel to be outside.
-            rep = promote.promote_try(outside, "1", repo, compiler=compiler)
-            self.assertEqual([(r["targets"], r["members_proven"]) for r in rep["sequence_reviews"]], [([other], False)])
+            # Nobody renewed the value yet. Only pins have moved since main, so the other kernel is still outside.
+            self.assertEqual(promote.promote_try(outside, "1", repo, compiler=compiler)["sequence_reviews"], [])
             for path, body in before.items():
                 path.write_bytes(body)
+
+            # The worktree adds the other kernel to the graph and leaves the value behind. The record still gives that value,
+            # but not who is in the graph now. The same holds for a change in another engine file, and without main.
+            library = graph.with_name("library.rs")
+            for change in (lambda: graph.write_text(text + f'const MORE: &str = "{other}";\n'),
+                           lambda: (library.write_text("// new\n"), subprocess.run(["git", "-C", repo, "add", "-A"], check=True)),
+                           lambda: subprocess.run(["git", "-C", repo, "update-ref", "-d", "refs/remotes/origin/main"], check=True)):
+                change()
+                self.assertEqual(promote.scan_engine_pins(repo)["sequence_digests"][0]["members"], [native])
+                rep = promote.promote_try(outside, "1", repo, compiler=compiler)
+                self.assertEqual([(r["targets"], r["members_proven"]) for r in rep["sequence_reviews"]], [([other], False)])
+                self.assertIn(f"it may cover {other}", rep["next_commands"][0])
+                library.unlink(missing_ok=True)
+                for path, body in before.items():
+                    path.write_bytes(body)
+                subprocess.run(["git", "-C", repo, "add", "-A"], check=True)
 
             # A form that is not known is refused before a write, and so is every kernel on record.
             graph.write_text(self.graph(digest, "third_gaudi2.o").replace("if found != SEEN", "if found == SEEN"))
@@ -2795,6 +2826,7 @@ sys.stdin.readline()
         twin = "nc_relu2_twin_gaudi2.o"
         self.pin_file.write_text(start + f'fn twin() {{ load("{twin}", pin("{relu}")); }}\n')
         graph.write_text(self.graph(self.sequence((relu, 8)), twin))
+        self.main_is(repo, "twin")
         with self.on_record((twin, 8)), patch.object(shutil, "which", return_value=None):
             self.assertEqual(promote.scan_engine_pins(repo)["sequence_digests"][0]["members"], [twin])
             rep = promote.promote_try(outside, "1", repo)
@@ -2814,12 +2846,12 @@ sys.stdin.readline()
         graph = repo / self.GRAPH_FILE
         graph.parent.mkdir(parents=True)
         graph.write_text(self.graph(self.sequence((old, 24)), native))
-        base = self.commit(repo, "graph")
+        base = self.main_is(repo, "graph", commit=True)
 
-        def said(name):
+        def said(name, engine=base):
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                kernels.changes(argparse.Namespace(commit="HEAD", active=None, out=self.temp / name), repo, base, compiler)
+                kernels.changes(argparse.Namespace(commit="HEAD", active=None, out=self.temp / name), repo, engine, compiler)
             return out.getvalue()
         with self.on_record((native, 24)):
             # Outside: the value still holds.
@@ -2827,7 +2859,27 @@ sys.stdin.readline()
             self.commit(repo, "outside")
             self.assertNotIn("REVIEW", said("outside"))
             subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
-            # Inside, with the old value: the original engine proves who is in it.
+            # The same kernel, but the commit also puts it into the graph and leaves the value behind. The record still gives
+            # that value, so only the changed engine file shows that the graph may be another one.
+            more = 'const MORE: &str = "nc_relu2_gaudi2.o";\n'
+            for case, native_too in (("added", False), ("added-and-moved", True)):
+                (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) { /* edit */ }\n")
+                if native_too:
+                    (tpc / self.ASM).write_text(edited)
+                graph.write_text(graph.read_text() + more)
+                self.commit(repo, case)
+                text = said(case)
+                self.assertIn("it may cover " + ", ".join([native] * native_too + ["nc_relu2_gaudi2.o"]) + ".", text)
+                subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+            # The graph changed in an earlier commit of the branch.
+            graph.write_text(graph.read_text() + more)
+            engine = self.commit(repo, "graph first")
+            (tpc / "nc_relu2_gaudi2.c").write_text("void main(void) { /* edit */ }\n")
+            self.commit(repo, "kernel next")
+            self.assertIn("it may cover nc_relu2_gaudi2.o.", said("earlier"))
+            self.assertIn("it may cover nc_relu2_gaudi2.o.", said("earlier-engine", engine))
+            subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+            # Inside, with the old value: main proves who is in it.
             (tpc / self.ASM).write_text(edited)
             self.commit(repo, "inside")
             text = said("inside")

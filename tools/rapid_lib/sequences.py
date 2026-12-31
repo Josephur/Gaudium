@@ -28,7 +28,10 @@ def recorded_objects(file):
 
 
 def members(file, const, digest, obj_to_pins):
-    """Kernels in the sequence, or None when the recorded order with these pins does not give this digest."""
+    """Kernels in the sequence that this digest stands for, or None when the recorded order with these pins does not give it.
+
+    That says nothing about the graph in the engine now. It may have changed while the digest was left as it is.
+    """
     launches = RECORDED.get((file, const))
     if not launches or any(len(obj_to_pins.get(obj, ())) != 1 for obj, _ in launches):
         return None
@@ -36,20 +39,18 @@ def members(file, const, digest, obj_to_pins):
     return sorted({obj for obj, _ in launches}) if hashlib.sha384(texts).hexdigest() == digest else None
 
 
-def reviews(scan, moved, before=None):
+def reviews(scan, moved, inside):
     """Sequence digests that somebody has to recheck by hand when the text of these kernels changes.
 
-    `before` is the scan of the engine without the change. It can still prove who is in a digest whose pins
-    have moved already. Without a proof every moved kernel counts.
+    `inside` comes from `promote.sequence_members`. A digest that it does not hold may cover every moved kernel.
     """
-    earlier = {(d["file"], d["const"]): d["members"] for d in (before or {}).get("sequence_digests", ())}
     found = []
     for digest in scan["sequence_digests"]:
-        inside = digest["members"] or earlier.get((digest["file"], digest["const"]))
-        targets = sorted(t for t in set(moved) if inside is None or t in inside)
+        proven = inside.get((digest["file"], digest["const"]))
+        targets = sorted(t for t in set(moved) if proven is None or t in proven)
         if targets:
             found.append({"file": digest["file"], "const": digest["const"], "digest": digest["pin"],
-                          "targets": targets, "members_proven": inside is not None})
+                          "targets": targets, "members_proven": proven is not None})
     return found
 
 
@@ -57,7 +58,7 @@ def review_text(review):
     """What to do about one entry of `reviews`, in words."""
     targets = ", ".join(review["targets"])
     who = (f"It covers {targets}" if review["members_proven"] else
-           f"Its value does not match the order that Rapid has on record, so it may cover {targets}")
+           f"Rapid cannot prove which kernels the sequence has here, so it may cover {targets}")
     return (f"{review['const']} in {review['file']} is one digest over the texts of a whole kernel sequence. {who}. "
             f"The engine refuses the sequence while the value is out of date. Recheck the placements as the comment at "
             f"{review['const']} asks, then update the value by hand. Rapid never writes it")

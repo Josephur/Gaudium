@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tempfile
 
 from . import kernels, plans, sequences
@@ -1206,6 +1207,43 @@ def scan_engine_pins(worktree):
     }
 
 
+def _only_digests_changed(repo, base, commit):
+    """True when gaudium/ holds the same files as at `base`, but for the digits of 96-digit digests. `commit` None is the worktree."""
+    names = kernels.adapter.git(repo, "diff", "--no-renames", "--name-status", "-z", base, *([commit] if commit else []),
+                                "--", "gaudium").decode().split("\0")[:-1]
+    for status, name in zip(names[::2], names[1::2]):
+        if status != "M" or not name.endswith(".rs"):
+            return False
+        old = kernels.adapter.git(repo, "show", f"{base}:{name}").decode(errors="replace")
+        new = (kernels.adapter.git(repo, "show", f"{commit}:{name}").decode(errors="replace") if commit
+               else (Path(repo) / name).read_bytes().decode(errors="replace"))
+        if PIN_LITERAL_RE.sub('""', old) != PIN_LITERAL_RE.sub('""', new):
+            return False
+    return True
+
+
+def sequence_members(repo, scan, commit=None):
+    """Kernels of each sequence digest in `scan`, for those where they are certain (#1513).
+
+    The value in this tree proves nothing about its graph, which may have changed with the value left behind. On main the
+    suite holds the value to the graph. So the kernels are those of the last common commit with origin/main, and only as
+    long as nothing in the engine but digests differs from it. `scan` is that of `commit`, or of the worktree.
+    """
+    if not scan["sequence_digests"]:
+        return {}
+    try:
+        base = kernels.adapter.git(repo, "merge-base", "refs/remotes/origin/main", commit or "HEAD").decode().strip()
+        if not _only_digests_changed(repo, base, commit):
+            return {}
+        found = scan["sequence_digests"]
+        if any(d["members"] is None or f'"{d["pin"]}"' not in kernels.adapter.git(repo, "show", f"{base}:{d['file']}").decode()
+               for d in found):
+            found = kernels.pin_scan(repo, base, tempfile.gettempdir())["sequence_digests"]
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return {}
+    return {(d["file"], d["const"]): d["members"] for d in found}
+
+
 def _atomic_write(path, content):
     p = Path(path)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
@@ -1561,7 +1599,7 @@ def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, 
 
     # A digest over a whole sequence is no pin to replace. A sibling that was not rebuilt may have moved too.
     moved = {t for t in all_affected_targets if t not in target_new_pins or obj_to_pins[t] != [target_new_pins[t]]}
-    sequence_reviews = sequences.reviews(scan, moved)
+    sequence_reviews = sequences.reviews(scan, moved, sequence_members(wt, scan))
 
     # Apply edits only after all preflight checks pass.
     copied_sources = []
