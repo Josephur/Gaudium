@@ -29,7 +29,7 @@ use crate::engine::direct_schedule::{StepFormat, StepLoad, StepOrder};
 use crate::engine::direct_trace;
 use crate::engine::direct_vit::{room::Room, DirectVit, Hold, Workspace};
 use crate::engine::lane_media::Fault;
-use super::pace::Pace;
+use super::pace::{Alone, Pace};
 use super::image::{CardVision, Images};
 use super::prompt::{self, Programs, Slot};
 use super::reuse;
@@ -1872,8 +1872,7 @@ impl Engine {
         let nch = self.step_chunks(pos);
         // (a request without drafts takes the step that is there: the drafter's context costs it less than a
         // preparation)
-        let there = |k: StepKey| self.steps.contains_key(&(self.lane, k));
-        let follow = self.follow || !there(StepKey::One(nch)) && there(StepKey::Kept(nch));
+        let follow = self.follow || self.alone(self.lane, pos).context;
         let one = Self::plain(follow && self.model.drafter.is_some(), nch);
         let mut keys = vec![one];
         let words = if n == 0 {
@@ -1893,6 +1892,7 @@ impl Engine {
         let (picks, ids) = self.tokens(1, if n == 0 { 0 } else { n as usize + 1 })?;
         if n == 0 {
             self.took(1, [nch; 2], 1, t);
+            self.pace.ran(1, nch, matches!(one, StepKey::Kept(_)), self.step_ms);
         } else {
             (self.width, self.step_ms) = (1, t.elapsed().as_secs_f64() * 1e3);
             self.price = StepTook::beside(self.step_ms, self.pace.spent(1, [nch; 2]).plain);
@@ -2083,6 +2083,13 @@ impl Engine {
         (if n == 0 { [StepKey::Kept(nch), StepKey::One(nch)].iter().any(ready) } else { Self::drafting(nch, rows).iter().all(ready) }, nch)
     }
 
+    /// The step at `pos` that a request without drafts takes alone.
+    pub(super) fn alone(&self, lane: Option<Place>, pos: u64) -> Alone {
+        let nch = self.step_chunks(pos);
+        let [one, kept] = [StepKey::One(nch), StepKey::Kept(nch)].map(|k| self.steps.contains_key(&(lane, k)));
+        Alone { ready: one || kept, nch, context: !one && kept }
+    }
+
     /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
     /// read behind its last token, and the picks behind all of them. Row `r` of lane `turns[i]` is row
     /// `i * rows + r` of the step ([`Self::logits_of`]).
@@ -2131,6 +2138,9 @@ impl Engine {
         let out = out.collect::<Result<Vec<_>>>()?;
         if let Some(StepKey::Lanes(nch, ..)) = uses.iter().map(|u| u.1).find(|k| matches!(k, StepKey::Lanes(..))) {
             self.took(turns.len(), [nch; 2], rows, t0);
+            if rows == 1 {
+                self.pace.ran(turns.len(), nch, uses.iter().any(|u| matches!(u.1, StepKey::Taps(..))), self.step_ms);
+            }
         }
         Ok(out)
     }

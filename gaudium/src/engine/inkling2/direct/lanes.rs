@@ -203,15 +203,18 @@ impl Engine {
                 continue;
             }
             let ready = self.card.shared_ready(&turns, rows);
-            let ms = if plain && rows == 1 && !ready.0 {
+            let join = plain && rows == 1 && !ready.0;
+            let ms = if join {
                 let rounds = pace::rounds(asks.iter().map(|a| (a.left, a.pos)), ready.1 * self.card.model.d.chunk);
-                let Some(ms) = self.card.pace.join(n, ready.1, rounds) else { continue };
+                let alone = asks.iter().map(|a| self.card.alone(Some(Place::Lane(a.lane)), a.pos as u64));
+                let Some(ms) = self.card.pace.join((n, ready.1), rounds, alone, steps) else { continue };
                 ms
             } else {
                 self.card.pace.ms(n, rows, ready, steps)
             };
             let rate = made / ms;
-            if rate <= most {
+            // (one to prepare has won against the lanes' own steps by the times of plain ones)
+            if rate <= most && !(join && best.is_none()) {
                 continue;
             }
             let parts = if rows == 1 {
