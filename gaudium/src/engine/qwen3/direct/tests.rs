@@ -799,20 +799,99 @@ fn full_context_preserves_draft_window_and_prefix() -> Result<()> {
     Ok(())
 }
 
+/// The kernels of every program a load of `gs` prepares with the command set `choice`, lowered in the
+/// runtime's order. `lanes`: several of them share it, whose steps take the place of its own.
+pub(super) fn staged(gs: &[(u32, GraphBuilder)], l: &layout::Layout, [images, lanes]: [bool; 2], choice: commands::Choice, dir: &std::path::Path) -> Result<step::Library> {
+    use commands::{Attention, Group};
+    let (fp8, kv8, long) = (l.fp8, l.kv8(), l.long());
+    let coverage = choice.coverage;
+    let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+    let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
+    let local = long
+        .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom))
+        .transpose()?;
+    let tall = l.tall();
+    let scores = (tall && l.half_attention())
+        .then(|| sram.persistent(step::pages::score_sram(l.geom.heads()), 128))
+        .transpose()?;
+    let mut lib = step::Library::new();
+    for (w, g) in gs {
+        let w = *w;
+        if lanes && w <= 16 {
+            continue;
+        }
+        if w == 256 && !kv8 {
+            let mut v = l.bind(slab, w, false)?;
+            step::stagger::paired(g, v, &mut lib, dir)?;
+            v.attention = Attention::Early;
+            step::stagger::paired(g, v, &mut lib, dir)?;
+            if coverage.has(Group::Paired2K) {
+                v.attention = Attention::K2;
+                lib.alternative(|lib| step::stagger::paired(g, v, lib, dir))?;
+            }
+        }
+        if w == 512 && l.paired() {
+            let mut a = l.bind(slab, w, false)?;
+            a.pair = true;
+            a.local = local.map(|l| l.rows(w)).transpose()?;
+            let b = layout::Views { odd: true, local: None, ..a };
+            for v in [a, b] {
+                lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
+            }
+            for v in [a, b].into_iter().filter(|_| l.half_attention()) {
+                step::pages::glue(l, v, &mut lib, dir, scores)?;
+            }
+        }
+        if matches!(w, 1 | 8 | 16) {
+            step::lower(&sampler::graph(w, l.geom.vocab), l.bind(slab, w, false)?, &mut lib, dir, false)?;
+        }
+        for odd in [false, true] {
+            for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
+                let original = matches!(view, Attention::Full | Attention::Early);
+                if ((w == 512 || kv8) && view != Attention::Full) || !(original || coverage.includes(w, view)) {
+                    continue;
+                }
+                let mut v = l.bind(slab, w, odd)?;
+                v.attention = view;
+                if matches!(w, 256 | 512) && view == Attention::Full {
+                    v.local = local.map(|l| l.rows(w)).transpose()?;
+                }
+                if original {
+                    step::lower(g, v, &mut lib, dir, images)?;
+                } else {
+                    lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
+                }
+                if matches!(w, 8 | 16) && !l.seed && (kv8 || view == Attention::Early) {
+                    v.shortlist = true;
+                    step::lower(g, v, &mut lib, dir, images)?;
+                }
+            }
+        }
+    }
+    if long {
+        step::pages::Plan::new(l, slab, &mut lib, dir, scores, choice.forms)?;
+    }
+    if step::whole::applies(l) && !lanes {
+        let steps: Vec<_> = gs.iter().filter(|(t, _)| *t <= 16).map(|(t, g)| (*t, g)).collect();
+        let area = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing().subspan(14 << 20, step::pages::score_sram(l.geom.heads()))?;
+        step::whole::Steps::plan(&steps, l, slab, Some(area), &mut lib, dir, Default::default(), [])?;
+    }
+    Ok(lib)
+}
+
 /// Every program a load prepares, lowered in the runtime's order, must fit
 /// the code windows its command plan bills. A missing window refuses the
 /// whole load, so this covers both precisions, the long and the one-page
-/// context, and requests with and without images.
+/// context, requests with and without images, and a load that steers a layer.
 #[test]
 #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
 fn every_staged_kernel_has_a_billed_window() -> Result<()> {
-    use commands::{Attention, Group};
     let dir = std::env::var("GAUDIUM_KERNELS")?;
     let dir: &std::path::Path = dir.as_ref();
     let mut short = vec![];
     // (`wide`: with the 512-row tiles a long BF16 load may leave out)
-    for (fp8, long, images, kv8, wide, dflash2, own8) in (0..128).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0, m & 64 != 0)) {
-        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images || own8 && !dflash2 {
+    for (fp8, long, images, kv8, wide, dflash2, own8, steer) in (0..256).map(|m| (m & 1 == 0, m & 2 == 0, m & 4 == 0, m & 8 != 0, m & 16 == 0, m & 32 != 0, m & 64 != 0, m & 128 != 0)) {
+        if (kv8 && !long) || (!wide && (fp8 || !long)) || dflash2 && !images || own8 && !dflash2 || steer && (dflash2 || !images) {
             continue;
         }
         let (s, mut d) = model(fp8);
@@ -824,86 +903,18 @@ fn every_staged_kernel_has_a_billed_window() -> Result<()> {
         let mut gs = if dflash2 { drafter_graphs(&s, &block, program_context(ctx)) } else { graphs(&s, &d) };
         let drafter = if dflash2 { commands::DFLASH2_WINDOWS } else { 0 };
         gs.retain(|(t, _)| wide || *t != 512);
-        let l = layout::Layout::plan_ctx(&gs, true, ctx, kv8)?;
+        let l = layout::Layout::plan_ctx_steered(&gs, true, ctx, kv8, steer.then_some(20))?;
         assert_eq!(l.long(), long);
-        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, wide: 0, drafter, counted: None, steer: false, observatory: 0 }.for_context(l.paged_groups())?.last().unwrap();
-        let coverage = choice.coverage;
-        let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
-        let mut sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?;
-        let local = long
-            .then(|| layout::Local::new(sram.persistent(layout::Local::bytes(fp8, l.half_attention()), 128)?, fp8, l.half_attention(), &l.geom))
-            .transpose()?;
-        let tall = l.tall();
-        let scores = (tall && l.half_attention())
-            .then(|| sram.persistent(step::pages::score_sram(l.geom.heads()), 128))
-            .transpose()?;
-        let mut lib = step::Library::new();
-        for (w, g) in &gs {
-            let w = *w;
-            if w == 256 && !kv8 {
-                let mut v = l.bind(slab, w, false)?;
-                step::stagger::paired(g, v, &mut lib, dir)?;
-                v.attention = Attention::Early;
-                step::stagger::paired(g, v, &mut lib, dir)?;
-                if coverage.has(Group::Paired2K) {
-                    v.attention = Attention::K2;
-                    lib.alternative(|lib| step::stagger::paired(g, v, lib, dir))?;
-                }
-            }
-            if w == 512 && l.paired() {
-                let mut a = l.bind(slab, w, false)?;
-                a.pair = true;
-                a.local = local.map(|l| l.rows(w)).transpose()?;
-                let b = layout::Views { odd: true, local: None, ..a };
-                for v in [a, b] {
-                    lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
-                }
-                for v in [a, b].into_iter().filter(|_| l.half_attention()) {
-                    step::pages::glue(&l, v, &mut lib, dir, scores)?;
-                }
-            }
-            if matches!(w, 1 | 8 | 16) {
-                step::lower(&sampler::graph(w, l.geom.vocab), l.bind(slab, w, false)?, &mut lib, dir, false)?;
-            }
-            for odd in [false, true] {
-                for view in [Attention::Full, Attention::Early, Attention::K1, Attention::K2, Attention::K3] {
-                    let original = matches!(view, Attention::Full | Attention::Early);
-                    if ((w == 512 || kv8) && view != Attention::Full) || !(original || coverage.includes(w, view)) {
-                        continue;
-                    }
-                    let mut v = l.bind(slab, w, odd)?;
-                    v.attention = view;
-                    if matches!(w, 256 | 512) && view == Attention::Full {
-                        v.local = local.map(|l| l.rows(w)).transpose()?;
-                    }
-                    if original {
-                        step::lower(g, v, &mut lib, dir, images)?;
-                    } else {
-                        lib.alternative(|lib| step::lower(g, v, lib, dir, images))?;
-                    }
-                    if matches!(w, 8 | 16) && (kv8 || view == Attention::Early) {
-                        v.shortlist = true;
-                        step::lower(g, v, &mut lib, dir, images)?;
-                    }
-                }
-            }
-        }
-        if long {
-            step::pages::Plan::new(&l, slab, &mut lib, dir, scores, choice.forms)?;
-        }
-        if step::whole::applies(&l) {
-            let steps: Vec<_> = gs.iter().filter(|(t, _)| *t <= 16).map(|(t, g)| (*t, g)).collect();
-            let area = Arena::sram(g2cf_exec::arena::SRAM_BYTES)?.backing().subspan(14 << 20, step::pages::score_sram(l.geom.heads()))?;
-            step::whole::Steps::plan(&steps, &l, slab, Some(area), &mut lib, dir, Default::default(), [])?;
-        }
+        let choice = *commands::Profile { fp8, kv8, tall: l.tall(), prefix: true, images, encoder: None, park: 0, lanes: None, wide: 0, drafter, counted: None, steer, observatory: 0 }.for_context(l.paged_groups())?.last().unwrap();
+        let lib = staged(&gs, &l, [images, false], choice, dir)?;
         let windows = lib.window_kernels()?;
         let billed = choice.plan.footprint().kernel_windows;
-        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2} own8={own8}: {} of {billed} windows", windows.len());
+        eprintln!("fp8={fp8} kv8={kv8} long={long} images={images} wide={wide} dflash2={dflash2} own8={own8} steer={steer}: {} of {billed} windows", windows.len());
         for w in &windows {
             eprintln!("  {}", w.join(" "));
         }
         if windows.len() > billed {
-            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2} own8={own8}: {billed} billed for {windows:#?}"));
+            short.push(format!("fp8={fp8} kv8={kv8} long={long} images={images} dflash2={dflash2} own8={own8} steer={steer}: {billed} billed for {windows:#?}"));
         }
     }
     assert!(short.is_empty(), "{}", short.join("\n"));

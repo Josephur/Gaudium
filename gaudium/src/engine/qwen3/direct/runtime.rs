@@ -1664,7 +1664,7 @@ fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>)
         if best.is_some() && !lanes.takes_turns() {
             break;
         }
-        match (commands::Profile { lanes: Some(lanes.commands), wide: lanes.wide, ..profile }).for_context(groups) {
+        match (commands::Profile { lanes: Some(lanes.bill()), wide: lanes.wide, ..profile }).for_context(groups) {
             Ok(choices) => {
                 let choice = choices.last().copied().ok_or("no Direct command plans")?;
                 let gone = choice.lost(full);
