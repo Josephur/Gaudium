@@ -245,10 +245,11 @@ fn run(args: &[String]) -> Result<(), String> {
                     continue;
                 }
                 let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
+                let quote = policy.as_ref().map(|p| e.quote(p, pos)).unwrap_or_default();
                 if room == 0 {
                     next = during(Phase::Verify, || e.step(next, pos))?;
                     if let Some(p) = &mut policy {
-                        p.saw_by(0, 0, e.spent(), StepClock { ms: e.step_ms, prepared: 0.0 });
+                        p.saw_by(0, 0, e.spent(), quote, StepClock { ms: e.step_ms, prepared: 0.0 });
                         let of = ran.entry(0).or_default();
                         *of = (of.0 + 1, of.1 + e.step_ms);
                     }
@@ -267,7 +268,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 e.kept(row + 1);
                 drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.saw_by(room as u64, row, e.spent(), e.clock());
+                    p.saw_by(room as u64, row, e.spent(), quote, e.clock());
                 }
                 let of = ran.entry(room as u64).or_default();
                 *of = (of.0 + 1, of.1 + e.step_ms);

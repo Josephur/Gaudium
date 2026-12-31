@@ -10,6 +10,16 @@ pub struct StepClock {
     pub prepared: f64,
 }
 
+/// The milliseconds that the steps in its place were expected to take when a step was chosen: a plain one, and those of
+/// the counts that longer ones are measured against ([`DraftBudget::quote`]). The step is counted by the numbers it was
+/// admitted at: its own time, and a longer context, may change them right behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Quote {
+    plain: f64,
+    base: f64,
+    before: f64,
+}
+
 /// The drafts of a request that may try them again ([`DraftBudget::trying`]), against the steps in their place.
 ///
 /// [`DraftBudget`] limits what drafts lose against plain steps, in prices. That leaves two losses open. A preparation is
@@ -17,8 +27,10 @@ pub struct StepClock {
 /// steps all the time and still lose time against the shorter one in its place. Both are counted here by the clock, in
 /// plain steps, and neither changes a price or the balance:
 /// - A step with more drafts than the request has settled on runs only while a purse pays for one that brings nothing
-///   more. Such a step is counted against the shorter one in its place, and the purse holds [`Self::PURSE`] at most. The
-///   request settles on the longer count once that leaves the purse full.
+///   more. Such a step is counted against the shorter one in its place, at the time that was expected of that when the
+///   step was chosen ([`Quote`]). It earns something only by tokens that the shorter one could not make: that it was
+///   quicker than expected of the shorter one says that the number is old. The purse holds [`Self::PURSE`] at most. The
+///   request settles on the longer count once such tokens leave the purse full.
 /// - A step is prepared only if it would then write the rest faster than plain steps and than the shorter count, even at
 ///   its best and with all that must be prepared for any of them. And only while no more than [`Self::OWED`] is owed for
 ///   preparations and steps that did not win their time back against plain ones, and for a longer count no more than
@@ -30,11 +42,12 @@ pub struct StepClock {
 /// that are prepared again because these programs took their room.
 #[derive(Clone, Debug)]
 pub struct Trials {
-    /// The count that longer ones are measured against, and what its step is charged. A longer one takes its place when it
-    /// leaves the purse full.
-    base: (u64, f64),
-    /// The same of the count that stood there when a longer one was prepared, until that has won back what it owes.
-    before: (u64, f64),
+    /// The count that longer ones are measured against, 0 before the first. A longer one takes its place when it leaves the
+    /// purse full.
+    base: u64,
+    /// The count that stood there when a longer one was prepared, the most of them, until all that is owed for that is won
+    /// back.
+    before: u64,
     /// The count of the last step with drafts, and how many of that count in a row kept all of them. A plain step ends it.
     last: u64,
     full: u32,
@@ -47,7 +60,7 @@ pub struct Trials {
 
 impl Default for Trials {
     fn default() -> Self {
-        Self { base: (0, 0.0), before: (0, 0.0), last: 0, full: 0, purse: Self::PURSE, owed: 0.0, longer: 0.0 }
+        Self { base: 0, before: 0, last: 0, full: 0, purse: Self::PURSE, owed: 0.0, longer: 0.0 }
     }
 }
 
@@ -80,9 +93,10 @@ impl Trials {
     // but for the last step and the last preparation.
     pub fn may(&self, m: u64, left: usize, cost: &dyn Fn(u64, f64) -> StepCost) -> bool {
         let step = cost(m, m as f64 + 1.0);
-        let base = self.base.0;
+        let base = self.base;
         let longer = base > 0 && m > base;
-        if longer && (step.ms - cost(base, base as f64 + 1.0).ms) / cost(0, 1.0).ms > self.purse {
+        // (an empty purse pays for none, also where the shorter step is dearer at the moment)
+        if longer && ((step.ms - cost(base, base as f64 + 1.0).ms) / cost(0, 1.0).ms).max(0.0) > self.purse {
             return false;
         }
         let best = |n: u64| at_best(n, left, cost);
@@ -102,45 +116,59 @@ impl Trials {
         at_best(m, left, cost) > DraftBudget::GAIN * rate
     }
 
-    /// A step with `n` drafts, charged `price`, kept the first `kept` and took `clock`, where a plain one takes `plain`.
-    pub fn saw(&mut self, n: u64, kept: usize, [price, plain]: [f64; 2], clock: StepClock) {
-        if ![price, plain, clock.ms].iter().all(|ms| ms.is_finite() && *ms > 0.0) {
+    /// What `cost` says of the steps in the place of the next one.
+    pub fn quote(&self, cost: &dyn Fn(u64, f64) -> StepCost) -> Quote {
+        let [plain, base, before] = [0, self.base, self.before].map(|n| cost(n, n as f64 + 1.0).ms);
+        Quote { plain, base, before }
+    }
+
+    /// A step with `n` drafts kept the first `kept` and took `clock`. `quote` is what [`Self::quote`] said when it was
+    /// chosen.
+    pub fn saw(&mut self, n: u64, kept: usize, quote: Quote, clock: StepClock) {
+        let plain = quote.plain;
+        if ![plain, quote.base, quote.before, clock.ms].iter().all(|ms| ms.is_finite() && *ms > 0.0) || !clock.prepared.is_finite() {
             return;
         }
-        let (took, prepared) = (clock.ms / plain, clock.prepared.max(0.0) / plain);
+        // (the preparation of a plain step is not the drafts')
+        let (took, prepared) = (clock.ms / plain, if n == 0 { 0.0 } else { clock.prepared.max(0.0) / plain });
         let share = DraftBudget::SHARE * (took + prepared);
         self.purse = (self.purse + share).min(Self::PURSE);
         self.longer = (self.longer - share).max(0.0);
-        self.owed = (self.owed + took + prepared - share - 1.0 - kept as f64).max(0.0);
         if n == 0 {
-            // (its preparation is not the drafts')
-            self.owed = (self.owed - prepared).max(0.0);
+            // (nor is a plain step that the host held up)
+            self.owed = (self.owed - share).max(0.0);
             self.full = 0;
             return;
         }
+        self.owed = (self.owed + took + prepared - share - 1.0 - kept as f64).max(0.0);
         self.full = if kept < n as usize { 0 } else if n == self.last { self.full.saturating_add(1) } else { 1 };
         self.last = n;
-        // What the step won against one of a shorter count: that had kept the same drafts, as many as it has, and at best
-        // makes tokens at this rate.
-        let against = |(short, ms): (u64, f64)| ((kept as f64 - short as f64).max(0.0) * ms / (short + 1) as f64 + ms) / plain - took;
-        let longer = self.base.0 > 0 && n > self.base.0;
+        let base = self.base;
+        let longer = base > 0 && n > base;
         if longer && prepared > 0.0 {
-            if self.longer == 0.0 {
-                self.before = self.base;
-            }
+            // (what is still owed for another one is not won back by less than this one must win)
+            self.before = if self.longer == 0.0 { base } else { self.before.max(base) };
             self.longer += prepared;
         }
-        if self.longer > 0.0 && n > self.before.0 {
+        // What the step won against one of a shorter count: that had kept the same drafts, as many as it has, and at best
+        // makes tokens at this rate.
+        let against = |short: u64| {
+            let ms = if short == base { quote.base } else { quote.before };
+            let more = kept as f64 - short as f64;
+            if more > 0.0 { (more * ms / (short + 1) as f64 + ms) / plain - took } else { (ms / plain - took).min(0.0) }
+        };
+        if self.longer > 0.0 && n > self.before {
             self.longer = (self.longer - against(self.before)).max(0.0);
         }
         if longer {
-            self.purse += against(self.base);
-            if self.purse < Self::PURSE {
+            self.purse += against(base);
+            if self.purse < Self::PURSE || kept as u64 <= base {
+                self.purse = self.purse.min(Self::PURSE);
                 return;
             }
             self.purse = Self::PURSE;
         }
-        self.base = (n, price);
+        self.base = n;
     }
 }
 
@@ -166,10 +194,16 @@ mod tests {
         StepClock { ms: MS[n as usize], prepared: 0.0 }
     }
 
+    /// A step at the usual prices that took `clock`.
+    fn saw(b: &mut DraftBudget, n: u64, kept: usize, clock: StepClock) {
+        let quote = b.quote(&costs(250, NONE, NONE));
+        b.saw_by(n, kept, price(n), quote, clock);
+    }
+
     /// A request with 5 and 2 drafts whose last `full` steps kept two of two.
     fn kept_two(full: u32) -> DraftBudget {
         let mut b = DraftBudget::new(&[5, 2]).unwrap().trying();
-        (0..full).for_each(|_| b.saw_by(2, 2, price(2), on_time(2)));
+        (0..full).for_each(|_| saw(&mut b, 2, 2, on_time(2)));
         b
     }
 
@@ -193,10 +227,10 @@ mod tests {
         assert_eq!([other(), other().looking()].map(|b| b.choose(7, 250, &cold)), [2; 2]);
         for (n, had) in [(2, 1), (0, 0)] {
             let mut b = kept_two(run);
-            b.saw_by(n, had, price(n), on_time(n));
+            saw(&mut b, n, had, on_time(n));
             assert_eq!(b.choose(7, 250, &cold), 2, "behind {had} of {n}");
         }
-        let after = |full: u32| Trials { base: (2, MS[2]), last: 2, full, ..Trials::default() };
+        let after = |full: u32| Trials { base: 2, last: 2, full, ..Trials::default() };
         let warm = costs(250, NONE, NONE);
         assert_eq!([Trials::FULL - 1, Trials::FULL].map(|n| after(n).longer(2, 5, 250, 0.1, &warm)), [false, true]);
         // the purse pays for one that brings nothing, and a preparation waits for a full one and for all that is owed
@@ -212,8 +246,8 @@ mod tests {
     #[test]
     fn a_step_is_not_prepared_where_it_cannot_win() {
         let mut b = DraftBudget::new(&[5, 2]).unwrap().trying();
-        (0..30).for_each(|_| b.saw_by(5, 5, price(5), on_time(5)));
-        (0..3).for_each(|_| b.saw_by(2, 2, price(2), on_time(2)));
+        (0..30).for_each(|_| saw(&mut b, 5, 5, on_time(5)));
+        (0..3).for_each(|_| saw(&mut b, 2, 2, on_time(2)));
         let choose = |b: &DraftBudget, left: usize, quoted: [f64; 2], cold: [f64; 2]| {
             let of = |x: [f64; 2]| move |n: u64| if n == 0 { 0.0 } else { x[usize::from(n == 5)] };
             b.choose(7, left, &costs(left, &of(quoted), &of(cold)))
@@ -253,7 +287,7 @@ mod tests {
             let n = b.choose(7, end - made, &costs(end - made, &cold, &cold));
             let prepared = if n == 0 || std::mem::replace(&mut ready[n as usize], true) { 0.0 } else { takes };
             let kept = keeps(made).min(n as usize).min(end - made - 1);
-            b.saw_by(n, kept, price(n), StepClock { prepared, ..on_time(n) });
+            saw(&mut b, n, kept, StepClock { prepared, ..on_time(n) });
             (o.ms, o.prepared, o.steps[n as usize]) = (o.ms + prepared + MS[n as usize], o.prepared + usize::from(prepared > 0.0), o.steps[n as usize] + 1);
             made += kept + 1;
         }
@@ -295,6 +329,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A trial of 5 drafts is counted by what 2 were expected to take when it was chosen, whatever they were charged before:
+    /// their price falls from 35 ms to 17.57 or rises from there, with a stalled step or a longer context. One that keeps
+    /// the same two drafts never earns anything, so that it neither takes the place of the shorter count nor pays for its
+    /// preparation, to the last bit.
+    #[test]
+    fn a_trial_is_counted_at_the_prices_it_was_chosen_at() {
+        const DEAR: f64 = 35.0;
+        let quote = |base: f64| Quote { plain: MS[0], base, before: base };
+        // Six full steps with 2 drafts at `old`, then a step with 5 at `new`.
+        let trial = |old: f64, new: f64, kept: usize, clock: StepClock| {
+            let mut t = Trials::default();
+            (0..6).for_each(|_| t.saw(2, 2, quote(old), StepClock { ms: old, prepared: 0.0 }));
+            assert_eq!((t.base, t.purse, t.longer), (2, Trials::PURSE, 0.0));
+            t.saw(5, kept, quote(new), clock);
+            t
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-12, "{a} for {b}");
+        let cold = StepClock { prepared: 120.0, ..on_time(5) };
+        // it falls: 6.27 ms are lost, and are owed beside the preparation
+        let lost = (MS[5] - MS[2]) / MS[0];
+        for kept in 0..=2 {
+            let warm = trial(DEAR, MS[2], kept, on_time(5));
+            near(warm.purse, Trials::PURSE - lost);
+            assert_eq!((warm.base, warm.longer), (2, 0.0), "{kept} kept");
+            let t = trial(DEAR, MS[2], kept, cold);
+            near(t.purse, Trials::PURSE - lost);
+            near(t.longer, 120.0 / MS[0] + lost);
+            assert_eq!((t.base, t.before), (2, 2));
+            // (12 plain steps may be owed, the preparation alone is less: it is not prepared again when it had to make room)
+            let gone = |n: u64| if n == 5 { 120.0 } else { 0.0 };
+            assert!(!t.may(5, 250, &costs(250, &gone, &gone)) && warm.may(5, 250, &costs(250, &gone, &gone)));
+        }
+        // it rises: the trial is not charged what the shorter one would have taken too, and earns nothing by that
+        for kept in 0..=2 {
+            let t = trial(MS[2], DEAR, kept, cold);
+            assert_eq!((t.base, t.purse), (2, Trials::PURSE), "{kept} kept");
+            near(t.longer, 120.0 / MS[0]);
+        }
+        // a purse that is overdrawn waits, also while the shorter step is the dearer one
+        let dear = |n: u64, tokens: f64| StepCost { ms: if n == 2 { DEAR } else { MS[n as usize] }, ..costs(250, NONE, NONE)(n, tokens) };
+        let at = |purse: f64| Trials { base: 2, purse, ..Trials::default() };
+        assert_eq!([-0.5, -1e-9, 0.0].map(|p| at(p).may(5, 250, &dear)), [false, false, true]);
+        // tokens that the shorter step could not make are worth what they take there when the trial is chosen
+        for (old, new) in [(DEAR, MS[2]), (MS[2], DEAR)] {
+            let won = |kept: f64| ((kept - 2.0) * new / 3.0 + new - MS[5]) / MS[0];
+            let t = trial(old, new, 5, cold);
+            near(t.longer, (120.0 / MS[0] - won(5.0)).max(0.0));
+            assert_eq!((t.base, t.purse), (5, Trials::PURSE));
+            let t = trial(old, new, 3, cold);
+            assert_eq!(t.base, if won(3.0) >= 0.0 { 5 } else { 2 });
+            near(t.purse, Trials::PURSE + won(3.0).min(0.0));
+        }
+        // as long as each other, and one bit to either side
+        for new in [MS[5].next_down(), MS[5], MS[5].next_up()] {
+            let t = trial(DEAR, new, 2, cold);
+            assert_eq!(t.base, 2);
+            near(t.purse, Trials::PURSE);
+            assert!(t.purse <= Trials::PURSE && t.longer >= 120.0 / MS[0]);
+            assert_eq!(trial(DEAR, new, 5, on_time(5)).base, 5);
+        }
+        // nothing is counted by a time that is none
+        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            let mut t = trial(DEAR, MS[2], 2, cold);
+            let was = format!("{t:?}");
+            for (q, clock) in [(Quote { plain: bad, ..quote(MS[2]) }, cold), (quote(bad), cold), (Quote { before: bad, ..quote(MS[2]) }, cold), (quote(MS[2]), StepClock { ms: bad, ..cold })] {
+                t.saw(5, 5, q, clock);
+            }
+            assert_eq!(format!("{t:?}"), was, "{bad}");
+        }
+    }
+
+    /// What is owed for one preparation is not won back by the steps of a shorter count that has taken its place since: 3
+    /// drafts win against 1 all the time, 7 were prepared against 3.
+    #[test]
+    fn a_preparation_is_won_back_against_the_count_it_was_for() {
+        let mut t = Trials::default();
+        let mut step = |n: u64, kept: usize, prepared: f64| {
+            let quote = t.quote(&costs(250, NONE, NONE));
+            t.saw(n, kept, quote, StepClock { prepared, ..on_time(n) });
+            (t.base, t.before, t.longer * MS[0])
+        };
+        step(1, 1, 0.0);
+        let (base, before, owed) = step(3, 3, 100.0);
+        assert!((base, before) == (3, 1) && owed > 80.0 && owed < 100.0, "{owed}");
+        let (base, before, both) = step(7, 3, 85.0);
+        assert!((base, before) == (3, 3) && both > owed + 85.0, "{both}");
+        let mut last = both;
+        for _ in 0..50 {
+            let (.., owed) = step(3, 3, 0.0);
+            // (0.7 % of the time alone)
+            assert!((last - owed - DraftBudget::SHARE * MS[3]).abs() < 1e-9, "{last} to {owed}");
+            last = owed;
+        }
+        assert!(step(7, 7, 0.0).2 < last - 11.0);
+        // a longer count is not measured against one below that either
+        step(1, 0, 0.0);
+        assert_eq!(step(3, 1, 50.0).1, 3);
+    }
+
+    /// A plain step that the host held up, and its preparation, are not the drafts' to win back.
+    #[test]
+    fn plain_steps_leave_nothing_to_owe() {
+        let mut b = kept_two(0);
+        for _ in 0..100 {
+            saw(&mut b, 0, 0, StepClock { ms: 5.0 * MS[0], prepared: 500.0 });
+        }
+        let cold = |n: u64| if n == 0 { 0.0 } else { 85.0 };
+        assert_eq!(b.trials.as_ref().map(|t| t.owed), Some(0.0));
+        assert_ne!((0..DraftBudget::REST).map(|_| {
+            saw(&mut b, 0, 0, on_time(0));
+            b.choose(7, 250, &costs(250, &cold, &cold))
+        }).max(), Some(0));
     }
 
     /// Any text, with programs that are gone at any time and preparations of any length: what the drafts of a reply lose
@@ -339,9 +487,9 @@ mod tests {
         let after = |clock: StepClock| {
             let mut b = kept_two(6);
             assert_eq!([b.choose(7, 250, &warm), b.choose(7, 250, &cold)], [5, 5]);
-            b.saw_by(5, 2, price(5), clock);
+            saw(&mut b, 5, 2, clock);
             // (a run of 50 full steps wins much against plain steps, and nothing against themselves)
-            (0..50).for_each(|_| b.saw_by(2, 2, price(2), on_time(2)));
+            (0..50).for_each(|_| saw(&mut b, 2, 2, on_time(2)));
             b
         };
         let usual = after(on_time(5));

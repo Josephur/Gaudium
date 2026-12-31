@@ -11,7 +11,7 @@
 #[cfg(all(test, feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 mod rattle;
 
-use super::trials::{StepClock, Trials};
+use super::trials::{Quote, StepClock, Trials};
 
 /// What a step is expected to take: its milliseconds, those its programs still take to prepare (0: they are
 /// ready), the steps such a preparation counts on, and whether a step like it was timed.
@@ -95,7 +95,7 @@ pub struct DraftBudget {
     looking: bool,
     /// Of a request whose trials may have programs prepared, and be of more drafts than were kept so far: what they may
     /// still lose by the clock.
-    trials: Option<Trials>,
+    pub(super) trials: Option<Trials>,
     looks: u32,
     since: u32,
     open: Vec<(usize, Vec<i32>)>,
@@ -135,7 +135,7 @@ impl DraftBudget {
     const RUNS: [[f64; 2]; 3] = [[0.5, 0.6], [0.65, 0.7], [0.85, 0.88]];
     const RUN_FADE: f64 = 0.95;
     /// Plain steps between two trials with drafts.
-    const REST: u32 = 8;
+    pub(super) const REST: u32 = 8;
     /// Steps with drafts behind which a plain one is timed again, where drafts win by less than `CLOSE`.
     const LOOK: u32 = 64;
     const CLOSE: f64 = 1.25;
@@ -328,11 +328,17 @@ impl DraftBudget {
         self.balance = (self.balance + Self::SHARE * steps + 1.0 + kept as f64 - steps).min(Self::MOST);
     }
 
-    /// The same for a request that is alone with its steps, where the step took `clock`: that counts for its trials alone,
-    /// not for what is charged.
-    pub fn saw_by(&mut self, n: u64, kept: usize, took: StepTook, clock: StepClock) {
+    /// What the trials of the request compare the next step with, by the `cost` it is chosen by ([`Self::choose`]). To be
+    /// taken before the step runs, as its time changes what the next one is expected to take.
+    pub fn quote(&self, cost: &dyn Fn(u64, f64) -> StepCost) -> Quote {
+        self.trials.as_ref().map(|t| t.quote(cost)).unwrap_or_default()
+    }
+
+    /// The same as [`Self::saw`] for a request that is alone with its steps, where the step was chosen at `quote` and took
+    /// `clock`: these count for its trials alone, not for what is charged.
+    pub fn saw_by(&mut self, n: u64, kept: usize, took: StepTook, quote: Quote, clock: StepClock) {
         if let Some(t) = &mut self.trials {
-            t.saw(n, kept.min(n as usize), [took.ms, took.plain], clock);
+            t.saw(n, kept.min(n as usize), quote, clock);
         }
         self.saw(n, kept, Some(took));
     }

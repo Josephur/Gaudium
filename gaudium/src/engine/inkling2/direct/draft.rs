@@ -216,7 +216,7 @@ pub(super) fn weights(store: &SafetensorsStore, g: &MtpGeom, names: &[&str], hea
 pub(super) mod tests {
     use super::super::{pace::Pace, plan, reuse};
     use super::*;
-    use crate::engine::shared::spec::{DraftBudget, StepClock};
+    use crate::engine::shared::spec::{DraftBudget, StepClock, Trials};
     use crate::engine::inkling2::{direct::lower::Work, mtp::tests::MTP_JSON, packer::IkExpertFmt, tests::mini, IK_CHUNK};
 
     /// The Mini with its drafter.
@@ -279,6 +279,7 @@ pub(super) mod tests {
                 let at = |n: u64| (if made as u64 + step_rows(n) > 15 { 24 } else { 16 }, step_rows(n));
                 let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (ready.contains(&at(n)), at(n).0));
                 let (nch, rows) = at(n);
+                let quote = pace.quote(&b, &|n| (true, at(n).0));
                 let mut prepared = 0.0;
                 if ready.insert((nch, rows)) {
                     pace.prepared(nch, rows, 80.0);
@@ -286,7 +287,7 @@ pub(super) mod tests {
                 }
                 let took = pace.charge(rows, [nch, at(0).0], ms(nch, rows));
                 let kept = starts.get(steps).copied().unwrap_or(7).min(n as usize).min(255 - made);
-                b.saw_by(n, kept, took, StepClock { ms: ms(nch, rows), prepared });
+                b.saw_by(n, kept, took, quote, StepClock { ms: ms(nch, rows), prepared });
                 (made, steps, plain) = (made + kept + 1, steps + 1, plain + usize::from(n == 0));
                 (spent, charged) = (spent + ms(nch, rows), charged + took.ms / took.plain);
                 assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
@@ -335,6 +336,7 @@ pub(super) mod tests {
         while made < 256 {
             let at = |rows: u64| usize::from(made as u64 + rows > 15);
             let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready.contains(&(at(step_rows(n)), step_rows(n))), chunks[at(step_rows(n))]));
+            let quote = pace.quote(&b, &|n| (true, chunks[at(step_rows(n))]));
             let (rows, mut own) = (step_rows(n), 0.0);
             if ready.insert((at(rows), rows)) {
                 // (a plain step that follows the drafter's context is another than the one without)
@@ -349,7 +351,7 @@ pub(super) mod tests {
             let step = ms[at(rows)][rows.ilog2() as usize] * if rows == 8 { host.wide } else { 1.0 };
             let took = pace.charge(rows, [chunks[at(rows)], chunks[at(1)]], step);
             let had = kept(made - 1).min(n as usize).min(255 - made);
-            b.saw_by(n, had, took, StepClock { ms: step, prepared: own });
+            b.saw_by(n, had, took, quote, StepClock { ms: step, prepared: own });
             (made, steps, charged) = (made + had + 1, steps + step, charged + took.ms / took.plain);
             assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
         }
@@ -405,6 +407,63 @@ pub(super) mod tests {
             }
         }
         assert!(worst.0 <= 4.5, "{worst:?}");
+    }
+
+    /// A text that keeps two drafts, on a host that stalls one step of four and prepares for up to 500 ms, with programs that
+    /// are gone at any time and a context length that ends every 60 tokens. So the price of a step falls and rises between
+    /// the last shorter step and a trial of 5. Counted at the price that the shorter one had when the trial was chosen, the
+    /// trials lose no more by the clock than their purse, their preparations no more than may be owed, each and one step or
+    /// preparation and 0.7 % of the time. With the price before that one, such a trial could earn and stay.
+    #[test]
+    fn a_price_that_moves_pays_for_no_trial() {
+        let (mut fell, mut rose, mut trials, mut again) = (0, 0, 0, 0);
+        for seed in 0..300u64 {
+            let mut dice = seed;
+            let mut roll = |n: u64| {
+                dice = dice.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (dice >> 33) % n
+            };
+            let (end, longest) = ([300, 3_000][roll(2) as usize], [20, 120, 500][roll(3) as usize]);
+            let (mut b, mut pace) = (DraftBudget::new(&[5, 2]).unwrap().trying(), Pace::default());
+            let (mut ready, mut was) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            let (mut made, mut elapsed, mut lost, mut owed, mut charged, mut last) = (0usize, 0.0, 0.0, 0.0, 0.0, 0.0);
+            let (mut most, mut one) = ([0f64; 2], [0f64; 2]);
+            while made < end {
+                if roll(25) == 0 {
+                    ready.clear();
+                }
+                let at = |n: u64| 16 + (made as u64 + step_rows(n)) / 60;
+                // (three steps with 2 drafts come first)
+                let n = if made < 9 { 2 } else { pace.drafts(Some(&b), 7, end - made, &|n| (n == 0 || ready.contains(&(at(n), n)), at(n))) };
+                let quote = pace.quote(&b, &|n| (true, at(n)));
+                let [plain, short] = [0, 2].map(|n| pace.own(n, (true, at(n)), 1.0).ms);
+                let mut prepared = 0.0;
+                if n > 0 && ready.insert((at(n), n)) {
+                    prepared = 10.0 + roll(longest) as f64;
+                    pace.prepared(at(n), step_rows(n), prepared);
+                    again += u32::from(n == 5 && !was.insert(at(n)));
+                }
+                let usual = MS_64K[1][step_rows(n).ilog2() as usize] + 0.1 * (at(n) - 16) as f64;
+                let ms = usual * if roll(4) == 0 { 2.0 } else { 1.0 };
+                let took = pace.charge(step_rows(n), [at(n), at(0)], ms);
+                b.saw_by(n, n.min(2) as usize, took, quote, StepClock { ms, prepared });
+                (made, elapsed, charged) = (made + n.min(2) as usize + 1, elapsed + (ms + prepared) / plain, charged + took.ms / took.plain);
+                assert!(charged - made as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+                if n == 5 {
+                    // (what the shorter step was charged last, at its context length then)
+                    (fell, rose, trials) = (fell + u32::from(last > short), rose + u32::from(last < short), trials + 1);
+                    (lost, owed) = (lost + ((ms - short) / plain).max(0.0), owed + prepared / plain);
+                    one = [one[0].max((ms - short) / plain), one[1].max(prepared / plain)];
+                    let share = DraftBudget::limit(elapsed) - DraftBudget::limit(0.0);
+                    most = [most[0].max(lost - share), most[1].max(owed - share)];
+                } else if n == 2 {
+                    last = took.ms;
+                }
+            }
+            assert!(most[0] <= Trials::PURSE + one[0], "{seed}: {} plain steps lost by trials, {one:?}", most[0]);
+            assert!(most[1] <= Trials::OWED_LONGER + one[1], "{seed}: {} plain steps of preparations, {one:?}", most[1]);
+        }
+        assert!(fell > 100 && rose > 100 && again > 20, "{trials} trials, {fell} behind a price that fell, {rose} behind one that rose, {again} prepared again");
     }
 
     /// Behind one failed step and nine plain ones, nine tokens into a new context length: near the end of a reply no

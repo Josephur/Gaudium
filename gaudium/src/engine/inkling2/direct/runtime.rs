@@ -45,7 +45,7 @@ use crate::engine::{direct_close::{all, both, Failed, Left}, direct_owner::Owner
 use crate::engine::direct_prefix::Kept;
 use crate::engine::direct_refusal::{left_something, preparation_failed};
 use crate::engine::shared::lease::Lease;
-use crate::engine::shared::spec::{DraftBudget, StepClock, StepTook};
+use crate::engine::shared::spec::{DraftBudget, Quote, StepClock, StepTook};
 use crate::hostmem::Stage;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::decisions::mtp_ctx_seen;
@@ -1955,6 +1955,11 @@ impl Engine {
     /// most ([`Pace::drafts`]).
     pub(super) fn choose(&self, at: Option<Place>, seen: Option<&DraftBudget>, pos: u64, room: usize, left: usize) -> u64 {
         self.pace.drafts(seen, room as u64, left, &|n| self.own_ready(at, pos, n))
+    }
+
+    /// What the trials of `seen` compare the step at `pos` with that its only lane is about to take ([`Pace::quote`]).
+    pub(super) fn quote(&self, seen: &DraftBudget, pos: u64) -> Quote {
+        self.pace.quote(seen, &|n| self.own_ready(None, pos, n))
     }
 
     /// The guesses for the drafter to make beside a plain step at `pos` ([`DraftBudget::look`]).

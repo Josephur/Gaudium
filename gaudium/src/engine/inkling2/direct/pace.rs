@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::draft::step_rows;
-use crate::engine::shared::spec::{DraftBudget, StepCost, StepTook};
+use crate::engine::shared::spec::{DraftBudget, Quote, StepCost, StepTook};
 
 /// The steps of one shape: how many there were, their milliseconds, and those of the last three.
 #[derive(Clone, Copy, Default)]
@@ -111,7 +111,9 @@ impl Pace {
             None => guess(),
         };
         let prepare = || Self::preparation(n, nch, rows) * if self.prepared.steps > 0 { self.prepared.typical() } else { 1.0 };
-        let cold = || Self::preparation(n, nch, rows) * self.prepared.longest().unwrap_or(1.0) + self.blocks.longest().unwrap_or(PREPARE_BLOCK_MS);
+        // (a plain step has no block)
+        let block = || if rows > 1 { self.blocks.longest().unwrap_or(PREPARE_BLOCK_MS) } else { 0.0 };
+        let cold = || Self::preparation(n, nch, rows) * self.prepared.longest().unwrap_or(1.0) + block();
         let [prepare, cold] = if ready { [0.0; 2] } else { [prepare(), cold()] };
         StepCost { ms, prepare, cold, steps: steps.clamp(1.0, STEPS), timed: timed.is_some() }
     }
@@ -139,6 +141,12 @@ impl Pace {
     // TODO(proof #1217): the count is one of the request's and at most room, or 0.
     pub(super) fn drafts(&self, seen: Option<&DraftBudget>, room: u64, left: usize, ready: &dyn Fn(u64) -> (bool, u64)) -> u64 {
         seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.own(n, ready(n), left as f64 / tokens)))
+    }
+
+    /// What the trials of a request compare the step with that [`Self::drafts`] chose, by the same prices: to be taken before
+    /// the step runs ([`DraftBudget::quote`]).
+    pub(super) fn quote(&self, seen: &DraftBudget, ready: &dyn Fn(u64) -> (bool, u64)) -> Quote {
+        seen.quote(&|n, _| self.own(n, ready(n), 1.0))
     }
 
     /// A step of `rows` rows of one lane over `nch` chunks took `ms`: what its request is charged for it, the
@@ -208,6 +216,8 @@ mod tests {
         let usual = Pace::preparation(1, 24, 8);
         assert_eq!((at(&p, false).cold, at(&p, false).prepare), (usual + PREPARE_BLOCK_MS, usual));
         assert_eq!((at(&p, true).cold, at(&p, true).prepare), (0.0, 0.0));
+        // (a plain step has none)
+        assert_eq!(p.own(0, (false, 24), 10.0).cold, Pace::preparation(1, 24, 1));
         [1.0, 2.0, 1.5].into_iter().for_each(|slow| p.prepared(24, 8, slow * usual));
         let before = at(&p, false);
         [2.0, 80.0, 3.0].into_iter().for_each(|ms| p.block_prepared(ms));

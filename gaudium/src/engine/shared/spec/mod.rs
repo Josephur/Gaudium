@@ -17,5 +17,5 @@ pub use length::DraftTokens;
 pub use method::{OracleRequest, SpecConfig, SpecMethod, SPEC_MAX_ROWS};
 pub use share::{LaneShare, SharedWidth};
 pub use stats::SpecStats;
-pub use trials::StepClock;
+pub use trials::{Quote, StepClock, Trials};
 pub use width::WidthPolicy;
