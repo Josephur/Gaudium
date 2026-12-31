@@ -223,6 +223,15 @@ impl DraftBudget {
         made.min(left.max(1) as f64)
     }
 
+    /// Whether steps with `n` drafts win their preparation back in the `left` tokens if they keep all of them, against
+    /// plain steps that make `least` tokens a millisecond. The steps that share the preparation are those that this
+    /// takes, not the more that are expected of drafts which failed.
+    fn wins_back(&self, n: u64, left: usize, least: f64, cost: &dyn Fn(u64, f64) -> StepCost) -> bool {
+        let steps = left.max(1).div_ceil(n as usize + 1) as f64;
+        let step = cost(n, left as f64 / steps);
+        left as f64 / (steps * step.each()) > Self::GAIN * least
+    }
+
     /// The drafts of the next step: `room` at most, where `left` tokens are still to be made and
     /// `cost(n, tokens)` is what a step with `n` drafts that makes `tokens` takes.
     // Its twins `pays` and `after_rejected` in `draft_budget.rt` are proved: one of several counts is taken only where its
@@ -249,8 +258,7 @@ impl DraftBudget {
             let mut rate = tokens / step.each();
             if step.prepare > 0.0 {
                 rate /= Self::GAIN;
-                // (a trial is worth it if keeping all of them would win the preparation back)
-                if self.trying && (n as usize + 1).min(left) as f64 / step.each() > Self::GAIN * least {
+                if self.trying && self.wins_back(n, left, least, cost) {
                     unready = n;
                 }
                 if !known || rate <= least {
@@ -572,23 +580,33 @@ mod tests {
             (0..3).for_each(|_| b.saw(7, 0, None));
             DraftBudget { balance, plain, ..b }
         };
-        let cold = |n: u64, _: f64| StepCost { prepare: if n == 0 { 0.0 } else { 65.0 }, steps: 64.0, ..cost(n) };
+        // (as `Pace` has it: a preparation counts on the steps that the tokens left take)
+        let cold = |prepare: f64, left: usize| move |n: u64, tokens: f64| StepCost { prepare: if n == 0 { 0.0 } else { prepare }, steps: (left as f64 / tokens).clamp(1.0, 64.0), ..cost(n) };
         let rest = DraftBudget::REST;
         for (plain, want) in [(0, 0), (1, 0), (rest - 1, 0), (rest, 3), (rest + 1, 0), (2 * rest, 3)] {
-            assert_eq!(given_up(3.0, plain).trying().choose(7, 500, &cold), want, "after {plain}");
-            assert_eq!([given_up(3.0, plain), given_up(3.0, plain).looking()].map(|b| b.choose(7, 500, &cold)), [0; 2]);
+            assert_eq!(given_up(3.0, plain).trying().choose(7, 500, &cold(65.0, 500)), want, "after {plain}");
+            assert_eq!([given_up(3.0, plain), given_up(3.0, plain).looking()].map(|b| b.choose(7, 500, &cold(65.0, 500))), [0; 2]);
         }
         // three drafts lose 0.68 of a plain step, seven 1.23
         let loss = ms(3) / ms(0) - 1.0;
-        assert_eq!([loss.next_down(), loss.next_up(), 1.0, 16.0].map(|have| given_up(have, rest).trying().choose(7, 500, &cold)), [0, 3, 3, 3]);
-        assert_eq!([2, 3].map(|room| given_up(3.0, rest).trying().choose(room, 500, &cold)), [0, 3]);
-        // (one step alone does not win 65 ms back, two of seven drafts do)
-        let few = |steps: f64| move |n: u64, _: f64| StepCost { prepare: if n == 0 { 0.0 } else { 65.0 }, steps, ..cost(n) };
-        assert_eq!([1.0, 2.0].map(|steps| given_up(3.0, rest).trying().choose(7, 20, &few(steps))), [0, 7]);
-        assert_eq!(given_up(3.0, rest).trying().choose(7, rest as usize, &cold), 0);
+        assert_eq!([loss.next_down(), loss.next_up(), 1.0, 16.0].map(|have| given_up(have, rest).trying().choose(7, 500, &cold(65.0, 500))), [0, 3, 3, 3]);
+        assert_eq!([2, 3].map(|room| given_up(3.0, rest).trying().choose(room, 500, &cold(65.0, 500))), [0, 3]);
+        // A trial is taken where whole steps that keep every draft write the rest faster than plain ones by GAIN, the
+        // preparation included, and nowhere else.
+        let (mut taken, mut refused) = (0, 0);
+        for prepare in [20.0, 65.0, 109.44, 400.0] {
+            for left in rest as usize + 1..256 {
+                let wins = |n: u64| (prepare + left.div_ceil(n as usize + 1) as f64 * ms(n)) * DraftBudget::GAIN < left as f64 * ms(0);
+                let n = given_up(3.0, rest).trying().choose(7, left, &cold(prepare, left));
+                assert_eq!(n, [3, 7].into_iter().find(|&n| wins(n)).unwrap_or(0), "{left} tokens left, {prepare} ms");
+                *(if n > 0 { &mut taken } else { &mut refused }) += 1;
+            }
+        }
+        assert!(taken > 300 && refused > 50, "{taken} taken, {refused} refused");
+        assert_eq!(given_up(3.0, rest).trying().choose(7, rest as usize, &cold(20.0, rest as usize)), 0);
         // one that is prepared comes first, and good drafts wait for no trial
-        assert_eq!(given_up(3.0, rest).trying().choose(7, 500, &|n, _| if n == 7 { cost(7) } else { cold(n, 0.0) }), 7);
-        assert_eq!([false, true].map(|t| DraftBudget { trying: t, ..DraftBudget::new(&[7, 3]).unwrap() }.choose(7, 500, &cold)), [3; 2]);
+        assert_eq!(given_up(3.0, rest).trying().choose(7, 500, &|n, tokens| if n == 7 { cost(7) } else { cold(65.0, 500)(n, tokens) }), 7);
+        assert_eq!([false, true].map(|t| DraftBudget { trying: t, ..DraftBudget::new(&[7, 3]).unwrap() }.choose(7, 500, &cold(65.0, 500))), [3; 2]);
     }
 
     /// A guess is decided by the first token it missed or by its last one, and waits until then.

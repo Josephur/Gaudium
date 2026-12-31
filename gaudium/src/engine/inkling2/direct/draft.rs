@@ -301,6 +301,35 @@ pub(super) mod tests {
         }
     }
 
+    /// Behind one failed step and eight plain ones, eight tokens into a new context length: near the end of a reply no
+    /// step is prepared that could not win its preparation back, though the drafts seen so far let expect many steps.
+    #[test]
+    fn a_trial_is_not_prepared_for_the_last_tokens() {
+        for counts in [&[5, 2][..], &COUNTS] {
+            let (mut b, mut pace) = (DraftBudget::new(counts).unwrap().trying(), Pace::default());
+            let widest = counts[0];
+            let price = pace.charge(step_rows(widest), [16; 2], pace.spent(step_rows(widest), [16; 2]).ms);
+            b.saw(widest, 0, Some(price));
+            for _ in 0..8 {
+                let ms = pace.spent(1, [24; 2]).ms;
+                b.saw(0, 0, Some(pace.charge(1, [24; 2], ms)));
+            }
+            let at = |n: u64| (n == 0, 24);
+            let (mut first, mut taken) = (0, 0);
+            for left in 1..256usize {
+                let n = pace.drafts(Some(&b), 7, left, &at);
+                if n > 0 {
+                    let steps = left.div_ceil(n as usize + 1) as f64;
+                    let (step, plain) = (pace.own(n, at(n), steps), pace.own(0, at(0), 1.0).ms * left as f64);
+                    assert!(step.prepare + steps * step.ms < plain, "{counts:?}: {n} drafts for {left} tokens, {step:?} against {plain} ms");
+                    (first, taken) = (if first == 0 { left } else { first }, taken + 1);
+                }
+            }
+            // (9 and 10 tokens take 94 and 105 ms without drafts, one preparation of 8 rows 109)
+            assert!(first > 10 && taken > 200, "{counts:?}: from {first} tokens on, {taken} times");
+        }
+    }
+
     /// Every count of drafts up to a block's runs in the narrowest pass with room for it and its token, and the
     /// counts of a load that is asked for none fill theirs.
     #[test]
