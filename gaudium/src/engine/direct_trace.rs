@@ -117,12 +117,14 @@ impl From<Untraced> for Error {
     }
 }
 
-/// How the SDK says, while it looks for the pages of a one-time trace, that there are none. Nothing else
-/// says it, and nothing was submitted then.
-const NO_TRACE_PAGES: [&str; 2] = ["trace exceeds command pool", "insufficient trailing free command pages for trace"];
+/// How the SDK says, while it looks for the pages of a trace, that there are none. Nothing else says it,
+/// and the card was not asked for anything then.
+const NO_TRACE_PAGES: [&str; 3] =
+    ["trace exceeds command pool", "insufficient trailing free command pages for trace", "insufficient trailing pages for resident queue trace"];
 
-/// The error `e` of a trace whose image is built and run in one call.
-// TODO(proof #1217): an error counts as refused only if it is one that call makes ahead of any submission.
+/// The error `e` of a call that builds the image of a trace, and may run it. That call asks the driver for
+/// the card's time and uploads, too, so an error it does not name as one of its plan is no refusal.
+// TODO(proof #1217): an error counts as refused only if the SDK makes it ahead of the first request to the driver.
 fn untraced(e: Error) -> Untraced {
     if NO_TRACE_PAGES.contains(&e.to_string().as_str()) { Untraced::Refused(e) } else { Untraced::Failed(e) }
 }
@@ -135,7 +137,7 @@ fn captured(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>, 
         let windows = q.workers.iter().map(|w| (w.dispatch, w.interval));
         return Ok((Split::of(q.coverage.span_ticks, &q.coverage.ticks), steps_of(dag, q.coverage.origin, windows), report(&q.profile)?));
     }
-    let mut plan = s.prepare_split_queue_trace(&[dag]).map_err(Untraced::Refused)?;
+    let mut plan = s.prepare_split_queue_trace(&[dag]).map_err(untraced)?;
     let shot = s.run_prepared_split_queues(&mut plan);
     let released = s.release_split_queue_trace(plan);
     // (a run that failed says why itself: a session it broke refuses the release too)
@@ -966,13 +968,14 @@ mod tests {
     use std::time::Duration;
 
     /// A program's time reaches one reader: the observer of the one request, or that of the lanes.
-    /// Behind any other error of a trace the program may have run.
+    /// Behind any other error of a trace the program may have run, or the driver failed: the clock read
+    /// ahead of the image's upload leaves a session that says it still works.
     #[test]
     fn only_a_trace_without_pages_was_never_submitted() {
         for e in NO_TRACE_PAGES {
             assert!(matches!(untraced(e.into()), Untraced::Refused(_)), "{e}");
         }
-        for e in ["DAG session tainted by previous hardware or transfer error", "queue trace clock mismatch", "a run: trace exceeds command pool"] {
+        for e in ["DAG session tainted by previous hardware or transfer error", "queue trace clock mismatch", "a run: trace exceeds command pool", "hlthunk_get_time_sync_info returned -5", "split queue trace staging mismatch"] {
             assert!(matches!(untraced(e.into()), Untraced::Failed(_)), "{e}");
         }
     }

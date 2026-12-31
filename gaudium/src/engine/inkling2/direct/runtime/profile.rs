@@ -11,7 +11,7 @@
 
 use super::*;
 use crate::engine::direct_order::{overlap, Access};
-use crate::engine::direct_refusal::Session;
+use crate::engine::direct_refusal::{of_planning, Session};
 use std::io::Write;
 use std::ops::Range;
 
@@ -163,13 +163,24 @@ type Tried<T> = std::result::Result<T, Miss>;
 
 type Boxed = Box<dyn std::error::Error>;
 
-/// The error `e` of a piece that was not sent: only refused if the session still works.
-fn unsent(e: Boxed, session: &mut impl Session) -> Miss {
-    let e = Failed::from(e);
-    match session.settle() {
-        Ok(()) => Miss::Refused(e.into()),
-        Err(_) => Miss::Ends(e),
+/// The lowering of a piece has no nodes for it.
+#[derive(Debug)]
+struct Unbound(String);
+
+impl std::fmt::Display for Unbound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
+}
+
+impl std::error::Error for Unbound {}
+
+/// The error `e` of a preparation: refused only if it was made while the piece was planned on the host and
+/// the session still works.
+fn unprepared(e: Boxed, session: &mut impl Session) -> Miss {
+    let planned = e.is::<Unbound>() || of_planning(&e);
+    let e = Failed::from(e);
+    if planned && session.settle().is_ok() { Miss::Refused(e.into()) } else { Miss::Ends(e) }
 }
 
 /// The error `e` of a piece that was sent, or may have been.
@@ -186,7 +197,7 @@ fn piece<S: Session, P, T>(
     run: impl FnOnce(&mut S, &P) -> Tried<T>,
     release: impl FnOnce(&mut S, P) -> std::result::Result<(), Boxed>,
 ) -> Tried<T> {
-    let made = prepare(session).map_err(|e| unsent(e, session))?;
+    let made = prepare(session).map_err(|e| unprepared(e, session))?;
     match run(session, &made) {
         Err(Miss::Ends(e)) => {
             // (the first failure is the one that is told)
@@ -253,9 +264,11 @@ impl Sheets {
         to.write_all(text.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))
     }
 
-    /// Ends `file`: it holds all of its programs, or not because of `why`.
+    /// Ends `file`: it holds all of its programs, or not because of `why`. One without a line holds none.
     fn end(&mut self, file: &str, why: Option<&str>) -> Result<()> {
         self.open.retain(|f| *f != file);
+        let empty = std::fs::metadata(self.path(file)).is_ok_and(|m| m.len() == 0);
+        let why = why.or(empty.then_some("nothing was measured"));
         self.add(file, &why.map_or(format!("{COMPLETE}\n"), |why| format!("# incomplete: {}\n", one_line(why))))
     }
 
@@ -323,7 +336,7 @@ impl Engine {
             sheets.end(file, why.as_deref())?;
             missing.extend(why.map(|why| format!("{file}.tsv: {why}")));
         }
-        let mut why = None;
+        let mut why = no_tile(&self.last_keys);
         for key in self.last_keys.clone() {
             let (d, g) = (&self.model.d, self.model.drafter.as_ref());
             let (l, what) = prompt_graph(d, g, max_ctx, key)?;
@@ -363,7 +376,7 @@ impl Engine {
         let (census, words) = program::place(&part.l, &part.spans, p, &mut self.routes)?;
         let (kernels, routes, session) = (&self.kernels, &mut self.routes, self.session.as_mut().expect("an open engine has a session"));
         let bind = |b: &DagBinder<'_>| {
-            let mut nodes = program::nodes(&part.l, &part.spans, &part.edges, p, words, &mut launcher(kernels, b))?;
+            let mut nodes = program::nodes(&part.l, &part.spans, &part.edges, p, words, &mut launcher(kernels, b)).map_err(Unbound)?;
             nodes.truncate(keep);
             Ok(nodes)
         };
@@ -507,10 +520,16 @@ impl Engine {
     }
 }
 
+/// Why there is no prompt tile to measure, if the engine read none (`last_keys`).
+fn no_tile(last_keys: &[PromptKey]) -> Option<String> {
+    last_keys.is_empty().then(|| "no prompt tile ran: the prompt went through the step".into())
+}
+
 /// One marked run of `dag`.
 fn trace(session: &mut DagSession, dag: &PreparedDag) -> Tried<(direct_trace::Split, Vec<direct_trace::Step>)> {
     direct_trace::try_capture(session, dag).map_err(|e| match e {
-        direct_trace::Untraced::Refused(e) => unsent(e, session),
+        direct_trace::Untraced::Refused(e) if session.finish_uploads().is_ok() => Miss::Refused(e.to_string()),
+        direct_trace::Untraced::Refused(e) => sent(e),
         direct_trace::Untraced::Failed(e) => sent(e),
     })
 }
@@ -559,31 +578,35 @@ mod tests {
         (d, out)
     }
 
-    /// The scratch as bytes: who wrote each last. Knows nothing of [`Stored`].
+    /// The scratch as bytes: which operation of which graph wrote each last. Knows nothing of [`Stored`].
     #[derive(Default)]
-    struct Bytes(Vec<(Range<u64>, usize)>);
+    struct Bytes(Vec<(Range<u64>, (usize, usize))>);
 
     impl Bytes {
-        fn run(&mut self, part: &Part, ops: Range<usize>) {
+        fn run(&mut self, graph: usize, part: &Part, ops: Range<usize>) {
             for i in ops {
-                self.0.extend(part.stored.writes[i].iter().map(|r| (r.clone(), i)));
+                self.0.extend(part.stored.writes[i].iter().map(|r| (r.clone(), (graph, i))));
             }
         }
 
-        /// Whether every scratch input of operation `at` is what its writer in the graph left there.
-        fn hold(&self, part: &Part, at: usize) -> bool {
+        /// The first operation of `ops` with an input in the scratch that is not what its writer in the graph
+        /// left there.
+        fn misread(&self, graph: usize, part: &Part, ops: &Range<usize>) -> Option<usize> {
             let l = &part.l;
-            l.ops[at].inputs.iter().filter(|v| !l.buffers[v.buffer].persistent).all(|v| {
-                let of = bind::view(&part.spans, v).unwrap();
-                let of = of.address()..of.address() + of.bytes();
-                let last = self.0.iter().rev().find(|(r, _)| r.start < of.end && of.start < r.end);
-                let writer = (0..at).rev().find(|&w| l.ops[w].outputs.iter().any(|o| o.meets(v)));
-                last.is_some() && last.map(|w| w.1) == writer
+            // (what the piece itself writes first is its own)
+            ops.clone().find(|&at| {
+                l.ops[at].inputs.iter().filter(|v| !l.buffers[v.buffer].persistent).any(|v| {
+                    let of = bind::view(&part.spans, v).unwrap();
+                    let of = of.address()..of.address() + of.bytes();
+                    let writer = (0..at).rev().find(|&w| l.ops[w].outputs.iter().any(|o| o.meets(v))).unwrap();
+                    let last = self.0.iter().rev().find(|(r, _)| r.start < of.end && of.start < r.end);
+                    writer < ops.start && last.map(|w| w.1) != Some((graph, writer))
+                })
             })
         }
     }
 
-    /// The pieces of [`Engine::chain`] with an expert pass, in its order.
+    /// The pieces of [`Engine::chain`] with an expert pass, in its order, and the pass.
     fn pieces(part: &Part, app: &Range<usize>) -> (usize, Vec<Range<usize>>) {
         let at = app.clone().find(|&i| matches!(part.l.ops[i].work, lower::Work::Experts(_))).unwrap();
         let prefixes = app.clone().map(|last| app.start..last + 1);
@@ -591,51 +614,30 @@ mod tests {
         (at, prefixes.chain(alone).chain((app.start..at).rev().map(|from| from..at + 1)).collect())
     }
 
-    /// #1209: every expert pass of a profile runs on the routes of its own graph's rows. Without what
-    /// [`Part::before`] runs, an application in the middle of a step takes as its rows what another graph left.
+    /// Every piece of a profile finds in the scratch what its own graph left for it, whatever lay there before.
     #[test]
     fn an_expert_pass_of_a_profile_reads_its_own_routes() {
         let (d, graphs) = graphs();
-        let (mut stale, mut again) = (BTreeMap::new(), 0);
         for mut part in graphs {
             let apps = part.applications(&d);
             assert!(!apps.is_empty(), "{}", part.what);
-            let (mut bytes, mut before) = (Bytes::default(), Bytes::default());
+            let mut bytes = Bytes::default();
             for app in apps {
                 let (at, pieces) = pieces(&part, &app);
                 // (the rows, then the routes: `direct_experts::NODE`)
                 assert!(!part.l.buffers[part.l.ops[at].inputs[1].buffer].persistent, "{}: no routes in the scratch", part.what);
-                let mut timed = 0;
                 for ops in pieces {
-                    if !part.stored.repeats(&ops) {
-                        *stale.entry((part.what.clone(), "not timed")).or_insert(0) += 1;
-                        continue;
-                    }
-                    // as it was: nothing but the pieces themselves
-                    if ops.contains(&at) {
-                        let first = (ops.start..=at).any(|i| {
-                            let outside = part.stored.from[i].iter().any(|&w| w < ops.start);
-                            outside && !before.hold(&part, i)
-                        });
-                        *stale.entry((part.what.clone(), if ops.start == at { "the pass alone" } else { "from before it" })).or_insert(0) += usize::from(first);
-                    }
-                    before.run(&part, ops.clone());
-                    // as it is
+                    assert!(part.stored.repeats(&ops), "{} {ops:?}: no time for this piece", part.what);
                     for p in part.before(&ops).unwrap() {
                         assert!(part.stored.ready(&p.ops) && p.nodes <= program::MAX_NODES, "{}", part.what);
                         part.stored.ran(p.ops.clone(), true);
-                        bytes.run(&part, p.ops);
-                        again += 1;
+                        bytes.run(0, &part, p.ops);
                     }
                     assert!(part.stored.ready(&ops), "{} {ops:?}", part.what);
-                    for i in ops.clone().filter(|&i| part.stored.from[i].iter().any(|&w| w < ops.start)) {
-                        assert!(bytes.hold(&part, i), "{} {ops:?}: {} reads what another wrote", part.what, part.l.ops[i].node);
-                    }
+                    assert_eq!(bytes.misread(0, &part, &ops), None, "{} {ops:?}", part.what);
                     part.stored.ran(ops.clone(), true);
-                    bytes.run(&part, ops);
-                    timed += 1;
+                    bytes.run(0, &part, ops);
                 }
-                assert!(timed > app.len(), "{}: {timed} pieces of {} operations", part.what, app.len());
             }
             // The programs of the trace, in order behind all that.
             for p in program::plain(&part.l, &part.spans).unwrap() {
@@ -643,9 +645,57 @@ mod tests {
                 part.stored.ran(p.ops, true);
             }
         }
-        eprintln!("pieces with an expert pass that read what others left: {stale:?}; {again} programs run ahead of pieces");
-        let from = |what: &str| stale[&(what.to_string(), "from before it")];
-        assert!(from("step") > 0 && from("draft") > 0 && from("prompt") == 0 && again > 0);
+    }
+
+    /// #1209 without a card: what the pieces of a whole profile read of the scratch that all of its graphs share.
+    /// `before`: with the programs ahead of a piece, or as it was without them. Which operations read what another
+    /// graph wrote, and in how many pieces with an expert pass behind them.
+    fn replay(d: &IkDims, graphs: &[Part], timed: &Part, before: bool) -> (usize, BTreeSet<String>) {
+        let (mut bytes, mut wrong, mut readers) = (Bytes::default(), 0, BTreeSet::new());
+        // the step that is timed ahead of the profile
+        bytes.run(0, timed, 0..timed.l.ops.len());
+        for (graph, part) in (1..).zip(graphs) {
+            // (the same graph as the timed step has the same places)
+            let graph = if part.what == timed.what { 0 } else { graph };
+            for app in part.applications(d) {
+                let routed = app.clone().any(|i| matches!(part.l.ops[i].work, lower::Work::Experts(_)));
+                let all = if routed { pieces(part, &app).1 } else { app.clone().map(|last| app.start..last + 1).collect() };
+                for ops in all {
+                    if let Some(i) = bytes.misread(graph, part, &ops) {
+                        if before {
+                            bytes.run(graph, part, 0..ops.start);
+                            assert_eq!(bytes.misread(graph, part, &ops), None);
+                        } else if ops.clone().any(|i| matches!(part.l.ops[i].work, lower::Work::Experts(_))) {
+                            wrong += 1;
+                            readers.insert(format!("{}: {}", part.what, part.l.ops[i].node));
+                        }
+                    }
+                    bytes.run(graph, part, ops);
+                }
+            }
+            bytes.run(graph, part, 0..part.l.ops.len());
+        }
+        (wrong, readers)
+    }
+
+    #[test]
+    fn a_profile_with_a_drafter_read_what_another_graph_left() {
+        let d = draft::tests::drafting(true);
+        let max_ctx = 262_144;
+        let g = draft::geom(&d, max_ctx, plan::MAX_TILE).unwrap().unwrap();
+        let p = Plan { max_ctx, tile: 1024, lanes: 1, ..Default::default() };
+        for nch in [1, plan::chunks(&d, max_ctx)] {
+            let step = || part("step", plan::lane_lower(&d, &p, nch, 1).unwrap());
+            let block = part("block", draft::block(&g, nch, g.c.block, 1).unwrap());
+            let check = part("check", draft::step(&g, &d, &p, nch, g.c.block).unwrap());
+            let plain = replay(&d, &[step()], &step(), false);
+            let graphs = [block, check, step()];
+            let drafted = replay(&d, &graphs, &step(), false);
+            eprintln!("{nch} chunks: pieces that sent an expert pass behind another graph's bytes: {plain:?} without a drafter, {drafted:?} with one");
+            assert_eq!(plain.0, 0, "the step alone found its own rows");
+            assert!(drafted.0 > 0);
+            assert_eq!(replay(&d, &graphs, &step(), true).0, 0);
+        }
     }
 
     /// Results count as there from the end of the operation until one byte of them is written by another.
@@ -723,7 +773,12 @@ mod tests {
         // refused while it was planned, by a session that works and by a broken one
         let (out, calls) = run(true, Err("invalid packet length or count"), Ok(7));
         assert!(matches!(out, Err(Miss::Refused(why)) if why == "invalid packet length or count") && calls == ["prepare"]);
-        assert!(matches!(run(false, Err("tainted"), Ok(7)).0, Err(Miss::Ends(_))));
+        assert!(matches!(run(false, Err("invalid packet length or count"), Ok(7)).0, Err(Miss::Ends(_))));
+        // the driver failed while it was prepared, and the session does not know
+        let clock = "hlthunk_get_time_sync_info returned -5";
+        let (out, calls) = run(true, Err(clock), Ok(7));
+        assert!(matches!(out, Err(Miss::Ends(e)) if e.to_string() == clock) && calls == ["prepare"]);
+        assert!(matches!(unprepared(Unbound("waits for 65 nodes".into()).into(), &mut Card { works: true, calls: vec![] }), Miss::Refused(_)));
         // the trace's own refusal, ahead of the submission
         let (out, calls) = run(true, Ok(()), Err(Miss::Refused("no pages".into())));
         assert!(matches!(out, Err(Miss::Refused(_))) && calls == ["prepare", "run", "release"]);
@@ -734,6 +789,23 @@ mod tests {
         // a refused route word: nothing more is asked of the session, and the close learns of it
         let (out, calls) = run(false, Ok(()), Err(sent(Failed::refused_route_word("fault 4"))));
         assert!(matches!(out, Err(Miss::Ends(e)) if e.left() == Left::Refused) && calls == ["prepare", "run"]);
+    }
+
+    /// `--step-prompt` without `--time-at` runs no tile, so there is none to measure.
+    #[test]
+    fn a_file_without_a_measurement_is_incomplete() {
+        let dir = std::env::temp_dir().join(format!("gaudium-ik2-no-tile-{}", std::process::id()));
+        let read = |file: &str| std::fs::read_to_string(dir.join(format!("{file}.tsv"))).unwrap();
+        let mut sheets = Sheets::create(&dir).unwrap();
+        assert_eq!(no_tile(&[PromptKey::Embed(64)]), None);
+        let why = no_tile(&[]);
+        sheets.end("prompt", why.as_deref()).unwrap();
+        assert_eq!(read("prompt"), format!("# incomplete: {}\n", why.unwrap()));
+        // nor does one whose reason nobody gave
+        sheets.end("step", None).unwrap();
+        assert_eq!(read("step"), "# incomplete: nothing was measured\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+        sheets.open.clear();
     }
 
     /// A row that was left out keeps its table from counting as complete.
