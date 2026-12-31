@@ -976,6 +976,10 @@ pub(super) fn print_tail() {
          \x20                       prompt tile with its engine and times, and prints the time of\n\
          \x20                       that step; --profile-at <pos> takes the step at another\n\
          \x20                       position (its result is meaningless, its work is not).\n\
+         \x20                       Each of chain.tsv, step.tsv, draft.tsv and prompt.tsv is\n\
+         \x20                       written as it is measured and ends with \"# complete\", or\n\
+         \x20                       with \"# incomplete: <reason>\". A failure on the card stops\n\
+         \x20                       the profile and the command exits with an error.\n\
          \x20                       --time-at <pos,...> times the widest prompt tile at\n\
          \x20                       each position, its graphs by kind and the steps by draft\n\
          \x20                       count, without reading up to there.\n\

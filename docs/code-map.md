@@ -668,6 +668,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `gaudium/src/engine/inkling2/direct/runtime/`
 
+- `profile.rs`: `--profile` of Inkling 2 Direct: the programs of the last step and prompt tile, timed one by one and written to files as they are measured
 - `rapid.rs`: Drop the two lazy program caches while keeping the native load and its staged kernels
 
 ### `gaudium/src/engine/muse_glimmer/`

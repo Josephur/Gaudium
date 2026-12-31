@@ -33,6 +33,7 @@ const COMMANDS: &[&str] = &[
     "src/engine/direct_trace.rs",
     "src/engine/gemma4/direct/runtime/rapid.rs",
     "src/engine/inkling2/direct/cli.rs",
+    "src/engine/inkling2/direct/runtime/profile.rs",
     "src/engine/insight/calibrate.rs",
     "src/engine/nemochonk/cards/direct_stage/decode/residency.rs",
     "src/engine/nemochonk/cards/lossless/admission.rs",
