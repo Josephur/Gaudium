@@ -265,8 +265,13 @@ fn stream_bytes(rows: u64, dim: u64, topk: u64, stream_row_bytes: u64) -> Result
 /// Whether the stage of `arena` takes the measured order without being asked: a layout whose
 /// order was measured, with tiles no wider than the widest that order was measured with there.
 // TODO(proof #1217): a stage chains by itself only where the plan of its load did.
-pub(super) fn auto_order_layout(spec: &NemoChonkSpec, arena: &super::stage_loader::StageArenaPlan, tiles: TileOptions) -> bool {
-    arena.border_rows <= tiles.auto_chain_rows(arena.world_size)
+pub(crate) fn auto_order_layout(
+    spec: &NemoChonkSpec,
+    arena: &super::stage_loader::StageArenaPlan,
+    tiles: TileOptions,
+) -> bool {
+    arena.border_rows
+        <= tiles.auto_chain_rows_for(arena.flash_single_wide, arena.world_size, arena.lanes)
         && StageFormats::native_order_layout(spec, arena.world_size, arena.lanes as u64)
 }
 
@@ -286,7 +291,7 @@ fn chain_scratch_fits(
     arena: &super::stage_loader::StageArenaPlan,
     tiles: TileOptions,
 ) -> Result<(), String> {
-    let rows = arena.border_rows.min(tiles.auto_chain_rows(arena.world_size));
+    let rows = arena.border_rows;
     let residual = ResidualContract::from_spec(spec, TensorDtype::Bf16)?;
     let streams = stream_bytes(u64::from(rows), spec.dim, spec.dsa.topk, residual.bytes_per_row()?)?;
     let block = arena.blocks.iter().map(|b| &spec.blocks[b.block_idx])
@@ -294,7 +299,12 @@ fn chain_scratch_fits(
     let cfg = MoeBlockConfig::from_block_with_precisions(spec, block, arena.formats.dense, arena.formats.moe_latent)?;
     // (as `describe_prefill` sizes it: the full width and, beside a wider one, 1,024 rows with their own slots)
     let narrow = rows.min(crate::engine::nemochonk::runtime::engine::NEMOCHONK_TILE_ROWS);
-    let work = chained_scratch(&cfg, rows, tiles.slot_rows(rows))?.max(chained_scratch(&cfg, narrow, tiles.slot_rows(narrow))?);
+    let narrow_work = if tiles.wide_commands() > 0 {
+        chained_scratch(&cfg, narrow, tiles.slot_rows(narrow))?
+    } else {
+        0
+    };
+    let work = chained_scratch(&cfg, rows, tiles.slot_rows(rows))?.max(narrow_work);
     if rows < 64 || add(work, streams)? > arena.scratch.bytes {
         return Err(format!("stage {} needs a wide tile with the native prefill chain scratch reservation", arena.rank));
     }
@@ -994,7 +1004,7 @@ pub(super) fn vision_weights(spec: &NemoChonkSpec, include: bool, patches: u64) 
 }
 
 // TODO(proof #1217): adaptive trunk scratch cannot borrow memory owned by the separate tower.
-pub(super) fn arena_budget(stage: &CardStagePlan, vision_weights: u64) -> Result<CardStagePlan, String> {
+pub(crate) fn arena_budget(stage: &CardStagePlan, vision_weights: u64) -> Result<CardStagePlan, String> {
     let mut stage = stage.clone();
     if stage.has_vision {
         stage.session_reserve_bytes = add(stage.session_reserve_bytes, vision_weights)?;
@@ -1018,6 +1028,7 @@ fn wide_budgets(mut cards: Vec<CardBudget>, wide: u64) -> Vec<CardBudget> {
     cards
 }
 
+#[cfg(any(test, feature = "rapid-stage"))]
 pub(crate) fn plan_direct(
     spec: &NemoChonkSpec,
     opts: SpecPlacementOpts,
@@ -1027,16 +1038,32 @@ pub(crate) fn plan_direct(
     formats: &StageFormats,
     tiles: TileOptions,
 ) -> Result<PlacementPlan, String> {
+    plan_direct_for_flash_wide(spec, opts, cards, beside, patches, formats, tiles, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_direct_for_flash_wide(
+    spec: &NemoChonkSpec,
+    opts: SpecPlacementOpts,
+    cards: Vec<CardBudget>,
+    beside: Option<BlockWorkspace>,
+    patches: u64,
+    formats: &StageFormats,
+    tiles: TileOptions,
+    flash_single_wide: bool,
+) -> Result<PlacementPlan, String> {
     use crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_LANES;
     let lanes = opts.state.lanes as usize;
     if !(1..=NEMOCHONK_MAX_LANES).contains(&lanes) {
         return Err(format!("requested {lanes} lanes outside NemoChonk range 1..={NEMOCHONK_MAX_LANES}"));
     }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = flash_single_wide;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let auto_chain = formats.precision() == Some(crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8)
         && StageFormats::native_order_layout(spec, cards.len(), opts.state.lanes)
         && opts.state.kv_format == crate::engine::nemochonk::spec::KvCacheFormat::Bf16
-        && (64..=tiles.auto_chain_rows(cards.len())).contains(&opts.tile_rows)
+        && (64..=tiles.auto_chain_rows_for(flash_single_wide, cards.len(), lanes)).contains(&opts.tile_rows)
         && std::env::var_os(super::dag_sched::ENV).is_none()
         && std::env::var_os(super::decode_stage_join::STAGE_ORDER_ENV).is_none()
         && !std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -2143,5 +2170,146 @@ mod tests {
                         - nano_plan.stages[0].session_reserve_bytes
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn four_card_flash_single_lane_wide_chains_4096_and_checks_real_border_rows_scratch() {
+        use crate::engine::nemochonk::cards::{
+            prefill_cache::pool_pages,
+            stage_loader::{FormatSettings, StageArenaPlan},
+        };
+        use crate::engine::step_opts::DraftHead;
+
+        let flash = crate::engine::nemochonk::spec::tests::flash_spec_for_tests();
+        let settings = FormatSettings::default()
+            .with_draft_head(Some(DraftHead::Fp8), flash.vocab_size)
+            .unwrap();
+        let formats = StageFormats::of_load(
+            &flash,
+            crate::engine::fp8_graph::WeightPrecision::HybridMoeFp8,
+            settings,
+        )
+        .unwrap()
+        .0;
+        let cards: Vec<CardBudget> = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0")
+            .unwrap()
+            .into_iter()
+            .map(CardBudget::test_hl225)
+            .collect();
+        let wide = TileOptions {
+            split: MixerSplit::Loop,
+            slot_h: 64,
+            pool_pin: true,
+            pool_pages: pool_pages(96 << 20),
+            ..TileOptions::default()
+        };
+        let opts = SpecPlacementOpts {
+            state: flash.default_state_opts(262_144, 1),
+            max_step_rows: 8,
+            tile_rows: 4_096,
+            prefix_slots: 0,
+            include_vision: false,
+            include_mtp: true,
+            kernel_code_bytes_per_card: 16 * MIB,
+            border_buffers: 1,
+        };
+
+        // 1. 4-card Flash single-lane in the admitted `#1245` wide route (`flash_single_wide = true`)
+        // reserves 4,096-row chained scratch and activates `ChainPolishBurst` across all 4 stages,
+        // while `flash_single_wide = false` (inherited wide patches on disabled MTP even with 8+
+        // lookup verify rows, GAUDIUM_NEMO_WIDE_COMMANDS=0 opt-out, or explicit fixed width) keeps
+        // unchained 4,096-row scratch and `auto_order_layout == false` across all 4 ranks.
+        let plan = plan_direct_for_flash_wide(&flash, opts, cards.clone(), None, 0, &formats, wide, true).unwrap();
+        let uneligible_plan =
+            plan_direct_for_flash_wide(&flash, StagePlacementLookup::with_12_rows(opts), cards.clone(), None, 0, &formats, wide, false)
+                .unwrap();
+        assert_eq!(plan.stages.len(), 4);
+        for (s, u) in plan.stages.iter().zip(&uneligible_plan.stages) {
+            assert!(
+                s.scratch_bytes > u.scratch_bytes,
+                "rank {}: flash_single_wide=true must reserve chained 4K scratch while flash_single_wide=false (even with 12 step rows) stays unchained",
+                s.rank
+            );
+            let arena = StageArenaPlan::plan_with_formats(
+                &flash,
+                &plan,
+                &arena_budget(s, 0).unwrap(),
+                opts.state,
+                4_096,
+                1,
+                opts.max_step_rows,
+                &formats,
+            )
+            .unwrap()
+            .with_flash_single_wide(true);
+            assert!(auto_order_layout(&flash, &arena, wide), "rank {}", s.rank);
+            chain_scratch_fits(&flash, &arena, wide).unwrap();
+            assert_eq!(
+                super::super::dag_sched::Schedule::automatic(&flash, &arena, true, true),
+                super::super::dag_sched::Schedule::ChainPolishBurst
+            );
+
+            let uneligible_arena = StageArenaPlan::plan_with_formats(
+                &flash,
+                &uneligible_plan,
+                &arena_budget(u, 0).unwrap(),
+                opts.state,
+                4_096,
+                2,
+                12,
+                &formats,
+            )
+            .unwrap();
+            assert!(!uneligible_arena.flash_single_wide);
+            assert!(!auto_order_layout(&flash, &uneligible_arena, wide), "rank {}", u.rank);
+            assert!(
+                chain_scratch_fits(&flash, &uneligible_arena, wide).is_err(),
+                "rank {}: inherited wide profile without flash_single_wide must not reserve or pass 4K chain scratch",
+                u.rank
+            );
+            let multi_lane = StageArenaPlan { lanes: 2, ..arena };
+            assert!(!auto_order_layout(&flash, &multi_lane, wide));
+        }
+
+        struct StagePlacementLookup;
+        impl StagePlacementLookup {
+            fn with_12_rows(opts: SpecPlacementOpts) -> SpecPlacementOpts {
+                SpecPlacementOpts { max_step_rows: 12, ..opts }
+            }
+        }
+
+        // 2. Real `arena.border_rows` check: an unchained 4,096-row common-area arena must be
+        // rejected by `chain_scratch_fits` instead of clamping `rows` down to `auto_chain_rows` (1,024)!
+        let common = TileOptions {
+            slot_h: 64,
+            ..TileOptions::default()
+        };
+        let unchained_req = direct_request(&flash, opts, cards, 0, &formats, common, false).unwrap();
+        let unchained_plan = super::super::stage_loader::compact::place(
+            &flash,
+            &unchained_req,
+            opts.state,
+            &formats,
+            None,
+            0,
+        )
+        .unwrap();
+        let unchained_arena = StageArenaPlan::plan_with_formats(
+            &flash,
+            &unchained_plan,
+            &arena_budget(&unchained_plan.stages[0], 0).unwrap(),
+            opts.state,
+            4_096,
+            1,
+            opts.max_step_rows,
+            &formats,
+        )
+        .unwrap();
+        assert!(!auto_order_layout(&flash, &unchained_arena, common));
+        assert!(
+            chain_scratch_fits(&flash, &unchained_arena, common).is_err(),
+            "unchained 4,096-row arena must fail real border_rows chain scratch check"
+        );
     }
 }

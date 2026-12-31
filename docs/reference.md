@@ -2262,9 +2262,11 @@ Generate options:
                         GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,
                         GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command
                         area itself: unset, a load of one lane on one card without a reader, with V2
-                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144 and
+                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144
+                        (or one lane on four-card Flash up to 1,048,576 context with active built-in
+                        MTP, a full FP8 draft head and an FP8 index) and
                         no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers
-                        on a private copy of their staged Reports profile with the SDK's wide patch if
+                        on a private copy of their staged Reports (or four-card SramB) profile with the SDK's wide patch if
                         the plan with 96 MiB more on the card fits, and in the common area with a line
                         in the log if not. On the same conditions, loads with MTP, a full FP8 draft
                         head and an FP8 index also use the wide area with 1,024-row tiles, no mixer

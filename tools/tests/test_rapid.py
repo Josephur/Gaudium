@@ -963,6 +963,9 @@ sys.stdin.readline()
         shown = run("report",path)
         self.assertIn("Engine settings: "+line.replace("\t",", ")+"\n",shown)
         self.assertIn("Control: the engine's own program.",shown)
+        flash = "RAPID\tformats\texperts=fp8-v2\tkv=bf16\tserved=flash-mtp-wide-tiles\n"
+        path.write_text(told.replace("RAPID\tmemory",flash+"RAPID\tmemory"))
+        self.assert_flash_round_control(run("report",path))
         path.write_text(log())  # an older runner names neither
         shown = run("report",path)
         self.assertNotIn("Engine settings",shown)
@@ -979,6 +982,15 @@ sys.stdin.readline()
         for other in (line.replace("chain=1","chain=0"),line+"\tmoe-sram=1"):
             for args in ((other,None),(None,other)):
                 with self.assertRaisesRegex(ValueError,"other engine settings"):captures.same_settings({"settings":line},*args)
+
+    def assert_flash_round_control(self, shown):
+        # Check the round itself, independently of the preflight banner.
+        notes = [s for s in shown.splitlines() if s.startswith("  The Rapid control omits MTP")]
+        self.assertEqual(len(notes),1,shown)
+        note = notes[0]
+        self.assertIn("128 MiB common area",note)
+        self.assertIn("Four-card serving keeps MTP resident",note)
+        self.assertIn("from 1,024 to 4,096 rows above 65,536 unread tokens",note)
 
     def test_a_candidate_equal_to_the_control_is_named_and_not_timed(self):
         raw = log().replace("256\t1\n","256\t2\n")
@@ -1196,6 +1208,20 @@ sys.stdin.readline()
         self.assertIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
         self.assertIn("GAUDIUM_NEMO_WIDE_COMMANDS=0",shown)
         self.assertIn("Formats of this load, as the engine resolved them: weights bf16, kv bf16.",shown)
+        # Four-card Flash: distinguish Rapid's trunk-only run omitting MTP, served MTP-disabled Flash
+        # with resident last-rank MTP in the 128 MiB common area, and eligible active-MTP Flash choosing
+        # the 224 MiB wide area at load time (with K=0 requests using the same plan as K=3).
+        path.write_text(raw.replace("\tkv=bf16\n","\tkv=bf16\tserved=flash-mtp-wide-tiles\n"))
+        shown = run("report",path)
+        self.assertIn("RAPID OMITTED THE MTP BLOCK AND RAN TRUNK-ONLY IN THE 128 MIB COMMON COMMAND AREA (1,024-ROW TILES).",shown)
+        self.assertIn("always keeps the MTP block resident on the last rank (different last-rank memory and placement inputs)",shown)
+        self.assertIn("a K=0 request on that active-MTP load uses the very same plan as K=3",shown)
+        self.assert_flash_round_control(shown)
+        self.assertNotIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
+        flash_plan = run("plan","prefill","--model","flash","--count","2")
+        self.assertIn("Flash in Rapid omits the MTP block and runs trunk-only in the 128 MiB common command area",flash_plan)
+        self.assertIn("keeps MTP resident on the last rank (different last-rank memory and placement inputs)",flash_plan)
+        self.assertIn("a K=0 request on that active-MTP load uses the very same plan as K=3",flash_plan)
         # Programs of a candidate that took turns on the card: its time includes preparing them again, so no speed is printed.
         path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\ttook-turns\t3\nRAPID\tcomplete"))
         shown = run("report",path)
