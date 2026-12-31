@@ -6,8 +6,8 @@
 //! runs. A router on leftover bytes names whatever expert they give, none at all where its scores are not
 //! finite, and the firmware refuses the route word (#1209).
 //!
-//! A piece the session refuses while it plans was never sent, so the rest goes on. Behind any other failure
-//! nothing more is sent. The files keep what was measured until then and say why they end.
+//! A piece the session refuses while it plans was never sent, so the rest goes on. Behind a failure of one
+//! that was sent, whatever the session says of itself, nothing more is. The files keep what was measured until then and say why they end.
 
 use super::*;
 use crate::engine::direct_order::{overlap, Access};
@@ -161,19 +161,69 @@ impl From<Miss> for Failed {
 
 type Tried<T> = std::result::Result<T, Miss>;
 
-/// The error `e` of a piece: the session says whether it still works.
-// TODO(proof #1217): nothing is sent behind an error that the session did not outlive.
-fn miss(e: impl Into<Failed>, session: &mut impl Session) -> Miss {
-    let e = e.into();
+type Boxed = Box<dyn std::error::Error>;
+
+/// The error `e` of a piece that was not sent: only refused if the session still works.
+fn unsent(e: Boxed, session: &mut impl Session) -> Miss {
+    let e = Failed::from(e);
     match session.settle() {
         Ok(()) => Miss::Refused(e.into()),
         Err(_) => Miss::Ends(e),
     }
 }
 
+/// The error `e` of a piece that was sent, or may have been.
+fn sent(e: impl Into<Failed>) -> Miss {
+    Miss::Ends(e.into())
+}
+
+/// One piece from its preparation to its release. `run` says of its own error whether it was sent.
+// TODO(proof #1217): only a piece that was never sent is refused and lets others follow it, and a session
+// that a failure broke is asked for no release.
+fn piece<S: Session, P, T>(
+    session: &mut S,
+    prepare: impl FnOnce(&mut S) -> std::result::Result<P, Boxed>,
+    run: impl FnOnce(&mut S, &P) -> Tried<T>,
+    release: impl FnOnce(&mut S, P) -> std::result::Result<(), Boxed>,
+) -> Tried<T> {
+    let made = prepare(session).map_err(|e| unsent(e, session))?;
+    match run(session, &made) {
+        Err(Miss::Ends(e)) => {
+            // (the first failure is the one that is told)
+            if session.settle().is_ok() {
+                if let Err(also) = release(session, made) {
+                    eprintln!("[ik2-direct] profile: release a program behind a failure: {also}");
+                }
+            }
+            Err(Miss::Ends(e))
+        }
+        ran => {
+            release(session, made).map_err(sent)?;
+            ran
+        }
+    }
+}
+
+/// What a table of times lacks: how many rows, and why the first.
+#[derive(Default)]
+struct Gaps(usize, String);
+
+impl Gaps {
+    fn add(&mut self, row: impl std::fmt::Display, why: &str) {
+        if self.0 == 0 {
+            self.1 = format!("{row}: {}", one_line(why));
+        }
+        self.0 += 1;
+    }
+
+    fn told(&self) -> Option<String> {
+        (self.0 > 0).then(|| format!("{} rows have no time, the first {}", self.0, self.1))
+    }
+}
+
 /// The files of a profile. What is measured is on disk before the next program runs, and a file that holds
 /// everything ends with [`COMPLETE`].
-struct Sheets {
+pub(in crate::engine::inkling2::direct) struct Sheets {
     dir: PathBuf,
     open: Vec<&'static str>,
 }
@@ -183,7 +233,7 @@ const FILES: [&str; 4] = ["chain", "step", "draft", "prompt"];
 
 impl Sheets {
     /// Empties every file, so that none keeps lines of an earlier profile.
-    fn create(dir: &Path) -> Result<Self> {
+    pub(in crate::engine::inkling2::direct) fn create(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         let sheets = Self { dir: dir.into(), open: FILES.to_vec() };
         for file in FILES {
@@ -210,8 +260,16 @@ impl Sheets {
     }
 
     /// Ends every file that is still open behind the failure `why`.
-    fn stop(&mut self, why: &str) -> Result<()> {
+    pub(in crate::engine::inkling2::direct) fn stop(&mut self, why: &str) -> Result<()> {
         self.open.clone().into_iter().map(|file| self.end(file, Some(why))).fold(Ok(()), Result::and)
+    }
+}
+
+impl Drop for Sheets {
+    fn drop(&mut self) {
+        if let Err(e) = self.stop("the command ended before this was measured") {
+            eprintln!("[ik2-direct] profile: {e}");
+        }
     }
 }
 
@@ -226,17 +284,10 @@ impl Engine {
     /// launch as listed, whatever the load's [`StepOrder`]. The caches keep what the runs write: for the end of a measurement.
     /// Returns what is not in the files because the session had no program for it. Behind an error the
     /// engine can only be closed ([`Failed::left`]).
-    pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> std::result::Result<Vec<String>, Failed> {
-        let mut sheets = Sheets::create(dir)?;
-        self.measure(pos, &mut sheets).map_err(|e| {
-            if let Err(also) = sheets.stop(&e.to_string()) {
-                eprintln!("[ik2-direct] profile: {also}");
-            }
-            e.at(format_args!("profile (what was measured before is in {})", dir.display()))
-        })
-    }
-
-    fn measure(&mut self, pos: u64, sheets: &mut Sheets) -> std::result::Result<Vec<String>, Failed> {
+    pub(in crate::engine::inkling2::direct) fn profile(&mut self, pos: u64, sheets: &mut Sheets) -> std::result::Result<Vec<String>, Failed> {
+        self.owner.live.set_phase("decode", "profile");
+        let ms = self.time_step(pos)?;
+        eprintln!("[ik2-direct] a step at position {pos}: {ms:.2} ms (median of 9)");
         let mut missing = Vec::new();
         // The words and rows a drafting step reads are those of one at `pos`.
         let drafts = self.drafts_at(pos) as u64;
@@ -255,14 +306,14 @@ impl Engine {
         }
         let max_ctx = self.model.plan.max_ctx;
         let typical = [Some(self.model.d.n_apps / 2), self.model.d.apps.iter().rposition(|a| !a.sliding)];
-        let mut unchained = None;
+        let mut gaps = Gaps::default();
         for (file, keys) in [("draft", drafting), ("step", vec![StepKey::One(self.bucket(pos))])] {
             let mut why = (file == "draft" && keys.is_empty()).then(|| format!("no drafting step at position {pos}"));
             for key in keys {
                 let (l, what) = self.step_graph(key)?;
                 let names = self.step_names((None, key), &l)?;
                 let mut part = Part::new(what, l, &names, self.scratch)?;
-                self.chained(&mut part, sheets, &mut unchained)?;
+                self.chained(&mut part, sheets, &mut gaps)?;
                 why = self.traced(&mut part, file, sheets)?;
                 if why.is_some() {
                     // (what the next graph reads may be what this one did not write)
@@ -279,26 +330,26 @@ impl Engine {
             let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
             let mut part = Part::new(what, l, &names, self.scratch)?;
             if !matches!(key, PromptKey::App(a, ..) if !typical.contains(&Some(a))) {
-                self.chained(&mut part, sheets, &mut unchained)?;
+                self.chained(&mut part, sheets, &mut gaps)?;
             }
             why = self.traced(&mut part, "prompt", sheets)?;
             if why.is_some() {
                 break;
             }
         }
-        for (file, why) in [("prompt", why), ("chain", unchained)] {
+        for (file, why) in [("prompt", why), ("chain", gaps.told())] {
             sheets.end(file, why.as_deref())?;
             missing.extend(why.map(|why| format!("{file}.tsv: {why}")));
         }
         Ok(missing)
     }
 
-    /// [`Self::chain`] of `part`. A graph that the session refused is noted in `missing`, the first one.
-    fn chained(&mut self, part: &mut Part, sheets: &Sheets, missing: &mut Option<String>) -> std::result::Result<(), Failed> {
+    /// [`Self::chain`] of `part`.
+    fn chained(&mut self, part: &mut Part, sheets: &Sheets, gaps: &mut Gaps) -> std::result::Result<(), Failed> {
         self.owner.live.set_phase("decode", format!("profile: {}", part.what));
-        match self.chain(part, sheets) {
+        match self.chain(part, sheets, gaps) {
             Err(Miss::Refused(why)) => {
-                missing.get_or_insert(format!("{}: {why}", part.what));
+                gaps.add(&part.what, &why);
                 Ok(())
             }
             other => other.map_err(Failed::from),
@@ -306,38 +357,24 @@ impl Engine {
     }
 
     /// Prepares the first `keep` nodes of program `p` of `part`, for a queue trace (`plain`) or as a step
-    /// runs them, hands them to `run` and releases them.
-    fn with<T>(
-        &mut self,
-        part: &Part,
-        p: &program::Program,
-        keep: usize,
-        plain: bool,
-        run: impl FnOnce(&mut DagSession, &PreparedDag, &program::Census) -> std::result::Result<T, Box<dyn std::error::Error>>,
-    ) -> Tried<T> {
-        self.owner.lease.before_program().map_err(|e| Miss::Ends(e.into()))?;
+    /// runs them, hands them to `run` and releases them ([`piece`]).
+    fn with<T>(&mut self, part: &Part, p: &program::Program, keep: usize, plain: bool, run: impl FnOnce(&mut DagSession, &PreparedDag, &program::Census) -> Tried<T>) -> Tried<T> {
+        self.owner.lease.before_program().map_err(sent)?;
         let (census, words) = program::place(&part.l, &part.spans, p, &mut self.routes)?;
-        let (kernels, session) = (&self.kernels, self.session.as_mut().expect("an open engine has a session"));
+        let (kernels, routes, session) = (&self.kernels, &mut self.routes, self.session.as_mut().expect("an open engine has a session"));
         let bind = |b: &DagBinder<'_>| {
             let mut nodes = program::nodes(&part.l, &part.spans, &part.edges, p, words, &mut launcher(kernels, b))?;
             nodes.truncate(keep);
             Ok(nodes)
         };
-        let made = if plain { session.prepare(bind) } else { session.prepare_tiled_mixed_pipeline(bind) };
-        let ran = match made {
-            Ok(dag) => {
-                let ran = run(session, &dag, &census);
-                // (behind a failure the session takes no release)
-                let ran = ran.map_err(|e| miss(e, session));
-                if !matches!(ran, Err(Miss::Ends(_))) {
-                    session.release(dag).map_err(|e| Miss::Ends(e.into()))?;
-                }
-                ran
-            }
-            Err(e) => Err(miss(e, session)),
-        };
+        let ran = piece(
+            session,
+            |session| if plain { session.prepare(bind) } else { session.prepare_tiled_mixed_pipeline(bind) },
+            |session, dag| run(session, dag, &census),
+            |session, dag| session.release(dag),
+        );
         if let (Some(w), false) = (words, matches!(ran, Err(Miss::Ends(_)))) {
-            self.routes.release(session, w.table).map_err(|e| Miss::Ends(e.into()))?;
+            routes.release(session, w.table).map_err(sent)?;
         }
         ran
     }
@@ -346,8 +383,8 @@ impl Engine {
     fn inputs(&mut self, part: &mut Part, ops: &Range<usize>) -> Tried<()> {
         for p in part.before(ops)? {
             self.with(part, &p, usize::MAX, false, |session, dag, census| {
-                for r in direct_trace::run_reported(session, &[dag], false, "ik2 profile inputs")? {
-                    census.check(r.mme_patched, r.mme_skipped, r.mme_passthrough).map_err(Failed::step_refused)?;
+                for r in direct_trace::run_reported(session, &[dag], false, "ik2 profile inputs").map_err(sent)? {
+                    census.check(r.mme_patched, r.mme_skipped, r.mme_passthrough).map_err(|e| sent(Failed::step_refused(e)))?;
                 }
                 Ok(())
             })?;
@@ -371,8 +408,9 @@ impl Engine {
 
     /// Times one application of each kind as the step runs it (windowed programs, grouped lists;
     /// a trace has neither): for every operation, the median time of the program that ends with
-    /// it and what it adds to the one before, in microseconds, launch and drain included.
-    fn chain(&mut self, part: &mut Part, sheets: &Sheets) -> Tried<()> {
+    /// it and what it adds to the one before, in microseconds, launch and drain included. A row without a
+    /// time is one of `gaps`.
+    fn chain(&mut self, part: &mut Part, sheets: &Sheets, gaps: &mut Gaps) -> Tried<()> {
         let what = part.what.clone();
         for app in part.applications(&self.model.d) {
             let mut before = 0.0;
@@ -386,6 +424,7 @@ impl Engine {
                     }
                     Err(Miss::Refused(why)) => {
                         sheets.add("chain", &format!("# {what}\t{node}: no program of all up to here: {}\n", one_line(&why)))?;
+                        gaps.add(format_args!("{what} {node}"), &why);
                         unfit.push(last);
                     }
                     Err(e) => return Err(e),
@@ -401,7 +440,8 @@ impl Engine {
                         before = us;
                     }
                     Err(Miss::Refused(why)) => {
-                        sheets.add("chain", &format!("# {what} experts\t{n}: {}\n", one_line(&why)))?;
+                        sheets.add("chain", &format!("# {what} experts\t{n} and more: {}\n", one_line(&why)))?;
+                        (n..=nodes).for_each(|n| gaps.add(format_args!("{what} experts {n}"), &why));
                         break;
                     }
                     Err(e) => return Err(e),
@@ -414,7 +454,7 @@ impl Engine {
                         sheets.add("chain", &format!("{what} to the experts\t{}\t{us:.1}\t{:+.1}\n", part.l.ops[from].node, us - after))?;
                         after = us;
                     }
-                    Err(Miss::Refused(_)) => {}
+                    Err(Miss::Refused(why)) => gaps.add(format_args!("{what} {} to the experts", part.l.ops[from].node), &why),
                     Err(e) => return Err(e),
                 }
             }
@@ -435,7 +475,7 @@ impl Engine {
                 Err(Miss::Refused(why)) => return Ok(Some(refused(why))),
                 other => other?,
             }
-            let text = match self.with(part, p, usize::MAX, true, |session, dag, _| direct_trace::capture(session, dag)) {
+            let text = match self.with(part, p, usize::MAX, true, |session, dag, _| trace(session, dag)) {
                 Ok((split, steps)) => {
                     let mut text = format!("# {what} program {i}: {split}\n");
                     for d in steps {
@@ -467,12 +507,20 @@ impl Engine {
     }
 }
 
+/// One marked run of `dag`.
+fn trace(session: &mut DagSession, dag: &PreparedDag) -> Tried<(direct_trace::Split, Vec<direct_trace::Step>)> {
+    direct_trace::try_capture(session, dag).map_err(|e| match e {
+        direct_trace::Untraced::Refused(e) => unsent(e, session),
+        direct_trace::Untraced::Failed(e) => sent(e),
+    })
+}
+
 /// The median time in microseconds of `runs` runs of `dag`, launch and drain included.
-fn times(session: &mut DagSession, dag: &PreparedDag, runs: usize, what: &str) -> std::result::Result<f64, Box<dyn std::error::Error>> {
+fn times(session: &mut DagSession, dag: &PreparedDag, runs: usize, what: &str) -> Tried<f64> {
     let mut us = Vec::with_capacity(runs);
     for _ in 0..runs {
         let t = Instant::now();
-        direct_trace::run_marked(session, &[dag], false, what)?;
+        direct_trace::run_marked(session, &[dag], false, what).map_err(sent)?;
         us.push(t.elapsed().as_secs_f64() * 1e6);
     }
     us.sort_by(f64::total_cmp);
@@ -560,6 +608,7 @@ mod tests {
                 let mut timed = 0;
                 for ops in pieces {
                     if !part.stored.repeats(&ops) {
+                        *stale.entry((part.what.clone(), "not timed")).or_insert(0) += 1;
                         continue;
                     }
                     // as it was: nothing but the pieces themselves
@@ -642,18 +691,58 @@ mod tests {
         assert!(sheets.add("step", "").is_err(), "a lost folder is told");
     }
 
-    /// A piece without room is left out. Behind a failure on the card nothing more is sent.
-    #[test]
-    fn only_a_session_that_works_goes_on_behind_an_error() {
-        struct Card(Result<()>);
-        impl Session for Card {
-            fn settle(&mut self) -> Result<()> { self.0.clone() }
-            fn close(self) -> Result<()> { Ok(()) }
+    /// A card in memory: whether its session still works, and what was asked of it.
+    struct Card {
+        works: bool,
+        calls: Vec<&'static str>,
+    }
+
+    impl Session for Card {
+        fn settle(&mut self) -> Result<()> {
+            if self.works { Ok(()) } else { Err("DAG session tainted by previous hardware or transfer error".into()) }
         }
-        let tainted = || Card(Err("DAG session tainted by previous hardware or transfer error".into()));
-        assert!(matches!(miss("invalid packet length or count", &mut Card(Ok(()))), Miss::Refused(why) if why == "invalid packet length or count"));
-        let fault = "invalid MME report pair for request 11639, fault 4";
-        assert!(matches!(miss(fault, &mut tainted()), Miss::Ends(e) if e.to_string() == fault && e.left() == Left::Whole));
-        assert!(matches!(miss(Failed::step_refused("counts"), &mut tainted()), Miss::Ends(_)));
+        fn close(self) -> Result<()> { Ok(()) }
+    }
+
+    /// Only a piece that was never sent is left out. Behind any that was, the profile ends with the error as
+    /// it came, though the session still works, as it does where the counters of a finished run do not fit.
+    #[test]
+    fn a_failure_of_a_piece_that_was_sent_ends_the_profile() {
+        let run = |works: bool, prepared: std::result::Result<(), &str>, ran: Tried<u8>| {
+            let mut card = Card { works, calls: vec![] };
+            let out = piece(
+                &mut card,
+                |c| { c.calls.push("prepare"); prepared.map_err(Into::into) },
+                |c, ()| { c.calls.push("run"); ran },
+                |c, ()| { c.calls.push("release"); Ok(()) },
+            );
+            (out, card.calls)
+        };
+        let (out, calls) = run(true, Ok(()), Ok(7));
+        assert!(matches!(out, Ok(7)) && calls == ["prepare", "run", "release"]);
+        // refused while it was planned, by a session that works and by a broken one
+        let (out, calls) = run(true, Err("invalid packet length or count"), Ok(7));
+        assert!(matches!(out, Err(Miss::Refused(why)) if why == "invalid packet length or count") && calls == ["prepare"]);
+        assert!(matches!(run(false, Err("tainted"), Ok(7)).0, Err(Miss::Ends(_))));
+        // the trace's own refusal, ahead of the submission
+        let (out, calls) = run(true, Ok(()), Err(Miss::Refused("no pages".into())));
+        assert!(matches!(out, Err(Miss::Refused(_))) && calls == ["prepare", "run", "release"]);
+        // sent, drained, and its counters are wrong: the session works
+        let census = Failed::step_refused("invalid matrix completions");
+        let (out, calls) = run(true, Ok(()), Err(sent(census.clone())));
+        assert!(matches!(out, Err(Miss::Ends(e)) if e == census) && calls == ["prepare", "run", "release"]);
+        // a refused route word: nothing more is asked of the session, and the close learns of it
+        let (out, calls) = run(false, Ok(()), Err(sent(Failed::refused_route_word("fault 4"))));
+        assert!(matches!(out, Err(Miss::Ends(e)) if e.left() == Left::Refused) && calls == ["prepare", "run"]);
+    }
+
+    /// A row that was left out keeps its table from counting as complete.
+    #[test]
+    fn a_table_with_a_gap_is_incomplete() {
+        let mut gaps = Gaps::default();
+        assert_eq!(gaps.told(), None);
+        gaps.add("step experts 3", "insufficient free shared HBM\ncommand pages");
+        gaps.add("step experts 4", "another");
+        assert_eq!(gaps.told().unwrap(), "2 rows have no time, the first step experts 3: insufficient free shared HBM command pages");
     }
 }

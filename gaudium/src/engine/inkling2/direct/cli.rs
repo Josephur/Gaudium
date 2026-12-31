@@ -5,8 +5,8 @@
 //! unless both write the same tokens; `--draft-k` names the draft counts a step may take.
 
 use super::draft;
-use super::runtime::{check_host, describe, experts, weights, Engine, Options};
-use crate::engine::direct_close::Left;
+use super::runtime::{check_host, describe, experts, profile::Sheets, weights, Engine, Options};
+use crate::engine::direct_close::{Failed, Left};
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
 use crate::engine::direct_owner::finish_command;
 use crate::engine::shared::spec::{DraftBudget, SpecConfig, SpecMethod};
@@ -14,6 +14,7 @@ use crate::engine::GenReport;
 use crate::engine::shared::sampling::dev_params;
 use crate::live_profile::{during, Phase};
 use crate::logprobs::row_logprobs_u16;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -154,9 +155,10 @@ fn run(args: &[String]) -> Result<(), String> {
         p.code
     );
     check_host(&m, o.images.as_ref(), [])?;
+    // (ahead of the card: whatever ends the command from here on, the files say so)
+    let mut sheets = profile.as_deref().map(Sheets::create).transpose()?;
     let mut e = Engine::open(&o, m, &Default::default())?;
-    let left = std::cell::Cell::new(Left::Whole);
-    let run = |e: &mut Engine, differ: &mut Vec<String>| {
+    let body = |e: &mut Engine, differ: &mut Vec<String>, sheets: Option<&mut Sheets>| -> Result<(), Failed> {
         let mut replies = Replies::new(1, None, batch.out.as_deref())?;
         // Every request with the way it is written: with `--draft-check` both.
         let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
@@ -343,22 +345,38 @@ fn run(args: &[String]) -> Result<(), String> {
                 eprintln!("[ik2-direct] {line}");
             }
         }
-        if let Some(dir) = &profile {
+        if let Some(sheets) = sheets {
             // The results stand without it: a program the session has no place for is reported only. Behind
             // any other failure the session takes no more work, and the command ends with the reason.
             let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
-            eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
-            let missing = e.profile(pos, dir).map_err(|failed| {
-                left.set(failed.left());
-                String::from(failed)
-            })?;
-            for why in missing {
+            for why in e.profile(pos, sheets)? {
                 eprintln!("[ik2-direct] profile without {why}");
             }
         }
         Ok(())
     };
-    run_and_close(&mut e, run, |e| e.close(left.get()))
+    let left = Cell::new(Left::Whole);
+    run_and_close(
+        &mut e,
+        |e, differ| {
+            let ran = body(e, differ, sheets.as_mut());
+            ended(ran, &left, sheets.as_mut())
+        },
+        |e| e.close(left.get()),
+    )
+}
+
+/// How the work of the command ended, told to its close and to the files of a profile.
+// TODO(proof #1217): behind a refused route word the session is closed without a release.
+fn ended(ran: Result<(), Failed>, left: &Cell<Left>, sheets: Option<&mut Sheets>) -> Result<(), String> {
+    ran.map_err(|failed| {
+        left.set(failed.left());
+        let why = String::from(failed);
+        match sheets.map(|sheets| sheets.stop(&why)) {
+            Some(Err(also)) => format!("{why} ({also})"),
+            _ => why,
+        }
+    })
 }
 
 fn run_and_close<E>(
@@ -451,6 +469,41 @@ mod tests {
             ))
         );
         assert_eq!(closes, 1);
+    }
+
+    /// A refused route word anywhere in the command, the runs ahead of the profile too, leaves a session that is
+    /// only closed, and files that do not pass for complete ones.
+    #[test]
+    fn a_refused_route_word_reaches_the_close_and_the_files() {
+        let dir = std::env::temp_dir().join(format!("gaudium-ik2-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        std::fs::write(dir.join("step.tsv"), "an earlier profile\n# complete\n").unwrap();
+        let mut sheets = Sheets::create(&dir).unwrap();
+        assert_eq!(read("step.tsv"), "", "an earlier profile is gone before the card is opened");
+        let left = Cell::new(Left::Whole);
+        let mut closed = None;
+        let out = run_and_close(
+            &mut (),
+            |(), _| ended(Err(Failed::refused_route_word("invalid MME report pair for request 11639, fault 4")), &left, Some(&mut sheets)),
+            |()| {
+                closed = Some(left.get());
+                Ok(())
+            },
+        );
+        assert_eq!(closed, Some(Left::Refused));
+        let why = out.unwrap_err();
+        assert!(why.contains("fault 4") && !why.contains("tainted"), "{why}");
+        for file in ["chain.tsv", "step.tsv", "draft.tsv", "prompt.tsv"] {
+            assert_eq!(read(file), format!("# incomplete: {why}\n"));
+        }
+        // One that ends in another way: the load was refused, or the thread panicked.
+        drop(Sheets::create(&dir).unwrap());
+        assert!(read("chain.tsv").starts_with("# incomplete: the command ended"));
+        left.set(Left::Whole);
+        assert_eq!((ended(Ok(()), &left, None), left.get()), (Ok(()), Left::Whole));
+        assert_eq!((ended(Err("counts".into()), &left, None), left.get()), (Err("counts".to_string()), Left::Whole));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -124,6 +124,12 @@ impl Failed {
         Self { why: format!("{REFUSED_ROUTE}, as it does when its scores are not finite, and the card refused it ({short})"), well: Some(Left::Refused) }
     }
 
+    /// [`Self::route_refused`] for the tests of other modules: the SDK alone makes the real error.
+    #[cfg(test)]
+    pub(crate) fn refused_route_word(e: &str) -> Self {
+        Self::route_refused(e)
+    }
+
     /// The scores a reply needs are not finite, in a step that is over. The value may lie in any row or
     /// state that step or an earlier one wrote, and a later request may read it there: attention gives the
     /// rows behind its cursor the weight 0, and 0 times NaN is NaN. So the model closes and loads again,

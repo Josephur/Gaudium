@@ -1069,7 +1069,7 @@ impl Engine {
 
     /// The median time of nine steps at position `pos`, whatever the caches hold there (their
     /// contents do not change what the step launches or reads), in milliseconds.
-    pub(crate) fn time_step(&mut self, pos: u64) -> Result<f64> {
+    pub(crate) fn time_step(&mut self, pos: u64) -> std::result::Result<f64, Failed> {
         self.step(0, pos)?;
         let mut ms = Vec::new();
         for _ in 0..9 {
@@ -1084,7 +1084,7 @@ impl Engine {
     /// The median time of three widest prompt tiles at position `pos`, whatever the caches hold there (their
     /// contents do not change what a tile launches or reads), then what the graphs of that tile take one by
     /// one, summed by kind, and the steps of one row and of every draft count.
-    pub(crate) fn time_at(&mut self, pos: u64) -> Result<Vec<String>> {
+    pub(crate) fn time_at(&mut self, pos: u64) -> std::result::Result<Vec<String>, Failed> {
         let median = |ms: &mut Vec<f64>| {
             ms.sort_by(f64::total_cmp);
             ms[ms.len() / 2]
@@ -2758,6 +2758,6 @@ mod tests {
     }
 }
 
-mod profile;
+pub(super) mod profile;
 #[cfg(feature = "rapid-family")]
 pub(crate) mod rapid;

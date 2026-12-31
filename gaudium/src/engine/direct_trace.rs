@@ -92,21 +92,55 @@ impl std::fmt::Display for Split {
 /// does not take (one with pipelined dispatches) is traced by whole lists: each step's window
 /// then starts when its list is fetched, before its own fences, so only the ends compare.
 pub(crate) fn capture(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>), Error> {
+    Ok(try_capture(s, dag)?)
+}
+
+/// [`capture`], whose error says whether the program may have been sent.
+pub(crate) fn try_capture(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>), Untraced> {
     captured(s, dag).map(|(split, steps, _)| (split, steps))
 }
 
+/// Why a program has no trace.
+#[derive(Debug)]
+pub(crate) enum Untraced {
+    /// Its marked image was refused before anything was submitted.
+    Refused(Error),
+    /// Anything else: it may have run.
+    Failed(Error),
+}
+
+impl From<Untraced> for Error {
+    fn from(e: Untraced) -> Self {
+        match e {
+            Untraced::Refused(e) | Untraced::Failed(e) => e,
+        }
+    }
+}
+
+/// How the SDK says, while it looks for the pages of a one-time trace, that there are none. Nothing else
+/// says it, and nothing was submitted then.
+const NO_TRACE_PAGES: [&str; 2] = ["trace exceeds command pool", "insufficient trailing free command pages for trace"];
+
+/// The error `e` of a trace whose image is built and run in one call.
+// TODO(proof #1217): an error counts as refused only if it is one that call makes ahead of any submission.
+fn untraced(e: Error) -> Untraced {
+    if NO_TRACE_PAGES.contains(&e.to_string().as_str()) { Untraced::Refused(e) } else { Untraced::Failed(e) }
+}
+
 /// [`capture`], with the report an ordinary run gives.
-fn captured(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>, RunReport), Error> {
-    let report = |p: &SequenceProfile| p.runs.first().map(|r| r.report).ok_or("a marked run without its report");
+fn captured(s: &mut DagSession, dag: &PreparedDag) -> Result<(Split, Vec<Step>, RunReport), Untraced> {
+    let report = |p: &SequenceProfile| p.runs.first().map(|r| r.report).ok_or_else(|| Untraced::Failed("a marked run without its report".into()));
     if dag.split_queue_trace_pages().is_err() {
-        let q = s.run_sequence_queues(&[dag])?;
+        let q = s.run_sequence_queues(&[dag]).map_err(untraced)?;
         let windows = q.workers.iter().map(|w| (w.dispatch, w.interval));
         return Ok((Split::of(q.coverage.span_ticks, &q.coverage.ticks), steps_of(dag, q.coverage.origin, windows), report(&q.profile)?));
     }
-    let mut plan = s.prepare_split_queue_trace(&[dag])?;
+    let mut plan = s.prepare_split_queue_trace(&[dag]).map_err(Untraced::Refused)?;
     let shot = s.run_prepared_split_queues(&mut plan);
-    s.release_split_queue_trace(plan)?;
-    let q = shot?.queues;
+    let released = s.release_split_queue_trace(plan);
+    // (a run that failed says why itself: a session it broke refuses the release too)
+    let q = shot.map_err(Untraced::Failed)?.queues;
+    released.map_err(Untraced::Failed)?;
     let cover = &q.post_fence_coverage;
     let windows = q.workers.iter().map(|w| (w.dispatch, w.post_fence_interval));
     Ok((Split::of(cover.span_ticks, &cover.ticks), steps_of(dag, cover.origin, windows), report(&q.profile)?))
@@ -462,7 +496,7 @@ impl Marked {
             return Ok(report);
         }
         let since = clock();
-        let (split, steps, report) = captured(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
+        let (split, steps, report) = captured(s, dag).map_err(|e| located(format!("marked {name}"), e.into()))?;
         self.add(name, &split);
         if let Some(key) = key {
             note_span(key, &split);
@@ -932,6 +966,17 @@ mod tests {
     use std::time::Duration;
 
     /// A program's time reaches one reader: the observer of the one request, or that of the lanes.
+    /// Behind any other error of a trace the program may have run.
+    #[test]
+    fn only_a_trace_without_pages_was_never_submitted() {
+        for e in NO_TRACE_PAGES {
+            assert!(matches!(untraced(e.into()), Untraced::Refused(_)), "{e}");
+        }
+        for e in ["DAG session tainted by previous hardware or transfer error", "queue trace clock mismatch", "a run: trace exceeds command pool"] {
+            assert!(matches!(untraced(e.into()), Untraced::Failed(_)), "{e}");
+        }
+    }
+
     #[test]
     fn a_program_s_report_counts_for_one_reader() {
         let report = RunReport {
