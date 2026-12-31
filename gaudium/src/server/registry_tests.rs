@@ -3151,9 +3151,8 @@ mod direct_binding {
             }
         }
         assert_eq!(copying_cards(&single), 1);
-        // (the ring, the kept buffers and the first copies are all in the plan, on every card)
-        let one = admission::TRANSFER_BYTES
-            + crate::engine::direct_host::KEPT_BYTES
+        // (the kept buffers and the first copies are both in the plan, on every card)
+        let one = crate::engine::direct_host::KEPT_BYTES
             + crate::engine::qwen3::host_tier::first_copies_bytes();
         assert_eq!((CopyMemory::of(&single).bytes(), CopyMemory::of(&cfg).bytes()), (one, 2 * one));
         let mut emb_cfg = cfg.clone();
