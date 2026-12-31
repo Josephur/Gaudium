@@ -930,7 +930,7 @@ python3 tools/quality/check_embeddings.py --url http://127.0.0.1:8080 --model my
 Clients that send one text after the other share tiles too: behind an answer the card waits up to 3 ms for the
 clients just answered. A client alone never waits. At most `--parallel` requests share a read: with one slot
 every request is read by itself, and its texts still share tiles. The slots cost no card memory of their own;
-the context of one slot does.
+the context of one slot does. [Measured with 1 and 16 slots](measurements/qwen3-embedding-slots/README.md).
 
 To compare two loads, keep the record of the first and check the second against it:
 

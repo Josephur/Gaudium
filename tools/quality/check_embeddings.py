@@ -37,6 +37,11 @@ class Refused(RuntimeError):
             error = None
         self.error = error if isinstance(error, dict) else {}
 
+    def says(self, **want):
+        """Whether this is an HTTP 400 whose error has these fields, each of this very JSON type and value."""
+        want["code"] = 400
+        return self.status == 400 and all(type(self.error.get(k)) is type(v) and self.error[k] == v for k, v in want.items())
+
 
 class Client:
     def __init__(self, url, model, timeout=300):
@@ -134,7 +139,7 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
     """Clients at once with a pooling each, one to three texts a request, and between them requests that are
     refused or abandoned. `alone`: the vectors of every pooling. Returns the vectors compared, the lengths that
     differ and the requests that were refused as they should be."""
-    rnd = random.Random(seed + 2)
+    rnd, wrong = random.Random(seed + 2), "token id -1 is out of vocabulary range"
     texts, poolings = texts_of(lengths, seed, vocab), list(alone)
     jobs = [(turn, rnd.choice(poolings), rnd.sample(range(len(texts)), rnd.randint(1, min(3, len(texts))))) for turn in range(clients * 8)]
 
@@ -147,7 +152,7 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
             try:
                 client.embed([texts[order[0]], [-1]], pooling)
             except Refused as e:
-                return 0, [], int(e.status == 400 and "token id -1 is out of vocabulary range" in str(e.error.get("message")))
+                return 0, [], int(e.says(type="invalid_request_error") and wrong in str(e.error.get("message")))
             return 0, [], 0
         got = client.embed([texts[i] for i in order], pooling)
         return len(order), differing(lengths, order, got, alone[pooling]), 0
@@ -165,9 +170,8 @@ def check_limit(client, limit, read, seed, vocab):
     try:
         client.embed(texts_of([limit + 1], seed, vocab))
     except Refused as e:
-        want = dict(code=400, type="exceed_context_size_error", n_prompt_tokens=limit + 1, n_ctx=limit)
-        got = {k: e.error.get(k) for k in want}
-        return "" if e.status == 400 and got == want else f"{limit + 1} tokens were refused for another reason: {e}", e.error
+        right = e.says(type="exceed_context_size_error", n_prompt_tokens=limit + 1, n_ctx=limit)
+        return "" if right else f"{limit + 1} tokens were refused for another reason: {e}", e.error
     return f"{limit + 1} tokens were NOT refused", {}
 
 
@@ -201,7 +205,7 @@ def reference(path, seed, vocab, poolings, lengths, longs):
         other = json.load(f)
     if (other["seed"], other["vocab"]) != (seed, vocab):
         return other, "it is of other texts"
-    if not other["passed"]:
+    if other.get("passed") is not True:
         return other, "its own load failed"
     lacks = [f"{p} {n}" for p in poolings for n in lengths if not other["vectors"].get(p, {}).get(str(n))]
     lacks += [f"long {n}" for n in longs if not other["long"].get(str(n), {}).get("vector")]

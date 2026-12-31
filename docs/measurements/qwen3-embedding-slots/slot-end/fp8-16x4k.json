@@ -1,0 +1,133 @@
+{
+ "seed": 11,
+ "vocab": 50000,
+ "checks": [
+  {
+   "what": "last, alone again",
+   "vectors": 38,
+   "differ": []
+  },
+  {
+   "what": "last, together",
+   "vectors": 38,
+   "differ": []
+  },
+  {
+   "what": "last, shuffled 1",
+   "vectors": 38,
+   "differ": []
+  },
+  {
+   "what": "last, 16 clients",
+   "vectors": 76,
+   "differ": []
+  },
+  {
+   "what": "poolings mixed, beside refused and abandoned requests",
+   "vectors": 183,
+   "differ": []
+  },
+  {
+   "what": "4096 tokens in 364 ms, again",
+   "vectors": 1,
+   "differ": []
+  },
+  {
+   "what": "last, against the other load",
+   "vectors": 38,
+   "differ": []
+  },
+  {
+   "what": "long texts, against the other load",
+   "vectors": 1,
+   "differ": []
+  }
+ ],
+ "vectors": {
+  "last": {
+   "1": "64f5bc167a03b9b23a5f3e1f402f23337059033837e0bdd90960eee15d323b84",
+   "2": "5fdd46243f2ebf1329509a15c3d5482a3ba67ad0c13afaa54fe9828aad940d0f",
+   "3": "ed21bb58fea48c8fd90f0be6cca7138b1e797393aafd621522c5e57502f484af",
+   "5": "52ef72a9e24e7e485d9923fa9c50f96a8b644461138396777a66428ec5ec9fe6",
+   "7": "43013c87c7fb4d98dc74db315c06ec7051eaa8b0b325f0540fabc6d8da5e18db",
+   "8": "ad5ba15a1b0f2573b6fd16e9b4a5e2c0a37dc65fce45eb22c7d239a0a34d2154",
+   "9": "3a38071062c55f6d5976115db9b832a4bd1428a4692aaab0390aea738231b964",
+   "12": "c6bd4c151e24600d6d23173d686ddd5c3ef6716e20babbd8f2adc18b8a4b6149",
+   "15": "54ce7370d5d897c60a20a13cd4471ac167c930f3800624fffadb4875ef0b3869",
+   "16": "93be9694509ffc0b2e260cffcffb6a540e587687ef892195db2d257b95adf3f3",
+   "17": "145308c2dc28f3d4ef8fab04af0892aaad0abf163ace24d198973f301bef3eb6",
+   "20": "dc057a432a1331a698ec0cf60dbe5ad42d5345c5931ed874a2a9428ddd092993",
+   "24": "27e4c0659ba560a6c80db408832b1e71e48d1cd614c614ce741b53c9c5d1a6ae",
+   "31": "13a30e337ff8f64606f07fb140156801a9cd5369dddf0b8b649e09d896c95935",
+   "32": "4a270e4f14243bf6dedcb2096261b8e75a4da2c09c5311f8e049b2bf8ff63831",
+   "33": "8e87c1e9432ee5c5c584a92f1d76f8fb88c16bb5e75c88fd751cf23962a8ad74",
+   "40": "b21b1b85d3982ed42246070e40401ef7f291f20c35a3b8e35744698455110091",
+   "48": "edb77b31a413fc6ff265164aa8c6b6bc75fd912b6f25177526d829780730c2a0",
+   "55": "576d9b07f7961e07953d5e28fc941dc663a86d5609d90854bc53e38c3b737aaf",
+   "63": "682446943ba1886a11e979da62a29f1021a58765cb0f6c595299391a8f8a45e2",
+   "64": "e0e3dfb3747cb4914c0655e4dda0518f72d825980f8a619494c0f1890c4d3f6f",
+   "65": "ca775e16c5af7135ab5c610217e09d4a8fb5fc1c87ddc5136724556d2ac5b10a",
+   "80": "3e9d7110bfed0c7024de8df54a49bbfa3ed759d9961414f2de965eab98adb3e6",
+   "96": "60dd58357fe93ffa19884d37564d443b01072f64189eed58ffba0890231ef3bf",
+   "100": "b0c78a1147e641d00f48a733ca0927d0b2a9d8b6d105d56a8ccc5ec7c915ea7a",
+   "127": "dce54fe0d08cc5636b6d1d4d0152033ecb88024d5e2695db71c2c7652b81f2f3",
+   "128": "db5729f1d25a3d0a2196958dcdf02395b527ddcc57cf3d3c38fd9433286b9a61",
+   "129": "b8b24dd9092b9892f5592589683584a456a64c3b05b891630325fb3440e5abf6",
+   "140": "13311818bc3b99e35fa5dbc046e1865144657687d269b3c8d41008a24f0aebb5",
+   "160": "8d285bf0d5bf3139fb2d7979336e743e1dc23edb7ee8af4c19c000c1bcc2c01d",
+   "190": "ffa652d235ae551cd2019939b2c179d39319df287b0cc52f09dc65647d805516",
+   "192": "d4bd5d9fabd3eb13f795623594c2aeef2d4683984b6c8b319b5737c2588faea3",
+   "193": "afcdaed0c78ff979b3f21fc70e4972b4e6283c36cb778f1c1ebed38289e04efe",
+   "220": "1d78e0829d77d8952cebc244cff3be9ca418a125e8b3a20ad7fe9a2b7bf1c48c",
+   "255": "7c96ca569e14d506394e4d74f453adaf688262c15159dd735127d8ec64a37de1",
+   "256": "e055dcf9ffa46fd322521d5c4d9e07e6165e3c34625d59e520a4e5b101a5a469",
+   "257": "0132d5c28dc21fdfcefab7d6543cdbe4ea03406df133be3a2948ebd2083ec07b",
+   "300": "4c36e98b3e3308fc208b9376d593defd5e28f2498fbf068d4f43f0d9f74d929e"
+  }
+ },
+ "long": {
+  "4096": {
+   "vector": "65a4c38a6ca384111f838b2d896d79c23dcc97ffbc1d92c3cabd0f4d82dfb259",
+   "ms": 363.8
+  }
+ },
+ "rates": [],
+ "plan": {
+  "context": {
+   "total": 65536,
+   "slots": 16,
+   "per_slot": 4096
+  },
+  "precision": "fp8",
+  "on_disk": "GGUF Q8_0",
+  "formats": {
+   "weights": "FP8 matrices, BF16 embedding and readout (requantised from GGUF Q8_0 on disk)",
+   "disk": "GGUF Q8_0",
+   "kv": "BF16"
+  },
+  "hbm_gb": {
+   "weights": 8.657,
+   "kv": 0.604,
+   "state": 0.0,
+   "scratch": 2.441,
+   "workspace": 0.049
+  },
+  "build": "gaudium-rust 0.0.3 (f3f465406f2b, OpenRattle, unproved link)"
+ },
+ "wrong_token": {
+  "sent": 16,
+  "refused": 16
+ },
+ "limit": {
+  "tokens": 4096,
+  "passed": true,
+  "error": {
+   "code": 400,
+   "message": "request (4097 tokens) exceeds the available context size (4096 tokens), try increasing it",
+   "type": "exceed_context_size_error",
+   "n_prompt_tokens": 4097,
+   "n_ctx": 4096
+  }
+ },
+ "passed": true
+}

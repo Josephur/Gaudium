@@ -19,7 +19,8 @@ class Server(BaseHTTPRequestHandler):
     """Its vector is the sum of a text's ids; `placed`: also of the place of the text in the request."""
     placed = False
     slots, limit, shift = 16, 4096, 0
-    too_long, wrong_id = {}, "input[1][0] token id -1 is out of vocabulary range 0..9"  # (`too_long`: what is changed in that error)
+    # what is changed in the errors for a text that is too long and for a wrong token id, and in their HTTP status
+    too_long, wrong_id, status = {}, {}, 400
 
     def answer(self, status, body):
         data = json.dumps(body).encode()
@@ -41,10 +42,11 @@ class Server(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         longest = max(map(len, body["input"]))
         if any(min(ids) < 0 for ids in body["input"]):
-            return self.answer(400, dict(error=dict(message=self.wrong_id, type="invalid_request_error", code=400)))
+            error = dict(message="input[1][0] token id -1 is out of vocabulary range 0..9", type="invalid_request_error", code=400)
+            return self.answer(self.status, dict(error={**error, **self.wrong_id}))
         if longest > self.limit and self.too_long is not None:
             error = dict(code=400, message="too long", type="exceed_context_size_error", n_prompt_tokens=longest, n_ctx=self.limit)
-            return self.answer(self.too_long.get("code", 400), dict(error={**error, **self.too_long}))
+            return self.answer(self.status, dict(error={**error, **self.too_long}))
         at, rows = 0, []
         for i, ids in enumerate(body["input"]):
             value = sum(ids) + self.shift + len(body.get("pooling", "")) + (at if self.placed and len(ids) > 64 else 0)
@@ -119,7 +121,9 @@ class CheckEmbeddings(unittest.TestCase):
             refused(lambda r: r["vectors"].pop("cls"), "cls 1100")
             refused(lambda r: None, "it lacks long 4096\n", "--long", "2048,4096")
             refused(lambda r: r["long"]["2048"].pop("vector"), "it lacks long 2048\n", "--long", "2048")
-            refused(lambda r: r.update(passed=False), "its own load failed")
+            for passed in (False, "false", "true", 1, None):
+                refused(lambda r: r.update(passed=passed), "its own load failed")
+            refused(lambda r: r.pop("passed"), "its own load failed")
             refused(lambda r: r.update(seed=12), "it is of other texts")
             # one that holds more than is asked for is enough, and a long text that differs is found
             status, out = self.run_against(False, "--same-as", whole, "--long", "2048", "--pooling", "last", "--max-tokens", "300")
@@ -132,7 +136,8 @@ class CheckEmbeddings(unittest.TestCase):
         few = ("--pooling", "last", "--max-tokens", "16", "--long", "2048,4096")
         status, out = self.run_against(False, *few)
         self.assertEqual((status, out.count("4096 tokens are read, 4097 are refused as too long")), (0, 1), out)
-        for wrong in (dict(type="invalid_request_error"), dict(n_ctx=8192), dict(n_prompt_tokens=4096), dict(n_ctx=None), dict(code=500)):
+        for wrong in (dict(type="invalid_request_error"), dict(n_ctx=8192), dict(n_prompt_tokens=4096), dict(n_ctx=None), dict(n_ctx=4096.0),
+                      dict(n_ctx="4096"), dict(n_prompt_tokens=4097.0), dict(code=500), dict(code="400"), dict(code=400.0)):
             status, out = self.run_against(False, *few, too_long=wrong)
             self.assertEqual((status, out.count("WRONG, 4097 tokens were refused for another reason")), (1, 1), out)
         status, out = self.run_against(False, *few, too_long=None)
@@ -143,8 +148,15 @@ class CheckEmbeddings(unittest.TestCase):
         self.assertIn("no text of 4096", check_embeddings.check_limit(None, 4096, False, 1, 9)[0])
 
     def test_a_wrong_request_must_be_refused_for_its_token(self):
-        status, out = self.run_against(False, "--pooling", "last", "--max-tokens", "16", wrong_id="the card is busy")
-        self.assertEqual((status, out.count("a wrong token id: only 0 of 4 requests were refused for it")), (1, 1), out)
+        few = ("--pooling", "last", "--max-tokens", "16")
+        for wrong in (dict(message="the card is busy"), dict(type="worker_error", code=500), dict(type="worker_error"), dict(code=500),
+                      dict(code="400"), dict(code=400.0), dict(type=None), dict(message=None)):
+            status, out = self.run_against(False, *few, wrong_id=wrong)
+            self.assertEqual((status, out.count("a wrong token id: only 0 of 4 requests were refused for it")), (1, 1), (wrong, out))
+
+    def test_an_error_body_with_another_status_is_no_refusal(self):
+        status, out = self.run_against(False, "--pooling", "last", "--max-tokens", "16", "--long", "4096", status=500)
+        self.assertEqual((status, out.count("only 0 of 4"), out.count("refused for another reason")), (1, 1, 1), out)
 
     def test_a_measurement_alone_compares_nothing(self):
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()) as why:
