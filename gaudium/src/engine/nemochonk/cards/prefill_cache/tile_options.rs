@@ -20,7 +20,7 @@ pub(crate) const LANE_TILES: [(&str, &str); 4] = [
     (SPLIT_ENV, "0"),
 ];
 
-const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
+pub(crate) const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
 const RETIRED_HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
 const RETIRED_ZERO_EDMA_ENV: &str = "GAUDIUM_NEMO_PREFILL_ZERO_EDMA";
 pub(crate) const ADAPTIVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE";
@@ -153,12 +153,25 @@ impl TileOptions {
     }
 
     /// The widest tile whose load on `cards` cards takes the chained schedule without being asked:
-    /// on one card the widest one the engine admits by itself, on more cards 1,024 rows, the
-    /// widest their chain was measured with.
+    /// on one card (or one lane of four-card Flash with two resident widths) up to 4,096 rows,
+    /// elsewhere 1,024 rows, the widest their chain was measured with.
     // TODO(proof #1217): the plan of a load and the stage that opens the card name the same
     // width, so a chain the plan kept scratch for is the chain the stage runs.
+    pub(crate) const fn auto_chain_rows_for(
+        &self,
+        flash_four_card: bool,
+        cards: usize,
+        lanes: usize,
+    ) -> u32 {
+        if self.two_resident() && (cards == 1 || (cards == 4 && lanes == 1 && flash_four_card)) {
+            MAX_WIDE_MOE_ROWS
+        } else {
+            NEMOCHONK_TILE_ROWS
+        }
+    }
+
     pub(crate) const fn auto_chain_rows(&self, cards: usize) -> u32 {
-        if cards == 1 && self.two_resident() { MAX_WIDE_MOE_ROWS } else { NEMOCHONK_TILE_ROWS }
+        self.auto_chain_rows_for(false, cards, 1)
     }
 
     /// The width of a prompt's tiles on cards opened with tiles of `full`, where the length of
@@ -283,6 +296,15 @@ mod tests {
         let o = with(&[]).unwrap();
         assert_eq!((o.split, o.slot_h, o.pool_pin), (MixerSplit::Loop, 64, true));
         assert!(o.two_resident() && o.auto_chain_rows(1) == 4_096 && o.auto_chain_rows(4) == 1_024 && o.check_rows(4_096).is_ok());
+        assert_eq!(
+            (
+                o.auto_chain_rows_for(false, 1, 2),
+                o.auto_chain_rows_for(true, 4, 1),
+                o.auto_chain_rows_for(true, 4, 2),
+                o.auto_chain_rows_for(false, 4, 1),
+            ),
+            (4_096, 4_096, 1_024, 1_024)
+        );
         assert_eq!([512, 1_024, 4_096].map(|rows| o.slot_rows(rows)), [32, 32, 64]);
         // Each name that is set keeps its meaning, also when it says 0, and leaves the others chosen.
         for (name, value, want) in [

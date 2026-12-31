@@ -345,7 +345,7 @@ pub(crate) enum NemoArea {
 }
 
 const fn accepts_sram_b_staged(cards: usize, lanes: usize) -> bool {
-    cards == 4 && lanes > 1
+    cards == 4 && lanes > 0
 }
 
 /// [`NemoArea`] of a load of `lanes` lanes on `cards` cards, with (`reader`) or without a reader
@@ -353,9 +353,9 @@ const fn accepts_sram_b_staged(cards: usize, lanes: usize) -> bool {
 /// (`measured`) or others. No file is touched.
 ///
 /// The engine offers the wide area where the switch is unset, one card serves one to four lanes
-/// or four cards serve two or more lanes in the formats measured for that layout,
+/// or four cards serve one or more lanes in the formats measured for that layout,
 /// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
-/// Reports image (or SramB on four cards with two or more lanes). A process on a wide patch of its own keeps it for its workers as before.
+/// Reports image (or SramB on four cards). A process on a wide patch of its own keeps it for its workers as before.
 // TODO(proof #1217): a worker that is started on a named profile is never planned with
 // the pages of another one; the wide area is offered only with the profile its copy is made of.
 pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool) -> Result<NemoArea, String> {
@@ -382,7 +382,7 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
 /// wide patch of its own (`own`), the G2R1 Reports (`reports`) or SramB (`sram_b`) profile it was
 /// started on, the reader, the cards, the lanes and the formats.
 // TODO(proof #1217): unset, the switch offers the wide area to no load with a reader,
-// unmeasured formats, zero/five-plus lanes on one card, unmeasured card counts, or fewer than two lanes across four cards.
+// unmeasured formats, zero/five-plus lanes on one card, unmeasured card counts, or zero lanes across four cards.
 #[allow(clippy::too_many_arguments)]
 fn nemo_area_of(
     switch: Option<&std::ffi::OsStr>,
@@ -395,7 +395,7 @@ fn nemo_area_of(
     lanes: usize,
     measured: bool,
 ) -> Result<NemoArea, String> {
-    let layout = (cards == 1 && (1..=4).contains(&lanes)) || (cards == 4 && lanes > 1);
+    let layout = (cards == 1 && (1..=4).contains(&lanes)) || (cards == 4 && lanes > 0);
     let eligible = layout && !reader && measured;
     let offers = match switch {
         None => eligible,
@@ -439,9 +439,10 @@ fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profil
         nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || None, || staged.cloned(), reader, cards, lanes, measured)
     };
     let of = |switch, named, own, staged, reader, cards| on(switch, named, own, staged, reader, cards, 1);
-    // The process's own Reports profile: offered to one lane on one card without a reader, else as before.
+    // The process's own Reports profile: offered to one lane on one or four cards without a reader, else as before.
     assert_eq!(of(None, None, false, Some(&p), false, 1), Ok(offered(&p, false)));
-    for (reader, cards) in [(true, 1), (false, 2), (false, 4), (true, 4)] {
+    assert_eq!(of(None, None, false, Some(&p), false, 4), Ok(offered(&p, false)));
+    for (reader, cards) in [(true, 1), (false, 2), (true, 4)] {
         assert_eq!(of(None, None, false, Some(&p), reader, cards), Ok(NemoArea::Inherited), "{reader} {cards}");
     }
     for lanes in 1..=4 {
@@ -458,7 +459,7 @@ fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profil
         assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Inherited), "{lanes}");
         assert_eq!(on(None, Some(&q), false, Some(&p), false, 1, lanes), Ok(NemoArea::Common), "{lanes}");
     }
-    // Four-card loads: one lane stays on the inherited/common area; two or more lanes take the
+    // Four-card loads: zero lanes keep the inherited/common area; one or more lanes take the
     // wide area without an upper slot cap whenever no reader runs and formats are measured.
     // Unmeasured multi-card counts (2, 3, 8) keep the inherited/common area on both Reports and SramB.
     for cards in [0, 2, 3, 8] {
@@ -468,13 +469,12 @@ fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profil
             assert_eq!(on_sram_b(None, None, false, Some(&p), false, cards, lanes, true), Ok(NemoArea::Inherited), "sram_b {cards} {lanes}");
         }
     }
-    for lanes in [0, 1] {
-        assert_eq!(on(None, None, false, Some(&p), false, 4, lanes), Ok(NemoArea::Inherited));
-        assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, lanes), Ok(NemoArea::Common));
-        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, lanes, true), Ok(NemoArea::Inherited));
-    }
-    for lanes in [2, 4, 5, 8, 16, 32] {
-        assert!(accepts_sram_b_staged(4, lanes) && !accepts_sram_b_staged(2, lanes) && !accepts_sram_b_staged(4, 1));
+    assert!(!accepts_sram_b_staged(4, 0));
+    assert_eq!(on(None, None, false, Some(&p), false, 4, 0), Ok(NemoArea::Inherited));
+    assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, 0), Ok(NemoArea::Common));
+    assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, 0, true), Ok(NemoArea::Inherited));
+    for lanes in [1, 2, 4, 5, 8, 16, 32] {
+        assert!(accepts_sram_b_staged(4, lanes) && !accepts_sram_b_staged(2, lanes) && !accepts_sram_b_staged(1, lanes));
         assert_eq!(on(None, None, false, Some(&p), false, 4, lanes), Ok(offered(&p, false)));
         assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, lanes), Ok(offered(&q, false)));
         assert_eq!(on(Some("0"), None, false, Some(&p), false, 4, lanes), Ok(NemoArea::Inherited));
@@ -503,7 +503,8 @@ fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profil
     // a wide patch: planned with a copy of the named profile, or with its common area.
     for own in [false, true] {
         assert_eq!(of(None, Some(&q), own, Some(&p), false, 1), Ok(offered(&q, false)));
-        for (switch, reader, cards) in [(None, true, 1), (None, false, 4), (Some("0"), false, 1)] {
+        assert_eq!(of(None, Some(&q), own, Some(&p), false, 4), Ok(offered(&q, false)));
+        for (switch, reader, cards) in [(None, true, 1), (None, false, 2), (None, true, 4), (Some("0"), false, 1), (Some("0"), false, 4)] {
             assert_eq!(of(switch, Some(&q), own, Some(&p), reader, cards), Ok(NemoArea::Common), "{own} {switch:?} {reader} {cards}");
         }
     }

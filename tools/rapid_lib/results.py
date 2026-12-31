@@ -721,8 +721,8 @@ def client_digest():
     return digest.hexdigest()
 
 
-# NemoChonk on one card: the engine serves such a load from its wide command area. The runner does not.
-WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For one lane on one card with these formats and this context the "
+# NemoChonk on one card or four-card Flash: the engine serves such a load from its wide command area. The runner does not.
+WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For one lane on one card (or four-card Flash) with these formats and this context the "
              "engine reads prompts in wider tiles from its wide command area. Rapid ran the common command area with tiles of 1,024 rows: "
              "the engine with GAUDIUM_NEMO_WIDE_COMMANDS=0. A lead here is a lead over that program only.")
 

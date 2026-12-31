@@ -12,7 +12,7 @@ pub(crate) use commands::{plan_commands, Commands};
 use super::drafter::{DrafterKind, NemoDrafter, NullDrafter};
 use super::scheduler::{
     prefill_buckets_from_env, serve_lane_feed_with_vision, serve_single_with_vision, PrefixTracker,
-    SchedulerConfig, VisionRuntime,
+    SchedulerConfig, VisionRuntime, MASK_TAIL_ENV, PREFILL_BUCKETS_ENV,
 };
 use crate::engine::direct_close::Teardown;
 use crate::engine::fp8_graph::WeightPrecision;
@@ -364,20 +364,45 @@ pub(crate) fn arena_tile_rows(
 }
 
 /// What a stage in the wide command area keeps free beside the prompt programs and experts of two
-/// resident tile widths: the decode programs of the start (9,799 pages for one user) and the
-/// reserve of two widths.
+/// resident tile widths: the decode programs of the start (9,799 pages for one user on one card;
+/// 5,707..6,199 pages per rank across four pipeline stages) and the reserve of two widths.
 const TWO_WIDTH_RESERVE_PAGES: u64 = 16_384;
+const FOUR_STAGE_TWO_WIDTH_RESERVE_PAGES: u64 = 12_288;
+
+const fn two_width_reserve_pages(stages: usize) -> u64 {
+    if stages >= 4 {
+        FOUR_STAGE_TWO_WIDTH_RESERVE_PAGES
+    } else {
+        TWO_WIDTH_RESERVE_PAGES
+    }
+}
 
 /// The widest tile of an automatic load in the wide command area, where tiles of 1,024 rows stay
 /// resident beside it for short prompts and the rest of long ones: the widest of 4,096 and 2,048
 /// rows whose prompt program and experts fit, with those of the narrow width and
-/// [`TWO_WIDTH_RESERVE_PAGES`], the pages of every stage's session. No context length decides.
+/// [`two_width_reserve_pages`], the pages of every stage's session. No context length decides.
 /// Wider tiles gained nothing on the card (211 ms per 1,024 rows at 8,192 against 213 to 216).
 /// With no such width the load runs tiles of 1,024 rows, and the reason is returned for the log.
 // TODO(proof #1217): a width above 1,024 rows is returned only if both widths and the
 // reserve fit the pages of every stage; otherwise 1,024 rows with the pages that were missing.
+pub(crate) fn two_width_stage_need(
+    spec: &NemoChonkSpec,
+    stages: usize,
+    blocks: std::ops::Range<usize>,
+    rows: u32,
+    max_ctx: u64,
+    lanes: usize,
+    options: PrefillOptions,
+) -> Result<u64, String> {
+    let users = lanes.max(1) as u64;
+    let full = stage_pages(spec, blocks.clone(), rows, max_ctx, options)?;
+    let narrow = stage_pages(spec, blocks, NEMOCHONK_TILE_ROWS, max_ctx, options)?;
+    // (each user has prompt programs of its own; the experts serve them all)
+    Ok(users * (full.prefill + narrow.prefill) + full.all_moe + narrow.all_moe + two_width_reserve_pages(stages))
+}
+
 fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usize, options: PrefillOptions) -> Result<(u32, Option<String>), String> {
-    let (n, pool, users) = (spec.blocks.len(), options.tiles.pool_pages, lanes.max(1) as u64);
+    let (n, pool) = (spec.blocks.len(), options.tiles.pool_pages);
     let mut missing = None;
     for rows in [MAX_WIDE_MOE_ROWS, AUTO_MAX_PREFILL_TILE_ROWS] {
         if options.tiles.check_rows(rows).is_err() {
@@ -386,10 +411,7 @@ fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usiz
         let mut worst = (0, 0);
         for r in 0..stages {
             let blocks = r * n / stages..(r + 1) * n / stages;
-            let full = stage_pages(spec, blocks.clone(), rows, max_ctx, options)?;
-            let narrow = stage_pages(spec, blocks, NEMOCHONK_TILE_ROWS, max_ctx, options)?;
-            // (each user has prompt programs of its own; the experts serve them all)
-            let need = users * (full.prefill + narrow.prefill) + full.all_moe + narrow.all_moe + TWO_WIDTH_RESERVE_PAGES;
+            let need = two_width_stage_need(spec, stages, blocks, rows, max_ctx, lanes, options)?;
             worst = worst.max((need, r));
         }
         if worst.0 <= pool {
@@ -895,6 +917,23 @@ pub(crate) fn plan_with_readers(
                     "stage {} [{}] {PREFILL_TILE_ENV}={tile_rows} ({PREFILL_SLOT_H_ENV}={prefill_slot_h}) at max_ctx={max_ctx} needs ~{} prefill command pages (+ {reserve} reserve) > {pool} command-page pool; use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1, {PREFILL_TILE_ENV}=2048, {PREFILL_TILE_ENV}=auto or max_ctx<=262144",
                     s.rank, s.pci, p.prefill,
                 ));
+            }
+            if options.tiles.two_resident() {
+                let need = two_width_stage_need(
+                    spec,
+                    placement.stages.len(),
+                    s.block_start..s.block_end,
+                    tile_rows,
+                    max_ctx,
+                    lanes,
+                    options,
+                )?;
+                if need > pool {
+                    return Err(format!(
+                        "stage {} [{}] co-resident {tile_rows}- and 1,024-row prompt tiles at max_ctx={max_ctx} need ~{need} command pages > {pool} command-page pool",
+                        s.rank, s.pci,
+                    ));
+                }
             }
         }
     }
@@ -1499,12 +1538,25 @@ pub(crate) fn open_live_for_alias(
     }
     // (read while the choice of the command area above still holds)
     let prefill = PrefillOptions::for_load(cards, lanes, tile_rows, &formats)?;
-    if ((2..=4).contains(&lanes) && cards == 1) || (lanes > 1 && cards > 1) {
+    if ((2..=4).contains(&lanes) && cards == 1) || (lanes > 1 && cards > 1) || (lanes == 1 && cards == 4) {
         let tiles = prefill.tiles;
-        let reason = if wide_copy.is_some() { "keep the prompt programs of all lanes" }
-            else if tiles.wide_commands() > 0 { "inherited profile" }
-            else { commands::common_reason(cfg, cards) };
-        eprintln!("[nemochonk] {lanes} lanes, {} MiB command area ({reason}), tile={tile_rows} split={:?} slot_h={} pool_pin={}, {}",
+        let lane_word = if lanes == 1 {
+            "1 lane".to_owned()
+        } else {
+            format!("{lanes} lanes")
+        };
+        let reason = if wide_copy.is_some() && lanes == 1 && tile_rows > NEMOCHONK_TILE_ROWS {
+            "co-resident 4,096- and 1,024-row prompt tiles"
+        } else if wide_copy.is_some() && lanes == 1 {
+            "keep the prompt programs"
+        } else if wide_copy.is_some() {
+            "keep the prompt programs of all lanes"
+        } else if tiles.wide_commands() > 0 {
+            "inherited profile"
+        } else {
+            commands::common_reason(cfg, cards)
+        };
+        eprintln!("[nemochonk] {lane_word}, {} MiB command area ({reason}), tile={tile_rows} split={:?} slot_h={} pool_pin={}, {}",
             128 + (tiles.wide_commands() >> 20), tiles.split, tiles.slot_h, tiles.pool_pin, formats.describe(nc_spec.vocab_size));
     }
     let (report, total) = crate::engine::nemochonk::report_with_readers(&precheck.placement, readers.map_or(0, |w| w.bytes));

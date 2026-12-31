@@ -47,7 +47,7 @@ tools/rapid run both --model gemma4 --count 2 --prepare-only
 ```
 
 - `plan` checks candidate lists offline. `--prepare-only` checks the actual checkpoint, kernels, prompt length, per-card HBM, resolved formats, and recommended `--minutes` without requesting a card.
-- **Read the preflight warnings before queuing.** On 1-card `nano` up to 262,144 context, Rapid prints in capitals that the control runs the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles), not the wider prompt tiles the engine serves by itself (#745).
+- **Read the preflight warnings before queuing.** On 1-card `nano` (up to 262,144 context) and 4-card `flash` (up to 1,048,576 context), Rapid prints in capitals that the control runs the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles), not the wider prompt tiles the engine serves by itself (#745, #1245).
 - **No queue permission?** Stop after `--prepare-only` and hand the queue owner your command, variant files, and preflight summary. Never borrow another identity.
 
 ### Run on a card (queue owner only)
@@ -108,7 +108,7 @@ Rapid sandwiches every candidate between control runs (`C - V - C`), checks logi
 
 **Reporting checklist (never skip):**
 1. Name the `--model`, card count, resolved formats (`Formats of this load`), session ID, and site review file.
-2. State whether the control was the served program (on 1-card `nano` <= 262,144, explicitly note `GAUDIUM_NEMO_WIDE_COMMANDS=0`, #745).
+2. State whether the control was the served program (on 1-card `nano` <= 262,144 or 4-card `flash` <= 1,048,576, explicitly note `GAUDIUM_NEMO_WIDE_COMMANDS=0`, #745, #1245).
 3. Count **distinct exact** programs; never double-count duplicates.
 4. Never report a stage screen as a serving speed, and never report a lead before reversed-order held-out confirmation + `AGENTS.md §5` end-to-end runs.
 5. For `--replay`, always report the read token count, generated token count (and %), and mode (quick windows vs `--full`), and state that `REPLAY EXACT` is a screen, not a generation result.
@@ -278,7 +278,7 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 - **Replay timing and checks.** Single-run read/generate figures are indicative only (control fill and `--full`; quick mode prints no candidate speed). Compares tokens and score digests at checked positions, not K/V rows or (on single-card families) state between blocks.
 - **Quick mode** (models nano, flash, qwen3, qwen3.6, qwen3.8, holo4-27b, holo4-35b, qwen4). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
 - **Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
-- **NemoChonk wide command area (#745).** Rapid runs every NemoChonk load in the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles by default; the preflight and report print in capitals when the control is not the served program. Four-card Flash and contexts above 262,144 are not affected.
+- **NemoChonk wide command area (#745, #1245).** Rapid runs every NemoChonk load in the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context and four-card Flash (served with MTP and a full FP8 draft head up to 1,048,576 context) serve wider tiles by default; the preflight and report print in capitals when the control is not the served program. One-card Nano contexts above 262,144 are not affected.
 - **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers in both batch and `live` modes; 1-card Nano and 4-card Flash batch card-qualified; multi-card `live` and non-NemoChonk `live` are host-tested pending on-card qualification). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken.
 
 **Not good at. It runs, but the answer is weak. Use the named tool.**

@@ -524,18 +524,26 @@ pub(super) fn preflight(
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
     // The engine by itself gives such a load its wide command area and wider prompt tiles
-    // (`direct_owner::nemo_area`: one lane on one card, in the formats and up to the context they
-    // were measured with). This runner keeps the common area, so its control is then the program
-    // of the engine with that area switched off, and the report has to say so.
+    // (`direct_owner::nemo_area`: one lane on one card up to 262,144 context, or four-card Flash
+    // with MTP and an FP8 draft head up to 1,048,576 context, in the formats they were measured
+    // with). This runner keeps the common area, so its control is then the program of the engine
+    // with that area switched off, and the report has to say so.
     // TODO(proof #1217): a load the engine would serve from its wide command area is never reported as the served program.
-    let wide = run.cards == 1
+    let wide = (run.cards == 1
         && formats.wide_tiles_measured(
             run.kv == KvCacheFormat::Bf16,
             MeasuredLoad {
                 max_ctx: run.context,
                 checkpoints: false,
             },
-        );
+        ))
+        || (run.cards == 4
+            && run.kv == KvCacheFormat::Bf16
+            && run.context <= crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_CTX
+            && spec.mtp.is_some()
+            && [state.indexer_format, state.mtp_indexer_format]
+                == [crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128; 2]
+            && formats.flash_v2_hybrid_measured(spec, false));
     println!(
         "RAPID\tformats\t{}\tkv={}{}",
         words.join("\t"),
