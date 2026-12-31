@@ -82,7 +82,12 @@ fn in_fp8(d: Drafter) -> Drafter {
 
 /// The programs and the layout of a load of the mixture, with its drafter or without one.
 pub(super) fn load_35b(fp8: bool, ctx: u64, drafts: bool) -> Result<(Vec<(u32, GraphBuilder)>, layout::Layout)> {
-    let (s, program) = (model_35b(fp8), program_context(ctx));
+    load_routed(model_35b(fp8), ctx, drafts)
+}
+
+/// The same of a model with the mixture's sizes.
+pub(super) fn load_routed(s: ModelSpec, ctx: u64, drafts: bool) -> Result<(Vec<(u32, GraphBuilder)>, layout::Layout)> {
+    let program = program_context(ctx);
     if drafts {
         let gs = drafter_graphs(&s, &dflash2_35b(ctx), program);
         let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;

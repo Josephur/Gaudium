@@ -463,8 +463,48 @@ mod tests {
     }
 
     fn bind_35b(fp8: bool, ctx: u64, drafts: bool, dir: Option<&Path>) -> Result<()> {
+        bind_routed(tests::model_35b(fp8), ctx, drafts, dir)
+    }
+
+    /// A model with rows behind its vocabulary (MiniCPM-o 5.5, of the 35B's sizes) binds as the 35B
+    /// does: the sum that lowers those rows is one more launch of every readout, into a buffer of
+    /// its own, so no program writes a byte twice.
+    #[test]
+    fn the_sdk_takes_every_program_of_a_masked_readout() -> Result<()> {
+        binds_masked(&[(false, 262_144), (true, KV_CHUNK)], None)
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn a_masked_readout_binds_with_the_built_kernels() -> Result<()> {
+        let dir = std::env::var("GAUDIUM_KERNELS")?;
+        binds_masked(&[(false, KV_CHUNK), (true, KV_CHUNK), (false, 262_144), (true, 262_144)], Some(dir.as_ref()))
+    }
+
+    fn binds_masked(loads: &[(bool, u64)], dir: Option<&Path>) -> Result<()> {
+        std::thread::scope(|s| {
+            let runs = loads.iter().map(|&(fp8, ctx)| {
+                s.spawn(move || {
+                    let model = crate::model_spec::ModelSpec { fp8_weights: fp8, ..tests::model_minicpm_o() };
+                    assert!(model.tokens < model.vocab);
+                    bind_routed(model, ctx, false, dir).map_err(|e| format!("fp8={fp8} {ctx}: {e}"))
+                })
+            });
+            runs.collect::<Vec<_>>().into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
+        })?;
+        Ok(())
+    }
+
+    fn bind_routed(model: crate::model_spec::ModelSpec, ctx: u64, drafts: bool, dir: Option<&Path>) -> Result<()> {
         use g2cf_exec::{packets::dag::Dag, tpc::KERNEL_BYTES};
-        let (gs, l) = tests::load_35b(fp8, ctx, drafts)?;
+        let fp8 = model.fp8_weights;
+        let masked = model.tokens < model.vocab;
+        let (gs, l) = tests::load_routed(model, ctx, drafts)?;
+        // a masked readout is in every program that scores tokens: its sum reads the tail rows
+        let tails = |g: &GraphBuilder| g.node_io_views().iter().filter(|n| n.inputs.iter().any(|i| crate::engine::lm_head::tail_of(i.name).is_some())).count();
+        let reads = |g: &GraphBuilder| g.node_io_views().iter().any(|n| n.outputs.iter().any(|o| o.name == "logits"));
+        assert!(gs.iter().all(|(_, g)| tails(g) == usize::from(masked && reads(g))), "masked={masked}");
+        assert_eq!(gs.iter().any(|(_, g)| tails(g) > 0), masked);
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
         let text = Arena::hbm(0x1001_60f8_0000_0000, 1024 * KERNEL_BYTES)?.backing();
