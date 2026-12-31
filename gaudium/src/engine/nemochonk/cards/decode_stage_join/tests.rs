@@ -2536,7 +2536,16 @@ fn bf16_burst_requires_joined_exact_storage_before_open() {
     let resolve = |join, formats| StageOrder::resolve(Some("bf16-burst"), join, &formats);
     let pure = StageFormats::BF16;
     let packed = StageFormats { lbf16_trunk: true, lbf16_head: true, lbf16_drafter: true, ..pure };
-    for valid in [pure, packed] {
+    let beside = [
+        StageFormats { mtp_v2_experts: true, ..pure },
+        StageFormats { drafter_layers: DensePrecision::Fp8, ..pure },
+        StageFormats { target_head: DensePrecision::Fp8, ..pure },
+        StageFormats { dense: DensePrecision::Fp8, ..pure },
+        StageFormats { recurrent_mixers: DensePrecision::Fp8, ..pure },
+        StageFormats { attention_mixers: DensePrecision::Fp8, ..pure },
+        StageFormats { moe_latent: DensePrecision::Fp8, ..pure },
+    ];
+    for valid in [pure, packed].into_iter().chain(beside) {
         assert!(resolve(false, valid).is_err());
         let order = resolve(true, valid).unwrap();
         assert_eq!(order, StageOrder::Bf16Burst);
@@ -2549,19 +2558,21 @@ fn bf16_burst_requires_joined_exact_storage_before_open() {
     for invalid in [
         StageFormats { v2_experts: true, ..pure },
         StageFormats { fp8_mode: true, ..pure },
-        StageFormats { dense: DensePrecision::Fp8, ..pure },
-        StageFormats { recurrent_mixers: DensePrecision::Fp8, ..pure },
-        StageFormats { target_head: DensePrecision::Fp8, ..pure },
+        StageFormats { dense: DensePrecision::Fp8, recurrent_mixers: DensePrecision::Fp8, ..pure },
+        StageFormats { attention_mixers: DensePrecision::Fp8, moe_latent: DensePrecision::Fp8, ..pure },
+        StageFormats { target_head: DensePrecision::Fp8, ..packed },
         StageFormats { lbf16_drafter: false, ..packed },
         StageFormats { lbf16_trunk: false, ..packed },
     ] {
         assert!(resolve(true, invalid).is_err());
         assert_eq!(StageOrder::Listed.or_automatic(true, true, &invalid), StageOrder::Listed);
     }
-    // Without a setting: joined pure BF16 only, and never over an order that was asked for.
-    assert_eq!(StageOrder::Listed.or_automatic(true, true, &pure), StageOrder::Bf16Burst);
+    // Without a setting: joined experts in compared formats only, and never over an order that was asked for.
+    for compared in [pure].iter().chain(&beside) {
+        assert_eq!(StageOrder::Listed.or_automatic(true, true, compared), StageOrder::Bf16Burst);
+        assert_eq!(StageOrder::Listed.or_automatic(false, true, compared), StageOrder::Listed);
+        assert_eq!(StageOrder::Listed.or_automatic(true, false, compared), StageOrder::Listed);
+    }
     assert_eq!(StageOrder::Listed.or_automatic(true, true, &packed), StageOrder::Listed);
-    assert_eq!(StageOrder::Listed.or_automatic(false, true, &pure), StageOrder::Listed);
-    assert_eq!(StageOrder::Listed.or_automatic(true, false, &pure), StageOrder::Listed);
     assert_eq!(StageOrder::PolishBurst.or_automatic(true, true, &pure), StageOrder::PolishBurst);
 }

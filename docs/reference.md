@@ -2130,8 +2130,9 @@ Generate options:
                         order. Use lbf16-pipe only with joined
                         BF16 and GAUDIUM_NEMO_LBF16_TRUNK=1 or speed to issue
                         independent SRAM weight fills ahead of their products.
-                        Use bf16-burst with joined pure BF16 or all three LBF16
-                        groups to issue ready matrix siblings together while
+                        Use bf16-burst with joined BF16 experts and at most one
+                        FP8 part of the target, or with all three LBF16 groups, to
+                        issue ready matrix siblings together while
                         preserving SRAM fill order, also in the MTP programs,
                         GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority
                                                |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover
@@ -2193,8 +2194,9 @@ Generate options:
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
                         steps of up to eight rows into one stage program, with
-                        the same BF16 arithmetic. Automatic on compatible pure BF16
-                        loads with reports firmware, one lane on one card, with or
+                        the same arithmetic. Automatic on BF16 loads, also with the
+                        drafter's layers or experts or one part of the target in FP8,
+                        with reports firmware, one lane on one card, with or
                         without a drafter, cached decode, no order override and tiles
                         up to 1024 rows. Set 0 for separate programs. V2 excludes
                         join=1, and with a drafter it needs one card and one lane.

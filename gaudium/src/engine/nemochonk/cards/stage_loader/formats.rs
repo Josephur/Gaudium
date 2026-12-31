@@ -461,6 +461,29 @@ impl StageFormats {
         self.runs_bf16() && self.lbf16_head == self.lbf16_drafter && self.lbf16_head == self.lbf16_trunk
     }
 
+    /// Whether the writing program with the file's experts inside was compared with the separate programs in
+    /// these formats: all in BF16, or with one of its own parts in FP8. The drafter's layers and experts are in
+    /// programs of their own, so their formats do not count. Two FP8 parts of the target, a list of mixers kept
+    /// in BF16 and an FP8 draft head were not compared.
+    // TODO(proof #1217): true only if the operands of the joined program have formats it was compared in together.
+    pub(crate) fn joins_file_experts(&self) -> bool {
+        const BF16: DensePrecision = DensePrecision::Bf16;
+        let packed = self.lbf16_head || self.lbf16_drafter || self.lbf16_trunk;
+        let target = [self.dense, self.recurrent_mixers, self.attention_mixers, self.moe_latent, self.target_head];
+        let one = target.iter().filter(|&&part| part != BF16).count() <= 1 && self.mixers_bf16 == 0;
+        let others = Self {
+            dense: BF16,
+            recurrent_mixers: BF16,
+            attention_mixers: BF16,
+            moe_latent: BF16,
+            target_head: BF16,
+            drafter_layers: BF16,
+            mtp_v2_experts: false,
+            ..*self
+        };
+        self.exact_weights() || (!packed && one && others.exact_weights())
+    }
+
     /// The formats of a load of `spec` under `vars`. A part's own setting wins over the mode.
     // TODO(proof #1217): a format that was asked for is in the result or the load is refused;
     // without any setting the result is `BF16`.
@@ -674,7 +697,7 @@ impl StageFormats {
             Some("1") if self.v2_experts => Err(format!("{BF16_JOIN_ENV}=1 requires file experts ({MOE_V2_ENV}=0)")),
             Some("1") => Ok(true),
             Some("0") => Ok(false),
-            None => Ok(automatic && compared && self.exact_weights() && !self.lbf16_trunk),
+            None => Ok(automatic && compared && self.joins_file_experts() && !self.lbf16_trunk),
             Some(other) => Err(format!("{BF16_JOIN_ENV} is 0 or 1, not {other:?}")),
         }
     }
@@ -913,6 +936,64 @@ mod tests {
             assert!(!exact.bf16_join(Some("0"), true, drafting).unwrap());
             assert!(exact.bf16_join(Some("1"), false, drafting).unwrap());
             assert!(!StageFormats { v2_experts: true, ..exact }.bf16_join(None, true, drafting).unwrap());
+        }
+    }
+
+    /// An FP8 part leaves the file's experts joined only where the joined program was compared with it. The
+    /// load keeps every format it was asked for, and 0 and 1 mean what they meant.
+    #[test]
+    fn file_experts_join_beside_the_fp8_parts_they_were_compared_with() {
+        const FP8: Option<&str> = Some("fp8");
+        let spec = nano_spec_for_tests();
+        let none = FormatVars::default();
+        let joins = [
+            FormatVars { mtp_moe_v2: Some("1"), ..none },
+            FormatVars { drafter_layers: FP8, ..none },
+            FormatVars { target_head: FP8, ..none },
+            FormatVars { attention: FP8, ..none },
+            FormatVars { latent: FP8, ..none },
+            FormatVars { dense: FP8, ..none },
+            FormatVars { mixers: FP8, ..none },
+            FormatVars { mtp_moe_v2: Some("1"), drafter_layers: FP8, target_head: FP8, ..none },
+        ];
+        let recurrent = spec.blocks.iter().position(|b| matches!(b.mixer, MixerSpec::Gdp(_))).unwrap().to_string();
+        let separate = [
+            FormatVars { attention: FP8, latent: FP8, ..none },
+            FormatVars { dense: FP8, mixers: FP8, ..none },
+            FormatVars { target_head: FP8, dense: FP8, ..none },
+            FormatVars { mixers: FP8, mixers_bf16: Some(&recurrent), ..none },
+            FormatVars { draft_head: Some("full-fp8"), ..none },
+            FormatVars { draft_head: Some("groups"), ..none },
+            FormatVars { fp8: Some("1"), moe_v2: Some("0"), ..none },
+            FormatVars { full_fp8: Some("1"), moe_v2: Some("0"), ..none },
+        ];
+        for (all, joined) in [(&joins[..], true), (&separate[..], false)] {
+            for &vars in all {
+                let formats = StageFormats::resolve(&spec, vars).unwrap();
+                assert!(!formats.exact_weights() && !formats.runs_bf16(), "{vars:?}");
+                for drafting in [None, Some((1, 1))] {
+                    assert_eq!(formats.bf16_join(None, true, drafting), Ok(joined), "{vars:?}");
+                    assert_eq!(formats.bf16_join(None, false, drafting), Ok(false), "{vars:?}");
+                    assert_eq!(formats.bf16_join(Some("0"), true, drafting), Ok(false), "{vars:?}");
+                    assert_eq!(formats.bf16_join(Some("1"), false, drafting), Ok(true), "{vars:?}");
+                }
+                for more in [(1, 2), (4, 1)] {
+                    assert_eq!(formats.bf16_join(None, true, Some(more)), Ok(false), "{vars:?}");
+                    assert!(formats.bf16_join(Some("1"), true, Some(more)).is_err(), "{vars:?}");
+                }
+            }
+        }
+        // FP8 experts never join this way, and packed weights only as all three groups without an FP8 part.
+        assert!(!StageFormats { v2_experts: true, ..StageFormats::BF16 }.joins_file_experts());
+        let packed = StageFormats { lbf16_head: true, lbf16_drafter: true, lbf16_trunk: true, ..StageFormats::BF16 };
+        assert!(packed.joins_file_experts());
+        for mixed in [
+            StageFormats { lbf16_drafter: false, ..packed },
+            StageFormats { mtp_v2_experts: true, ..packed },
+            StageFormats { drafter_layers: DensePrecision::Fp8, ..packed },
+            StageFormats { target_head: DensePrecision::Fp8, ..packed },
+        ] {
+            assert!(!mixed.joins_file_experts(), "{mixed:?}");
         }
     }
 

@@ -8,8 +8,9 @@ use crate::engine::direct_abi::{host_table, Pinned};
 use crate::engine::nemochonk::cards::decode_cache::{DecodeProgramKey, ExpertClass, PinnedLauncher, StageDecodeUnit};
 use crate::engine::nemochonk::cards::pci::PciAddr;
 use crate::engine::nemochonk::cards::placement::{plan_placement, CardBudget, PlacementRequest, SpecPlacementOpts};
-use crate::engine::nemochonk::cards::stage_loader::StageArenaPlan;
+use crate::engine::nemochonk::cards::stage_loader::{StageArenaPlan, StageFormats};
 use crate::engine::nemochonk::experts::direct_kernels::{HostLauncher, KernelLauncher, DEFS, K};
+use crate::engine::nemochonk::experts::weights::DensePrecision;
 use crate::engine::nemochonk::experts::wide::joined_bf16_plan;
 use crate::engine::nemochonk::recurrent::GdpGeometry;
 use crate::engine::nemochonk::sparse::DsaGeometry;
@@ -113,8 +114,14 @@ fn forget_readers(wired: &[Node], at: usize) -> Vec<Node> {
     nodes
 }
 
-/// Every stage of `spec`, 1 to 4 rows, every context bucket up to `max_ctx`.
-fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, max_ctx: u32) {
+/// Every context bucket up to 1,048,576.
+fn every_bucket() -> Vec<u32> {
+    (9..=20).map(|k| 1 << k).collect()
+}
+
+/// Every stage of `spec` in `formats`, 1 to 4 rows, the context buckets `buckets`, whose last is the context.
+fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, buckets: &[u32], formats: &StageFormats) {
+    let max_ctx = *buckets.last().unwrap();
     let budgets = (0..cards)
         .map(|r| CardBudget::from_dram_bytes(PciAddr::parse(&format!("0000:{:02x}:00.0", 0x10 + r)).unwrap(), 96 << 30, false))
         .collect();
@@ -129,23 +136,24 @@ fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, max_ctx: u32) {
         kernel_code_bytes_per_card: 16 << 20,
         border_buffers: 2,
     };
-    let placement = plan_placement(&PlacementRequest::from_spec(spec, opts, budgets).unwrap()).unwrap();
+    let placement = plan_placement(&PlacementRequest::from_spec_with_formats(spec, opts, budgets, formats).unwrap()).unwrap();
     assert_eq!(placement.stages.len(), cards);
     let arenas: Vec<_> =
-        placement.stages.iter().map(|s| StageArenaPlan::plan(spec, &placement, s, state, 1024, 2, 4).unwrap()).collect();
+        placement.stages.iter().map(|s| StageArenaPlan::plan_with_formats(spec, &placement, s, state, 1024, 2, 4, formats).unwrap()).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| loop {
                 let job = next.fetch_add(1, Ordering::Relaxed);
                 let Some(arena) = arenas.get(job % cards).filter(|_| job < 4 * cards) else { break };
-                check_stage(&format!("{name} stage {}", job % cards), spec, arena, job % cards + 1 == cards, (job / cards) as u32 + 1, max_ctx);
+                check_stage(&format!("{name} stage {}", job % cards), spec, arena, job % cards + 1 == cards, (job / cards) as u32 + 1, buckets);
             });
         }
     });
 }
 
-fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: bool, rows: u32, max_ctx: u32) {
+fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: bool, rows: u32, buckets: &[u32]) {
+    let max_ctx = *buckets.last().unwrap();
     let auth = host_table(&DEFS, None).unwrap();
     let code = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES).unwrap().backing();
     let n3_code = Arena::hbm(0x1001_60fa_0000_0000, KERNEL_BYTES).unwrap().backing();
@@ -165,7 +173,7 @@ fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: b
     let waves = joined_bf16_plan(maps.moe_cfgs.values().next().unwrap(), rows).unwrap();
     let unpacks = maps.moe_cfgs.len() * waves.total_trains() as usize;
     let mut shown = [0usize; 5];
-    for ctx_bucket in (9..=max_ctx.ilog2()).map(|k| 1u32 << k) {
+    for &ctx_bucket in buckets {
         let what = format!("{name} T={rows} ctx={ctx_bucket}");
         let key = DecodeProgramKey {
             lane: 0,
@@ -243,10 +251,27 @@ fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: b
 
 #[test]
 fn joined_exact_experts_of_flash_keep_their_steps_edges_and_banks_in_time_order() {
-    check_model("Flash", &flash_spec_for_tests(), 4, 1 << 20);
+    check_model("Flash", &flash_spec_for_tests(), 4, &every_bucket(), &StageFormats::BF16);
 }
 
 #[test]
 fn joined_exact_experts_of_nano_keep_their_steps_edges_and_banks_in_time_order() {
-    check_model("Nano", &nano_spec_for_tests(), 1, 1 << 20);
+    check_model("Nano", &nano_spec_for_tests(), 1, &every_bucket(), &StageFormats::BF16);
+}
+
+/// The FP8 products of a part of the joined program are ordered with the experts: the shortest and the longest
+/// bucket and two between them, two with the output layer and two without.
+#[test]
+fn joined_exact_experts_of_nano_keep_their_steps_edges_and_banks_beside_one_fp8_part() {
+    const FP8: DensePrecision = DensePrecision::Fp8;
+    for (part, formats) in [
+        ("output layer", StageFormats { target_head: FP8, ..StageFormats::BF16 }),
+        ("attention", StageFormats { attention_mixers: FP8, ..StageFormats::BF16 }),
+        ("latent", StageFormats { moe_latent: FP8, ..StageFormats::BF16 }),
+        ("dense", StageFormats { dense: FP8, ..StageFormats::BF16 }),
+        ("recurrent", StageFormats { recurrent_mixers: FP8, ..StageFormats::BF16 }),
+    ] {
+        assert!(formats.joins_file_experts(), "{part}");
+        check_model(&format!("Nano, FP8 {part}"), &nano_spec_for_tests(), 1, &[512, 8_192, 65_536, 1 << 20], &formats);
+    }
 }

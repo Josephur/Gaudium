@@ -1590,6 +1590,7 @@ fn mtp_fp8_drafter_layers_and_fp8_target_head_bind_all_modes_on_nano_and_flash()
             let wired = Dag::with_tiled_reuse(g.nodes.clone(), &[backing], &g.reuse).unwrap();
             let pages = Dag::tiled_window_pages(&wired, &g.reuse, STOCK_COMPLETION_DEPTH).unwrap();
             assert!(pages > 0 && pages < STOCK_SHARED_PAGES / 8);
+            check_bf16_burst(&wired, &[backing], &g.reuse);
         }
         let avail = arena.scratch.bytes;
         for &w in MTP_PRIME_BATCH_WIDTHS {
@@ -1615,6 +1616,7 @@ fn mtp_fp8_drafter_layers_and_fp8_target_head_bind_all_modes_on_nano_and_flash()
             let wired = Dag::with_tiled_reuse(g.nodes.clone(), &[backing], &g.reuse).unwrap();
             let pages = Dag::tiled_window_pages(&wired, &g.reuse, STOCK_COMPLETION_DEPTH).unwrap();
             assert!(pages > 0 && pages <= 24, "{label} FP8 PrimeBatch({w}) pages={pages}");
+            check_bf16_burst(&wired, &[backing], &g.reuse);
         }
 
         // 2. DraftChain(depth=1,3) across ALL 4 head modes (including FullBf16 reusing the FP8
@@ -1663,6 +1665,7 @@ fn mtp_fp8_drafter_layers_and_fp8_target_head_bind_all_modes_on_nano_and_flash()
                         let pages = Dag::tiled_window_pages(&wired, &grp.reuse, STOCK_COMPLETION_DEPTH)
                             .unwrap();
                         assert!(pages > 0 && pages < STOCK_SHARED_PAGES / 2);
+                        check_bf16_burst(&wired, data_bufs, &grp.reuse);
                     }
                 }
             }
@@ -1844,6 +1847,7 @@ fn mtp_v2_fp8_cached_prime_and_draft3_single_dag_and_default_byte_identical() {
                 let wired = Dag::with_tiled_reuse(g.nodes.clone(), &[backing], &g.reuse).unwrap();
                 let pages = Dag::tiled_window_pages(&wired, &g.reuse, STOCK_COMPLETION_DEPTH).unwrap();
                 assert!(pages > 0 && pages < STOCK_SHARED_PAGES / 8);
+                check_bf16_burst(&wired, &[backing], &g.reuse);
             }
             let drafter_fp8 = fmt_on.drafter_layers == DensePrecision::Fp8;
             let wproj_pad = mp.layers[0].1.attn.indexer.as_ref().unwrap().weights_proj_pad_rows;
@@ -1862,6 +1866,7 @@ fn mtp_v2_fp8_cached_prime_and_draft3_single_dag_and_default_byte_identical() {
                     let wired = Dag::with_tiled_reuse(g.nodes.clone(), &[backing], &g.reuse).unwrap();
                     let pages = Dag::tiled_window_pages(&wired, &g.reuse, STOCK_COMPLETION_DEPTH).unwrap();
                     assert!(pages > 0 && pages <= 24);
+                    check_bf16_burst(&wired, &[backing], &g.reuse);
                 }
             }
             let scratch_base = arena_on.scratch.bind(backing).unwrap();
@@ -1939,6 +1944,7 @@ fn mtp_v2_fp8_cached_prime_and_draft3_single_dag_and_default_byte_identical() {
                                 pages > 0 && pages < STOCK_SHARED_PAGES / 2,
                                 "{label} {dl_tag} V2 DraftChain(d={depth},sram={use_sram}) pages={pages}"
                             );
+                            check_bf16_burst(&wired, data_bufs, &grp.reuse);
                         }
                     }
                 }

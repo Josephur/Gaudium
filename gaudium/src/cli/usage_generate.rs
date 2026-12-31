@@ -714,8 +714,9 @@ pub(super) fn print_tail() {
          \x20                       order. Use lbf16-pipe only with joined\n\
          \x20                       BF16 and GAUDIUM_NEMO_LBF16_TRUNK=1 or speed to issue\n\
          \x20                       independent SRAM weight fills ahead of their products.\n\
-         \x20                       Use bf16-burst with joined pure BF16 or all three LBF16\n\
-         \x20                       groups to issue ready matrix siblings together while\n\
+         \x20                       Use bf16-burst with joined BF16 experts and at most one\n\
+         \x20                       FP8 part of the target, or with all three LBF16 groups, to\n\
+         \x20                       issue ready matrix siblings together while\n\
          \x20                       preserving SRAM fill order, also in the MTP programs,\n\
          \x20                       GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority\n\
          \x20                                              |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover\n\
@@ -777,8 +778,9 @@ pub(super) fn print_tail() {
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\
          \x20                       steps of up to eight rows into one stage program, with\n\
-         \x20                       the same BF16 arithmetic. Automatic on compatible pure BF16\n\
-         \x20                       loads with reports firmware, one lane on one card, with or\n\
+         \x20                       the same arithmetic. Automatic on BF16 loads, also with the\n\
+         \x20                       drafter's layers or experts or one part of the target in FP8,\n\
+         \x20                       with reports firmware, one lane on one card, with or\n\
          \x20                       without a drafter, cached decode, no order override and tiles\n\
          \x20                       up to 1024 rows. Set 0 for separate programs. V2 excludes\n\
          \x20                       join=1, and with a drafter it needs one card and one lane.\n\
