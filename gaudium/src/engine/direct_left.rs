@@ -1323,6 +1323,8 @@ mod tests {
     /// tracked while it drains, and be reaped by the collector.
     #[test]
     fn a_failed_multi_rank_start_releases_every_worker_and_keeps_tracking_until_reaped() {
+        use std::io::{ErrorKind, Read};
+
         let dir = TestDir::new("ranks");
         let mut tracked = Vec::new();
         let r0_drained = dir.path().join("r0.drained");
@@ -1336,13 +1338,17 @@ mod tests {
             // Rank 0: started on listener, accepted and upgraded via `connected`, drains 250 ms on EOF.
             let (l0, mut w0) = spawn_listener_worker(dir.path(), "r0", 250, Some(&r0_drained));
             let (s0, _) = l0.accept().unwrap();
+            // Queue a second connection. Its peer disappears only when the last listener closes.
+            // Another test's child can briefly inherit the listener between fork and exec (#1537).
+            let mut queued = std::os::unix::net::UnixStream::connect(dir.path().join("r0.sock")).unwrap();
+            queued.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             connected(&mut w0, s0.as_fd());
             drop(l0);
-            // Upgrading the note to `s0` must have already closed the listener duplicate.
-            assert!(
-                std::os::unix::net::UnixStream::connect(dir.path().join("r0.sock")).is_err(),
-                "listener stayed reachable after `connected` upgraded the note"
-            );
+            match queued.read_exact(&mut [0]) {
+                Err(e) if matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset) => {}
+                other => panic!("expected listener teardown after `connected` upgraded the note, got {other:?}"),
+            }
+            drop(queued);
             tracked.push(("rank0-connected-drain", w0.id, w0.id(), Presence::of(&w0)));
             socks.push(s0);
             children.push(w0);
