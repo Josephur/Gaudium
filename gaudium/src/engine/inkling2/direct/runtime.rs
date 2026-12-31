@@ -459,6 +459,17 @@ enum StepKey {
     Taps(u64, u64),
 }
 
+/// The fewest of 1 to `left` tokens more behind which the context is `longer`, which it stays from there on, or the most there
+/// is if none of them is.
+fn tokens_before(left: usize, longer: impl Fn(u64) -> bool) -> usize {
+    let (mut none, mut some) = (0, left as u64 + 1);
+    while some - none > 1 {
+        let more = none + (some - none) / 2;
+        if longer(more) { some = more } else { none = more }
+    }
+    if some > left as u64 { usize::MAX } else { some as usize }
+}
+
 /// Command pages of the largest step, and more.
 const LARGEST_STEP: usize = 4096;
 /// Command pages of the programs a long prompt runs.
@@ -1957,6 +1968,17 @@ impl Engine {
         self.pace.drafts(seen, room as u64, left, &|n| self.own_ready(at, pos, n))
     }
 
+    /// The drafts of a step at `pos` that the only lane takes, of a request that may try its drafts again ([`Pace::tries`]).
+    pub(super) fn tries(&self, seen: &DraftBudget, pos: u64, room: usize, left: usize) -> u64 {
+        self.pace.tries(seen, room as u64, left, &|n| {
+            let (ready, nch) = self.own_ready(None, pos, n);
+            // (of the two plain steps the one that this request takes: the other does not follow with the drafter's context)
+            let one = Self::plain(self.follow && self.model.drafter.is_some(), nch);
+            let ready = if n == 0 { self.steps.contains_key(&(None, one)) } else { ready };
+            (ready, nch, tokens_before(left, |more| self.step_chunks(pos + draft::step_rows(n) - 1 + more) != nch))
+        })
+    }
+
     /// What the trials of `seen` compare the step at `pos` with that its only lane is about to take ([`Pace::quote`]).
     pub(super) fn quote(&self, seen: &DraftBudget, pos: u64) -> Quote {
         self.pace.quote(seen, &|n| self.own_ready(None, pos, n))
@@ -2393,6 +2415,18 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The tokens until the context is longer, one at a time or by halves, for every place of the end.
+    #[test]
+    fn the_end_of_a_context_length_is_found() {
+        for left in 1..40usize {
+            for end in 1..60u64 {
+                let want = (1..=left as u64).find(|&more| more >= end).map_or(usize::MAX, |more| more as usize);
+                assert_eq!(tokens_before(left, |more| more >= end), want, "{left} left, the end at {end}");
+            }
+        }
+        assert_eq!([tokens_before(0, |_| true), tokens_before(1 << 20, |_| false)], [usize::MAX; 2]);
+    }
 
     #[test]
     fn preparation_capacity_fallback_requires_a_successful_rollback() {

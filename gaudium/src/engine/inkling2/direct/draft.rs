@@ -277,7 +277,8 @@ pub(super) mod tests {
             let (mut made, mut spent, mut charged, mut plain, mut steps) = (1usize, 0.0, 0.0, 0, 0);
             while made < 256 {
                 let at = |n: u64| (if made as u64 + step_rows(n) > 15 { 24 } else { 16 }, step_rows(n));
-                let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (ready.contains(&at(n)), at(n).0));
+                let here = |n: u64| if at(n).0 == 16 { 16 - made - step_rows(n) as usize } else { usize::MAX };
+                let n = if b.tries() { pace.tries(&b, 7, 256 - made, &|n| (ready.contains(&at(n)), at(n).0, here(n))) } else { pace.drafts(Some(&b), 7, 256 - made, &|n| (ready.contains(&at(n)), at(n).0)) };
                 let (nch, rows) = at(n);
                 let quote = pace.quote(&b, &|n| (true, at(n).0));
                 let mut prepared = 0.0;
@@ -290,7 +291,7 @@ pub(super) mod tests {
                 b.saw_by(n, kept, took, quote, StepClock { ms: ms(nch, rows), prepared });
                 (made, steps, plain) = (made + kept + 1, steps + 1, plain + usize::from(n == 0));
                 (spent, charged) = (spent + ms(nch, rows), charged + took.ms / took.plain);
-                assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+                assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged) + b.lent() && b.lent() <= Trials::LOAN, "{charged} for {made}, {} lent", b.lent());
             }
             (spent, plain)
         };
@@ -322,8 +323,8 @@ pub(super) mod tests {
     }
 
     /// The milliseconds of a reply's steps, and those of all its preparations beside them, where token `i` keeps `kept(i)`
-    /// drafts. The prompt was answered without drafts before.
-    fn replay(mut b: DraftBudget, kept: &dyn Fn(usize) -> usize, [near, far]: [u64; 2], ms: &Times, host: Host) -> [f64; 2] {
+    /// drafts and the context length ends `end` tokens behind the prompt. The prompt was answered without drafts before.
+    fn replay(mut b: DraftBudget, kept: &dyn Fn(usize) -> usize, [near, far]: [u64; 2], ms: &Times, host: Host, end: usize) -> [f64; 2] {
         let mut pace = Pace::default();
         let chunks = [near, far];
         let prepare = |at: usize, rows: u64| host.load * [50.0, 55.0, 65.0, 85.0][rows.ilog2() as usize] * (1.0 + 0.0125 * (chunks[at] - 1) as f64);
@@ -334,12 +335,14 @@ pub(super) mod tests {
         let (mut ready, mut made) = (std::collections::BTreeSet::new(), 1usize);
         let (mut steps, mut prepared, mut charged) = (0.0, 0.0, 0.0);
         while made < 256 {
-            let at = |rows: u64| usize::from(made as u64 + rows > 15);
-            let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready.contains(&(at(step_rows(n)), step_rows(n))), chunks[at(step_rows(n))]));
+            let at = |rows: u64| usize::from(made + rows as usize > end + 1);
+            // (a plain step that follows the drafter's context is another than the one without)
+            let here = |rows: u64| if at(rows) == 0 { end + 2 - made - rows as usize } else { usize::MAX };
+            let ready_at = |n: u64| ready.contains(&(at(step_rows(n)), step_rows(n)));
+            let n = if b.tries() { pace.tries(&b, 7, 256 - made, &|n| (ready_at(n), chunks[at(step_rows(n))], here(step_rows(n)))) } else { pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready_at(n), chunks[at(step_rows(n))])) };
             let quote = pace.quote(&b, &|n| (true, chunks[at(step_rows(n))]));
             let (rows, mut own) = (step_rows(n), 0.0);
             if ready.insert((at(rows), rows)) {
-                // (a plain step that follows the drafter's context is another than the one without)
                 if n > 0 {
                     pace.block_prepared(host.block);
                     prepared += host.block;
@@ -353,7 +356,7 @@ pub(super) mod tests {
             let had = kept(made - 1).min(n as usize).min(255 - made);
             b.saw_by(n, had, took, quote, StepClock { ms: step, prepared: own });
             (made, steps, charged) = (made + had + 1, steps + step, charged + took.ms / took.plain);
-            assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+            assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged) + b.lent() && b.lent() <= Trials::LOAN, "{charged} for {made}, {} lent", b.lent());
         }
         [steps, prepared]
     }
@@ -370,11 +373,11 @@ pub(super) mod tests {
     fn recorded_code_finds_its_drafts_however_slow_the_host() {
         // The slowest host's tokens a second without preparations, and the mean milliseconds with them. Main before #1534:
         // 108, 108, 108 and 226 at 32K, 204, 226, 100 and 204 at 64K.
-        let floors = [(&[5, 2][..], [[155.0, 1720.0], [203.0, 1670.0]]), (&[6, 4], [[120.0, 1720.0], [218.0, 1480.0]]), (&[4, 1], [[165.0, 1840.0], [174.0, 1810.0]]), (&COUNTS, [[250.0, 1440.0], [234.0, 1470.0]])];
+        let floors = [(&[5, 2][..], [[226.0, 1325.0], [204.0, 1465.0]]), (&[6, 4], [[236.0, 1280.0], [223.0, 1365.0]]), (&[4, 1], [[190.0, 1535.0], [179.0, 1640.0]]), (&COUNTS, [[256.0, 1195.0], [238.0, 1295.0]])];
         for (counts, floors) in floors {
             for ((text, chunks, ms), [least, most]) in [(AT_32K, [8, 12], &MS_32K), (AT_64K, [16, 24], &MS_64K)].into_iter().zip(floors) {
                 let of = || DraftBudget::new(counts).unwrap().trying();
-                let all: Vec<_> = hosts().map(|h| replay(of(), &|i| usize::from(text.as_bytes()[i] - b'0'), chunks, ms, h)).collect();
+                let all: Vec<_> = hosts().map(|h| replay(of(), &|i| usize::from(text.as_bytes()[i] - b'0'), chunks, ms, h, 14)).collect();
                 let rate = all.iter().map(|[steps, _]| 255e3 / steps).fold(f64::MAX, f64::min);
                 let mean = all.iter().flatten().sum::<f64>() / all.len() as f64;
                 assert!(rate >= least && mean <= most, "{counts:?}, {chunks:?} chunks: {rate:.1} tokens a second, {mean:.0} ms with preparations");
@@ -382,9 +385,27 @@ pub(super) mod tests {
         }
     }
 
+    /// Code at 65,522 tokens keeps few drafts in its first three steps and most of them from there on. With the most drafts in
+    /// every step it is fast, as it was before steps were priced by their rows: at the true price the balance does not pay for
+    /// the fourth one. A request that then takes plain steps, or fewer drafts, prepares programs for that: 9, 8 and 7 % longer
+    /// on the card for 5,2 / 4,1 / 6,4 with preparations (#1534). Now it takes no longer than with the most drafts alone, however
+    /// far the end of the context length is. Two cases are left: 4,1 where one draft looks better behind the three poor steps,
+    /// and 6,4 where too few tokens are left at the length to be sure of the preparation.
+    #[test]
+    fn a_reply_that_begins_badly_prepares_nothing_in_vain() {
+        let kept = |i: usize| usize::from(AT_64K.as_bytes()[i] - b'0');
+        for (counts, most) in [(&[5, 2][..], 1.01), (&[6, 4], 1.04), (&[4, 1], 1.07)] {
+            for end in [8, 14, 20, 40, 120, 1000] {
+                let mean = |b: &dyn Fn() -> DraftBudget| hosts().step_by(4).map(|h| replay(b(), &kept, [16, 24], &MS_64K, h, end).iter().sum::<f64>()).sum::<f64>();
+                let [with, widest] = [mean(&|| DraftBudget::new(counts).unwrap().trying()), mean(&|| DraftBudget::new(&counts[..1]).unwrap())];
+                assert!(with <= most * widest, "{counts:?}, {end} tokens before the end: {:.3} of the widest step alone", with / widest);
+            }
+        }
+    }
+
     /// What the trials may cost where they are of no use, preparations included: against the same request without them, a
     /// reply whose text keeps the same number of drafts all the time, none, or fails behind a good start or before a good
-    /// end, takes at most four and a half preparations of 8 rows longer. That is where
+    /// end, takes at most four preparations of 8 rows longer. That is where
     /// a slow host has used up what may be owed before the text turns good. Elsewhere it is three.
     #[test]
     fn trials_that_bring_nothing_cost_a_few_preparations() {
@@ -396,7 +417,7 @@ pub(super) mod tests {
                         // (each of 0 to 7 alone, then 100 tokens of 7 before it, then 100 of it before 7)
                         let kept = |i: usize| if text < 8 || (text < 16) == (i >= 100) { text % 8 } else { 7 };
                         let of = || DraftBudget::new(counts).unwrap();
-                        let [with, without] = [of().trying(), of()].map(|b| replay(b, &kept, chunks, ms, host).iter().sum::<f64>());
+                        let [with, without] = [of().trying(), of()].map(|b| replay(b, &kept, chunks, ms, host, 14).iter().sum::<f64>());
                         let one = host.load * 85.0 * (1.0 + 0.0125 * (chunks[1] - 1) as f64) + host.block;
                         let more = (with - without) / one;
                         if more > worst.0 {
@@ -406,7 +427,7 @@ pub(super) mod tests {
                 }
             }
         }
-        assert!(worst.0 <= 4.5, "{worst:?}");
+        assert!(worst.0 <= 4.0, "{worst:?}");
     }
 
     /// A text that keeps two drafts, on a host that stalls one step of four and prepares for up to 500 ms, with programs that
@@ -434,7 +455,7 @@ pub(super) mod tests {
                 }
                 let at = |n: u64| 16 + (made as u64 + step_rows(n)) / 60;
                 // (three steps with 2 drafts come first)
-                let n = if made < 9 { 2 } else { pace.drafts(Some(&b), 7, end - made, &|n| (n == 0 || ready.contains(&(at(n), n)), at(n))) };
+                let n = if made < 9 { 2 } else { pace.tries(&b, 7, end - made, &|n| (n == 0 || ready.contains(&(at(n), n)), at(n), 60 - (made + step_rows(n) as usize) % 60)) };
                 let quote = pace.quote(&b, &|n| (true, at(n)));
                 let [plain, short] = [0, 2].map(|n| pace.own(n, (true, at(n)), 1.0).ms);
                 let mut prepared = 0.0;
@@ -448,7 +469,7 @@ pub(super) mod tests {
                 let took = pace.charge(step_rows(n), [at(n), at(0)], ms);
                 b.saw_by(n, n.min(2) as usize, took, quote, StepClock { ms, prepared });
                 (made, elapsed, charged) = (made + n.min(2) as usize + 1, elapsed + (ms + prepared) / plain, charged + took.ms / took.plain);
-                assert!(charged - made as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+                assert!(charged - made as f64 <= DraftBudget::limit(charged) + b.lent() && b.lent() <= Trials::LOAN, "{charged} for {made}, {} lent", b.lent());
                 if n == 5 {
                     // (what the shorter step was charged last, at its context length then)
                     (fell, rose, trials) = (fell + u32::from(last > short), rose + u32::from(last < short), trials + 1);
@@ -466,7 +487,7 @@ pub(super) mod tests {
         assert!(fell > 100 && rose > 100 && again > 20, "{trials} trials, {fell} behind a price that fell, {rose} behind one that rose, {again} prepared again");
     }
 
-    /// Behind one failed step and nine plain ones, nine tokens into a new context length: near the end of a reply no
+    /// Behind one failed step and eight plain ones, eight tokens into a new context length: near the end of a reply no
     /// step is prepared that could not win its preparation back, though the drafts seen so far let expect many steps.
     #[test]
     fn a_trial_is_not_prepared_for_the_last_tokens() {
@@ -475,14 +496,14 @@ pub(super) mod tests {
             let widest = counts[0];
             let price = pace.charge(step_rows(widest), [16; 2], pace.spent(step_rows(widest), [16; 2]).ms);
             b.saw(widest, 0, Some(price));
-            for _ in 0..9 {
+            for _ in 0..8 {
                 let ms = pace.spent(1, [24; 2]).ms;
                 b.saw(0, 0, Some(pace.charge(1, [24; 2], ms)));
             }
             let at = |n: u64| (n == 0, 24);
             let (mut first, mut taken) = (0, 0);
             for left in 1..256usize {
-                let n = pace.drafts(Some(&b), 7, left, &at);
+                let n = pace.tries(&b, 7, left, &|n| (n == 0, 24, usize::MAX));
                 if n > 0 {
                     let steps = left.div_ceil(n as usize + 1) as f64;
                     let (step, plain) = (pace.own(n, at(n), steps), pace.own(0, at(0), 1.0).ms * left as f64);

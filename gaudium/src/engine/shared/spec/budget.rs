@@ -24,6 +24,9 @@ pub struct StepCost {
     pub cold: f64,
     pub steps: f64,
     pub timed: bool,
+    /// The tokens until the context is long enough for other programs, which must be prepared in their turn. Only a request
+    /// that may try its drafts again asks for it, for all others it is the most there is ([`DraftBudget::trying`]).
+    pub here: usize,
 }
 
 impl StepCost {
@@ -69,7 +72,10 @@ impl StepTook {
 /// One that cannot look has programs prepared by what is assumed of its drafts. Where its drafts were given up and no
 /// step with them is prepared, as behind the end of a context length, it would never see that its text is worth
 /// drafting again. One that may ([`Self::trying`]) then has a trial prepared, of the fewest drafts that can win the
-/// preparation back. And steps with few drafts say nothing of the positions behind them, so that how long the host
+/// preparation back at this context length. And where a plain step is still to be prepared, one with drafts that is ready may
+/// run on a loan: that request alone can be charged up to 3.5 plain steps more ([`Trials::lends`]).
+///
+/// Steps with few drafts say nothing of the positions behind them, so that how long the host
 /// takes to prepare a longer step may decide against it for good. Such a request tries the next longer count where a few
 /// steps in a row kept all their drafts. Both trials are charged like any other step. What they lose beside that, by the
 /// clock, has limits of its own ([`Trials`]).
@@ -89,7 +95,7 @@ pub struct DraftBudget {
     /// What the last step with drafts kept: nothing (0), a part (1), all (2).
     last: usize,
     /// What drafts may still lose, in plain steps.
-    balance: f64,
+    pub(super) balance: f64,
     /// Whether the drafter can guess beside plain steps, how often it was asked to, the plain steps since, and
     /// the guesses whose tokens are still to come: how many tokens the reply had before them.
     looking: bool,
@@ -173,6 +179,18 @@ impl DraftBudget {
         Self { trials: None, ..self }
     }
 
+    /// Whether it may try its drafts again ([`Self::trying`]).
+    #[cfg(test)]
+    pub fn tries(&self) -> bool {
+        self.trials.is_some()
+    }
+
+    /// What its steps on a loan have lost, in plain steps.
+    #[cfg(test)]
+    pub fn lent(&self) -> f64 {
+        self.trials.as_ref().map_or(0.0, |t| t.loan)
+    }
+
     /// The guesses to make beside the next step, a plain one, where `room` drafts fit, `left` tokens are still
     /// to be made and `ready` says whether a step with drafts is prepared: 0 or the most of the counts.
     // Its twin `after_look` in `draft_budget.rt` is proved: a look runs only where the balance is at least LOOK_MOST, and
@@ -252,19 +270,22 @@ impl DraftBudget {
         let plain = cost(0, 1.0);
         let least = 1.0 / plain.each();
         let known = !self.looking || self.seen >= Self::LOOKS;
-        let mut best: Option<(u64, f64)> = None;
+        let mut best: Option<(u64, f64, Option<f64>)> = None;
         // (of those that are prepared, and of the others)
         let (mut fewest, mut unready) = (0, 0);
+        // (where one is there, it is tried again as soon as the balance pays for it, and no other is prepared for that)
+        let none = self.trials.is_some() && !self.counts.iter().any(|&n| n <= room && cost(n, 1.0).prepare == 0.0);
         for &n in self.counts.iter().filter(|&&n| n <= room) {
             let tokens = self.tokens(n, left);
             let step = cost(n, tokens);
-            if step.ms / plain.ms - 1.0 > self.balance || self.trials.as_ref().is_some_and(|t| !t.may(n, left, cost)) {
+            let loss = step.ms / plain.ms - 1.0;
+            if loss > self.balance && !self.trials.as_ref().is_some_and(|t| t.lends(loss, step, plain)) || self.trials.as_ref().is_some_and(|t| !t.may(n, left, cost)) {
                 continue;
             }
             let mut rate = tokens / step.each();
             if step.prepare > 0.0 {
                 rate /= Self::GAIN;
-                if self.trials.is_some() && Trials::wins(n, left, least, cost) {
+                if none && Trials::wins(n, left, least, cost) {
                     unready = n;
                 }
                 if !known || rate <= least {
@@ -273,21 +294,28 @@ impl DraftBudget {
             } else {
                 fewest = n;
             }
-            if best.is_none_or(|b| rate > b.1) {
-                best = Some((n, rate));
+            // (of two that must be prepared, one is paid for whichever it is, and another one if it was the wrong one: a request
+            // that may try its drafts again goes by the steps alone there. The other choices are between ready ones, or as before)
+            let steps = tokens / step.ms;
+            let better = match best {
+                Some((_, _, Some(other))) if self.trials.is_some() && step.prepare > 0.0 => steps > other,
+                Some((_, other, _)) => rate > other,
+                None => true,
+            };
+            if better {
+                best = Some((n, rate, (step.prepare > 0.0).then_some(steps)));
             }
         }
-        // A trial, so that text whose drafts are kept again is seen: behind each rest, and one that must be prepared behind
-        // the first plain step too, as nothing is known of the drafts at this context length.
-        let trial = |n, first| if self.plain >= first && (self.plain - first).is_multiple_of(Self::REST) && left > Self::REST as usize { n } else { 0 };
+        // A trial, so that text whose drafts are kept again is seen.
+        let trial = |n| if self.plain >= Self::REST && self.plain.is_multiple_of(Self::REST) && left > Self::REST as usize { n } else { 0 };
         match best {
-            Some((_, rate)) if rate <= least => trial(fewest, Self::REST),
-            Some((_, rate)) if rate < Self::CLOSE * least && (!plain.timed || self.drafted >= Self::LOOK) => 0,
-            Some((n, rate)) => {
+            Some((_, rate, _)) if rate <= least => trial(fewest),
+            Some((_, rate, _)) if rate < Self::CLOSE * least && (!plain.timed || self.drafted >= Self::LOOK) => 0,
+            Some((n, rate, _)) => {
                 let longer = |t: &Trials, m: u64| m > n && m <= room && left > Self::REST as usize && cost(m, 1.0).ms / plain.ms - 1.0 <= self.balance && t.longer(n, m, left, rate, cost);
                 self.trials.as_ref().and_then(|t| self.counts.iter().rev().copied().find(|&m| longer(t, m))).unwrap_or(n)
             }
-            None => trial(unready, 1),
+            None => trial(unready),
         }
     }
 
@@ -337,10 +365,20 @@ impl DraftBudget {
     /// The same as [`Self::saw`] for a request that is alone with its steps, where the step was chosen at `quote` and took
     /// `clock`: these count for its trials alone, not for what is charged.
     pub fn saw_by(&mut self, n: u64, kept: usize, took: StepTook, quote: Quote, clock: StepClock) {
-        if let Some(t) = &mut self.trials {
-            t.saw(n, kept.min(n as usize), quote, clock);
-        }
+        let kept = kept.min(n as usize);
+        let (steps, had) = (took.ms / took.plain, self.balance);
         self.saw(n, kept, Some(took));
+        let Some(t) = self.trials.as_mut() else { return };
+        t.saw(n, kept, quote, clock);
+        if n > 0 && self.counts.len() > 1 && steps.is_finite() && steps > 0.0 {
+            let won = 1.0 + kept as f64 - steps;
+            if steps - 1.0 > had {
+                // (the balance did not pay for it)
+                self.balance = (had + Self::SHARE * steps + t.borrowed(won)).min(Self::MOST);
+            } else {
+                self.balance -= t.paid_back(won);
+            }
+        }
     }
 
     /// The most that steps charged `charged` plain steps in all may be charged beyond a plain step a token.
@@ -378,7 +416,7 @@ mod tests {
     }
 
     fn cost(n: u64) -> StepCost {
-        StepCost { ms: ms(n), prepare: 0.0, cold: 0.0, steps: 1.0, timed: true }
+        StepCost { ms: ms(n), prepare: 0.0, cold: 0.0, steps: 1.0, timed: true, here: usize::MAX }
     }
 
     fn alone(n: u64) -> Option<StepTook> {
@@ -414,7 +452,7 @@ mod tests {
             assert!(b.balance >= 0.0 && charged - steps <= DraftBudget::limit(charged), "{charged} for {steps}");
         };
         for ms in [3.1, 2.3] {
-            assert_eq!(b.choose(7, 900, &|n, _| StepCost { ms: if n == 7 { ms } else { 1.0 + 9.0 * n.min(1) as f64 }, prepare: 0.0, cold: 0.0, steps: 1.0, timed: true }), 7);
+            assert_eq!(b.choose(7, 900, &|n, _| StepCost { ms: if n == 7 { ms } else { 1.0 + 9.0 * n.min(1) as f64 }, prepare: 0.0, cold: 0.0, steps: 1.0, timed: true, here: usize::MAX }), 7);
             saw(&mut b, 7, StepTook { ms, plain: 1.0 });
         }
         for step in 0..400usize {
@@ -457,7 +495,7 @@ mod tests {
                         ready = !ready;
                     }
                     let dear = 1.0 + random(300) as f64 / 100.0;
-                    let price = |n: u64, _: f64| StepCost { ms: if n == 0 { 1.0 } else { dear }, prepare: if n == 0 || ready { 0.0 } else { 9.0 }, cold: 0.0, steps: 50.0, timed: true };
+                    let price = |n: u64, _: f64| StepCost { ms: if n == 0 { 1.0 } else { dear }, prepare: if n == 0 || ready { 0.0 } else { 9.0 }, cold: 0.0, steps: 50.0, timed: true, here: usize::MAX };
                     let n = b.choose(7, 300 - step, &price);
                     let kept = if n > 0 && random(keeps) > 0 { random(n + 1) as usize } else { 0 };
                     let guess = n == 0 && b.look(7, 300 - step, ready) > 0;
@@ -597,7 +635,7 @@ mod tests {
     }
 
     /// Where drafts were given up and none is prepared, a request that may has the fewest prepared for a trial: behind
-    /// the first plain step and each rest from there, if the balance pays for it and enough of the reply is left to win
+    /// each rest, if the balance pays for it and enough of the reply is left to win
     /// the preparation back.
     #[test]
     fn a_trial_may_have_its_programs_prepared() {
@@ -609,27 +647,30 @@ mod tests {
         // (as `Pace` has it: a preparation counts on the steps that the tokens left take)
         let cold = |prepare: f64, left: usize| move |n: u64, tokens: f64| StepCost { prepare: if n == 0 { 0.0 } else { prepare }, cold: if n == 0 { 0.0 } else { prepare }, steps: (left as f64 / tokens).clamp(1.0, 64.0), ..cost(n) };
         let rest = DraftBudget::REST;
-        for (plain, want) in [(0, 0), (1, 3), (2, 0), (rest, 0), (rest + 1, 3), (rest + 2, 0), (2 * rest + 1, 3)] {
+        for (plain, want) in [(0, 0), (1, 0), (rest - 1, 0), (rest, 3), (rest + 1, 0), (2 * rest, 3)] {
             assert_eq!(given_up(3.0, plain).trying().choose(7, 500, &cold(65.0, 500)), want, "after {plain}");
             assert_eq!([given_up(3.0, plain), given_up(3.0, plain).looking()].map(|b| b.choose(7, 500, &cold(65.0, 500))), [0; 2]);
         }
         // three drafts lose 0.68 of a plain step, seven 1.23
         let loss = ms(3) / ms(0) - 1.0;
-        assert_eq!([loss.next_down(), loss.next_up(), 1.0, 16.0].map(|have| given_up(have, 1).trying().choose(7, 500, &cold(65.0, 500))), [0, 3, 3, 3]);
-        assert_eq!([2, 3].map(|room| given_up(3.0, 1).trying().choose(room, 500, &cold(65.0, 500))), [0, 3]);
+        assert_eq!([loss.next_down(), loss.next_up(), 1.0, 16.0].map(|have| given_up(have, rest).trying().choose(7, 500, &cold(65.0, 500))), [0, 3, 3, 3]);
+        assert_eq!([2, 3].map(|room| given_up(3.0, rest).trying().choose(room, 500, &cold(65.0, 500))), [0, 3]);
         // A trial is taken where whole steps that keep every draft write the rest faster than plain ones by GAIN, the
         // preparation included, and nowhere else.
         let (mut taken, mut refused) = (0, 0);
         for prepare in [20.0, 65.0, 109.44, 400.0] {
             for left in rest as usize + 1..256 {
                 let wins = |n: u64| (prepare + left.div_ceil(n as usize + 1) as f64 * ms(n)) * DraftBudget::GAIN < left as f64 * ms(0);
-                let n = given_up(3.0, 1).trying().choose(7, left, &cold(prepare, left));
+                let n = given_up(3.0, rest).trying().choose(7, left, &cold(prepare, left));
                 assert_eq!(n, [3, 7].into_iter().find(|&n| wins(n)).unwrap_or(0), "{left} tokens left, {prepare} ms");
                 *(if n > 0 { &mut taken } else { &mut refused }) += 1;
             }
         }
         assert!(taken > 300 && refused > 50, "{taken} taken, {refused} refused");
-        assert_eq!(given_up(3.0, 1).trying().choose(7, rest as usize, &cold(20.0, rest as usize)), 0);
+        assert_eq!(given_up(3.0, rest).trying().choose(7, rest as usize, &cold(20.0, rest as usize)), 0);
+        // none is prepared where another one is there, also while the balance does not pay for that one
+        let seven = |n: u64, tokens| if n == 7 { cost(7) } else { cold(65.0, 500)(n, tokens) };
+        assert_eq!([0.7, 3.0].map(|have| given_up(have, rest).trying().choose(7, 500, &seven)), [0, 7]);
         // one that is prepared waits for its rest, and good drafts wait for no trial
         assert_eq!(given_up(3.0, rest).trying().choose(7, 500, &|n, tokens| if n == 7 { cost(7) } else { cold(65.0, 500)(n, tokens) }), 7);
         assert_eq!([DraftBudget::new(&[7, 3]).unwrap(), DraftBudget::new(&[7, 3]).unwrap().trying()].map(|b| b.choose(7, 500, &cold(65.0, 500))), [3; 2]);
@@ -691,7 +732,7 @@ mod tests {
     /// a trial takes the fewest drafts that the balance pays for.
     fn admits(b: &DraftBudget, ms: f64, plain: f64) -> bool {
         let trial = DraftBudget { plain: DraftBudget::REST, ..b.clone() };
-        trial.choose(7, 900, &|n, _| StepCost { ms: if n == 0 { plain } else { ms }, prepare: 0.0, cold: 0.0, steps: 1.0, timed: true }) > 0
+        trial.choose(7, 900, &|n, _| StepCost { ms: if n == 0 { plain } else { ms }, prepare: 0.0, cold: 0.0, steps: 1.0, timed: true, here: usize::MAX }) > 0
     }
 
     /// `SHARE` less 2^-46, exact in `f64`: `margin` of `draft_budget.rt`.
@@ -922,7 +963,7 @@ mod tests {
             assert!(same, "{charged} at {balance}, {kept} kept");
             count(2, now.0[0].is_some());
             // a fixed count is taken whatever it loses
-            assert!(DraftBudget { balance: -real(part), ..DraftBudget::new(&[7]).unwrap() }.choose(7, 900, &|n, _| StepCost { ms: 1.0 + n as f64 * real(part), prepare: 0.0, cold: 0.0, steps: 1.0, timed: true }) == 7);
+            assert!(DraftBudget { balance: -real(part), ..DraftBudget::new(&[7]).unwrap() }.choose(7, 900, &|n, _| StepCost { ms: 1.0 + n as f64 * real(part), prepare: 0.0, cold: 0.0, steps: 1.0, timed: true, here: usize::MAX }) == 7);
             assert!(rattle::pays(rattle::funds(Some((true, balance * UNIT))), 7 * part * UNIT));
 
             // several that share a step: without a part in the drafts, with a fixed count, or with a balance

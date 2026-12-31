@@ -115,7 +115,7 @@ impl Pace {
         let block = || if rows > 1 { self.blocks.longest().unwrap_or(PREPARE_BLOCK_MS) } else { 0.0 };
         let cold = || Self::preparation(n, nch, rows) * self.prepared.longest().unwrap_or(1.0) + block();
         let [prepare, cold] = if ready { [0.0; 2] } else { [prepare(), cold()] };
-        StepCost { ms, prepare, cold, steps: steps.clamp(1.0, STEPS), timed: timed.is_some() }
+        StepCost { ms, prepare, cold, steps: steps.clamp(1.0, STEPS), timed: timed.is_some(), here: usize::MAX }
     }
 
     /// Milliseconds of such a step, its part of the preparation included.
@@ -143,7 +143,16 @@ impl Pace {
         seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.own(n, ready(n), left as f64 / tokens)))
     }
 
-    /// What the trials of a request compare the step with that [`Self::drafts`] chose, by the same prices: to be taken before
+    /// The same for a request that may try its drafts again, where `at` says as well how many tokens come before the context
+    /// is long enough for other programs: a preparation counts on the steps until then.
+    pub(super) fn tries(&self, seen: &DraftBudget, room: u64, left: usize, at: &dyn Fn(u64) -> (bool, u64, usize)) -> u64 {
+        seen.choose(room, left, &|n, tokens| {
+            let (ready, nch, here) = at(n);
+            StepCost { here, ..self.own(n, (ready, nch), left.min(here) as f64 / tokens) }
+        })
+    }
+
+    /// What the trials of a request compare the step with that [`Self::tries`] chose, by the same prices: to be taken before
     /// the step runs ([`DraftBudget::quote`]).
     pub(super) fn quote(&self, seen: &DraftBudget, ready: &dyn Fn(u64) -> (bool, u64)) -> Quote {
         seen.quote(&|n, _| self.own(n, ready(n), 1.0))

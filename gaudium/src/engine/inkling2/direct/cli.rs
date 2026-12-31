@@ -244,7 +244,7 @@ fn run(args: &[String]) -> Result<(), String> {
                     pos += 1;
                     continue;
                 }
-                let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
+                let room = policy.as_ref().map_or(0, |p| e.tries(p, pos, room, n as usize - report.generated_tokens.len())) as usize;
                 let quote = policy.as_ref().map(|p| e.quote(p, pos)).unwrap_or_default();
                 if room == 0 {
                     next = during(Phase::Verify, || e.step(next, pos))?;

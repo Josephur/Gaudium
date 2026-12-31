@@ -36,7 +36,15 @@ pub struct Quote {
 ///   preparations and steps that did not win their time back against plain ones, and for a longer count no more than
 ///   [`Self::OWED_LONGER`] for those that did not win it back against the shorter one.
 ///
-/// 0.7 % of the time that passes comes back to each of the three. What a step or a preparation takes is known only behind
+/// Programs serve one context length. So a preparation is compared over the tokens that are left there ([`StepCost::here`])
+/// and not over the rest of the reply.
+///
+/// A plain step is not free either where it is still to be prepared. While it is, a step with drafts that is prepared puts
+/// that off, and may run on a loan where the balance does not pay for it ([`Self::lends`]): of no more than that preparation
+/// takes, and [`Self::LOAN`] at most for the whole reply. The balance does not pay for such a step, so that it can pay for
+/// the next trial. What drafts win pays the loan back first.
+///
+/// 0.7 % of the time that passes comes back to each of the three limits above. What a step or a preparation takes is known only behind
 /// it: each limit can be passed by one step, and by one preparation however long that took. Not counted: what steps lose
 /// against a shorter count after the request settled on theirs, which only their acceptance corrects, and plain steps
 /// that are prepared again because these programs took their room.
@@ -56,11 +64,13 @@ pub struct Trials {
     /// What drafts owe against plain steps, and the preparations of longer steps against the shorter ones.
     owed: f64,
     longer: f64,
+    /// What steps on a loan have lost and no draft has won back, in plain steps at their prices.
+    pub(super) loan: f64,
 }
 
 impl Default for Trials {
     fn default() -> Self {
-        Self { base: 0, before: 0, last: 0, full: 0, purse: Self::PURSE, owed: 0.0, longer: 0.0 }
+        Self { base: 0, before: 0, last: 0, full: 0, purse: Self::PURSE, owed: 0.0, longer: 0.0, loan: 0.0 }
     }
 }
 
@@ -86,6 +96,30 @@ impl Trials {
     pub const OWED: f64 = 50.0;
     /// The same of what longer steps owe against the shorter ones: about one preparation.
     pub const OWED_LONGER: f64 = 12.0;
+    /// The most that steps on a loan may lose: as much as a request starts with.
+    pub const LOAN: f64 = DraftBudget::START;
+
+    /// Whether `step`, which loses `loss` plain steps if no draft is kept, may run although the balance does not pay for it:
+    /// it is prepared and `plain` is not, and with all that is lent it loses no more than that preparation.
+    // TODO(proof #1217): what is lent is never above LOAN. So a request is charged at most START + LOAN plain steps and
+    // SHARE of its charged time beyond a plain step a token.
+    pub fn lends(&self, loss: f64, step: StepCost, plain: StepCost) -> bool {
+        step.prepare == 0.0 && self.loan + loss <= (plain.prepare / plain.ms).min(Self::LOAN)
+    }
+
+    /// A step on a loan won `won` plain steps, or lost them. What is left for the balance.
+    pub fn borrowed(&mut self, won: f64) -> f64 {
+        let loan = self.loan - won;
+        self.loan = loan.max(0.0);
+        (-loan).max(0.0)
+    }
+
+    /// The part of the `won` plain steps of another step that pays the loan back.
+    pub fn paid_back(&mut self, won: f64) -> f64 {
+        let part = won.min(self.loan).max(0.0);
+        self.loan -= part;
+        part
+    }
 
     /// Whether a step with `m` drafts may be the next, where `left` tokens are still to be made.
     // TODO(proof #1217): by the clock, trials of a longer count lose at most PURSE against the steps in their place, their
@@ -99,6 +133,7 @@ impl Trials {
         if longer && ((step.ms - cost(base, base as f64 + 1.0).ms) / cost(0, 1.0).ms).max(0.0) > self.purse {
             return false;
         }
+        let left = left.min(step.here);
         let best = |n: u64| at_best(n, left, cost);
         step.cold == 0.0 || self.owed <= Self::OWED && best(m) > best(0) && (!longer || self.longer <= Self::OWED_LONGER && best(m) > best(base))
     }
@@ -113,7 +148,7 @@ impl Trials {
 
     /// Whether steps with `m` drafts could make clearly more tokens a millisecond than `rate`.
     pub fn wins(m: u64, left: usize, rate: f64, cost: &dyn Fn(u64, f64) -> StepCost) -> bool {
-        at_best(m, left, cost) > DraftBudget::GAIN * rate
+        at_best(m, left.min(cost(m, 1.0).here), cost) > DraftBudget::GAIN * rate
     }
 
     /// What `cost` says of the steps in the place of the next one.
@@ -183,7 +218,7 @@ mod tests {
     /// What the steps are expected to take where `left` tokens are to be made: `quoted(n)` of preparation in the price of
     /// all choices, `cold(n)` at the longest.
     fn costs<'a>(left: usize, quoted: &'a dyn Fn(u64) -> f64, cold: &'a dyn Fn(u64) -> f64) -> impl Fn(u64, f64) -> StepCost + 'a {
-        move |n, tokens| StepCost { ms: MS[n as usize], prepare: quoted(n), cold: cold(n), steps: (left as f64 / tokens).clamp(1.0, 64.0), timed: true }
+        move |n, tokens| StepCost { ms: MS[n as usize], prepare: quoted(n), cold: cold(n), steps: (left as f64 / tokens).clamp(1.0, 64.0), timed: true, here: usize::MAX }
     }
 
     fn price(n: u64) -> StepTook {
@@ -445,6 +480,64 @@ mod tests {
         }).max(), Some(0));
     }
 
+    /// The fourth step of code at 65,522 tokens would lose 1.41 plain steps, the balance holds 1.32. A plain step takes
+    /// 45 ms to prepare there, as long as nearly five of them run. So the step that is prepared goes on: on a loan, of no
+    /// more than that preparation and of START at most, which the balance does not pay and drafts that are kept pay back.
+    #[test]
+    fn a_step_runs_on_a_loan_while_a_plain_one_is_still_to_be_prepared() {
+        let ms = |n: u64| if n == 0 { 9.36 } else { 22.57 };
+        let costs = |plain: f64, five: f64| move |n: u64, _: f64| StepCost { ms: ms(n), prepare: if n == 0 { plain } else if n == 5 { five } else { 60.0 }, cold: if n == 0 { plain } else if n == 5 { five } else { 60.0 }, steps: 10.0, timed: true, here: usize::MAX };
+        let step = |b: &mut DraftBudget, kept: usize| {
+            let quote = b.quote(&costs(0.0, 0.0));
+            b.saw_by(5, kept, StepTook { ms: ms(5), plain: ms(0) }, quote, StepClock { ms: ms(5), prepared: 0.0 });
+        };
+        let begun = || {
+            let mut b = DraftBudget::new(&[5, 2]).unwrap().trying();
+            [0, 1, 1].into_iter().for_each(|kept| step(&mut b, kept));
+            b
+        };
+        let loss = ms(5) / ms(0) - 1.0;
+        let choose = |b: &DraftBudget, plain, five| b.choose(7, 250, &costs(plain, five));
+        let b = begun();
+        assert_eq!([(45.0, 0.0), (0.0, 0.0), (0.99 * loss * ms(0), 0.0), (1.01 * loss * ms(0), 0.0), (45.0, 70.0)].map(|(plain, five)| choose(&b, plain, five) == 5), [true, false, false, true, false]);
+        // the same request without trials takes no loan
+        assert_eq!(choose(&b.clone().alone(), 45.0, 0.0), 0);
+        // it fails: the balance is as it was, but for the share of the time. And two such steps are all that is lent
+        let mut poor = b.clone();
+        step(&mut poor, 0);
+        assert!((poor.lent() - loss).abs() < 1e-12);
+        assert!((poor.balance - b.balance - DraftBudget::SHARE * (loss + 1.0)).abs() < 1e-12);
+        let lends = |b: &DraftBudget, plain: f64| b.trials.as_ref().unwrap().lends(loss, costs(plain, 0.0)(5, 1.0), costs(plain, 0.0)(0, 1.0));
+        assert!(lends(&poor, 45.0) && !lends(&poor, 1.9 * loss * ms(0)));
+        step(&mut poor, 0);
+        assert!(poor.lent() < Trials::LOAN && !lends(&poor, 1e9));
+        // it is kept: what is won pays back, and only the rest is the balance's
+        let mut good = b.clone();
+        step(&mut good, 0);
+        step(&mut good, 1);
+        assert!((good.lent() - (2.0 * loss - 1.0)).abs() < 1e-12);
+        let (had, lent) = (good.balance, good.lent());
+        step(&mut good, 5);
+        assert_eq!(good.lent(), 0.0);
+        assert!((good.balance - had - DraftBudget::SHARE * (loss + 1.0) - (5.0 - loss - lent)).abs() < 1e-12);
+        assert_eq!(choose(&good, 0.0, 0.0), 5);
+    }
+
+    /// A preparation counts on the tokens that are left at its context length, not on the whole reply. Four steps win back
+    /// none, however good the drafts are.
+    #[test]
+    fn a_step_is_not_prepared_for_the_end_of_a_context_length() {
+        let at = |here: usize| move |n: u64, tokens: f64| StepCost { ms: MS[n as usize], prepare: if n == 0 { 0.0 } else { 85.0 }, cold: if n == 0 { 0.0 } else { 90.0 }, steps: (here.min(5_000) as f64 / tokens).clamp(1.0, 64.0), timed: true, here };
+        let mut b = DraftBudget::new(&[5]).unwrap().trying();
+        (0..20).for_each(|_| saw(&mut b, 5, 5, on_time(5)));
+        let t = b.trials.clone().unwrap();
+        let from = (1..500).find(|&here| t.may(5, 5_000, &at(here))).unwrap();
+        // (whole steps of six tokens against as many plain ones)
+        assert_eq!(from, (1..500usize).find(|&k| 90.0 + k.div_ceil(6) as f64 * MS[5] < k as f64 * MS[0]).unwrap());
+        assert!(from > 14 && t.may(5, 5_000, &at(usize::MAX)) && !t.may(5, from - 1, &at(usize::MAX)));
+        assert!(!Trials::wins(5, 5_000, 1.0 / MS[0], &at(from)) && Trials::wins(5, 5_000, 1.0 / MS[0], &at(4 * from)));
+    }
+
     /// Any text, with programs that are gone at any time and preparations of any length: what the drafts of a reply lose
     /// against plain steps by the clock, all preparations in it, is the budget, what may be owed and the longest
     /// preparation, and 0.7 % of the time for each of the two limits.
@@ -498,7 +591,7 @@ mod tests {
         assert_eq!([&usual, &slow[0], &slow[1]].map(|b| b.choose(7, 250, &warm)), [5, 5, 2]);
         let charged = |b: &DraftBudget| {
             // (without its trials the request is one that was only charged)
-            (0..4_000).map(|i| f64::from(i) / 250.0).filter(|&loss| b.clone().alone().choose(7, 250, &|n, _| StepCost { ms: if n == 0 { 1.0 } else { 1.0 + loss }, prepare: 0.0, cold: 0.0, steps: 1.0, timed: true }) > 0).count()
+            (0..4_000).map(|i| f64::from(i) / 250.0).filter(|&loss| b.clone().alone().choose(7, 250, &|n, _| StepCost { ms: if n == 0 { 1.0 } else { 1.0 + loss }, prepare: 0.0, cold: 0.0, steps: 1.0, timed: true, here: usize::MAX }) > 0).count()
         };
         assert_eq!([charged(&slow[0]), charged(&slow[1])], [charged(&usual); 2]);
     }
