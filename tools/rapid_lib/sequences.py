@@ -22,9 +22,15 @@ def _qwen4_token_graph():
 RECORDED = {("gaudium/src/engine/qwen4/direct/resident/token.rs", "VISITS"): _qwen4_token_graph()}
 
 
-def recorded_objects(file):
-    """Kernels of every sequence recorded for a file, proven or not."""
-    return {obj for (path, _), launches in RECORDED.items() if path == file for obj, _ in launches}
+def unrecognized(digests):
+    """Recorded digests that the scan did not find in the one form it knows, with the kernels on record.
+
+    This starts from the record and not from what the scan saw. A value written in another way, such as bytes, or a file
+    that moved leaves no trace in the scan.
+    """
+    seen = {(d["file"], d["const"]) for d in digests}
+    return [{"file": file, "const": const, "objects": sorted({obj for obj, _ in launches})}
+            for (file, const), launches in RECORDED.items() if (file, const) not in seen]
 
 
 def members(file, const, digest, obj_to_pins):
@@ -42,14 +48,15 @@ def members(file, const, digest, obj_to_pins):
 def reviews(scan, moved, inside):
     """Sequence digests that somebody has to recheck by hand when the text of these kernels changes.
 
-    `inside` comes from `promote.sequence_members`. A digest that it does not hold may cover every moved kernel.
+    `inside` comes from `promote.sequence_members`. A digest that it does not hold may cover every moved kernel, and so
+    may one that is on record but was not recognized.
     """
     found = []
-    for digest in scan["sequence_digests"]:
-        proven = inside.get((digest["file"], digest["const"]))
+    for digest in [*scan["sequence_digests"], *scan["unrecognized_sequences"]]:
+        proven = inside.get((digest["file"], digest["const"])) if "pin" in digest else None
         targets = sorted(t for t in set(moved) if proven is None or t in proven)
         if targets:
-            found.append({"file": digest["file"], "const": digest["const"], "digest": digest["pin"],
+            found.append({"file": digest["file"], "const": digest["const"], "digest": digest.get("pin"),
                           "targets": targets, "members_proven": proven is not None})
     return found
 

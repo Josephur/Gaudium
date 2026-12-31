@@ -1086,8 +1086,7 @@ def scan_engine_pins(worktree):
             qkey = qual_m.group(1)
             if qkey in mod_obj_consts:
                 file_referenced_objs.update(mod_obj_consts[qkey])
-        # A sequence digest that is not recognized any more may still cover these. Then none of them passes unseen.
-        file_ref_sorted = sorted(file_referenced_objs | sequences.recorded_objects(wt_rel))
+        file_ref_sorted = sorted(file_referenced_objs)
 
         for pm in PIN_LITERAL_RE.finditer(txt):
             span = (pm.start(), pm.end())
@@ -1204,6 +1203,7 @@ def scan_engine_pins(worktree):
         "ambiguous_consts": ambiguous_consts,
         "unbound_pins": unbound_pins,
         "sequence_digests": sequence_digests,
+        "unrecognized_sequences": sequences.unrecognized(sequence_digests),
     }
 
 
@@ -1342,6 +1342,13 @@ def refuse_uncertain_pins(scan, targets, pins=()):
             raise ValueError(
                 f"refusing automatic pin edit: unresolved/forwarded pin {ub['pin'][:12]} in {ub['file']} "
                 f"cannot be proved disjoint from moved target(s) {hit_objs}; use live export-kernels and update pins manually"
+            )
+    for lost in scan.get("unrecognized_sequences") or ():
+        hit_objs = sorted(set(lost["objects"]) & all_moved)
+        if hit_objs:
+            raise ValueError(
+                f"refusing automatic pin edit: the digest {lost['const']} over a kernel sequence was not recognized in {lost['file']}, "
+                f"and {hit_objs} was in it; update tools/rapid_lib/sequences.py to the engine, or update pins manually"
             )
 
 
