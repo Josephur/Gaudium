@@ -35,7 +35,7 @@ Use the exact `--model` selector below on `plan`, `init`, and `run` (`next` inhe
 | `qwen3.8` | Qwen3.8-27B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (262,144) |
 | `holo4-27b` | Holo4-27B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (untested on card) |
 | `holo4-35b` | Holo4-35B-A3B (1) | BF16 weights & KV | Order only | 1,024 / 8,192 | Quick (untested on card) |
-| `qwen4` | Qwen4-35B-A3B (1) | BF16 weights & KV | Order only (block verifier; lookup table in RAM) | 32 / 4,096 | Quick (262,144; 1M blocked by #748) |
+| `qwen4` | Qwen4-35B-A3B (1) | BF16 weights & KV | Order only (block verifier; lookup table in RAM) | 32 / 4,096 | Quick (1,048,576) |
 
 All single-card models run 1 lane, K=0, BF16, zero extra scratch (`--reserve-mib 0`), prefill from position 0, and 1-row decode after a positive prefix. Keep `--reserve-mib auto` on `nano`/`flash`.
 
@@ -278,7 +278,7 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 - **Quick mode** (models nano, flash, qwen3, qwen3.6, qwen3.8, holo4-27b, holo4-35b, qwen4). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
 - **Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
 - **NemoChonk wide command area (#745).** Rapid runs every NemoChonk load in the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles by default; the preflight and report print in capitals when the control is not the served program. Four-card Flash and contexts above 262,144 are not affected.
-- **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers in both batch and `live` modes; 1-card Nano and 4-card Flash batch card-qualified; multi-card `live` and non-NemoChonk `live` are host-tested pending on-card qualification). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken (Qwen4 at 1,048,576 is refused by the engine, #748).
+- **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers in both batch and `live` modes; 1-card Nano and 4-card Flash batch card-qualified; multi-card `live` and non-NemoChonk `live` are host-tested pending on-card qualification). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken.
 
 **Not good at. It runs, but the answer is weak. Use the named tool.**
 
