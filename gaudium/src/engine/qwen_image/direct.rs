@@ -783,9 +783,7 @@ impl ResidentSession<'_> {
                 let observation = dev.observation(sample);
                 progress(step + 1, sigmas.len() - 1, observation)?;
             }
-            if screen.is_some() {
-                dev.programs.report();
-            }
+            dev.programs.report();
             dev.release_programs()?;
             live.set_phase("decode", "decoding RGBA");
             dev.check()?;
@@ -802,6 +800,7 @@ impl ResidentSession<'_> {
             dev.check()?;
             Ok(png)
         })();
+        dev.programs.report_unfinished();
         let result = dev.release_programs().and(result);
         live.end_request_with(if result.is_ok() {
             "complete"

@@ -391,6 +391,10 @@ impl<'k> Flow<'k> {
         } else {
             None
         };
+        eprintln!(
+            "image flow lanes={} matrix_attention={} replay={}",
+            model.lanes, files.matrix, files.replay
+        );
         Ok(Self {
             attention,
             replay: files.replay,

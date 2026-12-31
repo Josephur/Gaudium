@@ -112,13 +112,25 @@ impl Programs {
         free_after >= self.reserve
     }
 
-    pub(in crate::engine::qwen_image) fn report(&self) {
+    fn summary(&self) -> String {
         let pages: usize = self.entries.values().map(|(p, _)| p.command_pages()).sum();
-        eprintln!(
+        format!(
             "image replay programs={} command_pages={pages} capacity_fallback={}",
             self.entries.len(),
             self.disabled
-        );
+        )
+    }
+
+    /// One line per single-lane render, the only sign outside that replay ran.
+    pub(in crate::engine::qwen_image) fn report(&self) {
+        eprintln!("{}", self.summary());
+    }
+
+    /// A render that ends early still holds its programs. Say so before they go.
+    pub(in crate::engine::qwen_image) fn report_unfinished(&self) {
+        if !self.entries.is_empty() {
+            self.report();
+        }
     }
 }
 
@@ -242,6 +254,11 @@ impl Device<'_> {
 #[test]
 fn leave_space_for_uncached_programs() {
     let mut p = Programs::default();
+    // tools/bench/image_replay_check.py reads this line.
+    assert_eq!(
+        p.summary(),
+        "image replay programs=0 command_pages=0 capacity_fallback=false"
+    );
     assert!(p.retain(3, 15));
     assert!(p.retain(10, 10));
     assert!(!p.retain(1, 9));

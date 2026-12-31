@@ -167,6 +167,41 @@ Each reference image also sees its entire own block. The fixed prefix uses
 time zero. Each noisy target attends to the cached prefix and all target
 rows. Only this fixed conditioning sequence is reusable.
 
+## Check program replay
+
+Every load with Direct flow logs `image flow lanes=N matrix_attention=B replay=B`.
+Every single-lane render, from the command or the server, then logs
+`image replay programs=N command_pages=N capacity_fallback=B` when it
+releases its programs. `programs=0` means that replay did not run.
+`capacity_fallback=true` means that the command pages ran out and the rest
+of the render used one-off preparation. The picture is the same either way.
+
+`tools/bench/image_replay_check.py` compares pictures and reads these lines.
+Run it under an exclusive card grant with a new output directory. It exits
+nonzero on the first check that fails and writes `results.json`.
+
+```sh
+python3 tools/bench/image_replay_check.py pair --engine gaudium \
+  --kernels "$GAUDIUM_KERNELS" --model "$PIPELINE" --precision fp8 \
+  --size 1024x1024 --out pair
+
+python3 tools/bench/image_replay_check.py serve --engine gaudium \
+  --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 \
+  --models compact="$PIPELINE":fp8 --image reference.png \
+  --expect square=pair/off/image.png --out serve
+
+python3 tools/bench/image_replay_check.py lanes --engine gaudium \
+  --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 --lanes 2 --out lanes
+```
+
+`pair` renders once with `GAUDIUM_IMAGE_REPLAY=0` and once with `1` and
+requires equal final latents and PNGs. `serve` keeps one lane and covers
+streaming, several grids in one load, a cancellation followed by another
+grid, edits and a round trip between two aliases. `--expect` names the PNG
+that a replay-off command made of the same request. `lanes` compares
+pictures from a shared group with the same requests alone, then cancels one
+lane, cancels a whole group and reloads the worker.
+
 ## Rapid image screen
 
 Run the CLI under one exclusive grant with a complete pipeline and pinned
