@@ -189,16 +189,20 @@ workloads, and DSpine needs extra HBM in either FP8-head mode.
 
 ## At the model's maximum context
 
-`tools/bench/max_context.py` checks one load at the longest prompt it takes. The engine keeps 128 positions
-back, for the rows a drafted step writes ahead of the reply, so a reply of 160 tokens leaves 261,856 of 262,144
+`tools/bench/max_context.py` checks a load at the longest prompt it takes. The engine keeps 128 positions back,
+for the rows a drafted step writes ahead of the reply, so a reply of 160 tokens leaves 261,856 of 262,144
 positions for the prompt, and 40,672 of 40,960 on Qwen3-8B. That is 128 + 160 = 288 positions behind the prompt:
-with 200, as #1412 first proposed, the engine would end the reply after 72 tokens. It sends the prompt uncached and greedy, without drafts and with them. The formats must be those in
-the engine's own log, the two replies must be equal token for token, drafts must have been used, and three codes
-at 2, 50 and 96 % of the prompt must be in the reply.
+with 200, as #1412 first proposed, the engine would end the reply after 72 tokens.
+
+`tools/bench/qwen3_head_max.json` names the eight loads: all three models, each with both output layers and its
+own drafter. `run` sends one prompt to a loaded server, uncached and greedy, without drafts and with them. The
+server must say that it runs the planned load of the given build, and its log must show the same formats and the
+output matrix. `judge` reads the saved answers again. The two replies must be equal token for token, made by the
+planned decode method, with three codes from 2, 50 and 96 % of the prompt in their order on the first line. A load
+passes only beside the same load with the other output layer.
 
 ```bash
-python3 tools/bench/max_context.py run --server http://127.0.0.1:8090 --model q38 --context 262144 \
-  --log server.log --output q38-fp8.jsonl --weights FP8 --cache "BF16 keys, FP8 values" \
-  --head FP8 --drafter DSpine --draft-format FP8
-python3 tools/bench/max_context.py judge q38-bf16.jsonl q38-fp8.jsonl
+python3 tools/bench/max_context.py run --plan tools/bench/qwen3_head_max.json --load q38-fp8-dspine-fp8 \
+  --server http://127.0.0.1:8090 --build "$(git rev-parse HEAD)" --log server.log --output q38-fp8-dspine-fp8.jsonl
+python3 tools/bench/max_context.py judge --plan tools/bench/qwen3_head_max.json --build "$(git rev-parse HEAD)" *.jsonl
 ```

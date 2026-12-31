@@ -9,108 +9,196 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
+import max_context
 from direct_prefill import KEYS, fixture
-from max_context import SUFFIX, judge, loaded, longest, run, summary
+from max_context import SUFFIX, evidence, judge, live_faults, log_faults, longest, run
 
-FORMATS = dict(drafter="DSpine", weights="FP8", cache="BF16 keys, FP8 values", head="FP8", draft_format="FP8")
-LINE = "[gaudium] Direct DSpine: FP8 weights, K/V: BF16 keys, FP8 values, output layer: FP8, drafter: FP8\n"
-MATRIX = "[gaudium]       W_lm8                           1212.50 MiB  x1\n[gaudium]       ds_W_lm      2425.00 MiB  x1\n"
+PLAN = json.loads(Path(__file__).with_name("qwen3_head_max.json").read_text())
+BUILD = "9b32747d4fa3d5c420106bf42b1100cd1c8880b2"
+SERVER = "http://127.0.0.1:8206"
+CODES = "594238, 731964, 286157\nThe keeper found a map."
 
 
-def row(drafts, head="FP8", ids=range(160), **more):
-    return dict(dict(model="q38", build="abc", context=262144, reply=160, request="r", formats=dict(FORMATS, head=head),
-                     drafts=drafts, prompt=261856, expected_prompt=261856, cached=0, ids=list(ids),
-                     hits=dict.fromkeys(KEYS, True), drafted=90 * drafts, accepted=40 * drafts), **more)
+def said(load, **desc):
+    """What a server says of a load, in the words of a real one."""
+    readout = "FP8 readout (--lm-head fp8), BF16 embedding" if load["head"] == "FP8" else "BF16 embedding and readout"
+    return dict(state="ready", mock=False, resident=load["model"], model=load["model"], n_ctx=load["context"], startup_s=30.1,
+                build=f"gaudium-rust 0.0.3 ({BUILD[:12]}, OpenRattle, unproved link)", context_budget=dict(slots=1),
+                model_desc=dict(dict(checkpoint=load["checkpoint"],
+                                     precision=dict(weights=f"FP8 matrices, {readout}", kv=load["cache"], state="F32", drafter=load["draft_format"]),
+                                     drafter=dict(kind=load["drafter"].lower(), checkpoint=load["draft_checkpoint"])), **desc))
+
+
+def log(load):
+    name = "W_lm8                           1212.50" if load["head"] == "FP8" else "W_lm                            2425.00"
+    return (f"[server] listening on http://127.0.0.1:8206/ (models: {load['model']}, lazy=false, idle_park=300s, ui=none)\n"
+            f"[gaudium] Direct {load['drafter']}: FP8 weights, K/V: {load['cache']}, output layer: {load['head']}, drafter: {load['draft_format']}\n"
+            f"[gaudium] HBM plan by part: 48.98 GiB in 5406 buffers\n[gaudium]       {name} MiB  x1\n"
+            "[gaudium]       ds_W_lm                         2425.00 MiB  x1\n")
+
+
+def answer(load, drafts, ids=range(160), text=CODES, **timings):
+    ids = list(ids)
+    cache = "BF16 K/V" if load["cache"] == "BF16" else load["cache"]
+    kind, short = load["drafter"].lower(), "ds-ap" if load["drafter"] == "DSpine" else "df7p"
+    return dict(
+        timings=dict(dict(prompt_n=longest(load["context"], 160), cache_n=0, predicted_n=len(ids), draft_n=90 * drafts, draft_n_accepted=40 * drafts), **timings),
+        gaudium=dict(tokens=ids, method=short if drafts else "0", engine_method=f"{kind + ' K=15,7' if drafts else 'K=0'} Direct FP8 ({cache})"),
+        choices=[dict(message=dict(content=text))])
+
+
+def row(name, drafts, **more):
+    load = PLAN["loads"][name]
+    a = answer(load, drafts, **more)
+    return dict(load=name, drafts=drafts, request="r", server=SERVER, log=evidence(log(load)), live=dict(before=said(load), after=said(load)),
+                timings=a["timings"], gaudium=a["gaudium"], text=a["choices"][0]["message"]["content"])
+
+
+def rows(*models):
+    return [row(name, drafts) for name, load in PLAN["loads"].items() if not models or load["model"] in models for drafts in (False, True)]
+
+
+NAME = "q38-fp8-dspine-fp8"
+LOAD = PLAN["loads"][NAME]
 
 
 class TestMaxContext(unittest.TestCase):
+    def verdict(self, some, models=("q38",)):
+        lines, good = judge(some, PLAN, BUILD, models)
+        self.assertEqual(good, not any(line.startswith("FAIL") for line in lines), lines)
+        return lines, good
+
     def test_prompt_reply_and_reserve_fill_the_context(self):
         self.assertEqual([longest(n, 160) for n in (262144, 40960)], [261856, 40672])
         for context, reply in ((288, 160), (4096, 0)):
             with self.assertRaises(ValueError):
                 longest(context, reply)
 
-    def test_the_log_must_name_the_wanted_formats(self):
-        log = LINE + MATRIX + "[gaudium] HBM plan by part: 48.98 GiB in 5406 buffers\n"
-        found = loaded(log + log, FORMATS)
-        self.assertEqual((found["plan_gib"], found["matrix_mib"]), (48.98, {"W_lm8": 1212.5}))
-        routed = "[gaudium] Direct DFlash2: FP8 weights (from FP8 on disk), K/V: BF16, output layer: BF16, drafter: BF16\n"
-        wanted = dict(drafter="DFlash2", weights="FP8", cache="BF16", head="BF16", draft_format="BF16")
-        self.assertEqual(loaded(routed, wanted)["cache"], "BF16")
-        bf16 = LINE.replace("layer: FP8", "layer: BF16")
-        for text in ("", bf16, LINE + bf16, LINE.replace(", drafter: FP8", ""), LINE + MATRIX.replace("W_lm8 ", "W_lm  ")):
-            with self.assertRaises(ValueError):
-                loaded(text, FORMATS)
-
     def test_the_prompt_ends_with_its_question(self):
         prompt = fixture(8192, lambda _: 8192, SUFFIX)
         self.assertTrue(prompt.endswith(SUFFIX))
         self.assertTrue(all(prompt.count(code) == 1 for code in KEYS.values()))
 
-    def test_a_reply_is_read_with_its_codes(self):
-        reply = dict(timings=dict(prompt_n=9, cache_n=0, prompt_per_second=1.0, predicted_per_token_ms=2.0, draft_n=7, draft_n_accepted=3),
-                     gaudium=dict(tokens=[1, 2]), choices=[dict(message=dict(content="594238, 731964, 1286157"))])
-        got = summary(reply, 9, True)
-        self.assertEqual((got["ids"], got["drafted"], list(got["hits"].values())), ([1, 2], 7, [True, True, False]))
+    def test_the_whole_plan_passes_and_nothing_less(self):
+        everything = rows()
+        self.assertEqual(len(everything), 16)
+        self.assertTrue(self.verdict(everything, None)[1])
+        for i in range(len(everything)):
+            self.assertFalse(self.verdict(everything[:i] + everything[i + 1:], None)[1])
+        self.assertFalse(self.verdict([], None)[1])
+        self.assertTrue(self.verdict(rows("q38"))[1])
+        self.assertFalse(self.verdict(rows("q38"), ("q38", "q99"))[1])
+        self.assertFalse(self.verdict(rows("q38") + rows("q36"))[1])
+        self.assertFalse(self.verdict(rows("q38") + rows("q38")[:1])[1])
 
-    def ask(self, tokens, drafted, text=" ".join(KEYS.values())):
-        """One run against a server that answers with so many tokens, and drafts so many when it may."""
+    def test_an_output_layer_alone_is_unpaired(self):
+        lines, good = self.verdict([row(NAME, False), row(NAME, True)])
+        self.assertFalse(good)
+        self.assertIn(f"FAIL {NAME} against the other output layer: unpaired", lines)
+
+    def test_the_server_must_name_the_planned_load(self):
+        self.assertEqual(live_faults(said(LOAD), LOAD, BUILD), [])
+        other = said(PLAN["loads"]["q38-bf16-dspine-fp8"])
+        self.assertEqual(len(live_faults(other, LOAD, BUILD)), 1)   # a server with the other output layer
+        for change in (dict(resident="x"), dict(model="x"), dict(n_ctx=131072), dict(mock=True), dict(state="loading"), dict(build="gaudium-rust 0.0.3"),
+                       dict(build="gaudium-rust 0.0.3 (cb870265b1ad)"), dict(context_budget=dict(slots=2)), dict(model_desc=None)):
+            self.assertTrue(live_faults(dict(said(LOAD), **change), LOAD, BUILD), change)
+        for change in (dict(checkpoint="Qwen3.8-27B"), dict(drafter=dict(kind="dflash2", checkpoint=LOAD["draft_checkpoint"])),
+                       dict(drafter=dict(kind="dspine", checkpoint="x")), dict(precision=dict(said(LOAD)["model_desc"]["precision"], kv="BF16")),
+                       dict(precision=dict(said(LOAD)["model_desc"]["precision"], drafter="BF16"))):
+            self.assertEqual(len(live_faults(said(LOAD, **change), LOAD, BUILD)), 1, change)
+
+    def test_the_log_must_show_the_load_its_matrix_and_its_server(self):
+        good = log(LOAD)
+        self.assertEqual(log_faults(evidence(good + good), LOAD, SERVER), [])
+        without = "\n".join(line for line in good.splitlines() if " W_lm8" not in line)
+        other = log(PLAN["loads"]["q38-bf16-dspine-fp8"])
+        for text in ("", without, other, good + other, good.replace("8206", "8207"), good.replace("models: q38", "models: q36"),
+                     good.replace(", drafter: FP8", ""), good.replace("W_lm8 ", "W_lm  ")):
+            self.assertTrue(log_faults(evidence(text), LOAD, SERVER), text)
+
+    def test_judge_reads_the_saved_evidence_again(self):
+        def spoiled(change):
+            some = copy.deepcopy(rows("q38"))
+            change(next(r for r in some if r["load"] == NAME and r["drafts"]))
+            return self.verdict(some)[1]
+        bf16 = PLAN["loads"]["q38-bf16-dspine-fp8"]
+        self.assertTrue(spoiled(lambda r: None))
+        self.assertFalse(spoiled(lambda r: r["live"].update(before=said(bf16), after=said(bf16))))
+        self.assertFalse(spoiled(lambda r: r["live"]["after"].update(startup_s=9)))
+        self.assertFalse(spoiled(lambda r: r.update(log=evidence(log(bf16)))))
+        self.assertFalse(spoiled(lambda r: r.update(server="http://127.0.0.1:8090")))
+        self.assertFalse(spoiled(lambda r: r.update(request="s")))
+        self.assertFalse(judge(rows("q38"), PLAN, "c" * 40, ("q38",))[1])
+
+    def test_the_codes_stand_on_the_first_line_in_order(self):
+        def passes(text):
+            return self.verdict([row(r["load"], r["drafts"], text=text) for r in rows("q38")])[1]
+        for text in (CODES, "\n594238 731964 286157", "594238, 731964, 286157"):
+            self.assertTrue(passes(text), text)
+        for text in ("000000 000000 000000\nIn the story, the keeper found 286157, 594238 and 731964.", "731964, 594238, 286157\n",
+                     "594238, 731964\n286157", "594238, 731964, 286157, 111111", "1594238, 731964, 286157", "", None):
+            self.assertFalse(passes(text), text)
+
+    def test_a_faulty_reply_fails(self):
+        def spoiled(drafts, **change):
+            return self.verdict([row(r["load"], r["drafts"], **(change if r["load"] == NAME and r["drafts"] == drafts else {})) for r in rows("q38")])[1]
+        other = [*range(159), 7]
+        for change in (dict(ids=other), dict(ids=range(159)), dict(draft_n=0), dict(cache_n=4096), dict(prompt_n=261855), dict(predicted_n=161)):
+            self.assertFalse(spoiled(True, **change), change)
+        self.assertFalse(spoiled(False, draft_n=8))
+        for drafts, method, ran in ((True, "0", "K=0 Direct FP8 (BF16 keys, FP8 values)"), (True, "df7p", "dflash2 K=7 Direct FP8 (BF16 keys, FP8 values)"),
+                                    (True, "ds-ap", "dspine K=15,7 Direct FP8 (BF16 K/V)"), (False, "ds-ap", "dspine K=15,7 Direct FP8 (BF16 keys, FP8 values)")):
+            some = rows("q38")
+            next(r for r in some if r["load"] == NAME and r["drafts"] == drafts)["gaudium"].update(method=method, engine_method=ran)
+            self.assertFalse(self.verdict(some)[1], ran)
+
+    def test_two_output_layers_may_part_and_two_drafter_formats_may_not(self):
+        other = [*range(50), 7, *range(51, 160)]
+
+        def with_other(names, models):
+            return self.verdict([row(r["load"], r["drafts"], ids=other if r["load"] in names else range(160)) for r in rows(*models)], models)
+        lines, good = with_other(["q38-bf16-dspine-fp8"], ("q38",))
+        self.assertTrue(good, lines)
+        self.assertTrue(any("part at token 50" in line for line in lines))
+        self.assertTrue(with_other(["q3b-bf16-dspine-fp8", "q3b-bf16-dspine-bf16"], ("q3b",))[1])
+        self.assertFalse(with_other(["q3b-bf16-dspine-fp8"], ("q3b",))[1])
+
+    def ask(self, server_load=LOAD, **more):
+        """One run of the FP8 load against a server that has `server_load`."""
         asked = []
 
         def server(_, path, body):
             if path == "/gaudium/count_tokens":
                 return dict(n_prompt_tokens=8192 - 288)
             asked.append(body)
-            return dict(timings=dict(prompt_n=8192 - 288, cache_n=0, prompt_per_second=1.0, predicted_per_token_ms=1.0,
-                                     draft_n=0 if "gaudium_draft_tokens" in body else drafted, draft_n_accepted=0),
-                        gaudium=dict(tokens=list(range(tokens))), choices=[dict(message=dict(content=text))])
-        with tempfile.TemporaryDirectory() as folder, mock.patch("max_context.read_json", server), redirect_stdout(io.StringIO()):
-            log, out = Path(folder, "log"), Path(folder, "rows")
-            log.write_text(LINE)
+            return answer(small, "gaudium_draft_tokens" not in body, **more)
+        small = dict(LOAD, context=8192)
+        plan = dict(PLAN, loads={NAME: small})
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(max_context, "read_json", server), redirect_stdout(io.StringIO()), \
+                mock.patch.object(max_context, "live", lambda _: said(dict(server_load, context=8192))):
+            text, out = Path(folder, "log"), Path(folder, "rows")
+            text.write_text(log(LOAD))
             try:
-                run(argparse.Namespace(server="", model="m", context=8192, reply=160, log=log, output=out, build="b", **FORMATS))
+                run(argparse.Namespace(server=SERVER, load=NAME, log=text, output=out, build=BUILD), plan)
             finally:
-                self.rows = [json.loads(line) for line in out.read_text().splitlines()]
+                self.rows = [json.loads(line) for line in out.read_text().splitlines()] if out.exists() else []
         return asked
 
-    def test_a_run_asks_twice_and_stops_when_it_is_partial(self):
-        plain, drafted = self.ask(160, 30)
+    def test_a_run_asks_twice_and_stops_when_it_is_not_as_planned(self):
+        plain, drafted = self.ask()
         self.assertEqual(plain.pop("gaudium_draft_tokens"), "off")
         self.assertEqual(plain, drafted)
         self.assertEqual((plain["max_tokens"], plain["cache_prompt"], plain["temperature"], plain["ignore_eos"]), (160, False, 0, True))
-        self.assertTrue(judge(self.rows)[1])
-        for (tokens, drafts), kept in {(159, 30): 1, (160, 0): 2}.items():
+        for change, kept in ((dict(ids=range(159)), 1), (dict(draft_n=0), 2)):
             with self.assertRaises(SystemExit):
-                self.ask(tokens, drafts)
+                self.ask(**change)
             self.assertEqual(len(self.rows), kept)
-        self.ask(160, 30, "no codes")   # a finished run, which the verdict fails
-        self.assertFalse(judge(self.rows)[1])
-
-    def test_equal_pairs_pass_and_two_heads_may_part(self):
-        other = [*range(50), 7, *range(51, 160)]
-        lines, good = judge([row(False), row(True), row(False, "BF16", other), row(True, "BF16", other)])
-        self.assertTrue(good, lines)
-        self.assertIn("part at token 50", lines[-1])
-
-    def test_every_fault_fails(self):
-        other = [*range(159), 7]
-        for bad in (dict(ids=other), dict(ids=list(range(159))), dict(drafted=0), dict(cached=4096), dict(prompt=261855),
-                    dict(prompt=249988, expected_prompt=249988), dict(request="s"), dict(hits=dict(dict.fromkeys(KEYS, True), Fern=False))):
-            lines, good = judge([row(False), row(True, **bad)])
-            self.assertFalse(good, bad)
-            self.assertTrue(lines[0].startswith("FAIL"), lines)
-        self.assertFalse(judge([row(False, drafted=8), row(True)])[1])
-        self.assertFalse(judge([row(True)])[1])
-        self.assertFalse(judge([])[1])
-
-    def test_one_head_beside_two_drafter_formats_gives_one_reply(self):
-        def pair(ids):
-            rows = [copy.deepcopy(row(d, ids=ids)) for d in (False, True)]
-            for r in rows:
-                r["formats"]["draft_format"] = "BF16"
-            return rows
-        self.assertTrue(judge([row(False), row(True), *pair(range(160))])[1])
-        self.assertFalse(judge([row(False), row(True), *pair([*range(159), 7])])[1])
+        self.ask(text="no codes")   # a finished run, which the verdict fails
+        self.assertEqual(len(self.rows), 2)
+        with self.assertRaises(SystemExit):   # the FP8 log beside a server with a BF16 output layer
+            self.ask(PLAN["loads"]["q38-bf16-dspine-fp8"])
+        self.assertEqual(self.rows, [])
 
 
 if __name__ == "__main__":
