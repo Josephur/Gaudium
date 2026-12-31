@@ -674,6 +674,7 @@ pub(crate) fn plan_placement_in(
 
 /// Optional replacement of a resident weight tensor. Savings are supplied by
 /// the workload profile, in nanoseconds per step, never inferred from bytes.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WeightUpgrade {
     pub block: usize,
@@ -687,6 +688,7 @@ pub(crate) struct WeightUpgrade {
 /// context, move a stage boundary or borrow memory from another device.
 /// Uploads within a stage are serial. Different cards may load concurrently.
 // TODO(proof #1217): accepted resident bytes plus the largest transient upload fit each card, and concurrent staging fits the host.
+#[cfg(test)]
 pub(crate) fn plan_weight_upgrades(
     req: &PlacementRequest,
     mut candidates: Vec<WeightUpgrade>,
