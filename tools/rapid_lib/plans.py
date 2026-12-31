@@ -312,7 +312,11 @@ def validate_work(phase, rows, prefix, context, generate=None):
 
 
 def elf_text_section(blob):
-    """Return raw bytes of the unique SHT_PROGBITS .text section from a bounded little-endian ELF."""
+    return elf_section(blob, ".text")
+
+
+def elf_section(blob, wanted):
+    """Return raw bytes of the unique SHT_PROGBITS section with this name from a bounded little-endian ELF."""
     if (not 64 <= len(blob) <= 2 << 20 or blob[:4] != b"\x7fELF" or blob[4] not in (1, 2)
             or blob[5:7] != b"\x01\x01"):
         raise ValueError("expected a bounded little-endian ELF kernel object")
@@ -330,13 +334,14 @@ def elf_text_section(blob):
             raise ValueError("kernel section outside file")
         return name, kind, blob[start:start+length]
     strings = section(names)[2]
+    label = wanted.encode() + b"\0"
     found = []
     for i in range(count):
         name, kind = struct.unpack_from("<II", blob, off + i * size)
-        if strings[name:name+6] == b".text\0" and kind == 1:
+        if strings[name:name+len(label)] == label and kind == 1:
             found.append(section(i)[2])
     if len(found) != 1:
-        raise ValueError(f"expected exactly one .text section, found {len(found)}")
+        raise ValueError(f"expected exactly one {wanted} section, found {len(found)}")
     return found[0]
 
 

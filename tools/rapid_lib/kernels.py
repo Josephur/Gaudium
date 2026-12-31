@@ -32,15 +32,29 @@ def one_file(content, name):
     An assembly kernel may embed itself, as the pin check of the engine reads its source from the object.
     """
     code = COMMENT.sub(lambda m: "\n" * m[0].count("\n") or " ", content.decode("utf-8", errors="replace"))
-    embeds = False
     for found in UNREAD.finditer(code):
         if re.fullmatch(rf'\.incbin[ \t]+"{re.escape(name)}"\s*', found[1]):
-            embeds = True
             continue
         line = code.count("\n", 0, found.start(1)) + 1
         raise ValueError(f"line {line} of the assembly source for {name} has {found[1].strip()}. Put everything into one "
                          f'file without preprocessor lines. The only file it may name is itself, .incbin "{name}"')
-    return embeds
+
+
+def source_gap(blob, content):
+    """Why the engine's pin check would refuse this assembly object, or None.
+
+    That check (gaudium/tests/direct_kernel_sources.rs) finds the source of an object by its .source section.
+    """
+    try:
+        held = plans.elf_section(blob, ".source")
+    except ValueError:
+        return "the object does not hold its source in one .source section"
+    return None if held == content else "the .source section of the object differs from the source file"
+
+
+def promotion_warning(gap, name):
+    return (f"{gap}. Rapid can test it, but live promote refuses it. "
+            f'End the source with .section .source and .incbin "{name}"')
 
 
 def command(root, target):
@@ -116,7 +130,13 @@ def compile_one(compiler, root, cmd, output):
         print(f"{output.name} compiler diagnostics saved in {log.name}", file=sys.stderr)
     else:
         log.unlink()
-    return hashlib.sha384(plans.machine_text(output.read_bytes())).hexdigest()
+    blob = output.read_bytes()
+    pin = hashlib.sha384(plans.machine_text(blob)).hexdigest()
+    if cmd[1] == "-cc1as":
+        gap = source_gap(blob, (root / "kernels/tpc" / cmd[-1]).read_bytes())
+        if gap:
+            print(f"Warning: {output.name}: {promotion_warning(gap, cmd[-1])}", file=sys.stderr)
+    return pin
 
 
 def build(args, tree, rev, compiler):
@@ -166,6 +186,18 @@ def build(args, tree, rev, compiler):
     print(f"Review the source and pins in {out}. Then use --variants {out / 'variants.json'}")
 
 
+def bindings(tree, rev, parent):
+    """The pins that this revision's engine binds to each kernel target, by the mapping live promote edits with."""
+    from . import promote  # promote builds sibling kernels with this module
+    with tempfile.TemporaryDirectory(dir=parent) as tmp:
+        with subprocess.Popen(["git", "-C", str(tree), "archive", rev, "gaudium/src/engine", "kernels/tpc/direct_sources.txt"],
+                              stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-xf", "-", "-C", tmp], stdin=archive.stdout, check=True)
+            if archive.wait():
+                raise ValueError("could not export the engine's kernel pins")
+        return promote.scan_engine_pins(tmp)["obj_to_pins"]
+
+
 def changes(args, tree, rev, compiler):
     """Compile a kernel-only commit and check independent text pins in that commit."""
     commit = adapter.revision(tree, args.commit)
@@ -213,19 +245,28 @@ def changes(args, tree, rev, compiler):
             if name.endswith(".s"):
                 one_file(content, name)
         variants = []
+        new_pins, old_pins = bindings(tree, commit, root), None
         for target, src in targets:
             name, cmd = command(root, target)
             if name != src:
                 raise ValueError(f"kernel recipe mismatch for {target}")
             pin = compile_one(compiler, root, cmd, saved/target)
-            if subprocess.run(["git", "-C", str(tree), "grep", "-qF", pin, commit, "--", "gaudium/src/engine"]).returncode:
-                raise ValueError(f"{target} did not reproduce a pin in {commit[:12]}. Check the toolchain and flags")
+            bound = new_pins.get(target)
+            if not bound:
+                raise ValueError(f"no pin in {commit[:12]} can be tied to {target}. Use kernel to test its source, "
+                                 "or --active to leave it out")
+            if bound != [pin]:
+                raise ValueError(f"{target} did not reproduce its pin in {commit[:12]}. Built {pin[:16]}, the engine binds "
+                                 f"{', '.join(p[:16] for p in bound)}. Check the pin of this target, the toolchain and flags")
+            # The scan of the original engine takes seconds. It is only needed when it names this text at all.
             old = subprocess.run(["git","-C",str(tree),"grep","-qF",pin,rev,"--","gaudium/src/engine"])
-            if old.returncode == 0:
-                print(f"Unchanged text. Excluding {target}")
-                continue
-            if old.returncode != 1:
+            if old.returncode not in (0, 1):
                 raise ValueError(f"failed to look up the original pin for {target}")
+            if old.returncode == 0:
+                old_pins = old_pins or bindings(tree, rev, root)
+                if old_pins.get(target) == [pin]:
+                    print(f"Unchanged text. Excluding {target}")
+                    continue
             info = dict(target=target, source=src, object=target, pin=pin,
                         source_sha256=hashlib.sha256((saved/src).read_bytes()).hexdigest(),
                         build=f"{rev} kernels/tpc/{src} {shlex.join(cmd)} from {commit}")

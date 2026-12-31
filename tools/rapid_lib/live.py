@@ -264,9 +264,10 @@ def compile_kernel(tree, rev, target, source, out_dir, compiler=None, defines=()
         _, cmd = kernels.place(root, target, src_path.suffix, content)
         tmp_obj = root / target
         pin = kernels.compile_one(compiler, root, kernels.with_defines(cmd, defines), tmp_obj)
-        dest_obj = out / f"{pin}.o"
+        # Sources that differ only in comments share a pin but not an object, which holds its source.
+        blob = tmp_obj.read_bytes()
+        dest_obj = out / f"{pin}-{hashlib.sha256(blob).hexdigest()}.o"
         if not dest_obj.exists():
-            blob = tmp_obj.read_bytes()
             fd, tmp_name = tempfile.mkstemp(prefix=f".{pin}.", suffix=".tmp", dir=str(out))
             try:
                 with os.fdopen(fd, "wb") as tmp_file:
@@ -571,8 +572,6 @@ def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=
             asm_text = content.decode("utf-8", errors="replace")
             if save_asm:
                 warnings.append("--save-asm wrote nothing for this kernel, its source is the assembly")
-            if not kernels.one_file(content, cmd[-1]):
-                warnings.append(f'the object does not hold its source. Before a merge add .section .source with .incbin "{cmd[-1]}"')
             if re.search(r"^\s*\.(?:macro|rept|irpc?)\b", asm_text, re.MULTILINE):
                 warnings.append("the counts and the loop depth are those of the source before macros and repeats expand")
         else:
@@ -602,6 +601,9 @@ def check_kernel(tree, rev, target, source, compiler=None, defines=(), save_asm=
             else:
                 blob = obj_out.read_bytes()
                 obj_sha256 = hashlib.sha256(blob).hexdigest()
+                gap = kernels.source_gap(blob, content) if assembly else None
+                if gap:
+                    warnings.append(kernels.promotion_warning(gap, cmd[-1]))
                 try:
                     text_bytes = len(plans.elf_text_section(blob))
                 except ValueError:

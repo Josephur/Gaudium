@@ -298,6 +298,10 @@ def export_kernels(ledger_path, selector, out_dir, *, force=False, session_id=""
     ]
     for e in exported:
         src_col = f"`{e['exported_source']}`" if e["exported_source"] else "*(precompiled .o only)*"
+        if e["source"] and e["source"].endswith(".s"):
+            gap = kernels.source_gap(Path(e["object"]).read_bytes(), Path(e["source"]).read_bytes())
+            if gap:
+                src_col += f" (**cannot be promoted:** {gap})"
         if e["defines"]:
             src_col += f" (`{' '.join(e['defines'])}`)"
         manifest_lines.append(
@@ -1136,6 +1140,14 @@ def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, 
                 f"{k['source'].suffix}, change the rule of {target} in kernels/tpc/kernels.mk, then update its Rust pin "
                 f"to {k['text_sha384']} and refresh direct_sources.txt with the direct_kernel_sources test"
             )
+        if k["source"].suffix == ".s":
+            # --force does not lift this. The pin check of the engine refuses such an object after the promotion.
+            gap = kernels.source_gap(Path(k["object"]).read_bytes(), k["source"].read_bytes())
+            if gap:
+                raise ValueError(
+                    f"refusing to promote {target}: {gap} ({k['source'].name}). The source must end with .section .source and "
+                    f'.incbin "{canonical_src}", and the try must have run with exactly this file'
+                )
         prev = planned_sources.get(canonical_src)
         if prev is not None and prev["source_sha256"] != k["source_sha256"]:
             raise ValueError(

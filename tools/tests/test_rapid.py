@@ -46,6 +46,25 @@ def elf(bits=32, symbol=b".text", code=b"Z"*64):
     return bytes(data)
 
 
+def assembled(code, source=None):
+    """An object with the sections that tpc-clang -cc1as writes. It holds a source only when the .s file embeds one."""
+    parts = [(b"", 0, b""), (b".strtab", 3, b""), (b".text", 1, code), (b".tpc_compiler", 1, b"tpc-clang -cc1as"),
+             (b".KernelInfo", 1, b"KERNELINFOBEGIN KERNELINFOEND"), (b".tpc_metadata", 1, bytes(262))]
+    if source is not None:
+        parts.append((b".source", 1, source))
+    parts.append((b".symtab", 2, bytes(32)))
+    names = b"".join(name + b"\0" for name, _, _ in parts)
+    parts[1] = (b".strtab", 3, names)
+    body, table = bytearray(52), b""
+    for name, kind, content in parts:
+        body += bytes(-len(body) % 16)
+        table += struct.pack("<10I", names.index(name + b"\0"), kind, 0, 0, len(body) if kind else 0, len(content), 0, 0, 1, 0)
+        body += content
+    body += bytes(-len(body) % 16)
+    body[:52] = struct.pack("<16sHHIIIIIHHHHHH", b"\x7fELF\x01\x01\x01", 1, 0, 1, 0, 0, len(body), 0, 52, 0, 0, 40, len(parts), 1)
+    return bytes(body) + table
+
+
 def log(status="ok", times="90000,90001", end="100010,100020"):
     a = "a"*96
     b = "b"*96
@@ -2756,19 +2775,23 @@ sys.stdin.readline()
             f"object {self.ASM[:-2]}.o {self.ASM}\nobject nc_relu2_gaudi2.o nc_relu2_gaudi2.c\n"
             + "".join(f"source {hashlib.sha256((tpc/n).read_bytes()).hexdigest()} {n}\n"
                       for n in (self.ASM, "nc_relu2_gaudi2.c")))
-        # The object's text follows the bytes of the source that the command names.
+        # The object's text follows the code of the source that the command names, not its comments.
         compiler = self.temp / "fake-tpc-clang"
         compiler.write_text(
             f"#!{sys.executable}\n"
-            "import hashlib, json, pathlib, sys\n"
+            "import hashlib, json, pathlib, re, sys\n"
             f"sys.path.insert(0, {str(TOOLS / 'tests')!r})\n"
-            "from test_rapid import elf\n"
+            "from test_rapid import RapidTest, assembled, elf\n"
             "tpc, out, *cmd = sys.argv[1:]\n"
             f"with open({str(self.temp / 'commands')!r}, 'a') as f: f.write(json.dumps(cmd) + '\\n')\n"
             "names = [a for a in cmd if a.endswith(('.c', '.s'))]\n"
             "assert len(names) == 1 and (names[0][-1] == 's') == (cmd[1] == '-cc1as'), cmd\n"
             "source = (pathlib.Path(tpc) / names[0]).read_bytes()\n"
-            "pathlib.Path(out).write_bytes(b'NOP' if '-S' in cmd else elf(code=hashlib.sha256(source).digest() * 2))\n")
+            "code = RapidTest.fake_code(source.decode())\n"
+            "held = re.search(r'^\\s*\\.incbin \"(.+)\"$', source.decode(), re.M)\n"
+            "held = (pathlib.Path(tpc) / held[1]).read_bytes() if held else None\n"
+            "blob = assembled(code, held) if names[0].endswith('.s') else elf(code=code)\n"
+            "pathlib.Path(out).write_bytes(b'NOP' if '-S' in cmd else blob)\n")
         compiler.chmod(0o755)
         self.pin_file = engine / "pins.rs"
         self.commit(repo, "base")
@@ -2782,13 +2805,17 @@ sys.stdin.readline()
         return f"\t.text\nmain:\n\t{body}\n.section .source\n\t.incbin \"{name}\"\n"
 
     @staticmethod
-    def fake_pin(source):
-        return hashlib.sha384(hashlib.sha256(source.encode()).digest() * 2).hexdigest()
+    def fake_code(source):
+        return hashlib.sha256(re.sub(r"//.*\n", "", source).encode()).digest() * 2
 
-    def commit(self, repo, message):
-        # One pin for each source as the stand-in compiles it.
-        self.pin_file.write_text("".join(
-            f'def("{p.stem}.o", pin("{self.fake_pin(p.read_text())}"));\n' for p in sorted((repo / "kernels/tpc").glob("*.[cs]"))))
+    @classmethod
+    def fake_pin(cls, source):
+        return hashlib.sha384(cls.fake_code(source)).hexdigest()
+
+    def commit(self, repo, message, pins=None):
+        # One pin for each source as the stand-in compiles it, unless the test binds others.
+        made = {p.stem + ".o": self.fake_pin(p.read_text()) for p in sorted((repo / "kernels/tpc").glob("*.[cs]"))}
+        self.pin_file.write_text("".join(f'def("{obj}", pin("{pin}"));\n' for obj, pin in {**made, **(pins or {})}.items()))
         git = ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
         if not (repo / ".git").exists():
             subprocess.run([*git, "init", "-q"], check=True)
@@ -2891,6 +2918,107 @@ sys.stdin.readline()
         with self.assertRaisesRegex(ValueError, "unchanged headers and recipes"):
             kernels.changes(args, repo, base, compiler)
 
+    def test_changes_checks_the_pin_at_the_target_itself(self):
+        import argparse
+        repo, compiler = self.assembly_repo()
+        tpc = repo / "kernels/tpc"
+        native, other = self.ASM[:-2] + ".o", "nc_relu2_gaudi2.o"
+        base = adapter.revision(repo, "HEAD")
+        old = self.fake_pin((tpc / self.ASM).read_text())
+        edited = self.asm("halt", self.ASM)
+        new = self.fake_pin(edited)
+        args = argparse.Namespace(commit="HEAD", active=None, out=self.temp / "bound")
+        # The new digest is in the engine, but at another kernel. The edited one keeps its stale pin.
+        (tpc / self.ASM).write_text(edited)
+        self.commit(repo, "pin at the wrong target", {native: old, other: new})
+        with self.assertRaisesRegex(ValueError, f"{native} did not reproduce its pin.*{new[:16]}.*binds {old[:16]}"):
+            kernels.changes(args, repo, base, compiler)
+        # A pin that no kernel can be tied to does not count either.
+        self.pin_file.write_text(f'const LOST: [u8; 48] = pin("{new}");\n')
+        subprocess.run(["git", "-C", repo, "-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qam", "unbound",
+                        "--amend"], check=True)
+        with self.assertRaisesRegex(ValueError, f"can be tied to {native}"):
+            kernels.changes(args, repo, base, compiler)
+        self.assertFalse(args.out.exists())
+        # The original engine had this text at another kernel. For this target it is still a change.
+        subprocess.run(["git", "-C", repo, "reset", "-q", "--hard", base], check=True)
+        (repo / "note").write_text("x")
+        base = self.commit(repo, "text known elsewhere", {other: new})
+        (tpc / self.ASM).write_text(edited)
+        self.commit(repo, "edit", {other: new})
+        kernels.changes(args, repo, base, compiler)
+        self.assertEqual([v["kernel"]["pin"] for v in json.loads((args.out / "variants.json").read_text())], [new])
+        # Only a comment changed, so this target runs the same text.
+        base = adapter.revision(repo, "HEAD")
+        (tpc / self.ASM).write_text("// note\n" + edited)
+        self.commit(repo, "comment", {other: new})
+        args.out = self.temp / "same"
+        with self.assertRaisesRegex(ValueError, "no instruction changes"):
+            kernels.changes(args, repo, base, compiler)
+
+    def test_promote_needs_the_winning_source_inside_an_assembly_object(self):
+        import contextlib
+        import io
+        repo, compiler = self.assembly_repo()
+        rev = adapter.revision(repo, "HEAD")
+        target = self.ASM[:-2] + ".o"
+        cache = self.temp / "cache"
+        plain = self.asm("halt", self.ASM)
+
+        def attempt(text, name="win.s"):
+            source = self.temp / name
+            source.write_text(text)
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said):
+                spec = live.compile_kernel(repo, rev, target, source, cache, compiler)
+            return spec, said.getvalue()
+
+        def ledger(spec):
+            path = self.temp / "win.jsonl"
+            path.write_text(json.dumps(live.enrich_ledger_entry(
+                dict(ok=True, cmd="try", seq=1, id="win", status="ok", exact=True),
+                live.build_try_request("win", kernel_specs=[spec]))) + "\n")
+            return path
+
+        def tree():
+            return {p: p.read_bytes() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+        before = tree()
+
+        def refused(spec, reason):
+            for force in (False, True):
+                with self.assertRaisesRegex(ValueError, f"refusing to promote {target}.*{reason}"):
+                    promote.promote_try(ledger(spec), "1", repo, compiler=compiler, force=force)
+            self.assertEqual(tree(), before)
+
+        # Without the .source section: built for a test with a warning, never promoted.
+        bare, said = attempt("\t.text\nmain:\n\thalt\n", "bare.s")
+        self.assertIn("live promote refuses it", said)
+        self.assertIn(f'.incbin "{self.ASM}"', said)
+        refused(bare, "does not hold its source")
+        out = promote.export_kernels(ledger(bare), "1", self.temp / "export")
+        self.assertIn("cannot be promoted", Path(out["manifest"]).read_text())
+
+        # Two versions that differ in a comment have one pin and keep an object each.
+        first, said = attempt("// first\n" + plain, "first.s")
+        self.assertEqual(said, "")
+        second, _ = attempt("// second\n" + plain, "second.s")
+        self.assertEqual(first["pin"], second["pin"])
+        self.assertNotEqual(first["path"], second["path"])
+        for spec in (first, second):
+            self.assertEqual(plans.elf_section(Path(spec["path"]).read_bytes(), ".source"), Path(spec["source"]).read_bytes())
+        self.assertEqual(attempt("// first\n" + plain, "first.s")[0], first)
+
+        # The object of one version with the source of the other, as the shared cache once made it.
+        mixed = dict(second, path=first["path"], object_sha256=first["object_sha256"])
+        refused(mixed, "differs from the source file")
+        # The file changed after the try. --force skips the digest of the ledger, not this.
+        Path(first["source"]).write_text("// later\n" + plain)
+        with self.assertRaisesRegex(ValueError, "refusing to promote"):
+            promote.promote_try(ledger(first), "1", repo, compiler=compiler, force=True)
+        self.assertEqual(tree(), before)
+        promote.promote_try(ledger(second), "1", repo, compiler=compiler)
+        self.assertEqual((repo / "kernels/tpc" / self.ASM).read_bytes(), Path(second["source"]).read_bytes())
+
     def test_live_assembly_check_try_export_and_promote(self):
         repo, compiler = self.assembly_repo()
         rev = adapter.revision(repo, "HEAD")
@@ -2910,7 +3038,7 @@ sys.stdin.readline()
         bare = self.temp / "bare.s"
         bare.write_text("main:\n\t.rept 2\n\tnop\n\t.endr\n")
         warned = " ".join(live.check_kernel(repo, rev, "nc_relu2_gaudi2.o", bare, compiler=compiler)["warnings"])
-        self.assertIn('.incbin "nc_relu2_gaudi2.s"', warned)
+        self.assertRegex(warned, 'live promote refuses it.*.incbin "nc_relu2_gaudi2.s"')
         self.assertIn("before macros", warned)
         # The compiler writes NOP for C kernels.
         self.assertEqual(live.check_kernel(repo, rev, "nc_relu2_gaudi2.o", repo / "kernels/tpc/nc_relu2_gaudi2.c",
