@@ -12,7 +12,7 @@ use crate::engine::nemochonk::experts::weights::{
     MoeWeightSpans, V2Fp8WeightSpans, V2Fp8WeightsPlan,
 };
 use crate::engine::nemochonk::experts::wide::{
-    JoinedWords, WideMoeBackend, WideMoeOptions, WideMoeSchedule,
+    JoinedWords, WideMoeBackend, WideMoeOptions, WideMoeSchedule, DEFAULT_PREFILL_SLOT_H,
 };
 use crate::engine::nemochonk::recurrent::GDP_CHUNK_TOKENS;
 use g2cf_exec::{
@@ -23,6 +23,7 @@ use g2cf_exec::{
 use std::collections::BTreeMap;
 
 /// The host comparison and the live cached program use the same class selector.
+#[cfg(test)]
 pub(super) fn cached_moe_schedule(
     class: ExpertClass,
     cfg: &MoeBlockConfig,
@@ -32,10 +33,59 @@ pub(super) fn cached_moe_schedule(
     options: WideMoeOptions,
     backend: WideMoeBackend,
 ) -> Result<WideMoeSchedule, String> {
+    cached_moe_schedule_with_caps(
+        class,
+        cfg,
+        scratch,
+        routes,
+        [u32::MAX, u32::MAX],
+        rows,
+        options,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn cached_moe_schedule_with_caps(
+    class: ExpertClass,
+    cfg: &MoeBlockConfig,
+    scratch: Span,
+    routes: Option<&mut Routes>,
+    pair_caps: [u32; 2],
+    rows: u32,
+    options: WideMoeOptions,
+    backend: WideMoeBackend,
+) -> Result<WideMoeSchedule, String> {
     match class {
-        ExpertClass::Reading => WideMoeSchedule::for_reading(cfg, scratch, routes, rows, options, backend),
-        ExpertClass::Writing => WideMoeSchedule::for_batched_writing(cfg, scratch, routes, rows, options, backend),
+        ExpertClass::Reading => WideMoeSchedule::for_reading_with_caps_and_slot_h(
+            cfg,
+            scratch,
+            routes,
+            pair_caps,
+            rows,
+            options,
+            backend,
+            DEFAULT_PREFILL_SLOT_H,
+        ),
+        ExpertClass::Writing => WideMoeSchedule::for_batched_writing_with_caps(
+            cfg,
+            scratch,
+            routes,
+            pair_caps,
+            rows,
+            options,
+            backend,
+        ),
     }
+}
+
+/// Per-program counts of V2 FP8-143 MoE blocks compiled as routed `CompactTrain`, static wide
+/// (`rows >= 16`), or static short (`rows < 16`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct V2MoeBlockCounts {
+    pub routed: u32,
+    pub static_wide: u32,
+    pub static_short: u32,
 }
 
 /// Maximum row width supported by [`plan_unified_stage_writing`].
@@ -450,6 +500,8 @@ pub(crate) struct CachedUnifiedWritingProgram {
     pub head_pick: Option<HeadPick>,
     /// The route words of joined exact experts, which the host checks after every run.
     pub expert_words: Option<JoinedWords>,
+    /// Actual V2 FP8-143 MoE block compilation selection counts inside this writing program.
+    pub v2_moe_counts: V2MoeBlockCounts,
     pub total_nodes: usize,
 }
 

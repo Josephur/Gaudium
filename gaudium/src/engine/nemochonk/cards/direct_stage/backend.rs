@@ -747,6 +747,13 @@ impl CardStageBackend for DirectStageBackend {
             );
             write_stage_stderr_line(&line);
         }
+        if !self.moe_v2_plans.is_empty() || self.profile_enabled {
+            let route_arena_bytes = self.routes.as_ref().map_or(0, Routes::taken_bytes);
+            let line = self
+                .v2_moe_selection
+                .format_close_line(self.arena.rank, route_arena_bytes);
+            write_stage_stderr_line(&line);
+        }
         let mut closed = self.observations.take().map_or(Ok(()), |o| o.close().map_err(Into::into));
         closed = finish_stage_tap_writer(closed, self.tap_writer.as_mut());
         let mut guard = match self.shared.lock() {
@@ -959,5 +966,38 @@ mod close_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_moe_selection_stats_and_close_line_track_routed_and_static_counts() {
+        assert_eq!(V2MoeProgramKind::of(16, true), V2MoeProgramKind::Routed);
+        assert_eq!(V2MoeProgramKind::of(1024, false), V2MoeProgramKind::StaticWide);
+        assert_eq!(V2MoeProgramKind::of(15, false), V2MoeProgramKind::StaticShort);
+        assert_eq!(V2MoeProgramKind::of(1, false), V2MoeProgramKind::StaticShort);
+
+        let mut stats = V2MoeSelectionStats::default();
+        stats.note_compiled(V2MoeProgramKind::Routed, 9);
+        stats.note_executed(V2MoeProgramKind::Routed, 72);
+        stats.note_compiled(V2MoeProgramKind::StaticWide, 2);
+        stats.note_executed(V2MoeProgramKind::StaticWide, 4);
+        stats.note_compiled_counts(V2MoeBlockCounts {
+            routed: 0,
+            static_wide: 0,
+            static_short: 9,
+        });
+        stats.note_executed_counts(V2MoeBlockCounts {
+            routed: 0,
+            static_wide: 0,
+            static_short: 864,
+        });
+
+        let line = stats.format_close_line(3, 33_280);
+        assert_eq!(
+            line,
+            "[stage 3] v2_moe_selection: compiled_routed=9 compiled_static_wide=2 compiled_static_short=9 executed_routed=72 executed_static_wide=4 executed_static_short=864 route_arena_bytes=33280\n"
+        );
+        let mut sink = Vec::new();
+        write_single_line(&mut sink, &line);
+        assert_eq!(String::from_utf8(sink).unwrap(), line);
     }
 }

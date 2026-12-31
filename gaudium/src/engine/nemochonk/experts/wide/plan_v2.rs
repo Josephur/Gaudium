@@ -581,6 +581,10 @@ pub fn v2_compact_route_reason(
     "static_missing_sram_b"
 }
 
+/// Minimum row count at which V2 FP8-143 SRAM-B schedules select routed
+/// `CompactTrain::fp32_with_layout` (`T < 16` single-chunk decode/verify steps stay static).
+pub const V2_COMPACT_MIN_ROWS: u32 = 16;
+
 /// Reads the `[caps0, caps1]` capability masks reported by **both** MME ARCs of `session`,
 /// returning `[0, 0]` when custom MME counters are absent (stock passthrough).
 pub(crate) fn session_mme_pair_caps(session: &g2cf_exec::runtime::dag::DagSession) -> [u32; 2] {
@@ -589,21 +593,6 @@ pub(crate) fn session_mme_pair_caps(session: &g2cf_exec::runtime::dag::DagSessio
         .ok()
         .flatten()
         .map_or([0, 0], |[c0, c1]| [c0.caps, c1.caps])
-}
-
-/// Checks whether [`V2_COMPACT_MME_ENV`] is enabled and **both** MME ARCs of `session` advertise
-/// the `CompactTrain::fp32_with_layout` capabilities needed for V2 FP8-143 SRAM-B
-/// (`CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES`, plus `CAP_COMPACT_ROWS_128` whenever
-/// `slot_rows > 32` -> `2 * slot_rows == 128`).
-pub(crate) fn session_supports_v2_compact(
-    session: &g2cf_exec::runtime::dag::DagSession,
-    slot_rows: u32,
-) -> bool {
-    if !v2_compact_mme_from_env().unwrap_or(false) {
-        return false;
-    }
-    let [c0, c1] = session_mme_pair_caps(session);
-    crate::decisions::v2_moe_pair_supports_compact(c0, c1, slot_rows)
 }
 
 /// Probes static V2 `Fp32Gemm::fp8_143` (after [`crate::engine::direct_dense::preserve_qualified_short_rows`])

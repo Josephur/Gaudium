@@ -112,6 +112,9 @@ pub(crate) struct Routes {
     /// By the routed descriptors of a program with one run of them: the plain ones there is room
     /// for before and behind, and the first word of the room. Each user has its own.
     around: BTreeMap<(RouteUser, u32), [u64; 3]>,
+    /// Growable `[lead, cap_routed, at]` slab per user for programs whose routed run sits at the
+    /// end (`behind == 0`), so ragged sweeps share one bounded slab regardless of `routed` count.
+    trailing: BTreeMap<RouteUser, [u64; 3]>,
     user: RouteUser,
 }
 
@@ -233,6 +236,68 @@ impl Routes {
         self.around(before, routed, behind)
     }
 
+    /// As [`Routes::around`] when `behind == 0`: every program of the same user whose routed
+    /// descriptors sit at the end of the program shares one growable `[lead | cap_routed]` slab,
+    /// regardless of its exact `routed` count.
+    // TODO(proof #1217): `[at .. at + 4 * lead)` is never written by any program (plain
+    // descriptors only), `[at + 4 * lead .. at + 4 * (lead + cap_routed))` is never read as a
+    // plain descriptor because `behind == 0`, outgrown slabs allocate fresh room at `self.taken`
+    // without mutating old plain prefixes, and two users never share a word.
+    pub(crate) fn trailing(&mut self, before: u32, routed: u32) -> Result<u64> {
+        let line = CACHE_LINE / 4;
+        let need = [before, routed].map(|n| u64::from(n).next_multiple_of(line));
+        let key = self.user;
+        let room = self.trailing.get(&key).copied();
+        if let Some([lead, cap_routed, at]) = room {
+            if lead >= need[0] && cap_routed >= need[1] {
+                return Ok(at + 4 * (lead - u64::from(before)));
+            }
+        }
+        let prev = room.unwrap_or_default();
+        let seeds = [128u64.max(line), 8_192u64.max(line)];
+        let grown = [0, 1].map(|i| {
+            if need[i] > prev[i] {
+                need[i].max(2 * prev[i]).max(seeds[i])
+            } else {
+                prev[i].max(seeds[i])
+            }
+        });
+        let exact = [0, 1].map(|i| need[i].max(prev[i]).max(line));
+        let limit = self.storage.map_or(ROUTE_ARENA, |s| s.bytes());
+        let bytes_of = |dims: [u64; 2]| {
+            dims[0]
+                .checked_add(dims[1])
+                .and_then(|w| w.checked_mul(4))
+                .map(|b| b.next_multiple_of(CACHE_LINE))
+        };
+        let [lead, cap_routed, bytes] = match bytes_of(grown)
+            .and_then(|b| self.taken.checked_add(b).map(|end| (b, end)))
+            .filter(|&(_, end)| end <= limit)
+        {
+            Some((b, _)) => [grown[0], grown[1], b],
+            None => {
+                let b = bytes_of(exact).ok_or_else(|| format!("overflow in {NO_WORDS}"))?;
+                let end = self
+                    .taken
+                    .checked_add(b)
+                    .ok_or_else(|| format!("overflow in {NO_WORDS}"))?;
+                if end > limit {
+                    return Err(format!("{end} bytes of {NO_WORDS}").into());
+                }
+                [exact[0], exact[1], b]
+            }
+        };
+        let at = self.taken;
+        self.taken += bytes;
+        self.trailing.insert(key, [lead, cap_routed, at]);
+        Ok(at + 4 * (lead - u64::from(before)))
+    }
+
+    /// Bytes reserved in the route arena so far.
+    pub(crate) fn taken_bytes(&self) -> u64 {
+        self.taken
+    }
+
     /// The memory of the words, or a stand-in for a lowering to count or compare, never to run.
     pub(crate) fn storage(&self) -> Result<Span> {
         match self.storage {
@@ -350,5 +415,52 @@ mod tests {
         assert!(other >= long + 4 * 384);
         assert!(r.around(u32::MAX / 8, 48, 0).is_err());
         assert_eq!(r.around(0, 48, 0).unwrap(), other);
+    }
+
+    #[test]
+    fn trailing_programs_share_one_growable_slab_across_ragged_sweeps() {
+        let mut r = Routes::default();
+        let mut first_routed_at = None;
+        // Sweep 256 distinct (before, routed) shapes (modeling ragged T = 16..=1024 across D_live).
+        for step in 1u32..=256 {
+            let before = 17 + (step % 48);
+            let routed = step * 32;
+            let off = r.trailing(before, routed).unwrap();
+            let routed_at = off + 4 * u64::from(before);
+            assert_eq!(routed_at % CACHE_LINE, 0, "routed base must stay cache-line aligned");
+            assert_eq!(*first_routed_at.get_or_insert(routed_at), routed_at);
+            // Plain passthrough range [off .. routed_at) lies strictly before [routed_at ..).
+            assert_eq!(routed_at - off, 4 * u64::from(before));
+        }
+        let taken_1k = r.taken_bytes();
+        assert!(taken_1k <= 34 * 1024, "1..=256 wave sweep took {taken_1k} B");
+
+        // Growing past 8,192 routed words allocates a fresh disjoint slab without touching the old one.
+        let old_routed_at = first_routed_at.unwrap();
+        let big_off = r.trailing(96, 12_288).unwrap();
+        let big_routed_at = big_off + 4 * 96;
+        assert_eq!(big_routed_at % CACHE_LINE, 0);
+        assert!(big_off >= taken_1k, "grown slab must not overlap earlier slab");
+        assert_ne!(big_routed_at, old_routed_at);
+        // Subsequent shorter shapes reuse the grown slab with zero further growth.
+        let taken_after_grow = r.taken_bytes();
+        assert_eq!(r.trailing(24, 512).unwrap() + 4 * 24, big_routed_at);
+        assert_eq!(r.taken_bytes(), taken_after_grow);
+
+        // RouteUser::Between gets a strictly disjoint slab from RouteUser::Whole.
+        assert_eq!(r.hand_to(RouteUser::Between), RouteUser::Whole);
+        let between_off = r.trailing(24, 512).unwrap();
+        assert!(between_off >= taken_after_grow);
+        assert_eq!(r.hand_to(RouteUser::Whole), RouteUser::Between);
+        assert_eq!(r.trailing(24, 512).unwrap() + 4 * 24, big_routed_at);
+
+        // Small custom arena uses exact fit when the 32 KiB seed exceeds capacity, and fails closed past limit.
+        let small_span = Arena::hbm(0x1001_6000_0000_0000, 4096).unwrap().backing();
+        let mut small = Routes::new(small_span);
+        let s_off = small.trailing(16, 256).unwrap();
+        assert_eq!((s_off + 4 * 16) % CACHE_LINE, 0);
+        assert!(small.taken_bytes() <= 4096);
+        assert!(small.trailing(16, 2048).unwrap_err().to_string().contains(NO_WORDS));
+        assert!(small.trailing(u32::MAX, 64).is_err());
     }
 }

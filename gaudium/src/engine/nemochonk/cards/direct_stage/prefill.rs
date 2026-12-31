@@ -506,6 +506,7 @@ impl DirectStageBackend {
                     Admission::Conservative,
                     &mut self.bank,
                     self.routes.as_mut(),
+                    self.mme_pair_caps,
                     Some(live.sram_base),
                     &self.moe_scales_normal,
                     &self.moe_v2_plans,
@@ -527,12 +528,14 @@ impl DirectStageBackend {
                     Err(PrepareError::Full(_)) => break 'outer,
                     Err(e) => return Err(e.message()),
                 };
+                let v2_counts = prog.v2_moe_counts;
                 let gone = Released::default();
                 let kept = self
                     .decode_cache
                     .try_insert_miss(key, prog, &[], |old| gone.note(old.release(&mut live.session)))
                     .map(drop);
                 inserted("prewarm short-reading decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
+                self.v2_moe_selection.note_compiled_counts(v2_counts);
                 compiled += 1;
             }
         }
@@ -699,6 +702,7 @@ impl DirectStageBackend {
             v2_spans,
             self.arena.moe_sram,
         )?;
+        let v2_kind = v2_spans.map(|_| V2MoeProgramKind::of(sub_rows, sched.has_v2_compact()));
         let mut dags = Vec::with_capacity(sched.program_count());
         if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
             dags = p.prepare_wide(&mut live.session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order)?;
@@ -731,6 +735,10 @@ impl DirectStageBackend {
             |old| gone.note(release(&mut live.session, old)),
         );
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
+        if let Some(kind) = v2_kind {
+            self.wide_moe_v2_kinds.insert(key, kind);
+            self.v2_moe_selection.note_compiled(kind, 1);
+        }
         Ok(())
     }
 
@@ -871,7 +879,7 @@ impl DirectStageBackend {
         let pair_caps = self.mme_pair_caps;
         let compile_dags = |session: &mut DagSession,
                             routes: Option<&mut Routes>|
-         -> Result<Vec<PreparedDag>, String> {
+         -> Result<(Vec<PreparedDag>, Option<V2MoeProgramKind>), String> {
             let sched = open_wide_moe_schedule_with_caps(
                 expert_class,
                 &m_cfg,
@@ -885,8 +893,19 @@ impl DirectStageBackend {
                 v2_spans,
                 self.arena.moe_sram,
             )?;
+            let v2_kind = v2_spans.map(|_| V2MoeProgramKind::of(sub_rows, sched.has_v2_compact()));
             if let Some(p) = self.arena.packed.as_ref().filter(|_| self.arena.formats.lbf16_trunk) {
-                return p.prepare_wide(session, bank_ref, base, &sched, &m_cfg, &mw, [r_block_in, r_post_mixer, r_out], self.stage_order);
+                let dags = p.prepare_wide(
+                    session,
+                    bank_ref,
+                    base,
+                    &sched,
+                    &m_cfg,
+                    &mw,
+                    [r_block_in, r_post_mixer, r_out],
+                    self.stage_order,
+                )?;
+                return Ok((dags, v2_kind));
             }
             let mut dags = Vec::with_capacity(sched.program_count());
             let built = sched.prefill_groups(self.prefill_chain).try_for_each(|group| {
@@ -908,7 +927,7 @@ impl DirectStageBackend {
                     .map_err(|e| format!("verify WideMoe blk {block_idx} T={sub_rows} p={pi}: {e}"))
             });
             match built {
-                Ok(()) => Ok(dags),
+                Ok(()) => Ok((dags, v2_kind)),
                 Err(e) => Err(undone(e, release(session, dags))),
             }
         };
@@ -936,7 +955,7 @@ impl DirectStageBackend {
             if !self.wide_moe_cache.contains(&key) {
                 from = 0;
                 let t_p0 = Instant::now();
-                let dags = prepare_stage_program(
+                let (dags, v2_kind) = prepare_stage_program(
                     live, self.arena.rank, "wide_moe", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
@@ -950,6 +969,10 @@ impl DirectStageBackend {
                     |old| gone.note(release(&mut live.session, old)),
                 );
                 inserted("wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
+                if let Some(kind) = v2_kind {
+                    self.wide_moe_v2_kinds.insert(key, kind);
+                    self.v2_moe_selection.note_compiled(kind, 1);
+                }
             }
             if pinned_wide.is_none() {
                 let _ = self.wide_moe_cache.pin(key);
@@ -972,6 +995,11 @@ impl DirectStageBackend {
                 true,
                 &refs,
             )?;
+            if from == 0 {
+                if let Some(&kind) = self.wide_moe_v2_kinds.get(&key) {
+                    self.v2_moe_selection.note_executed(kind, 1);
+                }
+            }
             self.step_profile.run_us += t_r0.elapsed().as_secs_f64() * 1e6;
             self.step_profile.dag_count += refs.len() as u32;
             return Ok((upto < dags.len()).then_some(upto));
@@ -980,13 +1008,16 @@ impl DirectStageBackend {
         // Programs that do not stay: compile, run, release.
         // Only ever asked for as a whole: `one` needs the programs to stay.
         let t_p0 = Instant::now();
-            let dags = prepare_stage_program(
-                live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
-                &mut self.wide_moe_cache, &mut self.prefill_cache,
-                &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
-                PrepareMode::of_prompt(self.prefill_options.tiles, false),
-                |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
+        let (dags, v2_kind) = prepare_stage_program(
+            live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
+            &mut self.wide_moe_cache, &mut self.prefill_cache,
+            &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+            PrepareMode::of_prompt(self.prefill_options.tiles, false),
+            |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
         )?;
+        if let Some(kind) = v2_kind {
+            self.v2_moe_selection.note_compiled(kind, 1);
+        }
         let t_p1 = Instant::now();
         let refs: Vec<&PreparedDag> = dags.iter().collect();
         let run_res = live.run_sequence_guarded(
@@ -1004,6 +1035,9 @@ impl DirectStageBackend {
         self.step_profile.release_us += (t_p3 - t_p2).as_secs_f64() * 1e6;
         self.step_profile.dag_count += n_dags;
         both(run_res, rel_res).map_err(|e| e.to_string())?;
+        if let Some(kind) = v2_kind {
+            self.v2_moe_selection.note_executed(kind, 1);
+        }
         Ok(None)
     }
 

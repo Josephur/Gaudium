@@ -2513,3 +2513,113 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
         }
     }
 }
+
+#[test]
+fn v2_compact_ragged_sweep_preserves_route_arena_and_falls_back_when_full() {
+    use crate::engine::direct_experts::routes::RouteUser;
+
+    let spec = flash_spec_for_tests();
+    let moe_block = spec
+        .blocks
+        .iter()
+        .find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+        .expect("Flash MoE block");
+    let cfg = MoeBlockConfig::from_block_with_precision(&spec, moe_block, DensePrecision::Fp8).unwrap();
+    let sram_arena = Arena::sram(SRAM_SIZE)
+        .unwrap()
+        .backing()
+        .subspan(0, 46 << 20)
+        .unwrap();
+    let opts = WideMoeOptions {
+        storage: BankStorage::SramBDoubleBuffer { sram_arena },
+        scales_normal: [true, true],
+    };
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+
+    let mut v2_arena = Arena::hbm(0x1001_6020_0000_0000, 32 << 30).unwrap();
+    let max_sc = super::chain::chained_scratch(&cfg, 4096, 32).unwrap();
+    let sc_span = v2_arena.persistent(max_sc, CACHE_LINE).unwrap();
+    let spans_by_live: Vec<(u32, V2Fp8WeightSpans)> = [7168u32, 5888, 5120]
+        .into_iter()
+        .map(|d_live| (d_live, v2_weights(&mut v2_arena, &cfg, d_live, false)))
+        .collect();
+
+    let words_buf = Arena::hbm(0x1001_60f0_0000_0000, ROUTE_ARENA).unwrap().backing();
+    let mut routes = Routes::new(words_buf);
+
+    // T = 1..=15 always stay single-chunk static regardless of route arena state.
+    for t in 1u32..V2_COMPACT_MIN_ROWS {
+        let s = WideMoeSchedule::for_writing(
+            &cfg,
+            sc_span,
+            Some(&mut routes),
+            t,
+            opts,
+            WideMoeBackend::V2Fp8(spans_by_live[0].1),
+        )
+        .unwrap();
+        assert!(!s.has_v2_compact(), "T={t} must stay static");
+    }
+    assert_eq!(routes.taken_bytes(), 0);
+
+    // Exact reproducer for S1's ragged sweep: Flash H=32, D_lat=1536, D_live in {7168, 5888, 5120}
+    // across EVERY width T = 16..=1024 (including T = 772, 804, 999) plus 1025..=4096 step 31,
+    // plus interleaved RouteUser::Between writing widths T = 16..=64 on ONE 1 MiB route arena.
+    for &(d_live, v2_spans) in &spans_by_live {
+        for t in (V2_COMPACT_MIN_ROWS..=1024).chain((1025..=4096).step_by(31)) {
+            let sched = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+                &cfg,
+                sc_span,
+                Some(&mut routes),
+                [sram_b_caps, sram_b_caps],
+                t,
+                opts,
+                WideMoeBackend::V2Fp8(v2_spans),
+                32,
+            )
+            .unwrap_or_else(|e| panic!("D_live={d_live} T={t}: {e}"));
+            assert!(
+                sched.has_v2_compact(),
+                "D_live={d_live} T={t} unexpectedly lost routed V2 compact path"
+            );
+        }
+    }
+    let taken_whole = routes.taken_bytes();
+    assert!(
+        taken_whole <= 192 * 1024,
+        "ragged 16..=4096 sweep across 7168/5888/5120 used {taken_whole} B (expected <= 192 KiB of 1 MiB)"
+    );
+
+    routes.hand_to(RouteUser::Between);
+    for t in V2_COMPACT_MIN_ROWS..=64 {
+        let sched = WideMoeSchedule::for_batched_writing_with_caps(
+            &cfg,
+            sc_span,
+            Some(&mut routes),
+            [sram_b_caps, sram_b_caps],
+            t,
+            opts,
+            WideMoeBackend::V2Fp8(spans_by_live[0].1),
+        )
+        .unwrap();
+        assert!(sched.has_v2_compact(), "Between T={t} must use routed V2 compact");
+    }
+    assert!(routes.taken_bytes() <= 256 * 1024);
+
+    // If the route arena is deliberately too small to hold the routed words, WideMoeSchedule
+    // falls back cleanly to static Operation::Fp32 instead of failing mid-request compilation.
+    let tiny_buf = Arena::hbm(0x1001_60f4_0000_0000, 4096).unwrap().backing();
+    let mut tiny_routes = Routes::new(tiny_buf);
+    let fallback = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+        &cfg,
+        sc_span,
+        Some(&mut tiny_routes),
+        [sram_b_caps, sram_b_caps],
+        1024,
+        opts,
+        WideMoeBackend::V2Fp8(spans_by_live[0].1),
+        32,
+    )
+    .unwrap();
+    assert!(!fallback.has_v2_compact(), "exhausted route arena must fall back cleanly to static V2");
+}

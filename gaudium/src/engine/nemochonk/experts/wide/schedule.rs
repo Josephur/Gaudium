@@ -227,11 +227,42 @@ impl WideMoeSchedule {
         opts: WideMoeOptions,
         backend: WideMoeBackend,
     ) -> Result<Self, String> {
+        Self::for_batched_writing_with_caps(
+            cfg,
+            scratch,
+            routes,
+            [u32::MAX, u32::MAX],
+            rows,
+            opts,
+            backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_batched_writing_with_caps(
+        cfg: &MoeBlockConfig,
+        scratch: Span,
+        routes: Option<&mut Routes>,
+        pair_caps: [u32; 2],
+        rows: u32,
+        opts: WideMoeOptions,
+        backend: WideMoeBackend,
+    ) -> Result<Self, String> {
         if !(2..=4).contains(&rows)
             || opts.storage != BankStorage::HbmDoubleBuffer
             || !matches!(backend, WideMoeBackend::Bf16Fallback(None))
         {
-            return Self::for_writing(cfg, scratch, routes, rows, opts, backend);
+            return Self::with_backend(
+                cfg,
+                scratch,
+                routes,
+                pair_caps,
+                rows,
+                opts,
+                backend,
+                MoeExecClass::Writing,
+                DEFAULT_PREFILL_SLOT_H,
+            );
         }
         let routes = routes.ok_or("batched BF16 writing requires routes")?;
         let sc = WideMoeScratchLayout::plan(cfg, rows, false)?;
@@ -412,7 +443,11 @@ impl WideMoeSchedule {
             pair_caps[1],
             v2_plan.slot_rows,
         );
-        let compact_cols = if routes.is_some() && pair_ok && rows >= 16 && !v2_plan.paired {
+        let compact_cols = if routes.is_some()
+            && pair_ok
+            && rows >= super::plan_v2::V2_COMPACT_MIN_ROWS
+            && !v2_plan.paired
+        {
             super::plan_v2::v2_fp8_compact_col_tiles(
                 v2_plan.slot_rows,
                 v2_plan.w_exp,
@@ -424,34 +459,30 @@ impl WideMoeSchedule {
             None
         };
 
-        let (v2_compact, route_table_offset, routed_span, subprogs) =
-            if let (Some(routes), Some([w1_cols, w2_cols])) = (routes, compact_cols) {
-                let runs_pw = w1_cols + w2_cols;
-                let max_waves = crate::decisions::v2_moe_max_waves_per_dag(
-                    runs_pw,
-                    2,
-                    g2cf_proto::mme_indirect::COMPACT_MAX_RUNS,
-                )
-                .ok_or("V2 compact runs_per_wave exceeds run table")?;
-                let c_waves = (v2_plan.c_slots / v2_plan.w_exp).min(max_waves).max(1);
-                let eff_c_slots = c_waves * v2_plan.w_exp;
-                let down = match cfg.latent_precision {
-                    DensePrecision::Bf16 => count_bf16_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
-                    DensePrecision::Fp8 => count_fp8_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
-                };
-                let before_plain = count_f32_nk_tiles(rows, cfg.dim, cfg.num_experts)? + down;
-                let total_route_words = crate::decisions::v2_moe_chunk_route_words(
-                    v2_plan.n_waves,
-                    v2_plan.w_exp,
-                    w1_cols,
-                    w2_cols,
-                )
-                .ok_or("V2 compact route words overflow")?;
-                let route_table_offset = routes
-                    .around(before_plain, total_route_words, 0)
-                    .map_err(|e| {
-                        format!("V2 Routes::around({before_plain}, {total_route_words}, 0): {e}")
-                    })?;
+        let compact_attempt = if let (Some(routes), Some([w1_cols, w2_cols])) = (routes, compact_cols)
+        {
+            let runs_pw = w1_cols + w2_cols;
+            let max_waves = crate::decisions::v2_moe_max_waves_per_dag(
+                runs_pw,
+                2,
+                g2cf_proto::mme_indirect::COMPACT_MAX_RUNS,
+            )
+            .ok_or("V2 compact runs_per_wave exceeds run table")?;
+            let c_waves = (v2_plan.c_slots / v2_plan.w_exp).min(max_waves).max(1);
+            let eff_c_slots = c_waves * v2_plan.w_exp;
+            let down = match cfg.latent_precision {
+                DensePrecision::Bf16 => count_bf16_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
+                DensePrecision::Fp8 => count_fp8_nk_tiles(rows, cfg.dim, cfg.latent_dim)?,
+            };
+            let before_plain = count_f32_nk_tiles(rows, cfg.dim, cfg.num_experts)? + down;
+            let total_route_words = crate::decisions::v2_moe_chunk_route_words(
+                v2_plan.n_waves,
+                v2_plan.w_exp,
+                w1_cols,
+                w2_cols,
+            )
+            .ok_or("V2 compact route words overflow")?;
+            if let Ok(route_table_offset) = routes.trailing(before_plain, total_route_words) {
                 let route_storage =
                     routes.storage().map_err(|e| format!("routes.storage: {e}"))?;
                 let routed_byte_off = route_table_offset + 4 * u64::from(before_plain);
@@ -479,7 +510,7 @@ impl WideMoeSchedule {
                     }));
                 }
                 subprogs.push(SubProg::V2Post);
-                (
+                Some((
                     Some(V2CompactPlan {
                         c_waves,
                         w1_cols,
@@ -490,8 +521,19 @@ impl WideMoeSchedule {
                     route_table_offset,
                     routed_span,
                     subprogs,
-                )
+                ))
             } else {
+                // Route arena is full: fall back cleanly to static Operation::Fp32 rather than
+                // failing mid-request compilation.
+                None
+            }
+        } else {
+            None
+        };
+
+        let (v2_compact, route_table_offset, routed_span, subprogs) = match compact_attempt {
+            Some(built) => built,
+            None => {
                 let n_chunks = v2_plan.n_chunks();
                 let mut subprogs =
                     Vec::with_capacity(n_chunks as usize + usize::from(n_chunks > 1));
@@ -516,7 +558,8 @@ impl WideMoeSchedule {
                     }
                 }
                 (None, 0, scratch, subprogs)
-            };
+            }
+        };
 
         // Populate legacy `plan`/`scratch_layout` fields with a benign placeholder matching rows
         // (never read when `self.v2.is_some()`, whose tiles may be wider than this layout goes).
@@ -538,6 +581,11 @@ impl WideMoeSchedule {
             routed_activation: [None; 2],
             subprogs,
         })
+    }
+
+    /// Whether this schedule selected routed V2 `CompactTrain::fp32_with_layout` programs.
+    pub fn has_v2_compact(&self) -> bool {
+        self.v2_compact.is_some()
     }
 
     /// The shared expert runs in a program without weight banks: neither with the only chunk nor

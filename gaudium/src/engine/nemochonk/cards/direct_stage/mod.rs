@@ -65,8 +65,8 @@ use super::decode_stage_join::{
         PACKED_MAX_LANES, PACKED_MAX_ROWS, PACKED_MIN_LANES,
     },
     require_bf16_join,
-    CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder, BF16_JOIN_ENV, STAGE_ORDER_ENV,
-    UNIFIED_WRITING_MAX_ROWS,
+    CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder,
+    V2MoeBlockCounts, BF16_JOIN_ENV, STAGE_ORDER_ENV, UNIFIED_WRITING_MAX_ROWS,
 };
 use super::prefill_cache::{
     can_use_cached_prefill, CachedPrefillProgram,
@@ -127,8 +127,9 @@ use crate::engine::nemochonk::experts::weights::{
     V2Fp8WeightsPlan,
 };
 use crate::engine::nemochonk::experts::wide::{
-    check_v2_overlap, prefill_chain_from_env, BankStorage, WideMoeOptions,
-    WideMtpSchedule, MAX_WIDE_MOE_ROWS, SRAM_BANK_BUDGET_BYTES, V2_MAX_WIDE_MOE_ROWS, V2_SRAM_BANK_MAX_BYTES,
+    check_v2_overlap, prefill_chain_from_env, BankStorage, WideMoeOptions, WideMtpSchedule,
+    MAX_WIDE_MOE_ROWS, SRAM_BANK_BUDGET_BYTES, V2_COMPACT_MIN_ROWS, V2_MAX_WIDE_MOE_ROWS,
+    V2_SRAM_BANK_MAX_BYTES,
 };
 use crate::engine::nemochonk::recurrent::{
     gdp_dag_predecessors, lower_gate_strided, lower_grid, lower_post, lower_prep,
@@ -219,6 +220,83 @@ fn format_cache_close_line(
         d.hits, d.misses, d.evictions,
         m.hits, m.misses, m.evictions,
     )
+}
+
+/// Classification of one compiled or executed V2 FP8-143 MoE block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum V2MoeProgramKind {
+    /// `rows >= 16` V2 FP8-143 SRAM-B block compiled with routed `CompactTrain::fp32_with_layout`.
+    Routed,
+    /// `rows >= 16` V2 FP8-143 block compiled with static `Operation::Fp32` (capability gate,
+    /// `GAUDIUM_NEMO_V2_COMPACT_MME=0`, paired `D_exp_live <= 640`, or route-arena fallback).
+    StaticWide,
+    /// `rows < 16` single-chunk V2 FP8-143 block compiled with static `Operation::Fp32`.
+    StaticShort,
+}
+
+impl V2MoeProgramKind {
+    pub(crate) fn of(rows: u32, routed: bool) -> Self {
+        if routed {
+            Self::Routed
+        } else if rows >= V2_COMPACT_MIN_ROWS {
+            Self::StaticWide
+        } else {
+            Self::StaticShort
+        }
+    }
+}
+
+/// Cumulative runtime compilation and execution evidence for V2 FP8-143 MoE program selection.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct V2MoeSelectionStats {
+    pub compiled_routed: u64,
+    pub compiled_static_wide: u64,
+    pub compiled_static_short: u64,
+    pub executed_routed: u64,
+    pub executed_static_wide: u64,
+    pub executed_static_short: u64,
+}
+
+impl V2MoeSelectionStats {
+    pub(crate) fn note_compiled(&mut self, kind: V2MoeProgramKind, blocks: u64) {
+        match kind {
+            V2MoeProgramKind::Routed => self.compiled_routed += blocks,
+            V2MoeProgramKind::StaticWide => self.compiled_static_wide += blocks,
+            V2MoeProgramKind::StaticShort => self.compiled_static_short += blocks,
+        }
+    }
+
+    pub(crate) fn note_executed(&mut self, kind: V2MoeProgramKind, blocks: u64) {
+        match kind {
+            V2MoeProgramKind::Routed => self.executed_routed += blocks,
+            V2MoeProgramKind::StaticWide => self.executed_static_wide += blocks,
+            V2MoeProgramKind::StaticShort => self.executed_static_short += blocks,
+        }
+    }
+
+    pub(crate) fn note_compiled_counts(&mut self, counts: V2MoeBlockCounts) {
+        self.compiled_routed += u64::from(counts.routed);
+        self.compiled_static_wide += u64::from(counts.static_wide);
+        self.compiled_static_short += u64::from(counts.static_short);
+    }
+
+    pub(crate) fn note_executed_counts(&mut self, counts: V2MoeBlockCounts) {
+        self.executed_routed += u64::from(counts.routed);
+        self.executed_static_wide += u64::from(counts.static_wide);
+        self.executed_static_short += u64::from(counts.static_short);
+    }
+
+    pub(crate) fn format_close_line(&self, rank: usize, route_arena_bytes: u64) -> String {
+        format!(
+            "[stage {rank}] v2_moe_selection: compiled_routed={} compiled_static_wide={} compiled_static_short={} executed_routed={} executed_static_wide={} executed_static_short={} route_arena_bytes={route_arena_bytes}\n",
+            self.compiled_routed,
+            self.compiled_static_wide,
+            self.compiled_static_short,
+            self.executed_routed,
+            self.executed_static_wide,
+            self.executed_static_short,
+        )
+    }
 }
 
 /// Emits one complete newline-terminated diagnostic record in a single `write_all` call so
@@ -607,6 +685,8 @@ pub struct DirectStageBackend {
     decode_packed_cache: DecodePackedCache,
     prefill_cache: PreparedProgramCache<PrefillProgramKey, CachedPrefillProgram>,
     wide_moe_cache: PreparedProgramCache<WideMoeCacheKey, Vec<PreparedDag>>,
+    wide_moe_v2_kinds: BTreeMap<WideMoeCacheKey, V2MoeProgramKind>,
+    v2_moe_selection: V2MoeSelectionStats,
     mtp_cache: PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
     bypass_decode_cache: bool,
     packed_step_enabled: bool,

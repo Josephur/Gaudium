@@ -13,6 +13,7 @@
 //!    direct_kernel_sources`. It records nothing unless every object is built from the current
 //!    source and has a pinned text.
 
+use g2cf_exec::kernel::Kernel;
 use g2cf_proto::crypto::sha384;
 use gaudium::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,6 +152,9 @@ fn checked(
     let mut out = BTreeMap::new();
     for object in objects {
         let data = fs::read(kernels.join(object)).unwrap_or_else(|e| panic!("{object}: {e}"));
+        if let Err(e) = Kernel::elf(&data, ".text") {
+            stale.push(format!("{object}: Kernel::elf rejected .text: {e}"));
+        }
         if let Some(at) = stale_s0(section(&data, ".text", object)) {
             stale.push(format!("{object}: {at:#x} reads S0 right behind a move into it"));
         }
@@ -293,6 +297,82 @@ fn checkout_directory_named_direct_does_not_pull_in_non_direct_kernels() {
     assert_eq!(
         objects,
         BTreeSet::from(["direct_only_gaudi2.o".to_string(), "lbf16_only_gaudi2.o".to_string()])
+    );
+}
+
+#[test]
+fn checked_rejects_an_object_that_kernel_elf_refuses_by_name() {
+    let base = std::env::temp_dir().join(format!(
+        "gaudium-direct-kernel-elf-gate-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let kernels_dir = base.join("kernels");
+    let src_dir = base.join("src");
+    fs::create_dir_all(&kernels_dir).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let src_bytes = b"// test kernel source\n";
+    fs::write(src_dir.join("bad_gaudi2.c"), src_bytes).unwrap();
+
+    // Minimal 32-bit LE ELF with valid `.shstrtab`, `.text` (16 bytes, not a 32-byte VLIW bundle,
+    // so `section()` and SHA-384 pin lookup succeed while `Kernel::elf(&data, ".text")` refuses),
+    // and `.source` matching `bad_gaudi2.c`.
+    let shstrtab = b"\0.shstrtab\0.text\0.source\0";
+    let text_bytes = [0u8; 16];
+    let mut elf = vec![0u8; 52];
+    elf[0..4].copy_from_slice(b"\x7fELF");
+    elf[4] = 1; // ELFCLASS32
+    elf[5] = 1; // ELFDATA2LSB
+    elf[6] = 1; // EV_CURRENT
+    let shstr_off = elf.len() as u32;
+    elf.extend_from_slice(shstrtab);
+    while elf.len() % 4 != 0 {
+        elf.push(0);
+    }
+    let text_off = elf.len() as u32;
+    elf.extend_from_slice(&text_bytes);
+    let src_off = elf.len() as u32;
+    elf.extend_from_slice(src_bytes);
+    while elf.len() % 4 != 0 {
+        elf.push(0);
+    }
+    let shoff = elf.len() as u32;
+    let push_shdr = |buf: &mut Vec<u8>, name: u32, sh_type: u32, offset: u32, size: u32| {
+        let start = buf.len();
+        buf.resize(start + 40, 0);
+        buf[start..start + 4].copy_from_slice(&name.to_le_bytes());
+        buf[start + 4..start + 8].copy_from_slice(&sh_type.to_le_bytes());
+        buf[start + 16..start + 20].copy_from_slice(&offset.to_le_bytes());
+        buf[start + 20..start + 24].copy_from_slice(&size.to_le_bytes());
+    };
+    push_shdr(&mut elf, 0, 0, 0, 0);
+    push_shdr(&mut elf, 1, 3, shstr_off, shstrtab.len() as u32);
+    push_shdr(&mut elf, 11, 1, text_off, text_bytes.len() as u32);
+    push_shdr(&mut elf, 17, 1, src_off, src_bytes.len() as u32);
+    elf[32..36].copy_from_slice(&shoff.to_le_bytes());
+    elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+    elf[48..50].copy_from_slice(&4u16.to_le_bytes());
+    elf[50..52].copy_from_slice(&1u16.to_le_bytes());
+
+    fs::write(kernels_dir.join("bad_gaudi2.o"), &elf).unwrap();
+    let text_pin: String = sha384(&text_bytes).iter().map(|b| format!("{b:02x}")).collect();
+    let objects = BTreeSet::from(["bad_gaudi2.o".to_string()]);
+    let pins = BTreeSet::from([text_pin]);
+
+    let panicked = std::panic::catch_unwind(|| {
+        let _ = checked(&kernels_dir, &src_dir, &objects, &pins);
+    });
+    let _ = fs::remove_dir_all(&base);
+    let err = panicked.expect_err("checked() must fail when Kernel::elf rejects .text");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("bad_gaudi2.o") && msg.contains("Kernel::elf"),
+        "expected named Kernel::elf rejection, got: {msg}"
     );
 }
 
