@@ -777,7 +777,7 @@ pub(super) fn print_tail() {
          \x20                       expert slots with Compact MME trains that skip empty slots and clip\n\
          \x20                       partial slot rows when both MME controllers support SRAM-B and pitches;\n\
          \x20                       joined writing plans keep single-chunk blocks embedded static\n\
-         \x20                       (default 1; set 0 to force static FP32 products),\n\
+         \x20                       (default 0 for static FP32 products, set 1 to test routing),\n\
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\

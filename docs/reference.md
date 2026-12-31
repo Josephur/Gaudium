@@ -2193,7 +2193,7 @@ Generate options:
                         expert slots with Compact MME trains that skip empty slots and clip
                         partial slot rows when both MME controllers support SRAM-B and pitches;
                         joined writing plans keep single-chunk blocks embedded static
-                        (default 1; set 0 to force static FP32 products),
+                        (default 0 for static FP32 products, set 1 to test routing),
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing

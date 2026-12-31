@@ -526,16 +526,15 @@ const _: () = {
     assert!(g2cf_proto::mme_indirect::CAP_COMPACT_ROWS_128 == 1 << 14);
 };
 
-/// Environment variable controlling routed V2 FP8-143 `SRAM-B` `CompactTrain::fp32_with_layout`
-/// (`1` or unset = enabled when both MME controllers advertise the required capabilities;
-/// `0` = force static `Operation::Fp32` fallback). Any other non-empty value fails closed pre-open.
+/// Opt in to routed V2 FP8-143 SRAM-B products on capable MME controllers.
+/// Static products remain the default. Routing slowed Nano prefill in #1606.
 pub const V2_COMPACT_MME_ENV: &str = "GAUDIUM_NEMO_V2_COMPACT_MME";
 
 /// Parses [`V2_COMPACT_MME_ENV`], failing closed on any value outside `{"0", "1"}`.
 pub fn parse_v2_compact_mme_env(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        None | Some("1") => Ok(true),
-        Some("0") => Ok(false),
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
         Some(other) => Err(format!(
             "{V2_COMPACT_MME_ENV}={other:?} is invalid; expected 0 or 1"
         )),

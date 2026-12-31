@@ -159,7 +159,11 @@ image, put the SDK's configuration with the larger area beside it as
 more often and is slower.
 
 NemoChonk (`--nemochonk-direct`) prefers the G2R1 `sram-b` MME profile when
-staged and falls back to `reports` otherwise. When both MME controllers
+staged and falls back to `reports` otherwise. The default for V2 FP8-143
+experts is static FP32 products, including on controllers that support routing.
+The one-card Nano comparison in #1606 found that routing slowed prompt reading.
+Set `GAUDIUM_NEMO_V2_COMPACT_MME=1` to test routing on the same firmware.
+When both MME controllers
 advertise `CAP_COMPACT_SRAM_B` and `CAP_COMPACT_PITCHES` (and
 `CAP_COMPACT_ROWS_128` for 64-row slots), `16+`-row `WideMoeSchedule` passes
 route V2 FP8-143 `SRAM-B` expert slots with `CompactTrain` trains that skip
@@ -170,8 +174,8 @@ widths (if pinned programs exhaust the pool with no eligible idle table holders
 left, preparation fails with `CompactTableSpace`; static fallback applies at
 capability, environment, or route-arena planning time). Joined writing plans
 keep single-chunk blocks (`top_k = 10` up to `4 × 4` packed lanes/rows or 16
-unified rows; `nc_route_gaudi2.o` admits `top_k` in `1..=12`) embedded static;
-set `GAUDIUM_NEMO_V2_COMPACT_MME=0` to force static FP32 products on all widths.
+unified rows, `nc_route_gaudi2.o` admits `top_k` in `1..=12`) embedded static.
+Set `GAUDIUM_NEMO_V2_COMPACT_MME=0` or remove the setting to restore the default.
 At teardown each stage logs `v2_moe_prefill`, `v2_moe_writing` and
 `v2_moe_selection` counts alongside `route_arena_bytes`.
 

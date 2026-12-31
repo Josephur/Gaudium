@@ -2105,10 +2105,19 @@ fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly(
 
     // 0. Fail-closed `GAUDIUM_NEMO_V2_COMPACT_MME` parser & observable stage route labels
     //    (including asymmetric controller capabilities and missing `CAP_COMPACT_ROWS_128`):
-    assert_eq!(parse_v2_compact_mme_env(None), Ok(true));
-    assert_eq!(parse_v2_compact_mme_env(Some("")), Ok(true));
-    assert_eq!(parse_v2_compact_mme_env(Some("1")), Ok(true));
-    assert_eq!(parse_v2_compact_mme_env(Some("0")), Ok(false));
+    for raw in [None, Some(""), Some("  "), Some("0"), Some(" 0 ")] {
+        let enabled = parse_v2_compact_mme_env(raw).unwrap();
+        assert!(!enabled, "{raw:?} must keep static products");
+        for rows in [32, 64] {
+            assert_eq!(
+                v2_compact_route_reason(true, enabled, [sram_b_caps; 2], rows),
+                "static_env_off"
+            );
+        }
+    }
+    for raw in ["1", " 1 "] {
+        assert_eq!(parse_v2_compact_mme_env(Some(raw)), Ok(true));
+    }
     for bad in ["2", "true", "false", "auto", "-1"] {
         assert!(parse_v2_compact_mme_env(Some(bad)).is_err(), "{bad} must fail closed");
     }
