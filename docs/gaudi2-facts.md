@@ -384,7 +384,7 @@ Rules:
 - **Evidence:** B
 - **Date:** 2026-12-31
 - **Fact:** A TPC `bfloat128` holds 128 BF16 elements. A kernel that processes `width / 128` whole vectors skips the final `width % 128` elements unless it handles them separately.
-- **What to do:** Track token count separately from row stride. Check every consumer. `ga_argmax_gaudi2.c` handles a remainder, while `samp_gaudi2.c` and `direct_row_list_gaudi2.c` walk whole vectors. For `Gemm::bf16_long_nk`, round the output width up to a multiple of 128 with checked arithmetic and exclude the extra positions from token selection. A zero logit beats every negative logit.
+- **What to do:** At bring-up, divide the vocabulary and hidden widths by 128 and check each remainder. Round the output of `Gemm::bf16_long_nk` up with checked arithmetic. Keep the true token count through argmax, sampling, candidate lists and host reads. A zero score in a padded column beats every negative score. Test with the winner in the last valid lane and larger values in the padding. `ga_argmax_gaudi2.c` masks the remainder. Check the whole-vector loops in `samp_gaudi2.c` and `direct_row_list_gaudi2.c` separately.
 - **Numbers:** 256 bytes per vector. A row of 129 scores needs two vectors and has 127 padding positions.
 - **Source:** Intel [TPC C supported data types](https://docs.habana.ai/en/latest/TPC/TPC_C_Language_Spec/Supported_Data_Types.html), built-in vectors (B). Consumers in `kernels/tpc/` and `packed_columns` in G2CFirm-SDK `0b5d0ef` (`crates/g2cf-mme-desc/src/geometry.rs`).
 
@@ -394,21 +394,21 @@ Rules:
 - **State:** verified
 - **Evidence:** B
 - **Date:** 2026-12-31
-- **Fact:** Tensor loads outside the descriptor bounds return the configured padding value. A padded column inside the descriptor is an ordinary element. The TPC cannot infer the logical end of the vocabulary from that column.
-- **What to do:** Put the product in scratch and write the masked scores to a separate output. For ordered reuse, the SDK requires a declared span and a write that fully covers each overlapping earlier view. Each earlier view must belong to an ancestor in the graph. The operation doing the write cannot also read the bytes it replaces.
-- **Numbers:** With 129 tokens in a 256-column descriptor, columns 129 through 255 are in bounds (zero-based).
-- **Source:** Intel [TPC programming model](https://docs.habana.ai/en/latest/TPC/TPC_User_Guide/TPC_Programming_Model.html), tensor access (B). Graph rule in G2CFirm-SDK `0b5d0ef`, `crates/g2cf-exec/src/packets/dag/validate.rs` (`check_reuse`).
+- **Fact:** The descriptor determines the bounds of a tensor load (G2-013). Padding inside those bounds is ordinary data. A reader that supports a row pitch can see only the valid prefix of each row without copying the scores. The kernel must honor the logical width and handle the final partial vector.
+- **What to do:** For `r > 1` rows of `n` valid elements stored `p >= n` elements apart, use size `[n, r]` and stride `[1, p]` where the launch contract allows it. Use stride zero for a singleton outer dimension. Check the span and reject overflow. Mask invalid lanes before a reduction even if the configured padding is zero. If a separate masking pass is necessary, write to a distinct output. The SDK forbids overwriting data read by that operation. To reuse earlier views, declare the span and fully overwrite each overlapping view. Its producer must be an ancestor in the graph.
+- **Numbers:** Two rows of 129 scores at pitch 256 span `(2 - 1) × 256 + 129 = 385` elements. Row two starts at element 256. A dense reshape to width 129 would read the 127 padded elements of row one as data.
+- **Source:** Intel [TPC programming model](https://docs.habana.ai/en/latest/TPC/TPC_User_Guide/TPC_Programming_Model.html), tensor access (B). G2CFirm-SDK `0b5d0ef`, `crates/g2cf-exec/src/tpc/launch.rs` (`footprint`) and `crates/g2cf-exec/src/packets/dag/validate.rs` (`check_reuse`). See `kernels/tpc/ga_argmax_gaudi2.c` for a reader using `get_dim_size`. This describes a layout contract. Verify each reader on the card.
 
 
-### [G2-039] Does a BF16 mask addition preserve all valid scores?
+### [G2-039] Adding negative zero can change valid BF16 scores
 - **Category:** correctness
-- **State:** suspected
-- **Evidence:** D
+- **State:** verified
+- **Evidence:** A
 - **Date:** 2026-12-31
-- **Fact:** With round-to-nearest and gradual underflow, adding negative zero should preserve every finite BF16 input, including both signed zeros. A kernel that flushes subnormals or changes zero signs can break bitwise agreement.
-- **What to do:** Before using a flat add for masking, compare raw BF16 output bits on the card with the unmasked scores. Exercise both signs of zero, subnormals, normal values and the boundary between real and padded columns. Check the padded columns separately.
-- **Numbers:** Negative zero is `0x8000`. The smallest positive subnormal is `0x0001` and the smallest positive normal is `0x0080`.
-- **Source:** Arithmetic inference from the BF16 element addition in `kernels/tpc/direct_df_add_gaudi2.c`. Device validation tracked in #1559.
+- **Fact:** A Gaudi 2 TPC pass that loaded BF16 values, added negative zero and stored BF16 changed every tested subnormal. For example, `0x0001` became `0x0000`. Normal values, both signed zeros and infinities kept their bits. NaNs stayed NaN. The test did not isolate the load, arithmetic or store, or cover FP32.
+- **What to do:** When valid logits must retain their bits, bound each reader to the valid width (G2-037 and G2-038) or test a bit-preserving copy or selection. Check raw bits including subnormals and signed zeros. Measure any extra pass on the actual shape, even when the padding is small.
+- **Numbers:** One card, 248,192 BF16 elements per row. With one row, 1,016 of 1,016 subnormals changed and 246,248 normals matched. With 16 rows, 15,494 of 15,494 subnormals changed and 3,939,584 normals matched. The extra pass took 127 µs and 137 µs respectively, measured from the difference between sequences of 40 and 8 passes divided by 32 (best of three for each sequence). These timings include the kernel work.
+- **Source:** [Card comparison in #1587](https://github.com/Josephur/Gaudium/issues/1587), `direct_df_add_gaudi2.c` with `0x8000` on valid entries. Test at `430cf6b99`, `gaudium/src/engine/qwen3/direct/tail_card.rs`, timing helper in `gaudium/src/engine/direct_vit/card_tests.rs`.
 
 
 ### [G2-040] Rejected assumption about padding with a finite negative score
