@@ -136,24 +136,74 @@ pub(super) fn prepare_projection(
     .map_err(err)
 }
 
+/// How one prepared program runs and is released, and what its caller learns. `Device` does it on
+/// the card. The host tests have a device without one, so that they take the same way.
+trait Dispatch {
+    type Program;
+    /// The last look before the program starts: not cancelled, and the card is still ours.
+    fn ready(&self) -> Result<()>;
+    fn execute(&mut self, kind: &str, program: &Self::Program) -> Result<()>;
+    fn release(&mut self, program: Self::Program) -> Result<()>;
+
+    // TODO(proof #1217): a program is released exactly once, whether it ran or not.
+    fn run_released(&mut self, kind: &str, program: Self::Program) -> Result<()> {
+        let run = self.ready().and_then(|()| self.execute(kind, &program));
+        // A failed release must end the whole session even when a client
+        // cancelled between preparation and dispatch.
+        self.release(program).and(run)
+    }
+
+    fn run_projection(&mut self, place: &Tile, program: Self::Program) -> Result<()> {
+        self.run_released("host projection", program)
+            .map_err(|e| place.failed(e))
+    }
+}
+
+/// The rows of one host projection, to name in an error.
+struct Tile<'a> {
+    key: &'a str,
+    first: u32,
+    count: usize,
+}
+
+impl Tile<'_> {
+    // TODO(proof #1217): a cancellation leaves every context unchanged, so its callers still know it.
+    fn failed(&self, e: String) -> String {
+        if e == CANCELLED {
+            return e;
+        }
+        let Self { key, first, count } = self;
+        format!("image projection {key} at {first}+{count}: {e}")
+    }
+}
+
+impl Dispatch for Device<'_> {
+    type Program = g2cf_exec::runtime::dag::PreparedDag;
+    fn ready(&self) -> Result<()> {
+        self.check()
+    }
+    fn execute(&mut self, kind: &str, program: &Self::Program) -> Result<()> {
+        match &mut self.marked {
+            Some(marked) => marked
+                .run_checked(self.session, kind, program)
+                .map_err(err),
+            None => direct_trace::run_drained(self.session, &[program]).map_err(err),
+        }
+    }
+    fn release(&mut self, program: Self::Program) -> Result<()> {
+        self.session.release(program).map_err(err)
+    }
+}
+
 impl Device<'_> {
     pub fn check(&self) -> Result<()> {
         if (self.cancelled)() {
-            return Err("image request cancelled".into());
+            return Err(CANCELLED.into());
         }
         self.owner.lease.before_program()
     }
     pub fn run(&mut self, kind: &str, program: g2cf_exec::runtime::dag::PreparedDag) -> Result<()> {
-        let run = self.check().and_then(|()| match &mut self.marked {
-            Some(marked) => marked
-                .run_checked(self.session, kind, &program)
-                .map_err(err),
-            None => direct_trace::run_drained(self.session, &[&program]).map_err(err),
-        });
-        let release = self.session.release(program).map_err(err);
-        // A failed release must end the whole session even when a client
-        // cancelled between preparation and dispatch.
-        release.and(run)
+        self.run_released(kind, program)
     }
     pub fn linear(&mut self, key: &str, x: &[f32]) -> Result<Vec<f32>> {
         let key = format!("{key}.weight");
@@ -237,15 +287,15 @@ impl Device<'_> {
                 count,
                 [self.input.span(), w.buf.span(), self.output.span()],
             )?;
-            let context = |e: String| format!("image projection {key} at {first}+{count}: {e}");
+            let place = Tile { key, first, count };
             let t = std::time::Instant::now();
             let program = prepare_projection(self.session, count, std::iter::once(m), None, |_| {
                 Ok(vec![node])
             })
-            .map_err(context)?;
+            .map_err(|e| place.failed(e))?;
             self.counts.vae_prepare_us += t.elapsed().as_micros();
             let t = std::time::Instant::now();
-            self.run("host projection", program).map_err(context)?;
+            self.run_projection(&place, program)?;
             self.counts.vae_run_us += t.elapsed().as_micros();
             let t = std::time::Instant::now();
             let raw = self
@@ -783,9 +833,7 @@ impl ResidentSession<'_> {
                 let observation = dev.observation(sample);
                 progress(step + 1, sigmas.len() - 1, observation)?;
             }
-            if screen.is_some() {
-                dev.programs.report();
-            }
+            dev.programs.report();
             dev.release_programs()?;
             live.set_phase("decode", "decoding RGBA");
             dev.check()?;
@@ -802,17 +850,22 @@ impl ResidentSession<'_> {
             dev.check()?;
             Ok(png)
         })();
-        let result = dev.release_programs().and(result);
-        live.end_request_with(if result.is_ok() {
-            "complete"
-        } else if cancel() {
-            "cancelled"
-        } else {
-            "error"
-        });
-        live.set_phase("idle", "image weights resident");
-        result
+        dev.programs.report_unfinished();
+        let released = dev.release_programs();
+        end_render(live, released, result)
     }
+}
+
+/// Reports how a render ended. It has no way to ask whether its request was stopped since.
+fn end_render<T>(
+    live: &crate::live_report::LiveReporter,
+    released: Result<()>,
+    result: Result<T>,
+) -> Result<T> {
+    let result = released.and(result);
+    live.end_request_with(outcome(&result));
+    live.set_phase("idle", "image weights resident");
+    result
 }
 
 type Sample = (std::time::Instant, Vec<u8>);
@@ -839,7 +892,7 @@ impl Device<'_> {
                     .ok_or("reference encoder not loaded")?
                     .encode(self.session, None, &refs, self.cancelled)
                     .map_err(|e| format!("reference encoder: {e}"))?
-                    .ok_or("cancelled during reference encoding")?
+                    .ok_or(CANCELLED)?
             };
             let prefix = prompt.encode(self, r, &visual)?;
             self.check()?;

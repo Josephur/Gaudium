@@ -1950,6 +1950,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `fact_depths.py`: One fact at 12 depths of one long prompt: make the prompts, ask them of a server, pair two weight formats
 - `host_gap.py`: Streaming runs for the host-gap baseline (docs/measurements/host-gap/README.md)
 - `host_gap_report.py`: Summarises a host-gap baseline run (docs/measurements/host-gap/README.md)
+- `image_replay_check.py`: Check that Qwen-Image program replay changes no picture: matched renders, serving, cancellation and lanes
 - `live_lanes.py`: Check engine JSONL records against independent streaming client intervals
 - `live_phases.py`: Check that one engine process was seen in every required phase, also in phases shorter than the dashboard's interval
 - `max_context.py`: Ask a served model the longest prompt its context takes, without drafts and with them, and judge the replies
