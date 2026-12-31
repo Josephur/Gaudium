@@ -847,9 +847,11 @@ pub(super) fn print_tail() {
          \x20                       no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers\n\
          \x20                       on a private copy of their staged Reports profile with the SDK's wide patch if\n\
          \x20                       the plan with 96 MiB more on the card fits, and in the common area with a line\n\
-         \x20                       in the log if not. On the same conditions, Nano with MTP and an FP8 index\n\
-         \x20                       can also use the wide area for two to four lanes with 1,024-row tiles, no\n\
-         \x20                       mixer split, slot height 32 and pool pinning off. Conflicting overrides\n\
+         \x20                       in the log if not. On the same conditions, loads with MTP, a full FP8 draft\n\
+         \x20                       head and an FP8 index also use the wide area with 1,024-row tiles, no mixer\n\
+         \x20                       split, slot height 32 and pool pinning off for two to four lanes on one-card\n\
+         \x20                       Nano or (on a staged Reports or SramB profile) two or more lanes on four-card\n\
+         \x20                       Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides\n\
          \x20                       keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8\n\
          \x20                       prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer\n\

@@ -761,6 +761,7 @@ fn command(args: &[String]) -> Result<(), String> {
         settings,
         // Every load of this runner stays in the common command area, on the profile of its job.
         wide_profile: None,
+        preserve_sram_b: false,
     };
     let clock = Instant::now();
     let root = run.root.canonicalize().map_err(|e| e.to_string())?;

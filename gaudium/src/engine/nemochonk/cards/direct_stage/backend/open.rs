@@ -496,7 +496,7 @@ impl DirectStageBackend {
             64,
         );
         write_stage_stderr_line(&format!(
-            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes})\n",
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
             arena.rank,
             if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
             raw_mme_pair_caps[0],
@@ -511,6 +511,8 @@ impl DirectStageBackend {
             arena.moe_sram,
             arena.moe_extra.map_or(0, |sp| sp.bytes()),
             report.moe_v2_saved_bytes,
+            session.shared_bytes(),
+            session.free_command_pages(),
         ));
         if let Some(p) = &arena.packed {
             write_stage_stderr_line(&format!(

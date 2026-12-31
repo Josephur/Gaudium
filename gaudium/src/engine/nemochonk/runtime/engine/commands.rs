@@ -1,36 +1,48 @@
 //! Resolve the command area of a load. Its formats are settled before: no area changes one.
 use super::*;
 use crate::engine::direct_owner::{nemo_area, CommandArea, NemoArea};
-use crate::engine::nemochonk::cards::prefill_cache::LANE_TILES;
+use crate::engine::nemochonk::cards::prefill_cache::{ADAPTIVE_ENV, LANE_TILES};
 use crate::engine::nemochonk::cards::stage_loader::{BF16_JOIN_ENV, WIDE_TILES_MEASURED_CTX};
-use crate::engine::nemochonk::spec::KvCacheFormat;
+use crate::engine::nemochonk::spec::{IndexerCacheFormat, KvCacheFormat};
 use crate::engine::shared::nic_profile::Wide;
 
 /// Keep the profile and the planning scope alive until the last worker reports Ready.
 pub(crate) struct Commands<T> {
     pub area: Option<CommandArea>,
     pub copy: Option<Wide>,
+    pub preserve_sram_b: bool,
     pub plan: T,
 }
 
 // The engine sees the context per lane after the server has divided the total.
-// TODO(proof #1217): neither overflow nor a total above the measured limit may enable a multi-lane plan.
-fn measured_total(cfg: &Qwen3Config) -> bool {
-    cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= WIDE_TILES_MEASURED_CTX)
+// TODO(proof #1217): neither overflow nor a per-slot or total context above the measured limit may enable a multi-lane plan.
+fn measured_total(cfg: &Qwen3Config, cards: usize) -> bool {
+    let limit = WIDE_TILES_MEASURED_CTX.saturating_mul((cards.max(1)) as u64);
+    cfg.max_ctx <= WIDE_TILES_MEASURED_CTX
+        && cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= limit)
 }
 
-fn conflicting_tiles(get: impl Fn(&str) -> Option<String>) -> bool {
-    LANE_TILES.iter().copied().chain([(PREFILL_ROWS_ENV, "1024")]).any(|(key, word)| {
-        get(key).is_some_and(|s| !s.trim().is_empty() && s.trim() != word)
-    })
+fn conflicting_tiles(cards: usize, get: impl Fn(&str) -> Option<String>) -> bool {
+    LANE_TILES
+        .iter()
+        .copied()
+        .chain([(PREFILL_ROWS_ENV, "1024")])
+        .chain((cards > 1).then_some((ADAPTIVE_ENV, "0")))
+        .any(|(key, word)| get(key).is_some_and(|s| !s.trim().is_empty() && s.trim() != word))
 }
 
-pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
+pub(super) fn common_reason(cfg: &Qwen3Config, cards: usize) -> &'static str {
     if std::env::var_os(crate::engine::direct_owner::NEMO_WIDE).is_some() {
         "disabled by GAUDIUM_NEMO_WIDE_COMMANDS=0"
-    } else if !measured_total(cfg) {
-        "total context across lanes exceeds 262144"
-    } else if conflicting_tiles(|key| std::env::var(key).ok()) {
+    } else if !measured_total(cfg, cards) {
+        if cards <= 1 {
+            "total context across lanes exceeds 262144"
+        } else if cfg.max_ctx > WIDE_TILES_MEASURED_CTX {
+            "per-slot context exceeds 262144"
+        } else {
+            "total context across lanes exceeds 262144 per card"
+        }
+    } else if conflicting_tiles(cards, |key| std::env::var(key).ok()) {
         "explicit tile settings"
     } else {
         "load, profile or placement outside the wide plan"
@@ -38,19 +50,31 @@ pub(super) fn common_reason(cfg: &Qwen3Config) -> &'static str {
 }
 
 /// Whether several lanes may take the larger command area: a load of the formats it was measured with, FP8
-/// experts and a full FP8 draft head, on that model.
+/// experts, a full FP8 draft head, and FP8 trunk and MTP indexers, on one-card Nano (`2..=4` lanes) or
+/// four-card Flash (`>= 2` lanes without a hardcoded slot cap).
 // The answer depends on the formats of the load and never changes them.
 fn lanes_measured(
-    cfg: &Qwen3Config, spec: &NemoChonkSpec, formats: &StageFormats, mtp: bool,
+    cfg: &Qwen3Config, spec: &NemoChonkSpec, cards: usize, formats: &StageFormats, mtp: bool,
+    indexer: Option<IndexerCacheFormat>,
     get: impl Fn(&str) -> Option<String>,
 ) -> bool {
     use crate::engine::step_opts::DraftHead;
-    use crate::decisions::KvDtype;
-    if !(2..=4).contains(&cfg.lanes) || !measured_total(cfg) || !mtp || spec.mtp.is_none()
-        || (spec.dim, spec.num_blocks, spec.num_moe_blocks()) != (3072, 40, 28)
-        || cfg.indexer_kv_dtype == Some(KvDtype::KvBf16)
+    let lanes_ok = match cards {
+        1 => (2..=4).contains(&cfg.lanes)
+            && (spec.dim, spec.num_blocks, spec.num_moe_blocks()) == (3072, 40, 28),
+        4 => cfg.lanes >= 2
+            && (spec.dim, spec.num_blocks, spec.num_moe_blocks()) == (5632, 52, 36),
+        _ => false,
+    };
+    let state = spec
+        .default_state_opts(cfg.max_ctx, cfg.lanes)
+        .with_cache_formats(None, indexer);
+    let fp8_index = [state.indexer_format, state.mtp_indexer_format]
+        == [IndexerCacheFormat::Fp8Group128; 2];
+    if !lanes_ok || !measured_total(cfg, cards) || !mtp || spec.mtp.is_none()
+        || !fp8_index
         || get(BF16_JOIN_ENV).as_deref() == Some("1")
-        || conflicting_tiles(get)
+        || conflicting_tiles(cards, get)
     {
         return false;
     }
@@ -66,30 +90,46 @@ fn lanes_measured(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_commands<T>(
     cfg: &Qwen3Config, spec: &NemoChonkSpec, cards: usize, reader: bool, mtp: bool,
-    kv: KvCacheFormat, formats: &StageFormats, launch: bool,
+    kv: KvCacheFormat, indexer: Option<IndexerCacheFormat>, formats: &StageFormats, launch: bool,
     plan: impl Fn() -> Result<T, String>,
 ) -> Result<Commands<T>, String> {
     let lanes = cfg.lanes as usize;
     let measured = wide_tiles_measured(cfg, formats, kv)?
-        && (lanes == 1 || lanes_measured(cfg, spec, formats, mtp, |key| {
+        && (lanes == 1 || lanes_measured(cfg, spec, cards, formats, mtp, indexer, |key| {
             std::env::var_os(key).map(|s| s.to_string_lossy().into_owned())
         }));
     let choice = nemo_area(reader, cards, lanes, measured)?;
-    let (available, copy) = match choice {
-        NemoArea::Inherited => return Ok(Commands { area: None, copy: None, plan: plan()? }),
-        NemoArea::Common => (false, None),
-        NemoArea::Offered(_) if !launch && lanes == 1 => (true, None),
-        NemoArea::Offered(root) => match Wide::of_reports(&root) {
-            Ok(copy) => (true, Some(copy)),
+    plan_commands_with_choice(choice, lanes, launch, Wide::of_reports, plan)
+}
+
+fn plan_commands_with_choice<T, E: std::fmt::Display>(
+    choice: NemoArea,
+    lanes: usize,
+    launch: bool,
+    make_wide: impl FnOnce(&Path) -> std::result::Result<Wide, E>,
+    plan: impl Fn() -> Result<T, String>,
+) -> Result<Commands<T>, String> {
+    let (available, copy, sram_b) = match choice {
+        NemoArea::Inherited => {
+            return Ok(Commands { area: None, copy: None, preserve_sram_b: false, plan: plan()? });
+        }
+        NemoArea::InheritedSramB => {
+            return Ok(Commands { area: None, copy: None, preserve_sram_b: true, plan: plan()? });
+        }
+        NemoArea::Common => (false, None, false),
+        NemoArea::Offered { sram_b, .. } if !launch && lanes == 1 => (true, None, sram_b),
+        NemoArea::Offered { root, sram_b } => match make_wide(&root) {
+            Ok(copy) => (true, Some(copy), sram_b),
             Err(e) => {
                 eprintln!("[gaudium] common command area: no copy of {} with more room for commands ({e})", root.display());
-                (false, None)
+                (false, None, sram_b)
             }
         },
     };
     let (area, plan) = CommandArea::choose_for_lanes(available, lanes, plan)?;
     let copy = copy.filter(|_| area.wide() > 0);
-    Ok(Commands { area: Some(area), copy, plan })
+    let preserve_sram_b = sram_b && copy.is_none();
+    Ok(Commands { area: Some(area), copy, preserve_sram_b, plan })
 }
 
 #[cfg(test)]
@@ -120,15 +160,16 @@ mod tests {
         let pair = pair(WeightPrecision::HybridMoeFp8, DraftHead::Fp8);
         for lanes in 1..=5 {
             let mut cfg = config(lanes);
-            assert_eq!(lanes_measured(&cfg, &nano, &pair, true, |_| None), (2..=4).contains(&lanes));
+            assert_eq!(lanes_measured(&cfg, &nano, 1, &pair, true, None, |_| None), (2..=4).contains(&lanes));
             assert!(wide_tiles_measured(&cfg, &pair, KvCacheFormat::Bf16).unwrap());
             assert!(!wide_tiles_measured(&cfg, &pair, KvCacheFormat::Fp8Group128F32Scale).unwrap());
             cfg.max_ctx += 1;
-            assert!(!lanes_measured(&cfg, &nano, &pair, true, |_| None));
+            assert!(!lanes_measured(&cfg, &nano, 1, &pair, true, None, |_| None));
             cfg.max_ctx = u64::MAX;
-            assert!(!measured_total(&cfg));
+            assert!(!measured_total(&cfg, 1));
+            assert!(!measured_total(&cfg, 4));
         }
-        let mut cfg = config(4);
+        let cfg = config(4);
         for other in [
             StageFormats::BF16,
             super::tests::pair(WeightPrecision::HybridMoeFp8, DraftHead::Bf16),
@@ -136,18 +177,115 @@ mod tests {
             super::tests::pair(WeightPrecision::Bf16, DraftHead::Fp8),
             super::tests::pair(WeightPrecision::Fp8, DraftHead::Fp8),
         ] {
-            assert!(!lanes_measured(&cfg, &nano, &other, true, |_| None), "{other:?}");
+            assert!(!lanes_measured(&cfg, &nano, 1, &other, true, None, |_| None), "{other:?}");
         }
-        assert!(!lanes_measured(&cfg, &flash_spec_for_tests(), &pair, true, |_| None));
-        assert!(!lanes_measured(&cfg, &nano, &pair, false, |_| None));
+        assert!(!lanes_measured(&cfg, &flash_spec_for_tests(), 1, &pair, true, None, |_| None));
+        assert!(!lanes_measured(&cfg, &nano, 1, &pair, false, None, |_| None));
         for (name, value) in [(PREFILL_TILE_ENV, "4096"), (PREFILL_ROWS_ENV, "auto"),
             (PREFILL_SLOT_H_ENV, "64"), (PREFILL_POOL_PIN_ENV, "1"),
             ("GAUDIUM_NEMO_PREFILL_SPLIT_MIXER", "1"), (BF16_JOIN_ENV, "1")]
         {
-            assert!(!lanes_measured(&cfg, &nano, &pair, true, |k| (name == k).then(|| value.into())));
+            assert!(!lanes_measured(&cfg, &nano, 1, &pair, true, None, |k| (name == k).then(|| value.into())));
         }
-        cfg.indexer_kv_dtype = Some(crate::decisions::KvDtype::KvBf16);
-        assert!(!lanes_measured(&cfg, &nano, &pair, true, |_| None));
+        assert!(!lanes_measured(&cfg, &nano, 1, &pair, true, Some(IndexerCacheFormat::Bf16), |_| None));
+
+        // Four-card Flash admits any lanes >= 2 within 262,144 context per slot and 1,048,576 total context.
+        let flash = flash_spec_for_tests();
+        let flash_settings = FormatSettings::default().with_draft_head(Some(DraftHead::Fp8), flash.vocab_size).unwrap();
+        let flash_pair = StageFormats::of_load(&flash, WeightPrecision::HybridMoeFp8, flash_settings).unwrap().0;
+        for bad_cards in [2usize, 3, 8] {
+            let mut fcfg = Qwen3Config::new("model".into(), "kernels".into());
+            fcfg.precision = WeightPrecision::HybridMoeFp8;
+            fcfg.lanes = 8;
+            fcfg.max_ctx = 16_384;
+            assert!(!lanes_measured(&fcfg, &flash, bad_cards, &flash_pair, true, None, |_| None), "cards={bad_cards}");
+        }
+        let mut nano4 = Qwen3Config::new("model".into(), "kernels".into());
+        nano4.precision = WeightPrecision::HybridMoeFp8;
+        nano4.lanes = 8;
+        nano4.max_ctx = 16_384;
+        assert!(!lanes_measured(&nano4, &nano, 4, &pair, true, None, |_| None), "4-card Nano is unmeasured");
+
+        // Adaptive multi-card prefill tile (512-row short tiles) stays on the common area until separately qualified.
+        let mut fcfg_adapt = Qwen3Config::new("model".into(), "kernels".into());
+        fcfg_adapt.precision = WeightPrecision::HybridMoeFp8;
+        fcfg_adapt.lanes = 16;
+        fcfg_adapt.max_ctx = 16_384;
+        assert!(conflicting_tiles(4, |k| (k == ADAPTIVE_ENV).then(|| "1".into())));
+        assert!(!conflicting_tiles(4, |k| (k == ADAPTIVE_ENV).then(|| "0".into())));
+        assert!(!lanes_measured(&fcfg_adapt, &flash, 4, &flash_pair, true, None, |k| (k == ADAPTIVE_ENV).then(|| "1".into())));
+        assert!(lanes_measured(&fcfg_adapt, &flash, 4, &flash_pair, true, None, |k| (k == ADAPTIVE_ENV).then(|| "0".into())));
+
+        // Checkpoint defaults with BF16 trunk or BF16 MTP indexers (without explicit override) stay on the common area
+        // and preserve their selected BF16 indexer formats untouched.
+        let mut flash_bf16_trunk_idx = flash.clone();
+        flash_bf16_trunk_idx.dsa.fp8_indexer = false;
+        assert!(!lanes_measured(&fcfg_adapt, &flash_bf16_trunk_idx, 4, &flash_pair, true, None, |_| None));
+        let trunk_state = flash_bf16_trunk_idx.default_state_opts(16_384, 16).with_cache_formats(None, None);
+        assert_eq!((trunk_state.indexer_format, trunk_state.mtp_indexer_format), (IndexerCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128));
+
+        let mut flash_bf16_mtp_idx = flash.clone();
+        flash_bf16_mtp_idx.mtp.as_mut().unwrap().dsa.fp8_indexer = false;
+        assert!(!lanes_measured(&fcfg_adapt, &flash_bf16_mtp_idx, 4, &flash_pair, true, None, |_| None));
+        let mtp_state = flash_bf16_mtp_idx.default_state_opts(16_384, 16).with_cache_formats(None, None);
+        assert_eq!((mtp_state.indexer_format, mtp_state.mtp_indexer_format), (IndexerCacheFormat::Fp8Group128, IndexerCacheFormat::Bf16));
+        assert!(!lanes_measured(&fcfg_adapt, &flash, 4, &flash_pair, true, Some(IndexerCacheFormat::Bf16), |_| None));
+
+        for lanes in [2u64, 3] {
+            let mut fcfg = Qwen3Config::new("model".into(), "kernels".into());
+            fcfg.precision = WeightPrecision::HybridMoeFp8;
+            fcfg.lanes = lanes;
+            fcfg.max_ctx = WIDE_TILES_MEASURED_CTX;
+            assert!(lanes_measured(&fcfg, &flash, 4, &flash_pair, true, None, |_| None), "lanes={lanes} at 262K/slot");
+            assert!(wide_tiles_measured(&fcfg, &flash_pair, KvCacheFormat::Bf16).unwrap());
+            fcfg.max_ctx = (4 * WIDE_TILES_MEASURED_CTX) / lanes;
+            assert!(!lanes_measured(&fcfg, &flash, 4, &flash_pair, true, None, |_| None), "lanes={lanes} over 262K/slot");
+            assert!(!wide_tiles_measured(&fcfg, &flash_pair, KvCacheFormat::Bf16).unwrap());
+        }
+        for lanes in [1u64, 4, 5, 8, 16, 32] {
+            let mut fcfg = Qwen3Config::new("model".into(), "kernels".into());
+            fcfg.precision = WeightPrecision::HybridMoeFp8;
+            fcfg.lanes = lanes;
+            fcfg.max_ctx = (4 * WIDE_TILES_MEASURED_CTX) / lanes;
+            assert_eq!(lanes_measured(&fcfg, &flash, 4, &flash_pair, true, None, |_| None), lanes >= 4, "lanes={lanes}");
+            if lanes >= 4 {
+                assert!(wide_tiles_measured(&fcfg, &flash_pair, KvCacheFormat::Bf16).unwrap(), "lanes={lanes}");
+            }
+            fcfg.max_ctx += 1;
+            assert!(!lanes_measured(&fcfg, &flash, 4, &flash_pair, true, None, |_| None), "lanes={lanes} over limit");
+        }
+    }
+
+    #[test]
+    fn four_card_flash_fits_wide_command_area_across_full_context_splits() {
+        use crate::engine::nemochonk::cards::{
+            placement::{plan_direct, CardBudget, SpecPlacementOpts},
+            prefill_cache::{pool_pages, TileOptions},
+        };
+        let flash = flash_spec_for_tests();
+        let settings = FormatSettings::default().with_draft_head(Some(DraftHead::Fp8), flash.vocab_size).unwrap();
+        let formats = StageFormats::of_load(&flash, WeightPrecision::HybridMoeFp8, settings).unwrap().0;
+        let cards: Vec<_> = parse_pci_list("01:00.0,02:00.0,03:00.0,04:00.0")
+            .unwrap()
+            .into_iter()
+            .map(CardBudget::test_hl225)
+            .collect();
+        let wide = TileOptions { pool_pages: pool_pages(CommandArea::WIDE), ..TileOptions::default() };
+        for (lanes, per_slot) in [(2u64, 262_144u64), (4, 262_144), (8, 131_072), (16, 65_536), (16, 16_384)] {
+            let opts = SpecPlacementOpts {
+                state: flash.default_state_opts(per_slot, lanes),
+                max_step_rows: 16,
+                tile_rows: 1024,
+                prefix_slots: 0,
+                include_vision: false,
+                include_mtp: true,
+                kernel_code_bytes_per_card: 16 << 20,
+                border_buffers: 2,
+            };
+            let plan = plan_direct(&flash, opts, cards.clone(), None, 0, &formats, wide).unwrap();
+            assert_eq!(plan.stages.len(), 4);
+            assert!(plan.stages.iter().all(|s| s.fits()), "lanes={lanes} per_slot={per_slot}");
+        }
     }
 
     #[test]
@@ -173,6 +311,227 @@ mod tests {
             drop(fallback);
             assert_eq!(CommandArea::wide_for_lanes(), lanes > 1);
         }
+        assert_eq!(CommandArea::chosen(), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn live_probed_budgets_clamp_to_minimum_while_explicit_offline_budgets_stay_intact() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_OVERHEAD};
+        use crate::engine::direct_owner::WIDE_PATCH;
+        use crate::engine::nemochonk::cards::placement::{plan_direct, CardBudget, SpecPlacementOpts};
+        use crate::engine::nemochonk::spec::tests::{make_index_json, FLASH_PARAMS};
+        use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+        use g2cf_exec::firmware::MmeImage;
+        use std::cell::Cell;
+
+        let flash = flash_spec_for_tests();
+        let settings = FormatSettings::default().with_draft_head(Some(DraftHead::Fp8), flash.vocab_size).unwrap();
+        let formats = StageFormats::of_load(&flash, WeightPrecision::HybridMoeFp8, settings).unwrap().0;
+        let pcis = "01:00.0,02:00.0,03:00.0,04:00.0";
+        let pci_addrs = parse_pci_list(pcis).unwrap();
+        let full_cards: Vec<_> = pci_addrs.iter().cloned().map(CardBudget::test_hl225).collect();
+        let drafter = DrafterKind::BuiltInMtp {
+            depth: crate::engine::nemochonk::runtime::drafter::DEFAULT_MTP_DEPTH,
+        };
+        let transport = TransportConfig::default();
+
+        // Find the exact minimax uniform per-card HBM threshold for the 16-lane common (128 MiB)
+        // plan (accounting for stage boundary recutting under tight HBM).
+        let fits_common = |usable: u64| {
+            let uniform: Vec<CardBudget> = full_cards
+                .iter()
+                .map(|b| CardBudget { usable_hbm_bytes: usable, ..b.clone() })
+                .collect();
+            plan_with_readers(
+                &flash, pcis, 16_384, 16, 1024, 32, None, drafter, true,
+                Some(KvCacheFormat::Bf16), None, &transport, Some(uniform), None, &formats,
+            )
+            .is_ok()
+        };
+        let (mut lo, mut hi) = (0u64, full_cards[0].usable_hbm_bytes / 4096);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits_common(mid * 4096) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        let common_min = hi * 4096;
+        let dram_of = |usable: u64| usable + SCAL_OVERHEAD;
+        let fixture_of = |usables: [u64; 4]| {
+            TestFixture::from_cards(
+                &[
+                    ("01:00.0", 0, Some(dram_of(usables[0]))),
+                    ("02:00.0", 1, Some(dram_of(usables[1]))),
+                    ("03:00.0", 2, Some(dram_of(usables[2]))),
+                    ("04:00.0", 3, Some(dram_of(usables[3]))),
+                ],
+                Ok(None),
+            )
+        };
+
+        let dir = std::env::temp_dir().join(format!("gaudium-flash-unequal-{}", std::process::id()));
+        let sram_b_profile = dir.join("sram-b");
+        std::fs::create_dir_all(sram_b_profile.join("images")).unwrap();
+        std::fs::write(sram_b_profile.join("config.json"), "{}").unwrap();
+        std::fs::write(sram_b_profile.join("images/eng_g2cf_mme.bin"), "sram-b-stub").unwrap();
+        std::fs::write(dir.join("params.json"), FLASH_PARAMS).unwrap();
+        std::fs::write(
+            dir.join("consolidated.safetensors.index.json"),
+            make_index_json(&flash.all_tensors(), None),
+        )
+        .unwrap();
+        let mut cfg = Qwen3Config::new(dir.clone(), "kernels".into());
+        cfg.cards = Some(pcis.into());
+        cfg.precision = WeightPrecision::HybridMoeFp8;
+        cfg.step.draft_head = Some(DraftHead::Fp8);
+        cfg.lanes = 16;
+        cfg.max_ctx = 16_384;
+        cfg.spec = Some(SpecConfig {
+            method: SpecMethod::Mtp { tree: None, reference: Vec::new(), draft_vocab: 0 },
+            draft_k: vec![],
+        });
+
+        // 1. Offline explicit unequal budgets (`Some(b)`): preserved untouched where ONLY the
+        // unequal vector fits (rank 2 is 2 GiB below `common_min`, compensated by +8 GiB on the
+        // other three cards), while live probed DRAM (`budgets = None`) clamps to `dram_min` and
+        // refuses cleanly when neither wide nor common fits `dram_min` (#1610).
+        let below_uniform = common_min - (2 << 30);
+        let generous = common_min + (8 << 30);
+        let unequal_offline: Vec<CardBudget> = full_cards
+            .iter()
+            .enumerate()
+            .map(|(i, b)| CardBudget {
+                usable_hbm_bytes: if i == 2 { below_uniform } else { generous },
+                ..b.clone()
+            })
+            .collect();
+        let offline_placed = place_load(&cfg, None, "flash", false, Some(unequal_offline)).unwrap();
+        assert_eq!(
+            offline_placed.per_card_usable(),
+            vec![generous, generous, below_uniform, generous],
+            "explicit offline per-card budgets must be preserved untouched"
+        );
+        assert!(offline_placed.plan.placement.stages.iter().all(|s| s.fits()));
+
+        with_test_probes(fixture_of([generous, generous, below_uniform, generous]), || {
+            assert!(
+                place_load(&cfg, None, "flash", false, None).is_err(),
+                "live probed unequal DRAM below common_min must refuse cleanly before opening any device"
+            );
+            let offered = Cell::new(0usize);
+            let err = plan_commands_with_choice(
+                NemoArea::Offered { root: sram_b_profile.clone(), sram_b: true },
+                16,
+                true,
+                |root| {
+                    offered.set(offered.get() + 1);
+                    Wide::plain(&root.join("images"), g2cf_exec::runtime::dag_override(MmeImage::SramB, true))
+                },
+                || {
+                    plan_with_readers(
+                        &flash, pcis, 16_384, 16, 1024, 32, None, drafter, true,
+                        Some(KvCacheFormat::Bf16), None, &transport, None, None, &formats,
+                    )
+                },
+            );
+            assert!(err.is_err() && offered.get() == 1);
+            assert_eq!(CommandArea::chosen(), None);
+        });
+
+        // 2. Live probed common-only fit (`budgets = None`) with a real `NemoArea::Offered` SramB
+        // wide profile: wide (+96 MiB/card) is offered and staged, fails the uniform `common_min`,
+        // drops the wide copy, falls back to common (`area.wide() == 0`, `preserve_sram_b == true`),
+        // and matches `live_worker::spawn_with_readers` (`dram_min`) stage cuts byte-for-byte (#1610).
+        let roomy = common_min + (4 << 30);
+        with_test_probes(fixture_of([roomy, roomy, common_min, roomy]), || {
+            let offered = Cell::new(0usize);
+            let mut staged_copy_path = None;
+            let cmds = plan_commands_with_choice(
+                NemoArea::Offered { root: sram_b_profile.clone(), sram_b: true },
+                16,
+                true,
+                |root| {
+                    offered.set(offered.get() + 1);
+                    let c = Wide::plain(&root.join("images"), g2cf_exec::runtime::dag_override(MmeImage::SramB, true))?;
+                    staged_copy_path = Some(c.root().to_path_buf());
+                    Ok::<_, Box<dyn std::error::Error>>(c)
+                },
+                || {
+                    plan_with_readers(
+                        &flash, pcis, 16_384, 16, 1024, 32, None, drafter, true,
+                        Some(KvCacheFormat::Bf16), None, &transport, None, None, &formats,
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(offered.get(), 1, "wide profile must actually be offered and tried first");
+            assert_eq!(cmds.area.as_ref().unwrap().wide(), 0, "must fall back to common 128 MiB area");
+            assert!(cmds.copy.is_none(), "temporary wide profile copy must be dropped on fallback");
+            assert!(!staged_copy_path.unwrap().exists(), "dropped wide copy directory must be cleaned up");
+            assert!(cmds.preserve_sram_b, "common fallback on offered SramB must preserve inherited SramB");
+
+            let worker_budgets: Vec<CardBudget> = pci_addrs
+                .iter()
+                .cloned()
+                .map(|pci| CardBudget::from_dram_bytes(pci, dram_of(common_min), false))
+                .collect();
+            let worker_plan = plan_direct(
+                &flash,
+                SpecPlacementOpts {
+                    state: flash.default_state_opts(16_384, 16).with_cache_formats(Some(KvCacheFormat::Bf16), None),
+                    max_step_rows: cmds.plan.placement.stages[0].step_rows.max(4),
+                    tile_rows: 1024,
+                    prefix_slots: 0,
+                    include_vision: false,
+                    include_mtp: true,
+                    kernel_code_bytes_per_card: 16 << 20,
+                    border_buffers: crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env().unwrap(),
+                },
+                worker_budgets,
+                None,
+                0,
+                &formats,
+                PrefillOptions::from_env().unwrap().tiles,
+            )
+            .unwrap();
+            let cuts = |p: &crate::engine::nemochonk::cards::placement::PlacementPlan| {
+                p.stages
+                    .iter()
+                    .map(|s| (s.block_start, s.block_end, s.total_hbm_bytes, s.usable_hbm_bytes))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(cuts(&cmds.plan.placement), cuts(&worker_plan), "admission and worker stage cuts must match");
+        });
+
+        // 3. Live probed wide fit (`budgets = None`) once the tightest card holds `common_min + 96 MiB`:
+        // retains `area.wide() == 96 MiB`, keeps the SramB `config-wide.json` copy alive, and matches worker cuts.
+        let wide_min = common_min + CommandArea::WIDE;
+        with_test_probes(fixture_of([roomy, roomy, wide_min, roomy]), || {
+            let sram_b_wide_patch = g2cf_exec::runtime::dag_override(MmeImage::SramB, true);
+            let cmds = plan_commands_with_choice(
+                NemoArea::Offered { root: sram_b_profile.clone(), sram_b: true },
+                16,
+                true,
+                |root| Wide::plain(&root.join("images"), sram_b_wide_patch),
+                || {
+                    plan_with_readers(
+                        &flash, pcis, 16_384, 16, 1024, 32, None, drafter, true,
+                        Some(KvCacheFormat::Bf16), None, &transport, None, None, &formats,
+                    )
+                },
+            )
+            .unwrap();
+            assert_eq!(cmds.area.as_ref().unwrap().wide(), CommandArea::WIDE);
+            assert!(!cmds.preserve_sram_b);
+            let copy = cmds.copy.as_ref().expect("wide copy must stay alive when wide plan fits");
+            assert_eq!(std::fs::read(copy.root().join(WIDE_PATCH)).unwrap(), sram_b_wide_patch);
+            assert!(cmds.plan.placement.stages.iter().all(|s| s.usable_hbm_bytes == wide_min && s.fits()));
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(CommandArea::chosen(), None);
     }
 }

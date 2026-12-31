@@ -339,6 +339,10 @@ pub struct LiveClusterLaunch {
     /// The profile with the wide command area every stage worker starts on, where the parent chose
     /// that area for the load ([`crate::engine::direct_owner::nemo_area`]); the plan counted on it.
     pub wide_profile: Option<PathBuf>,
+    /// Eligible four-card Flash load on an inherited `SramB` profile keeping the common area
+    /// (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, common HBM fallback, or inherited wide patch): preserve
+    /// the parent's `SramB` environment instead of applying `GAUDIUM_DIRECT_STOCK_CONFIG`.
+    pub preserve_sram_b: bool,
 }
 
 /// Validates requested multi-card transport BEFORE opening any card or spawning workers
@@ -592,6 +596,11 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut children = Vec::with_capacity(n);
     for (rank, info) in resolved.iter().enumerate() {
         let (listener, spath) = sockets.bind(rank)?;
+        let worker_profile = match launch.wide_profile.as_deref() {
+            Some(root) => direct_owner::WorkerProfile::Wide(root),
+            None if launch.preserve_sram_b => direct_owner::WorkerProfile::InheritedSramB,
+            None => direct_owner::WorkerProfile::Default,
+        };
         let child = crate::engine::multi_card::live_bench::spawn_with_grant(
             &exe,
             CARD_WORKER_FLAG,
@@ -602,7 +611,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             &launch.live_tag_prefix,
             grant,
             worker_tiles(launch.lanes, launch.wide_profile.is_some()),
-            launch.wide_profile.as_deref(),
+            worker_profile,
         )?;
         let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);

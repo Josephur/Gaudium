@@ -61,4 +61,4 @@ pub(crate) use page_budget::pool_pages;
 #[allow(unused_imports)]
 pub(crate) use plan::plan_cached_stage_prefill;
 #[allow(unused_imports)]
-pub(crate) use tile_options::{MixerSplit, TileOptions, LANE_TILES, SHORT_TILE_ROWS};
+pub(crate) use tile_options::{MixerSplit, TileOptions, ADAPTIVE_ENV, LANE_TILES, SHORT_TILE_ROWS};

@@ -38,6 +38,8 @@ fn a_plain_copy_holds_the_images_and_the_wide_patch_its_worker_is_started_on() -
     std::os::unix::fs::symlink("mme.bin", images.join("b.bin"))?;
     let patch = g2cf_exec::runtime::dag_override(MmeImage::Reports, true);
     assert_ne!(patch, g2cf_exec::runtime::dag_override(MmeImage::Reports, false));
+    let sram_b_patch = g2cf_exec::runtime::dag_override(MmeImage::SramB, true);
+    assert_ne!(sram_b_patch, g2cf_exec::runtime::dag_override(MmeImage::SramB, false));
     let copy = Wide::plain(&images, patch)?;
     let root = copy.root().to_path_buf();
     assert_eq!(std::fs::read(root.join(WIDE_PATCH))?, patch);
