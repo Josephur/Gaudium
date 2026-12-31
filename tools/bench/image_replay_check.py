@@ -81,6 +81,24 @@ def png_size(data):
     return size
 
 
+def red_square():
+    """The built-in edit input: a red square on a white 256x256 field."""
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+    white, red = b"\xff\xff\xff", bytes((220, 30, 30))
+    blank, middle = b"\0" + white * 256, b"\0" + white * 48 + red * 160 + white * 48
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 256, 256, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(blank * 48 + middle * 160 + blank * 48)) + chunk(b"IEND", b""))
+
+
+def edit_input(args, name):
+    if name != "red-square":
+        return Path(name)
+    path = args.out / "red-square.png"
+    path.write_bytes(red_square())
+    return path
+
+
 def latent_stats(data, width, height):
     need(len(data) == width * height, f"{len(data)} latent bytes for {width}x{height}")
     x = array.array("f", data)
@@ -204,14 +222,14 @@ def pair(args):
                    "--size", args.size, "--seed", str(args.seed), "--prompt", args.prompt or (RECOLOR if args.image else APPLE),
                    "--output", str(out / "image.png"), "--image-latents", str(out / "latent.f32")]
         for image in args.image:
-            command += ["--image", image]
+            command += ["--image", str(edit_input(args, image))]
         if args.steps:
             command += ["--steps", str(args.steps)]
         with Engine(args, out / "engine.log", command, on) as engine:
             seconds = engine.finish()
         log = engine.log()
         times, latent, png = timing(log), (out / "latent.f32").read_bytes(), (out / "image.png").read_bytes()
-        arm = {"process_s": round(seconds, 3), **plan(log), "replay": replay_line(log), "timing": times,
+        arm = {"process_s": round(seconds, 3), **plan(log), "flow": FLOW.findall(log), "replay": replay_line(log), "timing": times,
                "latent": {"sha256": sha(latent), **latent_stats(latent, *shape)}, "png_sha256": sha(png),
                "phases": sorted(map(str, engine.phases))}
         arms[name] = args.results[name] = arm
@@ -388,6 +406,11 @@ def serve(args):
     need(len(names) == 2, "serve takes two --models")
     first, second = names
     reference = {k: Path(v).read_bytes() for k, v in args.expect}
+    # Say what a pass does not cover.
+    wanted = {"square", "wide", "second"} | ({"edit"} if args.image else set())
+    args.results.update(edits=bool(args.image), compared_with_command=sorted(wanted & set(reference)),
+                        not_compared_with_command=sorted(wanted - set(reference)))
+    need(set(reference) <= wanted, "--expect edit needs --image")
     note = Record(args.results)
 
     with Server(args, args.models, 1) as server:
@@ -425,7 +448,7 @@ def serve(args):
         note.check("a cancellation opens the card again once", server.opens() == 2 and server.loaded() == [first])
 
         if args.image:
-            data = Path(args.image).read_bytes()
+            data = edit_input(args, args.image).read_bytes()
             edit = body(first, args.size, 42, RECOLOR)
             c = picture("edit", edit, data, expect="edit")
             picture("square-after-edit", square, like=a)
@@ -536,7 +559,7 @@ def main(argv=None):
             s.add_argument("--steps", type=int, help="default: the schedule of the checkpoint")
             s.add_argument("--seed", type=int, default=42)
             s.add_argument("--prompt")
-            s.add_argument("--image", action="append", default=[], help="reference picture, makes it an edit")
+            s.add_argument("--image", action="append", default=[], help="reference picture or red-square, makes it an edit")
             s.add_argument("--order", choices=("off,on", "on,off"), default="off,on")
             s.add_argument("--expect", help="PNG of an earlier build that both arms must reproduce")
         else:
@@ -544,7 +567,7 @@ def main(argv=None):
             s.add_argument("--port", type=int, default=0)
             s.add_argument("--other-size", default="256x320" if run is lanes else "512x768")
         if run is serve:
-            s.add_argument("--image", help="reference picture for the edits, which also need GAUDIUM_H6")
+            s.add_argument("--image", help="reference picture or red-square for the edits, which also need GAUDIUM_H6")
             s.add_argument("--expect", type=reference, action="append", default=[], metavar="NAME=PNG",
                            help="replay-off PNG of the same request")
         if run is lanes:
@@ -560,6 +583,10 @@ def main(argv=None):
     try:
         args.run(args)
         args.results["ok"] = True
+        for item in args.results.get("not_compared_with_command", ()):
+            print(f"note  no replay-off PNG was given for {item}")
+        if args.results.get("edits") is False:
+            print("note  edits were not checked")
     except (Failed, OSError, subprocess.CalledProcessError, queue.Empty, http.client.HTTPException) as why:
         args.results["failure"] = f"{type(why).__name__}: {why}"
         print(f"FAILED {args.results['failure']}", file=sys.stderr)

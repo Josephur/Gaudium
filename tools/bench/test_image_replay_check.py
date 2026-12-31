@@ -209,6 +209,8 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertEqual(len(r["pictures"]), 9)
         self.assertEqual(r["pictures"]["first-alias-again"]["opens"], 4)
         self.assertTrue(all(r["checks"].values()))
+        self.assertEqual((r["edits"], r["compared_with_command"]), (True, []))
+        self.assertEqual(r["not_compared_with_command"], ["edit", "second", "square", "wide"])
 
     def test_serve_catches_every_fault(self):
         for fault, why in {"stale": "square-again: the same picture", "idle": "replay did not run",
@@ -232,6 +234,11 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertIn("the same picture as alone", r["failure"])
         code, r = self.lanes(fault="serial")
         self.assertIn("ran as one group", r["failure"])
+
+    def test_the_built_in_edit_input_is_a_sound_picture(self):
+        self.assertEqual(check.png_size(check.red_square()), (256, 256))
+        self.assertEqual(self.pair("--image", "red-square")[0], 0)
+        self.assertEqual((self.root / "out/red-square.png").read_bytes(), check.red_square())
 
     def test_a_stop_waits_for_the_drain(self):
         stop = check.Stop()

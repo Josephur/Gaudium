@@ -187,7 +187,7 @@ python3 tools/bench/image_replay_check.py pair --engine gaudium \
 
 python3 tools/bench/image_replay_check.py serve --engine gaudium \
   --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 \
-  --models compact="$PIPELINE":fp8 --image reference.png \
+  --models compact="$PIPELINE":fp8 --image red-square \
   --expect square=pair/off/image.png --out serve
 
 python3 tools/bench/image_replay_check.py lanes --engine gaudium \
@@ -198,7 +198,8 @@ python3 tools/bench/image_replay_check.py lanes --engine gaudium \
 requires equal final latents and PNGs. `serve` keeps one lane and covers
 streaming, several grids in one load, a cancellation followed by another
 grid, edits and a round trip between two aliases. `--expect` names the PNG
-that a replay-off command made of the same request. `lanes` compares
+that a replay-off command made of the same request. The result lists the
+requests without one. `red-square` is a built-in edit input. `lanes` compares
 pictures from a shared group with the same requests alone, then cancels one
 lane, cancels a whole group and reloads the worker.
 
