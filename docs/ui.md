@@ -115,9 +115,11 @@ model, drafter and precision against the checkpoint binding. **Create new** star
 Switching checkpoints saves the previous one and restarts the server. Only one checkpoint is active
 across the server. Learning starts paused on restart. The advanced live controls apply immediately.
 
-The NIC tab can turn off startup features per model until the server restarts. Load again to
-apply changes, even on the same model. The optional `disabled_taps` load mask uses 1 for context
-radar, 2 for observatory and 4 for mind reader. Unavailable choices stay disabled.
+The **Features** tab on the model page can turn startup NIC features on or off per model (including
+enabling a model that was started with `--mind-reader <model id>=off`). Load again to apply changes,
+even on the same model; `/props` and `/props?model=<id>` report each model's current state. The
+optional `disabled_taps` load mask uses 1 for context radar, 2 for observatory and 4 for mind
+reader. Unavailable choices stay disabled.
 
 #### Optional supervised model management
 

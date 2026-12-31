@@ -199,7 +199,7 @@ impl AppState {
             if s.admin_parked && !force_unpark {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
-            let disabled = s.disabled_taps.get(&target_idx).copied().unwrap_or_default();
+            let disabled = setup::disabled_in(&s, &self.models, target_idx);
             let weights = s.weight_selection.selection == s.weight_selection.wanted(target_idx);
             if weights && disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
                 && s.engine.is_some()

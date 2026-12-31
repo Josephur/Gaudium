@@ -551,7 +551,7 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         The full-attention layer whose keys and queries the radar reads
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
-  --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]
+  --mind-reader [on | auto | off | <probes file> | <model id>=on|auto|off|<probes file>]
                         Off by default. Needs a staged NIC profile:
                         --direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
@@ -565,11 +565,14 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         are not for, is handled the same way; graphs as for
                         --context-radar), tokens and speed stay as they are. A plain file is
                         for every model it was made for; <model id>=<file>
-                        (repeatable, one per id) gives a model probes of its own, and a
-                        model with neither has the mind reader off (/props says why).
+                        (repeatable, one per id) gives a model probes of its own,
+                        <model id>=on turns it on for that model (taking the plain file
+                        when one fits, else auto), <model id>=off leaves it off at start,
+                        and the model page can switch it on or off per model (/props
+                        reports each model's state).
                         A one-lane Direct model that the plain file does not fit, or
                         that it was not calibrated for, runs as with auto. With no file, or with
-                        auto, a Direct model makes its own probes the first time
+                        on or auto, a Direct model makes its own probes the first time
                         gaudium --serve loads it (at most 160 built-in prompts and
                         300 s, before the load is ready; never inside a request) and
                         keeps them in <model dir>-gaudium-pc/probes.json, keyed on the
