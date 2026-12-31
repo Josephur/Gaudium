@@ -14,7 +14,7 @@ use gaudium::engine::{DirectLoad, EngineConfig};
 use gaudium::model_spec::ModelFamily;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use gaudium_base::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const QWEN3: &str = r#"{

@@ -10,7 +10,7 @@ mod bin_path;
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
 use gaudium::engine::{DirectLoad, EngineConfig};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use gaudium_base::process::{Command, Output};
 
 const PAGE: &str = include_str!("../../docs/outstanding-features.md");
 

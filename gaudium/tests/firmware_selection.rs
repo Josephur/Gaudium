@@ -4,7 +4,7 @@
 #[path = "support/bin_path.rs"]
 mod bin_path;
 
-use std::process::Command;
+use gaudium_base::process::{Command, Stdio};
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -584,7 +584,7 @@ fn standalone_dfusion_routes_every_direct_family_before_open() {
 fn a_worker_never_starts_with_ordinary_standard_input() {
     let out = Command::new(bin_path::gaudium())
         .arg("--q4-direct-worker")
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -602,8 +602,8 @@ fn a_worker_says_first_that_it_can_be_stopped() {
         let mut child = Command::new(bin_path::gaudium())
             .arg(worker)
             .stdin(std::os::fd::OwnedFd::from(theirs))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
             .unwrap();
         let mut word = [0u8; 5];

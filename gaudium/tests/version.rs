@@ -3,7 +3,7 @@
 #[path = "support/bin_path.rs"]
 mod bin_path;
 
-use std::process::Command;
+use gaudium_base::process::Command;
 
 fn version_output(flag: &str) -> String {
     let out = Command::new(bin_path::gaudium())

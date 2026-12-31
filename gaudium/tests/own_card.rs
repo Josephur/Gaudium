@@ -5,7 +5,7 @@
 mod bin_path;
 
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// What the program says and its exit code, in a process with nothing in its environment but `vars`.
 fn run(args: &[&str], card: &Path, vars: &[(&str, &str)]) -> (String, Option<i32>) {
