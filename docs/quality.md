@@ -245,9 +245,15 @@ engine ran the same prompts with FP8 weights and no drafter:
 So on that prompt the model is the limit, not the engine. The original was not run on longer prompts or on
 code. That the model is the cause there too is likely, but not measured.
 
-**Whether FP8 weights miss more than BF16 is open.** The one difference is the last code in the code prompt
-of 250,000 tokens. It appeared on both builds, but it is a single prompt and shows no general loss.
-A check of one code at 12 depths of such a prompt, in both formats, has not been run.
+**No loss from FP8 weights was found with one fact in the prompt.** In 12 prompts of exactly 250,000 tokens,
+one code stood at 0.3 to 97 % of the same code passage, and the question asked only for that code. BF16 and FP8
+weights both found it 12 of 12 times, with and without drafts, on build `5f89f7927`
+([measurement](measurements/gemma4-12b-fact-depths/README.md)). These results give no reason to prefer BF16 to FP8
+weights for finding facts in long prompts. BF16 weights miss facts there too, as the tables show.
+
+Asking for one fact is easier than asking for three, and with no miss at all the test cannot show a small
+difference. The one extra FP8 miss in the first table stays a single prompt. It appeared on both older builds,
+which used another FP8 scale table, and that prompt has not been asked again.
 
 ## Where two formats differ
 

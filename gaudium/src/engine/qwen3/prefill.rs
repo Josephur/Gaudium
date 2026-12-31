@@ -1,7 +1,7 @@
 //! The groups an attention core over a long K/V cache is split into: `QK_g -> softmax_g -> PV_g`, so the MME
 //! multiplies one group of chunks while the TPCs sweep another.
 
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use crate::graph::TensorId;
 
 pub use crate::engine::shared::kv::TILE_MAX;
@@ -20,7 +20,7 @@ pub(super) fn group_views(
     gb: &mut crate::graph::GraphBuilder,
     src: TensorId,
     name: &str,
-    dtype: SynDataType,
+    dtype: DataType,
     d0: u64,
     d1: u64,
     nkv: u64,

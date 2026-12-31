@@ -127,13 +127,13 @@ fn build_graphs(s: &ModelSpec, ctx: u64, dc: Option<&Drafter>) -> Vec<(u32, Grap
     // Select the replay nodes by their registered kind. Each ELF is
     // authenticated separately against the Direct catalog before use.
     let hs = [(spec::replay::GDNR_ELF.to_string(), String::new())];
-    let mut graphs = vec![(1, super::build_decode_step_graph_ir(s, ctx, 1, &hs))];
+    let mut graphs = vec![(1, super::build_decode_step_graph(s, ctx, 1, &hs))];
     for w in [8, 16] {
         // (every verify width runs in the 16 slots of the convolution's rows)
         let g = match dc {
             Some(d) if w > d.rows() => continue,
             Some(d) => d.step(s, ctx, w.into(), 16, &hs),
-            None => spec::build_spec_step_graph_ir(s, ctx, 1, w.into(), 16, None, &hs),
+            None => spec::build_spec_step_graph(s, ctx, 1, w.into(), 16, None, &hs),
         };
         graphs.push((w, g));
     }

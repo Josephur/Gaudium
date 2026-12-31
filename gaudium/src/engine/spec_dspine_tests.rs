@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::path::Path;
 use crate::engine::shared::drafts::dspine::tests::*;
 use crate::engine::shared::drafts::dspine::*;
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use crate::graph::GraphBuilder;
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
@@ -456,25 +456,25 @@ fn draft_vocabulary_and_fp8_layers_change_only_the_drafter() {
     // the block readout streams the draft rows; candidates map back to token ids
     assert_eq!(
         d1("ds_W_lmd"),
-        Some((SynDataType::Bf16, vec![5120, 98_304]))
+        Some((DataType::Bf16, vec![5120, 98_304]))
     );
     assert_eq!(
         d1("blk_logits"),
-        Some((SynDataType::Bf16, vec![98_304, 16]))
+        Some((DataType::Bf16, vec![98_304, 16]))
     );
-    assert_eq!(d1("ds_dv_ids"), Some((SynDataType::Int32, vec![1, 98_304])));
-    assert_eq!(d1("blk_cand_l"), Some((SynDataType::Int32, vec![16, 16])));
-    assert_eq!(d1("blk_cand"), Some((SynDataType::Int32, vec![16, 16])));
+    assert_eq!(d1("ds_dv_ids"), Some((DataType::Int32, vec![1, 98_304])));
+    assert_eq!(d1("blk_cand_l"), Some((DataType::Int32, vec![16, 16])));
+    assert_eq!(d1("blk_cand"), Some((DataType::Int32, vec![16, 16])));
     // the verify readout keeps the full head
-    assert_eq!(d1("logits"), Some((SynDataType::Bf16, vec![248_320, 8])));
+    assert_eq!(d1("logits"), Some((DataType::Bf16, vec![248_320, 8])));
     // FP8 layers: codes + per-channel scales per matrix, one cast per input site
     assert_eq!(
         d1("D0_W_gate_f8"),
-        Some((SynDataType::Fp8_143, vec![5120, 17_408]))
+        Some((DataType::Fp8_143, vec![5120, 17_408]))
     );
     assert_eq!(
         d1("D0_W_gate_f8s"),
-        Some((SynDataType::Float, vec![17_408]))
+        Some((DataType::Float, vec![17_408]))
     );
     let all1 = g1.all_tensor_specs();
     let d1_all = |n: &str| {
@@ -484,11 +484,11 @@ fn draft_vocabulary_and_fp8_layers_change_only_the_drafter() {
     };
     assert_eq!(
         d1_all("D2_h2_xq8"),
-        Some((SynDataType::Fp8_143, vec![5120, 16]))
+        Some((DataType::Fp8_143, vec![5120, 16]))
     );
     assert_eq!(all1.iter().filter(|t| t.0 == "D2_h2_xq8").count(), 1);
     assert_eq!(d1("D2_h2_xq8"), None);
-    assert_eq!(d1("ds_D4_m_cs"), Some((SynDataType::Float, vec![1])));
+    assert_eq!(d1("ds_D4_m_cs"), Some((DataType::Float, vec![1])));
     // the context pass keeps the BF16 key / value projections; the other BF16 layer
     // matrices are gone from the graph (and from the device plan)
     assert!(d1("D0_W_k").is_some() && d1("D0_W_v").is_some());

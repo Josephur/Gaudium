@@ -26,7 +26,7 @@
 //! setting compiles anything. Greedy-only batches keep the vendor argmax recipes. In a
 //! mixed batch the greedy slots use `F_GREEDY` to get the same picks without noise.
 
-use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, TensorId};
+use crate::graph::{ops::u32_params, DataType, GraphBuilder, TensorId};
 
 /// Request sampler parameters, float half: `[1/T, 20.5 T, top_p, T ln(min_p), ..]`.
 pub const SAMP_F: &str = "samp_f";
@@ -80,11 +80,11 @@ pub fn append_sampler_as(
     samp_i: &str,
     out: Option<TensorId>,
 ) -> TensorId {
-    let f32s = SynDataType::Float;
+    let f32s = DataType::Float;
     let nb = vocab.div_ceil(SAMP_BLOCK);
     let spf = gb.get_or_add_persistent_tensor(samp_f, f32s, &[8]);
-    let spi = gb.get_or_add_persistent_tensor(samp_i, SynDataType::Int32, &[8]);
-    let rsel = gb.get_or_add_persistent_tensor(SAMP_RSEL, SynDataType::Int32, &[1]);
+    let spi = gb.get_or_add_persistent_tensor(samp_i, DataType::Int32, &[8]);
+    let rsel = gb.get_or_add_persistent_tensor(SAMP_RSEL, DataType::Int32, &[1]);
 
     let bm = gb.add_intermediate(format!("{name}_sbm"), f32s, &[64, nb, t]);
     gb.add_node(
@@ -130,7 +130,7 @@ pub fn append_sampler_as(
         &[gp],
         &u32_params(&[at.off, at.role, 1]),
     );
-    let tok = out.unwrap_or_else(|| gb.add_persistent_tensor(name, SynDataType::Int32, &[1, t]));
+    let tok = out.unwrap_or_else(|| gb.add_persistent_tensor(name, DataType::Int32, &[1, t]));
     gb.add_node(
         "gaudium_samp_final",
         format!("{name}_sfinal"),
@@ -149,8 +149,8 @@ mod tests {
     fn sampler_subgraph_has_the_kernel_contract_shapes() {
         let mut gb = GraphBuilder::new("g_test_samp");
         let (v, t) = (248_320u64, 16u64);
-        let logits = gb.add_persistent_tensor("logits", SynDataType::Bf16, &[v, t]);
-        let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
+        let logits = gb.add_persistent_tensor("logits", DataType::Bf16, &[v, t]);
+        let cursor = gb.add_persistent_tensor("cursor", DataType::Int32, &[1]);
         let at = SamplerAt {
             base: cursor,
             off: 1,

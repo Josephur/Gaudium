@@ -191,7 +191,7 @@ fn allocation_reuses_only_completed_blocks_even_when_start_and_end_coincide() {
 #[test]
 fn schedule_respects_single_grouped_and_data_dependencies_and_rejects_cycles() {
     let mut g = GraphBuilder::new("schedule");
-    let x = g.add_intermediate("x", SynDataType::Bf16, &[1, 1]);
+    let x = g.add_intermediate("x", DataType::Bf16, &[1, 1]);
     let a = g.add_node("a", "a", &[], &[], &[]);
     let b = g.add_node("b", "b", &[], &[x], &[]);
     let c = g.add_node("c", "c", &[x], &[], &[]);
@@ -205,7 +205,7 @@ fn schedule_respects_single_grouped_and_data_dependencies_and_rejects_cycles() {
     g.set_user_exec_order(Some(1));
     assert!(g.direct_dependencies().is_err());
     let mut bad = GraphBuilder::new("missing");
-    let y = bad.add_intermediate("y", SynDataType::Bf16, &[1]);
+    let y = bad.add_intermediate("y", DataType::Bf16, &[1]);
     bad.add_node("b", "b", &[y], &[], &[]);
     assert!(run(&bad).is_err());
 }
