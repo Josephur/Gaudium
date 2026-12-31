@@ -87,18 +87,20 @@ impl StageOrder {
     }
 
     // TODO(proof #1217): the coordinator, admission and worker agree on joined BF16 before any burst issue.
-    pub(in crate::engine::nemochonk::cards) fn resolve(value: Option<&str>, joined: bool, formats: &StageFormats) -> Result<Self, String> {
+    /// `measured`: [`mixed_join_measured`](super::super::stage_loader::mixed_join_measured) of the load.
+    pub(in crate::engine::nemochonk::cards) fn resolve(value: Option<&str>, joined: bool, formats: &StageFormats, measured: bool) -> Result<Self, String> {
         let order = Self::parse(value, joined || formats.v2_experts)?.require_packed(formats.lbf16_trunk)?;
-        if order == Self::Bf16Burst && (!joined || !formats.joins_file_experts()) {
-            return Err(format!("{STAGE_ORDER_ENV}=bf16-burst requires joined file experts with at most one FP8 part of the target, or all three LBF16 groups"));
+        if order == Self::Bf16Burst && (!joined || !(formats.exact_weights() || formats.joins_beside_fp8(measured))) {
+            return Err(format!("{STAGE_ORDER_ENV}=bf16-burst requires joined pure BF16 or all three LBF16 groups, or on one card with one slot Nano with its drafter, BF16 K/V, FP8 index keys and at most one FP8 part of the target"));
         }
         Ok(order)
     }
 
     /// The order of a load that names none: joined file experts issue ready products together.
     // TODO(proof #1217): only a load whose experts all join in formats they were compared in leaves its order here.
-    pub(in crate::engine::nemochonk::cards) fn or_automatic(self, joined: bool, automatic: bool, formats: &StageFormats) -> Self {
-        if self == Self::Listed && joined && automatic && formats.joins_file_experts() && !formats.lbf16_trunk {
+    pub(in crate::engine::nemochonk::cards) fn or_automatic(self, joined: bool, automatic: bool, formats: &StageFormats, measured: bool) -> Self {
+        let compared = (formats.exact_weights() && !formats.lbf16_trunk) || formats.joins_beside_fp8(measured);
+        if self == Self::Listed && joined && automatic && compared {
             Self::Bf16Burst
         } else {
             self

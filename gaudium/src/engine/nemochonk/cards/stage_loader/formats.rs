@@ -15,9 +15,9 @@ use crate::engine::nemochonk::experts::weights::{
     DenseFfnWeightsPlan, DensePrecision, HeadWeightsPlan, MoeWeightsPlan,
 };
 use crate::engine::nemochonk::experts::wide::V2WidePlan;
-use crate::engine::nemochonk::spec::{FfnSpec, MixerSpec, NemoChonkSpec};
+use crate::engine::nemochonk::spec::{FfnSpec, IndexerCacheFormat, KvCacheFormat, MixerSpec, NemoChonkSpec};
 use super::compact;
-use super::plan::{GdpWeightsPlan, MtpWeightsPlan, SparseMqaWeightsPlan};
+use super::plan::{GdpWeightsPlan, MtpWeightsPlan, SparseMqaWeightsPlan, StageArenaPlan};
 
 /// `1`: the FP8 mode. The routed experts run as V2 FP8-143 rows, unless their own setting says
 /// otherwise. The target's head and the drafter's stay BF16.
@@ -329,6 +329,30 @@ pub(crate) struct MeasuredLoad {
     pub checkpoints: bool,
 }
 
+/// The formats of the attention and the index caches.
+pub(crate) type Caches = (KvCacheFormat, IndexerCacheFormat);
+
+/// Whether joined experts beside an FP8 part were compared in a load like this one: NemoChonk Nano on one card
+/// with one slot and its own `drafter`, BF16 K/V and FP8 index keys in the caches of both. Every other load of
+/// mixed weights, also one without a drafter, keeps the programs and the order it had.
+// TODO(proof #1217): false for any other count of cards or slots, any other cache format, any other geometry and no drafter.
+pub(crate) fn mixed_join_measured(spec: &NemoChonkSpec, cards: usize, lanes: usize, trunk: Caches, drafter: Option<Caches>) -> bool {
+    const CACHES: Caches = (KvCacheFormat::Bf16, IndexerCacheFormat::Fp8Group128);
+    let moe = &spec.moe;
+    let sizes = [spec.dim, moe.expert_latent_dim, moe.expert_hidden_dim, moe.num_experts, moe.num_experts_per_tok];
+    let experts = spec.blocks.iter().filter(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_)))).count();
+    (cards, lanes) == (1, 1) && (sizes, experts) == ([3072, 768, 4096, 512, 10], 28) && trunk == CACHES && drafter == Some(CACHES)
+}
+
+impl StageArenaPlan {
+    /// [`mixed_join_measured`] of the load this stage belongs to.
+    pub(crate) fn mixed_join_measured(&self, spec: &NemoChonkSpec) -> bool {
+        let s = &self.lane_state;
+        let drafter = self.mtp.is_some().then_some((s.mtp_kv_format, s.mtp_indexer_format));
+        mixed_join_measured(spec, self.world_size, self.lanes, (s.kv_format, s.indexer_format), drafter)
+    }
+}
+
 /// What a load runs in which format. The experts' router, the recurrent mixers' decay and beta, the
 /// index projections, norms and embeddings are BF16 or FP32 in every load; the drafter's layers and
 /// the target's head unless they are asked for by name.
@@ -461,12 +485,14 @@ impl StageFormats {
         self.runs_bf16() && self.lbf16_head == self.lbf16_drafter && self.lbf16_head == self.lbf16_trunk
     }
 
-    /// Whether the writing program with the file's experts inside was compared with the separate programs in
-    /// these formats: all in BF16, or with one of its own parts in FP8. The drafter's layers and experts are in
-    /// programs of their own, so their formats do not count. Two FP8 parts of the target, a list of mixers kept
-    /// in BF16 and an FP8 draft head were not compared.
-    // TODO(proof #1217): true only if the operands of the joined program have formats it was compared in together.
-    pub(crate) fn joins_file_experts(&self) -> bool {
+    /// Whether these are formats in which the writing program with the file's experts inside was compared with the
+    /// separate programs beside an FP8 part, in a load that [`mixed_join_measured`] says yes to (`measured`): one
+    /// of the program's own parts in FP8, or only parts of the drafter, whose layers and experts are in programs of
+    /// their own. Two FP8 parts of the target, a list of mixers kept in BF16, an FP8 draft head and packed weights
+    /// were not compared. A load all in BF16 is not of this kind: [`Self::exact_weights`] answers for it.
+    // TODO(proof #1217): true only if the operands of the joined program have formats it was compared in together,
+    // in a measured load.
+    pub(crate) fn joins_beside_fp8(&self, measured: bool) -> bool {
         const BF16: DensePrecision = DensePrecision::Bf16;
         let packed = self.lbf16_head || self.lbf16_drafter || self.lbf16_trunk;
         let target = [self.dense, self.recurrent_mixers, self.attention_mixers, self.moe_latent, self.target_head];
@@ -481,7 +507,7 @@ impl StageFormats {
             mtp_v2_experts: false,
             ..*self
         };
-        self.exact_weights() || (!packed && one && others.exact_weights())
+        measured && !packed && one && !self.runs_bf16() && others.runs_bf16()
     }
 
     /// The formats of a load of `spec` under `vars`. A part's own setting wins over the mode.
@@ -697,9 +723,15 @@ impl StageFormats {
             Some("1") if self.v2_experts => Err(format!("{BF16_JOIN_ENV}=1 requires file experts ({MOE_V2_ENV}=0)")),
             Some("1") => Ok(true),
             Some("0") => Ok(false),
-            None => Ok(automatic && compared && self.joins_file_experts() && !self.lbf16_trunk),
+            None => Ok(automatic && compared && self.exact_weights() && !self.lbf16_trunk),
             Some(other) => Err(format!("{BF16_JOIN_ENV} is 0 or 1, not {other:?}")),
         }
+    }
+
+    /// [`Self::bf16_join`] of a load that names no setting, or the join beside an FP8 part in a `measured` one.
+    // TODO(proof #1217): a mixed load that was not measured keeps its separate programs.
+    pub(crate) fn auto_join(self, automatic: bool, drafting: Option<(usize, usize)>, measured: bool) -> Result<bool, String> {
+        Ok(self.bf16_join(None, automatic, drafting)? || (automatic && self.joins_beside_fp8(measured)))
     }
 
     /// The formats of a load that `--precision` and `settings` ask for, with the settings every
@@ -939,14 +971,12 @@ mod tests {
         }
     }
 
-    /// An FP8 part leaves the file's experts joined only where the joined program was compared with it. The
-    /// load keeps every format it was asked for, and 0 and 1 mean what they meant.
-    #[test]
-    fn file_experts_join_beside_the_fp8_parts_they_were_compared_with() {
+    /// The loads with an FP8 part whose joined experts were compared, and those next to them that were not.
+    fn mixed_loads(spec: &NemoChonkSpec) -> [Vec<StageFormats>; 2] {
         const FP8: Option<&str> = Some("fp8");
-        let spec = nano_spec_for_tests();
         let none = FormatVars::default();
-        let joins = [
+        let recurrent = spec.blocks.iter().position(|b| matches!(b.mixer, MixerSpec::Gdp(_))).unwrap().to_string();
+        let compared = [
             FormatVars { mtp_moe_v2: Some("1"), ..none },
             FormatVars { drafter_layers: FP8, ..none },
             FormatVars { target_head: FP8, ..none },
@@ -956,8 +986,7 @@ mod tests {
             FormatVars { mixers: FP8, ..none },
             FormatVars { mtp_moe_v2: Some("1"), drafter_layers: FP8, target_head: FP8, ..none },
         ];
-        let recurrent = spec.blocks.iter().position(|b| matches!(b.mixer, MixerSpec::Gdp(_))).unwrap().to_string();
-        let separate = [
+        let others = [
             FormatVars { attention: FP8, latent: FP8, ..none },
             FormatVars { dense: FP8, mixers: FP8, ..none },
             FormatVars { target_head: FP8, dense: FP8, ..none },
@@ -967,34 +996,79 @@ mod tests {
             FormatVars { fp8: Some("1"), moe_v2: Some("0"), ..none },
             FormatVars { full_fp8: Some("1"), moe_v2: Some("0"), ..none },
         ];
-        for (all, joined) in [(&joins[..], true), (&separate[..], false)] {
-            for &vars in all {
-                let formats = StageFormats::resolve(&spec, vars).unwrap();
-                assert!(!formats.exact_weights() && !formats.runs_bf16(), "{vars:?}");
+        let resolve = |vars: &[FormatVars]| vars.iter().map(|&v| StageFormats::resolve(spec, v).unwrap()).collect();
+        [resolve(&compared), resolve(&others)]
+    }
+
+    /// An FP8 part leaves the file's experts joined only where the joined program was compared with it, and only
+    /// in a measured load. 0 and 1 mean what they meant.
+    #[test]
+    fn file_experts_join_beside_the_fp8_parts_they_were_compared_with() {
+        let [compared, others] = mixed_loads(&nano_spec_for_tests());
+        for (all, joined) in [(compared, true), (others, false)] {
+            for formats in all {
+                assert!(!formats.exact_weights() && !formats.runs_bf16(), "{formats:?}");
+                assert_eq!(formats.joins_beside_fp8(true), joined, "{formats:?}");
+                assert!(!formats.joins_beside_fp8(false), "{formats:?}");
                 for drafting in [None, Some((1, 1))] {
-                    assert_eq!(formats.bf16_join(None, true, drafting), Ok(joined), "{vars:?}");
-                    assert_eq!(formats.bf16_join(None, false, drafting), Ok(false), "{vars:?}");
-                    assert_eq!(formats.bf16_join(Some("0"), true, drafting), Ok(false), "{vars:?}");
-                    assert_eq!(formats.bf16_join(Some("1"), false, drafting), Ok(true), "{vars:?}");
+                    assert_eq!(formats.auto_join(true, drafting, true), Ok(joined), "{formats:?}");
+                    assert_eq!(formats.auto_join(true, drafting, false), Ok(false), "{formats:?}");
+                    assert_eq!(formats.auto_join(false, drafting, true), Ok(false), "{formats:?}");
+                    // (the settings ask nothing new: as before for every load of mixed weights)
+                    assert_eq!(formats.bf16_join(None, true, drafting), Ok(false), "{formats:?}");
+                    assert_eq!(formats.bf16_join(Some("0"), true, drafting), Ok(false), "{formats:?}");
+                    assert_eq!(formats.bf16_join(Some("1"), false, drafting), Ok(true), "{formats:?}");
                 }
-                for more in [(1, 2), (4, 1)] {
-                    assert_eq!(formats.bf16_join(None, true, Some(more)), Ok(false), "{vars:?}");
-                    assert!(formats.bf16_join(Some("1"), true, Some(more)).is_err(), "{vars:?}");
-                }
+                assert!(formats.bf16_join(Some("1"), true, Some((4, 1))).is_err(), "{formats:?}");
             }
         }
-        // FP8 experts never join this way, and packed weights only as all three groups without an FP8 part.
-        assert!(!StageFormats { v2_experts: true, ..StageFormats::BF16 }.joins_file_experts());
-        let packed = StageFormats { lbf16_head: true, lbf16_drafter: true, lbf16_trunk: true, ..StageFormats::BF16 };
-        assert!(packed.joins_file_experts());
-        for mixed in [
-            StageFormats { lbf16_drafter: false, ..packed },
-            StageFormats { mtp_v2_experts: true, ..packed },
-            StageFormats { drafter_layers: DensePrecision::Fp8, ..packed },
-            StageFormats { target_head: DensePrecision::Fp8, ..packed },
-        ] {
-            assert!(!mixed.joins_file_experts(), "{mixed:?}");
+        // Pure BF16 joins as before, measured or not. FP8 experts and packed weights beside an FP8 part never do.
+        for measured in [false, true] {
+            assert!(!StageFormats::BF16.joins_beside_fp8(measured));
+            for drafting in [None, Some((1, 1))] {
+                assert_eq!(StageFormats::BF16.auto_join(true, drafting, measured), Ok(true));
+            }
+            assert_eq!(StageFormats::BF16.auto_join(true, Some((1, 2)), measured), Ok(false));
+            let packed = StageFormats { lbf16_head: true, lbf16_drafter: true, lbf16_trunk: true, ..StageFormats::BF16 };
+            for never in [
+                StageFormats { v2_experts: true, ..StageFormats::BF16 },
+                packed,
+                StageFormats { mtp_v2_experts: true, ..packed },
+                StageFormats { target_head: DensePrecision::Fp8, ..packed },
+            ] {
+                assert!(!never.joins_beside_fp8(measured) && !never.auto_join(true, None, measured).unwrap(), "{never:?}");
+            }
         }
+    }
+
+    /// The new join holds for Nano on one card with one slot, BF16 K/V and FP8 index keys, in the drafter too.
+    #[test]
+    fn only_the_measured_load_joins_beside_an_fp8_part() {
+        use crate::engine::nemochonk::spec::tests::flash_spec_for_tests;
+        const BF16: KvCacheFormat = KvCacheFormat::Bf16;
+        const KV8: KvCacheFormat = KvCacheFormat::Fp8Group128F32Scale;
+        const INDEX: IndexerCacheFormat = IndexerCacheFormat::Fp8Group128;
+        let (nano, flash) = (nano_spec_for_tests(), flash_spec_for_tests());
+        let usual = (BF16, INDEX);
+        assert!(mixed_join_measured(&nano, 1, 1, usual, Some(usual)) && !mixed_join_measured(&nano, 1, 1, usual, None));
+        for (cards, lanes) in [(1, 2), (1, 4), (2, 1), (4, 1), (0, 1), (1, 0)] {
+            for drafter in [None, Some(usual)] {
+                assert!(!mixed_join_measured(&nano, cards, lanes, usual, drafter), "{cards} {lanes}");
+            }
+        }
+        for other in [(KV8, INDEX), (KvCacheFormat::Fp8Group128Ue8m0, INDEX), (BF16, IndexerCacheFormat::Bf16), (KV8, IndexerCacheFormat::Bf16)] {
+            assert!(!mixed_join_measured(&nano, 1, 1, other, None), "{other:?}");
+            assert!(!mixed_join_measured(&nano, 1, 1, other, Some(other)), "{other:?}");
+            assert!(!mixed_join_measured(&nano, 1, 1, usual, Some(other)), "the drafter's {other:?}");
+            assert!(!mixed_join_measured(&nano, 1, 1, other, Some(usual)), "{other:?}");
+        }
+        for (cards, lanes) in [(1, 1), (4, 1), (4, 4)] {
+            assert!(!mixed_join_measured(&flash, cards, lanes, usual, None));
+            assert!(!mixed_join_measured(&flash, cards, lanes, usual, Some(usual)));
+        }
+        let mut other = nano.clone();
+        other.moe.expert_hidden_dim /= 2;
+        assert!(!mixed_join_measured(&other, 1, 1, usual, Some(usual)));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::*;
 use crate::engine::nemochonk::sparse::{
     dsa_contig_kv_from_env, validate_dsa_contig_kv_config,
 };
-use crate::engine::nemochonk::cards::stage_loader::StageFormats;
+use crate::engine::nemochonk::cards::stage_loader::{mixed_join_measured, StageFormats};
 use crate::engine::nemochonk::cards::placement::{
     arena_budget, plan_direct, vision_weights, BlockWorkspace,
 };
@@ -492,8 +492,10 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let raw_join = std::env::var_os(BF16_JOIN_ENV);
     let joined = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false,
         launch.include_mtp.then_some((budgets.len(), launch.lanes as usize)))?;
+    let drafter = launch.include_mtp.then_some((state_opts.mtp_kv_format, state_opts.mtp_indexer_format));
+    let mixed = mixed_join_measured(spec, budgets.len(), launch.lanes as usize, (state_opts.kv_format, state_opts.indexer_format), drafter);
     let raw_order = std::env::var_os(STAGE_ORDER_ENV);
-    StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), joined, &formats)?;
+    StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), joined, &formats, mixed)?;
     crate::engine::nemochonk::cards::lossless::authenticate(&formats, &launch.kernels_dir)?;
     let placement = crate::engine::nemochonk::cards::placement::plan_direct(
         spec,

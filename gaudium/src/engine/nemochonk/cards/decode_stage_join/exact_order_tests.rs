@@ -140,6 +140,8 @@ fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, buckets: &[u32], 
     assert_eq!(placement.stages.len(), cards);
     let arenas: Vec<_> =
         placement.stages.iter().map(|s| StageArenaPlan::plan_with_formats(spec, &placement, s, state, 1024, 2, 4, formats).unwrap()).collect();
+    // (what a load asks of its arena before it takes this order beside an FP8 part)
+    assert!(arenas.iter().all(|a| a.mixed_join_measured(spec) == (cards == 1)));
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {
@@ -271,7 +273,52 @@ fn joined_exact_experts_of_nano_keep_their_steps_edges_and_banks_beside_one_fp8_
         ("dense", StageFormats { dense: FP8, ..StageFormats::BF16 }),
         ("recurrent", StageFormats { recurrent_mixers: FP8, ..StageFormats::BF16 }),
     ] {
-        assert!(formats.joins_file_experts(), "{part}");
+        assert!(formats.joins_beside_fp8(true), "{part}");
         check_model(&format!("Nano, FP8 {part}"), &nano_spec_for_tests(), 1, &[512, 8_192, 65_536, 1 << 20], &formats);
+    }
+}
+
+/// A planned load of Nano with an FP8 part asks for the new join only with the caches, the slot and the drafter it
+/// was compared with. With another cache of the target or of the drafter alone, no drafter or two slots, it keeps
+/// its separate programs.
+#[test]
+fn a_planned_load_joins_beside_an_fp8_part_only_with_the_measured_caches_slot_and_drafter() {
+    use crate::engine::nemochonk::spec::{IndexerCacheFormat, KvCacheFormat, StatePlanOpts};
+    let spec = nano_spec_for_tests();
+    let formats = StageFormats { target_head: DensePrecision::Fp8, ..StageFormats::BF16 };
+    let usual = spec.default_state_opts(65_536, 1);
+    let fp8 = Some(KvCacheFormat::Fp8Group128F32Scale);
+    for (what, state, include_mtp, joined) in [
+        ("as measured", usual, true, true),
+        ("no drafter", usual, false, false),
+        ("FP8 K/V", usual.with_cache_formats(fp8, None), true, false),
+        ("FP8 K/V, no drafter", usual.with_cache_formats(fp8, None), false, false),
+        ("BF16 index", usual.with_cache_formats(None, Some(IndexerCacheFormat::Bf16)), true, false),
+        ("FP8 K/V of the drafter", StatePlanOpts { mtp_kv_format: KvCacheFormat::Fp8Group128F32Scale, ..usual }, true, false),
+        ("BF16 index of the drafter", StatePlanOpts { mtp_indexer_format: IndexerCacheFormat::Bf16, ..usual }, true, false),
+        ("two slots", spec.default_state_opts(131_072, 2), true, false),
+    ] {
+        let opts = SpecPlacementOpts {
+            state,
+            max_step_rows: 4,
+            tile_rows: 1024,
+            prefix_slots: 0,
+            include_vision: false,
+            include_mtp,
+            kernel_code_bytes_per_card: 16 << 20,
+            border_buffers: 2,
+        };
+        let budget = CardBudget::from_dram_bytes(PciAddr::parse("01:00.0").unwrap(), 96 << 30, false);
+        let placement = plan_placement(&PlacementRequest::from_spec_with_formats(&spec, opts, vec![budget], &formats).unwrap()).unwrap();
+        let arena = StageArenaPlan::plan_with_formats(&spec, &placement, &placement.stages[0], state, 1024, 2, 4, &formats).unwrap();
+        assert_eq!(arena.mtp.is_some(), include_mtp, "{what}");
+        let measured = arena.mixed_join_measured(&spec);
+        assert_eq!(measured, joined, "{what}");
+        let drafting = include_mtp.then_some((arena.world_size, arena.lanes));
+        let auto = arena.formats.auto_join(true, drafting, measured).unwrap();
+        assert_eq!(auto, joined, "{what}");
+        let order = StageOrder::Listed.or_automatic(auto, true, &arena.formats, measured);
+        assert_eq!(order, if joined { StageOrder::Bf16Burst } else { StageOrder::Listed }, "{what}");
+        assert_eq!(StageOrder::resolve(Some("bf16-burst"), true, &arena.formats, measured).is_ok(), joined, "{what}");
     }
 }
