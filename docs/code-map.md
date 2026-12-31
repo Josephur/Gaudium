@@ -784,9 +784,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `experts.rs`: Replay the actual gate/up → SwiGLU → down data path
 - `fp8.rs`: The two FP8 programs of a Qwen4 Direct step that come from the shared Direct FP8 pieces: the native activation cast and the per-channel scale after an FP8 …
 - `group.rs`: The lookup tables of a load on several cards: one copy in the server's memory, read by all of them
-- `hc.rs`: Resident hyper-connection replay
+- `hc.rs`: The hyper-connection programs of one row: which kernels they use, and the operands of the step graph they accept
 - `host.rs`: Host-memory accounting for Direct Qwen4 loads before the card is opened
-- `hot.rs`: Replay the projection subset of a BF16 step at its actual SRAM addresses
 - `mod.rs`: Standalone Qwen4-35B-A3B BF16 decode and validation on Direct-SCAL
 - `multi.rs`: Single-lane BF16 Qwen4 replay
 - `nic_profile.rs`: The `--q4-nic-profile` command: stage, check or probe a private firmware profile (`engine::shared::nic_profile` holds the checks every family opens a session …
@@ -818,7 +817,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 ### `gaudium/src/engine/qwen4/direct/device/`
 
 - `chain.rs`: One checked device dependency chain per routed slot
-- `hot.rs`: Runs captured products one after another, for the replay tools
 
 ### `gaudium/src/engine/qwen4/direct/draft/`
 

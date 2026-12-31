@@ -140,7 +140,6 @@ pub struct DecodePlan {
     pub shapes: BTreeMap<Shape, usize>,
     pub tiles: Vec<Tile>,
     pub attention: BTreeMap<String, Attention>,
-    pub(super) hc: Vec<super::hc::Node>,
     pub unsupported: BTreeMap<String, Shape>,
     pub other_ops: BTreeMap<String, usize>,
 }
@@ -736,7 +735,6 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
         shapes: BTreeMap::new(),
         tiles: vec![],
         attention: BTreeMap::new(),
-        hc: vec![],
         unsupported: BTreeMap::new(),
         other_ops: BTreeMap::new(),
     };
@@ -745,9 +743,8 @@ fn compile(g: &GraphBuilder, resident: bool, token: bool) -> Result<DecodePlan> 
             continue;
         }
         if !is_product(node.guid) {
-            if let Some(op) = super::hc::Node::from_graph(g, node)? {
-                plan.hc.push(op);
-            }
+            // (refuses a hyper-connection whose operands its kernel would not take)
+            super::hc::Node::from_graph(g, node)?;
             *plan.other_ops.entry(node.guid.to_owned()).or_default() += 1;
             continue;
         }

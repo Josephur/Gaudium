@@ -206,13 +206,12 @@ pub(super) fn try_dispatch(args: &[String]) -> bool {
     // The direct process must never stage an image override or load Synapse.
     if args
         .get(1)
-        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-w12" | "--q4-direct-experts" | "--q4-direct-dag" | "--q4-direct-hot" | "--q4-direct-hc" | "--q4-v5-experts" | "--q4-v5-readout" | "--mg-direct-verify" | "--nc-direct-check"))
+        .is_some_and(|a| matches!(a.as_str(), "--q4-direct-experts" | "--q4-direct-dag" | "--q4-v5-experts" | "--q4-v5-readout" | "--mg-direct-verify" | "--nc-direct-check"))
     {
         let mode = args[1].as_str();
         let count = match mode {
-            "--q4-direct-hc" | "--mg-direct-verify" | "--nc-direct-check" => 6,
+            "--mg-direct-verify" | "--nc-direct-check" => 6,
             "--q4-v5-experts" | "--q4-v5-readout" => 5,
-            "--q4-direct-w12" => 3,
             _ => 4,
         };
         if args.len() != count {
@@ -227,11 +226,8 @@ pub(super) fn try_dispatch(args: &[String]) -> bool {
             match mode {
                 "--q4-v5-readout" => direct::replay_v5_readout(path(2), path(3), path(4)),
                 "--q4-v5-experts" => direct::replay_v5_experts(&args[2], path(3), path(4)),
-                "--q4-direct-hc" => direct::replay_hc(path(2), path(3), path(4), path(5)),
-                "--q4-direct-hot" => direct::replay_hot(path(2), path(3)),
                 "--q4-direct-dag" => direct::replay_dag(path(2), path(3)),
                 "--q4-direct-experts" => direct::replay_experts(path(2), path(3)),
-                "--q4-direct-w12" => direct::replay(path(2)),
                 "--mg-direct-verify" => {
                     gaudium::engine::muse_glimmer::direct::verify_stage3_and_4(path(2), path(3), path(4), path(5))
                         .map_err(|e| e.to_string())
