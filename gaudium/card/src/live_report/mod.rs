@@ -124,9 +124,7 @@ impl LaneView {
 }
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-#[cfg(test)]
 use std::env;
-#[cfg(test)]
 use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
@@ -535,4 +533,20 @@ impl WeightUpload<'_> {
             self.live.set_phase("loading", format!("uploaded {gib} GiB of weights"));
         }
     }
+}
+
+/// The name this process's job gave its live records (`GAUDI_LIVE_TAG`), or `fallback` when there is
+/// none. A process that starts card workers builds their record names from it, so whoever watches
+/// the job finds every record of it.
+// TODO(proof #1217): a nonempty job tag is never replaced by a tool's own name.
+pub fn job_tag(fallback: &str) -> String {
+    job_tag_in(&|k| env::var_os(k), fallback)
+}
+
+/// [`job_tag`] in the environment `get` reads.
+pub fn job_tag_in(get: &dyn Fn(&str) -> Option<OsString>, fallback: &str) -> String {
+    get("GAUDI_LIVE_TAG")
+        .and_then(|t| t.into_string().ok())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }

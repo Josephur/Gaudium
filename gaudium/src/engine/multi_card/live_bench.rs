@@ -18,9 +18,10 @@ use super::transport::{
 };
 use super::worker::fd_pass;
 use crate::engine::direct_owner;
-use crate::live_report::LiveReporter;
+use crate::live_report::{job_tag_in, LiveReporter};
 use g2cf_exec::runtime::dag::{DagSession, ResidentBuffer};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -401,6 +402,7 @@ pub fn serve_transport_worker(args: &[String]) -> Result<(), String> {
 
 /// Spawns one isolated per-card worker subprocess pinned to PCI device `info` via
 /// `$IG_ROOT/bin/igs with m<id>` (when present) and stock Direct-SCAL environment variables.
+/// `tag_fallback` names its live records when the job gave no `GAUDI_LIVE_TAG`.
 pub fn spawn_scoped_card_process(
     exe: &Path,
     worker_flag: &str,
@@ -408,9 +410,9 @@ pub fn spawn_scoped_card_process(
     info: &CardDeviceInfo,
     rank: usize,
     world_size: usize,
-    tag_prefix: &str,
+    tag_fallback: &str,
 ) -> Result<Child, String> {
-    spawn_with_grant(exe, worker_flag, sock_path, info, rank, world_size, tag_prefix, None, [], None)
+    spawn_with_grant(exe, worker_flag, sock_path, info, rank, world_size, tag_fallback, None, [], None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -421,32 +423,23 @@ pub(crate) fn spawn_with_grant(
     info: &CardDeviceInfo,
     rank: usize,
     world_size: usize,
-    tag_prefix: &str,
+    tag_fallback: &str,
     grant: direct_owner::Grant<'_>,
     settings: impl IntoIterator<Item = (&'static str, &'static str)>,
     wide_profile: Option<&Path>,
 ) -> Result<Child, String> {
-    let mut cmd = if let (Some(ig_root), Some(mod_id)) = (std::env::var_os("IG_ROOT"), info.module_id) {
-        let igs = Path::new(&ig_root).join("bin").join("igs");
-        if igs.is_file() {
-            let mut c = Command::new(igs);
-            c.arg("with")
-                .arg(format!("m{mod_id}"))
-                .arg("--")
-                .arg(exe)
-                .arg(worker_flag)
-                .arg(sock_path);
-            c
-        } else {
-            let mut c = Command::new(exe);
-            c.arg(worker_flag).arg(sock_path);
-            c
-        }
-    } else {
-        let mut c = Command::new(exe);
-        c.arg(worker_flag).arg(sock_path);
-        c
-    };
+    let env = |k: &str| std::env::var_os(k);
+    let mut cmd = scoped_card_command(
+        &env,
+        exe,
+        worker_flag,
+        sock_path,
+        info,
+        rank,
+        world_size,
+        tag_fallback,
+        settings,
+    );
 
     if let Some(profile) = wide_profile {
         // The copy with the wide command area its parent chose for the load ([`direct_owner::nemo_area`]).
@@ -457,19 +450,50 @@ pub(crate) fn spawn_with_grant(
         direct_owner::stock_environment(&mut cmd)?;
     }
     direct_owner::configure(&mut cmd, grant)?;
-    cmd.envs(settings).env("GAUDI_CARD_PCI", info.pci.canonical())
-        .env("GAUDI_CARD_ACCEL_INDEX", info.accel_index.to_string())
-        .env("GAUDIUM_CARD_CONTROL", &info.control_node)
-        .env(
-            "GAUDI_LIVE_TAG",
-            format!("{tag_prefix}-s{rank}-{}", info.pci.file_tag()),
-        )
-        .env("GAUDI_CARD_STAGE_RANK", rank.to_string())
-        .env("GAUDI_CARD_WORLD_SIZE", world_size.to_string())
-        .stdin(Stdio::null());
 
     cmd.spawn()
         .map_err(|e| format!("spawn card worker rank {rank} [{}]: {e}", info.pci))
+}
+
+/// The command of [`spawn_with_grant`] in the environment `get` reads, without the card's setup
+/// files. Every multi-card tool's workers come from here, so all records carry the job's tag.
+// TODO(proof #1217): the workers of one job have distinct tags that all start with the job's.
+#[allow(clippy::too_many_arguments)]
+fn scoped_card_command(
+    get: &dyn Fn(&str) -> Option<OsString>,
+    exe: &Path,
+    worker_flag: &str,
+    sock_path: &Path,
+    info: &CardDeviceInfo,
+    rank: usize,
+    world_size: usize,
+    tag_fallback: &str,
+    settings: impl IntoIterator<Item = (&'static str, &'static str)>,
+) -> Command {
+    let igs = get("IG_ROOT")
+        .zip(info.module_id)
+        .map(|(root, module)| (Path::new(&root).join("bin").join("igs"), module))
+        .filter(|(igs, _)| igs.is_file());
+    let mut cmd = match igs {
+        Some((igs, module)) => {
+            let mut c = Command::new(igs);
+            c.arg("with").arg(format!("m{module}")).arg("--").arg(exe);
+            c
+        }
+        None => Command::new(exe),
+    };
+    let tag = job_tag_in(get, tag_fallback);
+    cmd.arg(worker_flag)
+        .arg(sock_path)
+        .envs(settings)
+        .env("GAUDI_CARD_PCI", info.pci.canonical())
+        .env("GAUDI_CARD_ACCEL_INDEX", info.accel_index.to_string())
+        .env("GAUDIUM_CARD_CONTROL", &info.control_node)
+        .env("GAUDI_LIVE_TAG", format!("{tag}-s{rank}-{}", info.pci.file_tag()))
+        .env("GAUDI_CARD_STAGE_RANK", rank.to_string())
+        .env("GAUDI_CARD_WORLD_SIZE", world_size.to_string())
+        .stdin(Stdio::null());
+    cmd
 }
 
 fn spawn_card_process(
@@ -780,5 +804,84 @@ pub fn run_transport_bench_with_flags(
         (Err(e), true) => Err(e),
         (Ok(()), false) => Err(format!("worker teardown error(s): {}", close_errs.join("; "))),
         (Err(e), false) => Err(format!("{e} (teardown: {})", close_errs.join("; "))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn card(bus: u8, module_id: Option<u8>) -> CardDeviceInfo {
+        CardDeviceInfo {
+            pci: PciAddr::parse(&format!("{bus:02x}:00.0")).unwrap(),
+            accel_index: 3,
+            module_id,
+            compute_node: "/dev/null".into(),
+            control_node: "/dev/null".into(),
+        }
+    }
+
+    /// The live tag that a stand-in worker of each card receives. It prints its environment and
+    /// opens nothing. `sh` runs both stand-ins as its scripts so no freshly written executable
+    /// inode is invoked directly.
+    fn tags_received(dir: &Path, job: Option<&str>, ig_root: Option<&Path>, fallback: &str) -> Vec<String> {
+        let worker = dir.join("worker");
+        let get = |k: &str| match k {
+            "GAUDI_LIVE_TAG" => job.map(OsString::from),
+            "IG_ROOT" => ig_root.map(|p| p.as_os_str().to_owned()),
+            _ => None,
+        };
+        [card(0xb3, Some(6)), card(0xb4, Some(7))]
+            .iter()
+            .enumerate()
+            .map(|(rank, info)| {
+                let mut cmd = scoped_card_command(
+                    &get,
+                    Path::new("/bin/sh"),
+                    worker.to_str().unwrap(),
+                    Path::new("/a.sock"),
+                    info,
+                    rank,
+                    2,
+                    fallback,
+                    [],
+                );
+                let out = cmd.current_dir(dir).output().unwrap();
+                assert!(out.status.success(), "{out:?}");
+                let text = String::from_utf8(out.stdout).unwrap();
+                let mut words = text.split_whitespace().map(str::to_owned);
+                let tag = words.next().unwrap();
+                assert_eq!(words.collect::<Vec<_>>(), ["/a.sock", &rank.to_string(), "2"]);
+                tag
+            })
+            .collect()
+    }
+
+    #[test]
+    fn workers_of_every_tool_carry_the_tag_of_the_job() {
+        let dir = std::env::temp_dir().join(format!("gaudium-job-tag-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("bin")).unwrap();
+        std::fs::write(
+            dir.join("worker"),
+            "echo $GAUDI_LIVE_TAG $* $GAUDI_CARD_STAGE_RANK $GAUDI_CARD_WORLD_SIZE\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/bin/sh", dir.join("bin/igs")).unwrap();
+        std::fs::write(
+            dir.join("with"),
+            "[ $2 = -- ] || exit 9\ncase $1 in m6|m7) ;; *) exit 8;; esac\nshift 2\n             export GAUDI_LIVE_TAG=ig-${GAUDI_LIVE_TAG#ig-}\nexec \"$@\"\n",
+        )
+        .unwrap();
+        let named = |base: &str| vec![format!("{base}-s0-0000_b3_00.0"), format!("{base}-s1-0000_b4_00.0")];
+        for tool in ["nemochonk", "nemochonk-pipe", "nemochonk-ref", "nemochonk-load", "multi-card"] {
+            for ig_root in [None, Some(dir.as_path())] {
+                assert_eq!(tags_received(&dir, Some("ig-0123-77"), ig_root, tool), named("ig-0123-77"), "{tool}");
+            }
+            for no_tag in [None, Some("")] {
+                assert_eq!(tags_received(&dir, no_tag, None, tool), named(tool), "{tool}");
+                assert_eq!(tags_received(&dir, no_tag, Some(&dir), tool), named(&format!("ig-{tool}")), "{tool}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
