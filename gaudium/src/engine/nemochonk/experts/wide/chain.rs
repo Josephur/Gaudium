@@ -73,6 +73,52 @@ impl WideMoeSchedule {
     // TODO(proof #1217): partition the original programs once, joining post only with all its producers.
     pub(crate) fn prefill_groups(&self, chain: bool) -> impl Iterator<Item = Range<usize>> {
         let count = self.program_count();
+        if let Some(vc) = self.v2_compact {
+            if vc.staged_routes.is_some() {
+                return (0..count).map(|i| i..i + 1).collect::<Vec<_>>().into_iter();
+            }
+            let can_chain = chain
+                && self.exec_class == MoeExecClass::Reading
+                && count > 2
+                && self.v2.is_some_and(|(plan, sc, _)| {
+                    plan.rows >= 64
+                        && !plan.paired
+                        && sc.chain_bytes().is_ok_and(|b| b <= self.scratch.bytes())
+                });
+            if !can_chain {
+                return (0..count).map(|i| i..i + 1).collect::<Vec<_>>().into_iter();
+            }
+            let max_no_pre = crate::decisions::v2_moe_max_waves_per_dag(
+                vc.runs_per_wave(),
+                0,
+                g2cf_proto::mme_indirect::COMPACT_MAX_RUNS,
+            )
+            .unwrap_or(vc.max_waves_per_dag);
+            let chunk_end = count - 1;
+            let mut groups = Vec::new();
+            let mut start = 0usize;
+            while start < chunk_end {
+                let cap_waves = if start == 0 { vc.max_waves_per_dag } else { max_no_pre };
+                let mut waves = 0u32;
+                let mut nodes = if start == 0 { 16usize } else { 0usize };
+                let mut end = start;
+                while end < chunk_end {
+                    let SubProg::V2Chunk(chunk) = self.subprogs[end] else { break };
+                    let next_waves = waves + chunk.w_cnt;
+                    let next_nodes = nodes + 2 + 4 * (chunk.w_cnt as usize);
+                    if end > start && (next_waves > cap_waves || next_nodes > MAX_CHAIN_NODES) {
+                        break;
+                    }
+                    waves = next_waves;
+                    nodes = next_nodes;
+                    end += 1;
+                }
+                groups.push(start..end);
+                start = end;
+            }
+            groups.push(chunk_end..count);
+            return groups.into_iter();
+        }
         let join = chain
             && self.exec_class == MoeExecClass::Reading
             && self
@@ -84,7 +130,11 @@ impl WideMoeSchedule {
         // The combine kernel reads all rows. Include every contributing
         // chunk in its DAG or keep the original program boundaries.
         let width = if join { count } else { 1 };
-        (0..count).step_by(width).map(move |i| i..i + width)
+        (0..count)
+            .step_by(width)
+            .map(move |i| i..i + width)
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     // TODO(proof #1217): disjoint W1 results stay within scratch and each SRAM refill waits for its prior readers.
@@ -108,6 +158,7 @@ impl WideMoeSchedule {
         // (the banks of the chunks before it are still read when the shared expert of a chain runs)
         local.shared_activation = None;
         let mut readers = [Vec::new(), Vec::new()];
+        let mut prev_compact_mme = None;
         let mut nodes = Vec::new();
         for (i, prog) in self.subprogs[group].iter().enumerate() {
             match *prog {
@@ -118,7 +169,17 @@ impl WideMoeSchedule {
                         // read under tiled reuse. Use the reserved tail instead.
                         sc.s_h.offset = sc.total_bytes + (i as u64 - 1) * sc.s_h.bytes;
                     }
-                    local.emit_v2_chunk(launcher, cfg, w, [input, mixer, out], chunk, None, &mut readers, &mut nodes)?;
+                    local.emit_v2_chunk_with_prev(
+                        launcher,
+                        cfg,
+                        w,
+                        [input, mixer, out],
+                        chunk,
+                        None,
+                        &mut readers,
+                        &mut prev_compact_mme,
+                        &mut nodes,
+                    )?;
                 }
                 SubProg::V2Post => {
                     let steps = V2Steps::of(&local, launcher, cfg, w)?;

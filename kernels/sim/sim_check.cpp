@@ -8161,16 +8161,22 @@ static std::string case_v2_fp8_pipeline(Glue& g) {
     struct Cfg {
         const char* name;
         uint32_t T, H_shift, W, N_slots, C_slots;
+        uint32_t w1_cols_test, w2_cols_test;
         bool use_3pass;
         std::vector<int32_t> ids;
         std::vector<float> rws;
     };
     const std::vector<Cfg> cfgs = {
-        {"T1_H1_1ch_1p", 1, 0, 2, 4, 4, false, {3, 1, 2}, {0.45f, 0.25f, 0.30f}},
-        {"T4_H4_1ch_1p", 4, 2, 2, 4, 4, false,
+        {"T1_H1_1ch_1p", 1, 0, 2, 4, 4, 1, 1, false, {3, 1, 2}, {0.45f, 0.25f, 0.30f}},
+        {"T4_H4_1ch_1p", 4, 2, 2, 4, 4, 1, 1, false,
          {2, 3, 1,  0, 2, 3,  3, 0, 1,  2, 1, 0},
          {0.30f, 0.45f, 0.25f,  0.20f, 0.50f, 0.30f,  0.40f, 0.35f, 0.25f,  0.60f, 0.15f, 0.25f}},
-        {"T6_H2_3ch_3p", 6, 1, 2, 12, 4, true,
+        {"T6_H2_3ch_3p", 6, 1, 2, 12, 4, 1, 1, true,
+         {1, 2, 3,  3, 2, 0,  2, 3, 1,  3, 1, 2,  0, 3, 2,  1, 3, 2},
+         {0.25f, 0.30f, 0.45f,  0.35f, 0.40f, 0.25f,  0.50f, 0.30f, 0.20f,
+          0.30f, 0.40f, 0.30f,  0.20f, 0.50f, 0.30f,  0.35f, 0.45f, 0.20f}},
+        // Partial final chunk (7 waves = 2 + 2 + 2 + 1) + multi-tile column-outer (w1_cols=3, w2_cols=2):
+        {"T6_H2_partial_mt_3p", 6, 1, 2, 14, 4, 3, 2, true,
          {1, 2, 3,  3, 2, 0,  2, 3, 1,  3, 1, 2,  0, 3, 2,  1, 3, 2},
          {0.25f, 0.30f, 0.45f,  0.35f, 0.40f, 0.25f,  0.50f, 0.30f, 0.20f,
           0.30f, 0.40f, 0.30f,  0.20f, 0.50f, 0.30f,  0.35f, 0.45f, 0.20f}},
@@ -8206,8 +8212,27 @@ static std::string case_v2_fp8_pipeline(Glue& g) {
                                  {pack_hd, c.N_slots}, nullptr, false, 1);
         if (!e.empty()) return std::string(c.name) + " route_plan: " + e;
 
+        const uint32_t w1_cols = c.w1_cols_test;
+        const uint32_t w2_cols = c.w2_cols_test;
+        const uint32_t c_waves = c.C_slots / c.W;
+        const uint32_t n_waves_tot = c.N_slots / c.W;
+        const uint32_t n_route_words = c.N_slots * (w1_cols + w2_cols);
+        const uint32_t pack_wc = c.W | (c_waves << 8) | (w1_cols << 20) | (w2_cols << 26);
+        Buf rm_r(DATA_I32, {M_tot}), sm_r(DATA_I32, {4, K, c.T});
+        Buf rw_r(DATA_F32, {K, c.T}), slm_r(DATA_I32, {4, c.N_slots});
+        Buf routes_1p(DATA_I32, {n_route_words});
+        for (Buf* b : {&rm_r, &sm_r, &rw_r, &slm_r, &routes_1p}) std::fill(b->bytes.begin(), b->bytes.end(), 0x7Fu);
+        e = simulate(g, "v2_route_plan_r",
+                     {&ids_b, &rw_in, &exp_meta},
+                     {&rm_r, &sm_r, &rw_r, &slm_r, &routes_1p},
+                     {pack_hd, c.N_slots, pack_wc}, nullptr, false, 1);
+        if (!e.empty()) return std::string(c.name) + " route_plan_r: " + e;
+        if (rm_r.bytes != row_map.bytes || sm_r.bytes != slot_map.bytes
+            || rw_r.bytes != rw_sorted.bytes || slm_r.bytes != slot_meta.bytes)
+            return std::string(c.name) + " route_plan_r vs route_plan metadata mismatch!";
+
         if (c.use_3pass) {
-            // Also run 3-pass (v2_plan_count + nc_wave_sum + v2_plan_place) with E padded to 64
+            // Also run 3-pass (v2_plan_count + nc_wave_sum + v2_plan_place / v2_plan_place_r) with E padded to 64
             // (matching nc_wave_sum's 64-lane vector requirement) and prove BIT-EXACT match!
             const uint32_t G = 3, E_PAD = 64;
             const uint32_t t_per_g = (c.T + G - 1) / G;
@@ -8218,7 +8243,10 @@ static std::string case_v2_fp8_pipeline(Glue& g) {
             Buf hist(DATA_I32, {E_PAD, G}), before(DATA_I32, {E_PAD, G + 1});
             Buf rm3(DATA_I32, {M_tot}), sm3(DATA_I32, {4, K, c.T});
             Buf rw3(DATA_F32, {K, c.T}), slm3(DATA_I32, {4, c.N_slots});
-            for (Buf* b : {&hist, &before, &rm3, &sm3, &rw3, &slm3}) std::fill(b->bytes.begin(), b->bytes.end(), 0x7Fu);
+            Buf rm3r(DATA_I32, {M_tot}), sm3r(DATA_I32, {4, K, c.T}), slm3r(DATA_I32, {4, c.N_slots});
+            Buf routes_3p(DATA_I32, {n_route_words});
+            for (Buf* b : {&hist, &before, &rm3, &sm3, &rw3, &slm3, &rm3r, &sm3r, &slm3r, &routes_3p})
+                std::fill(b->bytes.begin(), b->bytes.end(), 0x7Fu);
             e = simulate(g, "v2_plan_count", {&ids_b, &rw_in}, {&hist, &rw3}, {t_per_g}, nullptr, false, G);
             if (!e.empty()) return std::string(c.name) + " plan_count: " + e;
             e = simulate(g, "nc_wave_sum", {&hist}, {&before}, {}, nullptr, false, 1);
@@ -8226,10 +8254,44 @@ static std::string case_v2_fp8_pipeline(Glue& g) {
             e = simulate(g, "v2_plan_place", {&ids_b, &em_pad, &before}, {&rm3, &sm3, &slm3},
                          {pack_hd, c.N_slots, t_per_g | (s_per_g << 16)}, nullptr, false, G);
             if (!e.empty()) return std::string(c.name) + " plan_place: " + e;
+            e = simulate(g, "v2_plan_place_r", {&ids_b, &em_pad, &before}, {&rm3r, &sm3r, &slm3r, &routes_3p},
+                         {pack_hd, c.N_slots, t_per_g | (s_per_g << 16), pack_wc}, nullptr, false, G);
+            if (!e.empty()) return std::string(c.name) + " plan_place_r: " + e;
             if (rw3.bytes != rw_sorted.bytes || sm3.bytes != slot_map.bytes || slm3.bytes != slot_meta.bytes)
                 return std::string(c.name) + " 3-pass vs 1-pass planner mismatch!";
+            if (rm3r.bytes != rm3.bytes || sm3r.bytes != sm3.bytes || slm3r.bytes != slm3.bytes
+                || routes_3p.bytes != routes_1p.bytes)
+                return std::string(c.name) + " plan_place_r vs route_plan_r mismatch!";
             // Use 3-pass outputs for the rest of the pipeline!
-            row_map = rm3; slot_map = sm3; rw_sorted = rw3; slot_meta = slm3;
+            row_map = rm3r; slot_map = sm3r; rw_sorted = rw3; slot_meta = slm3r;
+        }
+
+        // Verify every route word against slot_meta and column-outer / slot-inner CompactTrain order!
+        {
+            const int32_t* sm_p = slot_meta.i32();
+            const uint32_t* rw_p = reinterpret_cast<const uint32_t*>(routes_1p.bytes.data());
+            for (uint32_t s = 0; s < c.N_slots; ++s) {
+                const int32_t eid = sm_p[4 * s + 0];
+                const uint32_t used = eid >= 0 ? (uint32_t(sm_p[4 * s + 3]) & 0x7Fu) : 0u;
+                const uint32_t w = s / c.W;
+                const uint32_t u = s % c.W;
+                const uint32_t ch = w / c_waves;
+                const uint32_t w0 = ch * c_waves;
+                const uint32_t w_cnt = std::min(c_waves, n_waves_tot - w0);
+                const uint32_t dw = w - w0;
+                const uint32_t want = used > 0 ? (((2u * used) << 16) | u) : 0u;
+                const uint32_t ch_base = w0 * c.W * (w1_cols + w2_cols);
+                for (uint32_t col = 0; col < w1_cols; ++col) {
+                    const uint32_t idx = ch_base + dw * (c.W * w1_cols) + col * c.W + u;
+                    if (rw_p[idx] != want)
+                        return std::string(c.name) + " w1 route_word mismatch at s=" + std::to_string(s);
+                }
+                for (uint32_t col = 0; col < w2_cols; ++col) {
+                    const uint32_t idx = ch_base + w_cnt * (c.W * w1_cols) + dw * (c.W * w2_cols) + col * c.W + u;
+                    if (rw_p[idx] != want)
+                        return std::string(c.name) + " w2 route_word mismatch at s=" + std::to_string(s);
+                }
+            }
         }
 
         const uint32_t gs_split = std::min<uint32_t>(24u, M_tot);
@@ -8327,6 +8389,122 @@ static std::string case_v2_fp8_pipeline(Glue& g) {
                      {&y_lat},
                      {pack_ovf}, nullptr, false, uint32_t(D_LAT / 128), c.T);
         if (!e.empty()) return std::string(c.name) + " comb_2row: " + e;
+
+        // Also replay the MME loop driven strictly by routes_1p (skipping word==0 slots and clipping
+        // m < (word >> 16), leaving 0x7Fu NaN poison in all skipped slots and clipped tail rows) and
+        // prove v2_relu2_split + v2_comb_2row produce bit-identical y_lat!
+        {
+            const uint32_t* rw_p = reinterpret_cast<const uint32_t*>(routes_1p.bytes.data());
+            Buf s_h_rt(DATA_F32, {64, 2 * M_ch * (D_EXP_LIVE / 64)});
+            Buf s_a2_rt(DATA_F8_143, {256, 2 * M_tot * (D_EXP_LIVE / 256)});
+            Buf s_a_rt(DATA_F32, {64, M_tot});
+            Buf s_y_rt(DATA_F32, {64, 2 * M_tot * (D_LAT / 64)});
+            Buf y_lat_rt(DATA_BF16, {D_LAT, c.T});
+            for (Buf* b : {&s_h_rt, &s_a2_rt, &s_a_rt, &s_y_rt, &y_lat_rt})
+                std::fill(b->bytes.begin(), b->bytes.end(), 0x7Fu);
+
+            for (uint32_t ch = 0; ch < n_chunks; ++ch) {
+                const uint32_t s0 = ch * c.C_slots;
+                const uint32_t s_cnt = std::min(c.C_slots, c.N_slots - s0);
+                const uint32_t w0 = s0 / c.W;
+                const uint32_t w_cnt = s_cnt / c.W;
+                const uint32_t m_this = s_cnt * H;
+                const uint32_t ch_base = w0 * c.W * (w1_cols + w2_cols);
+                std::fill(s_h_rt.bytes.begin(), s_h_rt.bytes.end(), 0x7Fu);
+
+                for (uint32_t dw = 0; dw < w_cnt; ++dw) {
+                    const uint32_t wi = w0 + dw;
+                    std::fill(bank.bytes.begin(), bank.bytes.end(), 0x7Fu);
+                    e = simulate(g, "v2_mxfp4_deq_fp8",
+                                 {&w1_lo, &w1_hi, &w1_ds, &slot_meta}, {&bank},
+                                 {wi * c.W, uint32_t(TILES_W1_MAX)}, nullptr, false,
+                                 uint32_t(TILES_W1_MAX), c.W, uint32_t(NBLK1));
+                    if (!e.empty()) return std::string(c.name) + " routed deq_w1: " + e;
+
+                    for (uint32_t col = 0; col < w1_cols; ++col) {
+                        const uint64_t n0 = uint64_t(col) * 1024u;
+                        const uint64_t n1 = std::min<uint64_t>(D_EXP_LIVE, n0 + 1024u);
+                        for (uint32_t u = 0; u < c.W; ++u) {
+                            const uint32_t word = rw_p[ch_base + dw * (c.W * w1_cols) + col * c.W + u];
+                            if (word == 0u) continue;
+                            const uint32_t m_valid = word >> 16;
+                            const uint32_t b_slot = word & 0xFFFFu;
+                            const uint32_t s_glob = wi * c.W + u;
+                            const uint32_t s_loc = dw * c.W + u;
+                            const uint8_t* A = a1_fp8.bytes.data() + uint64_t(2 * s_glob * H) * D_LAT;
+                            const uint8_t* B = bank.bytes.data() + uint64_t(b_slot) * D_LAT * D_EXP_LIVE;
+                            float* C = s_h_rt.f32() + uint64_t(2 * s_loc * H) * D_EXP_LIVE;
+                            for (uint32_t m = 0; m < m_valid; ++m) {
+                                for (uint64_t n = n0; n < n1; ++n) {
+                                    float acc = 0.0f;
+                                    for (uint64_t k = 0; k < D_LAT; ++k)
+                                        acc += fp8_143_b7_to_f32(A[m * D_LAT + k]) * fp8_143_b7_to_f32(B[k * D_EXP_LIVE + n]);
+                                    C[m * D_EXP_LIVE + n] = acc;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                const uint32_t r0 = s0 * H;
+                Buf sx_ch(DATA_F32, {64, m_this}), sa_ch(DATA_F32, {64, m_this});
+                Buf sa2_ch(DATA_F8_143, {256, 2 * m_this * (D_EXP_LIVE / 256)});
+                std::memcpy(sx_ch.bytes.data(), s_x.bytes.data() + uint64_t(r0) * 64 * 4, sx_ch.bytes.size());
+                std::fill(sa_ch.bytes.begin(), sa_ch.bytes.end(), 0x7Fu);
+                std::fill(sa2_ch.bytes.begin(), sa2_ch.bytes.end(), 0x7Fu);
+                const uint32_t gs_r = std::min<uint32_t>(24u, m_this);
+                const uint32_t nb_r = (m_this + gs_r - 1) / gs_r;
+                const uint32_t pack_hdg = c.H_shift | (gs_r << 8) | (uint32_t(D_EXP_LIVE) << 16);
+                e = simulate(g, "v2_relu2_split",
+                             {&s_h_rt, &w1_r1, &sx_ch, &slot_meta}, {&sa2_ch, &sa_ch},
+                             {clamp_bits, s0, pack_hdg}, nullptr, false, gs_r, nb_r);
+                if (!e.empty()) return std::string(c.name) + " routed relu2_split: " + e;
+                std::memcpy(s_a_rt.bytes.data() + uint64_t(r0) * 64 * 4, sa_ch.bytes.data(), sa_ch.bytes.size());
+                std::memcpy(s_a2_rt.bytes.data() + uint64_t(r0) * 2 * D_EXP_LIVE, sa2_ch.bytes.data(), sa2_ch.bytes.size());
+
+                for (uint32_t dw = 0; dw < w_cnt; ++dw) {
+                    const uint32_t wi = w0 + dw;
+                    std::fill(bank.bytes.begin(), bank.bytes.end(), 0x7Fu);
+                    e = simulate(g, "v2_mxfp4_deq_fp8_w2",
+                                 {&w2_lo, &w2_hi, &w2_ds, &w2_bmeta, &slot_meta}, {&bank},
+                                 {wi * c.W, uint32_t(D_EXP_LIVE) | (W2_CH_SHIFT << 16)}, nullptr, false,
+                                 uint32_t(NT2), c.W, W2_CHUNKS);
+                    if (!e.empty()) return std::string(c.name) + " routed deq_w2: " + e;
+
+                    for (uint32_t col = 0; col < w2_cols; ++col) {
+                        const uint64_t n0 = uint64_t(col) * 1024u;
+                        const uint64_t n1 = std::min<uint64_t>(D_LAT, n0 + 1024u);
+                        for (uint32_t u = 0; u < c.W; ++u) {
+                            const uint32_t word = rw_p[ch_base + w_cnt * (c.W * w1_cols) + dw * (c.W * w2_cols) + col * c.W + u];
+                            if (word == 0u) continue;
+                            const uint32_t m_valid = word >> 16;
+                            const uint32_t b_slot = word & 0xFFFFu;
+                            const uint32_t s_glob = wi * c.W + u;
+                            const uint32_t s_loc = dw * c.W + u;
+                            const uint8_t* A = sa2_ch.bytes.data() + uint64_t(2 * s_loc * H) * D_EXP_LIVE;
+                            const uint8_t* B = bank.bytes.data() + uint64_t(b_slot) * D_EXP_LIVE * D_LAT;
+                            float* C = s_y_rt.f32() + uint64_t(2 * s_glob * H) * D_LAT;
+                            for (uint32_t m = 0; m < m_valid; ++m) {
+                                for (uint64_t n = n0; n < n1; ++n) {
+                                    float acc = 0.0f;
+                                    for (uint64_t k = 0; k < D_EXP_LIVE; ++k)
+                                        acc += fp8_143_b7_to_f32(A[m * D_EXP_LIVE + k]) * fp8_143_b7_to_f32(B[k * D_LAT + n]);
+                                    C[m * D_LAT + n] = acc;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            e = simulate(g, "v2_comb_2row",
+                         {&s_y_rt, &w2_r2, &s_a_rt, &slot_map, &rw_sorted, &s_a2_rt, &ovf_idx, &ovf_meta, &ovf_w},
+                         {&y_lat_rt},
+                         {pack_ovf}, nullptr, false, uint32_t(D_LAT / 128), c.T);
+            if (!e.empty()) return std::string(c.name) + " routed comb_2row: " + e;
+            if (y_lat_rt.bytes != y_lat.bytes)
+                return std::string(c.name) + " routed skipped/clipped MME output differs from full static MME!";
+        }
 
         // Verify token 0 vs FP32 reference AND bit-identity across T=1, T=4, T=6!
         double dot = 0.0, ng = 0.0, nw = 0.0, d2 = 0.0;

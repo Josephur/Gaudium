@@ -410,7 +410,7 @@ impl DirectStageBackend {
 
             // Stage input streams (`st_a` from embed on rank 0, else `rx_sub` on ranks > 0).
             let mut cur_streams = if is_first_stage {
-                let t_emb = Instant::now();
+                let run_emb = self.step_profile.run_us;
                 let emb_span = self
                     .arena
                     .tok_embeddings
@@ -510,7 +510,7 @@ impl DirectStageBackend {
                         Ok(nodes)
                     })?;
                 }
-                self.step_profile.embed_us += t_emb.elapsed().as_secs_f64() * 1e6;
+                self.step_profile.embed_us += (self.step_profile.run_us - run_emb).max(0.0);
                 st_a
             } else {
                 rx_sub.ok_or("non-first stage missing rx_sub")?
@@ -543,7 +543,7 @@ impl DirectStageBackend {
                 // Sublayer 1: Mixer (GDP or Sparse MQA), sub-chunked at <= 1,024 rows on large tiles.
                 match &blk_plan.mixer {
                     MixerWeightsPlan::Gdp(gp) => {
-                        let t_g = Instant::now();
+                        let run_g = self.step_profile.run_us;
                         let mut r0 = 0u32;
                         while r0 < sub_rows {
                             let t = (sub_rows - r0).min(PREFILL_MIXER_CHUNK_ROWS);
@@ -565,10 +565,10 @@ impl DirectStageBackend {
                             )?;
                             r0 += t;
                         }
-                        self.step_profile.gdp_us += t_g.elapsed().as_secs_f64() * 1e6;
+                        self.step_profile.gdp_us += (self.step_profile.run_us - run_g).max(0.0);
                     }
                     MixerWeightsPlan::SparseMqa(sp) => {
-                        let t_s = Instant::now();
+                        let run_s = self.step_profile.run_us;
                         let opos_row_bytes = u64::from(self.dsa_geom.topk) * 4;
                         let mut r0 = 0u32;
                         while r0 < sub_rows {
@@ -594,7 +594,7 @@ impl DirectStageBackend {
                             )?;
                             r0 += t;
                         }
-                        self.step_profile.sparse_us += t_s.elapsed().as_secs_f64() * 1e6;
+                        self.step_profile.sparse_us += (self.step_profile.run_us - run_s).max(0.0);
                     }
                 }
 
@@ -602,7 +602,7 @@ impl DirectStageBackend {
                 let block_out = match (&blk_plan.ffn_slice, &blk_plan.ffn) {
                     (None, FfnWeightsPlan::None) => post_mixer,
                     (Some(fsl), FfnWeightsPlan::Dense(dp)) => {
-                        let t_d = Instant::now();
+                        let run_d = self.step_profile.run_us;
                         let d_cfg = self.dense_cfgs[&blk_plan.block_idx].clone();
                         let dw = dp.bind(fsl.bind(base)?)?;
                         let mut r0 = 0u32;
@@ -633,11 +633,11 @@ impl DirectStageBackend {
                             })?;
                             r0 += t;
                         }
-                        self.step_profile.dense_us += t_d.elapsed().as_secs_f64() * 1e6;
+                        self.step_profile.dense_us += (self.step_profile.run_us - run_d).max(0.0);
                         target_out
                     }
                     (Some(fsl), FfnWeightsPlan::ShortcutMoe(mp)) => {
-                        let t_m = Instant::now();
+                        let run_m = self.step_profile.run_us;
                         if self.routes.is_some() || !self.moe_v2_plans.is_empty() {
                             let mut r0 = 0u32;
                             while r0 < sub_rows {
@@ -709,7 +709,7 @@ impl DirectStageBackend {
                                 r0 += t;
                             }
                         }
-                        self.step_profile.moe_us += t_m.elapsed().as_secs_f64() * 1e6;
+                        self.step_profile.moe_us += (self.step_profile.run_us - run_m).max(0.0);
                         target_out
                     }
                     _ => return Err(format!("block {} ffn slice mismatch", blk_plan.block_idx)),
@@ -774,7 +774,8 @@ impl DirectStageBackend {
 
             // Final head / final norm on last stage (rank == N - 1).
             if is_last_stage {
-                let t_hd = Instant::now();
+                let run_hd = self.step_profile.run_us;
+                let mut mtp_nested_run_us = 0.0f64;
                 if want_all_logits {
                     let mut r0 = 0u32;
                     while r0 < sub_rows {
@@ -807,6 +808,7 @@ impl DirectStageBackend {
                             out.logits_f32.extend(logits);
                             last_row_h = Some(h1);
                         }
+                        let run_mtp0 = self.step_profile.run_us;
                         self.prime_mtp_from_hbm(
                             lane,
                             cur_pos,
@@ -815,6 +817,7 @@ impl DirectStageBackend {
                             rem_work,
                             false,
                         )?;
+                        mtp_nested_run_us += (self.step_profile.run_us - run_mtp0).max(0.0);
                         let n_prime = seg_mtp_prime.len() as u32;
                         out.online_mtp_primed_rows = out
                             .online_mtp_primed_rows
@@ -846,7 +849,7 @@ impl DirectStageBackend {
                     out.logits_f32.extend(logits);
                     out.last_hidden_bf16.extend(h_bf16);
                 }
-                self.step_profile.head_us += t_hd.elapsed().as_secs_f64() * 1e6;
+                self.step_profile.head_us += (self.step_profile.run_us - run_hd - mtp_nested_run_us).max(0.0);
             }
 
             done += sub_rows;

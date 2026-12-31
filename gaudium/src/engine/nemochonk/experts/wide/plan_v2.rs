@@ -520,17 +520,85 @@ pub(super) const fn max_rows(slot_rows: u32) -> u32 {
     if slot_rows >= 64 { V2_MAX_WIDE_MOE_ROWS } else { MAX_WIDE_MOE_ROWS }
 }
 
-/// Probes pinned `g2cf_mme_desc::Fp32Gemm::fp8_143` at `M = 128` (`2 * H = 128` for `H = 64`)
-/// with `B` in SRAM and FP32 `C` in user HBM to check whether BOTH V2 routed MoE products
-/// (`w1: 128 x d_lat x d_exp` and `w2: 128 x d_exp x d_lat`) automatically activate Gaudi 2
-/// native 128-row `Rows::Short` (`tile_count == 1`).
-///
-/// On pinned SDK `0f2c3c29`, `or_short_rows()` whitelists only `(128, 4096, 1024|2048)`, so this
-/// returns `false` (preserving conservative `H=64` page accounting). The moment `G2CFirm-SDK`
-/// extends `Fp32Gemm::or_short_rows()` to V2 MoE shapes and `Cargo.lock` advances, this probe
-/// flips to `true` automatically with zero further Gaudium edits required.
-// TODO(proof #1217): returns true only if both w1 and w2 Fp32Gemm::fp8_143(128, ..)
-// report `is_short_rows() && tile_count() == 1` under the exact linked g2cf-mme-desc crate.
+const _: () = {
+    assert!(g2cf_proto::mme_indirect::CAP_COMPACT_SRAM_B == 1 << 11);
+    assert!(g2cf_proto::mme_indirect::CAP_COMPACT_PITCHES == 1 << 12);
+    assert!(g2cf_proto::mme_indirect::CAP_COMPACT_ROWS_128 == 1 << 14);
+};
+
+/// Opt in to routed V2 FP8-143 SRAM-B products on capable MME controllers.
+/// Static products remain the default. Routing slowed Nano prefill in #1606.
+pub const V2_COMPACT_MME_ENV: &str = "GAUDIUM_NEMO_V2_COMPACT_MME";
+
+/// Parses [`V2_COMPACT_MME_ENV`], failing closed on any value outside `{"0", "1"}`.
+pub fn parse_v2_compact_mme_env(raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{V2_COMPACT_MME_ENV}={other:?} is invalid; expected 0 or 1"
+        )),
+    }
+}
+
+/// Reads and validates [`V2_COMPACT_MME_ENV`] from the process environment.
+pub(crate) fn v2_compact_mme_from_env() -> Result<bool, String> {
+    let raw = std::env::var_os(V2_COMPACT_MME_ENV);
+    parse_v2_compact_mme_env(raw.as_ref().map(|v| v.to_string_lossy()).as_deref())
+}
+
+/// Observable stage-log label explaining why V2 FP8-143 `SRAM-B` selected routed
+/// `CompactTrain::fp32_with_layout` or static `Operation::Fp32` fallback at `slot_rows`.
+pub fn v2_compact_route_reason(
+    has_compact_mme: bool,
+    env_enabled: bool,
+    [c0, c1]: [u32; 2],
+    slot_rows: u32,
+) -> &'static str {
+    if !env_enabled {
+        return "static_env_off";
+    }
+    if !has_compact_mme {
+        return "static_stock_session";
+    }
+    if crate::decisions::v2_moe_pair_supports_compact(c0, c1, slot_rows) {
+        return "routed";
+    }
+    let ok0 = crate::decisions::v2_moe_pair_supports_compact(c0, c0, slot_rows);
+    let ok1 = crate::decisions::v2_moe_pair_supports_compact(c1, c1, slot_rows);
+    if ok0 != ok1 || (c0 != c1 && (ok0 || ok1 || c0 != 0 && c1 != 0)) {
+        if ok0 != ok1
+            || crate::decisions::v2_moe_pair_supports_compact(c0, c0, 32)
+                != crate::decisions::v2_moe_pair_supports_compact(c1, c1, 32)
+        {
+            return "static_asymmetric_caps";
+        }
+    }
+    if slot_rows > 32 && crate::decisions::v2_moe_pair_supports_compact(c0, c1, 32) {
+        return "static_missing_rows_128";
+    }
+    "static_missing_sram_b"
+}
+
+/// Minimum row count at which V2 FP8-143 SRAM-B schedules select routed
+/// `CompactTrain::fp32_with_layout` (`T < 16` single-chunk decode/verify steps stay static).
+pub const V2_COMPACT_MIN_ROWS: u32 = 16;
+
+/// Reads the `[caps0, caps1]` capability masks reported by **both** MME ARCs of `session`,
+/// returning `[0, 0]` when custom MME counters are absent (stock passthrough).
+pub(crate) fn session_mme_pair_caps(session: &g2cf_exec::runtime::dag::DagSession) -> [u32; 2] {
+    session
+        .mme_counters()
+        .ok()
+        .flatten()
+        .map_or([0, 0], |[c0, c1]| [c0.caps, c1.caps])
+}
+
+/// Probes static V2 `Fp32Gemm::fp8_143` (after [`crate::engine::direct_dense::preserve_qualified_short_rows`])
+/// at `M = 128` (`2 * H = 128` for `H = 64`) so `stage_pages` and `arena_tile_choice` preserve
+/// pre-qualified tile scheduling without candidate-only alternate tile widening.
+// TODO(proof #1217): returns true only if both static w1 and w2 Fp32Gemm::fp8_143(128, ..)
+// report `is_short_rows() && tile_count() == 1` after preserve_qualified_short_rows.
 pub fn v2_fp8_128_short_rows_active(d_lat: u32, d_exp: u32) -> bool {
     use g2cf_exec::arena::Arena;
     use g2cf_mme_desc::{BLayout, Fp32Gemm, Fp32Matrix, Fp8Matrix};
@@ -563,9 +631,72 @@ pub fn v2_fp8_128_short_rows_active(d_lat: u32, d_exp: u32) -> bool {
             Fp8Matrix::new(b_addr, b_b, n, 7),
             Fp32Matrix::new(c_addr, c_b, n),
         )
+        .map(crate::engine::direct_dense::preserve_qualified_short_rows)
         .is_ok_and(|g| g.is_short_rows() && g.tile_count() == 1)
     };
     probe(d_lat, d_exp) && probe(d_exp, d_lat)
+}
+
+/// Checks whether routed `CompactTrain::fp32_with_layout` at `H = 64` (`M = 128`) activates
+/// single-tile `Rows::Short` (`[w1_cols, w2_cols] == [1, 1]`) for `(d_lat, d_exp)`.
+pub fn v2_fp8_compact_128_short_rows_active(d_lat: u32, d_exp: u32) -> bool {
+    v2_fp8_compact_col_tiles(64, 2, d_lat, d_exp, true) == Some([1, 1])
+}
+
+/// Probes [`Fp32Gemm::fp8_143`] for V2 `w1` (`2 * slot_rows x d_lat x d_exp_live`) and `w2`
+/// (`2 * slot_rows x d_exp_live x d_lat`) to return `[w1_cols, w2_cols]` when both projections
+/// satisfy [`g2cf_exec::packets::dag::CompactTrain::fp32_with_layout`] (`row_tile_count == 1`,
+/// `!is_diagonal_halves()`, `2 * slot_rows <= 64 || is_short_rows()`, and
+/// `w_exp * col_tiles <= 64`). Returns `None` on unsupported shapes (such as `slot_rows == 64`
+/// with `d_exp_live <= 512`) so [`super::WideMoeSchedule`] falls back automatically to static
+/// `Operation::Fp32`.
+pub(crate) fn v2_fp8_compact_col_tiles(
+    slot_rows: u32,
+    w_exp: u32,
+    d_lat: u32,
+    d_exp_live: u32,
+    bank_in_sram: bool,
+) -> Option<[u32; 2]> {
+    use g2cf_exec::arena::Arena;
+    use g2cf_mme_desc::{BLayout, Fp32Gemm, Fp32Matrix, Fp8Matrix};
+
+    let rows = slot_rows.checked_mul(2)?;
+    if rows == 0 || rows > 128 || w_exp == 0 {
+        return None;
+    }
+    let hbm = Arena::hbm(0x1001_60fa_0000_0000, 256 << 20).ok()?;
+    let sram = Arena::sram(48 << 20).ok()?;
+    let a_addr = hbm.backing().address();
+    let c_addr = a_addr + (64 << 20);
+    let b_addr = if bank_in_sram {
+        sram.backing().address()
+    } else {
+        a_addr + (128 << 20)
+    };
+    let probe = |k: u32, n: u32| -> Option<u32> {
+        let a_b = u64::from(rows).checked_mul(u64::from(k))?;
+        let b_b = u64::from(k).checked_mul(u64::from(n))?;
+        let c_b = u64::from(rows).checked_mul(u64::from(n))?.checked_mul(4)?;
+        let g = Fp32Gemm::fp8_143(
+            rows,
+            k,
+            n,
+            BLayout::Kn,
+            Fp8Matrix::new(a_addr, a_b, k, 7),
+            Fp8Matrix::new(b_addr, b_b, n, 7),
+            Fp32Matrix::new(c_addr, c_b, n),
+        )
+        .ok()?;
+        if g.row_tile_count() != 1 || g.is_diagonal_halves() || (rows > 64 && !g.is_short_rows()) {
+            return None;
+        }
+        let cols = g.tile_count();
+        if w_exp.checked_mul(cols)? > 64 {
+            return None;
+        }
+        Some(cols)
+    };
+    Some([probe(d_lat, d_exp_live)?, probe(d_exp_live, d_lat)?])
 }
 
 /// Conservative SCAL command-page estimate for one V2 MoE block (`Dag::tiled_window_pages`).

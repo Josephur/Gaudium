@@ -2184,6 +2184,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `slabs.rt`: Parts of one piece of memory, as `gaudium_decisions` lays them out: the nine tables of an image in the slab that the vision tower works in on the host …
 - `snapshot_mem.rt`: The memory decisions of `gaudium_base::decisions` that a load makes before it allocates: what of the card's memory is usable, whether a plan fits in it, how …
 - `snapshot_slots.rt`: The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot that is filled, read and retired, and the pool of …
+- `v2_moe_sram.rt`: Formally proved SRAM bank bounds, 2-row FP8 route-word encoding, and run-table chunking for V2 routed MoE
 
 ### `gaudium/rattle/rt/src/server_text/`
 
@@ -2282,6 +2283,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `slabs.rs`: Parts of one piece of memory, as `rt/src/safety/slabs.rt` lays them out
 - `snapshot_mem.rs`: The memory decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_mem.rt` makes them
 - `snapshot_slots.rs`: The slot decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_slots.rt` makes them
+- `v2_moe_sram.rs`: Proved V2 MoE `SRAM-B` bank bounds, 2-row FP8 route words, and run-table chunking from `rt/src/safety/v2_moe_sram.rt`
 
 ### `gaudium/rattle/src/server_text/`
 
@@ -2506,6 +2508,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `token_budget.rs`: How many tokens a prompt and a reply may have
 - `tool_calls.rs`: Tool calls: the choice policy, the life of a streamed call and why a reply ended
 - `turn_prefill.rs`: Whether the start of the next turn is prefilled while the card is idle
+- `v2_moe_sram.rs`: V2 FP8-143 `SRAM-B` bank bounds, controller-pair capability gating, 2-row route-word encoding, and Compact Mode 3 run-table chunking
 - `vdec.rs`: The video decoder: which codec runs where, its memory plan and its slots
 - `vision_budget.rs`: Images and video in a request: allowed sources, sizes, pixel budgets and frames
 - `vision_suite.rs`: Whether one model and drafting method passed the vision suite

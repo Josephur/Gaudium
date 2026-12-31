@@ -389,6 +389,12 @@ pub(crate) struct CachedPrefillProgram {
 }
 
 impl CachedPrefillProgram {
+    /// Whether any prepared DAG owned by this prompt entry holds a Compact MME run table.
+    pub(crate) fn holds_compact_tables(&self) -> bool {
+        self.fixed.dags.iter().any(|d| d.compact_records().is_some())
+            || self.ctx_dags.iter().any(|d| d.compact_records().is_some())
+    }
+
     /// Whether program `dag` runs for a tile after which the lane holds `keys` keys.
     pub(crate) fn runs(&self, dag: PrefillDagRef, keys: u64) -> bool {
         self.reach.get(&dag).is_none_or(|r| r.holds(keys))

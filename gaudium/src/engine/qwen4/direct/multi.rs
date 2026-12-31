@@ -801,8 +801,10 @@ impl Bound<'_> {
         for i in 0..2 {
             let (a, w, c) = (inputs.subspan(2 * i * t * half, 2 * t * half)?, w.subspan(2 * i * half * n, 2 * half * n)?, parts.subspan(4 * i * t * n, 4 * t * n)?);
             let [m, k, n] = [t, half, n].map(|v| v as u32);
-            let g = Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
-                .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?;
+            let g = direct_dense::preserve_qualified_short_rows(
+                Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
+                    .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?,
+            );
             ops.push(Work::Matrix(Operation::Fp32(g)));
         }
         let (p, args) = sum::of_two(parts, c)?;
