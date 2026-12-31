@@ -8,7 +8,8 @@
 `run` sends one synthetic prompt twice, greedy and uncached. Its length is the context less the reply and the
 128 positions the engine keeps back, so prompt, reply and reserve fill the context to the last position. It carries
 three codes near the start, the middle and the end. The formats must be those the engine wrote to its log for
-this load: another format, or none, ends the run before a prompt is sent. `judge` needs no server. It
+this load: another format, or none, ends the run before a prompt is sent. A short or cached prompt, a short
+reply and a reply without drafts where they were asked for end it too, with exit code 1. `judge` needs no server. It
 fails when a reply with drafts differs from the one without, when nothing was drafted, when a prompt was cached or
 short, or when a code is missing. Loads of one model with another output layer have another reply: `judge` says where they part.
 Times are recorded and are no speed result: that needs a quiet host and repeats.
@@ -23,6 +24,7 @@ from pathlib import Path
 from direct_prefill import KEYS, fixture
 from needle import DAY, digest, read_json
 
+MISSED = "a missing code"
 RESERVE = 128  # gaudium/decisions/src/token_budget.rs, ctx_reserve
 SUFFIX = ("\nEnd of log. In order, what are the unique six digit verification codes for the Falcon, Sunrise, and Fern "
           "teams? Give the three codes on the first line. Then tell a detailed story about a lighthouse keeper who finds an old map.")
@@ -83,6 +85,8 @@ def run(args):
             print(json.dumps(row), file=out, flush=True)
             print(args.model, "drafts" if drafts else "no drafts", *(f"{k}={row[k]}" for k in
                   ("prompt", "cached", "drafted", "accepted", "hits", "ttft_ms", "token_ms")), len(row["ids"]), "tokens", flush=True)
+            if partial := [name for name in faults(row) if name != MISSED]:
+                raise SystemExit(f"a partial run: {', '.join(partial)}")
 
 
 def faults(row):
@@ -92,7 +96,7 @@ def faults(row):
         "a cached prompt": row["cached"] == 0,
         "another reply length": len(ids) == row["reply"],
         "no drafts" if row["drafts"] else "drafts in the run without them": (row["drafted"] > 0) == row["drafts"],
-        "a missing code": all(row["hits"].values()) and set(row["hits"]) == set(KEYS),
+        MISSED: all(row["hits"].values()) and set(row["hits"]) == set(KEYS),
     }
     return [name for name, ok in checks.items() if not ok]
 

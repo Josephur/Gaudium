@@ -190,8 +190,9 @@ workloads, and DSpine needs extra HBM in either FP8-head mode.
 ## At the model's maximum context
 
 `tools/bench/max_context.py` checks one load at the longest prompt it takes. The engine keeps 128 positions
-back, so a reply of 160 tokens leaves 261,856 of 262,144 positions for the prompt, and 40,672 of 40,960 on
-Qwen3-8B. It sends the prompt uncached and greedy, without drafts and with them. The formats must be those in
+back, for the rows a drafted step writes ahead of the reply, so a reply of 160 tokens leaves 261,856 of 262,144
+positions for the prompt, and 40,672 of 40,960 on Qwen3-8B. That is 128 + 160 = 288 positions behind the prompt:
+with 200, as #1412 first proposed, the engine would end the reply after 72 tokens. It sends the prompt uncached and greedy, without drafts and with them. The formats must be those in
 the engine's own log, the two replies must be equal token for token, drafts must have been used, and three codes
 at 2, 50 and 96 % of the prompt must be in the reply.
 

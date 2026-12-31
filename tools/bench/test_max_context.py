@@ -1,9 +1,16 @@
 """Card-free tests of the check at a model's longest prompt."""
+import argparse
 import copy
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
 
 from direct_prefill import KEYS, fixture
-from max_context import SUFFIX, judge, loaded, longest, summary
+from max_context import SUFFIX, judge, loaded, longest, run, summary
 
 FORMATS = dict(drafter="DSpine", weights="FP8", cache="BF16 keys, FP8 values", head="FP8", draft_format="FP8")
 LINE = "[gaudium] Direct DSpine: FP8 weights, K/V: BF16 keys, FP8 values, output layer: FP8, drafter: FP8\n"
@@ -45,6 +52,39 @@ class TestMaxContext(unittest.TestCase):
                      gaudium=dict(tokens=[1, 2]), choices=[dict(message=dict(content="594238, 731964, 1286157"))])
         got = summary(reply, 9, True)
         self.assertEqual((got["ids"], got["drafted"], list(got["hits"].values())), ([1, 2], 7, [True, True, False]))
+
+    def ask(self, tokens, drafted, text=" ".join(KEYS.values())):
+        """One run against a server that answers with so many tokens, and drafts so many when it may."""
+        asked = []
+
+        def server(_, path, body):
+            if path == "/gaudium/count_tokens":
+                return dict(n_prompt_tokens=8192 - 288)
+            asked.append(body)
+            return dict(timings=dict(prompt_n=8192 - 288, cache_n=0, prompt_per_second=1.0, predicted_per_token_ms=1.0,
+                                     draft_n=0 if "gaudium_draft_tokens" in body else drafted, draft_n_accepted=0),
+                        gaudium=dict(tokens=list(range(tokens))), choices=[dict(message=dict(content=text))])
+        with tempfile.TemporaryDirectory() as folder, mock.patch("max_context.read_json", server), redirect_stdout(io.StringIO()):
+            log, out = Path(folder, "log"), Path(folder, "rows")
+            log.write_text(LINE)
+            try:
+                run(argparse.Namespace(server="", model="m", context=8192, reply=160, log=log, output=out, build="b", **FORMATS))
+            finally:
+                self.rows = [json.loads(line) for line in out.read_text().splitlines()]
+        return asked
+
+    def test_a_run_asks_twice_and_stops_when_it_is_partial(self):
+        plain, drafted = self.ask(160, 30)
+        self.assertEqual(plain.pop("gaudium_draft_tokens"), "off")
+        self.assertEqual(plain, drafted)
+        self.assertEqual((plain["max_tokens"], plain["cache_prompt"], plain["temperature"], plain["ignore_eos"]), (160, False, 0, True))
+        self.assertTrue(judge(self.rows)[1])
+        for (tokens, drafts), kept in {(159, 30): 1, (160, 0): 2}.items():
+            with self.assertRaises(SystemExit):
+                self.ask(tokens, drafts)
+            self.assertEqual(len(self.rows), kept)
+        self.ask(160, 30, "no codes")   # a finished run, which the verdict fails
+        self.assertFalse(judge(self.rows)[1])
 
     def test_equal_pairs_pass_and_two_heads_may_part(self):
         other = [*range(50), 7, *range(51, 160)]
