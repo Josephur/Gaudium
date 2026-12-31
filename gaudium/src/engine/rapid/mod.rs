@@ -861,46 +861,46 @@ mod tests {
         // scored, picked, pinned_kernel, bound_kernel, handed, stage_arena, check_worker,
         // install and worker each have one caller. The dead-code check catches their loss.
         // Add them here if they gain a second caller.
+        // Identify each call by the start of its argument. Plain and Compact
+        // programs issue separately, so checking just the count can miss a
+        // duplicated hook in one branch and a missing hook in the other.
+        let issue = "rapid::issue(";
         let sites = [
             (
                 "prefill cache",
                 include_str!("../nemochonk/cards/prefill_cache/compile.rs"),
-                None,
+                issue,
+                &["order.issue("][..],
             ),
             (
                 "joined decode",
                 include_str!("../nemochonk/cards/decode_stage_join/compile.rs"),
-                None,
+                issue,
+                &["nodes)"][..],
             ),
             (
                 "wide MoE decode",
                 include_str!("../nemochonk/cards/decode_cache/wide_moe.rs"),
-                None,
+                issue,
+                &["if sched.is_v2()", "wired)"][..],
             ),
             (
                 "chained prefill",
                 include_str!("../nemochonk/cards/direct_stage/prefill_chain.rs"),
-                None,
+                issue,
+                &["wired)", "match priority"][..],
             ),
             (
                 "stage open",
                 include_str!("../nemochonk/cards/direct_stage/backend/open.rs"),
-                Some(["\"schedule\",", "\"prewarm\","]),
+                "rapid::opened(",
+                &["\"schedule\",", "\"prewarm\","][..],
             ),
         ];
-        for (site, source, open_settings) in sites {
-            let hook = if open_settings.is_some() {
-                "rapid::opened("
-            } else {
-                "rapid::issue("
-            };
+        for (site, source, hook, expected) in sites {
             let calls: Vec<_> = source.match_indices(hook).collect();
-            assert_eq!(
-                calls.len(),
-                open_settings.map_or(1, |settings| settings.len()),
-                "{site}: {hook}"
-            );
-            for (index, (at, _)) in calls.into_iter().enumerate() {
+            assert_eq!(calls.len(), expected.len(), "{site}: {hook}");
+            for ((at, _), &prefix) in calls.into_iter().zip(expected) {
                 let (previous, statement) = source[..at].rsplit_once('\n').unwrap();
                 assert!(
                     !statement.trim_start().starts_with("//"),
@@ -911,14 +911,8 @@ mod tests {
                     Some(r#"#[cfg(feature = "rapid-stage")]"#),
                     "{site}: {hook} needs its feature gate"
                 );
-                if let Some(settings) = open_settings {
-                    let args = source[at + hook.len()..].trim_start();
-                    assert!(
-                        args.starts_with(settings[index]),
-                        "{site}: expected {}",
-                        settings[index]
-                    );
-                }
+                let args = source[at + hook.len()..].trim_start();
+                assert!(args.starts_with(prefix), "{site}: expected {hook}{prefix}");
             }
         }
     }
