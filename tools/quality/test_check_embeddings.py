@@ -19,6 +19,7 @@ class Server(BaseHTTPRequestHandler):
     """Its vector is the sum of a text's ids; `placed`: also of the place of the text in the request."""
     placed = False
     slots, limit, shift = 16, 4096, 0
+    too_long, wrong_id = {}, "input[1][0] token id -1 is out of vocabulary range 0..9"  # (`too_long`: what is changed in that error)
 
     def answer(self, status, body):
         data = json.dumps(body).encode()
@@ -38,8 +39,12 @@ class Server(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        if any(min(ids) < 0 or len(ids) > self.limit for ids in body["input"]):
-            return self.answer(400, dict(error="wrong input"))
+        longest = max(map(len, body["input"]))
+        if any(min(ids) < 0 for ids in body["input"]):
+            return self.answer(400, dict(error=dict(message=self.wrong_id, type="invalid_request_error", code=400)))
+        if longest > self.limit and self.too_long is not None:
+            error = dict(code=400, message="too long", type="exceed_context_size_error", n_prompt_tokens=longest, n_ctx=self.limit)
+            return self.answer(self.too_long.get("code", 400), dict(error={**error, **self.too_long}))
         at, rows = 0, []
         for i, ids in enumerate(body["input"]):
             value = sum(ids) + self.shift + len(body.get("pooling", "")) + (at if self.placed and len(ids) > 64 else 0)
@@ -58,7 +63,7 @@ class Listener(ThreadingHTTPServer):
 class CheckEmbeddings(unittest.TestCase):
     def run_against(self, placed, *more, **served):
         server = Listener(("127.0.0.1", 0), type("S", (Server,), dict(placed=placed, **served)))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
         out = io.StringIO()
         try:
             with contextlib.redirect_stdout(out):
@@ -84,7 +89,6 @@ class CheckEmbeddings(unittest.TestCase):
             one, many = os.path.join(d, "1.json"), os.path.join(d, "16.json")
             status, out = self.run_against(False, "--slots", "1", "--precision", "fp8", "--long", "2048", "--out", one, slots=1)
             self.assertEqual(status, 0, out)
-            self.assertIn("4097 tokens: HTTP 400", out)
             status, out = self.run_against(False, "--slots", "16", "--long", "2048", "--rate", "--same-as", one, "--out", many)
             self.assertEqual((status, out.count("against the other load"), out.count("rate:")), (0, 4, 3), out)
             with open(many) as f:
@@ -122,6 +126,24 @@ class CheckEmbeddings(unittest.TestCase):
             status, out = self.run_against(False, "--same-as", whole, "--long", "2048", shift=1)
             self.assertIn("long texts, against the other load: 1 vectors, texts of these lengths DIFFER: [2048]", out)
             self.assertEqual(status, 1)
+
+    def test_the_end_of_a_slot_is_read_and_one_token_more_is_refused_for_that_reason(self):
+        few = ("--pooling", "last", "--max-tokens", "16", "--long", "2048,4096")
+        status, out = self.run_against(False, *few)
+        self.assertEqual((status, out.count("4096 tokens are read, 4097 are refused as too long")), (0, 1), out)
+        for wrong in (dict(type="invalid_request_error"), dict(n_ctx=8192), dict(n_prompt_tokens=4096), dict(n_ctx=None), dict(code=500)):
+            status, out = self.run_against(False, *few, too_long=wrong)
+            self.assertEqual((status, out.count("WRONG, 4097 tokens were refused for another reason")), (1, 1), out)
+        status, out = self.run_against(False, *few, too_long=None)
+        self.assertEqual((status, out.count("WRONG, 4097 tokens were NOT refused")), (1, 1), out)
+        # without a text of the slot's whole length nothing is said about its end
+        status, out = self.run_against(False, *few[:-1], "2048")
+        self.assertEqual((status, out.count("NOT CHECKED"), out.count("are refused as too long")), (0, 1, 0), out)
+        self.assertIn("no text of 4096", check_embeddings.check_limit(None, 4096, False, 1, 9))
+
+    def test_a_wrong_request_must_be_refused_for_its_token(self):
+        status, out = self.run_against(False, "--pooling", "last", "--max-tokens", "16", wrong_id="the card is busy")
+        self.assertEqual((status, out.count("only 0 of 4 wrong requests were REFUSED")), (1, 1), out)
 
     def test_a_measurement_alone_compares_nothing(self):
         with self.assertRaises(SystemExit) as stop, contextlib.redirect_stderr(io.StringIO()) as why:

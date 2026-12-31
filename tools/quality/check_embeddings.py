@@ -25,6 +25,19 @@ LENGTHS = (1, 2, 3, 5, 7, 8, 9, 12, 15, 16, 17, 20, 24, 31, 32, 33, 40, 48, 55, 
            160, 190, 192, 193, 220, 255, 256, 257, 300, 320, 383, 384, 385, 420, 511, 512, 513, 700, 1100)
 
 
+class Refused(RuntimeError):
+    """An answer that is no 200; `error`: the error object of its body, {} if it has none."""
+
+    def __init__(self, status, data):
+        super().__init__(f"HTTP {status}: {data[:300].decode(errors='replace')}")
+        self.status = status
+        try:
+            error = json.loads(data)["error"]
+        except (ValueError, KeyError, TypeError):
+            error = None
+        self.error = error if isinstance(error, dict) else {}
+
+
 class Client:
     def __init__(self, url, model, timeout=300):
         self.url, self.model, self.timeout = urlsplit(url), model, timeout
@@ -75,7 +88,7 @@ class Client:
         finally:
             link.close()
         if answer.status != 200:
-            raise RuntimeError(f"HTTP {answer.status}: {data[:300].decode(errors='replace')}")
+            raise Refused(answer.status, data)
         rows = json.loads(data)["data"]
         if [r["index"] for r in rows] != list(range(len(texts))) or not all(r["embedding"] for r in rows):
             raise RuntimeError("missing or unordered vectors")
@@ -133,8 +146,8 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
         if turn % 8 == 7:
             try:
                 client.embed([texts[order[0]], [-1]], pooling)
-            except RuntimeError as e:
-                return 0, [], int("HTTP 400" in str(e))
+            except Refused as e:
+                return 0, [], int(e.status == 400 and "token id -1 is out of vocabulary range" in str(e.error.get("message")))
             return 0, [], 0
         got = client.embed([texts[i] for i in order], pooling)
         return len(order), differing(lengths, order, got, alone[pooling]), 0
@@ -142,6 +155,20 @@ def check_isolation(client, alone, lengths, clients, seed, vocab):
     with ThreadPoolExecutor(clients) as pool:
         done = list(pool.map(run, jobs))
     return sum(d[0] for d in done), sorted({n for d in done for n in d[1]}), sum(d[2] for d in done), clients
+
+
+def check_limit(client, limit, read, seed, vocab):
+    """What is wrong with the end of a slot of `limit` tokens ("" if nothing): a text of that length was answered,
+    `read`, and one token more is refused for just that reason, with both numbers."""
+    if not read:
+        return f"no text of {limit} tokens was read before"
+    try:
+        client.embed(texts_of([limit + 1], seed, vocab))
+    except Refused as e:
+        want = dict(code=400, type="exceed_context_size_error", n_prompt_tokens=limit + 1, n_ctx=limit)
+        got = {k: e.error.get(k) for k in want}
+        return "" if e.status == 400 and got == want else f"{limit + 1} tokens were refused for another reason: {e}"
+    return f"{limit + 1} tokens were NOT refused"
 
 
 def rate(client, clients, seed, vocab, tokens=48, requests=160, rounds=5):
@@ -191,7 +218,7 @@ def main(argv=None):
     parser.add_argument("--clients", type=int, default=12, help="clients at once (default: %(default)s)")
     parser.add_argument("--vocab", type=int, default=50000, help="token ids below this one are used (default: %(default)s)")
     parser.add_argument("--seed", type=int, default=11)
-    parser.add_argument("--long", default="", help="also read texts of these lengths, alone and twice, and one token more than a slot holds")
+    parser.add_argument("--long", default="", help="also read texts of these lengths, alone and twice; with the length of a slot among them, one token more must be refused")
     parser.add_argument("--slots", type=int, help="the server must have loaded the model with this many parallel slots")
     parser.add_argument("--precision", help="the server must have loaded the weights in this format")
     parser.add_argument("--rate", action="store_true", help="measure short texts from 1, 4 and 16 clients")
@@ -242,15 +269,15 @@ def main(argv=None):
             ms = (time.perf_counter() - begin) * 1e3
             record["long"][str(n)] = dict(vector=digest(first[0]), ms=round(ms, 1))
             tell(f"{n} tokens in {ms:.0f} ms, again", 1, [] if client.embed(text) == first else [n])
-        if a.long:
-            over = record["plan"]["context"]["per_slot"] + 1
-            try:
-                client.embed(texts_of([over], a.seed, a.vocab))
-                bad += 1
-                print(f"{over} tokens were NOT refused")
-            except RuntimeError as e:
-                bad += "HTTP 400" not in str(e)
-                print(f"{over} tokens: {str(e)[:120]}", flush=True)
+        if longs:
+            limit = record["plan"]["context"]["per_slot"]
+            if limit in longs:
+                why = check_limit(client, limit, str(limit) in record["long"], a.seed, a.vocab)
+                bad += bool(why)
+                record["limit"] = dict(tokens=limit, passed=not why)
+                print("the end of a slot: " + (f"WRONG, {why}" if why else f"{limit} tokens are read, {limit + 1} are refused as too long"), flush=True)
+            else:
+                print(f"the end of a slot is NOT CHECKED: --long does not name its {limit} tokens", flush=True)
     if a.rate or a.rate_only:
         for clients in (1, 4, 16):
             record["rates"].append(rate(client, clients, a.seed, a.vocab))
