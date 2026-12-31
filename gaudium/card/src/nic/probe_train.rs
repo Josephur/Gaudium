@@ -560,7 +560,7 @@ pub fn probe_set(model: &str, layer: u64, hidden: u64, x_base: i32, outcomes: &[
             _ => None,
         })
         .collect();
-    (!probes.is_empty()).then(|| ProbeSet { model: model.to_string(), layer, hidden, x_base, probes })
+    (!probes.is_empty()).then(|| ProbeSet { model: model.to_string(), layer, hidden, x_base, fingerprint: None, probes })
 }
 
 #[cfg(test)]

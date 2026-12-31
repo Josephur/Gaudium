@@ -64,6 +64,8 @@ pub struct ProbeSet {
     pub hidden: u64,
     /// BF16 exponent base of the hidden states' fixed-point form.
     pub x_base: i32,
+    /// Checkpoint/precision fingerprint recorded by calibration (`None` for older/hand-built files).
+    pub fingerprint: Option<String>,
     pub probes: Vec<Probe>,
 }
 
@@ -127,7 +129,14 @@ impl ProbeSet {
                 held_out: HeldOut { rows: rows as u64, accuracy, baseline, auc },
             });
         }
-        Ok(Self { model: text(&val, "model").unwrap_or_default(), layer: layer as u64, hidden: hidden as u64, x_base: x_base as i32, probes })
+        let fingerprint = val
+            .get("calibration")
+            .and_then(|c| c.get("fingerprint"))
+            .or_else(|| val.get("fingerprint"))
+            .and_then(JsonValue::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string);
+        Ok(Self { model: text(&val, "model").unwrap_or_default(), layer: layer as u64, hidden: hidden as u64, x_base: x_base as i32, fingerprint, probes })
     }
 
     /// The weight rows as the core's buffer holds them: probe after probe.

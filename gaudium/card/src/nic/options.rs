@@ -32,6 +32,14 @@ pub const PROBES_AUTO: &str = "auto";
 pub fn probes_auto(path: &std::path::Path) -> bool {
     path.as_os_str() == PROBES_AUTO
 }
+/// In place of a probes file: leave the mind reader off for this model (a file of this very
+/// name is given as `./off`).
+pub const PROBES_OFF: &str = "off";
+
+/// Whether `path` leaves the mind reader off for a model instead of naming a file.
+pub fn probes_off(path: &std::path::Path) -> bool {
+    path.as_os_str() == PROBES_OFF
+}
 pub const CAPTURE_FLAG: &str = "--tap-capture";
 pub const CAPTURE_TENSORS_FLAG: &str = "--tap-capture-tensors";
 /// The tensors of `--tap-capture-tensors` that belong to a prompt and not to a decode step: the hidden
@@ -102,19 +110,26 @@ impl Options {
 
     /// Whether the mind reader was asked for, for some model.
     pub fn asks_probes(&self) -> bool {
-        self.probes_file.is_some() || !self.probes_by_model.is_empty()
+        self.probes_file.as_deref().is_some_and(|p| !probes_off(p))
+            || self.probes_by_model.iter().any(|(_, p)| !probes_off(p))
+    }
+
+    /// Whether the mind reader was explicitly turned off for model `id` (`--mind-reader <id>=off`).
+    pub fn probes_off_for(&self, id: &str) -> bool {
+        self.probes_by_model.iter().any(|(m, p)| m == id && probes_off(p))
     }
 
     /// The probes file of model `id` (`None`: a model loaded without a server id, as by
-    /// `--generate`): the one named for it, else the one for every model, unless that one was
-    /// made for another checkpoint and the model makes its own ([`set_own_probes`]).
-    // TODO(proof #1217): a file named for a model is never replaced, and no model gets
-    // probes on a server that asked for none.
+    /// `--generate`): the one named for it (or `None` for `<id>=off`), else the one for every
+    /// model, unless that one was made for another checkpoint and the model makes its own
+    /// ([`set_own_probes`]).
+    // TODO(proof #1217): a file named for a model is never replaced, `<id>=off` yields `None`,
+    // and no model gets probes on a server that asked for none.
     pub fn probes_for(&self, id: Option<&str>) -> Option<PathBuf> {
         if let Some((_, named)) = id.and_then(|id| self.probes_by_model.iter().find(|(m, _)| m == id)) {
-            return Some(named.clone());
+            return (!probes_off(named)).then(|| named.clone());
         }
-        let shared = self.probes_file.as_ref()?;
+        let shared = self.probes_file.as_ref().filter(|p| !probes_off(p))?;
         let own = id.is_some_and(makes_own_probes);
         Some(if own { PathBuf::from(PROBES_AUTO) } else { shared.clone() })
     }
@@ -507,6 +522,19 @@ pub fn begin_load() {
 /// What the last engine load left off.
 pub fn load_notes() -> Vec<Unavailable> {
     LOAD_NOTES.lock().unwrap().clone()
+}
+
+/// Records that `flag` was left off for this load with `why`, without failing a single-model load.
+pub fn note_unavailable(flag: &'static str, why: String) {
+    let _ = note(Ok(Some(Unavailable { flag, why })));
+}
+
+/// Whether `flag` already has an unavailable note recorded for the current load (or `planned_apart`).
+pub fn has_load_note(flag: &str) -> bool {
+    if let Some(found) = APART.with_borrow(|a| a.as_ref().map(|s| s.notes.iter().any(|n| n.flag == flag))) {
+        return found;
+    }
+    LOAD_NOTES.lock().unwrap().iter().any(|n| n.flag == flag)
 }
 
 /// The load's decision for one feature it was asked for (`decisions::nc_feature_use`): `Ok(true)`
@@ -952,6 +980,21 @@ mod tests {
         });
         assert!(!CLEAR_OPTIONS.get());
     }
+
+    #[test]
+    fn probes_off_disables_one_model_without_affecting_others() {
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, PROBES_AUTO, PROBES_FLAG, "b=off", "--serve"])).unwrap();
+        assert!(o.asks_probes());
+        assert!(o.probes_for(Some("a")).is_some_and(|p| probes_auto(&p)));
+        assert_eq!(o.probes_for(Some("b")), None);
+        assert!(o.probes_off_for("b"));
+        assert!(!o.probes_off_for("a"));
+
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "b=off", "--serve"])).unwrap();
+        assert!(!o.asks_probes());
+        assert_eq!(o.probes_for(Some("b")), None);
+        assert!(o.probes_off_for("b"));
+    }
 }
 
 /// Whose patch: the file, and the served model it steers (`None`: a model loaded without a server
@@ -966,4 +1009,5 @@ impl Source {
     pub fn new(path: &std::path::Path, model: Option<&str>) -> Self {
         Self { path: path.to_path_buf(), model: model.map(str::to_string) }
     }
+
 }
