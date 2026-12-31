@@ -4,6 +4,9 @@
 //! words, and looks them up in the page. Nothing here can open a card: the control node that is named does
 //! not exist, and the process has no grant.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
 use gaudium::engine::{DirectLoad, EngineConfig};
 use std::path::{Path, PathBuf};
@@ -90,7 +93,7 @@ impl Folder {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)

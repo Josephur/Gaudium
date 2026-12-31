@@ -1,13 +1,16 @@
 //! Firmware selection must fail before opening a device. These process tests
 //! intentionally use no model, driver, firmware or hardware.
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::process::Command;
 
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() {
     let run = |front: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args(front)
             .args(["--generate", "--model", "/missing", "--kernels", "/missing", "--prompt", "x", "--q3-direct", "/missing"])
             .output()
@@ -29,7 +32,7 @@ fn a_standalone_direct_owner_takes_a_prompt_store_and_no_other_runtime_option() 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_retired_firmware_option_is_refused_with_every_command() {
     let run = |front: &[&str], command: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .env_remove("GAUDIUM_H6")
             .args(front)
             .args(command)
@@ -64,7 +67,7 @@ fn a_direct_generation_takes_edited_weights() {
     let edit = ["--weight-patch", file.to_str().unwrap()];
     for direct in ["--g4-direct", "--ik2-direct", "--mg-direct", "--q3-direct", "--q4-direct"] {
         let run = |front: &[&str]| {
-            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            let out = Command::new(bin_path::gaudium())
                 .args(front)
                 .args(["--generate", "--model", "/missing", "--kernels", "/missing", "--prompt", "x", direct, "/missing"])
                 .output()
@@ -84,7 +87,7 @@ fn a_direct_generation_takes_edited_weights() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn comparison_servers_reject_incompatible_options_before_model_or_card_access() {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .args([
             "--mme-firmware",
             "missing",
@@ -143,7 +146,7 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
         ),
         (vec!["--q4-direct", "absent-h6"], "needs an H6 file"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args([
                 "--serve",
                 "--model",
@@ -166,7 +169,7 @@ fn comparison_servers_reject_incompatible_options_before_model_or_card_access() 
 
 #[test]
 fn buckets_flag_is_retired_without_staging_firmware() {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .args(["--mme-buckets-v2", "--inspect-model", "missing-model"])
         .output()
         .unwrap();
@@ -181,7 +184,7 @@ fn buckets_flag_is_retired_without_staging_firmware() {
 /// `--q4-nic-profile preflight-lanes` for the profile at `root`, as a server's start runs it.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn preflight_lanes(root: &std::path::Path) -> (Option<i32>, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .env_remove("HABANA_SCAL_DEBUG_BIN_PATH")
         .env("SCAL_CFG_OVERRIDE_PATH", root.join("config.json"))
         .env("HABANA_SCAL_BIN_PATH", root.join("images"))
@@ -267,7 +270,7 @@ fn direct_nic_discovery_is_explicit_and_cannot_start_via_wave() {
             "no config.json or params.json in missing-model",
         ),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args(args)
             .output()
             .unwrap();
@@ -305,7 +308,7 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
                 "--mme-firmware has been retired",
             ),
         ] {
-            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            let out = Command::new(bin_path::gaudium())
                 .args(&front)
                 .args([mode, "--q4-direct", "missing"])
                 .output()
@@ -320,7 +323,7 @@ fn direct_active_taps_need_a_private_profile_and_refuse_wave_controls() {
 #[test]
 fn prompt_and_system_values_are_not_direct_selectors() {
     for flag in ["--prompt", "--system"] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args([
                 "--no-comm-layer",
                 "--generate",
@@ -341,7 +344,7 @@ fn prompt_and_system_values_are_not_direct_selectors() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
-    let binary = env!("CARGO_BIN_EXE_gaudium");
+    let binary = bin_path::gaudium();
     let profile = std::env::current_dir().unwrap();
     for (mode, args, expected) in [
         (
@@ -381,7 +384,7 @@ fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
             "no config.json or params.json in missing-q4-nic-test",
         ),
     ] {
-        let out = Command::new(binary)
+        let out = Command::new(&binary)
             .args([
                 "--context-radar",
                 "--context-radar-layer",
@@ -406,7 +409,7 @@ fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
         );
     }
 
-    let out = Command::new(binary)
+    let out = Command::new(&binary)
         .args([
             "--no-comm-layer",
             "--model",
@@ -427,7 +430,7 @@ fn direct_radar_passes_only_the_serving_and_generation_tap_options() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
     let command = || {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        let mut cmd = Command::new(bin_path::gaudium());
         cmd.env("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", "1");
         cmd
     };
@@ -482,7 +485,7 @@ fn prompt_commit_checks_parsed_selectors_and_limits_no_lazy_alias() {
 fn prompt_commit_by_default_stops_no_other_start() {
     const ENV: &str = "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT";
     let run = |args: &[&str], value: Option<&str>| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        let mut cmd = Command::new(bin_path::gaudium());
         cmd.args(args).env_remove(ENV);
         if let Some(v) = value {
             cmd.env(ENV, v);
@@ -525,7 +528,7 @@ fn explicit_alias_refuses_bad_selections_and_unresolved_owners_before_open() {
             (vec!["second", "q4-direct"], true, "Qwen4 Direct batch"),
             (vec!["second", "q4-direct"], false, "needs an H6 file"),
         ] {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+            let mut command = Command::new(bin_path::gaudium());
             command
                 .args(["--no-comm-layer", "--context-radar"])
                 .args(flags)
@@ -558,7 +561,7 @@ fn explicit_alias_refuses_bad_selections_and_unresolved_owners_before_open() {
 fn standalone_dfusion_routes_every_direct_family_before_open() {
     for direct in ["--q3-direct", "--q4-direct", "--mg-direct"] {
         for draft in [false, true] {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+            let mut cmd = Command::new(bin_path::gaudium());
             cmd.args([
                 "--serve", "--lazy", "--model", "local=missing-target",
                 "--kernels", "missing", "--max-ctx", "4096",
@@ -579,7 +582,7 @@ fn standalone_dfusion_routes_every_direct_family_before_open() {
 #[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn a_worker_never_starts_with_ordinary_standard_input() {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .arg("--q4-direct-worker")
         .stdin(std::process::Stdio::null())
         .output()
@@ -596,7 +599,7 @@ fn a_worker_says_first_that_it_can_be_stopped() {
     use std::os::unix::net::UnixStream;
     for worker in ["--q4-direct-worker", "--q3-direct-batch-worker", "--mg-direct-worker"] {
         let (mut ours, theirs) = UnixStream::pair().unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let mut child = Command::new(bin_path::gaudium())
             .arg(worker)
             .stdin(std::os::fd::OwnedFd::from(theirs))
             .stdout(std::process::Stdio::null())
@@ -628,7 +631,7 @@ fn observatory_refuses_missing_profiles_and_incompatible_modes_before_open() {
         (vec!["--observatory", "--serve", "--model", "test=missing", "--kernels", "missing"], "no config.json or params.json in missing"),
         (vec!["--observatory-trace", "capture", "--generate", "--model", "missing", "--prompt", "test", "--kernels", "missing"], "no config.json or params.json in missing"),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium")).args(&args).output().unwrap();
+        let out = Command::new(bin_path::gaudium()).args(&args).output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success() && err.contains(expected), "{args:?} {err}");
     }
@@ -637,7 +640,7 @@ fn observatory_refuses_missing_profiles_and_incompatible_modes_before_open() {
 #[test]
 fn observatory_report_reads_a_browser_export_without_opening_the_card() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../ui/observatory/replay.json");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .arg("--observatory-report").arg(path).arg("20").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let report = gaudium::json::parse_json(std::str::from_utf8(&out.stdout).unwrap()).unwrap();

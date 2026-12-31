@@ -5,6 +5,9 @@
     any(feature = "rapid-family", feature = "rapid-stage")
 ))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::{fs, io, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 const SIGCHLD: i32 = 17;
@@ -84,7 +87,7 @@ fn rapid_family_reports_the_real_worker_exit_status() {
     for ignored in [false, true] {
         // The real coordinator launches its worker, which refuses the fixture's
         // family before it can read a checkpoint or try to open a card.
-        let out = launch(env!("CARGO_BIN_EXE_rapid-family"), ignored)
+        let out = launch(bin_path::rapid_family(), ignored)
             .current_dir(&fixture.0)
             .args(["run", ".", ".", ".", "prompt", "pci", "0", "queue", "h6"])
             .output()
@@ -161,7 +164,7 @@ fn rapid_family_coordinator_forwards_parent_term_in_run_and_live() {
             fs::set_permissions(&queue_hook, fs::Permissions::from_mode(0o755)).unwrap();
         }
 
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rapid-family"));
+        let mut cmd = Command::new(bin_path::rapid_family());
         cmd.current_dir(&fixture.0)
             .env("GAUDI_CARD_OWNER", "test-owner")
             .env("GAUDI_CARD_PCI", "test-pci")
@@ -262,7 +265,7 @@ fn rapid_stage_claims_child_exits_before_reading_the_checkpoint() {
         .unwrap()
         .success());
     for ignored in [false, true] {
-        let mut child = launch(env!("CARGO_BIN_EXE_rapid-stage"), ignored)
+        let mut child = launch(bin_path::rapid_stage(), ignored)
             .current_dir(&fixture.0)
             .args(["check", ".", ".", ".", "prompt"])
             .stderr(Stdio::piped())
