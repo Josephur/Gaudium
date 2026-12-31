@@ -20,6 +20,9 @@
 //! Test code is a `#[cfg(test)]` item, a file whose name ends in `tests.rs`, and everything
 //! under a `tests` directory.
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 #[path = "support/source_literals.rs"]
 mod source_literals;
 use source_literals::{is_env_name, is_ident, is_project_name, is_test_file, literals, source_files};
@@ -157,7 +160,7 @@ fn scan_sources(manifest: &Path) -> Found {
 }
 
 fn help_text() -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .arg("--help-all")
         .output()
         .expect("gaudium --help-all runs");

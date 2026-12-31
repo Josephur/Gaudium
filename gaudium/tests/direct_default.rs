@@ -2,6 +2,9 @@
 //!
 //! Resolve real modes from a tiny, valid config. There are no weights,
 //! authenticated deployments or device handles in these tests.
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::server::{complete_direct_selection, ModelSpecEntry};
 use std::path::PathBuf;
 use std::process::Command;
@@ -32,7 +35,7 @@ impl Checkpoint {
     /// Build a subprocess command isolated from host device/control-node discovery and
     /// inherited serving environment variables using a nonexistent fixture path.
     fn isolated_command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        let mut cmd = Command::new(bin_path::gaudium());
         cmd.env_remove("GAUDIUM_H6")
             .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
             .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -1899,7 +1902,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         &["--vision-suite", "missing.json", "--h6", "a.bin", "--", "--h6", "b.bin", "--help"][..],
         &["--trim-cache", "--dry-run", "--help"][..],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args(help_args)
             .output()
             .unwrap();
@@ -2049,7 +2052,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
             }
             runnable += 1;
             let cmd = child_command(&suite, &opts, row, method, &row_dir).unwrap();
-            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            let out = Command::new(bin_path::gaudium())
                 .env_remove("GAUDIUM_H6")
                 .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
                 .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -2072,7 +2075,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
 
     // Selecting only a deferred row must fail cleanly with its reason and never create `--out`.
     let deferred_out = root.join("deferred-out");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .args([
             "--vision-suite",
             suite_path.to_str().unwrap(),
@@ -2094,7 +2097,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
 
     // Configuring NIC taps for a Qwen4 vision row must fail before creating `--out`.
     let tap_out = root.join("q4-tap-out");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .args([
             "--context-radar",
             "--vision-suite",
@@ -2118,7 +2121,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
     // Qwen4 K=0 with `-- --system --spec` must NOT treat `--spec` (value of `--system`) as
     // speculation: the spawned child command must omit `--compare-k0` and pass Qwen4 CLI admission.
     let q4_collision_out = root.join("q4-collision-out");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -2183,7 +2186,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         (&bad_h6_path, "duplicate --h6"),
     ] {
         let must_not_create = root.join("manifest-must-not-create");
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args([
                 "--vision-suite",
                 manifest.to_str().unwrap(),
