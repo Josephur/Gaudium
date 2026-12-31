@@ -115,7 +115,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut exit_on_card_fault = None;
     let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
-    let mut profile: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     // `<id>=<path>` options are collected per served model id.
     fn model_opt<'a>(
         per_model: &'a mut Vec<(String, ModelRunOptions)>,
@@ -552,7 +552,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&options.value()?)?)
+                profile.push(gaudium::profiler::ProfileWindow::parse(&options.value()?)?)
             }
             "--lazy" => lazy = true,
             "--turn-prefill" => turn_prefill = true,
