@@ -473,12 +473,7 @@ pub(super) fn print_operator_reference() {
          \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
          \x20                       prompt is parked up to its last kept position inside that; needs\n\
          \x20 --prefix-park-gb for the same model\n\
-         \x20 --prefix-park-copy <d2d|edma>\n\
-         \x20                       How parked rows are copied on the card (default: d2d, the\n\
-         \x20                       runtime's device-to-device copies). edma: the card's idle\n\
-         \x20                       network DMA engines. The Direct engines, which are all there\n\
-         \x20                       are, copy by their own eDMA programs and read neither value;\n\
-         \x20                       needs --prefix-park-gb\n\
+         \x20 --prefix-park-copy <d2d|edma>  Retired. Direct engines copy parked prefixes with their own programs.\n\
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\

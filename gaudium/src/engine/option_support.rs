@@ -579,7 +579,7 @@ mod tests {
         let plain = || EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
         let nc = DirectEngine::NemoChonk;
         let mut park = plain();
-        park.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        park.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096 });
         let mut store = plain();
         store.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), u64::MAX, 1 << 30, 2));
         assert_eq!(check_direct_served(&plain(), nc, &[LoadOption::CacheRam], false), Ok(vec![]));
@@ -616,7 +616,6 @@ mod tests {
         cfg.park = Some(crate::prefix_park::Config {
             bytes: 1 << 30,
             rows: 4096,
-            copy: Default::default(),
         });
         let asked_opts = [
             LoadOption::PromptStore,

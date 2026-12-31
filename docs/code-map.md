@@ -516,6 +516,10 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `stats.rs`: What speculation did over a request: steps, drafts offered and drafts accepted
 - `width.rs`: How many drafts the next step verifies: the measured cost of each width against what it has been accepting
 
+### `gaudium/src/engine/shared/spec/budget/`
+
+- `rattle.rs`: The rules of the draft budget, asked of the library in Rattle: the only file that names `gaudium_rattle::safety::draft_budget`
+
 ### `gaudium/src/engine/shared/spec/length/`
 
 - `rattle.rs`: What a load makes of the number of draft tokens a request names, asked of the library in Rattle: the only file that names `gaudium_rattle::safety::draft_tokens`
@@ -2163,6 +2167,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `card_queue.rt`: Who has the card: the server as a member of the card queue, as `gaudium_decisions::card_share` decides it
 - `circuit_breaker.rt`: The circuit breaker of `gaudium_base::circuit_breaker`: which logits are no numbers, when a reply that repeats itself is a loop, and what the guard of a …
 - `ctx_budget.rt`: Shared context-budget split decision (`gaudium_base::ctx_budget`, `server::ctx_budget`): one slot keeps the whole budget; several split it evenly in whole K/V …
+- `draft_budget.rt`: What failing drafts may cost a request, as `engine/shared/spec/budget.rs` counts it: whether a guess beside a plain step or a step with drafts may run, who …
 - `draft_head.rt`: Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of its target instead of a copy, as …
 - `draft_tokens.rt`: The number of draft tokens that a request names, as `engine/shared/spec/length.rs` decides it: whether the drafter can do it, which of the loaded widths its …
 - `heap_table.rt`: The table in which the heap meter records its blocks, and what a frame is charged, as `gaudium_decisions::heap_meter` decides it
@@ -2257,6 +2262,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `card_queue.rs`: Who has the card, as `rt/src/safety/card_queue.rt` decides it
 - `circuit_breaker.rs`: The circuit breaker, as `rt/src/safety/circuit_breaker.rt` decides it
 - `ctx_budget.rs`: Context-budget split decisions, as `rt/src/safety/ctx_budget.rt` proves and computes them
+- `draft_budget.rs`: What failing drafts may cost a request, as `rt/src/safety/draft_budget.rt` decides it, in whole billionths of a plain step
 - `draft_head.rs`: Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of its target, as …
 - `draft_tokens.rs`: What a load makes of the number of draft tokens a request names, as `rt/src/safety/draft_tokens.rt` decides it
 - `heap_table.rs`: The table of the heap meter and what a frame is charged, as `rt/src/safety/heap_table.rt` decides it
@@ -2563,7 +2569,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `logit_row.rs`: One row of BF16 logits, read in plain loops the compiler turns into wide lanes
 - `openrattle_media.rs`: The host modules needed for media decoding, without the device SDK
 - `own_files.rs`: A folder that belongs to one process among several that work in the same place, and to a program it starts for as long as that runs
-- `prefix_park.rs`: `--prefix-park-gb`, `--prefix-park-rows`, `--prefix-park-copy`: prefix parking, off by default
+- `prefix_park.rs`: `--prefix-park-gb`, `--prefix-park-rows`: prefix parking, off by default
 - `rattle_bounds.rs`: Proved Gaudi 2 HBM, DMA window, alignment, and step-position bounds
 - `sha256.rs`: SHA-256 (FIPS 180-4) without dependencies
 - `signals.rs`: The process's signals (`gaudium_both::signals`), and the two calls that need the SDK

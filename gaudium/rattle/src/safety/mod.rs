@@ -8,6 +8,7 @@ pub mod cache_store;
 pub mod card_queue;
 pub mod circuit_breaker;
 pub mod ctx_budget;
+pub mod draft_budget;
 pub mod draft_head;
 pub mod draft_tokens;
 pub mod heap_table;

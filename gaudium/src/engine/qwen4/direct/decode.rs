@@ -2939,7 +2939,7 @@ fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given(
         assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
         // parking is a server-wide option and never picks the engine
         let mut parked = cfg(ctx, patches);
-        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096 });
         assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
     }
     let gib = 3u64 << 29;

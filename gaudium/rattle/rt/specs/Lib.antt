@@ -1,6 +1,6 @@
 -- What the contracts of `src/` are stated with.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Prim.Native.Nat use ℕ, min, ◌*◌, ◌+◌, ◌-◌
 from std.List use List, [], ◌∷◌
 
 -- The caches of one shelf together (`src/retention/sizing.rt`): `chunks` chunks of each, of which one has the bytes
@@ -8,3 +8,8 @@ from std.List use List, [], ◌∷◌
 abbrev pub on_shelf : (chunks : ℕ) → List ℕ → ℕ
 on_shelf _ [] = 0
 on_shelf chunks (chunk ∷ rest) = chunks * chunk + on_shelf chunks rest
+
+-- Of requests with these funds, those that can pay `part` (`src/safety/draft_budget.rt`): 1 for each whose funds are more.
+abbrev pub payers : (part : ℕ) → List ℕ → ℕ
+payers _ [] = 0
+payers part (funds ∷ rest) = min 1 (funds - part) + payers part rest

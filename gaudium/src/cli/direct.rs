@@ -87,7 +87,7 @@ pub fn retired_breaker(flag: &str, mode: &str) -> String {
 }
 
 pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
-    "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
+    "--prefix-park-gb and --prefix-park-rows apply to --serve only; for --generate use --prompt-store or --prefix-cache";
 pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
     "--no-comm-layer has no effect: the Direct engines do not start that layer";
 pub const DIRECT_BUSY_WAIT_NOTICE: &str =

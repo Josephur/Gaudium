@@ -232,8 +232,8 @@ pub(super) mod tests {
                 for _ in 0..40 {
                     let k = pace.drafts(Some(&b), 7, 1000, &|_| (true, nch));
                     assert!(k == 0 || counts.contains(&k));
-                    pace.took(1, nch, k + 1, took(k));
-                    b.saw(k, kept.min(k as usize), Some(pace.spent(k + 1, [nch; 2])));
+                    let price = pace.charge(k + 1, [nch; 2], took(k));
+                    b.saw(k, kept.min(k as usize), Some(price));
                 }
                 // (a trial may fall on this very step)
                 b.saw(want, kept.min(want as usize), None);
