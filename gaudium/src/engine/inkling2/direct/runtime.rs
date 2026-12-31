@@ -1442,6 +1442,8 @@ impl Engine {
             self.steps.insert(at, step);
             if let Some((nch, 1, rows)) = key.wanted() {
                 self.pace.prepared(nch, rows, t.elapsed().as_secs_f64() * 1e3);
+            } else if matches!(key, StepKey::Block(..)) {
+                self.pace.block_prepared(t.elapsed().as_secs_f64() * 1e3);
             }
             self.programs.add(Programs { made: 1, again: u64::from(!self.seen.insert(at)), gone: 0, spent: t.elapsed() });
         }

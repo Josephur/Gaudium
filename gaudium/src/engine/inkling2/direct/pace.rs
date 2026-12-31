@@ -28,6 +28,11 @@ impl Took {
         some.sort_by(f64::total_cmp);
         some[some.len() / 3]
     }
+
+    /// The longest of the last three, `None` before the first.
+    fn longest(&self) -> Option<f64> {
+        (self.steps > 0).then(|| self.last.into_iter().fold(0.0, f64::max))
+    }
 }
 
 /// What the steps of a load took, by their shape: the lanes, the context chunks and the rows of each. And
@@ -37,6 +42,8 @@ impl Took {
 pub(super) struct Pace {
     steps: BTreeMap<(usize, u64, u64), Took>,
     prepared: Took,
+    /// The preparations of the drafter's blocks in front of them, in milliseconds.
+    blocks: Took,
 }
 
 /// Milliseconds a shape takes before it was timed, by its rows (FP8 experts, short contexts, measured): of
@@ -49,6 +56,8 @@ const CHUNK_MS: [f64; 5] = [0.09, 0.13, 0.15, 0.18, 0.25];
 /// Milliseconds the programs of a step take to prepare: of one lane, and of several by their rows.
 const PREPARE_MS: [f64; 5] = [50.0, 55.0, 65.0, 85.0, 85.0];
 const PREPARE_SHARED_MS: [f64; 5] = [400.0, 600.0, 700.0, 900.0, 1600.0];
+/// The same of the drafter's block in front of it, before one was timed. They took 1 to 7.
+const PREPARE_BLOCK_MS: f64 = 7.0;
 /// The part more that each chunk of the context adds to the first.
 const PREPARE_CHUNK: f64 = 0.0125;
 /// The most steps a preparation counts on.
@@ -67,6 +76,11 @@ impl Pace {
     /// The programs of a step of `rows` rows of one lane over `nch` chunks took `ms` to prepare.
     pub(super) fn prepared(&mut self, nch: u64, rows: u64, ms: f64) {
         self.prepared.add(ms / Self::preparation(1, nch, rows));
+    }
+
+    /// The drafter's block in front of a step took `ms` to prepare.
+    pub(super) fn block_prepared(&mut self, ms: f64) {
+        self.blocks.add(ms);
     }
 
     /// Milliseconds it takes to prepare the programs of a step, where nothing else keeps the host.
@@ -97,7 +111,9 @@ impl Pace {
             None => guess(),
         };
         let prepare = || Self::preparation(n, nch, rows) * if self.prepared.steps > 0 { self.prepared.typical() } else { 1.0 };
-        StepCost { ms, prepare: if ready { 0.0 } else { prepare() }, steps: steps.clamp(1.0, STEPS), timed: timed.is_some() }
+        let cold = || Self::preparation(n, nch, rows) * self.prepared.longest().unwrap_or(1.0) + self.blocks.longest().unwrap_or(PREPARE_BLOCK_MS);
+        let [prepare, cold] = if ready { [0.0; 2] } else { [prepare(), cold()] };
+        StepCost { ms, prepare, cold, steps: steps.clamp(1.0, STEPS), timed: timed.is_some() }
     }
 
     /// Milliseconds of such a step, its part of the preparation included.
@@ -181,6 +197,24 @@ mod tests {
             p.took(1, 1, 1, ms);
             assert!(p.ms(1, 1, (true, 1), 1.0) < 8.3);
         }
+    }
+
+    /// What a trial risks is all that must be prepared for it, the drafter's block too, as long as the longest of the last
+    /// three took. The price that every request chooses by knows nothing of it.
+    #[test]
+    fn a_cold_step_costs_its_block_too() {
+        let mut p = Pace::default();
+        let at = |p: &Pace, ready: bool| p.own(5, (ready, 24), 10.0);
+        let usual = Pace::preparation(1, 24, 8);
+        assert_eq!((at(&p, false).cold, at(&p, false).prepare), (usual + PREPARE_BLOCK_MS, usual));
+        assert_eq!((at(&p, true).cold, at(&p, true).prepare), (0.0, 0.0));
+        [1.0, 2.0, 1.5].into_iter().for_each(|slow| p.prepared(24, 8, slow * usual));
+        let before = at(&p, false);
+        [2.0, 80.0, 3.0].into_iter().for_each(|ms| p.block_prepared(ms));
+        assert_eq!((at(&p, false).cold, at(&p, false).prepare), (2.0 * usual + 80.0, 1.5 * usual));
+        assert_eq!(StepCost { cold: before.cold, ..at(&p, false) }, before);
+        (0..3).for_each(|_| p.block_prepared(2.0));
+        assert_eq!(at(&p, false).cold, 2.0 * usual + 2.0);
     }
 
     /// However the times of steps jump between a choice and its charge, a request whose drafts all fail is

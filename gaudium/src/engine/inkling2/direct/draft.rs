@@ -301,52 +301,106 @@ pub(super) mod tests {
         }
     }
 
-    /// Two replies as the card wrote them, 14 tokens before the end of a context length: how many of 7 drafts each token
-    /// kept. However long the host takes to prepare a step, and where a step of 8 rows takes 1 % more or less, they find the
-    /// draft counts that pay. With trials behind 8 plain steps alone, and none of more drafts, the longer text took 10 plain
-    /// steps, 84 with 2 drafts and 3 with 5: 154 tokens a second for 206 on the card, 155.6 in this replay (#1534).
+    // How many of 7 drafts each token of two replies kept that a card wrote behind code of 32,754 and 65,522 tokens, 14
+    // before the end of a context length.
+    const AT_32K: &str = "010100543210054321035232143254777777777777765770777777777777777777777777777777754476777777765437777777765477777777176543277777777477777654277777654321077776477777654343217776747632321037765432104374777776543210707776543260654321767777654327754343277777776";
+    const AT_64K: &str = "010106543210154321065432143214777777777777765770777777777777777777777777777777767476777777765431177777765477777777177653377777777454377654710777654321077776477777654354217777777732132107767477177777777777777777777777654766532277777776654516543210221076543";
+    /// Milliseconds of steps of 1, 2, 4 and 8 rows, measured before the end of the context length and behind it.
+    type Times = [[f64; 4]; 2];
+    const MS_32K: Times = [[8.86, 12.50, 15.5, 21.45], [9.13, 12.96, 15.88, 22.06]];
+    const MS_64K: Times = [[9.37, 12.9, 15.5, 22.57], [10.03, 14.0, 17.57, 23.84]];
+
+    /// A host: what a preparation takes of the usual, a step of 8 rows, and a drafter's block in milliseconds.
+    #[derive(Clone, Copy, Debug)]
+    struct Host {
+        load: f64,
+        wide: f64,
+        block: f64,
+    }
+
+    /// The milliseconds of a reply's steps, and those of all its preparations beside them, where token `i` keeps `kept(i)`
+    /// drafts. The prompt was answered without drafts before.
+    fn replay(mut b: DraftBudget, kept: &dyn Fn(usize) -> usize, [near, far]: [u64; 2], ms: &Times, host: Host) -> [f64; 2] {
+        let mut pace = Pace::default();
+        let chunks = [near, far];
+        let prepare = |at: usize, rows: u64| host.load * [50.0, 55.0, 65.0, 85.0][rows.ilog2() as usize] * (1.0 + 0.0125 * (chunks[at] - 1) as f64);
+        for at in 0..2 {
+            pace.prepared(chunks[at], 1, prepare(at, 1));
+            (0..3).for_each(|_| pace.took(1, chunks[at], 1, ms[at][0]));
+        }
+        let (mut ready, mut made) = (std::collections::BTreeSet::new(), 1usize);
+        let (mut steps, mut prepared, mut charged) = (0.0, 0.0, 0.0);
+        while made < 256 {
+            let at = |rows: u64| usize::from(made as u64 + rows > 15);
+            let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready.contains(&(at(step_rows(n)), step_rows(n))), chunks[at(step_rows(n))]));
+            let rows = step_rows(n);
+            if ready.insert((at(rows), rows)) {
+                // (a plain step that follows the drafter's context is another than the one without)
+                if n > 0 {
+                    pace.block_prepared(host.block);
+                    prepared += host.block;
+                }
+                pace.prepared(chunks[at(rows)], rows, prepare(at(rows), rows));
+                prepared += prepare(at(rows), rows);
+            }
+            let step = ms[at(rows)][rows.ilog2() as usize] * if rows == 8 { host.wide } else { 1.0 };
+            let took = pace.charge(rows, [chunks[at(rows)], chunks[at(1)]], step);
+            let had = kept(made - 1).min(n as usize).min(255 - made);
+            b.saw(n, had, Some(took));
+            (made, steps, charged) = (made + had + 1, steps + step, charged + took.ms / took.plain);
+            assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
+        }
+        [steps, prepared]
+    }
+
+    /// Hosts that prepare in 0.7 to 2 times the usual time, with steps of 8 rows 1 % faster to 1 % slower.
+    fn hosts() -> impl Iterator<Item = Host> {
+        (14..=40).flat_map(|x| (0..5).map(move |y| Host { load: f64::from(x) / 20.0, wide: 0.99 + 0.005 * f64::from(y), block: 0.1 * f64::from(x) }))
+    }
+
+    /// The two recorded replies find the draft counts that pay on every host. With trials behind 8 plain steps alone, and
+    /// none of more drafts, the longer text took 10 plain steps, 84 with 2 drafts and 3 with 5: 154 tokens a second for 206
+    /// on the card, 155.6 in this replay (#1534).
     #[test]
     fn recorded_code_finds_its_drafts_however_slow_the_host() {
-        const AT_32K: &str = "010100543210054321035232143254777777777777765770777777777777777777777777777777754476777777765437777777765477777777176543277777777477777654277777654321077776477777654343217776747632321037765432104374777776543210707776543260654321767777654327754343277777776";
-        const AT_64K: &str = "010106543210154321065432143214777777777777765770777777777777777777777777777777767476777777765431177777765477777777177653377777777454377654710777654321077776477777654354217777777732132107767477177777777777777777777777654766532277777776654516543210221076543";
-        // (milliseconds of steps of 1, 2, 4 and 8 rows, measured before the end of the context length and behind it)
-        type Times = [[f64; 4]; 2];
-        let at_32k: Times = [[8.86, 12.50, 15.5, 21.45], [9.13, 12.96, 15.88, 22.06]];
-        let at_64k: Times = [[9.37, 12.9, 15.5, 22.57], [10.03, 14.0, 17.57, 23.84]];
-        let reply = |counts: &[u64], text: &str, chunks: [u64; 2], ms: &Times, load: f64, wide: f64| {
-            let (mut b, mut pace) = (DraftBudget::new(counts).unwrap().trying(), Pace::default());
-            let prepare = |rows: u64| load * [50.0, 55.0, 65.0, 85.0][rows.ilog2() as usize] * (1.0 + 0.0125 * (chunks[1] - 1) as f64);
-            // the same prompt was answered without drafts before
-            for (&nch, ms) in chunks.iter().zip(ms) {
-                pace.prepared(nch, 1, prepare(1));
-                (0..3).for_each(|_| pace.took(1, nch, 1, ms[0]));
+        // The slowest host's tokens a second without preparations, and the mean milliseconds with them. Main before #1534:
+        // 108, 108, 108 and 226 at 32K, 204, 226, 100 and 204 at 64K.
+        let floors = [(&[5, 2][..], [[155.0, 1720.0], [203.0, 1670.0]]), (&[6, 4], [[120.0, 1720.0], [218.0, 1480.0]]), (&[4, 1], [[165.0, 1840.0], [174.0, 1810.0]]), (&COUNTS, [[250.0, 1440.0], [234.0, 1470.0]])];
+        for (counts, floors) in floors {
+            for ((text, chunks, ms), [least, most]) in [(AT_32K, [8, 12], &MS_32K), (AT_64K, [16, 24], &MS_64K)].into_iter().zip(floors) {
+                let of = || DraftBudget::new(counts).unwrap().trying();
+                let all: Vec<_> = hosts().map(|h| replay(of(), &|i| usize::from(text.as_bytes()[i] - b'0'), chunks, ms, h)).collect();
+                let rate = all.iter().map(|[steps, _]| 255e3 / steps).fold(f64::MAX, f64::min);
+                let mean = all.iter().flatten().sum::<f64>() / all.len() as f64;
+                assert!(rate >= least && mean <= most, "{counts:?}, {chunks:?} chunks: {rate:.1} tokens a second, {mean:.0} ms with preparations");
             }
-            let mut ready = std::collections::BTreeSet::new();
-            let (mut made, mut spent, mut charged) = (1usize, 0.0, 0.0);
-            while made < 256 {
-                let at = |rows: u64| usize::from(made as u64 + rows > 15);
-                let n = pace.drafts(Some(&b), 7, 256 - made, &|n| (n == 0 || ready.contains(&(at(step_rows(n)), step_rows(n))), chunks[at(step_rows(n))]));
-                let rows = step_rows(n);
-                if n > 0 && ready.insert((at(rows), rows)) {
-                    pace.prepared(chunks[at(rows)], rows, prepare(rows));
-                }
-                let step = ms[at(rows)][rows.ilog2() as usize] * if rows == 8 { wide } else { 1.0 };
-                let took = pace.charge(rows, [chunks[at(rows)], chunks[at(1)]], step);
-                let kept = usize::from(text.as_bytes()[made - 1] - b'0').min(n as usize).min(255 - made);
-                b.saw(n, kept, Some(took));
-                (made, spent, charged) = (made + kept + 1, spent + step, charged + took.ms / took.plain);
-                assert!(charged - (made - 1) as f64 <= DraftBudget::limit(charged), "{charged} for {made}");
-            }
-            255e3 / spent
-        };
-        // Tokens a second of the slowest of all. Main before #1534 wrote 108 at 32K with 5,2, 6,4 and 4,1, and 204, 226 and
-        // 100 at 64K. Its 226 and 204 with 7,3,1 were the prices of a slow host.
-        for (counts, least_32k, least_64k) in [(&[5, 2][..], 150.0, 203.0), (&[6, 4], 120.0, 218.0), (&[4, 1], 145.0, 176.0), (&COUNTS, 255.0, 235.0)] {
-            let hosts = || (14..=40).flat_map(|x| (0..5).map(move |y| (f64::from(x) / 20.0, 0.99 + 0.005 * f64::from(y))));
-            let slowest = |text, chunks, ms: &Times| hosts().map(|(load, wide)| reply(counts, text, chunks, ms, load, wide)).fold(f64::MAX, f64::min);
-            let slowest = [slowest(AT_32K, [8, 12], &at_32k), slowest(AT_64K, [16, 24], &at_64k)];
-            assert!(slowest[0] >= least_32k && slowest[1] >= least_64k, "{counts:?}: {slowest:.1?} tokens a second");
         }
+    }
+
+    /// What the trials may cost where they are of no use, preparations included: against the same request without them, a
+    /// reply whose text keeps the same number of drafts all the time, none, or fails behind a good start or before a good
+    /// end, takes at most two and a half preparations of 8 rows longer.
+    #[test]
+    fn trials_that_bring_nothing_cost_a_few_preparations() {
+        let mut worst = (0.0, String::new());
+        for counts in [&[5, 2][..], &[6, 4], &[4, 1], &COUNTS, &[7, 6, 5, 4, 3, 2, 1]] {
+            for (chunks, ms) in [([8, 12], &MS_32K), ([16, 24], &MS_64K)] {
+                for host in hosts().step_by(12) {
+                    for text in 0..24usize {
+                        // (each of 0 to 7 alone, then 100 tokens of 7 before it, then 100 of it before 7)
+                        let kept = |i: usize| if text < 8 || (text < 16) == (i >= 100) { text % 8 } else { 7 };
+                        let of = || DraftBudget::new(counts).unwrap();
+                        let [with, without] = [of().trying(), of()].map(|b| replay(b, &kept, chunks, ms, host).iter().sum::<f64>());
+                        let one = host.load * 85.0 * (1.0 + 0.0125 * (chunks[1] - 1) as f64) + host.block;
+                        let more = (with - without) / one;
+                        if more > worst.0 {
+                            worst = (more, format!("{counts:?}, {chunks:?} chunks, text {text}, {host:?}: {with:.0} ms for {without:.0}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(worst.0 <= 2.5, "{worst:?}");
     }
 
     /// Behind one failed step and nine plain ones, nine tokens into a new context length: near the end of a reply no
