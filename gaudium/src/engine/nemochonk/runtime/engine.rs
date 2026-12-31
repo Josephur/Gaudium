@@ -343,9 +343,21 @@ pub(crate) fn resolve_arena_tile_choice(
     lanes: usize,
     slot_h: u32,
 ) -> Result<(u32, Option<String>), String> {
+    resolve_arena_tile_choice_for_route(policy, spec, world_size, max_ctx, lanes, slot_h, false)
+}
+
+pub(crate) fn resolve_arena_tile_choice_for_route(
+    policy: PrefillTilePolicy,
+    spec: &NemoChonkSpec,
+    world_size: usize,
+    max_ctx: u64,
+    lanes: usize,
+    slot_h: u32,
+    flash_single_wide: bool,
+) -> Result<(u32, Option<String>), String> {
     let mut options = PrefillOptions::from_env()?;
     options.tiles.slot_h = slot_h;
-    arena_tile_choice(policy, spec, world_size, max_ctx, lanes, options)
+    arena_tile_choice_for_route(policy, spec, world_size, max_ctx, lanes, options, flash_single_wide)
 }
 
 /// [`resolve_arena_tile_rows_for_spec`] under `options`. With the pool pin the programs of one
@@ -365,12 +377,12 @@ pub(crate) fn arena_tile_rows(
 
 /// What a stage in the wide command area keeps free beside the prompt programs and experts of two
 /// resident tile widths: the decode programs of the start (9,799 pages for one user on one card;
-/// 5,707..6,199 pages per rank across four pipeline stages) and the reserve of two widths.
+/// 5,707..6,199 pages per rank on single-lane four-card Flash) and the reserve of two widths.
 const TWO_WIDTH_RESERVE_PAGES: u64 = 16_384;
 const FOUR_STAGE_TWO_WIDTH_RESERVE_PAGES: u64 = 12_288;
 
-const fn two_width_reserve_pages(stages: usize) -> u64 {
-    if stages >= 4 {
+fn two_width_reserve_pages(flash_single_wide: bool) -> u64 {
+    if flash_single_wide {
         FOUR_STAGE_TWO_WIDTH_RESERVE_PAGES
     } else {
         TWO_WIDTH_RESERVE_PAGES
@@ -387,21 +399,33 @@ const fn two_width_reserve_pages(stages: usize) -> u64 {
 // reserve fit the pages of every stage; otherwise 1,024 rows with the pages that were missing.
 pub(crate) fn two_width_stage_need(
     spec: &NemoChonkSpec,
-    stages: usize,
     blocks: std::ops::Range<usize>,
     rows: u32,
     max_ctx: u64,
     lanes: usize,
     options: PrefillOptions,
+    flash_single_wide: bool,
 ) -> Result<u64, String> {
     let users = lanes.max(1) as u64;
     let full = stage_pages(spec, blocks.clone(), rows, max_ctx, options)?;
     let narrow = stage_pages(spec, blocks, NEMOCHONK_TILE_ROWS, max_ctx, options)?;
     // (each user has prompt programs of its own; the experts serve them all)
-    Ok(users * (full.prefill + narrow.prefill) + full.all_moe + narrow.all_moe + two_width_reserve_pages(stages))
+    Ok(
+        users * (full.prefill + narrow.prefill)
+            + full.all_moe
+            + narrow.all_moe
+            + two_width_reserve_pages(flash_single_wide),
+    )
 }
 
-fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usize, options: PrefillOptions) -> Result<(u32, Option<String>), String> {
+fn two_width_rows(
+    spec: &NemoChonkSpec,
+    stages: usize,
+    max_ctx: u64,
+    lanes: usize,
+    options: PrefillOptions,
+    flash_single_wide: bool,
+) -> Result<(u32, Option<String>), String> {
     let (n, pool) = (spec.blocks.len(), options.tiles.pool_pages);
     let mut missing = None;
     for rows in [MAX_WIDE_MOE_ROWS, AUTO_MAX_PREFILL_TILE_ROWS] {
@@ -411,7 +435,7 @@ fn two_width_rows(spec: &NemoChonkSpec, stages: usize, max_ctx: u64, lanes: usiz
         let mut worst = (0, 0);
         for r in 0..stages {
             let blocks = r * n / stages..(r + 1) * n / stages;
-            let need = two_width_stage_need(spec, stages, blocks, rows, max_ctx, lanes, options)?;
+            let need = two_width_stage_need(spec, blocks, rows, max_ctx, lanes, options, flash_single_wide)?;
             worst = worst.max((need, r));
         }
         if worst.0 <= pool {
@@ -441,6 +465,18 @@ pub(crate) fn arena_tile_choice(
     lanes: usize,
     options: PrefillOptions,
 ) -> Result<(u32, Option<String>), String> {
+    arena_tile_choice_for_route(policy, spec, world_size, max_ctx, lanes, options, false)
+}
+
+pub(crate) fn arena_tile_choice_for_route(
+    policy: PrefillTilePolicy,
+    spec: &NemoChonkSpec,
+    world_size: usize,
+    max_ctx: u64,
+    lanes: usize,
+    options: PrefillOptions,
+    flash_single_wide: bool,
+) -> Result<(u32, Option<String>), String> {
     let tiles = options.tiles;
     if !SUPPORTED_PREFILL_SLOT_H.contains(&tiles.slot_h) {
         return Err(format!("{PREFILL_SLOT_H_ENV}={} is unsupported; expected 32 or 64", tiles.slot_h));
@@ -451,7 +487,7 @@ pub(crate) fn arena_tile_choice(
     }
     let stages = world_size.max(1);
     if tiles.two_resident() {
-        return two_width_rows(spec, stages, max_ctx, lanes, options);
+        return two_width_rows(spec, stages, max_ctx, lanes, options, flash_single_wide);
     }
     let cap = if tiles.pool_pin { tiles.max_rows() } else { AUTO_MAX_PREFILL_TILE_ROWS };
     let (resident, reserve) = if tiles.pool_pin { (1, POOL_PIN_DECODE_RESERVE_PAGES) } else { (2, AUTO_CACHE_RESERVE_PAGES) };
@@ -833,6 +869,45 @@ pub(crate) fn plan_with_readers(
     readers: Option<BlockWorkspace>,
     formats: &StageFormats,
 ) -> Result<NemoChonkLaunchPlan, String> {
+    plan_with_readers_for_route(
+        spec,
+        pci_list,
+        max_ctx,
+        lanes,
+        tile_rows,
+        prefill_slot_h,
+        vision_patches,
+        drafter,
+        include_mtp,
+        kv_format,
+        indexer_format,
+        transport_cfg,
+        explicit_budgets,
+        readers,
+        formats,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn plan_with_readers_for_route(
+    spec: &NemoChonkSpec,
+    pci_list: &str,
+    max_ctx: u64,
+    lanes: usize,
+    tile_rows: u32,
+    prefill_slot_h: u32,
+    vision_patches: Option<u64>,
+    drafter: DrafterKind,
+    include_mtp: bool,
+    kv_format: Option<crate::engine::nemochonk::spec::KvCacheFormat>,
+    indexer_format: Option<crate::engine::nemochonk::spec::IndexerCacheFormat>,
+    transport_cfg: &TransportConfig,
+    explicit_budgets: Option<Vec<CardBudget>>,
+    readers: Option<BlockWorkspace>,
+    formats: &StageFormats,
+    flash_single_wide: bool,
+) -> Result<NemoChonkLaunchPlan, String> {
     let raw_join = std::env::var_os(crate::engine::nemochonk::cards::stage_loader::BF16_JOIN_ENV);
     let use_builtin_mtp = matches!(drafter, DrafterKind::BuiltInMtp { .. });
     let include_mtp = include_mtp || use_builtin_mtp;
@@ -896,11 +971,25 @@ pub(crate) fn plan_with_readers(
     let border_buffers = crate::engine::nemochonk::cards::direct_stage::border_buffers_from_env()?;
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let border_buffers = 1;
-    let placement = crate::engine::nemochonk::cards::placement::plan_direct(spec, SpecPlacementOpts {
-        state, max_step_rows, tile_rows, prefix_slots: 0,
-        include_vision: vision_patches.is_some(), include_mtp,
-        kernel_code_bytes_per_card: 16 << 20, border_buffers,
-    }, budgets, readers, vision_patches.unwrap_or(0), formats, options.tiles)?;
+    let placement = crate::engine::nemochonk::cards::placement::plan_direct_for_flash_wide(
+        spec,
+        SpecPlacementOpts {
+            state,
+            max_step_rows,
+            tile_rows,
+            prefix_slots: 0,
+            include_vision: vision_patches.is_some(),
+            include_mtp,
+            kernel_code_bytes_per_card: 16 << 20,
+            border_buffers,
+        },
+        budgets,
+        readers,
+        vision_patches.unwrap_or(0),
+        formats,
+        options.tiles,
+        flash_single_wide,
+    )?;
     for stage in &placement.stages {
         validate_lookup_rows(lookup_max, stage.step_rows)?;
     }
@@ -918,15 +1007,15 @@ pub(crate) fn plan_with_readers(
                     s.rank, s.pci, p.prefill,
                 ));
             }
-            if options.tiles.two_resident() {
+            if flash_single_wide {
                 let need = two_width_stage_need(
                     spec,
-                    placement.stages.len(),
                     s.block_start..s.block_end,
                     tile_rows,
                     max_ctx,
                     lanes,
                     options,
+                    true,
                 )?;
                 if need > pool {
                     return Err(format!(
@@ -1365,6 +1454,7 @@ pub(crate) struct Placed {
     pub(crate) area: Option<crate::engine::direct_owner::CommandArea>,
     pub(crate) wide_copy: Option<crate::engine::shared::nic_profile::Wide>,
     pub(crate) preserve_sram_b: bool,
+    pub(crate) flash_single_wide: bool,
     pub(crate) tile_policy: PrefillTilePolicy,
     pub(crate) narrow_why: Option<String>,
     pub(crate) tile_rows: u32,
@@ -1446,39 +1536,76 @@ pub(crate) fn place_load(
         &nc_spec, cfg.max_ctx, lanes, nic_policy.nic_cores_available_for_tools, cfg.probes_file.as_deref(), direct_nic,
     )?;
     let tap_cfg = insight::capture(&nc_spec, kv_format)?;
+    let flash_single_eligible = commands::flash_single_wide_eligible(
+        cfg,
+        &nc_spec,
+        cards.len(),
+        readers.is_some(),
+        use_builtin_mtp,
+        kv_format,
+        indexer_format,
+        &formats,
+    )?;
     // The tiles and the plan of the load in the command area this thread plans with: the settings
     // of the tiles follow that area, so they are read again for each area that is tried.
     let plan_load = || -> Result<_, String> {
         let tile_policy = resolve_prefill_tile_policy()?;
         let slot_h = prefill_slot_h()?;
-        let (tile_rows, narrow_why) =
-            resolve_arena_tile_choice(tile_policy, &nc_spec, cards.len(), cfg.max_ctx, lanes, slot_h)?;
-        let placed = with_admitted_tiles(tile_policy, tile_rows, launch, |rows| plan_with_readers(
+        let active_flash_wide =
+            flash_single_eligible && PrefillOptions::from_env()?.tiles.two_resident();
+        let (tile_rows, narrow_why) = resolve_arena_tile_choice_for_route(
+            tile_policy,
             &nc_spec,
-            &pci_list,
+            cards.len(),
             cfg.max_ctx,
             lanes,
-            rows,
             slot_h,
-            (vision_max_patches > 0).then_some(vision_max_patches),
-            plan_drafter,
-            include_mtp,
-            Some(kv_format),
-            indexer_format,
-            &cfg.nemochonk_transport,
-            budgets.clone(),
-            readers,
-            &formats,
-        ))?;
-        Ok((tile_policy, narrow_why, placed))
+            active_flash_wide,
+        )?;
+        let placed = with_admitted_tiles(tile_policy, tile_rows, launch, |rows| {
+            plan_with_readers_for_route(
+                &nc_spec,
+                &pci_list,
+                cfg.max_ctx,
+                lanes,
+                rows,
+                slot_h,
+                (vision_max_patches > 0).then_some(vision_max_patches),
+                plan_drafter,
+                include_mtp,
+                Some(kv_format),
+                indexer_format,
+                &cfg.nemochonk_transport,
+                budgets.clone(),
+                readers,
+                &formats,
+                active_flash_wide,
+            )
+        })?;
+        Ok((tile_policy, narrow_why, active_flash_wide, placed))
     };
-    let Commands { area, copy: wide_copy, preserve_sram_b, plan: (tile_policy, narrow_why, (tile_rows, plan)) } =
-        plan_commands(cfg, &nc_spec, cards.len(), readers.is_some(), use_builtin_mtp, kv_format, indexer_format, &formats, launch, plan_load)?;
+    let Commands {
+        area,
+        copy: wide_copy,
+        preserve_sram_b,
+        plan: (tile_policy, narrow_why, flash_single_wide, (tile_rows, plan)),
+    } = plan_commands(
+        cfg,
+        &nc_spec,
+        cards.len(),
+        readers.is_some(),
+        use_builtin_mtp,
+        kv_format,
+        indexer_format,
+        &formats,
+        launch,
+        plan_load,
+    )?;
     let max_step_rows = plan.placement.stages.first().map_or(4, |s| s.step_rows);
     let cards = cards.len();
     Ok(Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
-        area, wide_copy, preserve_sram_b, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy, plan, formats, settings,
+        area, wide_copy, preserve_sram_b, flash_single_wide, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy, plan, formats, settings,
     })
 }
 
@@ -1518,7 +1645,7 @@ pub(crate) fn open_live_for_alias(
     let lookup_max = lookup_max_from_env()?;
     let Placed {
         pci_list, cards, use_builtin_mtp, include_mtp, nc_spec, kv_format, indexer_format, loaded_vision, ask, readers, tap_cfg,
-        area: _area, wide_copy, preserve_sram_b, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
+        area: _area, wide_copy, preserve_sram_b, flash_single_wide, tile_policy, narrow_why, tile_rows, max_step_rows, nic_policy: _, plan: precheck, formats, settings,
     } = place_load(cfg, direct_nic, model_label, true, None)?;
     let wave_pack = wave_pack_for_stages(cards)?;
     let lanes = cfg.lanes as usize;
@@ -1545,7 +1672,7 @@ pub(crate) fn open_live_for_alias(
         } else {
             format!("{lanes} lanes")
         };
-        let reason = if wide_copy.is_some() && lanes == 1 && tile_rows > NEMOCHONK_TILE_ROWS {
+        let reason = if flash_single_wide && tile_rows > NEMOCHONK_TILE_ROWS {
             "co-resident 4,096- and 1,024-row prompt tiles"
         } else if wide_copy.is_some() && lanes == 1 {
             "keep the prompt programs"
@@ -1610,6 +1737,7 @@ pub(crate) fn open_live_for_alias(
                 settings,
                 wide_profile: wide_copy.as_ref().map(|copy| copy.root().to_path_buf()),
                 preserve_sram_b,
+                flash_single_wide,
             },
             &nc_spec,
             Some(&ask),
@@ -2771,7 +2899,13 @@ mod tests {
                 assert_eq!(rows, 1_024, "{ctx}");
                 assert!(why.contains(&format!("tiles of 4096 rows beside them need {need} command pages on stage 0, its session has {}", POOL_PAGES + 1)), "{why}");
             }
-            assert!(choice(&flash, 4, 1_048_576, wide).0 <= 4_096);
+            assert_eq!(
+                arena_tile_choice_for_route(PrefillTilePolicy::Auto, &flash, 4, 1_048_576, 1, with(wide), true).unwrap(),
+                (4_096, None)
+            );
+            assert_eq!(choice(&flash, 4, 1_048_576, wide), (2_048, None));
+            assert_eq!(two_width_reserve_pages(true), FOUR_STAGE_TWO_WIDTH_RESERVE_PAGES);
+            assert_eq!(two_width_reserve_pages(false), TWO_WIDTH_RESERVE_PAGES);
             // Each user has prompt programs of both widths: every further one needs their pages
             // again, so a width that one user is given can be too much for several.
             {

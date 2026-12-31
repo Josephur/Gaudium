@@ -325,8 +325,8 @@ fn short_multi_card_prompts_fill_the_pipeline() {
         assert_eq!([rows(1, 8192), rows(4, 16384), rows(4, 16385)], [cap as u32, 1024, cap as u32]);
         assert_eq!(
             SchedulerConfig::for_cluster(1, 1 << 20, cap as u32, 4).rows_per_tile(131_072, 122_880),
-            1024,
-            "fixed multi-card width must size unread suffix after prefix reuse"
+            cap as u32,
+            "fixed-width multi-card layouts keep their existing length rule untouched"
         );
         let two_res_tiles = TileOptions {
             split: crate::engine::nemochonk::cards::prefill_cache::MixerSplit::Loop,
@@ -1209,7 +1209,7 @@ impl SchedulerConfig {
             );
             self.tiles.resident_width(rows, self.tile_rows)
         } else {
-            prompt_width(self.world_size, left, self.tile_rows as usize) as u32
+            prompt_width(self.world_size, length, self.tile_rows as usize) as u32
         }
     }
 

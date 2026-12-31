@@ -721,10 +721,18 @@ def client_digest():
     return digest.hexdigest()
 
 
-# NemoChonk on one card or four-card Flash: the engine serves such a load from its wide command area. The runner does not.
-WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For one lane on one card (or four-card Flash) with these formats and this context the "
+# NemoChonk on one card: the engine serves such a load from its wide command area. The runner does not.
+WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For one lane on one card with these formats and this context the "
              "engine reads prompts in wider tiles from its wide command area. Rapid ran the common command area with tiles of 1,024 rows: "
              "the engine with GAUDIUM_NEMO_WIDE_COMMANDS=0. A lead here is a lead over that program only.")
+
+# Four-card Flash: Rapid runs the K=0 trunk without MTP (matching a non-MTP K=0 engine load in the common area),
+# whereas served one-lane Flash with active built-in MTP and --draft-head fp8 uses the wide command area.
+FLASH_MTP_WIDE_AREA = (
+    "RAPID RAN THE K=0 TRUNK WITHOUT MTP IN THE COMMON COMMAND AREA (1,024-ROW TILES), MATCHING A NON-MTP K=0 ENGINE LOAD. "
+    "Served one-lane four-card Flash with active built-in MTP and a full FP8 draft head (--draft-head fp8) reads prompts >65,536 tokens "
+    "in 4,096-row tiles beside co-resident 1,024-row tiles from its wide command area (GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the common one)."
+)
 
 
 def attach_receipt(result, folder):
@@ -840,8 +848,11 @@ def control_note(result, batch):
         return "Control: without chain or time order, as the plan of an older client means it."
     if result.get("resolved"):
         # (a NemoChonk load the engine would serve from its wide command area runs here in the common one)
-        if result.get("formats", {}).get("served") == "wide-tiles":
+        served_mode = result.get("formats", {}).get("served")
+        if served_mode == "wide-tiles":
             return "Control: the engine's program in the common command area, not the one it serves by itself (see above)."
+        if served_mode == "flash-mtp-wide-tiles":
+            return "Control: the engine's K=0 non-MTP program in the common command area (1,024-row tiles); served Flash with active built-in MTP and --draft-head fp8 uses the wide command area above 65,536 tokens (see above)."
         return "Control: the engine's own program."
     return None
 
@@ -1084,6 +1095,8 @@ def display(result):
                                                                                if v not in ("0", "") and k != "served") + ".")
         if result["formats"].get("served") == "wide-tiles":
             print(WIDE_AREA)
+        elif result["formats"].get("served") == "flash-mtp-wide-tiles":
+            print(FLASH_MTP_WIDE_AREA)
     if result.get("resolved"):
         print("Engine settings: " + ", ".join(f"{k}={v}" for k, v in result["resolved"].items()))
     m = result["memory"]

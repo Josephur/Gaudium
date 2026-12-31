@@ -612,6 +612,8 @@ def main():
         print(f"{args.model.upper()} on {args.cards} card(s), {weights}{args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
         if args.model == "qwen4":
             print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
+        elif args.model == "flash" and args.cards == 4 and args.kv == "bf16":
+            print("Flash in Rapid runs the K=0 trunk without MTP in the 128 MiB common command area (1,024-row tiles, matching a non-MTP K=0 engine load); served one-lane Flash with active built-in MTP and --draft-head fp8 uses the 224 MiB wide command area (4,096-row tiles above 65,536 tokens beside co-resident 1,024-row tiles; GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the common area).")
         limits, told = {}, False
         for path in sorted(folder.glob("round-*/plan")):
             lines = path.read_text().splitlines()

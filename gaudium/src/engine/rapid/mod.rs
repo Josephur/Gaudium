@@ -523,32 +523,39 @@ pub(super) fn preflight(
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    // The engine by itself gives such a load its wide command area and wider prompt tiles
-    // (`direct_owner::nemo_area`: one lane on one card up to 262,144 context, or four-card Flash
-    // with MTP and an FP8 draft head up to 1,048,576 context, in the formats they were measured
-    // with). This runner keeps the common area, so its control is then the program of the engine
-    // with that area switched off, and the report has to say so.
-    // TODO(proof #1217): a load the engine would serve from its wide command area is never reported as the served program.
-    let wide = (run.cards == 1
+    // On one card (`wide_tiles_measured`), the engine serves this exact non-MTP K=0 load from its
+    // wide command area (`served=wide-tiles`). On four-card Flash, Rapid runs the K=0 trunk without
+    // MTP (which the engine itself also runs in the 128 MiB common command area), while served
+    // single-lane Flash with active built-in MTP and a full FP8 draft head uses the wide command
+    // area (`served=flash-mtp-wide-tiles`); the report distinguishes both explicitly.
+    // TODO(proof #1217): `served=wide-tiles` is emitted only when this exact non-MTP load would
+    // itself be served from the wide command area; four-card Flash notes its MTP+FP8-head wide route separately.
+    let one_card_wide = run.cards == 1
         && formats.wide_tiles_measured(
             run.kv == KvCacheFormat::Bf16,
             MeasuredLoad {
                 max_ctx: run.context,
                 checkpoints: false,
             },
-        ))
-        || (run.cards == 4
-            && run.kv == KvCacheFormat::Bf16
-            && run.context <= crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_CTX
-            && spec.mtp.is_some()
-            && [state.indexer_format, state.mtp_indexer_format]
-                == [crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128; 2]
-            && formats.flash_v2_hybrid_measured(spec, false));
+        );
+    let flash_mtp_wide = run.cards == 4
+        && run.kv == KvCacheFormat::Bf16
+        && run.context <= crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_CTX
+        && spec.mtp.is_some()
+        && [state.indexer_format, state.mtp_indexer_format]
+            == [crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128; 2]
+        && formats.flash_v2_hybrid_measured(spec, false);
+    let served_tag = if one_card_wide {
+        "\tserved=wide-tiles"
+    } else if flash_mtp_wide {
+        "\tserved=flash-mtp-wide-tiles"
+    } else {
+        ""
+    };
     println!(
-        "RAPID\tformats\t{}\tkv={}{}",
+        "RAPID\tformats\t{}\tkv={}{served_tag}",
         words.join("\t"),
         run.kv.label(),
-        if wide { "\tserved=wide-tiles" } else { "" }
     );
     let mut expected = Vec::new();
     let mut chain = Ok(());
@@ -770,6 +777,7 @@ fn command(args: &[String]) -> Result<(), String> {
         // Every load of this runner stays in the common command area, on the profile of its job.
         wide_profile: None,
         preserve_sram_b: false,
+        flash_single_wide: false,
     };
     let clock = Instant::now();
     let root = run.root.canonicalize().map_err(|e| e.to_string())?;
