@@ -1,0 +1,128 @@
+{
+  "decisions": {
+    "known_failures": [
+      {
+        "reason": "The test causes a panic on purpose and catches it. A panic ends an OpenRattle process.",
+        "tests": {
+          "gaudium_decisions::with_rattle::tests::a_number_that_does_not_fit_64_bits_ends_the_process_as_before": "a number past 64 bits"
+        }
+      }
+    ]
+  },
+  "files": {},
+  "text": {
+    "left_out": [
+      {
+        "reason": "Exists only with the feature `rattle`, the mixed build of Cargo. It compares the .rs with the .rt version.",
+        "tests": [
+          "gaudium_text::grammar::tests::both::a_pattern_of_too_many_steps_is_refused_in_both_languages",
+          "gaudium_text::grammar::tests::both::alternatives_are_the_same_in_both_languages",
+          "gaudium_text::grammar::tests::both::every_refusal_of_a_pattern_is_the_same_in_both_languages",
+          "gaudium_text::grammar::tests::both::formats_are_the_same_in_both_languages",
+          "gaudium_text::grammar::tests::both::random_patterns_are_the_same_in_both_languages_1",
+          "gaudium_text::grammar::tests::both::random_patterns_are_the_same_in_both_languages_2",
+          "gaudium_text::grammar::tests::both::random_patterns_are_the_same_in_both_languages_3",
+          "gaudium_text::grammar::tests::both::random_schemas_compile_in_every_mode_1",
+          "gaudium_text::grammar::tests::both::random_schemas_compile_in_every_mode_2",
+          "gaudium_text::grammar::tests::both::ranges_are_the_same_in_both_languages",
+          "gaudium_text::grammar::tests::both::times_of_both_languages",
+          "gaudium_text::grammar::tests::both::tries_are_the_same_in_both_languages",
+          "gaudium_text::tokenizer::tests::rattle_speed_race"
+        ]
+      }
+    ]
+  },
+  "both": {
+    "does_not_build": {
+      "step": "bodies",
+      "error": "nothing named `terminate` is in scope",
+      "reason": "The tests name parts of the Cargo build alone (`terminate`, `TERM_FLAG`) and take the types of std::process"
+    }
+  },
+  "base": {
+    "known_failures": [
+      {
+        "reason": "The meter counts through #[global_allocator], and the compiler's test build runs on the default allocator.",
+        "tests": {
+          "gaudium_base::heap_meter::tests::a_block_from_before_the_start_is_charged_only_what_it_grows_by": "gaudium/base/src/heap_meter.rs",
+          "gaudium_base::heap_meter::tests::a_nested_meter_adds_its_count_to_the_outer_one": "gaudium/base/src/heap_meter.rs",
+          "gaudium_base::heap_meter::tests::a_release_credits_the_frame_that_owns_the_block": "gaudium/base/src/heap_meter.rs",
+          "gaudium_base::heap_meter::tests::counts_only_while_on_and_only_this_thread": "gaudium/base/src/heap_meter.rs",
+          "gaudium_base::heap_meter::tests::growth_by_realloc_is_counted": "gaudium/base/src/heap_meter.rs",
+          "gaudium_base::heap_meter::tests::many_small_blocks_are_recorded_and_released": "gaudium/base/src/heap_meter.rs",
+          "gaudium_base::heap_meter::tests::releasing_memory_from_before_the_start_credits_nothing": "gaudium/base/src/heap_meter.rs"
+        }
+      },
+      {
+        "reason": "The test starts a process with std::process, which the compiler's library cannot do yet. The engine uses gaudium_both::process.",
+        "tests": {
+          "gaudium_base::tls::tests::a_read_past_the_socket_timeout_is_would_block": "starting a process is not supported yet",
+          "gaudium_base::tls::tests::client_and_server_talk_and_the_name_is_checked": "starting a process is not supported yet",
+          "gaudium_base::tls::tests::server_files_are_checked_and_errors_hold_no_key_material": "starting a process is not supported yet",
+          "gaudium_base::tls_cert::tests::a_first_run_makes_the_authority_and_the_server_files": "starting a process is not supported yet"
+        }
+      }
+    ],
+    "left_out": [
+      {
+        "reason": "Exists only with the feature `rattle`, the mixed build of Cargo. It compares the .rs with the .rt version.",
+        "tests": [
+          "gaudium_base::ctx_budget::tests::rust_and_rattle_agree_via_both_compare",
+          "gaudium_base::prefix_park::plan::tests::the_life_of_a_slot_is_the_proved_one"
+        ]
+      }
+    ]
+  },
+  "pictures": {
+    "does_not_build": {
+      "step": "interface",
+      "error": "neither can get its path from a macro",
+      "reason": "The tests build the path of include_bytes! with a macro, which the compiler refuses"
+    }
+  },
+  "video": {
+    "known_failures": [
+      {
+        "reason": "The test starts a process with std::process, which the compiler's library cannot do yet. The engine uses gaudium_both::process.",
+        "tests": {
+          "gaudium_video::native::loan::tests::a_worker_without_a_card_lends_nothing_and_is_taken_back": "starting a process is not supported yet"
+        }
+      }
+    ],
+    "left_out": [
+      {
+        "reason": "Exists only with the feature `rattle`, the mixed build of Cargo. It compares the .rs with the .rt version.",
+        "tests": [
+          "gaudium_video::container_fuzz_tests::rattle_video_speed_race",
+          "gaudium_video::native::bits::tests::rust_and_rattle_find_the_same_marks"
+        ]
+      }
+    ]
+  },
+  "card": {
+    "known_failures": [
+      {
+        "reason": "The test starts a process with std::process, which the compiler's library cannot do yet. The engine uses gaudium_both::process.",
+        "tests": {
+          "gaudium_card::live_report::tests::a_blocked_writer_does_not_hold_the_process_open": "starting a process is not supported yet",
+          "gaudium_card::live_report::tests::a_detached_writer_removes_the_hbm_sidecar_before_releasing_the_owner": "starting a process is not supported yet",
+          "gaudium_card::live_report::tests::a_stall_is_charged_to_its_part_and_to_the_update_that_waited": "starting a process is not supported yet",
+          "gaudium_card::live_report::tests::a_stalled_destination_does_not_block_a_request_and_publishes_the_newest_state": "starting a process is not supported yet",
+          "gaudium_card::live_report::tests::a_stalled_destination_does_not_block_reporter_teardown": "starting a process is not supported yet",
+          "gaudium_card::live_report::tests::device_destination_survives_job_overrides_and_missing_environment": "starting a process is not supported yet"
+        }
+      },
+      {
+        "reason": "The test causes a panic on purpose and catches it. A panic ends an OpenRattle process.",
+        "tests": {
+          "gaudium_card::live_report::tests::a_panicked_writer_removes_its_record_and_the_replacement_can_publish": "made-up writer failure",
+          "gaudium_card::live_report::tests::the_writer_recovers_a_poisoned_mailbox_and_publishes_the_pending_write": "intentional wake mailbox poison",
+          "gaudium_card::live_report::tests::the_writer_recovers_a_poisoned_state_and_removes_the_record": "made-up state owner panic",
+          "gaudium_card::nic::options::tests::a_model_the_shared_file_was_not_made_for_makes_its_own_probes": "a plan that ends",
+          "gaudium_card::nic::options::tests::planned_apart_scopes_several_models_and_load_notes_across_return_and_panic": "simulated speculative planner failure",
+          "gaudium_card::nic::options::tests::without_options_scopes_get_to_default_across_return_and_panic": "simulated calibration preflight panic"
+        }
+      }
+    ]
+  }
+}

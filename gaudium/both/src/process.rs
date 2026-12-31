@@ -122,6 +122,11 @@ impl Command {
     }
 
     /// The variables that were set or removed one by one, as the standard library's command gives them.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn get_program(&self) -> &OsStr {
+        self.command.get_program()
+    }
+
     pub fn get_envs(&self) -> std::process::CommandEnvs<'_> {
         self.command.get_envs()
     }
