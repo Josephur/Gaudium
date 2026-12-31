@@ -14,12 +14,12 @@ Rules:
 ### [G2-001] Gaudi 2 engine layout, compute peaks, and memory hierarchy
 - **Category:** hardware
 - **State:** verified
-- **Evidence:** B
+- **Evidence:** A
 - **Date:** 2026-12-30
-- **Fact:** One HL-225 card contains 4 DCOREs, 25 physical TPC cores (7 on DCORE0 including 1 spare/PCIe TPC, 6 each on DCORE1–3) with 24 active TPC cores (`0xffffff` mask, single thread per core, 2048-bit VLIW4 SIMD), 4 physical MME cores (1 per DCORE) organized into 2 logical master/slave pairs, 8 internal eDMA engines (2 per DCORE) plus 2 PCIe PDMA engines, up to 10 hardware media decoders (9 active when 1 spare is binned), 2 hardware image rotators, 6 Scheduler ARCs, 24 × 100 Gbps RoCEv2 NICs, 96 GiB HBM2e (6 × 16 GiB stacks), and 48 MiB shared software-managed on-die SRAM.
-- **What to do:** Design bandwidth-bound single-stream paths (e.g., decode or thin audio/vision layers) around HBM2e throughput, compute-bound dense/conv layers around MME/TPC overlap and 48 MiB SRAM reuse, and check active firmware capability gates before targeting fixed-function media or rotator engines.
-- **Numbers:** 432 TFLOPS BF16/FP16 MME; 865 TFLOPS FP8 MME; 11 TFLOPS BF16 TPC vector; 96 GiB HBM2e at 2,450 GB/s spec (~1.6–2.2 TB/s practical); 48 MiB SRAM; 128 B MME cache line; 256 B TPC vector width; 600 W OAM TDP.
-- **Source:** Intel Gaudi 2 Whitepaper; Intel Gaudi 3 Whitepaper (Gaudi 2 comparison table); `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `drivers/accel/habanalabs/gaudi2/gaudi2P.h`; `specs/gaudi2/mme.h` (B).
+- **Fact:** One HL-225 card (PCIe Gen4 x16 ID `0x1da3:0x1020`, 1,650 MHz max SoC clock) contains 4 DCOREs, 25 physical TPC cores (7 on DCORE0 including `DCORE0_TPC_6` / ARC 30 as an unmapped harvest-redundancy spare, 6 each on DCORE1–3; there is no PCIe TPC) with 24 active TPC cores (`0xffffff` mask, single thread per core, 2048-bit VLIW4 SIMD), 4 physical MME cores (1 per DCORE) organized into 2 logical master/slave pairs, 8 internal eDMA engines (2 per DCORE) plus 2 PCIe PDMA engines, up to 10 hardware media decoders (8 DCORE + 2 PCIe VDEC; 9 active when 1 spare is binned), 2 hardware image rotators, 6 Scheduler ARCs plus 62 active user-mapped QMAN engine ARCs (68 user-mapped ARCs total), 24 × 100 Gbps RoCEv2 NICs, 96 GiB HBM2e (6 × 16 GiB stacks), and 48 MiB shared software-managed on-die SRAM. PCIe exposes BAR0 (256 MiB CSR/LBW), BAR2 (16 KiB MSI-X), and BAR4 (128 GiB HBM aperture whose lower 128 MiB firmware-reserved window triggers a hard card reset if read directly from the host).
+- **What to do:** Design bandwidth-bound single-stream paths (e.g., decode or thin audio/vision layers) around HBM2e throughput, compute-bound dense/conv layers around MME/TPC overlap and 48 MiB SRAM reuse, never read the lower 128 MiB of BAR4 from the host, and check active firmware capability gates before targeting fixed-function media or rotator engines.
+- **Numbers:** 1,650 MHz max SoC clock; 432 TFLOPS BF16/FP16 MME; 865 TFLOPS FP8 MME; 11 TFLOPS BF16 TPC vector; 96 GiB HBM2e at 2,450 GB/s spec (~1.6–2.2 TB/s practical); 48 MiB SRAM; 68 user-mapped ARCs (6 sched + 62 engine); BAR0 256 MiB, BAR2 16 KiB, BAR4 128 GiB (first 128 MiB host-forbidden FW window); 128 B MME cache line; 256 B TPC vector width; 600 W OAM TDP.
+- **Source:** Live HL-225 PCIe/sysfs hardware probe (A); Intel Gaudi 2 Whitepaper; `drivers/accel/habanalabs/include/gaudi2/gaudi2.h`; `scal/src/platform/gaudi2/scal_data_gaudi2.h`; `specs/gaudi2/mme.h`; G2CFirm `g2cf-proto` topology (B).
 
 ### [G2-002] Host-to-device PCIe Gen4 x16 transfer rate depends on memory mapping
 - **Category:** memory
@@ -332,3 +332,25 @@ Rules:
 - **What to do:** Keep the state sums of short steps on the vector cores. Use the matrix engines for them in prompt tiles only.
 - **Numbers:** Two products took about 17 us (FP8 weights) and 35 us (BF16 weights). The whole recurrence kernel takes about 34 us a layer, 45 % of it in the state sums (about 15 us).
 - **Source:** HL-225 card measurements, issue #1471
+
+
+### [G2-033] HL-225 TPC stale scalar address hazard on ld_l_v and st_l_v with auto_inc
+- **Category:** correctness
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** On HL-225 silicon, executing a VLM vector load or store (ld_l_v, st_l_v, including low/high variants) with auto_inc through scalar address register Sn immediately after a bundle that wrote a scalar register from the LDU slot (mov, ld_l, ld_g) or via auto_inc—while leaving register index n in the memory slot (0 for NOP, making S0 the primary victim)—silently uses the stale Sn value without faulting. The hazard triggers across uncompressed 32 B bundles, compressed 16 B + 16 B half-bundles within the same 32 B word, hardware loop back-edges, and loop exits, and is not caught by libtpcsim.
+- **What to do:** Separate scalar updates to Sn (especially S0 from LDU mov/ld_l/ld_g or prior auto_inc) from a following ld_l_v/st_l_v auto_inc on Sn by at least one intervening bundle (including across loop latch -> header and last bundle -> post-loop exit), or use non-incrementing constant VLM offsets; scan object code with an automated stale-scalar checker before running on silicon.
+- **Numbers:** Verified across 6,994 directed silicon cases on HL-225 (100% silent stale-address reproduction on back-to-back LDU/auto_inc -> VLM auto_inc when memory-slot index == n; 0 failures with >= 1 intervening bundle).
+- **Source:** HL-225 silicon verification suite (g2cf-exec stale_scalar, 6,994 cases) (A) and TPC object disassembly audit (C).
+
+
+### [G2-034] MME per-port 346 KiB Input Scratch Buffers (MmeSBRepeat) and fast 0x0a vs strict 0x0e FP32 accumulation
+- **Category:** hardware
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-30
+- **Fact:** Each Gaudi 2 MME input port integrates a dedicated 346 KiB (2,768 × 128 B cache lines) Input Scratch Buffer (SB) distinct from the 48 MiB shared on-die SRAM, controlled via MmeSBRepeat (repeatAMinus1 / repeatBMinus1, hardware reuse cap c_mme_max_sb_reuse = 240) so one port fetch feeds repeated output tiles without re-reading SRAM or HBM. For native FP32 MME inputs, operand type 0x0a uses faster device-order tree accumulation, whereas strict IEEE type 0x0e executes a sequential ascending-K FMA chain with per-step subnormal flush to zero that matches host CPU/SIMD sequentially.
+- **What to do:** Use MME SB repeat descriptors (keeping retained slices within the qualified 2,560-line / 320 KiB per-port budget and <= 240 repeats) to amortize A/B port fetches across output tiles without consuming shared SRAM, and select native FP32 type 0x0a for throughput unless bit-exact sequential IEEE ascending-K FMA parity (0x0e) is required.
+- **Numbers:** 2,768 × 128 B lines (346 KiB) physical SB per MME input port (qualified up to 2,560 lines = 320 KiB/port; c_mme_max_sb_reuse = 240); 128 × 128^3 batched FP32 GEMM on HL-225: 24.6 us in fast FP32 mode (0x0a) vs 32.3 us in strict IEEE ascending-K mode (0x0e, -23.8% faster with 0x0a).
+- **Source:** specs/gaudi2/mme.h and mme/src/gaudi2/gaudi2_mme_hal_reader.cpp (B); G2CFirm g2cf-mme-desc HL-225 silicon qualification (A).
