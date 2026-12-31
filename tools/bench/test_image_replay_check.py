@@ -4,9 +4,14 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import signal
 import socket
 import struct
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 import zlib
@@ -14,7 +19,7 @@ import zlib
 import image_replay_check as check
 
 # One picture per (format, prompt, size, seed), like the engine. FAULT names one thing that goes wrong.
-ENGINE = r'''#!/usr/bin/env python3
+ENGINE = f"#!{sys.executable}" + r'''
 import array, base64, hashlib, http.server, json, os, queue, signal, struct, sys, threading, time, zlib
 sys.path.insert(0, os.environ["CHECK_DIR"])
 FAULT = os.environ.get("FAULT", "")
@@ -48,12 +53,18 @@ def png(size, *key):
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 def live(phase):
-    if os.environ.get("GAUDI_LIVE_DIR") and FAULT != "silent":
+    state["live"][phase] = {"ts": time.time() - (3600 if FAULT == "old-times" else 0)}
+    if os.environ.get("GAUDI_LIVE_DIR") and FAULT != "silent" and not (FAULT == "blind-reload" and state["opens"] > 1):
         path = os.path.join(os.environ["GAUDI_LIVE_DIR"], f"engine.{os.getpid()}.json")
-        open(path + ".new", "w").write(json.dumps({"source": "engine", "pid": os.getpid(), "phase": phase}))
+        # Between requests a record says idle, and names the phases that were.
+        record = {"source": "engine", "pid": os.getpid(), "ts": state["live"][phase]["ts"], "phase": "idle" if args[0] == "--serve" else phase}
+        if args[0] == "--serve" and FAULT != "no-history": record["published"] = state["live"]
+        open(path + ".new", "w").write(json.dumps(record))
         os.replace(path + ".new", path)
         time.sleep(.25)
+state = {"loaded": None, "slots": {}, "renders": 0, "waiting": [], "live": {}, "opens": 0}
 def opened(lanes, precision):
+    state["opens"] += 1; state["live"] = {}
     if FAULT == "format": precision = "fp8"
     live("loading"); live("decode")
     say("[gaudium] HBM before the open: 95.25 GiB free for a 35.20 GiB plan (waited 0 ms)")
@@ -61,15 +72,18 @@ def opened(lanes, precision):
     say(f"image flow precision={precision} native_fp8={native()} lanes={lanes} matrix_attention={str(matrix).lower()} replay={str(lanes == 1 and (replay or FAULT == 'control-replays')).lower()}")
 def native():
     return str(FAULT == "native" or FAULT == "native-on" and replay).lower()
-def programs(n, steps):
+def programs(n, steps, partial=False):
     if FAULT == "idle": n = 0
     # Two more lookups per step than programs, so the first step has hits of its own.
     hits = 0 if n == 0 or FAULT == "no-hits" else (n + 2) * steps - n
     late = int(FAULT == "missed" and n > 0)
     # All repeats in the first step: the total is right, and no later step replayed.
-    full = 0 if hits == 0 or FAULT == "first-step" else steps - (2 if FAULT == "one-step" else 1)
+    full = [] if hits == 0 or FAULT == "first-step" else list(range(2, steps + 1))
+    if FAULT == "one-step": full = full[:-1]
+    # As many as there should be, but the partial step after them stands in for the first.
+    if (FAULT == "stand-in" or partial) and full: full = full[1:] + [steps + 1]
     unkept = int(FAULT == "unkept" and n > 0)
-    tell(f"image replay programs={n} command_pages={n * 9} hits={hits} replayed_steps={full} late={late} unkept={unkept} capacity_fallback={str(FAULT in ('fallback', 'unkept') and n > 0).lower()}")
+    tell(f"image replay programs={n} command_pages={n * 9} hits={hits} replayed_steps={json.dumps(full, separators=(",", ":"))} late={late} unkept={unkept} capacity_fallback={str(FAULT in ('fallback', 'unkept') and n > 0).lower()}")
 if args[0] == "--generate-image":
     args = args[1:]
     size, precision = opts["--size"][0], opts["--precision"][0]
@@ -94,7 +108,6 @@ OWN_END = {"own-error": "error", "own-stop": "stopped", "own-shutdown": "shutdow
 formats = dict(v.split("=") for v in opts["--precision"])
 count = int(opts["--parallel"][0].split("=")[1])
 lock, turn = threading.Lock(), threading.Lock()
-state = {"loaded": None, "slots": {}, "renders": 0, "waiting": []}
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *_): pass
@@ -192,7 +205,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if not (FAULT == "lost-step" and i == 4):
                     self.event(json.dumps({"type": "image.progress", "step": i, "steps": steps}))
         except OSError:
-            if kept and FAULT != "silent-cancel": programs(kept, 8 if FAULT == "runs-on" else i - 1)
+            if kept and FAULT != "silent-cancel": programs(kept, 8 if FAULT == "runs-on" else i if FAULT == "late-stop" else i - 1, FAULT == "partial")
             ended(how, i - 1)
             with lock:
                 del state["slots"][run]
@@ -218,18 +231,24 @@ signal.signal(signal.SIGTERM, close)
 server.serve_forever()
 '''
 
+# The functions between the first line that may launch an engine and the last one that drains it.
+START = ("pair", "files_of_build", "Engine.__init__", "Server.__init__", "Engine.__enter__", "Engine.__exit__", "Engine.finish",
+         "Engine.known", "Engine.look", "Server.start_up")
+
 
 class ImageReplayCheck(unittest.TestCase):
-    def run_check(self, mode, *extra, fault="", live=None):
+    def run_check(self, mode, *extra, fault="", live=None, engine_text=ENGINE, kernel=b"kernel", name=None):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         engine = root / "engine"
-        engine.write_text(ENGINE)
+        engine.write_text(engine_text)
         engine.chmod(0o755)
+        (root / "kernels").mkdir()
+        (root / "kernels/one.o").write_bytes(kernel)
         (root / "input.png").write_bytes(b"picture")
         env = {"FAULT": fault, "GAUDI_LIVE_DIR": live or "", "CHECK_DIR": str(Path(check.__file__).parent)}
         said = io.StringIO()
         with mock.patch.dict(os.environ, env), mock.patch.object(check, "LATE_LINE_S", 3), contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
-            code = check.main([mode, "--engine", str(engine), "--kernels", "k", "--out", str(root / "out"),
+            code = check.main([mode, "--engine", name or str(engine), "--kernels", str(root / "kernels"), "--out", str(root / "out"),
                                "--live-dir", live or "", *[x.replace("ROOT", str(root)) for x in extra]])
         self.root = root
         return code, json.loads((root / "out/results.json").read_text())
@@ -248,7 +267,7 @@ class ImageReplayCheck(unittest.TestCase):
         for order in ("off,on", "on,off"):
             code, r = self.pair("--steps", "3", "--order", order, "--after", "true")
             self.assertEqual((code, r["ok"], r["exact"]), (0, True, True), r)
-            self.assertEqual(r["on"]["replay"], {"programs": 12, "command_pages": 108, "hits": 30, "replayed_steps": 2, "late": 0, "unkept": 0, "capacity_fallback": False})
+            self.assertEqual(r["on"]["replay"], {"programs": 12, "command_pages": 108, "hits": 30, "replayed_steps": [2, 3], "late": 0, "unkept": 0, "capacity_fallback": False})
             self.assertFalse(any(r["off"]["replay"].values()))
             self.assertEqual(r["on"]["timing"]["step_us"], [5, 3, 3])
             self.assertEqual(r["on"]["plan_gib"], 35.2)
@@ -256,7 +275,7 @@ class ImageReplayCheck(unittest.TestCase):
     def test_pair_catches_every_fault(self):
         for fault, why in {"latent": "final latents differ", "png": "PNGs differ", "nan": "NaN", "idle": "replay did not run",
                            "no-hits": "replay did not run", "missed": "later steps prepared programs", "red": "one flat colour",
-                           "first-step": "not every later step", "one-step": "not every later step", "attention": "differ in more than replay",
+                           "first-step": "not every later step", "one-step": "not every later step", "stand-in": "not every later step", "attention": "differ in more than replay",
                            "control-replays": "off loaded with lanes=1 replay=true",
                            "fallback": "ran out of command pages", "unkept": "ran out of command pages",
                            "format": "loaded as fp8", "crash": "render ended with exit 1"}.items():
@@ -265,10 +284,10 @@ class ImageReplayCheck(unittest.TestCase):
                 self.assertEqual((code, r["ok"]), (1, False))
                 self.assertIn(why, r["failure"])
                 # A path that does not qualify still says whether the pictures agreed.
-                self.assertEqual(r.get("exact", False), fault in ("idle", "no-hits", "missed", "first-step", "one-step", "attention", "control-replays", "fallback", "unkept", "format"))
+                self.assertEqual(r.get("exact", False), fault in ("idle", "no-hits", "missed", "first-step", "one-step", "stand-in", "attention", "control-replays", "fallback", "unkept", "format"))
 
     def test_a_render_with_replay_off_may_not_replay(self):
-        clean = {"programs": 0, "command_pages": 0, "hits": 0, "replayed_steps": 0, "late": 0, "unkept": 0, "capacity_fallback": False}
+        clean = {"programs": 0, "command_pages": 0, "hits": 0, "replayed_steps": [], "late": 0, "unkept": 0, "capacity_fallback": False}
         check.check_path(clean, False, 8)
         for key in clean:
             self.assertRaises(check.Failed, check.check_path, dict(clean, **{key: 1}), False, 8)
@@ -279,7 +298,7 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertIn("not with the expected PNG", self.pair("--expect", "ROOT/input.png")[1]["failure"])
         with tempfile.TemporaryDirectory() as live:
             code, r = self.pair(live=live)
-            self.assertEqual((code, r["on"]["phases"]), (0, ["decode", "loading"]), r)
+            self.assertEqual((code, len(r["on"]["openers"])), (0, 1), r)
             code, r = self.pair(live=live, fault="silent")
             self.assertIn("LIVE_MISSING", r["failure"])
             self.assertIn("timing", r["on"])
@@ -302,6 +321,7 @@ class ImageReplayCheck(unittest.TestCase):
                            "unkept": "ran out of command pages", "lost-step": "progress arrived as", "red": "one flat colour",
                            "short": "progress counts 4 steps, asked for 8", "silent-cancel": "0 replay lines", "first-step": "not every later step",
                            "drops": "ended as error, not by its client", "two-pictures": "received 2", "runs-on": "cancelled while it replayed",
+                           "late-stop": "cancelled while it replayed", "partial": "cancelled while it replayed",
                            "format": "every load of an alias", "lost-replay": "0 replay lines",
                            "lost-request": "the requests ended as"}.items():
             with self.subTest(fault):
@@ -318,8 +338,8 @@ class ImageReplayCheck(unittest.TestCase):
             change(folder)
         return folder
 
-    def refused(self, folder, why, name="square", fault=""):
-        code, r = self.serve("--expect", f"{name}={folder}", fault=fault)
+    def refused(self, folder, why, name="square", **kw):
+        code, r = self.serve("--expect", f"{name}={folder}", **kw)
         self.assertEqual((code, r["ok"]), (1, False))
         self.assertIn(why, r["failure"])
 
@@ -437,6 +457,171 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertEqual(self.pair("--image", "red-square")[0], 0)
         self.assertEqual((self.root / "out/red-square.png").read_bytes(), check.red_square())
 
+    def test_a_server_is_judged_by_the_phases_its_record_keeps(self):
+        with tempfile.TemporaryDirectory() as live:
+            for run in (self.serve, self.lanes):
+                with self.subTest(run.__name__):
+                    code, r = run(live=live)
+                    self.assertEqual((code, r["dashboard_checked"]), (0, True), r)
+                    opens = {"serve": 4, "lanes": 2}[run.__name__]
+                    self.assertEqual(len(r["openers"]), opens)
+                    self.assertTrue(all(min(o["loading"], o["decode"]) >= o["since"] for o in r["openers"]))
+                    # A server that reloads shows every open anew. What it showed of the first does not count for the second.
+                    for fault, n in {"no-history": 1, "blind-reload": 2, "old-times": 1}.items():
+                        code, r = run(live=live, fault=fault)
+                        self.assertEqual(code, 1, fault)
+                        self.assertIn(f"LIVE_MISSING: open {n} ", r["failure"])
+                        self.assertEqual(len(r["pictures"]), {"serve": 10, "lanes": 8}[run.__name__])
+
+    def test_a_record_that_an_earlier_process_left_does_not_count(self):
+        start = subprocess.Popen
+        for age, missing in ((3600, True), (0, False)):
+            with tempfile.TemporaryDirectory() as live:
+                def popen(*a, **kw):
+                    child = start(*a, **kw)
+                    old = {"ts": time.time() + 5 - 5 * (age == 0) - age}
+                    (Path(live) / f"job.{child.pid}.json").write_text(json.dumps(
+                        {"source": "engine", "pid": child.pid, "phase": "decode", **old, "published": {"loading": old, "decode": old}}))
+                    return child
+                for run in (self.pair, self.serve):
+                    with self.subTest(age=age, run=run.__name__), mock.patch.object(check.subprocess, "Popen", popen):
+                        code, r = run(live=live, fault="silent")
+                        # A command opens the card as it starts. A server does so for a request, which comes after this record.
+                        self.assertEqual(code, int(missing or run == self.serve), r)
+                        if code:
+                            self.assertIn("LIVE_MISSING: open 1 ", r["failure"])
+
+    def test_serve_refuses_a_reference_of_another_build(self):
+        # The numbers of all these loads are the same. Only the program or its kernels are not.
+        other = ENGINE + "# another build\n"
+        for kw in ({"engine_text": other}, {"kernel": b"other"}):
+            with self.subTest(kw=list(kw)):
+                self.refused(self.saved_pair(), "was made by another build", **kw)
+                self.assertFalse((self.root / "out/engine.log").exists())
+
+        def stored(arms, **new):
+            def change(folder):
+                r = json.loads((folder / "results.json").read_text())
+                for arm in arms:
+                    r[arm]["build"].update(new)
+                (folder / "results.json").write_text(json.dumps(r))
+            return change
+        both = ("off", "on")
+        # The same file on disk, but another program ran, as behind a launcher.
+        self.refused(self.saved_pair(change=stored(both, running_sha256="0" * 64)), "square: the reference is of another build")
+        self.refused(self.saved_pair(change=stored(both, running_sha256=None)), "a build is not known")
+        self.refused(self.saved_pair(change=stored(both, kernels_sha256=None)), "a build is not known")
+        self.refused(self.saved_pair(change=stored(["on"], engine_sha256="0" * 64)), "the arms ran different builds")
+
+    def test_results_name_the_build_that_ran(self):
+        python = check.sha(Path(os.path.realpath(sys.executable)).read_bytes())
+        launcher = f"#!/bin/sh\nexec {sys.executable} \"$(dirname \"$0\")/real\" \"$@\"\n"
+        folder = self.saved_pair()
+        first = json.loads((folder / "results.json").read_text())
+        self.assertEqual(first["off"]["build"], first["on"]["build"])
+        self.assertEqual(first["off"]["build"]["engine_sha256"], check.sha(ENGINE.encode()))
+        code, r = self.serve("--expect", f"square={folder}")
+        self.assertEqual((code, r["build"], r["references"]["square"]["build"]), (0, first["off"]["build"], first["off"]["build"]))
+        # What a launcher starts in its own place is what counts as running.
+        with tempfile.TemporaryDirectory() as home:
+            (Path(home) / "real").write_text(ENGINE)
+            path = Path(home) / "launch"
+            path.write_text(launcher)
+            path.chmod(0o755)
+            code, r = self.serve(name=str(path))
+            self.assertEqual((code, r["build"]["running_sha256"]), (0, python), r)
+            self.assertEqual(r["build"]["engine_sha256"], check.sha(launcher.encode()))
+
+    def test_a_build_that_changes_during_the_run_fails(self):
+        for name in ("engine", "kernels/one.o"):
+            with self.subTest(name):
+                code, r = self.pair("--after", f"sh -c 'echo \"#\" >> ROOT/{name}'")
+                self.assertEqual(code, 1)
+                self.assertIn("changed during the run", r["failure"])
+
+    def test_a_bare_name_is_the_program_on_the_path(self):
+        with tempfile.TemporaryDirectory() as here, tempfile.TemporaryDirectory() as there, contextlib.chdir(here):
+            for folder, text in ((here, "#!/bin/sh\nexit 9\n"), (there, ENGINE)):
+                (Path(folder) / "gaudium").write_text(text)
+                (Path(folder) / "gaudium").chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": there + os.pathsep + os.environ["PATH"]}):
+                for run in (self.pair, self.serve):
+                    code, r = run(name="gaudium")
+                    self.assertEqual((code, r["engine"]), (0, f"{there}/gaudium"), r)
+                    self.assertEqual((r.get("off") or r)["build"]["engine_sha256"], check.sha(ENGINE.encode()))
+                self.assertEqual(self.pair(name="./gaudium")[1]["engine"], f"{os.getcwd()}/gaudium")
+            # Not on the path: the file in the working directory is no answer.
+            code, r = self.pair(name="gaudium")
+            self.assertEqual((code, r["failure"]), (1, "Failed: there is no program gaudium"))
+
+    def signalled(self, run, at, number=signal.SIGTERM):
+        """One run that gets a signal when it first comes to `at`, a line of the check. Without `at`, the lines it comes to."""
+        children, lines, start = [], [], subprocess.Popen
+
+        def popen(*a, **kw):
+            children.append(start(*a, **kw))
+            if at == "launched":
+                os.kill(os.getpid(), number)
+            return children[-1]
+
+        def trace(frame, event, _):
+            code = frame.f_code
+            if code.co_filename != check.__file__ or code.co_qualname not in START or signal.getsignal(number) in (signal.SIG_DFL, signal.default_int_handler):
+                return None
+            if event == "line" and (code.co_qualname, frame.f_lineno) not in lines:
+                lines.append((code.co_qualname, frame.f_lineno))
+                if lines[-1] == at:
+                    os.kill(os.getpid(), number)
+            return trace
+        try:
+            with mock.patch.object(check.subprocess, "Popen", popen):
+                sys.settrace(trace)
+                try:
+                    code, r = run()
+                finally:
+                    sys.settrace(None)
+            left = [c.pid for c in children if c.poll() is None]
+        finally:
+            for c in children:
+                if c.poll() is None:
+                    c.kill()
+                c.wait()
+        if at:
+            self.assertEqual(left, [], f"{at}: an engine outlived the run")
+            self.assertEqual((code, len(r.get("shutdowns", []))), (1, len(children)), (at, r))
+            self.assertIn(f"stopped by {signal.Signals(number).name}", r["failure"], at)
+        return lines
+
+    def every_line(self, run, part):
+        lines = self.signalled(run, None)
+        self.assertGreater(len(lines), 30)
+        for at in lines[part::4]:
+            self.signalled(run, at)
+
+    def test_a_signal_at_any_line_of_a_pair_leaves_no_engine_1(self):
+        self.every_line(self.pair, 0)
+
+    def test_a_signal_at_any_line_of_a_pair_leaves_no_engine_2(self):
+        self.every_line(self.pair, 1)
+
+    def test_a_signal_at_any_line_of_a_pair_leaves_no_engine_3(self):
+        self.every_line(self.pair, 2)
+
+    def test_a_signal_at_any_line_of_a_pair_leaves_no_engine_4(self):
+        self.every_line(self.pair, 3)
+
+    def test_a_signal_while_a_server_starts_leaves_no_engine(self):
+        lines = [x for x in self.signalled(self.serve, None) if x[0] in ("Engine.__init__", "Server.__init__", "Engine.__enter__", "Server.start_up")]
+        self.assertGreater(len(lines), 15)
+        for at in lines:
+            self.signalled(self.serve, at)
+
+    def test_a_signal_in_the_launch_itself_leaves_no_engine(self):
+        for run in (self.pair, self.serve, self.lanes):
+            for number in (signal.SIGTERM, signal.SIGINT):
+                with self.subTest(run=run.__name__, number=number):
+                    self.signalled(run, "launched", number)
+
     def test_a_failed_shutdown_fails_every_mode(self):
         # Every picture is right and complete here. Only the last device close goes wrong.
         for run, last in ((self.pair, None), (self.serve, "first-alias-again"), (self.lanes, "other-after-reload")):
@@ -462,13 +647,17 @@ class ImageReplayCheck(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("ended before it was asked to", r["failure"])
 
-    def test_a_stop_waits_for_the_drain(self):
-        stop = check.Stop()
-        stop.draining = True
-        stop.signal()
-        stop.draining = False
-        self.assertRaises(check.Failed, stop.check)
-        self.assertRaises(check.Failed, stop.signal)
+    def test_a_signal_only_leaves_a_note(self):
+        before = signal.getsignal(signal.SIGTERM)
+        with check.Stop() as stop:
+            stop.check()
+            os.kill(os.getpid(), signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGINT)
+            self.assertRaisesRegex(check.Stopped, "SIGTERM", stop.check)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
+        # A shell lets its background jobs ignore the interrupt key.
+        with mock.patch.object(signal, "getsignal", return_value=signal.SIG_IGN), check.Stop() as stop:
+            self.assertEqual(stop.before, {})
 
     @staticmethod
     def picture_of(raw, width=32, height=48):
@@ -476,6 +665,26 @@ class ImageReplayCheck(unittest.TestCase):
         good = check.red_square()
         part = lambda kind, data: struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
         return good[:8] + part(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(raw)) + part(b"IEND", b"")
+
+    def test_the_lines_are_those_of_the_engine(self):
+        """The scripted engine writes its own lines. These come from the Rust sources, where unit tests pin them."""
+        engine = Path(__file__).resolve().parents[2] / "gaudium/src"
+
+        def lines(file, start, **values):
+            text = (engine / file).read_text().replace('\\"', "\x01")
+            found = [x.replace("\x01", '"') for x in re.findall(f'"([^"\n]*{start}[^"\n]*)"', text)]
+            self.assertTrue(found, start)
+            return [re.sub(r"{(\w*)[^}]*}", lambda m: values.pop(m[1], None) or next(rest), x) for x in found for rest in [iter(values.pop("rest", ()))]]
+        replay = lines("engine/qwen_image/direct_flow/replay.rs", "image replay programs=0")
+        self.assertEqual([check.replay_line(x + "\n")["replayed_steps"] for x in replay], [[], [2, 4]])
+        groups = lines("engine/qwen_image/direct/lanes.rs", "image group requests=\\d")
+        self.assertTrue(all(check.GROUP.fullmatch(x) for x in groups), groups)
+        [end] = lines("server/images/lanes.rs", "image request run=", why="shutdown")
+        self.assertEqual(check.ENDING.findall(end), [("r", '"quick"', "256x256", "5", "3", "8", "shutdown")])
+        [flow] = lines("engine/qwen_image/direct_flow.rs", "image flow precision=", rest=["fp8", "false", "1", "true", "true"])
+        self.assertEqual(check.FLOW.findall(flow), [("fp8", "false", "1", "true", "true")])
+        [plan] = lines("engine/direct_hbm.rs", "HBM before the open", rest=["95.25", "35.20", "0"])
+        self.assertEqual(check.plan(plan), {"free_gib": 95.25, "plan_gib": 35.2})
 
     def test_damaged_pictures_are_refused(self):
         self.assertEqual(self.pair()[0], 0)

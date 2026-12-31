@@ -174,11 +174,12 @@ The engine logs which path ran:
 - Every load with Direct flow logs `image flow precision=P native_fp8=B
   lanes=N matrix_attention=B replay=B`.
 - Every single-lane render, from the command or the server, logs `image
-  replay programs=N command_pages=N hits=N replayed_steps=N late=N unkept=N
-  capacity_fallback=B` when it releases its programs. `hits` counts runs of
+  replay programs=N command_pages=N hits=N replayed_steps=[N,...] late=N
+  unkept=N capacity_fallback=B` when it releases its programs. `hits` counts runs of
   a program that was already prepared, also inside the first step.
-  `replayed_steps` counts the later steps that used every kept program and
-  prepared none, seven of eight when all goes well. `late` counts programs
+  `replayed_steps` names the later steps that used every kept program,
+  prepared none and finished, `[2,3,4,5,6,7,8]` of eight when all goes well.
+  A step that a cancellation interrupts is not listed. `late` counts programs
   that a later step had to prepare, and `unkept` programs that found no room in the
   command pages and ran once. With `unkept` above zero, or after a shortage
   that ended replay, `capacity_fallback` is `true`. The picture is the same
@@ -187,9 +188,11 @@ The engine logs which path ran:
   cancelled=N failed=B` when it ends.
 - Every request that reached the card's owner logs one last line, `image
   request run=ID model="ALIAS" size=WxH seed=N steps=N/N ended=E`. `E` is
-  `complete`, `client-cancelled` when the server saw that client close its
-  connection and stopped the request, `shutdown`, `stopped` for any other
-  stop, or `error`. The prompt is never logged.
+  `complete`, `error`, or the first reason the server saw to stop the
+  request: `client-cancelled` when that client closed its connection and no
+  shutdown had been asked for, `shutdown`, or `stopped` for any other. What
+  happens while the request cleans up does not change it. The prompt is
+  never logged.
 
 The lines of a request are written behind it, so they can follow the reply.
 
@@ -197,6 +200,9 @@ The lines of a request are written behind it, so they can follow the reply.
 Run it under an exclusive card grant with a new output directory. It exits
 nonzero on the first check that fails and writes `results.json`. A server
 that ends early, or whose last device close fails, also fails the run.
+SIGTERM or an interrupt ends the run, after its engine has drained. With
+`GAUDI_LIVE_DIR` set, the dashboard record of every card open must show it
+loading and rendering after that open began.
 
 ```sh
 python3 tools/bench/image_replay_check.py pair --engine gaudium \
@@ -219,7 +225,9 @@ grid, edits and a round trip between two aliases. `--expect` names the
 directory of a passed `pair` run. The check reads both of its arms again and
 refuses it unless replay was off in the control, the request was the same
 and both loads and the alias agree in format, in native or converted FP8 and
-in the kind of attention. The result lists the requests without one. `red-square` is a
+in the kind of attention. One build must have made both pictures: the same
+program file, running program and kernels. `results.json` keeps their
+digests and lists the requests without a reference. `red-square` is a
 built-in edit input. `lanes` compares pictures from a shared group with the
 same requests alone, cancels one lane, cancels every request of a group and
 reloads the worker. A cancellation counts only when the server's last line

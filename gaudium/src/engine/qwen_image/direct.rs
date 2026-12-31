@@ -34,7 +34,7 @@ use weights::Matrix;
 mod lanes;
 #[cfg(test)]
 pub(crate) use lanes::host;
-pub(crate) use lanes::{cancelled, ImageJob};
+pub(crate) use lanes::ImageJob;
 
 pub(super) const TILE: usize = 1024;
 pub(super) const PANEL: u64 = (TILE * 4 * D * 2) as u64;

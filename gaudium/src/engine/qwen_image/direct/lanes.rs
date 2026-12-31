@@ -179,13 +179,6 @@ fn a_group_accounts_for_every_request() {
     assert_eq!(group_summary(2, 1, false), "image group requests=2 pictures=1 cancelled=0 failed=true");
 }
 
-pub(crate) fn cancelled(e: &str) -> bool {
-    matches!(
-        e,
-        "image request cancelled" | "cancelled during reference encoding"
-    )
-}
-
 fn pair_cancel<'a>(left: &'a ImageJob, right: &'a ImageJob) -> impl Fn() -> bool + Sync + 'a {
     let (a, b) = (&left.cancel, &right.cancel);
     move || a() || b()

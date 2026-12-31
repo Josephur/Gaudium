@@ -10,7 +10,7 @@ use crate::json::{parse_json_bytes, quote_json, JsonValue as J};
 
 use crate::engine::qwen_image::{Observation, Prepared, ResidentSession};
 use card_queue::CardQueue;
-use std::sync::{atomic::AtomicUsize, mpsc};
+use std::sync::{atomic::AtomicUsize, mpsc, OnceLock};
 mod lanes;
 type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
 fn watch_client(watch: Conn) -> Cancel {
@@ -105,7 +105,7 @@ impl Worker {
         r: Request,
         p: Prepared,
         watch: Conn,
-        ending: Ending,
+        ending: Arc<Ending>,
         mut progress: impl FnMut(usize, usize, Option<Observation>) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
         enum Event {
@@ -113,26 +113,21 @@ impl Worker {
             End(Result<Vec<u8>, String>),
         }
         let (events, rx) = mpsc::sync_channel(0);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
+        let owner = ending.clone();
         self.jobs
             .send(Job::Single(Box::new(move |s| {
                 let result = s.render(
                     &r,
                     p,
-                    &|| {
-                        stop.load(Ordering::Acquire)
-                            || watch.peer_closed()
-                            || crate::signals::term_requested()
-                    },
+                    &|| owner.stop.asked(|| watch.peer_closed()),
                     |i, n, sample| {
-                        ending.step(i);
+                        owner.step(i);
                         events
                             .send(Event::Step(i, n, sample))
-                            .map_err(|_| CLIENT_LEFT.to_string())
+                            .map_err(|_| READER_GONE.to_string())
                     },
                 );
-                ending.log(&result, watch.peer_closed());
+                owner.log(&result);
                 let _ = events.send(Event::End(result));
             })))
             .map_err(|_| "image worker lost")?;
@@ -141,7 +136,8 @@ impl Worker {
                 Event::End(result) => return result,
                 Event::Step(i, n, sample) => {
                     if let Err(e) = progress(i, n, sample) {
-                        stopped.store(true, Ordering::Release);
+                        // Before the receiver goes, because the owner may notice that first.
+                        ending.stop.give_up();
                         return Err(e);
                     }
                 }
@@ -151,54 +147,90 @@ impl Worker {
     }
 }
 
+/// Why a request ends early: the first reason that was seen. Nothing that happens while it cleans
+/// up changes it.
+struct Stop {
+    why: OnceLock<&'static str>,
+    shutdown: fn() -> bool,
+}
+
+impl Stop {
+    fn new(shutdown: fn() -> bool) -> Self {
+        Self {
+            why: OnceLock::new(),
+            shutdown,
+        }
+    }
+    /// Looks for a reason to stop, and from the first one on says yes.
+    // TODO(proof #1217): the recorded reason never changes, and a client is the reason only if no shutdown was asked for before it was seen to leave.
+    fn asked(&self, left: impl FnOnce() -> bool) -> bool {
+        if self.why.get().is_none() {
+            // In this order. A shutdown that is not there now came after the client left.
+            let left = left();
+            if (self.shutdown)() {
+                let _ = self.why.set("shutdown");
+            } else if left {
+                let _ = self.why.set("client-cancelled");
+            }
+        }
+        self.why.get().is_some()
+    }
+    /// Stops the request for any other reason, unless it already has one.
+    fn give_up(&self) {
+        let _ = self.why.set("stopped");
+    }
+    /// How a request with this result ended. A picture or a device error stays one, whoever left.
+    fn outcome(&self, result: Result<(), &str>) -> &'static str {
+        match result {
+            Ok(()) => "complete",
+            Err(e) if crate::engine::qwen_image::cancelled(e) || e == READER_GONE => {
+                self.why.get().copied().unwrap_or("stopped")
+            }
+            Err(_) => "error",
+        }
+    }
+}
+
+/// The thread that writes the reply ended first. It recorded why.
+const READER_GONE: &str = "image client left";
+
 /// How the thread that owns the card finished one request.
 struct Ending {
     request: String,
     done: AtomicUsize,
     total: usize,
+    stop: Arc<Stop>,
 }
-
-/// `left` says that the server saw this client close its connection. Without
-/// it a cancelled request was stopped by something else.
-fn outcome(result: Result<(), &str>, left: bool, shutdown: bool) -> &'static str {
-    match result {
-        Ok(()) => "complete",
-        Err(e) if !crate::engine::qwen_image::cancelled(e) && e != CLIENT_LEFT => "error",
-        _ if left => "client-cancelled",
-        _ if shutdown => "shutdown",
-        _ => "stopped",
-    }
-}
-
-const CLIENT_LEFT: &str = "image client left";
 
 #[cfg(test)]
 pub(super) static ENDINGS: Mutex<Vec<String>> = Mutex::new(vec![]);
 
 impl Ending {
-    fn new(run: &str, model: &str, request: &Request, total: usize) -> Self {
+    fn new(run: &str, model: &str, request: &Request, total: usize, stop: Arc<Stop>) -> Self {
         Self {
             request: format!("run={run} model={} {}", quote_json(model), request.label()),
             done: AtomicUsize::new(0),
             total,
+            stop,
         }
     }
     fn step(&self, n: usize) {
         self.done.store(n, Ordering::Relaxed);
     }
-    /// The one terminal line of a request that reached the card's owner.
-    fn log(&self, result: &Result<Vec<u8>, String>, left: bool) {
-        let line = format!(
+    fn line(&self, result: &Result<Vec<u8>, String>) -> String {
+        format!(
             "image request {} steps={}/{} ended={}",
             self.request,
             self.done.load(Ordering::Relaxed),
             self.total,
-            outcome(
-                result.as_ref().map(drop).map_err(String::as_str),
-                left,
-                crate::signals::term_requested()
-            )
-        );
+            self.stop
+                .outcome(result.as_ref().map(drop).map_err(String::as_str))
+        )
+    }
+    /// The one terminal line of a request that reached the card's owner. It tells what was
+    /// recorded when the request was stopped, and does not look at the client again.
+    fn log(&self, result: &Result<Vec<u8>, String>) {
+        let line = self.line(result);
         crate::log_behind!("{line}");
         #[cfg(test)]
         ENDINGS.lock().unwrap().push(line);
@@ -206,16 +238,47 @@ impl Ending {
 }
 
 #[test]
-fn only_a_client_that_left_cancels_a_request() {
-    let stop = "image request cancelled";
-    for e in [stop, "cancelled during reference encoding", CLIENT_LEFT] {
-        assert_eq!(outcome(Err(e), true, false), "client-cancelled");
-        assert_eq!(outcome(Err(e), false, true), "shutdown");
-        assert_eq!(outcome(Err(e), false, false), "stopped");
-    }
-    // A client that leaves does not turn a device error or a finished picture into a cancellation.
-    assert_eq!(outcome(Err("queue timeout"), true, false), "error");
-    assert_eq!(outcome(Ok(()), true, false), "complete");
+fn the_first_reason_to_stop_a_request_is_the_one_that_is_told() {
+    const CANCELLED: [&str; 3] = [
+        "image request cancelled",
+        "cancelled during reference encoding",
+        READER_GONE,
+    ];
+    let told = |stop: &Stop| {
+        let [a, b, c] = CANCELLED.map(|e| stop.outcome(Err(e)));
+        assert!(a == b && b == c);
+        // A client that leaves does not turn a device error or a finished picture into a cancellation.
+        assert_eq!(stop.outcome(Err("queue timeout")), "error");
+        assert_eq!(stop.outcome(Ok(())), "complete");
+        a
+    };
+    let (up, down): (fn() -> bool, fn() -> bool) = (|| false, || true);
+
+    let stop = Stop::new(up);
+    assert!(!stop.asked(|| false));
+    assert_eq!(told(&stop), "stopped");
+    assert!(stop.asked(|| true));
+    // What comes later is no reason any more.
+    let stop = Stop { shutdown: down, ..stop };
+    stop.give_up();
+    assert!(stop.asked(|| false));
+    assert_eq!(told(&stop), "client-cancelled");
+
+    // The shutdown stops it, and the client leaves while it cleans up.
+    let stop = Stop::new(down);
+    assert!(stop.asked(|| false));
+    assert!(stop.asked(|| true));
+    assert_eq!(told(&stop), "shutdown");
+    // Both are there at the first look, so nothing shows that the client was first.
+    let stop = Stop::new(down);
+    assert!(stop.asked(|| true));
+    assert_eq!(told(&stop), "shutdown");
+
+    // A stalled reply ends the request, and the client leaves after that.
+    let stop = Stop::new(up);
+    stop.give_up();
+    assert!(stop.asked(|| true));
+    assert_eq!(told(&stop), "stopped");
 }
 
 // Resolve one pair of settings for every alias on the listener.
@@ -902,7 +965,8 @@ impl Service {
         }
         let run = crate::observatory::new_id();
         let slot = self.slot.start(0, &run, id, steps);
-        let ending = Ending::new(&run, id, &request, steps);
+        let stop = Arc::new(Stop::new(crate::signals::term_requested));
+        let ending = Arc::new(Ending::new(&run, id, &request, steps, stop.clone()));
         let result = self.execute(app, id, &watch, |w| {
             w.run(request, prepared, client, ending, |step, total, observation| {
                 if let Some(sample) = observation {
@@ -911,7 +975,10 @@ impl Service {
                 }
                 slot.publish(step);
                 if stream {
-                    Self::progress(io, step, total)?;
+                    if let Err(e) = Self::progress(io, step, total) {
+                        stop.asked(|| io.peer_closed());
+                        return Err(e);
+                    }
                 }
                 Ok(())
             })

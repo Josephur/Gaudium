@@ -102,13 +102,17 @@ impl Key {
 struct Coverage {
     step: usize,
     seen: usize,
-    full: usize,
+    /// The layers of this step used every kept program.
+    whole: bool,
+    /// The steps that replayed and finished, by index.
+    full: Vec<usize>,
 }
 
 impl Coverage {
     fn begin(&mut self, step: usize) {
         self.step = step;
         self.seen = 0;
+        self.whole = false;
     }
     /// `last` is the step that used or prepared this program before.
     fn hit(&mut self, last: &mut usize) {
@@ -117,9 +121,26 @@ impl Coverage {
             self.seen += 1;
         }
     }
-    /// A step counts only when it used every kept program and had to prepare none.
+    /// The layers are done. They replayed only if they used every kept program and prepared none.
+    fn layers_done(&mut self, kept: usize) {
+        self.whole = self.step > 0 && kept > 0 && self.seen == kept;
+    }
+    /// The step has its latent. One that is stopped before that is never counted.
+    fn step_done(&mut self) {
+        if std::mem::take(&mut self.whole) {
+            self.full.push(self.step);
+        }
+    }
+    /// Which they were, counted from one as in the progress of a request. A bare count could hide
+    /// a step that missed a program behind another one.
+    fn steps(&self) -> String {
+        let steps: Vec<_> = self.full.iter().map(|i| (i + 1).to_string()).collect();
+        format!("[{}]", steps.join(","))
+    }
+    #[cfg(test)]
     fn end(&mut self, kept: usize) {
-        self.full += usize::from(self.step > 0 && kept > 0 && self.seen == kept);
+        self.layers_done(kept);
+        self.step_done();
     }
 }
 
@@ -133,20 +154,20 @@ fn a_replayed_step_uses_every_kept_program() {
         c.hit(&mut last[0]);
     }
     c.end(3);
-    assert_eq!((c.seen, c.full), (0, 0));
+    assert_eq!((c.seen, c.steps()), (0, "[]".into()));
     c.begin(1);
     for i in [0, 1, 1, 2, 0] {
         c.hit(&mut last[i]);
     }
     c.end(3);
-    assert_eq!((c.seen, c.full), (3, 1));
+    assert_eq!((c.seen, c.steps()), (3, "[2]".into()));
     // One program is not used, however often the others are.
     c.begin(2);
     for i in [0, 1, 0, 1] {
         c.hit(&mut last[i]);
     }
     c.end(3);
-    assert_eq!(c.full, 1);
+    assert_eq!(c.steps(), "[2]");
     // A program prepared in this step carries this step, so it is kept but not seen.
     c.begin(3);
     let mut late = 3;
@@ -155,11 +176,29 @@ fn a_replayed_step_uses_every_kept_program() {
     }
     c.hit(&mut late);
     c.end(4);
-    assert_eq!(c.full, 1);
+    assert_eq!(c.steps(), "[2]");
     // Nothing kept is no replay.
     c.begin(4);
     c.end(0);
-    assert_eq!(c.full, 1);
+    assert_eq!(c.steps(), "[2]");
+    // A step that is stopped between its layers and its latent is not counted, then or later.
+    c.begin(5);
+    let mut last = [4; 3];
+    for last in &mut last {
+        c.hit(last);
+    }
+    c.layers_done(3);
+    assert_eq!(c.steps(), "[2]");
+    c.begin(6);
+    c.step_done();
+    assert_eq!(c.steps(), "[2]");
+    // The next whole step shows by its number that the ones before it did not count.
+    c.begin(7);
+    for last in &mut last {
+        c.hit(last);
+    }
+    c.end(3);
+    assert_eq!(c.steps(), "[2,8]");
 }
 
 #[derive(Default)]
@@ -189,8 +228,12 @@ impl Programs {
         self.coverage.begin(step);
     }
 
-    pub(super) fn end_step(&mut self) {
-        self.coverage.end(self.entries.len());
+    pub(super) fn layers_done(&mut self) {
+        self.coverage.layers_done(self.entries.len());
+    }
+
+    pub(super) fn step_done(&mut self) {
+        self.coverage.step_done();
     }
 
     fn summary(&self) -> String {
@@ -199,7 +242,7 @@ impl Programs {
             "image replay programs={} command_pages={pages} hits={} replayed_steps={} late={} unkept={} capacity_fallback={}",
             self.entries.len(),
             self.hits,
-            self.coverage.full,
+            self.coverage.steps(),
             self.late,
             self.unkept,
             self.disabled || self.unkept > 0
@@ -348,18 +391,22 @@ fn leave_space_for_uncached_programs() {
     // tools/bench/image_replay_check.py reads this line.
     assert_eq!(
         p.summary(),
-        "image replay programs=0 command_pages=0 hits=0 replayed_steps=0 late=0 unkept=0 capacity_fallback=false"
+        "image replay programs=0 command_pages=0 hits=0 replayed_steps=[] late=0 unkept=0 capacity_fallback=false"
     );
     // One program that found no room is a fallback, although the others replay on.
     let short = Programs {
         hits: 7,
         late: 2,
         unkept: 1,
+        coverage: Coverage {
+            full: vec![1, 3],
+            ..Coverage::default()
+        },
         ..Programs::default()
     };
     assert_eq!(
         short.summary(),
-        "image replay programs=0 command_pages=0 hits=7 replayed_steps=0 late=2 unkept=1 capacity_fallback=true"
+        "image replay programs=0 command_pages=0 hits=7 replayed_steps=[2,4] late=2 unkept=1 capacity_fallback=true"
     );
     let ended = Programs {
         disabled: true,

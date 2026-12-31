@@ -6,7 +6,7 @@ mod direct;
 mod direct_flow;
 #[cfg(test)]
 pub(crate) use direct::host;
-pub(crate) use direct::{cancelled, ImageJob, Prepared, ResidentSession};
+pub(crate) use direct::{ImageJob, Prepared, ResidentSession};
 mod dit;
 mod rapid;
 mod vae;
@@ -29,6 +29,13 @@ const SCALE: usize = 16;
 const REFERENCE_PIXELS: u64 = 1024 * 1024;
 fn threads() -> usize {
     crate::vision::host_vit::host_vision_threads()
+}
+/// Whether a render with this error was asked to stop. Any other error is a failure.
+pub(crate) fn cancelled(e: &str) -> bool {
+    matches!(
+        e,
+        "image request cancelled" | "cancelled during reference encoding"
+    )
 }
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()

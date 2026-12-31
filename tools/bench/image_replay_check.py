@@ -15,7 +15,11 @@ Exact pictures prove nothing when the wrong path ran, so every mode also reads
 the engine's own lines: how often a render ran a kept program again, whether it
 ran out of command pages, the format, origin and attention of every load, which
 requests shared a group, how each request ended, the memory plan and the number
-of opens.
+of opens. Two pictures are compared only when one build made both: the same
+running program and the same kernels.
+
+SIGTERM or SIGINT ends a run between two steps of the check. The engine that
+runs then is asked to drain, and results.json says how it ended.
 
 Only pair sees final latents. A server returns pictures alone, so serve and
 lanes compare PNGs.
@@ -32,6 +36,7 @@ from pathlib import Path
 import queue
 import re
 import shlex
+import shutil
 import signal
 import socket
 import struct
@@ -43,7 +48,7 @@ import zlib
 
 APPLE = "A bright red apple on a white table, studio photograph."
 RECOLOR = "Change the red square to a blue square. Keep the white background."
-REPLAY = re.compile(r"^image replay programs=(\d+) command_pages=(\d+) hits=(\d+) replayed_steps=(\d+) late=(\d+) unkept=(\d+) capacity_fallback=(true|false)$", re.M)
+REPLAY = re.compile(r"^image replay programs=(\d+) command_pages=(\d+) hits=(\d+) replayed_steps=\[([\d,]*)\] late=(\d+) unkept=(\d+) capacity_fallback=(true|false)$", re.M)
 FLOW = re.compile(r"^image flow precision=(\w+) native_fp8=(true|false) lanes=(\d+) matrix_attention=(true|false) replay=(true|false)$", re.M)
 GROUP = re.compile(r"^image group requests=(\d+) pictures=(\d+) cancelled=(\d+) failed=(true|false)$", re.M)
 ENDING = re.compile(r'^image request run=(\S+) model=("(?:[^"\\]|\\.)*") size=(\d+x\d+) seed=(\d+) steps=(\d+)/(\d+) ended=([a-z-]+)$', re.M)
@@ -53,6 +58,14 @@ TIMING = re.compile(r"^image timing (.*)$", re.M)
 
 class Failed(Exception):
     """A check that did not hold."""
+
+
+class Late(Failed):
+    """Something did not come in time. The caller may know better what that means."""
+
+
+class Stopped(Failed):
+    """A signal asked for the end of the run."""
 
 
 def need(condition, why):
@@ -124,8 +137,9 @@ def replay_line(log):
     """The one replay line of a render, from the part of the log that belongs to it."""
     found = REPLAY.findall(log)
     need(len(found) == 1, f"{len(found)} replay lines for one render")
-    *counts, fallback = found[0]
-    return dict(zip(("programs", "command_pages", "hits", "replayed_steps", "late", "unkept"), map(int, counts)), capacity_fallback=fallback == "true")
+    programs, pages, hits, steps, late, unkept, fallback = found[0]
+    return {"programs": int(programs), "command_pages": int(pages), "hits": int(hits), "replayed_steps": [int(i) for i in steps.split(",") if i],
+            "late": int(late), "unkept": int(unkept), "capacity_fallback": fallback == "true"}
 
 
 def check_path(replay, on, steps):
@@ -137,10 +151,10 @@ def check_path(replay, on, steps):
     kept, hits, full = replay["programs"], replay["hits"], replay["replayed_steps"]
     need(kept > 0 and hits > 0, f"replay did not run: {replay}")
     need(not replay["unkept"] and not replay["capacity_fallback"], f"replay ran out of command pages: {replay}")
-    # The first step prepares the programs. The engine counts a later step only when it used every one of them.
-    # The total cannot tell, because the first step may use a program many times.
+    # The first step prepares the programs. The engine names a later step only when it used every one of them and finished.
+    # A count cannot tell, neither of hits, which the first step has too, nor of steps, where one could stand in for another.
     need(not replay["late"], f"later steps prepared programs: {replay} over {steps} steps")
-    need(full == steps - 1 and hits >= kept * full, f"not every later step used every program: {replay} over {steps} steps")
+    need(full == list(range(2, steps + 1)) and hits >= kept * len(full), f"not every later step used every program: {replay} over {steps} steps")
 
 
 def timing(log):
@@ -157,18 +171,52 @@ def plan(log):
 
 
 class Stop:
-    """SIGTERM ends the run, but never while an engine drains."""
+    """The signals that end a run. They only leave a note, so none can come between the launch
+    of an engine and the code that drains it. Every loop that waits looks at the note."""
 
     def __init__(self):
-        self.draining = self.asked = False
+        self.asked = None
+        self.before = {}
 
-    def signal(self, *_):
-        self.asked = True
-        self.check()
+    def __enter__(self):
+        for number in (signal.SIGTERM, signal.SIGINT):
+            # A caller that ignores a signal, as a shell does for its background jobs, keeps it so.
+            if signal.getsignal(number) != signal.SIG_IGN:
+                self.before[number] = signal.signal(number, self.note)
+        return self
+
+    def __exit__(self, *_):
+        for number, handler in self.before.items():
+            signal.signal(number, handler)
+
+    def note(self, number, _):
+        self.asked = self.asked or signal.Signals(number).name
 
     def check(self):
-        if self.asked and not self.draining:
-            raise Failed("stopped by a signal")
+        if self.asked:
+            raise Stopped(f"stopped by {self.asked}")
+
+
+def program(name):
+    """The file that the system runs for this name, by the same search."""
+    found = shutil.which(name)
+    need(found, f"there is no program {name}")
+    return os.path.abspath(found)
+
+
+def files_of_build(engine, kernels):
+    """The program file and the kernels, each as one digest."""
+    folder = Path(kernels)
+    names = sorted(p.relative_to(folder).as_posix() for p in folder.rglob("*") if p.is_file())
+    need(names, f"no kernels in {kernels}")
+    return {"engine_sha256": sha(Path(engine).read_bytes()),
+            "kernels_sha256": sha("".join(f"{sha((folder / n).read_bytes())}  {n}\n" for n in names).encode())}
+
+
+def same_build(one, other, why):
+    need(all(b and all(b.get(k) for k in ("engine_sha256", "kernels_sha256", "running_sha256")) for b in (one, other)),
+         f"{why}: a build is not known, {one} and {other}")
+    need(one == other, f"{why}: {one} and {other}")
 
 
 class Engine:
@@ -181,12 +229,16 @@ class Engine:
     done = False  # ended by itself after a complete render, not by a request to stop
 
     def __init__(self, args, log, command, replay):
-        self.args, self.path, self.phases = args, log, set()
+        self.args, self.path, self.image = args, log, None
+        # When the dashboard last showed each phase of this process, and what it showed for each time the card was opened.
+        self.shown, self.openers = {}, []
+        args.stop.check()
+        self.build = files_of_build(args.engine, args.kernels)
         env = dict(os.environ, GAUDIUM_IMAGE_REPLAY="1" if replay else "0")
         # Paired lanes are another check, and a marked step never replays.
         for name in ("GAUDIUM_IMAGE_PAIR_QKV", "GAUDIUM_IMAGE_PAIR_MLP", "GAUDIUM_DIRECT_STEP_PROF"):
             env.pop(name, None)
-        self.start = time.monotonic()
+        self.start, self.since = time.monotonic(), wall()
         with log.open("wb") as out:
             # GAUDIUM_H6 may name an open file that the caller handed down.
             self.child = subprocess.Popen([args.engine, *command], stdout=out, stderr=subprocess.STDOUT, env=env, close_fds=False)
@@ -195,27 +247,29 @@ class Engine:
         return self
 
     def __exit__(self, kind, earlier, _):
-        self.args.stop.draining = True
-        wrong = []
+        wrong, after = [], None
+        if self.child.poll() is None:
+            self.child.terminate()
+        elif not self.done:
+            wrong.append("the engine ended before it was asked to")
+        while self.child.poll() is None:
+            self.look()
+            time.sleep(.1)
+        if self.child.returncode != 0:
+            wrong.append(f"engine exit {self.child.returncode}: {self.log()[-1500:]}")
         try:
-            if self.child.poll() is None:
-                self.child.terminate()
-            elif not self.done:
-                wrong.append("the engine ended before it was asked to")
-            while self.child.poll() is None:
-                self.look()
-                time.sleep(.1)
-            if self.child.returncode != 0:
-                wrong.append(f"engine exit {self.child.returncode}: {self.log()[-1500:]}")
             if self.args.after:
                 after = subprocess.run(shlex.split(self.args.after)).returncode
                 if after:
                     wrong.append(f"the card is not free: {self.args.after} exit {after}")
-        finally:
-            self.args.stop.draining = False
+            now = files_of_build(self.args.engine, self.args.kernels)
+            if any(self.build[k] != v for k, v in now.items()):
+                wrong.append("the program or its kernels changed during the run")
+        except (OSError, Failed) as why:
+            wrong.append(f"{type(why).__name__}: {why}")
         self.args.results.setdefault("shutdowns", []).append(
-            {"log": str(self.path.relative_to(self.args.out)), "exit": self.child.returncode, "after_exit": after if self.args.after else None,
-             "unloading_seen": "unloading" in self.phases, "ok": not wrong})
+            {"log": str(self.path.relative_to(self.args.out)), "exit": self.child.returncode, "after_exit": after,
+             "unloading_seen": "unloading" in self.shown, "ok": not wrong})
         if wrong:
             why = "shutdown: " + "; ".join(wrong)
             # Keep the first failure and the one of the shutdown.
@@ -228,27 +282,61 @@ class Engine:
         return data[:data.rfind(b"\n") + 1].decode(errors="replace")
 
     def look(self):
-        """Note which phases the engine reports to the dashboard."""
+        """Note which program this process runs and which phases it reports to the dashboard."""
+        try:
+            # The file itself, whatever its name points to by now. A launcher may start the engine in its own place.
+            with open(f"/proc/{self.child.pid}/exe", "rb") as file:
+                image = os.fstat(file.fileno())[:3]
+                if image != self.image:
+                    self.build["running_sha256"], self.image = sha(file.read()), image
+        except OSError:
+            pass  # it has just ended
         for path in Path(self.args.live_dir).glob(f"*.{self.child.pid}.json") if self.args.live_dir else ():
             try:
                 record = json.loads(path.read_text())
             except (OSError, ValueError):
                 continue
-            if record.get("source") == "engine" and record.get("pid") == self.child.pid:
-                self.phases.add(record.get("phase"))
+            if not isinstance(record, dict) or record.get("source") != "engine" or record.get("pid") != self.child.pid:
+                continue
+            # A short phase may pass between two looks. The record keeps the last time of each.
+            seen = {k: v.get("ts") for k, v in (record.get("published") or {}).items()} | {record.get("phase"): record.get("ts")}
+            for phase, ts in seen.items():
+                # A record that another process with this number left behind is older than this one.
+                if isinstance(ts, (int, float)) and self.since <= ts <= time.time() + 1:
+                    self.shown[phase] = max(ts, self.shown.get(phase, ts))
 
-    def check_phases(self):
+    def known(self):
+        """Look, and end the run at once when a later comparison could not name the build."""
+        self.look()
+        need("running_sha256" in self.build or self.child.poll() is not None, "the running program cannot be read")
+
+    def opened(self, since):
+        """Note what the dashboard showed of the card open that began after `since`. It is judged when the numbers are safe."""
+        self.look()
+        self.openers.append({"since": since, **{k: self.shown.get(k) for k in ("loading", "decode")}})
+
+    def check_phases(self, opens):
+        """Every time the card was opened, the dashboard saw that very open load and render."""
         if self.args.live_dir:
-            need({"loading", "decode"} <= self.phases, f"LIVE_MISSING: the dashboard saw only {sorted(map(str, self.phases))}")
-        return sorted(map(str, self.phases))
+            need(len(self.openers) == opens, f"LIVE_MISSING: {len(self.openers)} of {opens} card opens were looked at")
+            for n, o in enumerate(self.openers, 1):
+                need(all(o[k] and o[k] >= o["since"] for k in ("loading", "decode")), f"LIVE_MISSING: open {n} of the card was not shown, only {o}")
+        return self.openers
 
     def finish(self):
         while self.child.poll() is None:
-            self.look()
+            self.args.stop.check()
+            self.known()
             time.sleep(.1)
         self.done = True
+        self.opened(self.since)
         need(self.child.returncode == 0, f"render ended with exit {self.child.returncode}")
         return time.monotonic() - self.start
+
+
+def wall():
+    """The time now as the dashboard writes it, never later."""
+    return math.floor(time.time() * 1000 - 1) / 1000
 
 
 def grid(size):
@@ -288,6 +376,7 @@ def judge_pair(results, arms, steps):
         need((arm["timing"]["precision"], arm["timing"]["native_fp8"]) == (flow[0], flow[1]), f"{name} reports two formats: {arm['timing']} and {flow}")
         need(flow[0] == results["request"]["precision"], f"loaded as {flow[0]}, asked for {results['request']['precision']}")
         check_path(arm["replay"], name == "on", count)
+    same_build(off["build"], on["build"], "the arms ran different builds")
     first, second = (origin(arms[k]["flow"][0]) for k in ("off", "on"))
     need(first == second, f"the arms differ in more than replay: {first} and {second}")
     need(off["plan_gib"] == on["plan_gib"], "memory plans differ")
@@ -311,7 +400,7 @@ def pair(args):
             command += ["--steps", str(args.steps)]
         with Engine(args, out / "engine.log", command, name == "on") as engine:
             seconds = engine.finish()
-        arm = arms[name] = args.results[name] = {"process_s": round(seconds, 3), "phases": sorted(map(str, engine.phases)),
+        arm = arms[name] = args.results[name] = {"process_s": round(seconds, 3), "openers": engine.openers, "build": engine.build,
                                                  **read_arm(out, grid(args.size))}
         engines.append(engine)
         times, steps = arm["timing"], arm["timing"]["step_us"]
@@ -322,9 +411,11 @@ def pair(args):
     off = arms["off"]
     print(f"exact: latent {off['latent']['sha256'][:16]}, PNG {off['png_sha256'][:16]}, {args.results['origin']}", flush=True)
     if args.expect:
+        # A picture alone does not say which build made it.
+        args.results["expected_png"] = {"sha256": sha(Path(args.expect).read_bytes()), "build": "unknown"}
         need(off["png_sha256"] == sha(Path(args.expect).read_bytes()), "both arms agree, but not with the expected PNG")
     for engine in engines:
-        engine.check_phases()
+        engine.check_phases(1)
 
 
 def request_key(model, precision, size, seed, prompt, images):
@@ -334,7 +425,7 @@ def request_key(model, precision, size, seed, prompt, images):
 
 
 def paired_png(folder, wanted):
-    """The replay-off picture of a passed pair run of exactly this request, and the origin of its loads.
+    """The replay-off picture of a passed pair run of exactly this request, the origin of its loads and its build.
 
     The arms are read and judged again, so a file that changed or a control that replayed is found here.
     """
@@ -346,11 +437,12 @@ def paired_png(folder, wanted):
     for name, arm in arms.items():
         changed = [k for k in arm if results[name].get(k) != json.loads(json.dumps(arm[k]))]
         need(not changed, f"{folder}/{name} has other files than its results, different {', '.join(changed)}")
+        arm["build"] = results[name].get("build")
     try:
         found = judge_pair({"request": dict(wanted)}, arms, wanted["steps"])
     except Failed as why:
         raise Failed(f"{folder} proves nothing: {why}") from why
-    return (folder / "off/image.png").read_bytes(), found
+    return (folder / "off/image.png").read_bytes(), found, arms["off"]["build"]
 
 
 LATE_LINE_S = 30
@@ -405,8 +497,15 @@ class Stream:
 
     def after(self, count):
         """Wait for `count` progress events."""
+        end = time.monotonic() + 900
         while len(self.steps) < count:
-            need(self.arrived.get(timeout=900) is not None, f"stream ended after {len(self.steps)} steps: {self.error} {self.data}")
+            self.server.args.stop.check()
+            need(time.monotonic() < end, f"no step {count} after 900 s")
+            try:
+                event = self.arrived.get(timeout=.2)
+            except queue.Empty:
+                continue
+            need(event is not None, f"stream ended after {len(self.steps)} steps: {self.error} {self.data}")
 
     def leave(self):
         """Close the connection. Whether that ended the request is for the server to say, see Server.cancelled."""
@@ -417,7 +516,11 @@ class Stream:
         self.want = "client-cancelled"
 
     def png(self):
-        self.thread.join(900)
+        end = time.monotonic() + 900
+        while self.thread.is_alive() and time.monotonic() < end:
+            self.server.args.stop.check()
+            self.server.look()
+            self.thread.join(.2)
         need(not self.thread.is_alive() and self.error is None, f"stream failed: {self.error}")
         need([i for i, _ in self.steps] == list(range(1, self.asked + 1)),
              f"progress arrived as {[i for i, _ in self.steps]} of {self.asked}")
@@ -446,7 +549,8 @@ class Server(Engine):
         super().__init__(args, args.out / "engine.log", command, True)
 
     def call(self, method, path, body=None):
-        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600)
+        # Only the unload does work before it answers.
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=600 if method == "POST" else 30)
         try:
             c.request(method, path, json.dumps(body) if body else None, {"Content-Type": "application/json"})
             r = c.getresponse()
@@ -457,6 +561,7 @@ class Server(Engine):
     def wait(self, what, ready, seconds):
         end = time.monotonic() + seconds
         while time.monotonic() < end:
+            self.args.stop.check()
             need(self.child.poll() is None, f"engine exit {self.child.returncode}: {self.log()[-1500:]}")
             self.look()
             try:
@@ -465,10 +570,11 @@ class Server(Engine):
             except (OSError, http.client.HTTPException):
                 pass
             time.sleep(.1)
-        raise Failed(f"no {what} after {seconds} s: {self.log()[-800:]}")
+        raise Late(f"no {what} after {seconds} s: {self.log()[-800:]}")
 
     def start_up(self):
         self.wait("answer", lambda: self.call("GET", "/health")[0] == 200, 120)
+        self.known()
 
     def models(self):
         return {m["id"]: m for m in self.call("GET", "/v1/models")[1]["data"]}
@@ -485,14 +591,13 @@ class Server(Engine):
 
     def picture(self, body, image=None):
         """One request on a single lane, with the replay line it left in the log."""
-        start = self.path.stat().st_size
+        start, opens, since = self.path.stat().st_size, self.opens(), wall()
         began = time.monotonic()
         stream = Stream(self, body, image)
-        while stream.thread.is_alive():
-            self.look()
-            stream.thread.join(.2)
         png = stream.png()
         self.quiet()
+        if self.opens() > opens:
+            self.opened(since)
         return png, {"wall_s": round(time.monotonic() - began, 3), "step_ms": stream.step_ms(), "png_sha256": sha(png),
                      "opens": self.opens(), "replay": self.replay(start)}
 
@@ -507,8 +612,8 @@ class Server(Engine):
         """
         try:
             self.wait("engine line", lambda: len(pattern.findall(self.log(start))) >= count, LATE_LINE_S)
-        except Failed:
-            need(self.child.poll() is None, "engine ended")
+        except Late:
+            pass
         return pattern.findall(self.log(start))
 
     def endings(self):
@@ -526,8 +631,8 @@ class Server(Engine):
         need(sum(s.name == stream.name for s in self.streams) == 1, "a request to cancel needs a size and seed of its own")
         try:
             self.wait("end of the cancelled request", mine, LATE_LINE_S)
-        except Failed:
-            need(self.child.poll() is None, "engine ended")
+        except Late:
+            pass
         found = mine()
         need(len(found) == 1, f"{len(found)} terminal lines for the cancelled request {stream.name}")
         [end] = found
@@ -565,7 +670,7 @@ def body(model, size, seed, prompt=APPLE, steps=8):
 
 
 class Record:
-    """Named checks, kept in the results whether they hold or not. The first failure stops the run."""
+    """Named checks, kept in the results whether they hold or not. The first failure ends the run."""
 
     def __init__(self, results):
         self.pictures, self.checks = results.setdefault("pictures", {}), results.setdefault("checks", {})
@@ -590,15 +695,20 @@ def serve(args):
     for name, folder in given.items():
         r = asked[name]
         path, precision = args.models[r["model"]]
-        reference[name], made[name] = paired_png(Path(folder), dict(request_key(path, precision, r["size"], r["seed"], r["prompt"],
+        reference[name], load, build = paired_png(Path(folder), dict(request_key(path, precision, r["size"], r["seed"], r["prompt"],
                                                                     [image] if name == "edit" else []), steps=r["steps"]))
-    args.results["reference_origins"] = made
+        made[name] = {"origin": load, "build": build}
+        # Before the card opens. The running program is compared below.
+        files = files_of_build(args.engine, args.kernels)
+        need(files == {k: (build or {}).get(k) for k in files}, f"{folder} was made by another build: {build}, this one is {files}")
+    args.results["references"] = made
     # Say what a pass does not cover.
     args.results.update(compares="PNG", edits=bool(image), compared_with_command=sorted(reference),
                         not_compared_with_command=sorted(set(asked) - set(reference)))
     note = Record(args.results)
 
     with Server(args, args.models, 1) as server:
+        args.results["build"] = server.build
         server.start_up()
 
         loads = server.check_formats(args.models, 1)
@@ -611,8 +721,9 @@ def serve(args):
             if like is not None:
                 note.check(f"{label}: the same picture as before", png == like)
             if expect in reference:
-                here = origin(FLOW.findall(server.log())[-1])
-                need(made[expect] == here, f"{label}: the reference was loaded as {made[expect]}, this alias as {here}")
+                here, there = origin(FLOW.findall(server.log())[-1]), made[expect]["origin"]
+                need(there == here, f"{label}: the reference was loaded as {there}, this alias as {here}")
+                same_build(made[expect]["build"], server.build, f"{label}: the reference is of another build")
                 note.check(f"{label}: the picture of the replay-off command", png == reference[expect])
             return png
 
@@ -630,8 +741,8 @@ def serve(args):
         server.wait("unload after the cancellation", lambda: server.loaded() == [], 180)
         end, replay = server.cancelled(gone), server.replay(start)
         note.pictures["cancelled"] = {"steps_seen": len(gone.steps), "end": end, "replay": replay}
-        # Its last step may have been cut short. All earlier ones but the first were replayed.
-        note.check("cancelled while it replayed", replay["programs"] > 0 and replay["replayed_steps"] == end["steps"] - 1 >= 2
+        # All finished steps but the first were replayed. The engine counts none that was stopped before it had its latent.
+        note.check("cancelled while it replayed", replay["programs"] > 0 and end["steps"] >= 3 and replay["replayed_steps"] == list(range(2, end["steps"] + 1))
                    and not (replay["late"] or replay["unkept"] or replay["capacity_fallback"]))
         picture("other-grid-after-cancel", wide, like=b)
         note.check("a cancellation opens the card again once", server.opens() == 2 and server.loaded() == [first])
@@ -647,7 +758,7 @@ def serve(args):
         picture("first-alias-again", square, like=a)
         note.check("the first alias is back", server.loaded() == [first] and server.opens() == 4)
         log = server.log()
-        args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), phases=server.check_phases())
+        args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), openers=server.check_phases(server.opens()))
         args.results["requests"] = server.check_endings()
         note.check("every load of an alias has its format, origin and attention, and replays", args.results["flow"] == [loads[k] for k in (first, first, second, first)])
 
@@ -660,6 +771,7 @@ def lanes(args):
     small, other = body(name, args.size, 42), body(name, args.other_size, 7)
 
     with Server(args, args.models, args.lanes) as server:
+        args.results["build"] = server.build
         server.start_up()
 
         def finish(label, stream, like=None):
@@ -689,9 +801,10 @@ def lanes(args):
             note.check(label, seen == [(*w, False) for w in want])
 
         loads = server.check_formats(args.models, args.lanes)
-        start = server.at()
+        start, since = server.at(), wall()
         head, both = behind(small, small, other)
         a = finish("small-alone", head)
+        server.opened(since)
         finish("small-in-group", both[0], a)
         b = finish("other-in-group", both[1])
         note.check("steps of the two requests alternate", shared(both))
@@ -717,17 +830,21 @@ def lanes(args):
             stream.leave()
         args.results["cancelled"] += [server.cancelled(stream) for stream in both]
         groups("both lanes of a group were cancelled", start, (1, 1, 0), (2, 0, 2))
-        start = server.at()
+        start, since, before = server.at(), wall(), server.opens()
         finish("small-after-a-cancelled-group", Stream(server, small), a)
+        if server.opens() > before:
+            server.opened(since)
         groups("a new group runs after it", start, (1, 1, 0))
         opens = args.results["opens_after_cancelled_group"] = server.opens()
 
         note.check("unload", server.call("POST", "/models/unload", {})[0] == 200 and server.loaded() == [])
+        since = wall()
         finish("other-after-reload", Stream(server, other), b)
         server.quiet()
+        server.opened(since)
         note.check("a new worker loads again", server.opens() == opens + 1 and server.loaded() == [name])
         log = server.log()
-        args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), phases=server.check_phases())
+        args.results.update(models=server.models(), flow=FLOW.findall(log), plans=PLAN.findall(log), openers=server.check_phases(server.opens()))
         args.results["requests"] = server.check_endings()
         note.check("no other group ran", len(server.lines(GROUP, 0, 8)) == 8)
         note.check("every load has the format asked for, and several lanes never replay",
@@ -755,7 +872,7 @@ def main(argv=None):
     for run in (pair, serve, lanes):
         s = sub.add_parser(run.__name__)
         s.set_defaults(run=run)
-        s.add_argument("--engine", required=True, help="the gaudium program")
+        s.add_argument("--engine", required=True, help="the gaudium program, a path or a name on PATH")
         s.add_argument("--kernels", required=True, help="its kernel directory")
         s.add_argument("--out", type=Path, required=True, help="a new directory for pictures, logs and results.json")
         s.add_argument("--after", default="", help="command after each engine exit that fails until the card is free")
@@ -784,23 +901,22 @@ def main(argv=None):
     if args.mode != "pair":
         args.models = dict(args.models)
     args.out.mkdir(parents=True)
-    args.results = {"mode": args.mode, "size": args.size, "ok": False, "engine_sha256": sha(Path(args.engine).read_bytes()),
-                    "dashboard_checked": bool(args.live_dir)}
+    args.results = {"mode": args.mode, "size": args.size, "ok": False, "dashboard_checked": bool(args.live_dir)}
 
-    args.stop = Stop()
-    previous = signal.signal(signal.SIGTERM, args.stop.signal)
-    try:
-        args.run(args)
-        args.results["ok"] = True
-        for item in args.results.get("not_compared_with_command", ()):
-            print(f"note  no pair run was given for {item}")
-        if args.results.get("edits") is False:
-            print("note  edits were not checked")
-    except (Failed, OSError, subprocess.CalledProcessError, queue.Empty, http.client.HTTPException) as why:
-        args.results["failure"] = f"{type(why).__name__}: {why}"
-        print(f"FAILED {args.results['failure']}", file=sys.stderr)
-    finally:
-        signal.signal(signal.SIGTERM, previous)
+    with Stop() as args.stop:
+        try:
+            args.engine = args.results["engine"] = program(args.engine)
+            args.run(args)
+            args.stop.check()
+            args.results["ok"] = True
+            for item in args.results.get("not_compared_with_command", ()):
+                print(f"note  no pair run was given for {item}")
+            if args.results.get("edits") is False:
+                print("note  edits were not checked")
+        except Exception as why:  # whatever ended the run, its engine has drained and the numbers so far are kept
+            args.results["failure"] = f"{type(why).__name__}: {why}"
+            print(f"FAILED {args.results['failure']}", file=sys.stderr)
+        # The record is written before a signal can end this process.
         (args.out / "results.json").write_text(json.dumps(args.results, indent=1) + "\n")
     return 0 if args.results["ok"] else 1
 

@@ -975,8 +975,10 @@ impl Device<'_> {
             }
         }
         self.programs.active = false;
-        self.programs.end_step();
-        self.output_rows(n, step, delta, None)
+        self.programs.layers_done();
+        self.output_rows(n, step, delta, None)?;
+        self.programs.step_done();
+        Ok(())
     }
 
     fn trace_row(&mut self, at: usize, bytes: &mut Vec<u8>) -> Result<()> {
