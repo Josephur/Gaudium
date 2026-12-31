@@ -94,6 +94,37 @@ impl Probe {
     }
 }
 
+/// More layers than one record has room for.
+fn unrecordable() -> Observation {
+    Observation {
+        elapsed: Default::default(),
+        first_row: vec![0; 200 * 2 * D],
+        layers: 200,
+    }
+}
+
+/// Three steps on one lane with the looks, the progress and the end of `ResidentSession::render`.
+/// `invalid` is the step whose observation no record can hold.
+pub(crate) fn one_lane(
+    live: &crate::live_report::LiveReporter,
+    invalid: Option<usize>,
+    release: impl FnOnce() -> Result<()>,
+    cancel: &(dyn Fn() -> bool + Sync),
+    progress: &mut dyn FnMut(usize, usize, Option<Observation>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    let check = || if cancel() { Err(CANCELLED.to_string()) } else { Ok(()) };
+    live.begin_request(4, "flow", "encoding image prompt");
+    let result = (|| {
+        for step in 1..=3 {
+            check()?;
+            progress(step, 3, (invalid == Some(step)).then(unrecordable))?;
+        }
+        check()?;
+        Ok(vec![42])
+    })();
+    super::super::end_render(live, release(), result)
+}
+
 struct Script<'a> {
     model: &'a Model,
     probe: &'a Probe,
@@ -138,7 +169,7 @@ impl BatchOps for Script<'_> {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            return Err("image request cancelled".into());
+            return Err(CANCELLED.into());
         }
         Ok([None, None])
     }
@@ -170,12 +201,7 @@ impl BatchOps for Script<'_> {
             assert!(std::time::Instant::now() < until, "missing stop");
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        // More layers than one record has room for.
-        Ok(held.invalid.then(|| Observation {
-            elapsed: Default::default(),
-            first_row: vec![0; 200 * 2 * D],
-            layers: 200,
-        }))
+        Ok(held.invalid.then(unrecordable))
     }
 
     fn finish_lane(&mut self, _: usize, job: &ImageJob) -> Result<Vec<u8>> {

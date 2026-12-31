@@ -8,7 +8,7 @@ use crate::engine::{
 };
 use crate::json::{parse_json_bytes, quote_json, JsonValue as J};
 
-use crate::engine::qwen_image::{Observation, Prepared, ResidentSession};
+use crate::engine::qwen_image::{outcome, Observation, Prepared, ResidentSession, CANCELLED};
 use card_queue::CardQueue;
 use std::sync::{atomic::AtomicUsize, mpsc, OnceLock};
 mod lanes;
@@ -107,46 +107,68 @@ impl Worker {
         watch: Conn,
         ending: Arc<Ending>,
         observe: impl Fn(usize, Option<Observation>) -> Result<(), String> + Send + 'static,
-        mut progress: impl FnMut(usize, usize) -> Result<(), String>,
+        progress: impl FnMut(usize, usize) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
-        enum Event {
-            Step(usize, usize),
-            End(Result<Vec<u8>, String>),
-        }
         let (events, rx) = mpsc::sync_channel(0);
         let owner = ending.clone();
         self.jobs
             .send(Job::Single(Box::new(move |s| {
-                let result = s.render(
-                    &r,
-                    p,
-                    &|| owner.stop.asked(|| watch.peer_closed()),
-                    |i, n, sample| {
-                        observe(i, sample)?;
-                        owner.step(i);
-                        events
-                            .send(Event::Step(i, n))
-                            .map_err(|_| READER_GONE.to_string())
-                    },
-                );
-                owner.log(&result);
-                let _ = events.send(Event::End(result));
+                own(&owner, || watch.peer_closed(), observe, events, |cancel, progress| {
+                    s.render(&r, p, cancel, progress)
+                })
             })))
             .map_err(|_| "image worker lost")?;
-        for event in rx {
-            match event {
-                Event::End(result) => return result,
-                Event::Step(i, n) => {
-                    if let Err(e) = progress(i, n) {
-                        // Before the receiver goes, because the owner may notice that first.
-                        ending.stop.give_up();
-                        return Err(e);
-                    }
+        follow(rx, &ending, progress)
+    }
+}
+
+enum Event {
+    Step(usize, usize),
+    End(Result<Vec<u8>, String>),
+}
+
+/// One render on the thread that owns the card, from its first look at the client to its last line.
+fn own(
+    ending: &Ending,
+    left: impl Fn() -> bool + Sync,
+    observe: impl Fn(usize, Option<Observation>) -> Result<(), String>,
+    events: mpsc::SyncSender<Event>,
+    render: impl FnOnce(
+        &(dyn Fn() -> bool + Sync),
+        &mut dyn FnMut(usize, usize, Option<Observation>) -> Result<(), String>,
+    ) -> Result<Vec<u8>, String>,
+) {
+    let result = render(&|| ending.stop.asked(&left), &mut |i, n, sample| {
+        observe(i, sample)?;
+        ending.step(i);
+        // The thread that writes the reply ended first. It recorded why.
+        events
+            .send(Event::Step(i, n))
+            .map_err(|_| CANCELLED.to_string())
+    });
+    ending.log(&result);
+    let _ = events.send(Event::End(result));
+}
+
+/// The same render on the thread that writes the reply.
+fn follow(
+    rx: mpsc::Receiver<Event>,
+    ending: &Ending,
+    mut progress: impl FnMut(usize, usize) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    for event in &rx {
+        match event {
+            Event::End(result) => return result,
+            Event::Step(i, n) => {
+                if let Err(e) = progress(i, n) {
+                    // Before the receiver goes, because the owner may notice that first.
+                    ending.stop.give_up();
+                    return Err(e);
                 }
             }
         }
-        Err("image worker ended without a reply".into())
     }
+    Err("image worker ended without a reply".into())
 }
 
 /// Publishes what a watched step showed. The owner of the card calls it, so an error is the end of
@@ -196,20 +218,15 @@ impl Stop {
     fn give_up(&self) {
         let _ = self.why.set("stopped");
     }
-    /// How a request with this result ended. A picture or a device error stays one, whoever left.
-    fn outcome(&self, result: Result<(), &str>) -> &'static str {
-        match result {
-            Ok(()) => "complete",
-            Err(e) if crate::engine::qwen_image::cancelled(e) || e == READER_GONE => {
-                self.why.get().copied().unwrap_or("stopped")
-            }
-            Err(_) => "error",
+    /// How a request with this result ended, and for a cancelled one why. A picture or a device
+    /// error stays one, whoever left.
+    fn outcome<T>(&self, result: &Result<T, String>) -> &'static str {
+        match outcome(result) {
+            "cancelled" => self.why.get().copied().unwrap_or("stopped"),
+            other => other,
         }
     }
 }
-
-/// The thread that writes the reply ended first. It recorded why.
-const READER_GONE: &str = "image client left";
 
 /// How the thread that owns the card finished one request.
 struct Ending {
@@ -240,8 +257,7 @@ impl Ending {
             self.request,
             self.done.load(Ordering::Relaxed),
             self.total,
-            self.stop
-                .outcome(result.as_ref().map(drop).map_err(String::as_str))
+            self.stop.outcome(result)
         )
     }
     /// The one terminal line of a request that reached the card's owner. It tells what was
@@ -256,18 +272,11 @@ impl Ending {
 
 #[test]
 fn the_first_reason_to_stop_a_request_is_the_one_that_is_told() {
-    const CANCELLED: [&str; 3] = [
-        "image request cancelled",
-        "cancelled during reference encoding",
-        READER_GONE,
-    ];
     let told = |stop: &Stop| {
-        let [a, b, c] = CANCELLED.map(|e| stop.outcome(Err(e)));
-        assert!(a == b && b == c);
         // A client that leaves does not turn a device error or a finished picture into a cancellation.
-        assert_eq!(stop.outcome(Err("queue timeout")), "error");
-        assert_eq!(stop.outcome(Ok(())), "complete");
-        a
+        assert_eq!(stop.outcome::<()>(&Err("queue timeout".into())), "error");
+        assert_eq!(stop.outcome(&Ok(())), "complete");
+        stop.outcome::<()>(&Err(CANCELLED.into()))
     };
     let (up, down): (fn() -> bool, fn() -> bool) = (|| false, || true);
 
@@ -296,6 +305,123 @@ fn the_first_reason_to_stop_a_request_is_the_one_that_is_told() {
     stop.give_up();
     assert!(stop.asked(|| true));
     assert_eq!(told(&stop), "stopped");
+}
+
+/// The dashboard and the server's line tell the same end of a render on one lane, from its result.
+/// What stops the request after a failure changes neither.
+#[test]
+fn one_lane_ends_as_its_result_says_whatever_stops_it_later() {
+    use crate::engine::qwen_image::host::one_lane;
+    use std::sync::atomic::AtomicU8;
+    const CLIENT: u8 = 1;
+    const SHUTDOWN: u8 = 2;
+    static NOW: AtomicU8 = AtomicU8::new(0);
+    let is = |what: u8| NOW.load(Ordering::Acquire) == what;
+    let down: fn() -> bool = || NOW.load(Ordering::Acquire) == SHUTDOWN;
+    let request = parse(false, "", br#"{"prompt":"red","size":"256x256","seed":5}"#)
+        .unwrap()
+        .request;
+    let root = crate::engine::test_dir::TestDir::new("image_one_lane");
+    let live = crate::live_report::LiveReporter::in_dir(&*root, "engine", "test", "engine", false);
+    let released = || Ok(());
+    let stuck = || Err("release: queue timeout".to_string());
+    // What happens, and when: `At(n)` at the look before step n, `Reader` while the reply writes
+    // step 2, `Late` once the render has failed or painted its last step.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum When {
+        Never,
+        At(usize),
+        Reader,
+        Late,
+    }
+    use When::*;
+    let bad = Some(2);
+    for (case, (invalid, release, what, when, dashboard, line)) in [
+        (None, released(), 0, Never, "complete", "3/3 ended=complete"),
+        (bad, released(), 0, Never, "error", "1/3 ended=error"),
+        (bad, released(), CLIENT, Late, "error", "1/3 ended=error"),
+        (bad, released(), SHUTDOWN, Late, "error", "1/3 ended=error"),
+        (None, stuck(), 0, Never, "error", "3/3 ended=error"),
+        (None, stuck(), CLIENT, Late, "error", "3/3 ended=error"),
+        (None, stuck(), SHUTDOWN, Late, "error", "3/3 ended=error"),
+        (None, stuck(), CLIENT, At(2), "error", "1/3 ended=error"),
+        (None, released(), CLIENT, At(2), "cancelled", "1/3 ended=client-cancelled"),
+        (None, released(), SHUTDOWN, At(2), "cancelled", "1/3 ended=shutdown"),
+        (None, released(), CLIENT, At(1), "cancelled", "0/3 ended=client-cancelled"),
+        // The reply ends while the owner is in step 3, which then finds that nobody listens any more.
+        (None, released(), CLIENT, Reader, "cancelled", "3/3 ended=client-cancelled"),
+        (None, released(), 0, Reader, "cancelled", "3/3 ended=stopped"),
+        // A picture that is done stays complete.
+        (None, released(), CLIENT, Late, "complete", "3/3 ended=complete"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        NOW.store(0, Ordering::Release);
+        let run = format!("one-lane-{case}");
+        let stop = Arc::new(Stop::new(down));
+        let ending = Ending::new(&run, "quick", &request, 3, stop.clone());
+        let (events, rx) = mpsc::sync_channel(0);
+        let looks = AtomicUsize::new(0);
+        let left = || {
+            // One look before every step and one after the last.
+            if when == At(looks.fetch_add(1, Ordering::AcqRel) + 1) {
+                NOW.store(what, Ordering::Release);
+            }
+            is(CLIENT)
+        };
+        let (entered, in_step) = mpsc::channel();
+        let (gone, reader) = mpsc::channel::<()>();
+        let watched = move |step, sample| {
+            if when == Reader && step == 3 {
+                entered.send(()).unwrap();
+                let _ = reader.recv_timeout(Duration::from_secs(10));
+            }
+            let result = observe(sample, "one-lane", "quick", "bf16", step);
+            if result.is_err() && when == Late {
+                NOW.store(what, Ordering::Release);
+            }
+            result
+        };
+        let result = thread::scope(|scope| {
+            let (live, ending) = (&live, &ending);
+            scope.spawn(move || {
+                own(ending, left, watched, events, |cancel, progress| {
+                    let late = |e: Result<(), String>| {
+                        // The programs are released after the last look of the render.
+                        if when == Late {
+                            NOW.store(what, Ordering::Release);
+                        }
+                        e
+                    };
+                    let look = || cancel();
+                    one_lane(live, invalid, || late(release), &look, progress)
+                })
+            });
+            let result = follow(rx, ending, |step, _| {
+                if when == Reader && step == 2 {
+                    in_step.recv_timeout(Duration::from_secs(10)).unwrap();
+                    NOW.store(what, Ordering::Release);
+                    stop.asked(|| is(CLIENT));
+                    return Err("broken pipe".into());
+                }
+                Ok(())
+            });
+            drop(gone);
+            result
+        });
+        let case = format!("{case}: {what} {when:?} {result:?}");
+        assert_eq!(result.is_ok(), dashboard == "complete", "{case}");
+        // After the late stop, as the old question would have been asked.
+        assert!(when != Late || stop.asked(|| is(CLIENT)), "{case}");
+        live.flush_for_test();
+        let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
+        let record = parse_json_bytes(text.as_bytes()).unwrap();
+        assert_eq!(record.get("outcome").unwrap().as_str(), Some(dashboard), "{case}");
+        let lines = ENDINGS.lock().unwrap();
+        let mine: Vec<_> = lines.iter().filter(|l| l.contains(&format!("run={run} "))).collect();
+        assert!(mine.len() == 1 && mine[0].ends_with(line), "{case}: {mine:?}");
+    }
 }
 
 // Resolve one pair of settings for every alias on the listener.
@@ -831,7 +957,7 @@ impl Service {
         let _want = card.map(CardQueue::want);
         let _op = loop {
             if cancelled() {
-                return Err("image request cancelled".into());
+                return Err(CANCELLED.into());
             }
             if let Some(c) = card {
                 c.wait_turn(&cancelled)?;
@@ -845,7 +971,7 @@ impl Service {
             }
         };
         if cancelled() {
-            return Err("image request cancelled".into());
+            return Err(CANCELLED.into());
         }
         if let Some(a) = app {
             let slot = a.slot.lock().unwrap();
@@ -870,7 +996,7 @@ impl Service {
                 {
                     q.released_engine("image switch cancelled");
                 }
-                return Err("image request cancelled".into());
+                return Err(CANCELLED.into());
             }
             if current.as_ref().is_none_or(|w| w.id != id) {
                 self.drain(&mut current)?;

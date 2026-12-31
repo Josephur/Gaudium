@@ -61,7 +61,7 @@ fn stage_pair(
                 ready[lane] = Step::Paired(sample);
             }
         }
-        Err(e) if cancelled(&e) => {}
+        Err(e) if e == CANCELLED => {}
         Err(e) => return Err(e),
     }
     Ok(())
@@ -342,7 +342,7 @@ impl Model {
                 rounds.admit(i, j.prepared.prompt.ids.len())?;
                 match device.start_lane(i, j) {
                     Ok(()) => rounds.table.prefilled(i).map_err(err)?,
-                    Err(e) if cancelled(&e) => {
+                    Err(e) if e == CANCELLED => {
                         (slot.take().unwrap().done)(Err(e));
                         rounds.retire(i, false)?;
                     }
@@ -352,7 +352,7 @@ impl Model {
             while rounds.table.busy() > 0 {
                 for i in rounds.table.batch() {
                     if (jobs[i].as_ref().unwrap().cancel)() {
-                        (jobs[i].take().unwrap().done)(Err("image request cancelled".into()));
+                        (jobs[i].take().unwrap().done)(Err(CANCELLED.into()));
                         rounds.retire(i, false)?;
                     }
                 }
@@ -386,7 +386,7 @@ impl Model {
                         let paired = std::mem::take(&mut ready[i]);
                         let run = || -> Result<Option<Vec<u8>>> {
                             if (job.cancel)() {
-                                return Err("image request cancelled".into());
+                                return Err(CANCELLED.into());
                             }
                             let sample = device.denoise_lane(i, row, step, job, paired)?;
                             live.step(1, 0, 0);
@@ -403,7 +403,7 @@ impl Model {
                                 completed += 1;
                                 Ok(png)
                             }
-                            Err(e) if cancelled(&e) => Err(e),
+                            Err(e) if e == CANCELLED => Err(e),
                             Err(e) => return Err(e),
                         };
                         let success = output.is_ok();
@@ -562,7 +562,7 @@ fn cancelled_pair_replays_only_the_survivor_and_never_masks_a_failure() {
     rounds
         .advance(|_, action| match action {
             Action::Project(_) => {
-                stage_pair(&mut ready, pair, Err("image request cancelled".into()))?;
+                stage_pair(&mut ready, pair, Err(CANCELLED.into()))?;
                 Ok(None)
             }
             Action::Step { lane: 1, .. } => Ok(Some(false)),

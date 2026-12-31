@@ -139,7 +139,7 @@ pub(super) fn prepare_projection(
 impl Device<'_> {
     pub fn check(&self) -> Result<()> {
         if (self.cancelled)() {
-            return Err("image request cancelled".into());
+            return Err(CANCELLED.into());
         }
         self.owner.lease.before_program()
     }
@@ -801,17 +801,21 @@ impl ResidentSession<'_> {
             Ok(png)
         })();
         dev.programs.report_unfinished();
-        let result = dev.release_programs().and(result);
-        live.end_request_with(if result.is_ok() {
-            "complete"
-        } else if cancel() {
-            "cancelled"
-        } else {
-            "error"
-        });
-        live.set_phase("idle", "image weights resident");
-        result
+        let released = dev.release_programs();
+        end_render(live, released, result)
     }
+}
+
+/// Reports how a render ended. It has no way to ask whether its request was stopped since.
+fn end_render<T>(
+    live: &crate::live_report::LiveReporter,
+    released: Result<()>,
+    result: Result<T>,
+) -> Result<T> {
+    let result = released.and(result);
+    live.end_request_with(outcome(&result));
+    live.set_phase("idle", "image weights resident");
+    result
 }
 
 type Sample = (std::time::Instant, Vec<u8>);
@@ -838,7 +842,7 @@ impl Device<'_> {
                     .ok_or("reference encoder not loaded")?
                     .encode(self.session, None, &refs, self.cancelled)
                     .map_err(|e| format!("reference encoder: {e}"))?
-                    .ok_or("cancelled during reference encoding")?
+                    .ok_or(CANCELLED)?
             };
             let prefix = prompt.encode(self, r, &visual)?;
             self.check()?;

@@ -233,7 +233,7 @@ impl Service {
                 if stream {
                     tx.try_send(Event::Step(step)).map_err(|_| {
                         stop.give_up();
-                        crate::engine::qwen_image::CANCELLED.to_string()
+                        CANCELLED.to_string()
                     })?;
                 }
                 Ok(())
@@ -411,7 +411,7 @@ fn qwen_image_disconnected_client_releases_its_receiver_while_owner_is_busy() {
     let handler = thread::spawn(move || {
         let stop = Stop::new(|| false);
         receive(&mut io, false, rx, &stop);
-        assert_eq!(stop.outcome(Err(READER_GONE)), "client-cancelled");
+        assert_eq!(stop.outcome::<()>(&Err(CANCELLED.into())), "client-cancelled");
         closed.send(()).unwrap();
     });
     drop(client);
@@ -435,7 +435,7 @@ fn qwen_image_shutdown_and_disconnect_keep_the_reason_that_came_first() {
     let request = parse(false, "", br#"{"prompt":"red","size":"256x256","seed":5}"#)
         .unwrap()
         .request;
-    let cancelled = Err("image request cancelled".to_string());
+    let cancelled = Err(CANCELLED.to_string());
     for single in [false, true] {
         for shutdown_first in [true, false] {
             DOWN.store(false, Ordering::Release);
