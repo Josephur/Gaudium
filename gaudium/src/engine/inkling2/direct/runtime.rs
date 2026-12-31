@@ -487,6 +487,16 @@ impl StepKey {
             Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => None,
         }
     }
+
+    /// It took `ms` to prepare: that counts for `pace` as the preparation of a request without drafts, if it is a step
+    /// that such a request prepares, for itself or with others.
+    fn prepared_plain(self, pace: &mut Pace, ms: f64) {
+        match self {
+            Self::One(nch) => pace.prepared_one(nch, ms),
+            Self::Lanes(nch, 1, set) => pace.joined(set.count_ones() as usize, nch, ms),
+            Self::Kept(_) | Self::Check(..) | Self::Lanes(..) | Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => {}
+        }
+    }
 }
 
 /// When programs that ran last at `used` count as run where they are kept for others to go first.
@@ -1439,9 +1449,7 @@ impl Engine {
                     session.free_command_pages()
                 );
             }
-            if let StepKey::Lanes(nch, 1, set) = key {
-                self.pace.joined(set.count_ones() as usize, nch, t.elapsed().as_secs_f64() * 1e3);
-            }
+            key.prepared_plain(&mut self.pace, t.elapsed().as_secs_f64() * 1e3);
             self.steps.insert(at, step);
             if let Some((nch, 1, rows)) = key.wanted() {
                 self.pace.prepared(nch, rows, t.elapsed().as_secs_f64() * 1e3);
@@ -2087,7 +2095,7 @@ impl Engine {
     pub(super) fn alone(&self, lane: Option<Place>, pos: u64) -> Alone {
         let nch = self.step_chunks(pos);
         let [one, kept] = [StepKey::One(nch), StepKey::Kept(nch)].map(|k| self.steps.contains_key(&(lane, k)));
-        Alone { ready: one || kept, nch, context: !one && kept }
+        Alone::of(one, kept, nch)
     }
 
     /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
@@ -2390,6 +2398,24 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of all that a load prepares, two kinds price what requests without drafts prepare: the plain step of one lane
+    /// and the plain one that lanes share. Those with drafts or for the drafter's context change neither price.
+    #[test]
+    fn only_plain_steps_price_the_preparation_of_plain_ones() {
+        let prices = |p: &Pace| (p.alone(Alone::of(false, false, 4), 64.0), p.join((2, 4), 64, [Alone::of(false, false, 4); 2].into_iter(), 64.0).unwrap());
+        let mut p = Pace::default();
+        let before = prices(&p);
+        let others = [StepKey::Kept(4), StepKey::Check(4, 2), StepKey::Check(4, 8), StepKey::Lanes(4, 2, 3), StepKey::Lanes(4, 8, 15), StepKey::Block(4, 4), StepKey::Blocks(4, 4, 3), StepKey::Taps(1, 0)];
+        others.into_iter().for_each(|key| key.prepared_plain(&mut p, 900.0));
+        assert_eq!(prices(&p), before);
+        StepKey::One(2).prepared_plain(&mut p, 100.0);
+        let one = prices(&p);
+        assert!(one.0 > before.0 && one.1 == before.1);
+        StepKey::Lanes(2, 1, 3).prepared_plain(&mut p, 100.0);
+        let both = prices(&p);
+        assert!(both.0 == one.0 && both.1 > before.1);
+    }
 
     #[test]
     fn preparation_capacity_fallback_requires_a_successful_rollback() {

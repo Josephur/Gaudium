@@ -183,7 +183,7 @@ impl Engine {
         }
         let mut lanes: Vec<usize> = asks.iter().map(|a| a.lane).collect();
         lanes.sort_unstable();
-        let (mut best, mut most) = (None, tokens / own);
+        let mut choice = pace::Choice::over(tokens / own);
         let plain = asks.iter().all(|a| self.seats[a.lane].drafts.is_none());
         for (n, rows) in plan::shared_shapes(self.seats.len(), block) {
             let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
@@ -213,8 +213,7 @@ impl Engine {
                 self.card.pace.ms(n, rows, ready, steps)
             };
             let rate = made / ms;
-            // (one to prepare has won against the lanes' own steps by the times of plain ones)
-            if rate <= most && !(join && best.is_none()) {
+            if !choice.wants(join, rate) {
                 continue;
             }
             let parts = if rows == 1 {
@@ -224,10 +223,10 @@ impl Engine {
                 self.card.pace.share(n, [ready.1, self.card.shared_ready(&turns, 1).1], rows, &asks.iter().map(seen).collect::<Vec<_>>())
             };
             if let Some(parts) = parts {
-                (best, most) = (Some(Shared { turns, rows, parts }), rate);
+                choice.take(join, rate, Shared { turns, rows, parts });
             }
         }
-        best
+        choice.done()
     }
 
     fn check_steer_fault(&self) -> Result<()> {

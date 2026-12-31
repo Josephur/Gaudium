@@ -44,8 +44,10 @@ struct Shape {
 pub(super) struct Pace {
     steps: BTreeMap<(usize, u64, u64), Shape>,
     prepared: Took,
-    /// The same of the steps of one row of each of several lanes.
+    /// The same of the steps of one row of each of several lanes, and of those of one lane without a drafter's context:
+    /// what a request without drafts prepares.
     joined: Took,
+    one: Took,
 }
 
 /// Milliseconds a shape takes before it was timed, by its rows (FP8 experts, short contexts, measured): of
@@ -102,7 +104,12 @@ impl Pace {
         self.joined.add(ms / Self::joining(n, nch));
     }
 
-    /// Milliseconds it takes to prepare such a step, where nothing else keeps the host.
+    /// The programs of a step of one row of one lane over `nch` chunks, without a drafter's context, took `ms` to prepare.
+    pub(super) fn prepared_one(&mut self, nch: u64, ms: f64) {
+        self.one.add(ms / Self::preparation(1, nch, 1));
+    }
+
+    /// Milliseconds it takes to prepare a step of one row of each of `n` lanes, where nothing else keeps the host.
     fn joining(n: usize, nch: u64) -> f64 {
         let [step, lane] = PREPARE_JOINED_MS;
         (step + lane * n as f64) * (1.0 + PREPARE_JOINED_CHUNK * nch.saturating_sub(1) as f64)
@@ -158,8 +165,9 @@ impl Pace {
         own.map(|(t, guess)| t.typical() / guess).min_by(f64::total_cmp).unwrap_or(1.0)
     }
 
-    /// Milliseconds of the step that a lane without drafts takes alone.
-    fn alone(&self, Alone { ready, nch, context }: Alone, steps: f64) -> f64 {
+    /// Milliseconds of the step that a lane without drafts takes alone. One that is not prepared is the step without a
+    /// drafter's context ([`Alone::of`]), at what the last ones of it took to prepare.
+    pub(super) fn alone(&self, Alone { ready, nch, context }: Alone, steps: f64) -> f64 {
         let guess = || Self::guess(1, nch, 1) * self.slower_in(context);
         let ms = match self.ran_in(1, nch, context) {
             // (one stalled step would make the shared one look good)
@@ -167,7 +175,8 @@ impl Pace {
             Some(t) => t.typical(),
             None => guess(),
         };
-        ms + if ready { 0.0 } else { self.cost(1, 1, (false, nch), steps).prepare / steps.clamp(1.0, STEPS) }
+        let slow = if self.one.steps > 0 { self.one.typical() } else { 1.0 };
+        ms + if ready { 0.0 } else { Self::preparation(1, nch, 1) * slow / steps.clamp(1.0, STEPS) }
     }
 
     /// Milliseconds of a step of one row of each of `n` lanes over `nch` chunks that is not prepared, its part of the
@@ -229,6 +238,52 @@ pub(super) struct Alone {
     pub ready: bool,
     pub nch: u64,
     pub context: bool,
+}
+
+impl Alone {
+    /// Over `nch` chunks, where the step without the drafter's context (`one`) and that with it (`kept`) are prepared or
+    /// not. The first is taken if both are, and prepared if none is.
+    pub(super) fn of(one: bool, kept: bool, nch: u64) -> Self {
+        Self { ready: one || kept, nch, context: !one && kept }
+    }
+}
+
+/// The fastest of the steps that lanes can share, by the tokens they make a millisecond. One that is still to be prepared
+/// by the prices of [`Pace::join`] does not change which of the others is taken, if any: it is taken in place of that one
+/// if it is faster, or where there is none, as it has won against the lanes' own steps by itself.
+pub(super) struct Choice<T> {
+    most: f64,
+    best: Option<T>,
+    joined: Option<(f64, T)>,
+}
+
+impl<T> Choice<T> {
+    /// Steps have to make more than `own` tokens a millisecond, those of the lanes alone.
+    pub(super) fn over(own: f64) -> Self {
+        Self { most: own, best: None, joined: None }
+    }
+
+    /// Whether a step that makes `rate` is the fastest of its kind so far.
+    pub(super) fn wants(&self, join: bool, rate: f64) -> bool {
+        if join { self.joined.as_ref().is_none_or(|j| rate > j.0) } else { rate > self.most }
+    }
+
+    /// Such a step.
+    pub(super) fn take(&mut self, join: bool, rate: f64, step: T) {
+        if join {
+            self.joined = Some((rate, step));
+        } else {
+            (self.most, self.best) = (rate, Some(step));
+        }
+    }
+
+    pub(super) fn done(self) -> Option<T> {
+        match (self.best, self.joined) {
+            (Some(best), Some((rate, _))) if rate <= self.most => Some(best),
+            (_, Some((_, joined))) => Some(joined),
+            (best, None) => best,
+        }
+    }
 }
 
 /// How many steps of one row the lanes `asks` can share at most, each with the tokens it still writes and its position,
@@ -404,8 +459,80 @@ mod tests {
         (0..3).for_each(|_| ran(&mut p, 1, 4, true, 9.40));
         let own = |context| p.alone(Alone { ready: true, nch: 4, context }, 1.0);
         assert_eq!((own(false), own(true), p.ms(1, 1, (true, 4), 1.0)), (8.78, 9.40, 9.40));
-        // one that is not prepared yet has its own preparation to pay
+        // one that is not prepared yet has a preparation to pay
         assert!((p.alone(Alone { ready: false, nch: 4, context: false }, 10.0) - 8.78 - Pace::preparation(1, 4, 1) / 10.0).abs() < 1e-9);
+    }
+
+    /// The preparations of steps with drafts, or with the drafter's context, say nothing of the plain one that a slot
+    /// still needs for itself. With them the 10 rounds of this pair would pay for a shared step, and they do not.
+    #[test]
+    fn preparations_for_drafts_do_not_price_plain_ones() {
+        let mut p = Pace::default();
+        (0..3).for_each(|_| ran(&mut p, 1, 4, false, 8.78));
+        (0..3).for_each(|_| ran(&mut p, 2, 4, false, 12.40));
+        p.joined(2, 4, 108.0);
+        let pair = || [Alone::of(true, false, 4), Alone::of(false, false, 4)].into_iter();
+        let usual = Pace::preparation(1, 4, 1);
+        p.prepared_one(4, usual);
+        let own = |p: &Pace| pair().map(|a| p.alone(a, 10.0)).sum::<f64>();
+        assert!((own(&p) - 22.7475).abs() < 1e-9 && p.join((2, 4), 10, pair(), 10.0).is_none());
+        // (as the engine counts a step that checks drafts, or that the drafter's context follows)
+        (0..3).for_each(|_| p.prepared(4, 4, 2.0 * Pace::preparation(1, 4, 4)));
+        assert!((own(&p) - 22.7475).abs() < 1e-9 && p.join((2, 4), 10, pair(), 10.0).is_none());
+        // (the price of all other choices has them, and would prepare the shared step)
+        let all = p.cost(1, 1, (false, 4), 10.0).prepare;
+        assert!(all == 2.0 * usual && 2.0 * 8.78 + all / 10.0 > 12.40 + 108.0 / 10.0);
+        // its own kind counts
+        (0..3).for_each(|_| p.prepared_one(4, 2.0 * usual));
+        assert!(p.join((2, 4), 10, pair(), 10.0).is_some());
+        // and none of it is asked of a lane whose step is there, with the drafter's context or without
+        for (one, kept) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(p.alone(Alone::of(one, kept, 4), 10.0), p.alone(Alone::of(one, kept, 4), 1.0));
+        }
+    }
+
+    /// What a request without drafts prepares for itself is always the step without the drafter's context.
+    #[test]
+    fn a_plain_step_to_prepare_has_no_context() {
+        let of = |one, kept| Alone::of(one, kept, 4);
+        assert_eq!(of(false, false), Alone { ready: false, nch: 4, context: false });
+        assert_eq!((of(true, false), of(true, true)), (Alone { ready: true, nch: 4, context: false }, Alone { ready: true, nch: 4, context: false }));
+        assert_eq!(of(false, true), Alone { ready: true, nch: 4, context: true });
+    }
+
+    /// Which prepared step lanes share, if any, is the choice that it was without one to prepare, in whatever order they
+    /// come. That one is taken only if it is faster, or if there is no other.
+    #[test]
+    fn a_step_to_prepare_moves_no_bar_for_the_others() {
+        let rates = [0.5, 1.0, 1.1, 1.3, 1.7];
+        let (mut joins, mut stays) = (0, 0);
+        for code in 0..1000usize {
+            let steps: Vec<(bool, f64)> = [code % 10, code / 10 % 10, code / 100].map(|c| (c >= 5, rates[c % 5])).into();
+            let fastest = |join: bool, over: f64| steps.iter().filter(|s| s.0 == join && s.1 > over).map(|s| s.1).fold(None, |m: Option<f64>, r| Some(m.map_or(r, |m| m.max(r))));
+            // (as it was: each has to beat the lanes' own steps and those before it)
+            let (mut most, mut before) = (1.0, None);
+            for (_, rate) in steps.iter().filter(|s| !s.0) {
+                if *rate > most {
+                    (most, before) = (*rate, Some(*rate));
+                }
+            }
+            let mut choice = Choice::over(1.0);
+            for &(join, rate) in &steps {
+                if choice.wants(join, rate) {
+                    choice.take(join, rate, (join, rate));
+                }
+            }
+            let want = match (before, fastest(true, 0.0)) {
+                (Some(ready), Some(join)) if join <= ready => Some((false, ready)),
+                (_, Some(join)) => Some((true, join)),
+                (ready, None) => ready.map(|r| (false, r)),
+            };
+            let got = choice.done();
+            assert_eq!(got, want, "{steps:?}");
+            joins += usize::from(got.is_some_and(|g| g.0));
+            stays += usize::from(got.is_some_and(|g| !g.0) && steps.iter().any(|s| s.0));
+        }
+        assert!(joins > 100 && stays > 100, "{joins} {stays}");
     }
 
     /// Behind the first step of a shape, a step is timed and chosen without any memory from the heap.
@@ -463,6 +590,7 @@ mod tests {
             x.prepared(4, 1, 41.0);
         }
         [60.0, 900.0, 70.0].into_iter().for_each(|ms| p.joined(2, 4, ms));
+        [40.0, 400.0].into_iter().for_each(|ms| p.prepared_one(4, ms));
         p.ran(1, 4, false, 8.8);
         p.ran(2, 4, true, 12.6);
         for (n, rows) in [(1, 1), (1, 2), (1, 4), (1, 8), (2, 1), (2, 2), (2, 4), (2, 8), (4, 1), (4, 4)] {
