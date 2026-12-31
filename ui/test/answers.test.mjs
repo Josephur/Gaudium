@@ -43,6 +43,20 @@ test('the end of the request: what the server measured on the first answer stays
   assert.equal(finalStats(whole[1]).perStep, 2.5);
 });
 
+test('saved usage follows the cached prompt of each generation and leaves the original totals alone', () => {
+  const last = lastChunk(3);
+  last.usage.prompt_tokens_details = { cached_tokens: 0, audio_tokens: 2 };
+  const segs = feed(newAnswers(3), last);
+  assert.deepEqual(segs.map((g) => g.usage.prompt_tokens_details), [0, 8, 8].map((cached_tokens) => ({ cached_tokens, audio_tokens: 2 })));
+  assert.deepEqual(last.usage.prompt_tokens_details, { cached_tokens: 0, audio_tokens: 2 });
+  last.usage.prompt_tokens_details.cached_tokens = 6;
+  last.gaudium.choices[1].reused_tokens = 0;
+  delete last.gaudium.choices[2].reused_tokens;
+  const again = feed(newAnswers(3), last);
+  assert.deepEqual(again[1].usage.prompt_tokens_details, { cached_tokens: 0, audio_tokens: 2 });
+  assert.deepEqual(again[2].usage.prompt_tokens_details, { audio_tokens: 2 });
+});
+
 test('the answers of a greedy request are one generation: all of it is true of each', () => {
   const last = lastChunk(2); last.gaudium.generations = 1; last.gaudium.choices.forEach((c) => { c.seed = null; delete c.loop_guard; });
   const segs = feed(newAnswers(2), chunk(0, { content: 'x' }), chunk(1, { content: 'x' }), last);

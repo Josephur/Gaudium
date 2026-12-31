@@ -29,7 +29,16 @@ function endOf(j, i, n, streamed) {
   const out = { gaudium: g };
   if (first && j.timings) out.timings = j.timings;
   else if (own) out.timings = ownTimings(streamed || {}, { ...own, prompt: isObj(j.usage) ? j.usage.prompt_tokens : null });
-  if (isObj(j.usage) && own) out.usage = { ...j.usage, completion_tokens: own.completion_tokens, total_tokens: (j.usage.prompt_tokens || 0) + (own.completion_tokens || 0) };
+  if (isObj(j.usage) && own) {
+    out.usage = { ...j.usage, completion_tokens: own.completion_tokens, total_tokens: (j.usage.prompt_tokens || 0) + (own.completion_tokens || 0) };
+    // The request reports cache hits for the first generation only. Other generations can reuse a different prefix.
+    if (!first && isObj(j.usage.prompt_tokens_details)) {
+      const counts = { ...j.usage.prompt_tokens_details };
+      if (own.reused_tokens == null) delete counts.cached_tokens;
+      else counts.cached_tokens = own.reused_tokens;
+      out.usage.prompt_tokens_details = counts;
+    }
+  }
   return { event: out, finish: own && typeof own.finish_reason === 'string' ? own.finish_reason : null };
 }
 // The numbers of an answer that is not the first: the ones it streamed, brought to its end. Tokens after
