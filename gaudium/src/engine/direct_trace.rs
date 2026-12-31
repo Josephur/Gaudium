@@ -19,7 +19,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 type Error = Box<dyn std::error::Error>;
 
@@ -276,7 +275,7 @@ fn kind_of(name: &str) -> String {
 ///   check of the capture: the card's ticks and the host's nanoseconds between its two clock reads.
 /// - `queues`: `steps` has engine class, start, end and operations of each dispatch.
 ///   A copy program without a TPC signal uses this record even on an odd call, and so does a program
-///   that no marked step timed before or that ran shorter than [`WATCHED`].
+///   whose queues no marked step timed before, or that took the card less than [`WATCHED`].
 pub(crate) const ENGINES: &str = crate::live_report::DIRECT_ENGINE_TRACE_ENV;
 
 /// The units whose work is noted, numbered from 1: the vector cores of a kernel, quarter by quarter.
@@ -300,16 +299,16 @@ fn spells(events: impl Iterator<Item = (u8, bool, u64)>, origin: u64) -> BTreeMa
     out
 }
 
-/// The shortest run of a program that the core trace takes. The SDK reads the card's clock and the host's
-/// once before and once after the program, and refuses a capture whose two intervals differ by more than
-/// 2.5 %. The host's clock is read after the card's answer has crossed the bus, so each end has an error
-/// that does not shrink with the program: the refused captures of issue #1208 were 7 to 9.5 us off in
-/// brackets of 86 to 190 us, which allow 2 to 5 us. This length allows 12.5 us.
-const WATCHED: Duration = Duration::from_micros(500);
+/// The shortest program that the core trace takes, in ticks of the card: 500 us. The SDK reads the card's clock
+/// and the host's once before and once after the program, and refuses a capture whose two intervals differ by
+/// more than 2.5 %. The host's clock is read after the card's answer has crossed the bus, so each end has an error
+/// that does not shrink with the program: the refused captures of issue #1208 were 7 to 9.5 us off in brackets of
+/// 86 to 190 us, which allow 2 to 5 us. This length allows 12.5 us.
+const WATCHED: u64 = 25_000;
 
 thread_local! {
-    /// The shortest marked run of each program of this load, by [`program_key`].
-    static RAN: RefCell<BTreeMap<u64, Duration>> = const { RefCell::new(BTreeMap::new()) };
+    /// The shortest time on the card of each program of this load in a queue trace, in ticks, by [`program_key`].
+    static SPANS: RefCell<BTreeMap<u64, u64>> = const { RefCell::new(BTreeMap::new()) };
 }
 
 /// What tells one program of a load from another: its name, its operations and its signals.
@@ -319,16 +318,17 @@ fn program_key(name: &str, ops: &[String], signals: [[u32; 2]; 2]) -> u64 {
     key.finish()
 }
 
-/// The shortest marked run of program `key` so far, if there was one.
-fn ran_before(key: u64) -> Option<Duration> {
-    RAN.with_borrow(|ran| ran.get(&key).copied())
+/// The shortest time program `key` took on the card in a queue trace so far, in ticks, if it had one.
+fn span_before(key: u64) -> Option<u64> {
+    SPANS.with_borrow(|spans| spans.get(&key).copied())
 }
 
-/// Notes that program `key` ran for `took`.
-fn note_run(key: u64, took: Duration) {
-    RAN.with_borrow_mut(|ran| {
-        let shortest = ran.entry(key).or_insert(took);
-        *shortest = took.min(*shortest);
+/// Notes the time of program `key` on the card, from its queue trace. The host's time from submission to drain
+/// is no measure here: it holds the host's own delays, and a short program behind one would look long.
+fn note_span(key: u64, queues: &Split) {
+    SPANS.with_borrow_mut(|spans| {
+        let shortest = spans.entry(key).or_insert(queues.span);
+        *shortest = queues.span.min(*shortest);
     });
 }
 
@@ -340,7 +340,7 @@ const NOTES: u64 = 4 << 20;
 // TODO(proof #1217): the room of the notes belongs to the session that runs the program.
 pub(crate) fn notes_room() -> u64 {
     ROOM.set(None);
-    RAN.with_borrow_mut(BTreeMap::clear);
+    SPANS.with_borrow_mut(BTreeMap::clear);
     notes_bytes()
 }
 
@@ -431,11 +431,11 @@ impl Marked {
         self.call % 2 == 1 && (copies == 0 || tpc != 0)
     }
 
-    /// Chooses the trace of a program before it is submitted, from what its earlier marked runs took: the core
-    /// trace for one that is long enough for the clock check, else the times of its queues.
-    fn chooses_cores(&mut self, copies: u32, signals: [u32; 2], before: Option<Duration>) -> bool {
+    /// Chooses the trace of a program before it is submitted, from the ticks the card took in its earlier
+    /// queue traces: the core trace for one that is long enough for the clock check, else the times of its queues.
+    fn chooses_cores(&mut self, copies: u32, signals: [u32; 2], before: Option<u64>) -> bool {
         let wanted = self.watches(copies, signals);
-        let long = before.is_some_and(|took| took >= WATCHED);
+        let long = before.is_some_and(|ticks| ticks >= WATCHED);
         self.short += usize::from(wanted && !long);
         wanted && long
     }
@@ -456,9 +456,8 @@ impl Marked {
     pub(crate) fn run_ops(&mut self, s: &mut DagSession, name: &str, ops: &[String], dag: &PreparedDag) -> Result<RunReport, Error> {
         // Select the trace before submitting. A failed capture may already have executed the program.
         let key = traced().then(|| program_key(name, ops, [dag.counters(), dag.edma_counters()]));
-        if let Some(key) = key.filter(|&key| self.chooses_cores(dag.edma_workers(), dag.counters(), ran_before(key))) {
+        if key.is_some_and(|key| self.chooses_cores(dag.edma_workers(), dag.counters(), span_before(key))) {
             let (split, report) = watched(s, self.call, name, ops, dag).map_err(|e| located(format!("watched {name}"), e))?;
-            note_run(key, report.submit_to_drain);
             self.add(name, &split);
             return Ok(report);
         }
@@ -466,7 +465,7 @@ impl Marked {
         let (split, steps, report) = captured(s, dag).map_err(|e| located(format!("marked {name}"), e))?;
         self.add(name, &split);
         if let Some(key) = key {
-            note_run(key, report.submit_to_drain);
+            note_span(key, &split);
             let label = |i: &usize| ops.get(*i).cloned().unwrap_or_default();
             let steps: Vec<_> = steps.iter().map(|s| format!("[{:?},{},{},{:?}]", s.engine, s.start, s.end, s.nodes.iter().map(label).collect::<Vec<_>>())).collect();
             note(format!("{},\"steps\":[{}]}}", heading(self.call, name, "queues", since, &report, split.span), steps.join(",")))?;
@@ -490,7 +489,7 @@ impl Marked {
             eprintln!("[direct-step] call={call}   {kind}: {split}");
         }
         if short > 0 {
-            eprintln!("[direct-step] call={call}   {short} programs gave queue times: not timed before, or under {} us", WATCHED.as_micros());
+            eprintln!("[direct-step] call={call}   {short} programs gave queue times: not timed before, or under {} us on the card", WATCHED as f64 / TICKS_PER_US);
         }
         let mut ops: Vec<_> = ops.into_iter().collect();
         ops.sort_by_key(|(_, t)| std::cmp::Reverse(t.moved));
@@ -930,6 +929,7 @@ fn culprit(nodes: &[Node], at: usize, marks: &[(usize, String)]) -> String {
 mod tests {
     use super::*;
     use g2cf_exec::trace::activity::coresight::live::check_reference_bracket;
+    use std::time::Duration;
 
     /// A program's time reaches one reader: the observer of the one request, or that of the lanes.
     #[test]
@@ -1038,26 +1038,45 @@ mod tests {
         assert!(!Marked::new(2).watches(0, [2, 24]));
     }
 
-    #[test]
-    fn a_short_or_unknown_program_never_gets_the_core_trace() {
-        let us = Duration::from_micros;
-        let mut odd = Marked::new(1);
-        for before in [None, Some(us(60)), Some(WATCHED - Duration::from_nanos(1))] {
-            assert!(!odd.chooses_cores(0, [2, 24], before), "{before:?}");
-        }
-        assert_eq!(odd.short, 3);
-        assert!(odd.chooses_cores(0, [2, 24], Some(WATCHED)));
-        // (a copy program or an even step is not for the core trace, however long it is)
-        assert!(!odd.chooses_cores(5, [0, 0], Some(us(5000))));
-        assert_eq!(odd.short, 3);
-        let mut even = Marked::new(2);
-        assert!(!even.chooses_cores(0, [2, 24], Some(us(5000))) && !even.chooses_cores(0, [2, 24], None));
-        assert_eq!(even.short, 0);
+    fn on_card(span: u64) -> Split {
+        Split { programs: 1, span, ..Split::default() }
     }
 
     #[test]
-    fn the_shortest_marked_run_of_a_program_counts_until_the_next_load() {
-        let us = Duration::from_micros;
+    fn a_short_or_unknown_program_never_gets_the_core_trace() {
+        assert_eq!(WATCHED as f64, 500.0 * TICKS_PER_US);
+        let mut odd = Marked::new(1);
+        for before in [None, Some(500), Some(3_000), Some(WATCHED - 1)] {
+            assert!(!odd.chooses_cores(0, [2, 24], before), "{before:?}");
+        }
+        assert_eq!(odd.short, 4);
+        assert!(odd.chooses_cores(0, [2, 24], Some(WATCHED)));
+        // (a copy program or an even step is not for the core trace, however long it is)
+        assert!(!odd.chooses_cores(5, [0, 0], Some(10 * WATCHED)));
+        assert_eq!(odd.short, 4);
+        let mut even = Marked::new(2);
+        assert!(!even.chooses_cores(0, [2, 24], Some(10 * WATCHED)) && !even.chooses_cores(0, [2, 24], None));
+        assert_eq!(even.short, 0);
+    }
+
+    /// A queue trace of 4,705 ticks, 94.1 us, whose host stalled for 550 us: the host saw 644 us, but the core
+    /// trace of the next run, behind no stall, is the refused capture of issue #1208.
+    #[test]
+    fn a_stalled_host_does_not_make_a_short_program_long() {
+        notes_room();
+        let key = program_key("reduce T512 C1", &[], [[0, 24], [0, 0]]);
+        let (queues, host) = (on_card(4_705), Duration::from_nanos(94_100 + 550_000));
+        assert!(host.as_secs_f64() * 1e6 * TICKS_PER_US >= WATCHED as f64, "the host's time alone would pass");
+        note_span(key, &queues);
+        assert_eq!(span_before(key), Some(4_705));
+        assert!(!Marked::new(1).chooses_cores(0, [0, 24], span_before(key)));
+        let config = watch_config().unwrap();
+        assert!(check_reference_bracket(317_901_025, 317_905_730, Duration::from_nanos(85_742), config.expected_hz, config.tolerance_ppm).is_err());
+        notes_room();
+    }
+
+    #[test]
+    fn the_shortest_queue_trace_of_a_program_counts_until_the_next_load() {
         let ops = ["dot", "post"].map(String::from);
         let key = program_key("verify step", &ops, [[2, 24], [0, 0]]);
         assert_eq!(key, program_key("verify step", &ops, [[2, 24], [0, 0]]));
@@ -1069,14 +1088,14 @@ mod tests {
             assert_ne!(key, other);
         }
         notes_room();
-        assert_eq!(ran_before(key), None);
-        for took in [900, 480, 700] {
-            note_run(key, us(took));
+        assert_eq!(span_before(key), None);
+        for span in [45_000, 24_000, 35_000] {
+            note_span(key, &on_card(span));
         }
-        assert_eq!(ran_before(key), Some(us(480)));
-        assert_eq!(ran_before(key + 1), None);
+        assert_eq!(span_before(key), Some(24_000));
+        assert_eq!(span_before(!key), None);
         notes_room();
-        assert_eq!(ran_before(key), None);
+        assert_eq!(span_before(key), None);
     }
 
     /// Refused captures behind issue #1208: ticks of the card, nanoseconds of the host.
@@ -1085,7 +1104,7 @@ mod tests {
         let config = watch_config().unwrap();
         assert_eq!((config.expected_hz, config.tolerance_ppm), (50_000_000, 25_000));
         let check = |ticks: u64, ns: u64| check_reference_bracket(1_000, 1_000 + ticks, Duration::from_nanos(ns), config.expected_hz, config.tolerance_ppm);
-        let shortest = WATCHED.as_nanos() as u64;
+        let shortest = WATCHED * 20;
         for (ticks, ns) in [(4_705, 85_742), (9_248, 175_642), (9_197, 176_887), (9_050, 190_440)] {
             assert!(check(ticks, ns).is_err(), "{ticks} ticks in {ns} ns");
             // The same error at the ends of the shortest bracket that is chosen.
