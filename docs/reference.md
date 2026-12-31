@@ -730,7 +730,8 @@ Serve options:
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total
                         of a model's --parallel slots, each of which gets an equal
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
-                        262144 per slot); an embedding model's input limit is not split
+                        262144 per slot). A slot's share is also the longest input
+                        of an embedding model
   --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
                         and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is
                         retired: it named the folder of compiled recipes.
@@ -827,8 +828,10 @@ Serve options:
                         Needs GAUDIUM_CARD_LAUNCH, and does not go with the card
                         queue, embeddings or DFusion
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
-                        generation, up to 64 for embedding models and on the Direct
-                        engine; pass <id>=<N> for a
+                        generation, up to 64 on the Direct engine; an embedding
+                        model takes any number that the context and the card
+                        memory allow, and joins the short texts of up to N
+                        requests; pass <id>=<N> for a
                         single model on mixed servers): each in a
                         lane of its own (its own K/V rows, recurrent state and prefix
                         reuse), the decoding lanes in each compatible group
