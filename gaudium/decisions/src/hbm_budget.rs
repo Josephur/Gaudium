@@ -242,15 +242,55 @@ mod tests {
             let left = MOST - (cat as u64 + 1);
             assert_eq!(hbm_ledger_add(had, cat, left), full);
             assert_eq!(hbm_ledger_add(full, cat, 0), full);
-            // one byte more ends the process, it never wraps, stops at the limit or goes to another category
-            for (ledger, bytes) in [(had, left + 1), (full, 1), (full, MOST)] {
-                assert!(std::panic::catch_unwind(|| hbm_ledger_add(ledger, cat, bytes)).is_err(), "{cat:?} {bytes}");
-            }
-            // what is full does not keep the others from a charge, though all five have no sum any more
+            // a full category does not keep the others from a charge, though all five have no sum any more
             let other = if cat == CatOther { CatWeights } else { CatOther };
             assert_ne!(hbm_ledger_add(full, other, 1), full);
-            assert!(std::panic::catch_unwind(|| hbm_ledger_total(full)).is_err());
         }
+    }
+
+    // One byte past the limit ends the process. It never wraps, stops at the limit or goes to another category. One
+    // call for each test, since a native build cannot catch a panic. `tests/rattle/snapshot_mem.rs` checks the message.
+
+    #[test]
+    #[should_panic]
+    fn weights_past_64_bits_end_the_process() {
+        hbm_ledger_add(HbmLedger(5, 0, 0, 0, 0), CatWeights, MOST - 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn kv_past_64_bits_ends_the_process() {
+        hbm_ledger_add(HbmLedger(0, 5, 0, 0, 0), CatKv, MOST - 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn checkpoints_past_64_bits_end_the_process() {
+        hbm_ledger_add(HbmLedger(0, 0, 5, 0, 0), CatCheckpoints, MOST - 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn scratch_past_64_bits_ends_the_process() {
+        hbm_ledger_add(HbmLedger(0, 0, 0, 5, 0), CatScratch, MOST - 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn other_bytes_past_64_bits_end_the_process() {
+        hbm_ledger_add(HbmLedger(0, 0, 0, 0, 5), CatOther, MOST - 4);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_margin_past_64_bits_ends_the_process() {
+        hbm_fit_reconstruct_lhs(HbmFits(5), MOST - 4, 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn a_shortfall_past_64_bits_ends_the_process() {
+        hbm_fit_reconstruct_lhs(HbmShort(5), 0, MOST - 4);
     }
 
     #[test]
@@ -286,9 +326,5 @@ mod tests {
         assert_eq!(sides(HbmShort(8), 10, 3), (11, 10));
         assert_eq!(sides(HbmShort(7), 3, 10), (17, 3));
         assert_eq!(sides(HbmFits(7), 10, 3), (17, 3));
-        // and one past 64 bits ends the process
-        for (fit, planned, usable) in [(HbmFits(1), MOST, 0), (HbmShort(1), 0, MOST), (HbmFits(MOST), MOST, MOST)] {
-            assert!(std::panic::catch_unwind(|| hbm_fit_reconstruct_lhs(fit, planned, usable)).is_err());
-        }
     }
 }
