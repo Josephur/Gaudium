@@ -131,6 +131,74 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
     }
 }
 
+/// A handle as the SDK's: the session it came from, and its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Handle {
+    owner: u64,
+    whole: Span,
+}
+
+/// [`check_key_owner`] against session `live`, which takes its own handles alone, and the handles it was asked for.
+fn asked_of(live: u64, planes: &[(Handle, Span)], segments: &[Span]) -> (Result<(), String>, Vec<(Handle, u64, u64)>) {
+    let mut asked = Vec::new();
+    let checked = check_key_owner(planes.iter().copied(), |h| h.whole, segments, |h, offset, bytes| {
+        asked.push((h, offset, bytes));
+        if h.owner == live { Ok(()) } else { Err("foreign resident buffer handle".into()) }
+    });
+    (checked, asked)
+}
+
+/// A session that is gone leaves handles whose bytes a new session was given again. No address tells them
+/// apart, so each lane's cache and the staging, and in each the rows and the scales, need an owner of their own.
+#[test]
+fn a_stale_handle_of_reused_bytes_is_refused_in_every_lane_and_plane() {
+    let (stale, live) = (1, 2);
+    let m = example(KvFp8);
+    let rows = 8192 * m.nkv * m.dh;
+    let scales = 8192 * m.nkv * 2;
+    for lanes in [1u64, 2, 3, 16] {
+        let caches = lanes + u64::from(lanes > 1);
+        let plan = DirectPlan::planned_lanes(m.clone(), 8192, Lanes { count: lanes, ..Lanes::ONE }, true, false, false).unwrap();
+        let segments = [span(HBM, caches * rows), span(HBM + (1 << 32), caches * scales)];
+        // (the caches lie in one allocation, their scales in one of their own)
+        let row = |i: u64, owner| (Handle { owner, whole: segments[0] }, segments[0].subspan(i * rows, rows).unwrap());
+        let scale = |i: u64, owner| (Handle { owner, whole: segments[1] }, segments[1].subspan(i * scales, scales).unwrap());
+        for packed in [false, true] {
+            let planes: Vec<_> = (0..caches).flat_map(|i| [Some(row(i, live)), packed.then(|| scale(i, live))]).flatten().collect();
+            let (checked, asked) = asked_of(live, &planes, &segments);
+            checked.unwrap();
+            // each plane is asked for by its own handle, at its own first word
+            let own: Vec<_> = planes.iter().map(|&(h, s)| (h, s.address() - h.whole.address(), 4)).collect();
+            assert_eq!(asked, own);
+            for bad in 0..planes.len() {
+                let mut planes = planes.clone();
+                planes[bad].0.owner = stale;
+                // what is compared by number finds nothing
+                let keys: Vec<_> = planes.iter().filter(|p| p.0.whole == segments[0]).map(|p| p.1).collect();
+                plan.check_keys(&keys).unwrap();
+                assert!(planes.iter().all(|(h, s)| h.whole.contains(*s) && segments.iter().any(|g| g.contains(*s))));
+                let (checked, asked) = asked_of(live, &planes, &segments);
+                let why = checked.unwrap_err();
+                assert!(why.contains(&format!("key plane {bad} is not memory of this session")), "{why}");
+                assert_eq!((asked.len(), asked[bad].0), (bad + 1, planes[bad].0), "nothing is read behind it");
+            }
+        }
+    }
+}
+
+/// A plane outside its handle, or outside the session's memory, is refused before anything of it is read.
+#[test]
+fn a_key_plane_outside_its_handle_or_the_segments_is_never_read() {
+    let (a, b) = (span(HBM, 4096), span(HBM + 4096, 4096));
+    let handle = |whole| Handle { owner: 1, whole };
+    for (planes, segments) in [([(handle(a), a), (handle(a), b)], vec![a, b]), ([(handle(a), a), (handle(b), b)], vec![a])] {
+        let (checked, asked) = asked_of(1, &planes, &segments);
+        assert!(checked.unwrap_err().contains("key plane 1 is outside the owner"));
+        assert_eq!(asked, [(handle(a), 0, 4)]);
+    }
+    assert_eq!(asked_of(1, &[], &[]), (Ok(()), vec![]));
+}
+
 /// Keys and queries whose rows hold every head side by side have the bytes of those with a block for each
 /// head, so only what the layout says of them tells the two apart.
 #[test]

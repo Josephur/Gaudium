@@ -474,11 +474,12 @@ impl DirectPlan {
         Ok(())
     }
 
-    /// The readers of this plan are the ones discovery verified, and every
-    /// lane's keys are memory of `session`. Returns the open accelerator.
+    /// The readers of this plan are the ones discovery verified, and the keys
+    /// of every lane and of the staging are memory of `session`, by address
+    /// and by owner. Returns the open accelerator.
     fn admit(
         &self,
-        session: &DagSession,
+        session: &mut DagSession,
         verified: &VerifiedArcs,
         keys: &[View],
         observes: bool,
@@ -486,11 +487,9 @@ impl DirectPlan {
         verified.take(self.radar.is_some(), self.probes.is_some(), observes)?;
         self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
         let segments = session.hbm_segments();
-        for &(allocation, span) in keys {
-            if !allocation.span().contains(span) || !segments.iter().any(|s| s.contains(span)) {
-                return Err("Direct NIC key cache is outside the owner".into());
-            }
-        }
+        check_key_owner(keys.iter().copied(), ResidentBuffer::span, &segments, |allocation, offset, bytes| {
+            session.download_range(allocation, offset, bytes).map(drop).map_err(|e| e.to_string())
+        })?;
         crate::nic::cores::find_device_fd()
             .ok_or_else(|| "Direct NIC taps require exactly one open accelerator".into())
     }
@@ -856,6 +855,29 @@ fn validate_rows(
         || valid.saturating_sub(previous) < rows.len() as u64
     {
         return Err("invalid Direct NIC rows or committed KV prefix".into());
+    }
+    Ok(())
+}
+
+/// Refuses key memory that the open session does not own, before a core gets an address of it. `planes`: every
+/// plane of every lane's cache and of the staging, each with its own handle (`held`: the bytes a handle names).
+/// A handle of a session that is gone may name the same bytes as a live one, and only the SDK sees its owner,
+/// so `read` asks it for the first word of each plane.
+// TODO(proof #1217): `Ok` only if every plane lies inside its handle and a segment, and the session took
+// each handle as its own. Nothing is read behind the first plane that fails.
+fn check_key_owner<B: Copy>(
+    planes: impl IntoIterator<Item = (B, Span)>,
+    held: impl Fn(B) -> Span,
+    segments: &[Span],
+    mut read: impl FnMut(B, u64, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    for (i, (handle, span)) in planes.into_iter().enumerate() {
+        let whole = held(handle);
+        if !whole.contains(span) || !segments.iter().any(|s| s.contains(span)) {
+            return Err(format!("Direct NIC key plane {i} is outside the owner"));
+        }
+        read(handle, span.address() - whole.address(), 4)
+            .map_err(|why| format!("Direct NIC key plane {i} is not memory of this session: {why}"))?;
     }
     Ok(())
 }
