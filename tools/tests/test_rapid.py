@@ -2405,6 +2405,21 @@ sys.stdin.readline()
             another_length=good.replace("pins: [[u8; 48]; 2]", "pins: [[u8; 48]; 3]"),
             public_array=good.replace("const PINS", "pub(super) const PINS"),
             array_in_a_module=good.replace("const PINS", "mod inner { const PINS").replace("\n];\n", "\n]; }\n"),
+            # The operand means what the function sees, not what this file declares under that name.
+            import_hides_the_constant=good.replace("    macro_rules!", "    use super::alternate::A_FILE;\n    macro_rules!"),
+            import_in_a_list=good.replace("    macro_rules!", "    use super::alternate::{\n        A_FILE\n    };\n    macro_rules!"),
+            renamed_import=good.replace("    macro_rules!", "    use super::alternate::X as A_FILE;\n    macro_rules!"),
+            import_at_the_macro_call=good.replace("1 => pair!(1)", "1 => { use super::alternate::A_FILE; pair!(1) }"),
+            glob_import_in_the_function=good.replace("    macro_rules!", "    use super::alternate::*;\n    macro_rules!"),
+            constant_in_the_function=good.replace("    macro_rules!", "    const A_FILE: &str = NAME;\n    macro_rules!"),
+            same_constant_twice=good.replace("    macro_rules!", f'    const A_FILE: &str = "{one}";\n    macro_rules!'),
+            static_in_the_function=good.replace("    macro_rules!", "    static A_FILE: &str = NAME;\n    macro_rules!"),
+            import_from_a_macro=good + "macro_rules! hide { () => { use super::alternate::A_FILE; } }\n",
+            constant_of_an_inner_module=good.replace(f'pub(super) const A_FILE: &str = "{one}";',
+                                                     f'use super::alternate::A_FILE;\nmod inner {{ const A_FILE: &str = "{one}"; }}'),
+            constant_by_path=good.replace("A_FILE, pins[0]", "alternate::A_FILE, pins[0]"),
+            object_only_further_out=good.replace("ABI.program(A_FILE, pins[0]", "load(A_FILE, ABI.program(file, pins[0])"),
+            pair_in_a_macro=good.replace("ABI.program(A_FILE", "swapped!(A_FILE"),
             disagreeing_functions=good + 'fn turn(pins: [[u8; 48]; 2]) { load(B_FILE, pins[0]); load(A_FILE, pins[1]); }\nfn h() { turn(PINS); }\n',
         )
         for name, text in cases.items():
@@ -2455,6 +2470,19 @@ sys.stdin.readline()
         cases = dict(
             bytes_of_another_object=good.replace("&a_bytes", "&b_bytes"),
             bytes_read_twice=good.replace(f"    let auth_a = {call}", f"    let a_bytes = other();\n    let auth_a = {call}"),
+            bytes_named_only_in_an_error=good.replace(
+                f'std::fs::read(dir.join("{one}"))\n        .map_err(|e| format!("read {one}: {{e}}"))?',
+                f'std::fs::read(alternate).map_err(|e| std::io::Error::other(format!("{{}}: {{e}}", "{one}")))?'),
+            bytes_named_only_in_expect=good.replace(
+                f'std::fs::read(dir.join("{one}"))\n        .map_err(|e| format!("read {one}: {{e}}"))?',
+                f'std::fs::read(alternate).expect("{one}")'),
+            bytes_with_a_fallback=good.replace(f'read(dir.join("{one}"))', f'read(dir.join("{one}")).or_else(|_| std::fs::read(alternate))'),
+            bytes_of_a_changed_path=good.replace(f'dir.join("{one}")', f'dir.join("{one}").with_file_name(alternate)'),
+            bytes_of_a_chosen_path=good.replace(f'dir.join("{one}")', f'pick(alternate, "{one}")'),
+            bytes_of_another_reader=good.replace(f'std::fs::read(dir.join("{one}"))', f'cold::read(dir.join("{one}"))'),
+            bytes_changed=good.replace("let a_bytes", "let mut a_bytes").replace(f"    let auth_a = {call}", f"    a_bytes.clear();\n    let auth_a = {call}"),
+            bytes_hidden_by_a_pattern=good.replace(f"    let auth_a = {call}", f"    let (a_bytes, n) = other();\n    let auth_a = {call}"),
+            bytes_of_an_inner_block=good.replace("    let a_bytes", "    {\n    let a_bytes").replace("    let spec_a", "    }\n    let spec_a"),
             bytes_of_two_objects=good.replace(f'read(dir.join("{one}"))', f'pick(dir.join("{one}"), dir.join("{two}"))'),
             bytes_from_elsewhere=good.replace(f'std::fs::read(dir.join("{one}"))', "cached()"),
             two_objects=good.replace(call, call + '    admit_object("three_gaudi2.o", spec_a, &a_bytes, None)?;\n'),
@@ -2474,9 +2502,27 @@ sys.stdin.readline()
                 self.assertNotIn(p1, [p for found in scan["obj_to_pins"].values() for p in found])
                 with self.assertRaisesRegex(ValueError, "refusing"):
                     promote.plan_pin_edits(wt, scan, {one: "f" * 96})
+        # A constant in the call or in the path is as uncertain as in a forwarded array.
+        for name, text in dict(
+                hidden=named.replace("    use crate", "    use super::alternate::A_FILE;\n    use crate", 1),
+                hidden_in_the_block=named.replace("    let a_bytes", "    const A_FILE: &str = NAME;\n    let a_bytes"),
+                hidden_path=good.replace(f'join("{one}")', "join(A_FILE)").replace(
+                    "    use crate", "    use super::alternate::A_FILE;\n    use crate", 1)
+                + f'const A_FILE: &str = "{one}";\n').items():
+            with self.subTest(name):
+                self.assertNotIn(text, (good, named))
+                wt, scan = self.pin_tree(bench=text)
+                self.assertNotIn(p1, [p for found in scan["obj_to_pins"].values() for p in found])
+                with self.assertRaisesRegex(ValueError, "refusing"):
+                    promote.plan_pin_edits(wt, scan, {one: "f" * 96})
         # Another function of that name makes every plain call uncertain.
         for name, text in dict(
                 imported=good.replace("direct_abi::admit_object", "cold::admit_object"),
+                imported_beside=good.replace("direct_abi::admit_object", "{direct_abi::pin, cold::admit_object}"),
+                other_direct_abi=good.replace("crate::engine::direct_abi::admit", "super::cold::direct_abi::admit"),
+                imported_elsewhere=good.replace("    use crate::engine::direct_abi::admit_object;\n", "")
+                + "fn g() { use crate::engine::direct_abi::admit_object; }\n",
+                parameter=good.replace("dir: &Path", "dir: &Path, admit_object: F"),
                 renamed=good.replace("::admit_object;", "::admit_object;\n    use cold::check as admit_object;"),
                 local=good + "fn admit_object() {}\n",
                 variable=good.replace("::admit_object;", "::admit_object;\n    let admit_object = other;")).items():

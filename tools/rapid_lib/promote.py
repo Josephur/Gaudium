@@ -620,10 +620,35 @@ def _leaves_module_scope(txt, pos):
         pos = enc[0]
 
 
-def _forwarded_array_objs(path, arr_m, clean, fobjs, farrs, mod_obj_consts):
+def _operand_object(txt, expr, fobjs):
+    """Object an operand names for certain: a file literal, or a constant of this file that nothing in it can hide.
+
+    The constant must be declared once, at module level. Every other mention must be a whole argument of a
+    call or stand in a format string. An import or a second item of that name could be what the operand means.
+    """
+    name = expr.strip()
+    if m := OBJ_LITERAL_RE.fullmatch(name):
+        return m.group(1)
+    if name not in fobjs:
+        return None
+    declared = 0
+    for m in re.finditer(rf"\b{re.escape(name)}\b", txt):
+        before = txt[:m.start()]
+        if re.search(r"\bconst\s+$", before):
+            if _find_enclosing(txt, m.start(), "{", "}"):
+                return None
+            declared += 1
+        elif not (before.endswith("{") and txt[m.end()] in "}:" and not re.search(r"::\s*\{$", before)):
+            call = _call_argument(txt, m.start())
+            if not call or call[2] >= len(call[1]) or call[1][call[2]] != name or not re.search(r"\w\s*$", txt[:call[0]]):
+                return None
+    return fobjs[name] if declared == 1 else None
+
+
+def _forwarded_array_objs(path, arr_m, clean, fobjs):
     """Objects of a private pin array that is only handed to one function of its own file, or None (#1501).
 
-    The function takes it as `pins: [[u8; 48]; N]` and uses it only as `pins[i]`, each next to its own object.
+    The function takes it as `pins: [[u8; 48]; N]` and uses it only as `pins[i]`, each the argument right after its own object.
     """
     txt = clean[path]
     arr_name = arr_m.group(1)
@@ -650,6 +675,8 @@ def _forwarded_array_objs(path, arr_m, clean, fobjs, farrs, mod_obj_consts):
         if not func or _leaves_module_scope(txt, use.start()):
             return None
         params, body = func
+        if re.search(r"\buse\b[^;]*\*", txt[body[0]:body[1]]):
+            return None
         if len(params) != len(args) or sum(bool(PIN_ARRAY_TYPE_RE.search(p)) for p in params) != 1:
             return None
         pm = re.fullmatch(rf"([a-z_]\w*)\s*:\s*{PIN_ARRAY_TYPE_RE.pattern}", params[idx])
@@ -658,11 +685,12 @@ def _forwarded_array_objs(path, arr_m, clean, fobjs, farrs, mod_obj_consts):
         by_idx = {}
         for um in re.finditer(rf"\b{re.escape(pm.group(1))}\b", txt[body[0]:body[1]]):
             at = body[0] + um.start()
-            im = re.match(r"\s*\[\s*(\d+)\s*\](?!\s*\[)", txt[body[0] + um.end():body[1]])
-            if not im or txt[:at].rstrip().endswith((":", ".")):
+            pair = _call_argument(txt, at)
+            if not pair or not 0 < pair[2] < len(pair[1]) or not re.search(r"\w\s*$", txt[:pair[0]]):
                 return None
-            obj, _ = _find_obj_in_enclosing(txt, at, fobjs, farrs, mod_obj_consts)
-            if not obj or by_idx.setdefault(int(im.group(1)), obj) != obj:
+            im = re.fullmatch(rf"{re.escape(pm.group(1))}\s*\[\s*(\d+)\s*\]", pair[1][pair[2]])
+            obj = _operand_object(txt, pair[1][pair[2] - 1], fobjs)
+            if not im or not obj or by_idx.setdefault(int(im.group(1)), obj) != obj:
                 return None
         if sorted(by_idx) != list(range(len(elems))) or len(set(by_idx.values())) != len(elems):
             return None
@@ -672,41 +700,60 @@ def _forwarded_array_objs(path, arr_m, clean, fobjs, farrs, mod_obj_consts):
     return results[0]
 
 
-def _admitted_spec_obj(txt, spec_end, block, vname, fobjs, farrs, mod_obj_consts):
+def _read_object(source, txt, fobjs):
+    """Object whose file `source` reads: `std::fs::read(dir.join(FILE))`, then only error handling. Otherwise None."""
+    head = re.match(r"\s*(?:::)?std::fs::read\s*\(", source)
+    span = _find_enclosing(source, head.end(), "(", ")") if head else None
+    if not span or re.search(r"\b(?:as|mod)\s+std\b", txt):
+        return None
+    path = re.fullmatch(r"\s*&?\s*[a-z_]\w*(?:\.[a-z_]\w*)*\s*\.\s*join\s*\((.+)\)[\s,]*", source[span[0] + 1:span[1] - 1], re.DOTALL)
+    rest = source[span[1]:]
+    while rest.strip():
+        step = re.match(r"\s*(?:\?|\.\s*unwrap\s*\(\s*\)|(\.\s*(?:map_err|expect)\s*\())", rest)
+        end = step and (_find_enclosing(rest, step.end(), "(", ")") if step.group(1) else step.span())
+        if not end:
+            return None
+        rest = rest[end[1]:]
+    return _operand_object(txt, path.group(1).strip().removesuffix(","), fobjs) if path else None
+
+
+def _calls_our_admit(txt, start):
+    """True when the call whose parenthesis is at `start` surely reaches `direct_abi::admit_object`."""
+    fm = re.search(r"(?<![\w:.])((?:\w+::)*)admit_object\s*$", txt[:start])
+    if not fm or fm.group(1):
+        return bool(fm) and fm.group(1) == "crate::engine::direct_abi::"
+    imports = list(re.finditer(r"\buse\s+crate::engine::direct_abi::(?:admit_object|\{[^{};]*\badmit_object\b[^{};]*\})\s*;", txt))
+    for m in re.finditer(r"\badmit_object\b", txt):
+        if any(i.start() < m.start() < i.end() for i in imports):
+            if re.search(r"\bas\s+$", txt[:m.start()]) or re.match(r"\s+as\b", txt[m.end():]):
+                return False
+        elif not re.match(r"\s*\(", txt[m.end():]) or re.search(r"\bfn\s+$", txt[:m.start()]):
+            return False
+    blocks = [_find_enclosing(txt, i.start(), "{", "}") for i in imports]
+    return any(b is None or b[0] < start < b[1] for b in blocks) and not _leaves_module_scope(txt, start)
+
+
+def _admitted_spec_obj(txt, spec_end, block, vname, fobjs):
     """Object that `admit_object(FILE, spec, &bytes, ..)` checks against a local KernelSpec, or None (#1501).
 
-    Every later mention of the spec must be such a call for the same object, and the bytes must have
-    been read from that object in the same block.
+    Every later mention of the spec must be such a call for the same object. The bytes must be an unchanged
+    local of the same block, read from that object's file.
     """
     found = set()
     for use in re.finditer(rf"\b{re.escape(vname)}\b", txt[spec_end:block[1]]):
         call = _call_argument(txt, spec_end + use.start())
-        if not call or call[2] != 1 or len(call[1]) < 3 or call[1][1] != vname:
+        if not call or call[2] != 1 or len(call[1]) < 3 or call[1][1] != vname or not _calls_our_admit(txt, call[0]):
             return None
         start, args, _ = call
-        fm = re.search(r"(?<![\w:.])((?:\w+::)*)admit_object\s*$", txt[:start])
-        if not fm:
-            return None
-        if fm.group(1):
-            if not fm.group(1).endswith("direct_abi::"):
-                return None
-        else:
-            imports = re.findall(r"\buse\b[^;]*\badmit_object\b[^;]*;", txt)
-            if (not imports or not all("direct_abi::" in i for i in imports)
-                    or re.search(r"\b(?:fn|let|let\s+mut|as)\s+admit_object\b", txt)):
-                return None
-        obj = _resolve_obj_expr(args[0], fobjs, farrs, mod_obj_consts)
+        obj = _operand_object(txt, args[0], fobjs)
         bm = re.fullmatch(r"&\s*([a-z_]\w*)", args[2])
         if not obj or not bm:
             return None
         before = txt[block[0]:start]
-        reads = list(re.finditer(rf"\b{re.escape(bm.group(1))}\b\s*(?::[^=;]+)?=(?![=>])([^;]*);", before))
-        if len(reads) != 1 or not re.search(r"\blet\s+(?:mut\s+)?$", before[:reads[0].start()]):
+        read = re.search(rf"\blet\s+{bm.group(1)}\s*(?::[^=;]+)?=([^;]*);", before)
+        if not read or len(re.findall(rf"\b{bm.group(1)}\b", before)) != 1:
             return None
-        source = reads[0].group(1)
-        files = set(OBJ_LITERAL_RE.findall(source))
-        files.update(v for k, v in fobjs.items() if re.search(rf"(?<!::)\b{re.escape(k)}\b", source))
-        if files != {obj}:
+        if _find_enclosing(txt, block[0] + read.start(), "{", "}") != block or _read_object(read.group(1), txt, fobjs) != obj:
             return None
         found.add(obj)
     return next(iter(found)) if len(found) == 1 else None
@@ -927,7 +974,7 @@ def scan_engine_pins(worktree):
                 })
             elif not by_idx:
                 # 3. The whole array handed to one function that pairs each element with its object.
-                forwarded = _forwarded_array_objs(p, am, clean, fobjs, farrs, mod_obj_consts)
+                forwarded = _forwarded_array_objs(p, am, clean, fobjs)
                 for obj, pm in zip(forwarded or (), pms):
                     arr_pin_map[(am.start(2) + pm.start(), am.start(2) + pm.end())] = obj
 
@@ -1041,7 +1088,7 @@ def scan_engine_pins(worktree):
                                     if o:
                                         obj, kind = o, "let-spec"
                                 else:
-                                    o = _admitted_spec_obj(txt, enc_b[1], enc_fn, vname, fobjs, farrs, mod_obj_consts)
+                                    o = _admitted_spec_obj(txt, enc_b[1], enc_fn, vname, fobjs)
                                     if o:
                                         obj, kind = o, "admit-spec"
             if obj is not None:
