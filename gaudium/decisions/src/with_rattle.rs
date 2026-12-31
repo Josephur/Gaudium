@@ -1,7 +1,8 @@
 //! The decisions that a load makes while it plans its memory, and that exist in Rattle too
 //! (`gaudium/rattle/rt/src/safety/snapshot_mem.rt` and `snapshot_slots.rt`). There each is proved never to panic and
 //! to keep what its contract says: bytes add up, what is granted fits, and one more would not. Beside them the free
-//! blocks of host memory that the preflight reports (`hostmem/free_blocks.rt`), which only ever warn.
+//! blocks of host memory that the preflight reports (`hostmem/free_blocks.rt`), which only ever warn, and the format of
+//! the output layer with the bytes for its rows (`safety/lm_head.rt`).
 //!
 //! With the feature `rattle` the function of the topic asks here, and `GAUDIUM_RATTLE` says which language answers
 //! ([`gaudium_both::both`]). Without the feature its `_in_rust` twin answers alone, as it does from the moment the process
@@ -17,7 +18,7 @@ mod asked {
     use gaudium_both::both::{self, Part, Same};
     use crate as v;
     use gaudium_rattle::hostmem::free_blocks::{self as blocks, Unknown};
-    use gaudium_rattle::safety::{snapshot_mem as mem, snapshot_slots as slots};
+    use gaudium_rattle::safety::{lm_head as head, snapshot_mem as mem, snapshot_slots as slots};
 
     /// What the Rust functions say where a number does not fit 64 bits. The library in Rattle answers that there is
     /// none, and this side ends the process as Rust does.
@@ -86,6 +87,29 @@ mod asked {
             _ => v::HpOverall::HpBlock,
         };
         both::run(Part::SafetyCore, 3, || Same(v::hp_overall_of_in_rust(block, warn, free)), || Same(in_rattle())).0
+    }
+
+    pub fn lm_head_plan(requested: bool, tied: bool, family_ok: bool, trunk_fp8: bool) -> v::LmHeadPlan {
+        let in_rattle = || match head::plan(requested, tied, family_ok, trunk_fp8) {
+            0 => v::LmHeadPlan::LmHeadBf16,
+            1 => v::LmHeadPlan::LmHeadFp8,
+            2 => v::LmHeadPlan::LmHeadRefuseTied,
+            3 => v::LmHeadPlan::LmHeadRefuseFamily,
+            _ => v::LmHeadPlan::LmHeadRefuseTrunk,
+        };
+        both::run(Part::SafetyCore, 4, || Same(v::lm_head_plan_in_rust(requested, tied, family_ok, trunk_fp8)), || Same(in_rattle())).0
+    }
+
+    pub fn lm_head_is_fp8(p: v::LmHeadPlan) -> bool {
+        both::run(Part::SafetyCore, 1, || Same(v::lm_head_is_fp8_in_rust(p)), || Same(head::is_fp8(p as u8))).0
+    }
+
+    pub fn lm_head_refused(p: v::LmHeadPlan) -> bool {
+        both::run(Part::SafetyCore, 1, || Same(v::lm_head_refused_in_rust(p)), || Same(head::refused(p as u8))).0
+    }
+
+    pub fn row_scratch(rows: u64, width: u64, element: u64, needed: bool) -> Option<u64> {
+        both::run(Part::SafetyCore, 25, || Same(v::row_scratch_in_rust(rows, width, element, needed)), || Same(head::row_scratch(rows, width, element, needed))).0
     }
 }
 
