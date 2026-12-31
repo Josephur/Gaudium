@@ -1,33 +1,28 @@
 //! What a preflight report says: whether it blocks the open, its warnings, and the text of the doctor.
 use super::*;
 
-impl FreeBlocks {
-    pub fn total(&self) -> u64 {
-        self.nodes.iter().fold(0, |sum, (_, n)| sum.saturating_add(*n))
-    }
-}
-
-fn blocks_detail(blocks: &Result<FreeBlocks, String>) -> String {
+fn blocks_detail(blocks: &Result<HpFreeBlocks, String>, page_bytes: u64) -> String {
     match blocks {
         Ok(b) => format!(
-            "{} ({} KiB pages, order {} and up, zone Normal)",
+            "{} ({} KiB pages, order {} and up, zone Normal, at this moment)",
             b.nodes.iter().map(|(node, n)| format!("node {node} has {n}")).collect::<Vec<_>>().join(", "),
-            b.page_bytes / 1024,
+            page_bytes / 1024,
             b.order
         ),
         Err(why) => format!("not known: {why}"),
     }
 }
 
-const NO_BLOCK: &str = "the host has no free contiguous 2 MiB block. The driver needs one each time the card opens, for its \
-     command buffer pool, so the open can fail with \"Cannot allocate memory\" (-12) however much host memory is free in \
-     smaller pieces. It is not a shortage of the card's HBM. The kernel may still free a block in time, and the engines try \
-     an open again a few times (see docs/host-tuning.md)";
+const NO_BLOCK: &str = "the kernel lists no free 2 MiB block of host memory in zone Normal. The driver takes one each time \
+     the card opens, for its command buffer pool, and if it gets none the open fails with \"Cannot allocate memory\" (-12), \
+     however much memory is free in smaller pieces. This is a snapshot: the open can still succeed, as the kernel may make \
+     a block free or take one from a lower zone, and the engines try an open again a few times. It says nothing of the \
+     card's HBM (see docs/host-tuning.md)";
 
 /// What the log says of the free blocks ahead of an open.
 pub(super) fn open_notice(paths: &PreflightPaths) -> Vec<String> {
     let blocks = scan_free_blocks(&paths.proc_root, paths.page_bytes);
-    let mut lines = vec![format!("free host blocks of 2 MiB or more before the card opens: {}", blocks_detail(&blocks))];
+    let mut lines = vec![format!("free host blocks of 2 MiB or more before the card opens: {}", blocks_detail(&blocks, paths.page_bytes))];
     if hp_blocks_warns(blocks_verdict(&blocks)) {
         lines.push(format!("WARNING: {NO_BLOCK}"));
     }
@@ -301,7 +296,7 @@ impl PreflightReport {
         };
         out.push_str(&format!(
             "  [{blocks_tag}] free host blocks of 2 MiB or more: {}\n",
-            blocks_detail(&self.free_blocks)
+            blocks_detail(&self.free_blocks, self.page_bytes)
         ));
 
         // Remediation details

@@ -443,7 +443,7 @@ fn buddyinfo(node0: &str, node1: &str) -> String {
 
 const NO_LARGE: &str = "46600 43392 29411 28324 18105 12228 6690 3147 380 0 0";
 
-fn free_blocks(name: &str, page_bytes: u64, buddy: Option<&str>, status: Option<&str>) -> (Result<FreeBlocks, String>, Vec<String>, PreflightReport) {
+fn free_blocks(name: &str, page_bytes: u64, buddy: Option<&str>, status: Option<&str>) -> (Result<HpFreeBlocks, String>, Vec<String>, PreflightReport) {
     let mut fx = Fixture::new(name);
     fx.paths.page_bytes = page_bytes;
     fs::create_dir_all(fx.paths.proc_root.join("self")).unwrap();
@@ -469,7 +469,7 @@ fn free_blocks_count_from_two_mib_up_on_the_allowed_nodes() {
     ] {
         let warns = nodes.iter().all(|(_, n)| *n == 0);
         let (blocks, notice, report) = free_blocks(name, 4096, Some(&buddyinfo(NO_LARGE, node1)), Some(list));
-        assert_eq!(blocks, Ok(FreeBlocks { page_bytes: 4096, order: 9, nodes }), "{name}");
+        assert_eq!(blocks, Ok(HpFreeBlocks { order: 9, nodes }), "{name}");
         assert_eq!(notice.len(), 1 + usize::from(warns), "{name}: {notice:?}");
         assert!(notice[0].contains("node 0 has 0"), "{name}: {notice:?}");
         // it warns, and never blocks an open
@@ -488,7 +488,7 @@ fn free_blocks_follow_the_page_size() {
     let one_node = format!("Node 0, zone   Normal {counts}\n");
     for (page, order, free) in [(4096, 9, 1536), (16 << 10, 7, 1920), (64 << 10, 5, 2016), (2 << 20, 0, 2047), (4 << 20, 0, 2047)] {
         let (blocks, ..) = free_blocks("page", page, Some(&one_node), Some("Mems_allowed_list:\t0\n"));
-        assert_eq!(blocks, Ok(FreeBlocks { page_bytes: page, order, nodes: vec![(0, free)] }));
+        assert_eq!(blocks, Ok(HpFreeBlocks { order, nodes: vec![(0, free)] }));
     }
 }
 

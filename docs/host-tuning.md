@@ -163,14 +163,15 @@ fails with `Cannot allocate memory`, and the kernel log says `page allocation fa
 context -12`. The engines try such an open again a few times. This is not a shortage of the card's HBM.
 
 `gaudium --doctor` and the log line `free host blocks of 2 MiB or more before the card opens` show the free blocks per
-memory node, and warn when there is none:
+memory node, and warn when none is listed:
 
 - They count the kernel's free lists (`/proc/buddyinfo`) from the order that holds 2 MiB: 9 with 4 KiB pages, 5 with
   64 KiB pages.
 - They count the memory nodes this process may use (`Mems_allowed_list`), and there only the zone `Normal`. The kernel
   keeps a reserve of `DMA` and `DMA32` back, so large blocks listed there may be out of reach.
-- It is a snapshot and stops nothing. The kernel may free a block in time, or another process may take the last one. If
-  the lists cannot be read, the report says `not known` and does not warn.
+- It is a snapshot and stops nothing. With no block listed an open can still succeed, as the kernel may free one in time
+  or take one from a lower zone. With blocks listed it can still fail, as another process may take them. If the lists
+  cannot be read, the report says `not known` and does not warn.
 
 ### CPU Governor, NVMe Storage, and HTTP/SSE Networking
 

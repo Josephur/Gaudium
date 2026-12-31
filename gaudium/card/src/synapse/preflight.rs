@@ -12,9 +12,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::decisions::{
-    hp_accel_admit, hp_accel_blocks, hp_accel_warns, hp_blocks_check, hp_blocks_warns, hp_iommu_check, hp_iommu_warns, hp_open_block_order, hp_overall,
+    hp_accel_admit, hp_accel_blocks, hp_accel_warns, hp_blocks_check, hp_blocks_warns, hp_free_blocks, hp_iommu_check, hp_iommu_warns, hp_overall,
     hp_overall_blocks, hp_overall_passes, hp_pcs_check, hp_pcs_warns, hp_uverbs_check,
-    hp_uverbs_needs_attention, HpAccelVerdict, HpBlocksVerdict, HpIommuDomain, HpIommuVerdict, HpOverall,
+    hp_uverbs_needs_attention, HpAccelVerdict, HpBlocksUnknown, HpBlocksVerdict, HpFreeBlocks, HpIommuDomain, HpIommuVerdict, HpOverall,
     HpPcsVerdict, HpUverbsVerdict,
 };
 
@@ -127,16 +127,6 @@ pub struct PcsPortCounter {
     pub toggles: u64,
 }
 
-/// How many free blocks of host memory are large enough for the driver's part of an open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FreeBlocks {
-    pub page_bytes: u64,
-    /// The smallest order counted.
-    pub order: u32,
-    /// Each memory node this process may use, with its count in zone Normal.
-    pub nodes: Vec<(u32, u64)>,
-}
-
 /// Full structured preflight report combining raw host observations with verified verdicts.
 #[derive(Debug, Clone)]
 pub struct PreflightReport {
@@ -164,7 +154,8 @@ pub struct PreflightReport {
     pub pcs_verdict: HpPcsVerdict,
 
     /// Or why they are not known.
-    pub free_blocks: Result<FreeBlocks, String>,
+    pub free_blocks: Result<HpFreeBlocks, String>,
+    pub page_bytes: u64,
     pub blocks_verdict: HpBlocksVerdict,
 
     pub overall: HpOverall,
@@ -242,8 +233,8 @@ pub fn note_free_blocks() {
     }
 }
 
-fn blocks_verdict(blocks: &Result<FreeBlocks, String>) -> HpBlocksVerdict {
-    hp_blocks_check(blocks.as_ref().ok().map(FreeBlocks::total))
+fn blocks_verdict(blocks: &Result<HpFreeBlocks, String>) -> HpBlocksVerdict {
+    hp_blocks_check(blocks.as_ref().ok().map(HpFreeBlocks::total))
 }
 
 /// Runs host preflight against injectable `proc`/`sys`/`dev` roots using the decision crate.
@@ -315,6 +306,7 @@ pub fn run_preflight(paths: &PreflightPaths, opts: PreflightOptions) -> Prefligh
         pcs_max_toggles,
         pcs_verdict,
         free_blocks,
+        page_bytes: paths.page_bytes,
         blocks_verdict,
         overall,
     }
