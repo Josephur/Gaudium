@@ -166,11 +166,14 @@ impl Trials {
     /// chosen.
     pub fn saw(&mut self, n: u64, kept: usize, quote: Quote, clock: StepClock) {
         let plain = quote.plain;
-        if ![plain, quote.base, quote.before, clock.ms].iter().all(|ms| ms.is_finite() && *ms > 0.0) || !clock.prepared.is_finite() {
-            return;
-        }
         // (the preparation of a plain step is not the drafts')
         let (took, prepared) = (clock.ms / plain, if n == 0 { 0.0 } else { clock.prepared.max(0.0) / plain });
+        // (nor do two times that are numbers say anything if what one is of the other is none)
+        let short = [quote.base, quote.before].map(|ms| (kept as f64 + 1.0) * ms / plain);
+        let numbers = [plain, quote.base, quote.before, clock.ms, took, short[0], short[1]].iter().all(|x| x.is_finite() && *x > 0.0);
+        if !numbers || !clock.prepared.is_finite() || !(took + prepared).is_finite() {
+            return;
+        }
         let share = DraftBudget::SHARE * (took + prepared);
         self.purse = (self.purse + share).min(Self::PURSE);
         self.longer = (self.longer - share).max(0.0);
@@ -566,11 +569,68 @@ mod tests {
             }
         }
         assert!(full > 100 && lent > 100 && paid > 100, "{full} full, {lent} lent, {paid} paid back");
-        // times that are none change neither
-        for bad in [(-1.0, -1.0), (0.0, 1.0), (1.0, 0.0), (f64::NAN, 1.0), (f64::INFINITY, 1.0), (1.0, f64::INFINITY)] {
-            let mut b = begun(0.5, 1.0);
-            b.saw_by(7, 3, StepTook { ms: bad.0, plain: bad.1 }, Quote::default(), on_time(7));
-            assert_eq!((b.balance, b.lent()), (0.5, 1.0), "{bad:?}");
+    }
+
+    /// Times that are none, and those of which one is more or less than any number of the other, count for nothing: not for
+    /// the balance, the loan or the trials. The next step is counted as if there had been none. The largest and smallest
+    /// times with a number between them count like all others.
+    #[test]
+    fn a_time_that_is_no_number_of_plain_steps_counts_for_nothing() {
+        const MOST: f64 = f64::MAX;
+        const LEAST: f64 = f64::MIN_POSITIVE;
+        let begun = |balance: f64, loan: f64| {
+            let mut b = kept_two(4);
+            (b.balance, b.trials.as_mut().unwrap().loan) = (balance, loan);
+            b
+        };
+        let state = |b: &DraftBudget| (b.balance.to_bits(), format!("{:?}", b.trials));
+        let usual = |b: &DraftBudget| b.quote(&costs(250, NONE, NONE));
+        let mut seen = 0;
+        for (balance, loan) in [(0.5, 1.0), (15.5, 1.0), (3.0, 0.0), (16.0, 3.5)] {
+            for (n, kept) in [(5, 0), (5, 5), (2, 2)] {
+                for (ms, plain) in [(MOST, LEAST), (LEAST, MOST), (1e200, 1e-200), (1e-200, 1e200), (f64::from_bits(1), 1e10), (-1.0, -1.0), (0.0, 1.0), (1.0, 0.0), (-1.0, 1.0), (f64::NAN, 1.0), (1.0, f64::NAN), (f64::INFINITY, 1.0), (1.0, f64::INFINITY), (f64::INFINITY, f64::INFINITY)] {
+                    // (as what is charged, then as what the clock says and what was quoted)
+                    let mut b = begun(balance, loan);
+                    let was = state(&b);
+                    b.saw_by(n, kept, StepTook { ms, plain }, Quote::default(), on_time(n));
+                    assert_eq!(state(&b), was, "{ms} for {plain}, charged");
+                    b.trials.as_mut().unwrap().saw(n, kept, Quote { plain, base: 17.57, before: 17.57 }, StepClock { ms, prepared: 1.0 });
+                    assert_eq!(state(&b), was, "{ms} for {plain}, by the clock");
+                    let (mut next, mut other) = (b, begun(balance, loan));
+                    [&mut next, &mut other].into_iter().for_each(|b| {
+                        let quote = usual(b);
+                        b.saw_by(5, 3, price(5), quote, on_time(5));
+                    });
+                    assert_eq!(state(&next), state(&other));
+                    seen += 1;
+                }
+            }
+        }
+        assert_eq!(seen, 4 * 3 * 14);
+        // a quote or a preparation that is out of all bounds
+        for (quote, clock) in [
+            (Quote { plain: 1e-300, base: 1e300, before: 1.0 }, StepClock { ms: 1.0, prepared: 0.0 }),
+            (Quote { plain: 1e-300, base: 1.0, before: 1e300 }, StepClock { ms: 1.0, prepared: 0.0 }),
+            (Quote { plain: 1.0, base: MOST, before: 1.0 }, StepClock { ms: 1.0, prepared: 0.0 }),
+            (Quote { plain: 1.0, base: 1.0, before: 1.0 }, StepClock { ms: MOST, prepared: MOST }),
+            (Quote { plain: 1e-300, base: 1e-300, before: 1e-300 }, StepClock { ms: 1e-300, prepared: 1e300 }),
+        ] {
+            let mut b = begun(3.0, 1.0);
+            let was = state(&b);
+            b.trials.as_mut().unwrap().saw(5, 5, quote, clock);
+            assert_eq!(state(&b), was, "{quote:?}, {clock:?}");
+        }
+        // the ends of what is one: the same numbers of plain steps, whatever the plain step takes
+        for unit in [LEAST, 1e-300, 1.0, 1e300] {
+            for steps in [1.0, 2.0, 4.0] {
+                let after = |unit: f64| {
+                    let mut b = begun(2.0, 1.0);
+                    b.saw_by(5, 2, StepTook { ms: steps * unit, plain: unit }, Quote::default(), on_time(5));
+                    (b.balance, b.lent())
+                };
+                assert_eq!(after(unit), after(1.0), "{steps} of {unit}");
+                assert!(after(unit).0.is_finite() && after(unit).1.is_finite());
+            }
         }
     }
 
