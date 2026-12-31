@@ -22,6 +22,7 @@ gaudium --mind-reader probes.json --generate --model <dir> --direct-nic <profile
 | `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
 | `--mind-reader` or `--mind-reader auto` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below) |
 | `--mind-reader <model id>=auto` | the same for one model (repeatable; other models may name files) |
+| `--mind-reader <model id>=off` | leave the mind reader off for `<model id>` even when a plain file or `auto` is set |
 
 Probes belong to one checkpoint: a file's rows are as long as one model's hidden state, read after one of its
 layers. In a server of several models the plain file therefore serves the models it was made for, and the
@@ -30,9 +31,11 @@ server decides which those are from each checkpoint before it plans the model's 
 - the file does not fit (another row length, or a layer the model does not have), or it records that it was
   calibrated for another checkpoint or precision: a one-lane Direct-SCAL model makes its own probes at its first
   load, as with `auto`, and the start log says which model and why;
-- a file made by hand records no checkpoint and is taken wherever it fits;
-- a file named for one model (`<model id>=<file>`) is never replaced. If it does not fit, the mind reader is
-  off for that model.
+- a file without a checkpoint fingerprint (older or hand-built files) is accepted wherever it fits, with its
+  unknown origin noted in the log and in `/props` (`"origin": "unknown"`);
+- a file named for one model (`<model id>=<file>`) is checked against that model's checkpoint fingerprint at
+  load and is never replaced. If its fingerprint or shape does not match, the model still loads and the mind
+  reader is reported as unavailable for that model.
 
 For example
 `--mind-reader qwen-27b=probes-27b.json --mind-reader qwen-35b=probes-35b.json`. Every file named is read at

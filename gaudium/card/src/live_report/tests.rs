@@ -1098,6 +1098,62 @@ fn engines_without_progress_reports_keep_the_base_protocol_fields() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A dashboard looks at the record every few seconds. These replies start and end between two looks.
+#[test]
+fn a_decode_between_two_looks_is_named_by_the_next_record() {
+    let dir = env::temp_dir().join(format!("gaudium_published_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false);
+    let path = rep.path().unwrap().to_path_buf();
+    let phase = |r: &json::JsonValue| r.get("phase").unwrap().as_str().unwrap().to_string();
+    let decode = |r: &json::JsonValue| {
+        let p = r.get("published")?.get("decode")?;
+        Some((p.get("ts")?.as_f64()?, p.get("request_seq")?.as_u64()?, p.get("gen_tokens")?.as_u64()?))
+    };
+
+    rep.set_phase("loading", "weights");
+    read_record(&rep, &path);
+    rep.begin_request(8192, "greedy", "");
+    let first = read_record(&rep, &path);
+    assert_eq!(phase(&first), "prefill");
+    assert!(first.get("published").unwrap().get("loading").is_some());
+    assert_eq!(decode(&first), None, "nothing decoded yet");
+
+    // the reply is published while no one looks
+    rep.first_token(Some(1.0), 1);
+    rep.step(255, 0, 0);
+    rep.flush_for_test();
+    rep.end_request();
+    rep.begin_request(131072, "greedy", "");
+    let second = read_record(&rep, &path);
+    assert_eq!(phase(&second), "prefill", "the look itself misses the decode");
+    assert_eq!(second.get("pid").unwrap().as_u64(), first.get("pid").unwrap().as_u64());
+    let ts = |r: &json::JsonValue| r.get("ts").unwrap().as_f64().unwrap();
+    let (at, seq, tokens) = decode(&second).expect("the record names the published decode");
+    assert!(ts(&first) <= at && at <= ts(&second), "{} {at} {}", ts(&first), ts(&second));
+    assert_eq!((seq, tokens), (1, 256));
+
+    // a decode whose record never reached the directory is not claimed
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    rep.first_token(Some(1.0), 1);
+    rep.flush_for_test();
+    rep.end_request();
+    rep.flush_for_test();
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(decode(&read_record(&rep, &path)), Some((at, 1, 256)));
+
+    drop_and_retire(rep);
+    // another opener starts with no history
+    let next = LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false);
+    next.begin_request(1, "greedy", "");
+    let r = read_record(&next, next.path().unwrap());
+    assert_eq!(decode(&r), None);
+    drop_and_retire(next);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn startup_and_request_updates_are_written_by_the_worker() {
     let (root, dir) = lock_root("writer");

@@ -242,6 +242,7 @@ takes video also takes MP4 and WebM files. Who decodes them depends on
 |---|---|---|
 | H.264 with CABAC coding (most files) | processor | processor |
 | H.264 with a missing picture (damaged, or left out on purpose) | processor | processor |
+| H.264 with a unit whose first bit says that it is damaged | processor | processor |
 | H.264 with CAVLC coding | processor | card |
 | HEVC (Main, Main 10) | HTTP 400; with `--vdec-cpu-hevc` the processor | card |
 | VP9 (profiles 0 and 2) | HTTP 400 | card |
@@ -250,8 +251,12 @@ The processor also takes what the card would get when no loaded model
 lends its decoder cores, as long as it is H.264. HEVC on the processor is
 off by default. With `--vdec-cpu-hevc` the processor treats HEVC like
 H.264, and with `auto` it also gets the HEVC videos that the card does not
-take: those with a side of up to 32 pixels, with stored (PCM) blocks or
-with unequal bit depths. All formats need
+take: those with a side of up to 32 pixels, with stored (PCM) blocks,
+with unequal bit depths or with a unit whose first bit says that it is
+damaged. Without the option there is no processor to turn to, and the
+request ends with an error when the decoding comes to such a unit. One in
+a part of the file that is not decoded, such as the tail behind the last
+frame that is asked for, goes unnoticed. All formats need
 progressive pictures in 4:2:0 with 8 or 10 bits a sample, up to 4096
 pixels a side. On the card each side must be larger than 75 pixels in
 VP9 and 32 in HEVC; H.264 with a side of 16 pixels goes to the processor.

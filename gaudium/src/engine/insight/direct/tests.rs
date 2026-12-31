@@ -38,6 +38,7 @@ fn probes() -> ProbeSet {
         layer: 59,
         hidden: 5120,
         x_base: 128,
+        fingerprint: None,
         probes: vec![Probe {
             name: "fixture".into(),
             title: String::new(),
