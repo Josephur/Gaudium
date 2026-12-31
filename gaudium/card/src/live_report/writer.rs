@@ -9,6 +9,7 @@ use std::sync::{Condvar, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::lock::note_holder;
+use super::timing::{ms, Laps, Part, Split, Tally, SLOW_WRITE};
 use super::*;
 
 pub(super) fn read_hostname() -> Option<String> {
@@ -59,7 +60,6 @@ pub(super) fn json_opt_f64(v: Option<f64>, prec: usize) -> String {
 }
 
 pub(super) const STOP_GRACE: Duration = Duration::from_millis(25);
-const SLOW_WRITE: Duration = Duration::from_millis(20);
 
 // Two consecutive reporters in one process use the same record name. Only their writers
 // wait for one another, so a retired writer cannot unlink its replacement's record.
@@ -161,6 +161,8 @@ struct Wake {
     stop: bool,
     requested: u64,
     taken: u64,
+    /// When the first forced update that is not taken yet was asked for.
+    asked: Option<Instant>,
     #[cfg(any(test, feature = "test-support"))]
     completed: u64,
 }
@@ -184,6 +186,8 @@ pub(super) struct Writer {
     #[cfg(test)]
     pub(super) last_writer: Mutex<Option<std::thread::ThreadId>>,
     #[cfg(test)]
+    pub(super) tally_for_test: Mutex<Tally>,
+    #[cfg(test)]
     test_sync: (Mutex<TestSyncState>, Condvar),
 }
 
@@ -206,7 +210,7 @@ impl Writer {
         Self {
             state,
             heartbeat,
-            wake: Mutex::new(Wake { requested: 1, ..Wake::default() }),
+            wake: Mutex::new(Wake { requested: 1, asked: Some(Instant::now()), ..Wake::default() }),
             changed: Condvar::new(),
             dirty: AtomicBool::new(false),
             detached: AtomicBool::new(false),
@@ -221,6 +225,8 @@ impl Writer {
             shm_access: Mutex::new(()),
             #[cfg(test)]
             last_writer: Mutex::new(None),
+            #[cfg(test)]
+            tally_for_test: Mutex::new(Tally::default()),
             #[cfg(test)]
             test_sync: (
                 Mutex::new(TestSyncState {
@@ -244,6 +250,7 @@ impl Writer {
         let was_empty = wake.requested == wake.taken;
         wake.requested = wake.requested.saturating_add(1);
         if was_empty {
+            wake.asked = Some(Instant::now());
             self.changed.notify_one();
         }
     }
@@ -416,6 +423,9 @@ impl Writer {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn flush_for_test(&self) {
         let mut wake = self.lock_wake();
+        if wake.requested == wake.taken {
+            wake.asked = Some(Instant::now());
+        }
         wake.requested = wake.requested.saturating_add(1);
         let requested = wake.requested;
         self.changed.notify_one();
@@ -435,8 +445,8 @@ impl Writer {
         let mut coalesced = 0u64;
         let mut failed = 0u64;
         let mut last_error = None;
-        let mut slow = 0u64;
-        let mut longest = Duration::ZERO;
+        let mut tally = Tally::default();
+        let mut asked = None;
         let mut published = PublishedPhases::new();
         let mut wake = self.lock_wake();
         loop {
@@ -458,22 +468,30 @@ impl Writer {
                 continue;
             }
             wake.taken = wake.requested;
+            // (a forced update whose record could not be written still waits)
+            asked = asked.or(wake.asked.take());
             coalesced = coalesced.saturating_add(pending.saturating_sub(1));
             self.dirty.store(false, Ordering::Relaxed);
             drop(wake);
 
             // Neither the mailbox nor the state lock is held by any filesystem operation.
-            let (errors, elapsed) = flush(self, pending > 0, &mut published);
+            let done = flush(self, pending > 0, &mut published);
             #[cfg(test)]
             self.after_flush_for_test();
-            longest = longest.max(elapsed);
-            if elapsed > SLOW_WRITE {
-                slow = slow.saturating_add(1);
+            if let Some(done) = done {
+                tally.published(done.split, done.ts);
+                if let Some(placed) = done.placed {
+                    tally.placed(done.read, placed, asked.take());
+                }
+                for err in done.errors.into_iter().flatten() {
+                    failed = failed.saturating_add(1);
+                    last_error = Some(err);
+                    self.dirty.store(true, Ordering::Relaxed);
+                }
             }
-            for err in errors.into_iter().flatten() {
-                failed = failed.saturating_add(1);
-                last_error = Some(err);
-                self.dirty.store(true, Ordering::Relaxed);
+            #[cfg(test)]
+            {
+                *self.tally_for_test.lock().unwrap() = tally.clone();
             }
 
             wake = self.lock_wake();
@@ -494,11 +512,11 @@ impl Writer {
         drop(retirement);
         let cleanup = cleanup_start.elapsed();
         drop(record_guard);
-        if failed > 0 || slow > 0 || cleanup > SLOW_WRITE {
+        if failed > 0 || tally.slow > 0 || cleanup > SLOW_WRITE {
             let failure = last_error.map_or_else(String::new, |err| format!(" (last error: {err})"));
             eprintln!(
-                "[gaudium] live reporter: {failed} record writes failed{failure}, {coalesced} updates coalesced, {slow} publications over {} ms, longest {:.1} ms, cleanup {:.1} ms",
-                SLOW_WRITE.as_millis(), longest.as_secs_f64() * 1e3, cleanup.as_secs_f64() * 1e3,
+                "[gaudium] live reporter: {failed} record writes failed{failure}, {coalesced} updates coalesced, {}, cleanup {:.1} ms",
+                tally.text(), ms(cleanup),
             );
         }
     }
@@ -552,22 +570,38 @@ pub(super) fn request_write(shared: &Shared, force: bool) {
     }
 }
 
-fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> ([Option<io::Error>; 2], Duration) {
+/// One publication that was tried.
+struct Flushed {
+    errors: [Option<io::Error>; 2],
+    split: Split,
+    /// When the record was read from the state, on the wall clock and on the monotonic one.
+    ts: f64,
+    read: Instant,
+    /// When the record replaced the live one, unless that failed.
+    placed: Option<Instant>,
+}
+
+/// Publishes the state of now. `None`: an unforced write so soon after the last one is left out.
+fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> Option<Flushed> {
     #[cfg(test)]
     {
         *writer.last_writer.lock().unwrap() = Some(std::thread::current().id());
     }
+    let mut laps = Laps::start();
     let host_ram = read_proc_ram_gb();
+    laps.lap(Part::HostMemory);
     let wall_s = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64());
     let now_unix = wall_s as u64;
 
-    let (payload, holder_note, hbm_used_bytes, phase, record) = {
+    let (payload, holder_note, hbm_used_bytes, phase, record, read) = {
         let mut st = writer.state.lock().unwrap_or_else(|e| e.into_inner());
+        laps.lap(Part::State);
+        let read = Instant::now();
         let t = st.origin.elapsed().as_secs_f64();
         if !force && (t - st.last_write_s) < 0.5 {
-            return ([None, None], Duration::ZERO);
+            return None;
         }
         st.last_write_s = t;
 
@@ -728,17 +762,20 @@ fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> ([Opt
         });
 
         let record = Published { ts: wall_s, request_seq: st.req_seq, gen_tokens: st.gen_tokens };
-        (j, holder, st.hbm_used_bytes, st.phase.clone(), record)
+        (j, holder, st.hbm_used_bytes, st.phase.clone(), record, read)
     };
+    laps.lap(Part::Text);
 
     // Publish the machine copy first, even when the optional job destination fails.
-    let started = Instant::now();
-    let primary = publish(&writer.path, &writer.tmp_path, &payload).err();
+    let primary = publish(
+        &writer.path, &writer.tmp_path, &payload, &mut laps, [Part::Create, Part::Write, Part::Rename],
+    ).err();
+    let placed = primary.is_none().then(Instant::now);
     // TODO(proof #1217): a phase is listed only after a record in that phase replaced the live one.
     if primary.is_none() {
         published.insert(phase, record);
     }
-    let copy = writer.job_copy.as_ref().and_then(|(path, tmp)| publish(path, tmp, &payload).err());
+    let copy = writer.job_copy.as_ref().and_then(|(path, tmp)| publish(path, tmp, &payload, &mut laps, [Part::JobCopy; 3]).err());
     #[cfg(test)]
     writer.note_path_written_for_test();
 
@@ -750,12 +787,20 @@ fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> ([Opt
         holder_note,
     ) {
         note_holder(dir, hp, ht, writer.card_owner.as_deref(), &note, &progress);
+        laps.lap(Part::Holder);
     }
 
-    if let (Some(shm_path), Some(used_bytes)) = (&writer.shm_path, hbm_used_bytes) {
+    write_device_memory(writer, hbm_used_bytes, now_unix);
+    laps.lap(Part::DeviceMemory);
+    Some(Flushed { errors: [primary, copy], split: laps.end(), ts: wall_s, read, placed })
+}
+
+/// The file in memory that names the device memory in use, unless the engine let go of it.
+fn write_device_memory(writer: &Writer, used_bytes: Option<u64>, now_unix: u64) {
+    if let (Some(shm_path), Some(used_bytes)) = (&writer.shm_path, used_bytes) {
         let _access = writer.shm_access.lock().unwrap_or_else(|e| e.into_inner());
         if writer.detached.load(Ordering::Acquire) {
-            return ([primary, copy], started.elapsed());
+            return;
         }
         let mut shm_buf = [0u8; 24];
         shm_buf[0..8].copy_from_slice(&1u64.to_ne_bytes());
@@ -771,15 +816,23 @@ fn flush(writer: &Writer, force: bool, published: &mut PublishedPhases) -> ([Opt
             let _ = fs::set_permissions(shm_path, fs::Permissions::from_mode(0o644));
         }
     }
-    ([primary, copy], started.elapsed())
 }
 
-fn publish(path: &Path, tmp: &Path, payload: &str) -> io::Result<()> {
-    let mut file = fs::File::create_new(tmp)?;
-    let _ = file.set_permissions(fs::Permissions::from_mode(0o666));
-    let result = file.write_all(payload.as_bytes()).and_then(|()| fs::rename(tmp, path));
+/// `parts`: what the time to create, to write and to rename the file counts as.
+fn publish(path: &Path, tmp: &Path, payload: &str, laps: &mut Laps, parts: [Part; 3]) -> io::Result<()> {
+    let created = fs::File::create_new(tmp);
+    if let Ok(file) = &created {
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o666));
+    }
+    laps.lap(parts[0]);
+    let mut file = created?;
+    let written = file.write_all(payload.as_bytes());
+    laps.lap(parts[1]);
+    let result = written.and_then(|()| fs::rename(tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(tmp);
     }
+    drop(file);
+    laps.lap(parts[2]);
     result
 }
