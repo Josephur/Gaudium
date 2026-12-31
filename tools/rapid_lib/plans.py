@@ -340,6 +340,27 @@ def elf_text_section(blob):
     return found[0]
 
 
+def stale_s0(text):
+    """Where a load or store takes S0 right behind a load-unit move into it, or None.
+
+    The card then sees S0 as it was before the move and the simulator does not show it. This is
+    the rule of stale_s0 in gaudium/tests/direct_kernel_sources.rs.
+    """
+    moved = False
+    for at in range(0, len(text) - 31, 32):
+        lo, hi = (int.from_bytes(text[i:i+16], "little") for i in (at, at + 16))
+        # One instruction of an arithmetic and a memory half, or two of a half each.
+        if lo & 1 == 0:
+            halves = [0] if lo >> 2 & 63 == 0x22 else [hi]
+        else:
+            halves = [half if half & 3 == 3 else 0 for half in (lo, hi)]
+        for half in halves:
+            if moved and 0x40 in (half >> 2 & 255, half >> 45 & 255):
+                return at
+            moved = half >> 18 & 31 == 5 and half >> 10 & 255 == 0x40
+    return None
+
+
 def machine_text(blob):
     """Identify actual TPC instructions. Metadata and paths do not make distinct kernels."""
     text = elf_text_section(blob)
@@ -352,6 +373,10 @@ def machine_text(blob):
         raise ValueError(".text is 65,536 bytes (at the 64 KiB / 65,536 B cap; must be strictly < 65,536 B, trim at least 32 B)")
     if size % 32:
         raise ValueError(f".text size {size:,} bytes is not a multiple of 32-byte TPC instruction bundles")
+    at = stale_s0(text)
+    if at is not None:
+        raise ValueError(f".text reads S0 at {at:#x} right behind a load-unit move into it, where the card still has "
+                         "the old value. Use another register or put an instruction between them")
     return text
 
 
@@ -366,9 +391,9 @@ def kernel_files(obj, base):
     # Validate here so plan, prepare-only and live batches reject the same bad record.
     fields = obj["build"].split(maxsplit=3)
     if (len(fields) != 4 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", fields[0])
-            or not re.fullmatch(r"kernels/tpc/[\w.]+\.c", fields[1])
+            or not re.fullmatch(r"kernels/tpc/[\w.]+\.[cs]", fields[1])
             or fields[2] != "tpc-clang"):
-        raise ValueError(f"{target} needs a build record with the full engine commit, kernels/tpc/FILE.c "
+        raise ValueError(f"{target} needs a build record with the full engine commit, kernels/tpc/FILE.c or .s "
                          f"and tpc-clang command. Regenerate with tools/rapid kernel {target} SOURCE.c --out DIR")
     path = base / obj["object"]
     if path.stat().st_size > 2 << 20:

@@ -11,22 +11,91 @@ import sys
 from . import adapter, captures, plans
 
 
+# The assembler runs no preprocessor. It takes a line that starts with # as a comment, so an
+# #include or #if there would vanish without a word.
+UNREAD = re.compile(r"(?:^|[;:])[ \t]*(#[ \t]*(?:include|define|undef|if|ifdef|ifndef|elif|else|endif|pragma)\b"
+                    r"|\.(?:include|incbin)\b[^\n]*)", re.MULTILINE)
+COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.DOTALL)
+
+
+def read_source(path):
+    """Read one edited TPC source, C or assembly."""
+    path = Path(path)
+    if not path.is_file() or path.stat().st_size > 2 << 20 or path.suffix not in (".c", ".s"):
+        raise ValueError(f"{path} must be a .c or .s file below 2 MiB")
+    return path.read_bytes()
+
+
+def one_file(content, name):
+    """Refuse assembly that needs another file. The source digest of a manifest covers this one only.
+
+    An assembly kernel may embed itself, as the pin check of the engine reads its source from the object.
+    """
+    code = COMMENT.sub(lambda m: "\n" * m[0].count("\n") or " ", content.decode("utf-8", errors="replace"))
+    embeds = False
+    for found in UNREAD.finditer(code):
+        if re.fullmatch(rf'\.incbin[ \t]+"{re.escape(name)}"\s*', found[1]):
+            embeds = True
+            continue
+        line = code.count("\n", 0, found.start(1)) + 1
+        raise ValueError(f"line {line} of the assembly source for {name} has {found[1].strip()}. Put everything into one "
+                         f'file without preprocessor lines. The only file it may name is itself, .incbin "{name}"')
+    return embeds
+
+
 def command(root, target):
     """Find the selected source, important when one file builds several kernels."""
     build = root / "obj"
     output = build / "kernels" / target
     lines = subprocess.check_output(["make", "--no-print-directory", "-nB", f"BUILD={build}", str(output)],
                                     cwd=root / "kernels", text=True).splitlines()
-    commands = [shlex.split(line.split(" && ", 1)[1]) for line in lines if " && " in line and " -c " in line]
+    commands = [shlex.split(line.split(" && ", 1)[1]) for line in lines if " && " in line and (" -c " in line or " -cc1as " in line)]
     if len(commands) != 1:
         raise ValueError(f"expected one compiler command for {target}")
     args = commands[0]
-    if args[0] != "tpc-clang" or "-march=gaudi2" not in args or args[-2:] != ["-o", str(output)]:
+    cmd = args[:-2]
+    assembly = cmd[1:2] == ["-cc1as"]
+    options = ("-triple tpc", "-target-cpu gaudi2", "-filetype obj") if assembly else ("-march=gaudi2",)
+    if (cmd[0] != "tpc-clang" or args[-2:] != ["-o", str(output)]
+            or any(f" {option} " not in " ".join(cmd) for option in options)):
         raise ValueError(f"unexpected compiler recipe for {target}")
-    src = args[args.index("-c") + 1]
-    if not plans.NAME.fullmatch(src) or not src.endswith(".c"):
+    src = cmd[-1] if assembly else cmd[cmd.index("-c") + 1]
+    if not plans.NAME.fullmatch(src) or not src.endswith(".s" if assembly else ".c"):
         raise ValueError("expected a single TPC source file")
-    return src, args[:-2]
+    return src, cmd
+
+
+def assembler(root):
+    """The assembler command of this engine's own .s kernels, without the source name."""
+    table = (root / "kernels/tpc/direct_sources.txt").read_text()
+    targets = [f[1] for line in table.splitlines() if (f := line.split()) and f[0] == "object" and f[2].endswith(".s")]
+    found = {tuple(command(root, target)[1][:-1]) for target in targets}
+    if len(found) != 1:
+        raise ValueError(f"expected one assembler recipe in this engine's kernels.mk, found {len(found)}. "
+                         "Choose an engine revision with a .s kernel")
+    return list(found.pop())
+
+
+def place(root, target, suffix, content):
+    """Put an edit into the exported tree. Return the committed source it replaces and its compiler command."""
+    src, cmd = command(root, target)
+    name = src
+    if suffix != Path(src).suffix:
+        if suffix != ".s":
+            raise ValueError(f"{target} is built from the assembly source {src}. Give a .s file")
+        # Hand-scheduled code in the place of a C kernel, with the flags of the engine's assembly kernels.
+        name = target.removesuffix(".o") + ".s"
+        cmd = [*assembler(root), name]
+    if suffix == ".s":
+        one_file(content, name)
+    (root / "kernels/tpc" / name).write_bytes(content)
+    return src, cmd
+
+
+def with_defines(cmd, defines):
+    if defines and cmd[1] == "-cc1as":
+        raise ValueError("a .s source takes no -D selectors. Write one file for each version")
+    return [*cmd, *defines]
 
 
 def compile_one(compiler, root, cmd, output):
@@ -71,22 +140,19 @@ def build(args, tree, rev, compiler):
             subprocess.run(["tar", "-xf", "-", "-C", str(root)], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise ValueError("could not export kernel sources")
-        src, cmd = command(root, args.target)
         built = root / "edits"
         built.mkdir()
         variants = []
         seen = {}
         for source in sources:
-            if not source.is_file() or source.stat().st_size > 2 << 20 or source.suffix != ".c":
-                raise ValueError(f"{source} must be a .c file below 2 MiB")
-            content = source.read_bytes()
-            (root / "kernels/tpc" / src).write_bytes(content)
+            content = read_source(source)
+            src, cmd = place(root, args.target, source.suffix, content)
             for flags in defines:
                 name = f"k{len(variants)+1:02d}"
                 obj = built / (name + ".o")
-                copy = built / (name + ".c")
+                copy = built / (name + source.suffix)
                 copy.write_bytes(content)
-                invocation = [*cmd, *flags]
+                invocation = with_defines(cmd, flags)
                 pin = compile_one(compiler, root, invocation, obj)
                 if pin in seen:
                     raise ValueError(f"{name} compiles to the same code as {seen[pin]}. Remove one or change the source")
@@ -105,10 +171,10 @@ def changes(args, tree, rev, compiler):
     commit = adapter.revision(tree, args.commit)
     parent = adapter.revision(tree, commit + "^")
     paths = adapter.git(tree, "diff", "--name-only", parent, commit, "--", "kernels").decode().splitlines()
-    edited = {Path(x).name for x in paths if x.startswith("kernels/tpc/") and x.endswith(".c")}
+    edited = {Path(x).name for x in paths if x.startswith("kernels/tpc/") and x.endswith((".c", ".s"))}
     extra = set(paths) - {"kernels/tpc/" + x for x in edited} - {"kernels/tpc/direct_sources.txt"}
     if extra or not edited:
-        raise ValueError("expected TPC .c edits with unchanged headers and recipes. Use kernel for an individual source")
+        raise ValueError("expected TPC .c or .s edits with unchanged headers and recipes. Use kernel for an individual source")
     table = adapter.git(tree, "show", rev + ":kernels/tpc/direct_sources.txt").decode()
     targets = [(f[1],f[2]) for line in table.splitlines()
                if (f := line.split()) and f[0] == "object" and f[2] in edited]
@@ -143,6 +209,9 @@ def changes(args, tree, rev, compiler):
             content = adapter.git(tree, "show", commit + ":" + path)
             (root/path).write_bytes(content)
             (saved/name).write_bytes(content)
+            read_source(saved/name)
+            if name.endswith(".s"):
+                one_file(content, name)
         variants = []
         for target, src in targets:
             name, cmd = command(root, target)

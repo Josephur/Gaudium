@@ -197,8 +197,8 @@ def verified_kernels(entry, *, force=False, require_sources=False):
                 raise ValueError(f"recorded source file for {target} not found: {cand}")
         elif require_sources:
             raise ValueError(
-                f"kernel {target} was tried as a precompiled .o without a recorded .c source; "
-                "re-run with the .c source so promote can copy it into kernels/tpc/"
+                f"kernel {target} was tried as a precompiled .o without a recorded source; "
+                "re-run with the .c or .s source so promote can copy it into kernels/tpc/"
             )
         checked.append({
             "target": target,
@@ -226,10 +226,10 @@ def _plan_export_source_names(items):
             cand = base
         else:
             stem = k["target"].removesuffix(".o")
-            cand = f"{stem}.c"
+            cand = f"{stem}{k['source'].suffix}"
             idx = 2
             while cand in used:
-                cand = f"{stem}-{idx}.c"
+                cand = f"{stem}-{idx}{k['source'].suffix}"
                 idx += 1
         used.add(cand)
         assigned.append(cand)
@@ -290,7 +290,7 @@ def export_kernels(ledger_path, selector, out_dir, *, force=False, session_id=""
         "",
         "> **Pin authentication rule:** Exported `.o` objects from a live session cannot be laid over `--kernels` "
         "of an already-built release because the engine refuses any object whose `.text` SHA-384 differs from its "
-        "Rust pin. Promote the `.c` sources into a worktree (`tools/rapid live promote`), update pins and "
+        "Rust pin. Promote the sources into a worktree (`tools/rapid live promote`), update pins and "
         "`kernels/tpc/direct_sources.txt`, and build a staged binary (`g2r stage <worktree> --quick`).",
         "",
         "| Target | .text (B) | .text SHA-384 Pin | Object SHA-256 | Source |",
@@ -1099,7 +1099,7 @@ def _apply_pin_edits(worktree, planned):
 
 
 def _stage_kernels_for_sibling_build(wt, planned_sources, tmp_root):
-    """Copy worktree kernels/ into tmp_root and overlay winning .c files without touching wt."""
+    """Copy worktree kernels/ into tmp_root and overlay winning sources without touching wt."""
     dst_kernels = Path(tmp_root) / "kernels"
     shutil.copytree(
         Path(wt) / "kernels",
@@ -1111,7 +1111,7 @@ def _stage_kernels_for_sibling_build(wt, planned_sources, tmp_root):
 
 
 def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, session_id=""):
-    """Copy winning .c sources into worktree, update exact Rust .text pin sites + direct_sources.txt, and list affected families (#1407)."""
+    """Copy winning .c or .s sources into worktree, update exact Rust .text pin sites + direct_sources.txt, and list affected families (#1407)."""
     ledger = find_ledger(ledger_path)
     entry = lookup_try(ledger, selector)
     items = verified_kernels(entry, force=force, require_sources=True)
@@ -1129,6 +1129,13 @@ def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, 
         canonical_src = obj_to_source.get(target)
         if not canonical_src:
             raise ValueError(f"target {target} is not listed in {wt / 'kernels/tpc/direct_sources.txt'}")
+        if k["source"].suffix != Path(canonical_src).suffix:
+            raise ValueError(
+                f"{target} is built from {canonical_src} and the winning source is {k['source'].name}. "
+                f"Promote does not change the language of a kernel. Add the source as kernels/tpc/{Path(target).stem}"
+                f"{k['source'].suffix}, change the rule of {target} in kernels/tpc/kernels.mk, then update its Rust pin "
+                f"to {k['text_sha384']} and refresh direct_sources.txt with the direct_kernel_sources test"
+            )
         prev = planned_sources.get(canonical_src)
         if prev is not None and prev["source_sha256"] != k["source_sha256"]:
             raise ValueError(
@@ -1239,7 +1246,7 @@ def promote_try(ledger_path, selector, worktree, *, compiler=None, force=False, 
                     f"(families: {', '.join(sib_families) or 'unknown'}) — rebuild kernels and update its pin"
                 )
 
-    # Preflight EVERY proposed Rust edit (including every sibling sharing an edited .c source)
+    # Preflight EVERY proposed Rust edit (including every sibling sharing an edited source)
     # and the full direct_sources.txt manifest BEFORE modifying any file (#1452, #1458).
     all_affected_targets = set(promoted_targets) | {sib for _, sib in sibling_list}
     planned_edits = plan_pin_edits(wt, scan, target_new_pins, moved_targets=all_affected_targets)
@@ -1320,7 +1327,7 @@ def format_promote_report(rep):
             f"{len(k['families'])} family/module(s) — {fams}"
         )
     if rep["siblings"]:
-        lines.append("  Sibling objects sharing the edited .c source:")
+        lines.append("  Sibling objects sharing the edited source:")
         for s in rep["siblings"]:
             state = f"updated pin {s['new_pin'][:12]}" if s["updated"] else "NEEDS REBUILD + PIN UPDATE"
             fams = ", ".join(s["families"]) or "unknown"
