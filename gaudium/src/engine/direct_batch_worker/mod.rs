@@ -256,7 +256,7 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     both(served.map(drop), closed.map_err(|e| format!("Direct batch close: {e}"))).map_err(|e| e.to_string())
 }
 
-/// Human-readable representation of a worker wire version (`G4DRAW06`, or hex if non-ASCII).
+/// Human-readable representation of a worker wire version (`G4DRAW07`, or hex if non-ASCII).
 pub(super) fn format_wire_version(version: u64) -> String {
     let bytes = version.to_le_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic()) {

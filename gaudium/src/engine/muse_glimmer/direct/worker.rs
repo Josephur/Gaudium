@@ -17,7 +17,7 @@ use super::batch::BatchLaneServer;
 use crate::engine::direct_batch_worker::{self, BatchLaneAdmit, Stepped, Environment, Features, WorkerProfile};
 
 const BATCH: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"MGBDRAW2"),
+    version: u64::from_le_bytes(*b"MGBDRAW3"),
     worker_arg: "--mg-direct-worker",
     long_name: "Muse Glimmer Direct batch",
     short_name: "Muse Glimmer",

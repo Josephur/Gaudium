@@ -42,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"IK2DRAF2"),
+    version: u64::from_le_bytes(*b"IK2DRAF3"),
     worker_arg: "--ik2-direct-worker",
     long_name: "Inkling 2 Direct",
     short_name: "Inkling 2",
@@ -913,7 +913,7 @@ pub fn serve_worker() -> Reply<()> {
 
 #[test]
 fn the_worker_profile_is_its_own() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAF2"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"IK2DRAF3"));
     assert_eq!(PROFILE.worker_arg, "--ik2-direct-worker");
     assert!(PROFILE.environment == Environment::Routed && PROFILE.dense_conversion);
 }

@@ -18,6 +18,9 @@ use std::{
 const MAX_TEXT: usize = 48 * 1024;
 /// Rows of one readout group: the widest committed block of a step.
 pub(crate) const MAX_GROUP: usize = 16;
+/// Host steering can score the full speculative block, including the bonus token.
+/// Firmware radar and probe groups retain their smaller bound.
+const MAX_STEER_ROWS: usize = crate::engine::shared::spec::SPEC_MAX_ROWS as usize;
 
 fn bad(why: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
@@ -346,7 +349,7 @@ pub(crate) fn write_items(
                 };
                 let n_layers = first_row.len();
                 if (!grouped && rows != 1)
-                    || rows > MAX_GROUP
+                    || rows > MAX_STEER_ROWS
                     || n_layers == 0
                     || n_layers > fw::MAX_STEER_LAYERS as usize
                     || s.norm.len() != rows
@@ -435,7 +438,8 @@ pub(crate) struct Expect {
 // No rejected proposal owns a readout.
 pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Result<Item> {
     let (base, step, rows) = (e.base, e.step, e.rows);
-    if !(1..=MAX_GROUP).contains(&rows) || get(input)? != step {
+    let limit = if kind == Kind::Steer { MAX_STEER_ROWS } else { MAX_GROUP };
+    if !(1..=limit).contains(&rows) || get(input)? != step {
         return Err(bad("worker readout step mismatch"));
     }
     let expected = base
@@ -513,7 +517,7 @@ pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Re
             if n_layers == 0 {
                 return Err(bad("empty Direct steering layer count"));
             }
-            if e.grouped && count(input, MAX_GROUP)? != rows {
+            if e.grouped && count(input, MAX_STEER_ROWS)? != rows {
                 return Err(bad("Direct steering row count mismatch"));
             }
             let mut read_mask = vec![0u8; n_layers];
@@ -661,6 +665,23 @@ mod tests {
             prompt: false,
             reading: None,
         })
+    }
+
+    #[test]
+    fn steering_accepts_a_full_draft_step_including_the_bonus_token() {
+        for rows in [17, MAX_STEER_ROWS] {
+            let mut wire = Vec::new();
+            write_frames(&mut wire, &tap_with(vec![steer(rows)]), true, tag).unwrap();
+            let mut input = &wire[1..];
+            let Item::Steer(frame) = read_frame(&mut input, Kind::Steer, expect(rows, true)).unwrap() else {
+                panic!("expected steering");
+            };
+            assert_eq!((frame.dot.len(), frame.norm.len(), frame.alpha.len()), (rows, rows, rows));
+            assert!(input.is_empty());
+            assert!(read_frame(&mut &wire[1..], Kind::Steer, expect(rows - 1, true)).is_err());
+        }
+        let mut wire = Vec::new();
+        assert!(write_frames(&mut wire, &tap_with(vec![steer(MAX_STEER_ROWS + 1)]), true, tag).is_err());
     }
 
     #[test]

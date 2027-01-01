@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW06"),
+    version: u64::from_le_bytes(*b"G4DRAW07"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW06"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW07"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
     }

@@ -13,7 +13,7 @@ use crate::engine::shared::spec::SpecInfo;
 use std::path::Path;
 
 const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"Q4BDRAW3"),
+    version: u64::from_le_bytes(*b"Q4BDRAW4"),
     worker_arg: "--q4-direct-batch-worker",
     long_name: "Qwen4 Direct batch",
     short_name: "Q4",
@@ -156,7 +156,7 @@ pub fn serve_worker() -> Reply<()> {
 
 #[test]
 fn batch_wire_qwen4_profile_preserved() {
-    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"Q4BDRAW3"));
+    assert_eq!(PROFILE.version, u64::from_le_bytes(*b"Q4BDRAW4"));
     assert_eq!(PROFILE.worker_arg, "--q4-direct-batch-worker");
     assert_eq!(PROFILE.long_name, "Qwen4 Direct batch");
     assert_eq!(PROFILE.short_name, "Q4");

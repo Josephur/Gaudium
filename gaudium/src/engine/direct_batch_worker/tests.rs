@@ -2505,22 +2505,22 @@ fn proxy_generate_and_serve_lanes_answer_row_logprob_for_unmasked_and_masked_req
     }
 }
 
-/// A mismatch between parent and worker wire versions (for example G4DRAW05 vs G4DRAW06) is
+/// A mismatch between parent and worker wire versions (for example G4DRAW06 vs G4DRAW07) is
 /// refused in both directions at the start, before any card is opened, with a clear message naming
 /// both versions.
 #[test]
 fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
     let old_profile = WorkerProfile {
-        version: u64::from_le_bytes(*b"G4DRAW05"),
+        version: u64::from_le_bytes(*b"G4DRAW06"),
         ..crate::engine::gemma4::direct::worker::PROFILE
     };
     let new_profile = crate::engine::gemma4::direct::worker::PROFILE;
-    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW06"));
+    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW07"));
 
     // Both open-frame directions: old parent -> new worker, and new parent -> old worker.
     for (label, parent_prof, worker_prof, want_got, want_exp) in [
-        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW05", "G4DRAW06"),
-        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW06", "G4DRAW05"),
+        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW06", "G4DRAW07"),
+        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW07", "G4DRAW06"),
     ] {
         let (a, b) = UnixStream::pair().unwrap();
         let opened = Arc::new(AtomicBool::new(false));
@@ -2553,7 +2553,7 @@ fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
     // Also cover the parent's READY check if a mismatched peer ever replies READY with an old version.
     let err = check_wire_version(new_profile, old_profile.version).unwrap_err();
     assert!(
-        err.contains("incompatible") && err.contains("G4DRAW05") && err.contains("G4DRAW06"),
+        err.contains("incompatible") && err.contains("G4DRAW06") && err.contains("G4DRAW07"),
         "READY version check mismatch text unclear: {err}"
     );
     assert!(check_wire_version(new_profile, new_profile.version).is_ok());
