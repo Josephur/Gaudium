@@ -87,6 +87,8 @@ impl Trials {
     /// Steps in a row that kept all their drafts, behind which the next longer count is tried. Fewer try too often in text
     /// that keeps some drafts.
     const FULL: u32 = 3;
+    /// The same for a longer count whose programs must be prepared for the trial. That may take as long as ten steps.
+    const FULL_COLD: u32 = 6;
     /// The most that longer steps may lose against the shorter ones: as much as drafts may lose against plain steps.
     pub const PURSE: f64 = DraftBudget::START;
     /// The most that may be owed where a step is prepared: about three preparations, as many as a reply needs that begins
@@ -142,14 +144,12 @@ impl Trials {
     }
 
     /// Whether a run of full steps with `n` drafts, which make `rate` tokens a millisecond, tries `m` next: if that could
-    /// win against them, all that must be prepared included. What is prepared has to pay within as many tokens as the run
-    /// has made: that is what it says of how long such text goes on. Copied words at the start of a story are no reason to
-    /// prepare for the whole reply.
+    /// win against them, all that must be prepared included. What is prepared has to pay within half of what is left: the
+    /// text may turn anywhere in it. Late in a reply a preparation that only pays if all of the rest is kept is a loss.
     pub fn longer(&self, n: u64, m: u64, left: usize, rate: f64, cost: &dyn Fn(u64, f64) -> StepCost) -> bool {
         let cold = cost(m, m as f64 + 1.0).cold > 0.0;
-        let run = self.last == n && self.full >= Self::FULL;
-        let over = if cold { left.min((self.full as usize).saturating_mul(n as usize + 1)) } else { left };
-        run && (!cold || self.purse >= Self::PURSE) && self.may(m, left, cost) && Self::wins(m, over, rate, cost)
+        let run = self.last == n && self.full >= if cold { Self::FULL_COLD } else { Self::FULL };
+        run && (!cold || self.purse >= Self::PURSE) && self.may(m, left, cost) && Self::wins(m, if cold { left.div_ceil(2) } else { left }, rate, cost)
     }
 
     /// Whether steps with `m` drafts could make clearly more tokens a millisecond than `rate`.
@@ -259,20 +259,21 @@ mod tests {
     fn a_run_that_keeps_all_its_drafts_tries_more_of_them() {
         // (300 ms: too dear for all that is expected of 5 drafts, though not for the best that they can do)
         let dear = |n: u64| if n == 5 { 300.0 } else { 0.0 };
-        let cold = costs(250, &dear, &dear);
-        let run = 80;
-        assert_eq!([1, Trials::FULL, 20, run].map(|n| kept_two(n).choose(7, 250, &cold)), [2, 2, 2, 5]);
-        assert_eq!(kept_two(run).choose(4, 250, &cold), 2);
+        let long = 1000;
+        let cold = costs(long, &dear, &dear);
+        let run = Trials::FULL_COLD;
+        assert_eq!([1, run - 1, run, run + 1].map(|n| kept_two(n).choose(7, long, &cold)), [2, 2, 5, 5]);
+        assert_eq!(kept_two(run).choose(4, long, &cold), 2);
         let other = || {
             let mut b = DraftBudget::new(&[5, 2]).unwrap();
             (0..20).for_each(|_| b.saw(2, 2, Some(price(2))));
             b
         };
-        assert_eq!([other(), other().looking()].map(|b| b.choose(7, 250, &cold)), [2; 2]);
+        assert_eq!([other(), other().looking()].map(|b| b.choose(7, 250, &costs(250, &dear, &dear))), [2; 2]);
         for (n, had) in [(2, 1), (0, 0)] {
             let mut b = kept_two(run);
             saw(&mut b, n, had, on_time(n));
-            assert_eq!(b.choose(7, 250, &cold), 2, "behind {had} of {n}");
+            assert_eq!(b.choose(7, long, &cold), 2, "behind {had} of {n}");
         }
         let after = |full: u32| Trials { base: 2, last: 2, full, ..Trials::default() };
         let warm = costs(250, NONE, NONE);
@@ -280,25 +281,24 @@ mod tests {
         // the purse pays for one that brings nothing, and a preparation waits for a full one and for all that is owed
         let loss = (MS[5] - MS[2]) / MS[0];
         assert_eq!([loss.next_down(), loss].map(|purse| Trials { purse, ..after(run) }.longer(2, 5, 250, 0.1, &warm)), [false, true]);
-        assert_eq!([Trials::PURSE.next_down(), Trials::PURSE].map(|purse| Trials { purse, ..after(run) }.longer(2, 5, 250, 0.1, &cold)), [false, true]);
+        assert_eq!([Trials::PURSE.next_down(), Trials::PURSE].map(|purse| Trials { purse, ..after(run) }.longer(2, 5, long, 0.1, &cold)), [false, true]);
         assert_eq!([Trials::OWED_LONGER.next_up(), Trials::OWED_LONGER].map(|longer| Trials { longer, ..after(run) }.may(5, 250, &cold)), [false, true]);
         assert_eq!([Trials::OWED.next_up(), Trials::OWED].map(|owed| Trials { owed, ..after(run) }.may(5, 250, &cold)), [false, true]);
     }
 
-    /// A longer count that must be prepared has to win that back within as many tokens as the run has made, whatever is left
-    /// of the reply: twice the preparation asks for a run twice as long. One that is prepared is tried behind a short run.
+    /// A longer count that must be prepared has to win that back within half of what is left of the reply. One that is
+    /// prepared may use all of it.
     #[test]
-    fn a_preparation_is_paid_by_as_many_tokens_as_the_run_made() {
-        let full = 3.0 / MS[2];
-        let after = |full: u32| Trials { base: 2, last: 2, full, ..Trials::default() };
-        let tries = |run: u32, left: usize, ms: f64| after(run).longer(2, 5, left, full, &costs(left, &|n| if n == 5 { ms } else { 0.0 }, &|n| if n == 5 { ms } else { 0.0 }));
-        for left in [120, 250, 100_000] {
-            assert_eq!([6, 17, 18].map(|run| tries(run, left, 60.0)), [false, false, true], "{left}");
-            assert_eq!([18, 35, 36].map(|run| tries(run, left, 120.0)), [false, false, true], "{left}");
-            assert!(tries(Trials::FULL, left, 0.0) && !tries(Trials::FULL - 1, left, 0.0));
-        }
-        // and never by more than the reply has left
-        assert!(!tries(1000, 40, 60.0) && tries(1000, 250, 60.0));
+    fn a_preparation_pays_within_half_of_the_rest() {
+        let after = |left: usize, ms: f64| {
+            let of = |n: u64| if n == 5 { ms } else { 0.0 };
+            let cost = costs(left, &of, &of);
+            Trials { base: 2, last: 2, full: Trials::FULL_COLD, ..Trials::default() }.longer(2, 5, left, 3.0 / MS[2], &cost)
+        };
+        // (54 tokens at 23.84 ms for six and 60 ms before them are 15 % quicker than at 17.57 ms for three, 53 are not)
+        assert!(Trials::wins(5, 54, 3.0 / MS[2], &costs(54, &|_| 60.0, &|_| 60.0)) && !Trials::wins(5, 53, 3.0 / MS[2], &costs(53, &|_| 60.0, &|_| 60.0)));
+        assert_eq!([53, 54, 106, 107].map(|left| after(left, 60.0)), [false, false, false, true]);
+        assert_eq!([3, 12].map(|left| after(left, 0.0)), [false, true]);
     }
 
     /// Nothing is prepared that loses against another choice even if it keeps every draft: not against the shorter step,

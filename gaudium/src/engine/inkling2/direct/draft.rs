@@ -307,10 +307,12 @@ pub(super) mod tests {
 
     // How many of 7 drafts each token of two replies kept that a card wrote behind code of 32,754 and 65,522 tokens, 14
     // before the end of a context length.
+    const AT_8K: &str = "321110103210654321432173777777777776577577777777777777777777777777765432321177777767777676654317777777654777777321076543777777777777765432777777777777543543277654321253210433707776573432777777666577777777777777776543777776543777777775432100777777777777654";
     const AT_32K: &str = "010100543210054321035232143254777777777777765770777777777777777777777777777777754476777777765437777777765477777777176543277777777477777654277777654321077776477777654343217776747632321037765432104374777776543210707776543260654321767777654327754343277777776";
     const AT_64K: &str = "010106543210154321065432143214777777777777765770777777777777777777777777777777767476777777765431177777765477777777177653377777777454377654710777654321077776477777654354217777777732132107767477177777777777777777777777654766532277777776654516543210221076543";
     /// Milliseconds of steps of 1, 2, 4 and 8 rows, measured before the end of the context length and behind it.
     type Times = [[f64; 4]; 2];
+    const MS_8K: Times = [[8.18, 11.53, 14.5, 20.45], [8.28, 11.58, 14.6, 20.5]];
     const MS_32K: Times = [[8.86, 12.50, 15.5, 21.45], [9.13, 12.96, 15.88, 22.06]];
     const MS_64K: Times = [[9.37, 12.9, 15.5, 22.57], [10.03, 14.0, 17.57, 23.84]];
 
@@ -373,7 +375,10 @@ pub(super) mod tests {
     fn recorded_code_finds_its_drafts_however_slow_the_host() {
         // The slowest host's tokens a second without preparations, and the mean milliseconds with them. Main before #1534:
         // 108, 108, 108 and 226 at 32K, 204, 226, 100 and 204 at 64K.
-        let floors = [(&[5, 2][..], [[226.0, 1325.0], [204.0, 1465.0]]), (&[6, 4], [[236.0, 1280.0], [223.0, 1365.0]]), (&[4, 1], [[190.0, 1535.0], [179.0, 1640.0]]), (&COUNTS, [[256.0, 1195.0], [238.0, 1295.0]])];
+        // (4,1 at 32K took a mean of 1,535 ms at most while the first draft needed a margin too. Without it a reply may prepare one draft
+        // before four: 1,575 ms here. On the card 1,442, 1,457 and 1,494 ms for 1,407 to 1,417, and 1,885 in a load whose host
+        // stalled, where main took 1,621 to 2,576. What that buys: `the_first_draft_of_code_needs_no_margin`.)
+        let floors = [(&[5, 2][..], [[226.0, 1325.0], [204.0, 1465.0]]), (&[6, 4], [[236.0, 1280.0], [223.0, 1365.0]]), (&[4, 1], [[190.0, 1580.0], [179.0, 1640.0]]), (&COUNTS, [[256.0, 1195.0], [238.0, 1295.0]])];
         for (counts, floors) in floors {
             for ((text, chunks, ms), [least, most]) in [(AT_32K, [8, 12], &MS_32K), (AT_64K, [16, 24], &MS_64K)].into_iter().zip(floors) {
                 let of = || DraftBudget::new(counts).unwrap().trying();
@@ -382,6 +387,21 @@ pub(super) mod tests {
                 let mean = all.iter().flatten().sum::<f64>() / all.len() as f64;
                 assert!(rate >= least && mean <= most, "{counts:?}, {chunks:?} chunks: {rate:.1} tokens a second, {mean:.0} ms with preparations");
             }
+        }
+    }
+
+    /// Code at 8,178 tokens keeps a draft in each of its first steps, 14 tokens before a context length ends. Nothing is
+    /// prepared there, so a plain step costs a preparation as well. With 15 % of margin on the first draft the request took
+    /// plain steps to the end of that length, and 4,1 wrote 4.1 % slower than main before #1534 on the card, 0.9 % since. The same
+    /// choice costs code at 32,754 tokens, whose first drafts fail, up to 5 %: at the first token nothing tells the two apart.
+    #[test]
+    fn the_first_draft_of_code_needs_no_margin() {
+        let kept = |i: usize| usize::from(AT_8K.as_bytes()[i] - b'0');
+        for h in hosts() {
+            let of = || DraftBudget::new(&[4, 1]).unwrap();
+            let [with, without] = [of().trying(), of()].map(|b| replay(b, &kept, [2, 3], &MS_8K, h, 14).iter().sum::<f64>());
+            // (with the margin up to 2.7 % longer)
+            assert!(with <= 1.01 * without, "{h:?}: {with:.0} ms, {without:.0} without trials");
         }
     }
 
