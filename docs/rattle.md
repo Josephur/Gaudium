@@ -97,6 +97,18 @@ Every difference fails the run: a new failure, a known failure that passes or fa
 
 `tools/check-native --unit-tests` runs the same command after the host contracts. Without that option neither the host check nor hosted CI runs these tests.
 
+### Linting with OpenRattle
+
+`tools/rattle/native lint` runs `rattle lint` across the inner crates (`decisions`, `files`, `text`, `both`, `base`, `pictures`, `video`, `card`), the `engine` crate across all three program feature sets (`release`, `rapid-stage`, `rapid-family`), the three executables (`bins`), and the standalone host contracts (`contracts`). Each crate and binary is checked both without `--tests` and with `--tests` (unless `--no-tests` is passed), and any warning or parse error fails the command.
+
+```sh
+export RATTLE_HOME=/path/to/openrattle/rattle
+tools/rattle/native lint                  # all 38 passes across crates, binaries and contracts
+tools/rattle/native lint engine video     # selected targets only
+```
+
+Because `rattle lint` parses staged sources without reading standard-library interfaces or linking foreign objects, `tools/rattle/native lint` verifies the OpenRattle checkout and compiler in `prove` mode and requires neither built Bazel stdlib artifacts nor `--sdk`. `tools/check-native --lint` runs the same command after the host contracts. `rattle lint` is syntax-only and does not replace `RUSTFLAGS=-Dwarnings cargo check --locked --all-targets` for type-checked dead-code warnings.
+
 ### How `tools/rattle/cargo` and `tools/rattle/join-cc` Work
 
 1. `tools/rattle/cargo` validates the OpenRattle checkout via `tools/rattle/identity.py --mode build` and builds a content-based cache key covering `gaudium/rattle/rt/{src,proofs,BUILD.bazel,MODULE.bazel}`, `gaudium/rattle/{Cargo.toml,build.rs,src}`, `tools/rattle/*`, the OpenRattle commit, compiler SHA-256, aggregate stdlib SHA-256, Cargo feature (`rattle` vs. `rattle-trial`), and `RATTLE_TABLE_SPACE`.

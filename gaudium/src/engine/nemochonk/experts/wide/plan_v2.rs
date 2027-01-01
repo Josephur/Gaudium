@@ -566,13 +566,12 @@ pub fn v2_compact_route_reason(
     }
     let ok0 = crate::decisions::v2_moe_pair_supports_compact(c0, c0, slot_rows);
     let ok1 = crate::decisions::v2_moe_pair_supports_compact(c1, c1, slot_rows);
-    if ok0 != ok1 || (c0 != c1 && (ok0 || ok1 || c0 != 0 && c1 != 0)) {
-        if ok0 != ok1
+    if (ok0 != ok1 || (c0 != c1 && (ok0 || ok1 || c0 != 0 && c1 != 0)))
+        && (ok0 != ok1
             || crate::decisions::v2_moe_pair_supports_compact(c0, c0, 32)
-                != crate::decisions::v2_moe_pair_supports_compact(c1, c1, 32)
-        {
-            return "static_asymmetric_caps";
-        }
+                != crate::decisions::v2_moe_pair_supports_compact(c1, c1, 32))
+    {
+        return "static_asymmetric_caps";
     }
     if slot_rows > 32 && crate::decisions::v2_moe_pair_supports_compact(c0, c1, 32) {
         return "static_missing_rows_128";

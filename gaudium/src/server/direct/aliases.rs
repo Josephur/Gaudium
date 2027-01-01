@@ -706,10 +706,8 @@ pub(super) fn takes_taps(cfg: &ServerConfig, id: &str) -> bool {
     let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
     let staged = crate::engine::direct_owner::routed_nic_root().is_some();
     entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| {
-        if s.family == ModelFamily::NemoChonk {
-            if super::super::stage_cards_of(cfg, id) != Ok(1) {
-                return false;
-            }
+        if s.family == ModelFamily::NemoChonk && super::super::stage_cards_of(cfg, id) != Ok(1) {
+            return false;
         }
         has_taps(s.family, lanes, embeds(cfg, id), staged)
     })

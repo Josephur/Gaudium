@@ -1674,7 +1674,7 @@ mod tests {
             &mut tracker,
             &[Lbf16Projection {
                 m: 1,
-                a: a,
+                a,
                 matrix: &matrix,
                 output: Lbf16Output::Contiguous(c),
                 after_a: &[],
@@ -1806,7 +1806,7 @@ mod tests {
                 &mut tracker,
                 &[Lbf16Projection {
                     m: 1,
-                    a: a,
+                    a,
                     matrix: mat,
                     output: Lbf16Output::Contiguous(c),
                     after_a: &[],
@@ -1896,7 +1896,7 @@ mod tests {
                 tracker,
                 &[Lbf16Projection {
                     m: 1,
-                    a: a,
+                    a,
                     matrix: mat,
                     output: Lbf16Output::Contiguous(c),
                     after_a: &[],
