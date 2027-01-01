@@ -275,6 +275,10 @@ impl DraftBudget {
         let (mut fewest, mut unready) = (0, 0);
         // (where one is there, it is tried again as soon as the balance pays for it, and no other is prepared for that)
         let none = self.trials.is_some() && !self.counts.iter().any(|&n| n <= room && cost(n, 1.0).prepare == 0.0);
+        // (where nothing is prepared, one preparation is paid for whichever step is next. The margin is for a dearer one, and for
+        // the wrong one of two: a count that takes about as long to prepare as the plain step, and is the only one that could
+        // win at this context length, needs none)
+        let sure = |n: u64| none && plain.prepare > 0.0 && cost(n, 1.0).prepare <= Self::GAIN * plain.prepare && self.trials.as_ref().is_some_and(|t| !self.counts.iter().any(|&m| m != n && m <= room && t.may(m, left, cost)));
         for &n in self.counts.iter().filter(|&&n| n <= room) {
             let tokens = self.tokens(n, left);
             let step = cost(n, tokens);
@@ -284,7 +288,7 @@ impl DraftBudget {
             }
             let mut rate = tokens / step.each();
             if step.prepare > 0.0 {
-                rate /= Self::GAIN;
+                rate /= if sure(n) { 1.0 } else { Self::GAIN };
                 if none && Trials::wins(n, left, least, cost) {
                     unready = n;
                 }
@@ -404,6 +408,38 @@ impl DraftBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first step of a reply that begins 14 tokens before a context length ends, where nothing is prepared: one
+    /// preparation is paid whichever step runs, so a single draft needs no margin over the plain step where no other count
+    /// could win there. Lists with a count that is dearer to prepare, or that could win, keep the margin.
+    #[test]
+    fn a_first_step_is_prepared_by_what_it_makes() {
+        // (rows of the step, its milliseconds and those of its preparation, as measured at 8,178 tokens)
+        let of = |n: u64| match n {
+            0 => (1, 8.22, 40.0),
+            1 => (2, 11.52, 44.0),
+            2 | 3 => (4, 14.2, 52.0),
+            _ => (8, 20.5, 68.0),
+        };
+        let first = |counts: &[u64], plain_ready: bool, end: usize| {
+            let cost = |n: u64, tokens: f64| {
+                let (rows, ms, prepare) = of(n);
+                let here = end - rows + 1;
+                let prepare = if n == 0 && plain_ready { 0.0 } else { prepare };
+                let block = if n == 0 { 0.0 } else { 7.0 };
+                StepCost { ms, prepare, cold: prepare + block, steps: (here as f64 / tokens).clamp(1.0, 64.0), timed: true, here }
+            };
+            let b = DraftBudget::new(counts).unwrap();
+            (b.clone().trying().choose(7, 256, &cost), b.choose(7, 256, &cost))
+        };
+        assert_eq!(first(&[4, 1], false, 14).0, 1, "one draft makes more tokens a millisecond than the plain step");
+        assert_eq!(first(&[4, 1], true, 14).0, 0, "a ready plain step costs no preparation");
+        for counts in [&[5, 2][..], &[6, 4], &[7, 3, 1]] {
+            assert_eq!(first(counts, false, 14).0, 0, "{counts:?} keep the margin");
+        }
+        // a request without trials knows nothing of it
+        assert_eq!(first(&[4, 1], false, 14).1, 0);
+    }
 
     /// Milliseconds of steps with 0, 1, 3 and 7 drafts at 131,072 tokens, as measured.
     fn ms(n: u64) -> f64 {
