@@ -391,6 +391,10 @@ impl<'k> Flow<'k> {
         } else {
             None
         };
+        eprintln!(
+            "image flow precision={} native_fp8={} lanes={} matrix_attention={} replay={}",
+            model.precision(), model.native_fp8(), model.lanes, files.matrix, files.replay
+        );
         Ok(Self {
             attention,
             replay: files.replay,
@@ -963,6 +967,7 @@ impl Device<'_> {
             && self.model.lanes == 1
             && self.mod_row.is_none()
             && p.kv.iter().all(|kv| kv.rows <= BANK);
+        self.programs.begin_step(step);
         for (i, kv) in p.kv.iter().enumerate() {
             self.layer(i, n, Some(kv), None)?;
             if let Some(bytes) = trace.as_mut() {
@@ -970,7 +975,10 @@ impl Device<'_> {
             }
         }
         self.programs.active = false;
-        self.output_rows(n, step, delta, None)
+        self.programs.layers_done();
+        self.output_rows(n, step, delta, None)?;
+        self.programs.step_done();
+        Ok(())
     }
 
     fn trace_row(&mut self, at: usize, bytes: &mut Vec<u8>) -> Result<()> {

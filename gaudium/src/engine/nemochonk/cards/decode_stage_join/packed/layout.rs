@@ -1,6 +1,6 @@
 //! Keys, safety validation, and fixed HBM control slab for packed multi-lane writing steps.
 
-use super::super::layout::{HeadLogitsLayout, HeadPick};
+use super::super::layout::{HeadLogitsLayout, HeadPick, V2MoeBlockCounts};
 use crate::engine::direct_prefix::release;
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, StageDecodeUnit};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
@@ -525,6 +525,7 @@ pub(crate) struct CachedPackedWritingProgram {
     pub head_logits: Option<Span>,
     pub head_layout: HeadLogitsLayout,
     pub head_pick: Option<HeadPick>,
+    pub v2_moe_counts: V2MoeBlockCounts,
     pub total_nodes: usize,
     pub command_pages: usize,
 }

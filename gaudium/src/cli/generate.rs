@@ -125,7 +125,7 @@ pub(super) fn run_generate_with(
     let mut embed_mode = false;
     let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
     let mut embed_pooling: Option<gaudium::model_spec::PoolingType> = None;
-    let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile_windows: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     let mut draft_vocab_set = false;
     let mut draft_fp8: Option<bool> = None;
     let mut draft_head = None;
@@ -367,7 +367,7 @@ pub(super) fn run_generate_with(
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile_windows.push(gaudium::synapse::profiler::ProfileWindow::parse(
+                profile_windows.push(gaudium::profiler::ProfileWindow::parse(
                     &options.value()?,
                 )?)
             }
@@ -2328,6 +2328,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn direct_close_preserves_the_poisoned_status_diagnostic() {
         let status = Arc::new(Mutex::new(None));

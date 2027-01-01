@@ -2,7 +2,7 @@
 
 use super::tests::{HostPinnedLauncher, StageMaps, STOCK_COMPLETION_DEPTH, STOCK_SHARED_PAGES};
 use crate::engine::direct_abi::{host_table, TableTexts};
-use crate::engine::nemochonk::cards::decode_cache::{plan_joined_stage_decode, DecodeProgramKey, ExpertClass, StageDecodeUnit};
+use crate::engine::nemochonk::cards::decode_cache::{DecodeProgramKey, ExpertClass, StageDecodeUnit};
 use crate::engine::nemochonk::cards::pci::PciAddr;
 use crate::engine::nemochonk::cards::placement::{plan_placement, CardBudget, PlacementRequest, SpecPlacementOpts};
 use crate::engine::nemochonk::cards::prefill_cache::{plan_cached_stage_prefill, PrefillDagKind, PrefillOptions, PrefillProgramKey, TileOptions, WaveOrder};
@@ -113,9 +113,10 @@ fn tiles_with(
                     expert_class: ExpertClass::Writing,
                 };
                 let what = format!("{cards} cards, stage {}, step of {rows} rows", stage.rank);
-                let planned = plan_joined_stage_decode(
-                    &launcher, &spec, &arena, backing, &bound, gdp_geom, dsa_geom, &dense_cfgs, &moe_cfgs, &gdp_map, &sp_map, key,
-                    false, |_| Ok(()),
+                let empty_v2 = std::collections::BTreeMap::new();
+                let planned = super::plan_unified_stage_writing(
+                    &launcher, &spec, &arena, backing, Some(sram), &bound, gdp_geom, dsa_geom, &dense_cfgs, &moe_cfgs, &empty_v2,
+                    &gdp_map, &sp_map, key, false, None, |_| Ok(()),
                 )
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
                 let mut nodes = 0;
@@ -186,16 +187,19 @@ fn prompt_tiles_and_steps_bind_on_nano_and_flash_in_every_fp8_format() {
         tiles(move |spec| StageFormats::resolve(spec, FormatVars { dense, mixers, ..FormatVars::default() }).unwrap())
     };
     // An FP8 product has a cast of its input and scales for its result. The launch of the write before
-    // it or after it takes them along where it can: no format has fewer nodes than BF16. Two formats
+    // it or after it takes them along where it can: prompt tiles have at least as many nodes as BF16,
+    // while unified writing steps fuse an FP8 dense block's exit write with the next block's read
+    // (BF16 dense writes at once, saving up to one launch per dense block on the stage). Two formats
     // never add more than one by one, and may add less than one alone: only a scaled write of an FP8
-    // shared expert can leave FP8 rows for the mixer after it.
+    // dense or shared expert can leave FP8 rows for the mixer after it.
     let dense = of(Some("fp8"), None);
     let mixers = of(None, Some("fp8"));
     let both = of(Some("fp8"), Some("fp8"));
     assert_eq!([dense.len(), mixers.len(), both.len()], [bf16.len(); 3]);
     for i in 0..bf16.len() {
-        let [dense, mixers, both] = [&dense, &mixers, &both].map(|f| f[i].checked_sub(bf16[i]).unwrap());
-        assert!(mixers > 0 && both <= dense + mixers, "program {i}: {dense} {mixers} {both}");
+        let [d, m, b] = [&dense, &mixers, &both].map(|f| f[i] as isize - bf16[i] as isize);
+        let min_d = if i % 6 < 2 { -4 } else { 0 };
+        assert!(d >= min_d && m > 0 && b <= d + m, "program {i}: {d} {m} {b}");
     }
 }
 

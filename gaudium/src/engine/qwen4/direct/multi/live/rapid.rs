@@ -18,6 +18,8 @@ struct Replay {
     pick: Option<i32>,
     /// A read ended between two of its tiles: only a reset or a rewind goes on.
     torn: bool,
+    /// The 4,096-row chunks written since the last reset, mark or clean rewind.
+    dirty: BTreeSet<u64>,
     /// The marks by slot. They are host memory: only a reset drops them.
     marks: std::collections::BTreeMap<usize, Mark>,
 }
@@ -46,6 +48,115 @@ fn marked_state(layout: &Layout, pos: usize, settled: bool) -> Result<Vec<(u64, 
     match layout.gather_offset.checked_sub(start) {
         Some(bytes) if bytes > 0 && layout.recurrent > 0 && layout.kv > 0 => Ok(vec![(start, bytes)]),
         _ => Err("a Direct layout without state behind its rows".into()),
+    }
+}
+
+/// Records the 4,096-row chunks (`KV_CHUNK`) that a step of `rows` rows at `pos` may write.
+fn note_chunks(dirty: &mut BTreeSet<u64>, pos: usize, rows: usize) {
+    if rows == 0 {
+        return;
+    }
+    let chunk = KV_CHUNK as usize;
+    let first = (pos / chunk) as u64;
+    let end = pos.saturating_add(rows).div_ceil(chunk) as u64;
+    dirty.extend(first..end);
+}
+
+/// Contiguous `[start, end)` chunk intervals covering `dirty`, in rising order.
+fn coalesce_chunks(dirty: &BTreeSet<u64>) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for &c in dirty {
+        match out.last_mut() {
+            Some((_, end)) if *end == c => *end = c + 1,
+            _ => out.push((c, c + 1)),
+        }
+    }
+    out
+}
+
+/// Append-only cache ranges (`_kcache`, `_vcache`, `_ikcache`, `_ibcache`) to zero before returning
+/// to `mark_pos` after steps whose scores were not finite or did not finish.
+///
+/// A step that reads the cache in place multiplies rows past its cursor by `0`, and the index
+/// product reads all block keys of its program regardless of cursor; `0` times a value that is not
+/// finite is not finite. Every chunk in `dirty` must start at or behind `mark_pos` so that zeroing
+/// it leaves every row `< mark_pos` as the mark left it.
+// TODO(proof #1217): every returned span lies inside `layout.weights..layout.weights + layout.kv`,
+// is cache-line aligned and disjoint, covers every append-only cache chunk in `dirty`, and touches
+// no row below `mark_pos`.
+fn spoiled_cache_spans(
+    model: Span,
+    layout: &Layout,
+    max_ctx: u64,
+    mark_pos: usize,
+    dirty: &BTreeSet<u64>,
+) -> Result<Vec<Span>> {
+    let Some(&first) = dirty.first() else {
+        return Err(
+            "Rapid replay cannot return to a mark: scores since the last reset were not finite or a step failed,             and the written chunks are unknown"
+                .into(),
+        );
+    };
+    if first.checked_mul(KV_CHUNK).is_none_or(|row| row < mark_pos as u64) {
+        return Err(
+            "Rapid replay cannot return to a mark behind rows whose scores were not finite or whose step failed"
+                .into(),
+        );
+    }
+    let rows = kept::rows(model, layout, max_ctx)?;
+    let each = rows.chunk_each()?;
+    let ranges = coalesce_chunks(dirty);
+    if ranges.last().is_some_and(|&(_, end)| end > rows.chunks) {
+        return Err("spoiled Rapid replay chunk exceeds the loaded context".into());
+    }
+    let kv_end = layout
+        .weights
+        .checked_add(layout.kv)
+        .ok_or("Direct cache overflow")?;
+    let mut raw: Vec<(u64, u64)> = Vec::with_capacity(rows.caches.len() * ranges.len());
+    for (cache, chunk_bytes) in rows.caches.into_iter().zip(each) {
+        let base = cache
+            .address()
+            .checked_sub(model.address())
+            .ok_or("append-only cache outside model allocation")?;
+        for &(c_lo, c_hi) in &ranges {
+            let off = base
+                .checked_add(c_lo.checked_mul(chunk_bytes).ok_or("Direct cache chunk overflow")?)
+                .ok_or("Direct cache offset overflow")?;
+            let len = (c_hi - c_lo)
+                .checked_mul(chunk_bytes)
+                .ok_or("Direct cache length overflow")?;
+            let end = off.checked_add(len).ok_or("Direct cache range overflow")?;
+            if off < layout.weights || end > kv_end {
+                return Err("append-only cache chunk outside K/V region".into());
+            }
+            raw.push((off, len));
+        }
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (off, len) in raw {
+        match merged.last_mut() {
+            Some((prev_off, prev_len)) if *prev_off + *prev_len > off => {
+                return Err("overlapping append-only cache chunks".into());
+            }
+            Some((prev_off, prev_len)) if *prev_off + *prev_len == off => {
+                *prev_len += len;
+            }
+            _ => merged.push((off, len)),
+        }
+    }
+    merged
+        .into_iter()
+        .map(|(off, len)| Ok(model.subspan(off, len)?))
+        .collect()
+}
+
+fn zero_source(draft: &Proposer) -> Result<Span> {
+    match draft {
+        Proposer::Flash(device) => device.zero(),
+        Proposer::Seed(reset) => Ok(reset.zero()),
+        Proposer::Lanes(zero) => Ok(*zero),
     }
 }
 
@@ -132,6 +243,7 @@ impl Adapter<'_, '_, '_> {
                 block(end, true).ok().map(|b| b.0)
             };
             let t = input.len();
+            note_chunks(&mut self.replay.dirty, lane.pos, t);
             let r = if s.block.as_ref().is_some_and(|b| b.rows == t) {
                 s.read_block(lane, &input, next, &crate::signals::term_requested)?
                     .ok_or("interrupted Rapid block")?
@@ -179,6 +291,7 @@ impl Adapter<'_, '_, '_> {
     /// One forced reply step at the lane's cursor: serving's single-row step, which the lane takes
     /// before the next call ([`Self::commit`]).
     fn step(&mut self, id: i32) -> Result<()> {
+        note_chunks(&mut self.replay.dirty, self.lane.pos, 1);
         let s = &mut self.owner.session;
         let reply = s.step(&mut self.lane, &[id])?;
         self.scores = Some((1, self.lane.odd, 0));
@@ -234,6 +347,12 @@ impl Adapter<'_, '_, '_> {
             return Err("Rapid replay cannot mark a position inside a failed read".into());
         }
         let s = &mut self.owner.session;
+        if s.old_rows.unsure() {
+            return Err(
+                "Rapid replay cannot mark a position behind scores that were not finite or an unfinished step"
+                    .into(),
+            );
+        }
         s.lease.verify()?;
         let lane = &mut self.lane;
         if (lane.pos as u64).is_multiple_of(kept::SAVED_GRID) {
@@ -247,31 +366,48 @@ impl Adapter<'_, '_, '_> {
             state.push((span, s.buf.read(s.s, span)?));
         }
         let lines = s.buf.read(s.s, s.buf.ids.span())?;
+        self.replay.dirty.clear();
         self.replay.marks.insert(slot, Mark { lane: lane.clone(), state, lines });
         Ok(true)
     }
-    /// Returns to the mark in `slot`, shallower or deeper than the last row read. Nothing is cleared: the
-    /// rows below the mark are the ones it was taken behind, and a row from it on is written again before it
-    /// counts, as behind a rejected draft.
+    /// Returns to the mark in `slot`, shallower or deeper than the last row read. Finite rows stay as they
+    /// are: those below the mark are the ones it was taken behind, and a row from it on is written again
+    /// before it counts, as behind a rejected draft. If a step since the last reset, mark or rewind failed or
+    /// left scores that were not finite, its written 4,096-row chunks are zeroed first provided none holds a
+    /// row below the mark.
     // TODO(proof #1217): behind a rewind the lane, the state it reads and the token lines are those
     // of the mark, the mark stays, and no row is gone on from whose numbers may not be finite.
     fn back(&mut self, slot: usize) -> Result<()> {
-        let m = self.replay.marks.get(&rapid_family::mark_slot(slot)?).ok_or_else(|| format!("Rapid replay has no mark in slot {slot}"))?;
+        let key = rapid_family::mark_slot(slot)?;
+        let Some(mark_pos) = self.replay.marks.get(&key).map(|m| m.lane.pos) else {
+            return Err(format!("Rapid replay has no mark in slot {slot}").into());
+        };
         let s = &mut self.owner.session;
         s.lease.verify()?;
-        // (a step that reads the cache in place gives the rows past its cursor a weight of 0, and 0 times
-        // a number that is not finite is none. Only cleared rows help then, and a clear takes the rows of
-        // the marks with it.)
-        if s.old_rows.unsure() {
-            return Err("Rapid replay cannot return to a mark: scores since the last reset were not finite or a step failed, \
-                and the rows may only be cleared together. This ends a replay in windows; a full replay starts with a reset"
-                .into());
-        }
-        // (a failed copy leaves a request that only a reset or a rewind continues)
+        let clear = if s.old_rows.unsure() {
+            let plan = s.pairs[0].plan;
+            let spans = spoiled_cache_spans(
+                s.buf.model.span(),
+                &plan.layout,
+                plan.max_ctx,
+                mark_pos,
+                &self.replay.dirty,
+            )?;
+            Some((zero_source(&self.owner.draft)?, spans))
+        } else {
+            None
+        };
+        // (a failed clear or copy leaves a request that only a reset or a rewind continues)
         self.replay.torn = true;
         self.replay.stepped = None;
         self.replay.pick = None;
         self.scores = None;
+        if let Some((zero, spans)) = clear {
+            reset::once(s, zero, &spans)?;
+            s.old_rows.cleared();
+        }
+        self.replay.dirty.clear();
+        let m = &self.replay.marks[&key];
         for (span, bytes) in &m.state {
             s.buf.put(s.s, *span, bytes)?;
         }
@@ -407,14 +543,18 @@ impl rapid_family::Resident for Adapter<'_, '_, '_> {
         let (t, odd, i) = self.scores.ok_or("missing scored row")?;
         let at = row(s, t, odd, i).map_err(|e| e.to_string())?;
         let bytes = s.buf.read(s.s, at).map_err(|e| e.to_string())?;
-        Ok(bytes
+        let out: Vec<f32> = bytes
             .as_chunks::<2>()
             .0
             .iter()
             .copied()
             .map(u16::from_le_bytes)
             .map(crate::fp8::bf16_to_f32)
-            .collect())
+            .collect();
+        if out.iter().any(|x| !x.is_finite()) {
+            s.old_rows.read(false);
+        }
+        Ok(out)
     }
 
     // Serving's prompt tiles and blocks from any position, behind single reply steps up to the next
@@ -797,6 +937,219 @@ mod replay_tests {
         let mut l = RowsPlan::build_ctx_capped(&spec, 8, 8192, RING)?.layout;
         l.gather_offset = l.weights + l.kv;
         assert!(marked_state(&l, 1, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn spoiled_chunks_cover_every_append_only_cache_and_preserve_rows_below_the_mark() -> Result<()> {
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        for (ctx, widest) in [(16_384u64, RING), (262_144, 8)] {
+            let plan = RowsPlan::build_ctx_capped(&spec, 8, ctx, widest)?;
+            let l = &plan.layout;
+            let chunks = ctx / KV_CHUNK;
+            let base = 0x1001_6000_8000_0000;
+            let model = Arena::hbm(base, l.bytes())?.backing();
+            let caches = l.row_caches();
+            assert!(!caches.is_empty());
+
+            // Non-adjacent and contiguous dirty chunks at or behind the mark produce disjoint aligned spans.
+            let mut dirty = BTreeSet::new();
+            note_chunks(&mut dirty, (chunks as usize - 2) * KV_CHUNK as usize, 2048);
+            note_chunks(&mut dirty, (chunks as usize - 1) * KV_CHUNK as usize + 17, 1);
+            assert_eq!(coalesce_chunks(&dirty), [(chunks - 2, chunks)]);
+
+            let mark_pos = (chunks as usize - 2) * KV_CHUNK as usize;
+            let spans = spoiled_cache_spans(model, l, ctx, mark_pos, &dirty)?;
+            assert!(!spans.is_empty());
+            let mut prev_end = base + l.weights;
+            let mut total = 0u64;
+            for sp in &spans {
+                assert!(sp.address().is_multiple_of(CACHE_LINE));
+                assert!(sp.bytes() > 0 && sp.bytes().is_multiple_of(CACHE_LINE));
+                assert!(sp.address() >= prev_end);
+                assert!(sp.address() + sp.bytes() <= base + l.weights + l.kv);
+                prev_end = sp.address() + sp.bytes();
+                total += sp.bytes();
+            }
+            assert_eq!(total, (l.kv / chunks) * 2);
+
+            // Clearing every chunk covers the whole append-only K/V region.
+            let all_dirty: BTreeSet<u64> = (0..chunks).collect();
+            let whole = spoiled_cache_spans(model, l, ctx, 0, &all_dirty)?;
+            assert_eq!(whole.iter().map(|s| s.bytes()).sum::<u64>(), l.kv);
+
+            // Fail-closed cases: unknown dirty chunks, dirty chunks in front of the mark, or out-of-range chunks.
+            assert!(spoiled_cache_spans(model, l, ctx, 0, &BTreeSet::new()).is_err());
+            assert!(spoiled_cache_spans(model, l, ctx, mark_pos + 1, &dirty).is_err());
+            assert!(spoiled_cache_spans(model, l, ctx, (chunks as usize - 1) * KV_CHUNK as usize, &dirty).is_err());
+            let mut oob = BTreeSet::new();
+            oob.insert(chunks);
+            assert!(spoiled_cache_spans(model, l, ctx, 0, &oob).is_err());
+        }
+        Ok(())
+    }
+
+    /// Simulates a full quick-mode replay round (control fill with marks, deepest-first candidate
+    /// windows that leave NaN/Inf in HBM caches, shallowest-first control repeats, and a clean
+    /// candidate behind them) on a model whose in-place attention and index scan multiply every
+    /// cache chunk by `0.0` past the cursor.
+    #[test]
+    fn quick_replay_recovers_from_nonfinite_windows_and_restores_control_rows() -> Result<()> {
+        const CHUNKS: usize = 20;
+        const CTX: u64 = CHUNKS as u64 * KV_CHUNK;
+        const WINDOWS: [(usize, usize); 4] = [(0, 3), (7, 9), (15, 17), (18, 20)];
+
+        struct SimCard {
+            model: Span,
+            layout: Layout,
+            // One representative f32 per (cache_index, chunk) in the simulated HBM slab, plus recurrent state.
+            hbm_chunks: Vec<f32>,
+            cache_spans: Vec<(u64, u64)>,
+            state: f32,
+            pos: usize,
+            old_rows: old_rows::OldRows,
+            dirty: BTreeSet<u64>,
+            marks: BTreeMap<usize, (usize, f32)>,
+        }
+
+        impl SimCard {
+            fn new() -> Result<Self> {
+                let spec = crate::engine::qwen4::tests::spec_35b();
+                let layout = RowsPlan::build_ctx_capped(&spec, 8, CTX, RING)?.layout;
+                let model = Arena::hbm(0x1001_6000_8000_0000, layout.bytes())?.backing();
+                let cache_spans = layout.row_caches();
+                let n = cache_spans.len() * CHUNKS;
+                Ok(Self {
+                    model,
+                    layout,
+                    hbm_chunks: vec![0.0; n],
+                    cache_spans,
+                    state: 0.0,
+                    pos: 0,
+                    old_rows: old_rows::OldRows::default(),
+                    dirty: BTreeSet::new(),
+                    marks: BTreeMap::new(),
+                })
+            }
+
+            fn mark(&mut self, slot: usize) -> Result<()> {
+                if self.old_rows.unsure() {
+                    return Err("cannot mark behind unsure rows".into());
+                }
+                self.dirty.clear();
+                self.marks.insert(slot, (self.pos, self.state));
+                Ok(())
+            }
+
+            fn rewind(&mut self, slot: usize) -> Result<()> {
+                let &(mark_pos, saved_state) = self.marks.get(&slot).ok_or("missing mark")?;
+                if self.old_rows.unsure() {
+                    let spans = spoiled_cache_spans(self.model, &self.layout, CTX, mark_pos, &self.dirty)?;
+                    let base = self.model.address();
+                    for sp in spans {
+                        let lo = sp.address() - base;
+                        let hi = lo + sp.bytes();
+                        for (ci, &(c_off, c_bytes)) in self.cache_spans.iter().enumerate() {
+                            let per_chunk = c_bytes / CHUNKS as u64;
+                            for ch in 0..CHUNKS {
+                                let ch_lo = c_off + ch as u64 * per_chunk;
+                                let ch_hi = ch_lo + per_chunk;
+                                if ch_lo >= lo && ch_hi <= hi {
+                                    self.hbm_chunks[ci * CHUNKS + ch] = 0.0;
+                                }
+                            }
+                        }
+                    }
+                    self.old_rows.cleared();
+                }
+                self.dirty.clear();
+                self.pos = mark_pos;
+                self.state = saved_state;
+                Ok(())
+            }
+
+            /// Writes block `b` (`b * 4096 .. (b + 1) * 4096`), reading every chunk `< b` with weight `1.0`
+            /// and every chunk `>= b` across the whole context with weight `0.0` (so `0.0 * NaN = NaN`).
+            fn run_block(&mut self, b: usize, inject: Option<f32>) -> f32 {
+                assert_eq!(self.pos, b * KV_CHUNK as usize);
+                note_chunks(&mut self.dirty, self.pos, KV_CHUNK as usize);
+                self.old_rows.step();
+                let val = inject.unwrap_or((b + 1) as f32 * 0.25);
+                for ci in 0..self.cache_spans.len() {
+                    self.hbm_chunks[ci * CHUNKS + b] = val;
+                }
+                let mut acc = self.state;
+                for ci in 0..self.cache_spans.len() {
+                    for ch in 0..CHUNKS {
+                        let w = if ch <= b { 1.0 } else { 0.0 };
+                        acc += w * self.hbm_chunks[ci * CHUNKS + ch];
+                    }
+                }
+                self.state = acc;
+                self.pos += KV_CHUNK as usize;
+                self.old_rows.read(acc.is_finite());
+                acc
+            }
+        }
+
+        for bad_windows in [
+            &[3usize][..],
+            &[1usize][..],
+            &[0usize][..],
+            &[0, 1, 2, 3][..],
+        ] {
+            for poison in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut card = SimCard::new()?;
+                // 1. Control fill 0..20, marking window starts.
+                let mut record = [0.0f32; CHUNKS];
+                for b in 0..CHUNKS {
+                    if let Some(slot) = WINDOWS.iter().position(|w| w.0 == b) {
+                        card.mark(slot)?;
+                    }
+                    record[b] = card.run_block(b, None);
+                    assert!(record[b].is_finite());
+                }
+                let control_hbm = card.hbm_chunks.clone();
+
+                // 2. Candidate walks deepest-first and injects non-finite values in `bad_windows`.
+                let mut cand_all_finite = true;
+                for (slot, &(first, last)) in WINDOWS.iter().enumerate().rev() {
+                    card.rewind(slot)?;
+                    for b in first..last {
+                        let inj = bad_windows.contains(&slot).then_some(poison);
+                        let score = card.run_block(b, inj);
+                        cand_all_finite &= score.is_finite();
+                    }
+                }
+                assert!(!cand_all_finite);
+
+                // If window 0 is currently spoiled, jumping straight to a deeper mark is refused.
+                if bad_windows.contains(&0) {
+                    assert!(card.rewind(3).is_err());
+                }
+
+                // 3. Control anchor repeats shallowest-first, clearing window 0 if needed and restoring all rows.
+                for (slot, &(first, last)) in WINDOWS.iter().enumerate() {
+                    card.rewind(slot)?;
+                    for b in first..last {
+                        let score = card.run_block(b, None);
+                        assert_eq!(score.to_bits(), record[b].to_bits(), "anchor block {b}");
+                    }
+                }
+                assert_eq!(card.hbm_chunks, control_hbm);
+                assert!(!card.old_rows.unsure());
+                assert_eq!(card.dirty, BTreeSet::from([18, 19]));
+
+                // 4. Next healthy candidate walks deepest-first and matches the control bit for bit.
+                for (slot, &(first, last)) in WINDOWS.iter().enumerate().rev() {
+                    card.rewind(slot)?;
+                    for b in first..last {
+                        let score = card.run_block(b, None);
+                        assert_eq!(score.to_bits(), record[b].to_bits(), "next candidate block {b}");
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }

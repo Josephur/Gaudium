@@ -726,6 +726,17 @@ WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For on
              "engine reads prompts in wider tiles from its wide command area. Rapid ran the common command area with tiles of 1,024 rows: "
              "the engine with GAUDIUM_NEMO_WIDE_COMMANDS=0. A lead here is a lead over that program only.")
 
+# Four-card Flash: Rapid omits the MTP block and runs trunk-only in the 128 MiB common area,
+# whereas served four-card Flash always stages MTP on the last rank and chooses its command area at load time.
+FLASH_MTP_WIDE_AREA = (
+    "RAPID OMITTED THE MTP BLOCK AND RAN TRUNK-ONLY IN THE 128 MIB COMMON COMMAND AREA (1,024-ROW TILES). "
+    "Served four-card Flash always keeps the MTP block resident on the last rank (different last-rank memory and placement inputs): "
+    "a load with MTP disabled (--draft-model <id>=off) chooses the 128 MiB common area (1,024-row tiles) at load time, whereas "
+    "an eligible one-lane load with active built-in MTP and --draft-head fp8 chooses the 224 MiB wide command area at load time "
+    "(selecting 1,024-row tiles for unread lengths <=65,536 and 4,096-row tiles above 65,536 within that area; a K=0 request on "
+    "that active-MTP load uses the very same plan as K=3, and GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the common area)."
+)
+
 
 def attach_receipt(result, folder):
     """Reconcile the saved queue result and the worker log when both are present."""
@@ -838,9 +849,16 @@ def control_note(result, batch):
         return "Control as served: named by the plan, which is not here (baseline given)."
     if batch.get("switches_off"):
         return "Control: without chain or time order, as the plan of an older client means it."
+    # A replay can carry the load's format marker without a separate settings record.
+    served_mode = result.get("formats", {}).get("served")
+    if served_mode == "flash-mtp-wide-tiles":
+        return ("The Rapid control omits MTP and uses the 128 MiB common area. "
+                "Four-card serving keeps MTP resident even at K=0. "
+                "Within the wide area chosen at load time, the tile width changes "
+                "from 1,024 to 4,096 rows above 65,536 unread tokens.")
     if result.get("resolved"):
         # (a NemoChonk load the engine would serve from its wide command area runs here in the common one)
-        if result.get("formats", {}).get("served") == "wide-tiles":
+        if served_mode == "wide-tiles":
             return "Control: the engine's program in the common command area, not the one it serves by itself (see above)."
         return "Control: the engine's own program."
     return None
@@ -1084,6 +1102,8 @@ def display(result):
                                                                                if v not in ("0", "") and k != "served") + ".")
         if result["formats"].get("served") == "wide-tiles":
             print(WIDE_AREA)
+        elif result["formats"].get("served") == "flash-mtp-wide-tiles":
+            print(FLASH_MTP_WIDE_AREA)
     if result.get("resolved"):
         print("Engine settings: " + ", ".join(f"{k}={v}" for k, v in result["resolved"].items()))
     m = result["memory"]

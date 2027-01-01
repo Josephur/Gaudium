@@ -49,7 +49,7 @@ pub(super) use compile::{compile_unified_stage_writing, order_shape, shape_diges
 pub(super) use exact::{require_bf16_join, BF16_JOIN_ENV};
 pub(crate) use layout::{
     decode_blocked_fp32_logits, kept_scores, listable, CachedUnifiedWritingProgram,
-    HeadLogitsLayout, HeadPick, HeadPickKind, UNIFIED_WRITING_MAX_ROWS,
+    HeadLogitsLayout, HeadPick, HeadPickKind, V2MoeBlockCounts, UNIFIED_WRITING_MAX_ROWS,
 };
 #[allow(unused_imports)]
 pub(crate) use layout::{

@@ -932,7 +932,7 @@ mod tests {
         use super::{env, report_fp8_calibration_progress};
         use std::io::{self, Write};
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        use std::process::{Command, Stdio};
+        use gaudium_base::process::{Command, Stdio};
 
         const CHILD: &str = "GAUDIUM_CALIBRATION_PROGRESS_TEST";
         match env::var(CHILD).as_deref() {

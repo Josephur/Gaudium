@@ -930,10 +930,11 @@ impl AppState {
         }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         weight_control::props(self, idx, &mut out);
-        out.push_str(&insight::props_member(
+        out.push_str(&insight::props_member_for(
             self.insight_off(idx).as_deref(),
             &self.models[idx].id,
             self.models[idx].spec.family,
+            setup::disabled(self, idx),
         ));
         out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)

@@ -235,8 +235,11 @@ Use order, kernel or changes to generate lists for code experiments."""
             la.add_argument("--control-every", type=int, default=5)
             la.add_argument("--prompt-path", help="optional real prompt file on the card host for held-out or custom checks")
             la.add_argument("--context", type=int, default=1 << 20, help="context upper bound for offline validation")
+        elif name == "control":
+            la.add_argument("--samples", type=int, help="warm samples for this control check, 2..20 (defaults to workload samples)")
         elif name == "try":
-            la.add_argument("--id", required=True, help="unique candidate identifier")
+            la.add_argument("candidate_id", nargs="?", help="unique candidate identifier (optional if --id is given)")
+            la.add_argument("--id", help="unique candidate identifier (optional if positional candidate_id is given)")
             la.add_argument("--tile", type=int)
             la.add_argument("--pipeline", type=int, help="multi-card prefill tiles in flight (1..min(cards, rows/tile); NemoChonk only)")
             la.add_argument("--chain", dest="chain", action="store_true", default=None)
@@ -245,14 +248,17 @@ Use order, kernel or changes to generate lists for code experiments."""
             la.add_argument("--no-time", dest="time", action="store_false")
             la.add_argument("--priority", help='JSON priority weights, e.g. \'{"matrix":128}\'')
             la.add_argument("--order", help="path to a checked .order TSV file")
-            la.add_argument("--kernel", action="append", metavar="TARGET:PATH",
-                            help="replacement kernel TARGET.o:SOURCE.c, TARGET.o:SOURCE.s or TARGET.o:OBJECT.o (repeatable)")
+            la.add_argument("-k", "--kernel", action="append", metavar="TARGET:PATH|TARGET=PATH",
+                            help="replacement kernel TARGET.o:PATH or TARGET.o=PATH (.c or .s source or .o object, repeatable)")
             la.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
                             help="extra -D compiler define(s) when --kernel names a .c source")
             la.add_argument("--engine", help="engine revision for compiling .c and .s kernels")
             la.add_argument("--samples", type=int)
             la.add_argument("--force", action="store_true", help="re-measure even if program signature matches an earlier try")
             la.add_argument("--force-control", action="store_true", help="run a paired control check immediately after this try")
+            la.add_argument("--phase", dest="wrong_phase", help=argparse.SUPPRESS)
+            la.add_argument("--prefix", dest="wrong_prefix", help=argparse.SUPPRESS)
+            la.add_argument("--rows", dest="wrong_rows", help=argparse.SUPPRESS)
         elif name == "stop":
             la.add_argument("--ledger", help="optional path to client-ledger.jsonl for stop-time winner promotion guidance")
     lexp = lcmds.add_parser("export-kernels", help="export verified winning kernel objects, sources, SHA256SUMS, and MANIFEST.md")
@@ -487,7 +493,7 @@ def main():
         if args.live_cmd == "status":
             req = {"cmd": "status"}
         elif args.live_cmd == "control":
-            req = {"cmd": "control"}
+            req = live.build_control_request(samples=args.samples)
         elif args.live_cmd == "stop":
             req = {"cmd": "stop"}
         elif args.live_cmd == "workload":
@@ -505,6 +511,16 @@ def main():
                 context=args.context,
             )
         elif args.live_cmd == "try":
+            if any(x is not None for x in (args.wrong_phase, args.wrong_prefix, args.wrong_rows)):
+                raise ValueError(
+                    "--phase, --prefix, and --rows belong on 'tools/rapid live workload <SID> <phase> --prefix N --rows R', "
+                    "not 'live try'; set the workload first, then run 'live try'"
+                )
+            if args.id and args.candidate_id and args.id != args.candidate_id:
+                raise ValueError(f"conflicting candidate IDs: positional {args.candidate_id!r} vs --id {args.id!r}")
+            try_id = args.id or args.candidate_id
+            if not try_id:
+                raise ValueError("provide a candidate id either positionally ('live try <SID> <id> ...') or with --id <id>")
             order_sha, order_path = (live.prepare_order(args.order) if args.order else (None, None))
             kernel_specs = []
             if args.kernel:
@@ -522,7 +538,7 @@ def main():
                     else:
                         kernel_specs.append(live.compile_kernel(tree, rev, k_target, k_path, cache_dir, compiler=compiler, defines=defines))
             req = live.build_try_request(
-                args.id,
+                try_id,
                 tile=args.tile,
                 pipeline=args.pipeline,
                 chain=args.chain,
@@ -612,6 +628,8 @@ def main():
         print(f"{args.model.upper()} on {args.cards} card(s), {weights}{args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
         if args.model == "qwen4":
             print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
+        elif args.model == "flash" and args.cards == 4 and args.kv == "bf16":
+            print("Flash in Rapid omits the MTP block and runs trunk-only in the 128 MiB common command area (1,024-row tiles). Served four-card Flash keeps MTP resident on the last rank (different last-rank memory and placement inputs): MTP-disabled loads (--draft-model <id>=off) choose the 128 MiB common area at load time, while eligible one-lane loads with active built-in MTP and --draft-head fp8 choose the 224 MiB wide command area at load time (selecting 1,024-row tiles up to 65,536 unread tokens and 4,096-row tiles above 65,536 within that area; a K=0 request on that active-MTP load uses the very same plan as K=3).")
         limits, told = {}, False
         for path in sorted(folder.glob("round-*/plan")):
             lines = path.read_text().splitlines()

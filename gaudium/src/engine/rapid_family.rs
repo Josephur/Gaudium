@@ -924,10 +924,11 @@ struct Round<'a> {
     reference: Option<Vec<u32>>,
     control: Option<String>,
     graphs: Catalog,
-    // The control's free command pages, by what it ran: [0] a timed round or the whole fill of a
-    // replay, [1] its short walks (the windows or the first blocks). A load that makes its
-    // programs as a request needs them holds more of them after the whole fill.
-    pages: [Option<usize>; 2],
+    // The control's free command pages, by the stretches it walked in order (empty in a timed
+    // round). A load that makes or drops programs as a request needs them depends on the
+    // stretches and their order; wherever two control walks cover the same stretches in the same
+    // order, their counts must agree.
+    pages: BTreeMap<Vec<(usize, usize)>, Option<usize>>,
     seen: BTreeMap<String, String>,
     selected: BTreeSet<usize>,
     // The control's replay of the whole stream, and the programs of its short repeats.
@@ -1135,8 +1136,8 @@ impl Round<'_> {
             .count();
         if control {
             if let Some(free) = a.control_pages() {
-                // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches.
-                check_pages(&mut self.pages[usize::from(part != Part::Record)], free)?;
+                // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches in the same order.
+                check_pages(self.pages.entry(spans).or_default(), free)?;
             }
             if part == Part::Twin {
                 if status != "ok" || self.twin.is_some() {
@@ -1395,7 +1396,7 @@ impl Round<'_> {
         }
         if control {
             if let Some(free) = a.control_pages() {
-                check_pages(&mut self.pages[0], free)?;
+                check_pages(self.pages.entry(Vec::new()).or_default(), free)?;
             }
             if status != "ok" || self.control.as_ref().is_some_and(|old| *old != sig) {
                 return Err("control changed after replay".into());
@@ -2056,6 +2057,7 @@ fn handle_family_workload(
 }
 
 fn handle_family_control(
+    req: &crate::json::JsonValue,
     c: &Config,
     a: &mut impl Resident,
     st: &mut FamilyLiveState,
@@ -2066,6 +2068,15 @@ fn handle_family_control(
             live_wire::refused_json("control", "control", "refused", "set a workload first", None),
             false,
         ));
+    };
+    let samples = match live_wire::request_samples(req, w.samples) {
+        Ok(n) => n,
+        Err(e) => {
+            return Ok((
+                live_wire::refused_json("control", "control", "refused", &e, None),
+                false,
+            ));
+        }
     };
     if family_gate(c, "begin")? == live_wire::Gate::Yield {
         return Ok((
@@ -2089,7 +2100,7 @@ fn handle_family_control(
         plan::Weights::default(),
         plan::Orders::new(),
         "control",
-        w.samples,
+        samples,
         true,
         Some(&w.expected_bits),
         Some(&w.control_sig),
@@ -2126,6 +2137,7 @@ fn handle_family_control(
         ("cmd".into(), JsonValue::Str("control".into())),
         ("exact".into(), JsonValue::Bool(true)),
         ("status".into(), JsonValue::Str("ok".into())),
+        ("samples".into(), JsonValue::Int(samples as i64)),
         ("control_ms".into(), live_wire::round3(arm.med_ns as f64 / 1e6)),
         ("drift_pct".into(), live_wire::round3(drift)),
         (
@@ -2208,16 +2220,7 @@ fn parse_family_try(
     } else {
         plan::Orders::new()
     };
-    let samples = match req.get("samples") {
-        Some(v) => {
-            let n = v.as_u64().ok_or("samples must be an integer")? as usize;
-            if !(2..=20).contains(&n) {
-                return Err("samples must be in 2..=20".into());
-            }
-            n
-        }
-        None => w.samples,
-    };
+    let samples = live_wire::request_samples(req, w.samples)?;
     let force = req.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
     let force_control = req
         .get("force_control")
@@ -2598,7 +2601,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
                     }
                     "control" => {
                         last_activity = Instant::now();
-                        let (reply, yield_after) = handle_family_control(c, a, &mut st)?;
+                        let (reply, yield_after) = handle_family_control(&req, c, a, &mut st)?;
                         live_wire::write_line_json(&mut stream, &reply);
                         c.live.set_phase("ready", "Rapid live waiting");
                         a.heartbeat("Rapid live waiting");
@@ -2723,7 +2726,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
             record: None,
@@ -3346,8 +3349,10 @@ mod tests {
         walks: usize,
         kept: Vec<Option<(u64, usize)>>,
         // A load that makes one program per block as a request reaches it, and holds them until
-        // its programs are released. `lost` pages never come back.
+        // its programs are released (or, with `evict`, drops older programs as pages run short).
+        // `lost` pages never come back.
         lazy: bool,
+        evict: bool,
         made: usize,
         lost: usize,
     }
@@ -3365,6 +3370,7 @@ mod tests {
                 walks: 0,
                 kept: vec![],
                 lazy: false,
+                evict: false,
                 made: 0,
                 lost: 0,
             }
@@ -3419,7 +3425,8 @@ mod tests {
         fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
             // Every block starts on the grid and reads all rows that are not generated.
             assert!(pos == self.pos && pos % plan::BLOCK_ROWS == 0 && ids.len() == 4094);
-            self.made = self.made.max(pos / plan::BLOCK_ROWS + 1);
+            let need = pos / plan::BLOCK_ROWS + 1;
+            self.made = if self.evict { need } else { self.made.max(need) };
             self.last = ids.iter().map(|&id| self.eat(id)).collect();
             Ok(())
         }
@@ -3720,7 +3727,7 @@ mod tests {
                 reference: None,
                 control: None,
                 graphs: Default::default(),
-                pages: [None; 2],
+                pages: BTreeMap::new(),
                 selected: Default::default(),
                 seen: Default::default(),
                 record: None,
@@ -3789,7 +3796,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -3808,8 +3815,92 @@ mod tests {
             assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
             assert_eq!(toy.control_pages(), Some(998));
         }
-        assert_eq!(r.pages, [Some(997), Some(998)]);
+        assert_eq!(
+            r.pages,
+            BTreeMap::from([(vec![(0, 2)], Some(998)), (vec![(0, 3)], Some(997))])
+        );
         // A page that does not come back shows between two repeats of the same blocks.
+        toy.lost = 1;
+        let after = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(after.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+
+        // Where the whole fill and the repeat cover the same blocks, even one candidate's repeat
+        // compares directly against the fill.
+        let short = line.replace("\t12288\t", "\t8192\t");
+        let c = replay_config(&[&short]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            graphs: Default::default(),
+            pages: BTreeMap::new(),
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        toy.lost = 1;
+        let first_repeat = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(first_repeat.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+
+        // With windows, the control's deepest-first pass and its shallowest-first repeats keep
+        // separate counts so an order-dependent eviction load does not trip between them, while
+        // repeats in the same order still compare against one another.
+        let win = window_line("exact", 3);
+        let c = replay_config(&[&win]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            graphs: Default::default(),
+            pages: BTreeMap::new(),
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        toy.evict = true;
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(988));
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Twin), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(997));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        for _ in 0..2 {
+            assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
+            assert_eq!(toy.control_pages(), Some(988));
+        }
+        assert_eq!(
+            r.pages,
+            BTreeMap::from([
+                (vec![(0, 3), (7, 9), (10, 12)], Some(988)),
+                (vec![(0, 12)], Some(988)),
+                (vec![(10, 12), (7, 9), (0, 3)], Some(997)),
+            ])
+        );
         toy.lost = 1;
         let after = r.replay(&c, &mut toy, &base, Part::Anchor);
         assert_eq!(after.unwrap_err(), "command page count changed after program release");
@@ -3860,7 +3951,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -3920,7 +4011,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -3970,7 +4061,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -4562,12 +4653,141 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    fn wait_for_pid_record(path: &Path, timeout: std::time::Duration) -> Result<i32, String> {
+        let deadline = Instant::now() + timeout;
+        let mut last_seen = None;
+        loop {
+            if let Ok(raw) = fs::read_to_string(path) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 0 {
+                            return Ok(pid);
+                        }
+                    }
+                }
+                last_seen = Some(raw);
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "timed out waiting for complete PID record in {} (last_seen={last_seen:?})",
+                    path.display()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    struct CoordinatedTestGuard {
+        dir: PathBuf,
+        stop_file: PathBuf,
+        stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        coord: Option<std::thread::JoinHandle<Result<WorkerWait, String>>>,
+    }
+
+    impl CoordinatedTestGuard {
+        fn spawn(mut cmd: gaudium_base::process::Command, dir: PathBuf) -> Self {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                Arc,
+            };
+            let stop_file = dir.join("STOP");
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let stop_check = Arc::clone(&stop_flag);
+            let stop_path = stop_file.clone();
+            let _ = &mut cmd;
+            let coord = std::thread::spawn(move || {
+                run_coordinated_worker(cmd, &stop_path, move || stop_check.load(Ordering::Acquire))
+            });
+            Self {
+                dir,
+                stop_file,
+                stop_flag,
+                coord: Some(coord),
+            }
+        }
+
+        fn stop_and_join(&mut self) -> Result<WorkerWait, String> {
+            self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            self.coord
+                .take()
+                .expect("coordinator handle already joined")
+                .join()
+                .map_err(|_| "coordinator thread panicked".to_string())?
+        }
+    }
+
+    impl Drop for CoordinatedTestGuard {
+        fn drop(&mut self) {
+            self.stop_flag.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(coord) = self.coord.take() {
+                let _ = fs::write(&self.stop_file, b"");
+                let _ = coord.join();
+            }
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn pid_record_wait_ignores_empty_or_partial_writes_and_guard_reaps_on_drop() {
+        use std::time::Duration;
+
+        let dir = session().root;
+        let pid_file = dir.join("partial.pid");
+        fs::write(&pid_file, b"").unwrap();
+        assert!(
+            wait_for_pid_record(&pid_file, Duration::from_millis(20)).is_err(),
+            "empty file must not parse or succeed"
+        );
+        let writer_path = pid_file.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&writer_path, b"4242").unwrap();
+            std::thread::sleep(Duration::from_millis(15));
+            fs::write(&writer_path, b"4242\n").unwrap();
+        });
+        assert_eq!(
+            wait_for_pid_record(&pid_file, Duration::from_secs(2)).unwrap(),
+            4242
+        );
+        writer.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+
+        // Dropping CoordinatedTestGuard without calling stop_and_join (simulating an early failure)
+        // must still signal STOP, drain and reap the child, and remove the session root.
+        let guard_dir = session().root;
+        let guard_ready = guard_dir.join("ready.pid");
+        let guard_stop = guard_dir.join("STOP");
+        let guard_drained = guard_dir.join("drained");
+        let mut cmd = gaudium_base::process::Command::new("/bin/bash");
+        cmd.arg("-c")
+            .arg(
+                r#"set -eu
+got_term=0
+trap 'got_term=1' TERM
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while (( ! got_term )); do sleep 0.01; done
+test -f "$2"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
+exit 0"#,
+            )
+            .arg("_")
+            .arg(&guard_ready)
+            .arg(&guard_stop)
+            .arg(&guard_drained);
+        let guard = CoordinatedTestGuard::spawn(cmd, guard_dir.clone());
+        let child_pid = wait_for_pid_record(&guard_ready, Duration::from_secs(5)).unwrap();
+        drop(guard);
+        assert!(
+            !Path::new(&format!("/proc/{child_pid}")).exists(),
+            "drop guard must drain and reap child {child_pid}"
+        );
+        assert!(!guard_dir.exists(), "drop guard must remove temporary dir");
+    }
+
     #[test]
     fn coordinator_forwards_parent_term_drains_and_reaps_child() {
-        use std::sync::{
-            atomic::{AtomicBool, Ordering},
-            Arc,
-        };
         use std::time::Duration;
 
         let dir = session().root;
@@ -4575,39 +4795,31 @@ mod tests {
         let ready_file = dir.join("ready.pid");
         let drained_file = dir.join("drained");
         let mut cmd = gaudium_base::process::Command::new("/bin/bash");
-        cmd.arg("-c").arg(
-            r#"set -eu
+        cmd.arg("-c")
+            .arg(
+                r#"set -eu
 got_term=0
 trap 'got_term=1' TERM
-printf '%s\n' "$$" > "$1"
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
 while (( ! got_term )); do sleep 0.02; done
 test -f "$2"
 sleep 0.06
-printf 'ok\n' > "$3"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
 exit 0"#,
-        )
-        .arg("_")
-        .arg(&ready_file)
-        .arg(&stop_file)
-        .arg(&drained_file);
+            )
+            .arg("_")
+            .arg(&ready_file)
+            .arg(&stop_file)
+            .arg(&drained_file);
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_check = Arc::clone(&stop_flag);
-        let stop_path = stop_file.clone();
-        let coord = std::thread::spawn(move || {
-            run_coordinated_worker(cmd, &stop_path, move || stop_check.load(Ordering::Relaxed))
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !ready_file.is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(ready_file.is_file(), "child did not reach ready state");
-        let child_pid: i32 = fs::read_to_string(&ready_file).unwrap().trim().parse().unwrap();
+        let mut ready_guard = CoordinatedTestGuard::spawn(cmd, dir.clone());
+        let child_pid = wait_for_pid_record(&ready_file, Duration::from_secs(5))
+            .expect("child did not publish a complete ready PID");
 
         let t0 = Instant::now();
-        stop_flag.store(true, Ordering::Relaxed);
-        let wait = coord.join().unwrap().unwrap();
+        let wait = ready_guard.stop_and_join().unwrap();
         assert!(
             t0.elapsed() < Duration::from_secs(3),
             "coordinator took too long after stop: {:?}",
@@ -4628,6 +4840,12 @@ exit 0"#,
             "child {child_pid} must be reaped before coordinator returns"
         );
 
+        // Pre-spawn stop skips launching any worker at all (STOP exists in `dir`).
+        let skipped_cmd = gaudium_base::process::Command::new("/bin/false");
+        let skipped = run_coordinated_worker(skipped_cmd, &stop_file, || true).unwrap();
+        assert!(matches!(skipped, WorkerWait::SkippedStop));
+        drop(ready_guard);
+
         // Parent stop during startup (BEFORE child installs its SIGTERM handler):
         // stop_child must wait until the child catches SIGTERM rather than killing it abruptly,
         // while STOP is written immediately and the child exits cleanly after installing its handler.
@@ -4640,40 +4858,27 @@ exit 0"#,
             .arg("-c")
             .arg(
                 r#"set -eu
-printf '%s\n' "$$" > "$1"
-sleep 0.12
+printf '%s\n' "$$" > "$1.tmp"
+mv -f "$1.tmp" "$1"
+while [[ ! -f "$2" ]]; do sleep 0.01; done
+sleep 0.06
 got_term=0
 trap 'got_term=1' TERM
 while (( ! got_term )); do sleep 0.02; done
 test -f "$2"
-printf 'ok\n' > "$3"
+printf 'ok\n' > "$3.tmp"
+mv -f "$3.tmp" "$3"
 exit 0"#,
             )
             .arg("_")
             .arg(&startup_started)
             .arg(&startup_stop)
             .arg(&startup_drained);
-        let startup_flag = Arc::new(AtomicBool::new(false));
-        let startup_check = Arc::clone(&startup_flag);
-        let startup_stop_c = startup_stop.clone();
-        let startup_coord = std::thread::spawn(move || {
-            run_coordinated_worker(startup_cmd, &startup_stop_c, move || {
-                startup_check.load(Ordering::Relaxed)
-            })
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while !startup_started.is_file() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(startup_started.is_file(), "startup child never started");
-        let startup_pid: i32 = fs::read_to_string(&startup_started)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // Flip stop flag immediately during startup, before the child installs its TERM trap.
-        startup_flag.store(true, Ordering::Relaxed);
-        let startup_wait = startup_coord.join().unwrap().unwrap();
+        let mut startup_guard = CoordinatedTestGuard::spawn(startup_cmd, startup_dir);
+        let startup_pid = wait_for_pid_record(&startup_started, Duration::from_secs(5))
+            .expect("startup child did not publish a complete started PID");
+        // Flip stop flag immediately during startup, guaranteed before the child installs its TERM trap.
+        let startup_wait = startup_guard.stop_and_join().unwrap();
         match startup_wait {
             WorkerWait::Exited(st) => assert!(
                 st.success(),
@@ -4684,13 +4889,6 @@ exit 0"#,
         assert!(startup_stop.is_file());
         assert!(startup_drained.is_file());
         assert!(!Path::new(&format!("/proc/{startup_pid}")).exists());
-        fs::remove_dir_all(&startup_dir).unwrap();
-
-        // Pre-spawn stop skips launching any worker at all.
-        let skipped_cmd = gaudium_base::process::Command::new("/bin/false");
-        let skipped = run_coordinated_worker(skipped_cmd, &stop_file, || true).unwrap();
-        assert!(matches!(skipped, WorkerWait::SkippedStop));
-
-        fs::remove_dir_all(&dir).unwrap();
+        drop(startup_guard);
     }
 }

@@ -112,7 +112,7 @@ fn both_widths_fit(full: StagePages, narrow: StagePages, both_prompts: bool, [he
 pub(super) fn session_wide(wanted: u64, compact_reports: bool, reader_images: bool) -> Result<u64, String> {
     match (wanted, compact_reports, reader_images) {
         (0, ..) => Ok(0),
-        (_, false, _) => Err("a profile with config-wide.json needs the Reports MME image, which is not staged".into()),
+        (_, false, _) => Err("a profile with config-wide.json needs a staged G2R1 Reports or SramB MME image".into()),
         (_, _, true) => Err("a profile with config-wide.json cannot be used beside the routed NIC images of a reader".into()),
         (wide, true, false) => Ok(wide),
     }

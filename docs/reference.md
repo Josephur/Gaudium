@@ -551,7 +551,7 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         The full-attention layer whose keys and queries the radar reads
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
-  --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]
+  --mind-reader [on | auto | off | <probes file> | <model id>=on|auto|off|<probes file>]
                         Off by default. Needs a staged NIC profile:
                         --direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
@@ -565,11 +565,14 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         are not for, is handled the same way; graphs as for
                         --context-radar), tokens and speed stay as they are. A plain file is
                         for every model it was made for; <model id>=<file>
-                        (repeatable, one per id) gives a model probes of its own, and a
-                        model with neither has the mind reader off (/props says why).
+                        (repeatable, one per id) gives a model probes of its own,
+                        <model id>=on turns it on for that model (taking the plain file
+                        when one fits, else auto), <model id>=off leaves it off at start,
+                        and the model page can switch it on or off per model (/props
+                        reports each model's state).
                         A one-lane Direct model that the plain file does not fit, or
                         that it was not calibrated for, runs as with auto. With no file, or with
-                        auto, a Direct model makes its own probes the first time
+                        on or auto, a Direct model makes its own probes the first time
                         gaudium --serve loads it (at most 160 built-in prompts and
                         300 s, before the load is ready; never inside a request) and
                         keeps them in <model dir>-gaudium-pc/probes.json, keyed on the
@@ -918,7 +921,7 @@ Serve options:
                         one behind the turn before; then that whole conversation.
                         /props counts both. A budget that does
                         not fit in what is available is refused at start with the
-                        numbers. While a model is loaded, 256 MiB of pinned transfer
+                        numbers. While a model is loaded, 90 MiB of transfer
                         buffers come on top, and 128 MiB for a moment at each load;
                         all of it is asked for against what the host has left at that
                         moment, and an engine that cannot have it serves without the
@@ -1578,8 +1581,9 @@ Engine environment variables:
                         are not counted). On a --q4-direct-model: the same of the
                         steps that write, with the time of each kind of operation.
                         On exact NemoChonk, count cached decode and MTP submissions
-                        together. Report MME and TPC queue coverage and time outside
-                        both queues. Marked calls include trace costs. Set
+                        together. V2 experts also count packed decode and cached
+                        prompt expert submissions. Report MME and TPC queue coverage
+                        and time outside both queues. Marked calls include trace costs. Set
                         GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps
                         between calls on a rank and mean accepted drafts in --generate.
                         Several windows: first,count;first,count.
@@ -2189,6 +2193,11 @@ Generate options:
                         GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM
                         on 256/512/1024-row cached tiles and routed activations where
                         they fit in 1-8 row joined V2 steps, default 0,
+                        GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route 16+-row V2 FP8-143 SRAM-B
+                        expert slots with Compact MME trains that skip empty slots and clip
+                        partial slot rows when both MME controllers support SRAM-B and pitches;
+                        joined writing plans keep single-chunk blocks embedded static
+                        (default 0 for static FP32 products, set 1 to test routing),
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
@@ -2254,13 +2263,17 @@ Generate options:
                         GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,
                         GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command
                         area itself: unset, a load of one lane on one card without a reader, with V2
-                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144 and
+                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144
+                        (or one lane on four-card Flash up to 1,048,576 context with active built-in
+                        MTP, a full FP8 draft head and an FP8 index) and
                         no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers
-                        on a private copy of their staged Reports profile with the SDK's wide patch if
+                        on a private copy of their staged Reports (or four-card SramB) profile with the SDK's wide patch if
                         the plan with 96 MiB more on the card fits, and in the common area with a line
-                        in the log if not. On the same conditions, Nano with MTP and an FP8 index
-                        can also use the wide area for two to four lanes with 1,024-row tiles, no
-                        mixer split, slot height 32 and pool pinning off. Conflicting overrides
+                        in the log if not. On the same conditions, loads with MTP, a full FP8 draft
+                        head and an FP8 index also use the wide area with 1,024-row tiles, no mixer
+                        split, slot height 32 and pool pinning off for two to four lanes on one-card
+                        Nano (up to 1,048,576 total context) or, on Reports or SramB, two or more lanes on four-card
+                        Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides
                         keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,
                         GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8
                         prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer
@@ -3026,6 +3039,10 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
 | `GAUDIUM_TEST_STALLED_EXIT` | `live_report::tests::stalled_exit_child` (in `gaudium-card`) | Set by the parent test to the folder containing the live report and the blocked destination. |
+| `GAUDIUM_TEST_DEST_ROOT` | `live_report::tests::device_child` (in `gaudium-card`) | Set by the parent test to the temporary root holding the private `site` and `job` destination directories. |
+| `GAUDIUM_TEST_BIN_GAUDIUM` | integration tests in `gaudium/tests/` via `support/bin_path.rs` | Optional path to the `gaudium` binary when running whole-engine integration tests outside Cargo (falls back to `CARGO_BIN_EXE_gaudium`). |
+| `GAUDIUM_TEST_BIN_RAPID_FAMILY` | `gaudium/tests/rapid_child_exits.rs` via `support/bin_path.rs` | Optional path to the `rapid-family` binary when running integration tests outside Cargo (falls back to `CARGO_BIN_EXE_rapid-family`). |
+| `GAUDIUM_TEST_BIN_RAPID_STAGE` | `gaudium/tests/rapid_child_exits.rs` via `support/bin_path.rs` | Optional path to the `rapid-stage` binary when running integration tests outside Cargo (falls back to `CARGO_BIN_EXE_rapid-stage`). |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |

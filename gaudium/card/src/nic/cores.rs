@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::layout::{self as fw, block};
-use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
+use crate::hw_block::{map_hw_block, unmap_hw_block};
 use crate::decisions as v;
 
 /// The device block of NIC port 0's core; port `n`'s is at `+ (n / 2) * 0x80000 + (n % 2) *

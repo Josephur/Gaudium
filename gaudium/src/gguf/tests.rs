@@ -774,7 +774,7 @@ fn parallel_decode_matches_single_thread() {
 
 #[test]
 fn verified_padding_lands_on_the_alignment() {
-    // pins the padding formula the reader uses (the law only bounds it)
+    // pins the padding formula the reader uses
     for a in [1u64, 2, 8, 32, 64, 4096] {
         for x in 0..300u64 {
             let p = v::gg_pad(x, a);

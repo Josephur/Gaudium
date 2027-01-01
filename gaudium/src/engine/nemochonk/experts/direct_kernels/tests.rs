@@ -57,9 +57,11 @@ fn nc_fp8_quant_and_descale_contracts_accept_valid_shapes_and_reject_invalid() {
     use crate::engine::direct_abi::host_table;
     use g2cf_exec::{arena::Arena, tpc::KERNEL_BYTES};
 
-    assert_eq!(DEFS.len(), K::NcFp8DescaleBf16.idx() + 1);
+    assert_eq!(DEFS.len(), K::V2PlanPlaceR.idx() + 1);
     assert_eq!(K::NcBf16ToFp8Row.file(), "nc_bf16_to_fp8_row_gaudi2.o");
     assert_eq!(K::NcFp8DescaleBf16.file(), "nc_fp8_descale_bf16_gaudi2.o");
+    assert_eq!(K::V2RoutePlanR.file(), "v2_route_plan_r_gaudi2.o");
+    assert_eq!(K::V2PlanPlaceR.file(), "v2_plan_place_r_gaudi2.o");
 
     let auth = host_table(&DEFS, None).expect("host_table(DEFS)");
     let code_base = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES)
@@ -409,4 +411,129 @@ fn v2_split_2row_contract_and_partition_cover_every_active_row_including_issue_1
     let zeros_96 = vec![0u32; 96];
     let (g0, sp0) = space_interleaved_24(96 * 32).unwrap();
     check_case("served-empty-active", 1024, 5, g0, sp0.box_size, &zeros_96);
+}
+
+#[test]
+fn v2_route_plan_r_and_plan_place_r_contracts_enforce_route_word_bounds() {
+    use crate::engine::direct_abi::host_table;
+    use g2cf_exec::{arena::Arena, tpc::KERNEL_BYTES};
+
+    let auth = host_table(&DEFS, None).expect("host_table(DEFS)");
+    let code_base = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let mut arena = Arena::hbm(0x1001_6008_0000_0000, 64 << 20).unwrap();
+
+    // 1-pass V2RoutePlanR at T=16, K=10, E=512, H=16 (h_shift=4), d_lat=1536, w_exp=3, n_slots=162.
+    let (k, rows1, e, h_shift1, d_lat, w_exp, n_slots1) = (10u32, 16u32, 512u32, 4u32, 1536u32, 3u32, 162u32);
+    let m_tot1 = n_slots1 * (1 << h_shift1);
+    let (c_waves1, w1_cols, w2_cols) = (54u32, 6u32, 2u32);
+    let n_words1 = n_slots1 * (w1_cols + w2_cols);
+    let pack_hd1 = h_shift1 | (d_lat << 16);
+    let pack_wc1 = w_exp | (c_waves1 << 8) | (w1_cols << 20) | (w2_cols << 26);
+
+    let s_ids1 = arena.persistent(u64::from(k * rows1) * 4, CACHE_LINE).unwrap();
+    let s_rwin1 = arena.persistent(u64::from(k * rows1) * 4, CACHE_LINE).unwrap();
+    let s_em = arena.persistent(u64::from(4 * e) * 4, CACHE_LINE).unwrap();
+    let s_rm1 = arena.persistent(u64::from(m_tot1) * 4, CACHE_LINE).unwrap();
+    let s_sm1 = arena.persistent(u64::from(4 * k * rows1) * 4, CACHE_LINE).unwrap();
+    let s_rws1 = arena.persistent(u64::from(k * rows1) * 4, CACHE_LINE).unwrap();
+    let s_slm1 = arena.persistent(u64::from(4 * n_slots1) * 4, CACHE_LINE).unwrap();
+    let s_rt1 = arena.persistent(u64::from(n_words1) * 4, CACHE_LINE).unwrap();
+    let s_rt1_short = arena.persistent(u64::from(n_words1 - 1) * 4, CACHE_LINE).unwrap();
+
+    // 3-pass V2PlanPlaceR at T=1024, K=10, E=512, G=24, H=32 (h_shift=5), w_exp=3, n_slots=816, c_waves=54.
+    let (rows3, g, h_shift3, n_slots3, c_waves3) = (1024u32, 24u32, 5u32, 816u32, 54u32);
+    let m_tot3 = n_slots3 * (1 << h_shift3);
+    let n_words3 = n_slots3 * (w1_cols + w2_cols);
+    let pack_hd3 = h_shift3 | (d_lat << 16);
+    let pack_ts3 = rows3.div_ceil(g) | (n_slots3.div_ceil(g) << 16);
+    let pack_wc3 = w_exp | (c_waves3 << 8) | (w1_cols << 20) | (w2_cols << 26);
+
+    let s_ids3 = arena.persistent(u64::from(k * rows3) * 4, CACHE_LINE).unwrap();
+    let s_bef3 = arena.persistent(u64::from(e * (g + 1)) * 4, CACHE_LINE).unwrap();
+    let s_rm3 = arena.persistent(u64::from(m_tot3) * 4, CACHE_LINE).unwrap();
+    let s_sm3 = arena.persistent(u64::from(4 * k * rows3) * 4, CACHE_LINE).unwrap();
+    let s_slm3 = arena.persistent(u64::from(4 * n_slots3) * 4, CACHE_LINE).unwrap();
+    let s_rt3 = arena.persistent(u64::from(n_words3) * 4, CACHE_LINE).unwrap();
+
+    let bufs = [arena.backing(), code_base];
+    let launcher = HostLauncher { buffers: &bufs, code_base, auth: &auth };
+
+    launcher
+        .launch(
+            K::V2RoutePlanR,
+            &[
+                (s_ids1, &[k, rows1]),
+                (s_rwin1, &[k, rows1]),
+                (s_em, &[4, e]),
+                (s_rm1, &[m_tot1]),
+                (s_sm1, &[4, k, rows1]),
+                (s_rws1, &[k, rows1]),
+                (s_slm1, &[4, n_slots1]),
+                (s_rt1, &[n_words1]),
+            ],
+            &[pack_hd1, n_slots1, pack_wc1],
+            space_1d(1).unwrap(),
+        )
+        .expect("valid V2RoutePlanR launch");
+
+    // Reject short route_words buffer, w_exp > 6, or c_waves > n_waves.
+    assert!(launcher
+        .launch(
+            K::V2RoutePlanR,
+            &[
+                (s_ids1, &[k, rows1]),
+                (s_rwin1, &[k, rows1]),
+                (s_em, &[4, e]),
+                (s_rm1, &[m_tot1]),
+                (s_sm1, &[4, k, rows1]),
+                (s_rws1, &[k, rows1]),
+                (s_slm1, &[4, n_slots1]),
+                (s_rt1_short, &[n_words1 - 1]),
+            ],
+            &[pack_hd1, n_slots1, pack_wc1],
+            space_1d(1).unwrap(),
+        )
+        .is_err());
+    for bad_wc in [
+        7 | (c_waves1 << 8) | (w1_cols << 20) | (w2_cols << 26),
+        w_exp | ((c_waves1 + 1) << 8) | (w1_cols << 20) | (w2_cols << 26),
+        w_exp | (c_waves1 << 8) | (w2_cols << 26),
+    ] {
+        assert!(launcher
+            .launch(
+                K::V2RoutePlanR,
+                &[
+                    (s_ids1, &[k, rows1]),
+                    (s_rwin1, &[k, rows1]),
+                    (s_em, &[4, e]),
+                    (s_rm1, &[m_tot1]),
+                    (s_sm1, &[4, k, rows1]),
+                    (s_rws1, &[k, rows1]),
+                    (s_slm1, &[4, n_slots1]),
+                    (s_rt1, &[n_words1]),
+                ],
+                &[pack_hd1, n_slots1, bad_wc],
+                space_1d(1).unwrap(),
+            )
+            .is_err());
+    }
+
+    launcher
+        .launch(
+            K::V2PlanPlaceR,
+            &[
+                (s_ids3, &[k, rows3]),
+                (s_em, &[4, e]),
+                (s_bef3, &[e, g + 1]),
+                (s_rm3, &[m_tot3]),
+                (s_sm3, &[4, k, rows3]),
+                (s_slm3, &[4, n_slots3]),
+                (s_rt3, &[n_words3]),
+            ],
+            &[pack_hd3, n_slots3, pack_ts3, pack_wc3],
+            space_1d(g).unwrap(),
+        )
+        .expect("valid V2PlanPlaceR launch");
 }

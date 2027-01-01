@@ -18,7 +18,7 @@ pub(super) fn prepare(
     streams: [Span; 3],
 ) -> Result<PreparedDag, String> {
     let priority = order.expert_priority();
-    if group.len() == 1 && priority.is_none() {
+    if (group.len() == 1 && priority.is_none()) || sched.is_v2_edma_program(group.start) {
         let [input, mixer, out] = streams;
         return prepare_wide_moe_program(
             session,
@@ -34,6 +34,31 @@ pub(super) fn prepare(
         );
     }
     let reuse = sched.reuse_spans(group.start);
+    if sched.is_v2_compact_program(group.start) {
+        return session
+            .prepare_tiled_mixed_pipeline_reusing(reuse, |b| {
+                let launcher = BankLauncher { binder: b, bank };
+                let nodes = if group.len() > 1 {
+                    sched.emit_prefill_chain(group, &launcher, cfg, weights, streams)?
+                } else {
+                    sched.emit_program(
+                        group.start,
+                        &launcher,
+                        cfg,
+                        weights,
+                        streams[0],
+                        streams[1],
+                        streams[2],
+                    )?
+                };
+                let wired = b.with_tiled_reuse(nodes, reuse)?;
+                #[cfg(feature = "rapid-stage")]
+                return Ok(super::rapid::issue(wired)?);
+                #[cfg(not(feature = "rapid-stage"))]
+                Ok(wired)
+            })
+            .map_err(|e| format!("prepare routed V2 prefill chain: {e}"));
+    }
     session
         .prepare_tiled_windows_reusing(reuse, |b| {
             let launcher = BankLauncher { binder: b, bank };

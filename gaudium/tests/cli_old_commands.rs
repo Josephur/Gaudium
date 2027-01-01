@@ -4,6 +4,9 @@
 //! Hardware-free: names a nonexistent card control node and never opens a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::fp8_pack;
 use gaudium::engine::load_formats::{self, Cache, Kind, Shape, Support, Weights};
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
@@ -11,7 +14,7 @@ use gaudium::engine::{DirectLoad, EngineConfig};
 use gaudium::model_spec::ModelFamily;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use gaudium_base::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const QWEN3: &str = r#"{
@@ -76,7 +79,7 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
@@ -695,7 +698,7 @@ fn server_setup_prints_notices_and_configures_prefix_parking() {
             "2048",
         ];
         args.extend_from_slice(&mode);
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &f.0)

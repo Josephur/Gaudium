@@ -7,7 +7,7 @@
 //! | `--context-radar-layer <l>` | the full-attention layer (on a looped trunk: the application of a global layer) whose keys and queries the radar reads |
 //! | `--mind-reader <probes file>` | a NIC core runs the file's linear probes on the hidden state of every generated token, for every model the file was made for; a Direct engine makes the probes of every other model itself |
 //! | `--mind-reader <model id>=<probes file>` | the probes of one model (repeatable; before or beside the file for every model) |
-//! | `--mind-reader` or `--mind-reader auto` | no file: a Direct engine makes the model's probes itself at its first load and keeps them beside the model (`<model id>=auto` for one model) |
+//! | `--mind-reader` or `--mind-reader auto` / `on` | no file: a Direct engine makes the model's probes itself at its first load and keeps them beside the model (`<model id>=on` or `<model id>=auto` for one model; `off` or `<model id>=off` leaves it off) |
 //! | `--steer <patch file>` | a NIC core reads how far every generated token's hidden rows point along the file's directions and runs its dose rule, for every model the file fits |
 //! | `--steer <model id>=<patch file>` | the patch of one model (repeatable; before or beside the file for every model) |
 //! | `--tap-capture <dir>` | write the tapped step tensors of every decode step to `<dir>/taps.bin` (a tool for choosing layers and training probes; needs no firmware) |
@@ -31,6 +31,14 @@ pub const PROBES_AUTO: &str = "auto";
 /// Whether `path` asks for the model's own calibrated probes instead of naming a file.
 pub fn probes_auto(path: &std::path::Path) -> bool {
     path.as_os_str() == PROBES_AUTO
+}
+/// In place of a probes file: turn the mind reader on (a file of this very name is given as
+/// `./on`).
+pub const PROBES_ON: &str = "on";
+
+/// Whether `path` turns the mind reader on instead of naming a file.
+pub fn probes_on(path: &std::path::Path) -> bool {
+    path.as_os_str() == PROBES_ON
 }
 /// In place of a probes file: leave the mind reader off for this model (a file of this very
 /// name is given as `./off`).
@@ -114,9 +122,28 @@ impl Options {
             || self.probes_by_model.iter().any(|(_, p)| !probes_off(p))
     }
 
-    /// Whether the mind reader was explicitly turned off for model `id` (`--mind-reader <id>=off`).
+    /// Whether the mind reader starts turned off for model `id` (`--mind-reader <id>=off`,
+    /// `--mind-reader off` without an override for `id`, or `<other>=on` switches without a shared
+    /// file).
     pub fn probes_off_for(&self, id: &str) -> bool {
-        self.probes_by_model.iter().any(|(m, p)| m == id && probes_off(p))
+        match self.probes_by_model.iter().find(|(m, _)| m == id) {
+            Some((_, p)) => probes_off(p),
+            None => {
+                self.probes_file.as_deref().is_some_and(probes_off)
+                    || (self.probes_file.is_none()
+                        && !self.probes_by_model.is_empty()
+                        && self
+                            .probes_by_model
+                            .iter()
+                            .all(|(_, p)| probes_on(p) || probes_off(p)))
+            }
+        }
+    }
+
+    fn shared_probes(&self, id: Option<&str>) -> Option<PathBuf> {
+        let shared = self.probes_file.as_deref().filter(|p| !probes_off(p))?;
+        let auto = probes_auto(shared) || probes_on(shared) || id.is_some_and(makes_own_probes);
+        Some(if auto { PathBuf::from(PROBES_AUTO) } else { shared.to_path_buf() })
     }
 
     /// The probes file of model `id` (`None`: a model loaded without a server id, as by
@@ -127,11 +154,31 @@ impl Options {
     // and no model gets probes on a server that asked for none.
     pub fn probes_for(&self, id: Option<&str>) -> Option<PathBuf> {
         if let Some((_, named)) = id.and_then(|id| self.probes_by_model.iter().find(|(m, _)| m == id)) {
-            return (!probes_off(named)).then(|| named.clone());
+            if probes_off(named) {
+                return None;
+            }
+            if probes_on(named) {
+                return Some(self.shared_probes(id).unwrap_or_else(|| PathBuf::from(PROBES_AUTO)));
+            }
+            if probes_auto(named) {
+                return Some(PathBuf::from(PROBES_AUTO));
+            }
+            return Some(named.clone());
         }
-        let shared = self.probes_file.as_ref().filter(|p| !probes_off(p))?;
-        let own = id.is_some_and(makes_own_probes);
-        Some(if own { PathBuf::from(PROBES_AUTO) } else { shared.clone() })
+        self.shared_probes(id)
+    }
+
+    /// The probes model `id` runs when its mind-reader switch on the model screen is on.
+    pub fn probes_when_enabled(&self, id: Option<&str>) -> Option<PathBuf> {
+        if let Some(id_str) = id {
+            if self.probes_off_for(id_str) {
+                if !self.asks_probes() {
+                    return None;
+                }
+                return Some(self.shared_probes(id).unwrap_or_else(|| PathBuf::from(PROBES_AUTO)));
+            }
+        }
+        self.probes_for(id)
     }
 }
 
@@ -155,6 +202,9 @@ thread_local! {
     /// When set on the current thread by [`without_options`], [`get`] returns [`Options::default`],
     /// matching a standalone child process (such as `gaudium --fp8-calibrate`).
     static CLEAR_OPTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Per-thread tap-disable state inside [`with_configured_for`], isolating startup and
+    /// speculative per-alias planning from whichever model is currently resident on the card.
+    static SCOPED_DISABLED: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
 /// Runs `f` on this thread with all NIC front options cleared (`Options::default()`), matching
@@ -250,6 +300,12 @@ impl FrontOptions {
     // TODO(proof #1217): false as soon as one step tensor is named.
     pub fn captures_prompts_only(&self) -> bool {
         (self.steer_prompt || self.prompt_logits) && self.o.capture_tensors.is_empty()
+    }
+
+    /// Whether the options taken so far ask for at least one NIC-core tap (radar, observatory, or
+    /// mind reader). `--mind-reader off` or `<id>=off` alone asks for none.
+    pub fn asks_taps(&self) -> bool {
+        self.o.radar || self.o.observatory || self.o.asks_probes()
     }
 
     /// Takes one option (and its value) from `args[1..]`, and returns whether it took one.
@@ -399,29 +455,105 @@ pub fn configured() -> &'static Options {
 }
 
 // The server selects a subset only between owners, under card_op. Keep
-// immutable references for readers and bound the cache to eight variants.
+// immutable references for readers and bound the cache to sixteen variants:
+// bits 0..=2 disable radar/observatory/mind-reader; bit 3 marks an active model
+// selection where mind-reader is enabled even if startup left `<id>=off`.
+const ENABLE_OFF_PROBES: u8 = 8;
 static DISABLED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-pub fn select_disabled(bits: u8) {
-    DISABLED.store(bits & 7, Ordering::Release);
+fn state_of(bits: u8) -> u8 {
+    (bits & 7) | if bits & 4 == 0 { ENABLE_OFF_PROBES } else { 0 }
 }
 
-fn subset(mut o: Options, bits: u8) -> Options {
-    if bits & 1 != 0 { o.radar = false; o.radar_layer = None; }
-    if bits & 2 != 0 { o.observatory = false; }
-    if bits & 4 != 0 { o.probes_file = None; o.probes_by_model.clear(); }
+pub fn select_disabled(bits: u8) {
+    DISABLED.store(state_of(bits), Ordering::Release);
+}
+
+/// The active disabled-tap mask for `id` when no explicit mask is passed: the last load's
+/// selection, or the start option's `<id>=off` default before any load runs.
+pub fn selected_disabled_for(id: &str) -> u8 {
+    let state = DISABLED.load(Ordering::Acquire);
+    if state != 0 {
+        state & 7
+    } else if configured().probes_off_for(id) {
+        4
+    } else {
+        0
+    }
+}
+
+fn subset(mut o: Options, state: u8) -> Options {
+    if state & 1 != 0 { o.radar = false; o.radar_layer = None; }
+    if state & 2 != 0 { o.observatory = false; }
+    if state & 4 != 0 {
+        o.probes_file = None;
+        o.probes_by_model.clear();
+    } else if state & ENABLE_OFF_PROBES != 0 && o.asks_probes() {
+        let switches_only = o.probes_file.is_none()
+            && !o.probes_by_model.is_empty()
+            && o.probes_by_model.iter().all(|(_, p)| probes_on(p) || probes_off(p));
+        for (_, p) in &mut o.probes_by_model {
+            if probes_off(p) {
+                *p = PathBuf::from(PROBES_ON);
+            }
+        }
+        if switches_only || o.probes_file.as_deref().is_some_and(probes_off) {
+            o.probes_file = Some(PathBuf::from(PROBES_ON));
+        }
+    }
     o
 }
 
-pub fn get() -> &'static Options {
+fn empty_options() -> &'static Options {
     static EMPTY: OnceLock<Options> = OnceLock::new();
+    EMPTY.get_or_init(Options::default)
+}
+
+fn for_state(state: u8) -> &'static Options {
+    static SETS: [OnceLock<Options>; 16] = [const { OnceLock::new() }; 16];
+    SETS[(state & 15) as usize].get_or_init(|| subset(configured().clone(), state & 15))
+}
+
+/// The options for a model whose disabled-tap mask is `bits` (1 = radar, 2 = observatory,
+/// 4 = mind reader).
+pub fn for_disabled(bits: u8) -> &'static Options {
     if CLEAR_OPTIONS.get() {
-        return EMPTY.get_or_init(Options::default);
+        return empty_options();
     }
-    static SETS: [OnceLock<Options>; 8] = [const { OnceLock::new() }; 8];
-    let bits = DISABLED.load(Ordering::Acquire);
-    if bits == 0 { return configured(); }
-    SETS[bits as usize].get_or_init(|| subset(configured().clone(), bits))
+    for_state(state_of(bits))
+}
+
+/// Runs `f` on this thread with the process's configured options for model `id`:
+/// [`configured`] with `id`'s startup mind-reader switch applied (`bits = 4` when `<id>=off`, else
+/// `bits = 0`), without reading or mutating process-wide `DISABLED`.
+pub fn with_configured_for<T>(id: &str, f: impl FnOnce() -> T) -> T {
+    struct Back(Option<u8>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            SCOPED_DISABLED.set(self.0);
+        }
+    }
+    let state = if configured().probes_off_for(id) {
+        Some(state_of(4))
+    } else {
+        Some(0)
+    };
+    let _back = Back(SCOPED_DISABLED.replace(state));
+    f()
+}
+
+pub fn get() -> &'static Options {
+    if CLEAR_OPTIONS.get() {
+        return empty_options();
+    }
+    if let Some(state) = SCOPED_DISABLED.get() {
+        return if state == 0 { configured() } else { for_state(state) };
+    }
+    let state = DISABLED.load(Ordering::Acquire);
+    if state == 0 {
+        return configured();
+    }
+    for_state(state)
 }
 
 #[test]
@@ -685,7 +817,7 @@ mod tests {
             assert_eq!(d(true, fit, shape_ok), off);
             assert_eq!(d(false, fit, shape_ok), Err("why".to_string()));
         }
-        // cores that do not answer fail the load everywhere (today's choice, not a law)
+        // cores that do not answer fail the load everywhere
         assert_eq!(d(true, NfNoCores, true), Err("why".to_string()));
         assert_eq!(d(false, NfNoCores, true), Err("why".to_string()));
     }
@@ -982,18 +1114,61 @@ mod tests {
     }
 
     #[test]
-    fn probes_off_disables_one_model_without_affecting_others() {
+    fn probes_off_and_on_choose_per_model_and_follow_model_screen_toggles() {
         let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, PROBES_AUTO, PROBES_FLAG, "b=off", "--serve"])).unwrap();
         assert!(o.asks_probes());
         assert!(o.probes_for(Some("a")).is_some_and(|p| probes_auto(&p)));
         assert_eq!(o.probes_for(Some("b")), None);
+        assert!(o.probes_when_enabled(Some("b")).is_some_and(|p| probes_auto(&p)));
         assert!(o.probes_off_for("b"));
         assert!(!o.probes_off_for("a"));
+        // enabling `b` on the model screen (`disabled = 0`) turns its probes on; `disabled = 4` turns both off
+        let enabled = subset(o.clone(), state_of(0));
+        assert!(enabled.probes_for(Some("b")).is_some_and(|p| probes_auto(&p)));
+        let disabled = subset(o.clone(), state_of(4));
+        assert_eq!(disabled.probes_for(Some("a")), None);
+        assert_eq!(disabled.probes_for(Some("b")), None);
 
-        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "b=off", "--serve"])).unwrap();
+        // shared file + `<id>=off` + `<id>=on`
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "/m/shared.json", PROBES_FLAG, "a=on", PROBES_FLAG, "b=off"])).unwrap();
+        assert_eq!(o.probes_for(Some("a")), Some(PathBuf::from("/m/shared.json")));
+        assert_eq!(o.probes_for(Some("b")), None);
+        assert_eq!(o.probes_when_enabled(Some("b")), Some(PathBuf::from("/m/shared.json")));
+        assert_eq!(subset(o, state_of(0)).probes_for(Some("b")), Some(PathBuf::from("/m/shared.json")));
+
+        // global `off` + `<id>=on` (or `<id>=on` alone) calibrates only the chosen model until toggled on
+        for args in [
+            v(&["gaudium", PROBES_FLAG, "off", PROBES_FLAG, "a=on", "--serve"]),
+            v(&["gaudium", PROBES_FLAG, "a=on", PROBES_FLAG, "b=off", "--serve"]),
+            v(&["gaudium", PROBES_FLAG, "a=on", "--serve"]),
+        ] {
+            let (o, _) = take_all(args).unwrap();
+            assert!(o.asks_probes());
+            assert!(o.probes_for(Some("a")).is_some_and(|p| probes_auto(&p)));
+            assert_eq!(o.probes_for(Some("b")), None);
+            assert!(o.probes_off_for("b"));
+            assert!(o.probes_when_enabled(Some("b")).is_some_and(|p| probes_auto(&p)));
+            assert!(subset(o, state_of(0)).probes_for(Some("b")).is_some_and(|p| probes_auto(&p)));
+        }
+
+        // global `on` is an alias for automatic probes; `./on` and `./off` remain file paths
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "on", "--serve"])).unwrap();
+        assert!(o.asks_probes() && o.probes_for(Some("a")).is_some_and(|p| probes_auto(&p)));
+        let (o, _) = take_all(v(&["gaudium", PROBES_FLAG, "./on", PROBES_FLAG, "b=./off"])).unwrap();
+        assert_eq!(o.probes_for(Some("a")), Some(PathBuf::from("./on")));
+        assert_eq!(o.probes_for(Some("b")), Some(PathBuf::from("./off")));
+
+        // `off` alone asks no NIC tap
+        let mut f = FrontOptions::default();
+        let mut args = v(&["gaudium", PROBES_FLAG, "b=off", "--serve"]);
+        while f.take_one(&mut args).unwrap() {}
+        assert!(!f.asks_taps());
+        let o = f.finish().unwrap();
         assert!(!o.asks_probes());
         assert_eq!(o.probes_for(Some("b")), None);
+        assert_eq!(o.probes_when_enabled(Some("b")), None);
         assert!(o.probes_off_for("b"));
+        assert_eq!(subset(o, state_of(0)).probes_for(Some("b")), None);
     }
 }
 

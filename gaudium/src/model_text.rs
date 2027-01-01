@@ -157,7 +157,7 @@ impl ModelText {
     /// Where one resource comes from: `in_file`, the GGUF metadata carries it; `in_dir`, the
     /// directory has it.
     fn source(&self, in_file: bool, in_dir: bool) -> MtSource {
-        // without a GGUF file `in_file` is ignored (law `mt_checkpoint_never_file`)
+        // without a GGUF file `in_file` is ignored
         v::mt_source(self.gguf.is_some(), in_file, in_dir)
     }
 
@@ -734,8 +734,7 @@ mod tests {
 
     #[test]
     fn the_files_own_metadata_wins_over_the_directory() {
-        // today's precedence (pinned here, not sealed: a corrected file beside the model may win
-        // one day); the bounds behind it are the laws `mt_file_needs_key` / `mt_dir_needs_file`
+        // File metadata requires the key. Directory metadata requires the companion file.
         for in_dir in [false, true] {
             assert_eq!(v::mt_source(true, true, in_dir), MtSource::MtFromFile);
         }

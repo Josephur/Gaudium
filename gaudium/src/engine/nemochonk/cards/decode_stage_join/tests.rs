@@ -220,14 +220,13 @@ fn stage3_fp8_target_head_and_drafter_layers_bind_all_four_flash_stages() {
     check_flash_steps(8, FlashCheck::Fp8Caches, &shared_head);
 }
 
-/// Proves the legacy joined decode planner (`decode_cache::plan_joined_stage_decode`) and
+/// Proves the non-V2 unified stage writing planner (`plan_unified_stage_writing`) and
 /// BF16-fallback `WideMoeSchedule` (`Routes::around` with FP8 `down_proj`/`up_proj`) both bind
 /// cleanly under `GAUDIUM_NEMO_FULL_FP8=1` on Nano-95B and Flash-422B.
 #[test]
 fn decode_cache_and_wide_fallback_bind_with_full_fp8_projections() {
     use crate::engine::direct_abi::TableTexts;
     use crate::engine::direct_experts::routes::{RouteUser, ROUTE_ARENA};
-    use crate::engine::nemochonk::cards::decode_cache::plan_joined_stage_decode;
     use crate::engine::nemochonk::spec::tests::nano_spec_for_tests;
     use g2cf_exec::packets::{dag::CompactOwner, SyncPool};
     use g2cf_proto::mme_indirect::CAP_ALL;
@@ -330,20 +329,24 @@ fn decode_cache_and_wide_fallback_bind_with_full_fp8_projections() {
                     want_all_logits: stage.rank + 1 == n_cards,
                     expert_class: ExpertClass::Writing,
                 };
-                let planned = plan_joined_stage_decode(
+                let empty_v2 = BTreeMap::new();
+                let planned = super::plan_unified_stage_writing(
                     &launcher,
                     &spec,
                     &arena,
                     backing,
+                    None,
                     &bound,
                     gdp_geom,
                     dsa_geom,
                     &dense_cfgs,
                     &moe_cfgs,
+                    &empty_v2,
                     &gdp_map,
                     &sp_map,
                     key,
                     true,
+                    None,
                     |_| Ok(()),
                 )
                 .unwrap_or_else(|e| panic!("{label} s{} T={rows}: {e}", stage.rank));
@@ -1206,11 +1209,11 @@ fn flash_4hpu_decode_and_mtp_bind_fp8_kv_and_fp8_indexer_across_8k_128k_1m() {
 /// under `GAUDIUM_NEMO_FULL_FP8=1` for:
 /// - unified V2 decode (`plan_unified_stage_writing`, `T = 1, 4`, `ctx = 8,192`),
 /// - cached prefill (`plan_cached_stage_prefill`, `T = 1,024`, both `use_wide_moe = true` and `false`),
-/// - legacy joined decode (`decode_cache::plan_joined_stage_decode`, `T = 1`).
+/// - non-V2 wide-fallback stage writing (`plan_unified_stage_writing` without V2 weights, `T = 1`).
 #[test]
 fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
     use crate::engine::direct_abi::Pinned;
-    use crate::engine::nemochonk::cards::decode_cache::{plan_joined_stage_decode, PinnedLauncher};
+    use crate::engine::nemochonk::cards::decode_cache::PinnedLauncher;
     use crate::engine::nemochonk::cards::prefill_cache::{
         plan_cached_stage_prefill, PrefillDagKind, PrefillOptions, PrefillProgramKey,
     };
@@ -1731,7 +1734,7 @@ fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
                 }
             }
 
-            // 3. Legacy joined decode (`decode_cache::plan_joined_stage_decode`, T=1)
+            // 3. Non-V2 wide-fallback stage writing (`plan_unified_stage_writing` without V2 weights, T=1)
             {
                 launcher.reset();
                 let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
@@ -1743,16 +1746,18 @@ fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
                     want_all_logits: is_last_stage,
                     expert_class: ExpertClass::Writing,
                 };
-                let _planned = plan_joined_stage_decode(
-                    &launcher, &spec, &arena, backing, &bound,
-                    gdp_geom, dsa_geom, &dense_cfgs, &moe_cfgs, &gdp_map, &sp_map,
-                    key, true,
+                let empty_v2 = BTreeMap::new();
+                let _planned = super::plan_unified_stage_writing(
+                    &launcher, &spec, &arena, backing, None, &bound,
+                    gdp_geom, dsa_geom, &dense_cfgs, &moe_cfgs, &empty_v2, &gdp_map, &sp_map,
+                    key, true, None,
                     |p: &Pinned| { *counts.entry(p.file).or_insert(0) += 1; Ok(()) },
                 )
                 .unwrap();
                 let wrs_rn_fp8 = counts.get("nc_wres_wrs_rn_fp8_gaudi2.o").copied().unwrap_or(0);
                 let ffn_fused = counts.get("nc_fp8_descale_relu2_fp8_gaudi2.o").copied().unwrap_or(0);
                 let rn_dual = counts.get("nc_wres_read_norm_dual_gaudi2.o").copied().unwrap_or(0);
+                let wrs_rn_dual = counts.get("nc_wres_wrs_rn_dual_gaudi2.o").copied().unwrap_or(0);
                 let unfused_rn_fp8 = launcher.k_count(K::NcWresReadNormFp8);
                 let bf16_to_fp8 = launcher.k_count(K::NcBf16ToFp8Row);
                 let descale_bf16 = launcher.k_count(K::NcFp8DescaleBf16);
@@ -1766,14 +1771,14 @@ fn fused_fp8_wres_wiring_eliminates_unfused_boundaries_on_nano_and_flash() {
                     .iter()
                     .filter(|b| matches!(&b.mixer, MixerWeightsPlan::SparseMqa(sp) if sp.indexer.is_none()))
                     .count();
-                assert_eq!(wrs_rn_fp8, n_dense, "{label} s{} decode_cache: Dense fused via wrs_rn_fp8", stage.rank);
-                assert_eq!(ffn_fused, n_dense, "{label} s{} decode_cache: Dense uses nc_fp8_descale_relu2_fp8", stage.rank);
-                assert_eq!(rn_dual, n_blks - n_shared_sp, "{label} s{} decode_cache: GDP + Full SparseMqa use dual read_norm", stage.rank);
-                assert_eq!(unfused_rn_fp8, n_shared_sp, "{label} s{} decode_cache: Shared SparseMqa uses NcWresReadNormFp8", stage.rank);
-                assert_eq!(bf16_to_fp8, n_blks, "{label} s{} decode_cache: zero mixer-entry NcBf16ToFp8Row (only wo)", stage.rank);
-                assert_eq!(descale_bf16, 0, "{label} s{} decode_cache: zero standalone NcFp8DescaleBf16 launches", stage.rank);
-                assert_eq!(descale_pair, n_gdp, "{label} s{} decode_cache: GDP uses pair descale", stage.rank);
-                assert_eq!(descale_triple, n_sp, "{label} s{} decode_cache: DSA uses triple descale", stage.rank);
+                assert!(wrs_rn_fp8 >= n_dense, "{label} s{} non-V2 wide: Dense fused via wrs_rn_fp8", stage.rank);
+                assert_eq!(ffn_fused, n_dense, "{label} s{} non-V2 wide: Dense uses nc_fp8_descale_relu2_fp8", stage.rank);
+                assert_eq!(rn_dual + wrs_rn_dual, n_blks - n_shared_sp, "{label} s{} non-V2 wide: GDP + Full SparseMqa use dual read_norm or fused wrs_rn_dual", stage.rank);
+                assert_eq!(unfused_rn_fp8 + (wrs_rn_fp8 - n_dense), n_shared_sp, "{label} s{} non-V2 wide: Shared SparseMqa uses NcWresReadNormFp8 or fused wrs_rn_fp8", stage.rank);
+                assert_eq!(bf16_to_fp8, n_blks, "{label} s{} non-V2 wide: zero mixer-entry NcBf16ToFp8Row (only wo)", stage.rank);
+                assert_eq!(descale_bf16, 0, "{label} s{} non-V2 wide: zero standalone NcFp8DescaleBf16 launches", stage.rank);
+                assert_eq!(descale_pair, n_gdp, "{label} s{} non-V2 wide: GDP uses pair descale", stage.rank);
+                assert_eq!(descale_triple, n_sp, "{label} s{} non-V2 wide: DSA uses triple descale", stage.rank);
             }
         }
     }

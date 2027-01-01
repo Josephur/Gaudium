@@ -4,7 +4,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::Child;
+use gaudium_base::process::Child;
 use std::time::{Duration, Instant};
 
 /// Upper bound on how long a test server may run without either announcing its

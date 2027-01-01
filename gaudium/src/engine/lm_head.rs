@@ -317,8 +317,7 @@ mod tests {
         assert!(LmHeadPrecision::Fp8.is_fp8() && LmHeadPrecision::Fp8Amax.is_fp8());
     }
 
-    /// Today's rules of the decision's body, which no law seals: the FP8 readout goes with an
-    /// FP8 trunk, and the families that build it.
+    /// Check the FP8 trunk and family requirements modeled in `safety/lm_head.rt`.
     #[test]
     fn resolve_applies_refuses_and_keeps_the_default() {
         // the default stays BF16 on every model

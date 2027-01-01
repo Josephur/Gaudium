@@ -549,7 +549,7 @@ fn check_packed_flash(fmt: &str, formats: &StageFormats, only: &[&str]) {
         let budgets: Vec<CardBudget> = (0..4)
             .map(|r| {
                 CardBudget::from_dram_bytes(
-                    PciAddr::parse(&format!("0000:{:02x}:00.0", 0x30 + r)).unwrap(),
+                    PciAddr::parse(&format!("0000:{:02x}:00.0", 0x20 + r)).unwrap(),
                     96 << 30,
                     false,
                 )
@@ -1177,4 +1177,904 @@ fn packed_bf16_flash_and_aliased_bound_lane_refusal_pass() {
             stage.rank
         );
     }
+}
+
+struct BoundaryPinnedLauncher<'a> {
+    n2: HostLauncher<'a>,
+    bufs: &'a [Span],
+    n3_code: Span,
+    kernels_dir: Option<&'a std::path::Path>,
+    pinned_texts: &'a std::cell::RefCell<crate::engine::direct_abi::Texts>,
+}
+
+impl crate::engine::nemochonk::experts::direct_kernels::KernelLauncher
+    for BoundaryPinnedLauncher<'_>
+{
+    fn launch(
+        &self,
+        k: crate::engine::nemochonk::experts::direct_kernels::K,
+        views: &[(Span, &[u32])],
+        scalars: &[u32],
+        space: g2cf_exec::tpc::IndexSpace,
+    ) -> Result<g2cf_exec::tpc::Launch, String> {
+        self.n2.launch(k, views, scalars, space)
+    }
+}
+
+impl crate::engine::nemochonk::cards::decode_cache::PinnedLauncher
+    for BoundaryPinnedLauncher<'_>
+{
+    fn launch_pinned(
+        &self,
+        p: &crate::engine::direct_abi::Pinned,
+        tensors: &[g2cf_exec::tpc::Tensor],
+        scalars: &[u32],
+    ) -> Result<g2cf_exec::tpc::Launch, String> {
+        let mut texts = self.pinned_texts.borrow_mut();
+        let slot = texts
+            .load_pinned(
+                *p,
+                None,
+                self.kernels_dir.unwrap_or_else(|| std::path::Path::new("")),
+            )
+            .map_err(|e| format!("load_pinned {}: {e}", p.file))?;
+        let real = if texts.unread {
+            None
+        } else {
+            Some(
+                p.authenticate(&texts.files[p.file], None)
+                    .map_err(|e| format!("authenticate {}: {e}", p.file))?,
+            )
+        };
+        let auth = crate::engine::direct_abi::host_kernel(p.spec, None, real)
+            .map_err(|e| format!("host_kernel {}: {e}", p.file))?;
+        let window = self
+            .n3_code
+            .subspan((slot as u64) * KERNEL_BYTES, KERNEL_BYTES)
+            .map_err(|e| e.to_string())?;
+        auth.launch(self.bufs, window, tensors, scalars, p.space, g2cf_exec::tpc::Cache::Prefetch)
+            .map_err(|e| format!("launch {}: {e:?}", p.file))
+    }
+}
+
+#[test]
+fn packed_and_unified_v2_four_by_four_boundary_proves_embedded_static_and_split_routing() {
+    let dir = std::env::var_os("GAUDIUM_KERNELS")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    check_packed_and_unified_v2_four_by_four_boundary(dir.as_deref());
+}
+
+#[test]
+#[ignore = "reads the kernels in GAUDIUM_KERNELS"]
+fn packed_and_unified_v2_four_by_four_boundary_binds_real_pinned_objects() {
+    let raw = std::env::var_os("GAUDIUM_KERNELS")
+        .filter(|v| !v.is_empty())
+        .expect("GAUDIUM_KERNELS must name the built TPC kernel object directory");
+    let dir = std::path::PathBuf::from(raw);
+    assert!(
+        dir.is_dir(),
+        "GAUDIUM_KERNELS directory does not exist: {}",
+        dir.display()
+    );
+    let missing_dir = dir.join("__nonexistent_kernel_subdir__");
+    assert!(
+        crate::engine::direct_abi::TableTexts::load(&DEFS, &missing_dir).is_err(),
+        "missing object directory must fail rather than falling back"
+    );
+    check_packed_and_unified_v2_four_by_four_boundary(Some(&dir));
+}
+
+fn check_packed_and_unified_v2_four_by_four_boundary(kernels_dir: Option<&std::path::Path>) {
+    use crate::engine::direct_abi::{TableTexts, Texts};
+    use crate::engine::direct_experts::routes::{Routes, ROUTE_ARENA};
+    use crate::engine::nemochonk::cards::decode_cache::DecodeProgramKey;
+    use crate::engine::nemochonk::cards::decode_stage_join::{
+        compile::open_writing_wide_moe_unit, plan_unified_stage_writing, V2MoeBlockCounts,
+    };
+    use crate::engine::nemochonk::cards::direct_stage::{V2MoeProgramKind, V2MoeSelectionStats};
+    use crate::engine::nemochonk::cards::lossless::programs::plan_unified_stage_writing as plan_unified_live;
+    use g2cf_exec::packets::{dag::CompactOwner, SyncPool};
+    use g2cf_proto::mme_indirect::{
+        CAP_ALL, CAP_COMPACT_PITCHES, CAP_COMPACT_ROWS_128, CAP_COMPACT_SRAM_B,
+    };
+
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+    let sram_arena = Arena::sram(SRAM_SIZE)
+        .unwrap()
+        .backing()
+        .subspan(0, EXPERT_SRAM_ARENA_BYTES)
+        .unwrap();
+    let table_read = kernels_dir.map(|dir| {
+        TableTexts::load(&DEFS, dir)
+            .unwrap_or_else(|e| panic!("TableTexts::load({}): {e}", dir.display()))
+    });
+    let n2_auth = host_table(&DEFS, table_read.as_ref()).expect("host_table(DEFS)");
+    let n2_code = Arena::hbm(0x1001_60f8_0000_0000, n2_auth.len() as u64 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let n3_code = Arena::hbm(0x1001_60fa_0000_0000, 256 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let mut init_texts = Texts::new();
+    init_texts.unread = kernels_dir.is_none();
+    let pinned_texts = std::cell::RefCell::new(init_texts);
+    fn build_staged_pinned(texts: &Texts) -> Vec<g2cf_exec::tpc::Authenticated<'_>> {
+        texts
+            .pinned
+            .iter()
+            .map(|&(p, words)| {
+                let real = if texts.unread {
+                    None
+                } else {
+                    Some(
+                        p.authenticate(&texts.files[p.file], words)
+                            .unwrap_or_else(|e| panic!("authenticate {}: {e}", p.file)),
+                    )
+                };
+                crate::engine::direct_abi::host_kernel(p.spec, words, real)
+                    .unwrap_or_else(|e| panic!("host_kernel {}: {e}", p.file))
+            })
+            .collect()
+    }
+    let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
+    let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
+    let words_buf = control.persistent(ROUTE_ARENA, 4096).unwrap();
+    let table_buf = control.persistent(512 << 10, 4096).unwrap();
+    let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24).unwrap();
+
+    // 1. Live 4-card Flash (top_k = 10) packed 4 lanes x 4 rows (total_rows = 16):
+    //    `vp.n_chunks() == 1` (`160..162 * 16 <= 4,096`), so ALL 9 V2 MoE blocks per stage remain
+    //    single-chunk embedded static (`StageDecodeUnit::Plain`), consume 0 route words, emit 0
+    //    `CompactMme` nodes, and report `V2MoeBlockCounts { routed: 0, static_wide: 0, static_short: 9 }`
+    //    identically whether MME SRAM-B caps are ON or OFF.
+    let flash = flash_spec_for_tests();
+    let flash_budgets: Vec<CardBudget> = ["01:00.0", "02:00.0", "03:00.0", "04:00.0"]
+        .into_iter()
+        .map(|s| CardBudget::from_dram_bytes(PciAddr::parse(s).unwrap(), 96 << 30, false))
+        .collect();
+    let flash_state = flash.default_state_opts(32_768, 4);
+    let v2_formats = StageFormats::resolve(
+        &flash,
+        FormatVars {
+            moe_v2: Some("1"),
+            ..FormatVars::default()
+        },
+    )
+    .unwrap();
+    let flash_req = PlacementRequest::from_spec_with_formats(
+        &flash,
+        SpecPlacementOpts {
+            state: flash_state,
+            max_step_rows: 32,
+            tile_rows: 1024,
+            prefix_slots: 0,
+            include_vision: false,
+            include_mtp: true,
+            kernel_code_bytes_per_card: 16 << 20,
+            border_buffers: 2,
+        },
+        flash_budgets,
+        &v2_formats,
+    )
+    .unwrap();
+    let flash_pl = plan_placement(&flash_req).unwrap();
+    let gdp_flash = GdpGeometry::from_config(&flash.gdp, flash.norm_eps).unwrap();
+    let dsa_flash = DsaGeometry::from_spec(
+        &flash,
+        &flash.dsa,
+        flash_state.kv_format,
+        flash_state.indexer_format,
+    )
+    .unwrap();
+
+    let sls_4x4 = [
+        PackedLaneSlice { lane: 0, row_offset: 0, row_count: 4, start_pos: 64, ctx_bucket: 2_048 },
+        PackedLaneSlice { lane: 1, row_offset: 4, row_count: 4, start_pos: 128, ctx_bucket: 2_048 },
+        PackedLaneSlice { lane: 2, row_offset: 8, row_count: 4, start_pos: 192, ctx_bucket: 2_048 },
+        PackedLaneSlice { lane: 3, row_offset: 12, row_count: 4, start_pos: 256, ctx_bucket: 2_048 },
+    ];
+
+    let mut total_flash_v2 = 0u32;
+    for stage in &flash_pl.stages {
+        let fx = build_stage_fixture(
+            "Flash",
+            &flash,
+            &flash_pl,
+            stage,
+            flash_state,
+            32,
+            true,
+            &v2_formats,
+        );
+        let stage_v2 = fx.v2_weights.len() as u32;
+        assert!(stage_v2 > 0);
+        total_flash_v2 += stage_v2;
+        let is_last = stage.rank + 1 == flash_pl.stages.len();
+        let (bound_lanes, _lane_spans) = bind_lanes_and_spans(&fx, &[0, 1, 2, 3]);
+        let data_bufs = [fx.backing, fx.v2_backing, sram_arena, words_buf];
+        let launch_bufs = [fx.backing, fx.v2_backing, sram_arena, words_buf, n2_code, n3_code];
+        let launcher = BoundaryPinnedLauncher {
+            n2: HostLauncher { buffers: &launch_bufs, code_base: n2_code, auth: &n2_auth },
+            bufs: &launch_bufs,
+            n3_code,
+            kernels_dir,
+            pinned_texts: &pinned_texts,
+        };
+        let key_4x4 =
+            PackedProgramKey::from_slices(&sls_4x4, 0, is_last, ExpertClass::Writing).unwrap();
+
+        for pair_caps in [[sram_b_caps, sram_b_caps], [CAP_ALL, CAP_ALL], [0, 0]] {
+            let mut routes = Routes::new(words_buf);
+            let planned = plan_packed_stage_writing(
+                &launcher,
+                &flash,
+                &fx.arena_steps,
+                fx.backing,
+                Some(sram_arena),
+                &bound_lanes,
+                gdp_flash,
+                dsa_flash,
+                &fx.dense_cfgs,
+                &fx.moe_cfgs,
+                &fx.v2_weights,
+                &fx.gdp_map,
+                &fx.sp_map,
+                key_4x4,
+                16,
+                true,
+                |_| Ok(()),
+            )
+            .unwrap();
+            let borrowed_pinned = pinned_texts.borrow();
+            let pinned_auth = build_staged_pinned(&borrowed_pinned);
+            let all_staged: Vec<_> = n2_auth
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (n2_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+                .chain(pinned_auth.iter().enumerate().map(|(i, k)| {
+                    (n3_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k)
+                }))
+                .collect();
+            let mut counts = V2MoeBlockCounts::default();
+            let mut wide_v2 = 0usize;
+            for unit in &planned.units {
+                match unit {
+                    StageDecodeUnit::Plain(grp) => {
+                        assert!(grp.nodes.iter().all(|n| !matches!(n.op, Operation::CompactMme(_))));
+                        let wired =
+                            Dag::with_tiled_reuse(grp.nodes.clone(), &data_bufs, &grp.reuse)
+                                .unwrap();
+                        assert!(Dag::tiled_window_pages(&wired, &grp.reuse, 128).is_ok());
+                        if pair_caps == [sram_b_caps, sram_b_caps] {
+                            let plain_dag = Dag::new_tiled_mixed_routed_reusing(
+                                &wired,
+                                &data_bufs,
+                                &grp.reuse,
+                                commands,
+                                &all_staged,
+                                &pool,
+                                CompactOwner { table: table_buf, depth: 0x7fff, caps: CAP_ALL },
+                            )
+                            .unwrap();
+                            assert!(
+                                plain_dag
+                                    .window_increments()
+                                    .iter()
+                                    .all(|&n| (1..0x7fff).contains(&n))
+                            );
+                        }
+                    }
+                    &StageDecodeUnit::WideMoe { stage_block_idx, block_idx, scratch, .. } => {
+                        let _ = open_writing_wide_moe_unit(
+                            ExpertClass::Writing,
+                            16,
+                            stage_block_idx,
+                            block_idx,
+                            scratch,
+                            &fx.arena_steps,
+                            fx.backing,
+                            Some(sram_arena),
+                            &BTreeMap::new(),
+                            &fx.moe_cfgs,
+                            &fx.v2_weights,
+                            Some(&mut routes),
+                            pair_caps,
+                            &mut counts,
+                            &mut wide_v2,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            counts.finish_with_embedded(fx.v2_weights.len(), wide_v2);
+            assert_eq!(wide_v2, 0, "Flash s{} 4x4 top-k=10 must stay single-chunk embedded", stage.rank);
+            assert_eq!(routes.taken_bytes(), 0, "embedded static writing must allocate 0 route bytes");
+            assert_eq!(
+                counts,
+                V2MoeBlockCounts { routed: 0, static_wide: 0, static_short: stage_v2 },
+                "Flash s{} 4x4 writing counts must be embedded static_short for caps={pair_caps:#x?}",
+                stage.rank
+            );
+        }
+
+        // Unified single-lane writing boundary on Flash stage 0: T=16 stays embedded static_short,
+        // while T=32 crosses `vp.n_chunks() > 1` into `StageDecodeUnit::WideMoe` (`routed=stage_v2`
+        // when caps are ON, `static_wide=stage_v2` when caps are OFF).
+        if stage.rank == 0 {
+            let mut prefill_stats = V2MoeSelectionStats::default();
+            prefill_stats.note_compiled(V2MoeProgramKind::Routed, u64::from(stage_v2));
+            prefill_stats.note_executed(V2MoeProgramKind::Routed, 8 * u64::from(stage_v2));
+            let mut writing_stats = V2MoeSelectionStats::default();
+
+            for (sub_rows, pair_caps, want_counts, want_route_nonzero) in [
+                (16u32, [sram_b_caps, sram_b_caps], V2MoeBlockCounts { routed: 0, static_wide: 0, static_short: stage_v2 }, false),
+                (16u32, [0, 0], V2MoeBlockCounts { routed: 0, static_wide: 0, static_short: stage_v2 }, false),
+                (32u32, [sram_b_caps, sram_b_caps], V2MoeBlockCounts { routed: stage_v2, static_wide: 0, static_short: 0 }, true),
+                (32u32, [0, 0], V2MoeBlockCounts { routed: 0, static_wide: stage_v2, static_short: 0 }, false),
+            ] {
+                let ukey = DecodeProgramKey {
+                    lane: 0,
+                    sub_rows,
+                    border_row_offset: 0,
+                    ctx_bucket: 2_048,
+                    want_all_logits: false,
+                    expert_class: ExpertClass::Writing,
+                };
+                let mut routes = Routes::new(words_buf);
+                let planned_u = plan_unified_live(
+                    &launcher,
+                    &flash,
+                    &fx.arena_steps,
+                    fx.backing,
+                    Some(sram_arena),
+                    &bound_lanes[0],
+                    gdp_flash,
+                    dsa_flash,
+                    &fx.dense_cfgs,
+                    &fx.moe_cfgs,
+                    &fx.v2_weights,
+                    &fx.gdp_map,
+                    &fx.sp_map,
+                    ukey,
+                    true,
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap();
+                // Cross-check direct `decode_stage_join::plan_unified_stage_writing` agrees in unit count.
+                let direct_u = plan_unified_stage_writing(
+                    &launcher,
+                    &flash,
+                    &fx.arena_steps,
+                    fx.backing,
+                    Some(sram_arena),
+                    &bound_lanes[0],
+                    gdp_flash,
+                    dsa_flash,
+                    &fx.dense_cfgs,
+                    &fx.moe_cfgs,
+                    &fx.v2_weights,
+                    &fx.gdp_map,
+                    &fx.sp_map,
+                    ukey,
+                    true,
+                    None,
+                    |_| Ok(()),
+                )
+                .unwrap();
+                assert_eq!(planned_u.units.len(), direct_u.units.len());
+
+                let mut u_counts = V2MoeBlockCounts::default();
+                let mut u_wide = 0usize;
+                let mut checked_first_u_wide = false;
+                for unit in &planned_u.units {
+                    if let &StageDecodeUnit::WideMoe {
+                        stage_block_idx,
+                        block_idx,
+                        r_block_in,
+                        r_post_mixer,
+                        r_out,
+                        scratch,
+                    } = unit
+                    {
+                        let (mw, sched) = open_writing_wide_moe_unit(
+                            ExpertClass::Writing,
+                            sub_rows,
+                            stage_block_idx,
+                            block_idx,
+                            scratch,
+                            &fx.arena_steps,
+                            fx.backing,
+                            Some(sram_arena),
+                            &BTreeMap::new(),
+                            &fx.moe_cfgs,
+                            &fx.v2_weights,
+                            Some(&mut routes),
+                            pair_caps,
+                            &mut u_counts,
+                            &mut u_wide,
+                        )
+                        .unwrap();
+                        if !checked_first_u_wide {
+                            checked_first_u_wide = true;
+                            let m_cfg = &fx.moe_cfgs[&block_idx];
+                            let borrowed_pinned = pinned_texts.borrow();
+                            let pinned_auth = build_staged_pinned(&borrowed_pinned);
+                            let all_staged: Vec<_> = n2_auth
+                                .iter()
+                                .enumerate()
+                                .map(|(i, k)| {
+                                    (
+                                        n2_code
+                                            .subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES)
+                                            .unwrap(),
+                                        k,
+                                    )
+                                })
+                                .chain(pinned_auth.iter().enumerate().map(|(i, k)| {
+                                    (
+                                        n3_code
+                                            .subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES)
+                                            .unwrap(),
+                                        k,
+                                    )
+                                }))
+                                .collect();
+                            let mut saw_compact = false;
+                            for pi in 0..sched.program_count() {
+                                let nodes_p = sched
+                                    .emit_program(
+                                        pi,
+                                        &launcher.n2,
+                                        m_cfg,
+                                        &mw,
+                                        r_block_in,
+                                        r_post_mixer,
+                                        r_out,
+                                    )
+                                    .unwrap();
+                                let reuse_p = sched.reuse_spans(pi);
+                                let wired_p =
+                                    Dag::with_tiled_reuse(nodes_p, &data_bufs, reuse_p).unwrap();
+                                saw_compact |= wired_p
+                                    .iter()
+                                    .any(|n| matches!(n.op, Operation::CompactMme(_)));
+                                let dag_p = Dag::new_tiled_mixed_routed_reusing(
+                                    &wired_p,
+                                    &data_bufs,
+                                    reuse_p,
+                                    commands,
+                                    &all_staged,
+                                    &pool,
+                                    CompactOwner {
+                                        table: table_buf,
+                                        depth: 128,
+                                        caps: if want_route_nonzero { sram_b_caps } else { CAP_ALL },
+                                    },
+                                )
+                                .unwrap();
+                                assert!(dag_p
+                                    .window_increments()
+                                    .iter()
+                                    .all(|&n| (1..128).contains(&n)));
+                            }
+                            assert_eq!(saw_compact, want_route_nonzero);
+                        }
+                    }
+                }
+                u_counts.finish_with_embedded(fx.v2_weights.len(), u_wide);
+                assert_eq!(u_counts, want_counts, "Flash unified T={sub_rows} caps={pair_caps:#x?}");
+                assert_eq!(routes.taken_bytes() > 0, want_route_nonzero);
+                if sub_rows == 16 && pair_caps[0] == sram_b_caps {
+                    writing_stats.note_compiled_counts(u_counts);
+                    writing_stats.note_executed_counts(u_counts);
+                }
+            }
+            let total_stats = prefill_stats.plus(writing_stats);
+            assert_eq!(total_stats.executed_routed, 8 * u64::from(stage_v2));
+            assert_eq!(total_stats.executed_static_short, u64::from(stage_v2));
+            assert_eq!(writing_stats.executed_routed, 0);
+        }
+    }
+    assert_eq!(total_flash_v2, 36);
+
+    // 2. Live 1-card Nano (`top_k = 10`) packed 4 lanes x 4 rows (`total_rows = 16`) stays
+    //    single-chunk embedded static (`n_slots * 16 <= 2,592 <= 4,096`, `vp.n_chunks() == 1`)
+    //    and binds all real pinned `.o` objects. Below that, a synthetic `top_k = 16` planner
+    //    fixture (`n_slots * 16 = 258 * 16 = 4,128 > 4,096`, `vp.n_chunks() == 2`) verifies
+    //    `StageDecodeUnit::WideMoe` selection inside `PACKED_MAX_ROWS = 16` together with
+    //    expected `nc_route_gaudi2.o` (`top_k in 1..=12`) launch-bind rejection.
+    let nano = nano_spec_for_tests();
+    let nano_budgets = vec![CardBudget::from_dram_bytes(
+        PciAddr::parse("01:00.0").unwrap(),
+        96 << 30,
+        false,
+    )];
+    let nano_state = nano.default_state_opts(32_768, 4);
+    let nano_req = PlacementRequest::from_spec_with_formats(
+        &nano,
+        SpecPlacementOpts {
+            state: nano_state,
+            max_step_rows: 16,
+            tile_rows: 1024,
+            prefix_slots: 0,
+            include_vision: false,
+            include_mtp: true,
+            kernel_code_bytes_per_card: 16 << 20,
+            border_buffers: 2,
+        },
+        nano_budgets,
+        &v2_formats,
+    )
+    .unwrap();
+    let nano_pl = plan_placement(&nano_req).unwrap();
+    let gdp_nano = GdpGeometry::from_config(&nano.gdp, nano.norm_eps).unwrap();
+    let dsa_nano = DsaGeometry::from_spec(
+        &nano,
+        &nano.dsa,
+        nano_state.kv_format,
+        nano_state.indexer_format,
+    )
+    .unwrap();
+    let nfx = build_stage_fixture(
+        "Nano",
+        &nano,
+        &nano_pl,
+        &nano_pl.stages[0],
+        nano_state,
+        16,
+        true,
+        &v2_formats,
+    );
+    let n_v2 = nfx.v2_weights.len() as u32;
+    assert!(n_v2 > 0);
+    let (n_bound, _n_lane_spans) = bind_lanes_and_spans(&nfx, &[0, 1, 2, 3]);
+    let n_data_bufs = [nfx.backing, nfx.v2_backing, sram_arena, words_buf];
+    let n_launch_bufs = [nfx.backing, nfx.v2_backing, sram_arena, words_buf, n2_code, n3_code];
+    let n_launcher = BoundaryPinnedLauncher {
+        n2: HostLauncher { buffers: &n_launch_bufs, code_base: n2_code, auth: &n2_auth },
+        bufs: &n_launch_bufs,
+        n3_code,
+        kernels_dir,
+        pinned_texts: &pinned_texts,
+    };
+    let n_key_4x4 = PackedProgramKey::from_slices(&sls_4x4, 0, true, ExpertClass::Writing).unwrap();
+
+    // Live Nano also has top_k = 10 (`n_slots * 16 <= 2,592 <= 4,096`), so live 4x4 packed writing
+    // stays single-chunk embedded static (`static_short = n_v2`, 0 route bytes) too.
+    {
+        let routes = Routes::new(words_buf);
+        let planned_live = plan_packed_stage_writing(
+            &n_launcher,
+            &nano,
+            &nfx.arena_steps,
+            nfx.backing,
+            Some(sram_arena),
+            &n_bound,
+            gdp_nano,
+            dsa_nano,
+            &nfx.dense_cfgs,
+            &nfx.moe_cfgs,
+            &nfx.v2_weights,
+            &nfx.gdp_map,
+            &nfx.sp_map,
+            n_key_4x4,
+            16,
+            true,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert!(planned_live.units.iter().all(|u| matches!(u, StageDecodeUnit::Plain(_))));
+        assert_eq!(routes.taken_bytes(), 0);
+        let borrowed_pinned = pinned_texts.borrow();
+        let pinned_auth = build_staged_pinned(&borrowed_pinned);
+        let all_staged: Vec<_> = n2_auth
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (n2_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+            .chain(pinned_auth.iter().enumerate().map(|(i, k)| {
+                (n3_code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k)
+            }))
+            .collect();
+        for unit in &planned_live.units {
+            if let StageDecodeUnit::Plain(grp) = unit {
+                let wired =
+                    Dag::with_tiled_reuse(grp.nodes.clone(), &n_data_bufs, &grp.reuse).unwrap();
+                let plain_dag = Dag::new_tiled_mixed_routed_reusing(
+                    &wired,
+                    &n_data_bufs,
+                    &grp.reuse,
+                    commands,
+                    &all_staged,
+                    &pool,
+                    CompactOwner { table: table_buf, depth: 0x7fff, caps: CAP_ALL },
+                )
+                .unwrap();
+                assert!(
+                    plain_dag
+                        .window_increments()
+                        .iter()
+                        .all(|&n| (1..0x7fff).contains(&n))
+                );
+            }
+        }
+    }
+
+    // When `top_k = 16` at 4x4 (`n_slots * 16 = 258 * 16 = 4,128 > 4,096`, `vp.n_chunks() == 2`),
+    // `plan_packed_stage_writing` splits V2 blocks into `StageDecodeUnit::WideMoe`, selecting
+    // routed `CompactTrain::fp32_with_layout` when caps are ON and `static_wide` when caps are OFF.
+    let mut moe_cfgs_k16 = nfx.moe_cfgs.clone();
+    for cfg in moe_cfgs_k16.values_mut() {
+        cfg.top_k = 16;
+    }
+
+    for (pair_caps, want_counts, want_compact) in [
+        (
+            [sram_b_caps, sram_b_caps],
+            V2MoeBlockCounts { routed: n_v2, static_wide: 0, static_short: 0 },
+            true,
+        ),
+        (
+            [CAP_ALL, CAP_ALL],
+            V2MoeBlockCounts { routed: 0, static_wide: n_v2, static_short: 0 },
+            false,
+        ),
+        (
+            [0, 0],
+            V2MoeBlockCounts { routed: 0, static_wide: n_v2, static_short: 0 },
+            false,
+        ),
+    ] {
+        let mut routes = Routes::new(words_buf);
+        let planned = plan_packed_stage_writing(
+            &n_launcher,
+            &nano,
+            &nfx.arena_steps,
+            nfx.backing,
+            Some(sram_arena),
+            &n_bound,
+            gdp_nano,
+            dsa_nano,
+            &nfx.dense_cfgs,
+            &moe_cfgs_k16,
+            &nfx.v2_weights,
+            &nfx.gdp_map,
+            &nfx.sp_map,
+            n_key_4x4,
+            16,
+            true,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let mut counts = V2MoeBlockCounts::default();
+        let mut wide_v2 = 0usize;
+        let mut checked_first_n_wide = false;
+        for unit in &planned.units {
+            if let &StageDecodeUnit::WideMoe {
+                stage_block_idx,
+                block_idx,
+                r_block_in,
+                r_post_mixer,
+                r_out,
+                scratch,
+            } = unit
+            {
+                let (mw, sched) = open_writing_wide_moe_unit(
+                    ExpertClass::Writing,
+                    16,
+                    stage_block_idx,
+                    block_idx,
+                    scratch,
+                    &nfx.arena_steps,
+                    nfx.backing,
+                    Some(sram_arena),
+                    &BTreeMap::new(),
+                    &moe_cfgs_k16,
+                    &nfx.v2_weights,
+                    Some(&mut routes),
+                    pair_caps,
+                    &mut counts,
+                    &mut wide_v2,
+                )
+                .unwrap();
+                assert_eq!(sched.has_v2_compact(), want_compact);
+                if want_compact && !checked_first_n_wide {
+                    checked_first_n_wide = true;
+                    // `nc_route_gaudi2.o`'s launch contract restricts `top_k` to `1..=12`, so
+                    // emitting synthetic `top_k = 16` router launches must fail closed at bind time.
+                    let m_cfg = &moe_cfgs_k16[&block_idx];
+                    let err = sched
+                        .emit_program(0, &n_launcher.n2, m_cfg, &mw, r_block_in, r_post_mixer, r_out)
+                        .err()
+                        .expect("synthetic top_k=16 launch must fail closed");
+                    assert!(err.contains("nc_route_gaudi2.o"), "unexpected err: {err}");
+                }
+            }
+        }
+        counts.finish_with_embedded(nfx.v2_weights.len(), wide_v2);
+        assert_eq!(wide_v2 as u32, n_v2);
+        assert_eq!(counts, want_counts, "packed 4x4 top-k=16 caps={pair_caps:#x?}");
+        assert_eq!(routes.taken_bytes() > 0, want_compact);
+    }
+
+    if let Some(dir) = kernels_dir {
+        let texts = pinned_texts.borrow();
+        let pinned_auth = build_staged_pinned(&texts);
+        audit_real_bound_objects(dir, &n2_auth, &texts, &pinned_auth);
+    }
+}
+
+fn audit_real_bound_objects(
+    dir: &std::path::Path,
+    n2_auth: &[g2cf_exec::tpc::Authenticated<'_>],
+    texts: &crate::engine::direct_abi::Texts,
+    pinned_auth: &[g2cf_exec::tpc::Authenticated<'_>],
+) {
+    use crate::engine::direct_abi::admit_object;
+    use crate::engine::nemochonk::experts::direct_kernels::K;
+    use g2cf_exec::{kernel::Kernel, tpc::KernelSpec};
+    use std::collections::BTreeSet;
+
+    let dummy_image = Kernel::binary(&[0u8; 32]).unwrap().image();
+    assert_eq!(n2_auth.len(), DEFS.len());
+    assert_eq!(pinned_auth.len(), texts.pinned.len());
+    assert!(
+        !texts.files.is_empty() && !texts.pinned.is_empty(),
+        "real-object boundary run must authenticate pinned kernel .o files from {}",
+        dir.display()
+    );
+
+    let mut table_direct = BTreeSet::new();
+    let mut table_h6 = BTreeSet::new();
+    for (i, def) in DEFS.iter().enumerate() {
+        let blob = std::fs::read(dir.join(def.file))
+            .unwrap_or_else(|e| panic!("read {}: {e}", dir.join(def.file).display()));
+        let elf =
+            Kernel::elf(&blob, ".text").unwrap_or_else(|e| panic!("Kernel::elf {}: {e}", def.file));
+        let elf_image = elf.image();
+        assert_ne!(
+            elf_image, dummy_image,
+            "{} ELF .text must not match empty stand-in",
+            def.file
+        );
+        let spec = KernelSpec {
+            text_sha384: def.pin,
+            operands: def.operands,
+            scalar_words: def.scalars,
+            validate: def.validate,
+        };
+        // Check `needs_h6()` on the authentic `.o` BEFORE `host_kernel` can substitute `[0; 32]`.
+        let pre_sub = admit_object(def.file, spec, &blob, None)
+            .unwrap_or_else(|e| panic!("pre-substitution admit_object {}: {e}", def.file));
+        assert_eq!(pre_sub.image(), elf_image, "{} pre-sub image != ELF .text", def.file);
+        if pre_sub.needs_h6() {
+            assert_eq!(
+                n2_auth[i].image(),
+                dummy_image,
+                "{} genuinely needs H6; host_kernel must substitute stand-in offline",
+                def.file
+            );
+            table_h6.insert(def.file);
+        } else {
+            assert!(!n2_auth[i].needs_h6(), "{} bound needs_h6 mismatch", def.file);
+            assert_eq!(
+                n2_auth[i].image(),
+                elf_image,
+                "{} bound Authenticated.image() must match pinned ELF .text byte-for-byte",
+                def.file
+            );
+            table_direct.insert(def.file);
+        }
+    }
+
+    // All V2 FP8-143 routed/static MoE, router, MXFP4 dequant, and FP8 quant/descale kernels use
+    // zero SFU lookups (`!pre_sub.needs_h6()`) and bind their exact pinned ELF `.text` bytes.
+    for k in [
+        K::NcRoute,
+        K::V2DeqFp8W1,
+        K::V2DeqFp8W2,
+        K::V2Split2Row,
+        K::V2Relu2Split,
+        K::V2Comb2Row,
+        K::V2RoutePlan,
+        K::V2PlanCount,
+        K::V2PlanPlace,
+        K::V2CopyFp8W1,
+        K::V2CopyFp8W2,
+        K::NcBf16ToFp8Row,
+        K::NcFp8DescaleBf16,
+        K::V2RoutePlanR,
+        K::V2PlanPlaceR,
+    ] {
+        assert!(
+            table_direct.contains(k.file()) && !table_h6.contains(k.file()),
+            "{} must be verified !needs_h6 before substitution and bind real ELF .text",
+            k.file()
+        );
+    }
+
+    let mut pinned_direct = BTreeSet::new();
+    let mut pinned_h6 = BTreeSet::new();
+    for (slot, &(p, words)) in texts.pinned.iter().enumerate() {
+        let disk_blob = std::fs::read(dir.join(p.file))
+            .unwrap_or_else(|e| panic!("read pinned {}: {e}", dir.join(p.file).display()));
+        let blob = &texts.files[p.file];
+        assert_eq!(blob, &disk_blob, "cached pinned bytes != disk bytes for {}", p.file);
+        let elf = Kernel::elf(blob, ".text")
+            .unwrap_or_else(|e| panic!("Kernel::elf pinned {}: {e}", p.file));
+        let elf_image = elf.image();
+        assert_ne!(
+            elf_image, dummy_image,
+            "pinned {} ELF .text must not match empty stand-in",
+            p.file
+        );
+        // Check `needs_h6()` on the authentic `Pinned` `.o` BEFORE `host_kernel` substitution.
+        let pre_sub = p
+            .authenticate(blob, words)
+            .unwrap_or_else(|e| panic!("pre-substitution Pinned::authenticate {}: {e}", p.file));
+        assert_eq!(pre_sub.image(), elf_image, "pinned {} pre-sub image != ELF .text", p.file);
+        if pre_sub.needs_h6() {
+            assert_eq!(
+                pinned_auth[slot].image(),
+                dummy_image,
+                "pinned {} (slot {slot}) genuinely needs H6; host_kernel must substitute stand-in offline",
+                p.file
+            );
+            pinned_h6.insert(p.file);
+        } else {
+            assert!(
+                !pinned_auth[slot].needs_h6(),
+                "pinned {} (slot {slot}) bound needs_h6 mismatch",
+                p.file
+            );
+            assert_eq!(
+                pinned_auth[slot].image(),
+                elf_image,
+                "pinned {} (slot {slot}) bound Authenticated.image() must match pinned ELF .text byte-for-byte",
+                p.file
+            );
+            pinned_direct.insert(p.file);
+        }
+    }
+    assert!(
+        !pinned_direct.is_empty(),
+        "expected non-H6 staged Pinned kernels to bind real ELF .text directly"
+    );
+    // Any `Pinned` kernel must be either byte-identical direct `.text` or genuinely `needs_h6`, never both.
+    assert!(pinned_direct.is_disjoint(&pinned_h6));
+    assert!(table_direct.is_disjoint(&table_h6));
+    assert_eq!(
+        table_h6,
+        BTreeSet::from([
+            "ga_rmsnorm_gaudi2.o",
+            "mxfp4_mv_w1_gaudi2.o",
+            "nc_relu2_fp8_gaudi2.o",
+            "nc_relu2_gaudi2.o",
+            "nc_relu2_p2_gaudi2.o",
+        ]),
+        "unexpected change in table DEFS H6 SFU stand-in set"
+    );
+    assert_eq!(
+        pinned_h6,
+        BTreeSet::from([
+            "dsa_idx_prep_gaudi2.o",
+            "dsa_layernorm_gaudi2.o",
+            "dsa_out_gaudi2.o",
+            "gdp_gate_gaudi2.o",
+            "gdp_post_gaudi2.o",
+            "gdp_preps_gaudi2.o",
+        ]),
+        "unexpected change in staged Pinned H6 SFU stand-in set"
+    );
+
+    eprintln!(
+        "[packed_v2_real_objects] table: {}/{} direct .text (h6_standin={table_h6:?}); pinned: {}/{} files ({} launch slots) direct .text (h6_standin={pinned_h6:?}) from {}",
+        table_direct.len(),
+        DEFS.len(),
+        pinned_direct.len(),
+        texts.files.len(),
+        texts.pinned.len(),
+        dir.display()
+    );
 }

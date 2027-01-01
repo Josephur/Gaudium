@@ -167,6 +167,77 @@ Each reference image also sees its entire own block. The fixed prefix uses
 time zero. Each noisy target attends to the cached prefix and all target
 rows. Only this fixed conditioning sequence is reusable.
 
+## Check program replay
+
+The engine logs which path ran:
+
+- Every load with Direct flow logs `image flow precision=P native_fp8=B
+  lanes=N matrix_attention=B replay=B`.
+- Every single-lane render, from the command or the server, logs `image
+  replay programs=N command_pages=N hits=N replayed_steps=[N,...] late=N
+  unkept=N capacity_fallback=B` when it releases its programs. `hits` counts runs of
+  a program that was already prepared, also inside the first step.
+  `replayed_steps` names the later steps that used every kept program,
+  prepared none and finished, `[2,3,4,5,6,7,8]` of eight when all goes well.
+  A step that a cancellation interrupts is not listed. `late` counts programs
+  that a later step had to prepare, and `unkept` programs that found no room in the
+  command pages and ran once. With `unkept` above zero, or after a shortage
+  that ended replay, `capacity_fallback` is `true`. The picture is the same
+  either way.
+- Every group on several lanes logs `image group requests=N pictures=N
+  cancelled=N failed=B` when it ends.
+- Every request that reached the card's owner logs one last line, `image
+  request run=ID model="ALIAS" size=WxH seed=N steps=N/N ended=E`. `E` is
+  `complete`, `error`, or the first reason the server saw to stop the
+  request: `client-cancelled` when that client closed its connection and no
+  shutdown had been asked for, `shutdown`, or `stopped` for any other. What
+  happens while the request cleans up does not change it. The prompt is
+  never logged.
+
+The lines of a request are written behind it, so they can follow the reply.
+
+`tools/bench/image_replay_check.py` compares pictures and reads these lines.
+Run it under an exclusive card grant with a new output directory. It exits
+nonzero on the first check that fails and writes `results.json`. A server
+that ends early, or whose last device close fails, also fails the run.
+SIGTERM or an interrupt ends the run, after its engine has drained. With
+`GAUDI_LIVE_DIR` set, the dashboard record of every card open must show it
+loading and rendering after that open began.
+
+```sh
+python3 tools/bench/image_replay_check.py pair --engine gaudium \
+  --kernels "$GAUDIUM_KERNELS" --model "$PIPELINE" --precision bf16 \
+  --size 512x512 --out pair-bf16
+
+python3 tools/bench/image_replay_check.py serve --engine gaudium \
+  --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 \
+  --models compact="$PIPELINE":fp8 --image red-square \
+  --expect square=pair-bf16 --out serve
+
+python3 tools/bench/image_replay_check.py lanes --engine gaudium \
+  --kernels "$GAUDIUM_KERNELS" --models full="$PIPELINE":bf16 --lanes 2 --out lanes
+```
+
+`pair` renders once with `GAUDIUM_IMAGE_REPLAY=0` and once with `1` and
+requires equal final latents and PNGs. `serve` keeps one lane and covers
+streaming, several grids in one load, a cancellation followed by another
+grid, edits and a round trip between two aliases. `--expect` names the
+directory of a passed `pair` run. The check reads both of its arms again and
+refuses it unless replay was off in the control, the request was the same
+and both loads and the alias agree in format, in native or converted FP8 and
+in the kind of attention. One build must have made both pictures: the same
+program file, running program and kernels. `results.json` keeps their
+digests and lists the requests without a reference. `red-square` is a
+built-in edit input. `lanes` compares pictures from a shared group with the
+same requests alone, cancels one lane, cancels every request of a group and
+reloads the worker. A cancellation counts only when the server's last line
+for that request says `client-cancelled`.
+
+A server returns pictures and no latents, so `serve` and `lanes` compare
+PNGs only. The check does not cover native FP8 checkpoints, for which no
+published file is known, nor the paired projections of the Rapid screen and
+of `GAUDIUM_IMAGE_PAIR_QKV` and `GAUDIUM_IMAGE_PAIR_MLP`.
+
 ## Rapid image screen
 
 Run the CLI under one exclusive grant with a complete pipeline and pinned
@@ -239,7 +310,8 @@ The owner projects all active timesteps together each round. By default
 it then runs the remaining transformer work one lane at a time. Conditioning
 and VAE decoding are serial. Each writer has room for the start, all requested
 progress events and the final image. A disconnect stops only that job. A
-device error ends the group and drains the worker.
+device error ends the group and drains the worker. So does a
+watched step whose observation cannot be published.
 
 ### Experimental paired projections
 

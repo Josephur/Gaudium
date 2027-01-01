@@ -3794,7 +3794,7 @@ mod tests {
     #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn direct_prefix_executes_openrattle_before_card_open_and_falls_back_after() {
-        use std::process::Command;
+        use gaudium_base::process::Command;
 
         for mode in ["rattle", "both", "rust"] {
             let out = Command::new(std::env::current_exe().unwrap())

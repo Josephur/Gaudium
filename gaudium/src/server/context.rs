@@ -179,7 +179,8 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         let mut cfg = cfg.clone();
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         crate::nic::options::set_several_models(serves_several_models(&cfg));
-        let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
+        let plan = direct::plan(&mut cfg, id, hbm).transpose().map_err(direct::Refusal::text)?;
+        let direct = plan.is_some();
         if cfg.mock_engine.is_none()
             || ModelText::open(&dir)
                 .and_then(|t| t.spec())
@@ -191,6 +192,7 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         let ctx = served_max_ctx(&cfg, id, &dir);
         vision_serve_of(&cfg, id, &dir, ctx)?;
         room::has_its_images(&cfg, id, &dir, ctx)?;
+        room::has_its_kept(&cfg, id, plan.as_ref().map(|p| p.kept))?;
         if direct || cfg.mock_engine.is_some() {
             let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
             return Ok(Checked { planned: direct, images_left_out });

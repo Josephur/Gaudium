@@ -165,7 +165,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::engine::direct_steer::VERIFY_ENV,
-        crate::synapse::upload::DIRECT_ENV,
+        crate::upload::DIRECT_ENV,
     ] {
         if let Some(value) = get(key) {
             command.env(key, value);

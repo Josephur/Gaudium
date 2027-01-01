@@ -599,7 +599,7 @@ mod tests {
     #[test]
     fn text_batch_refuses_multi_card_pci_before_reading_model_or_spawning() {
         if std::env::var_os("TEST_TEXT_BATCH_MULTI_PCI_ALONE").is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
                 .env("TEST_TEXT_BATCH_MULTI_PCI_ALONE", "1")
                 .env("GAUDIUM_CARDS", "01:00.0,02:00.0")
                 .args(["--exact", std::thread::current().name().unwrap()])

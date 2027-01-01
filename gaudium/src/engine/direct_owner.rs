@@ -307,6 +307,21 @@ fn a_load_takes_the_wide_command_area_only_where_its_plan_with_it_fits() {
     assert_eq!(std::thread::spawn(CommandArea::chosen).join().unwrap(), None);
 }
 
+/// Which SCAL profile a spawned multi-card worker process starts on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum WorkerProfile<'a> {
+    /// Existing shared worker profile resolution (`GAUDIUM_DIRECT_ROUTED_PROFILE`, staged Reports,
+    /// or `GAUDIUM_DIRECT_STOCK_CONFIG`).
+    #[default]
+    Default,
+    /// Eligible four-card Flash route on an inherited `SramB` profile without a wide copy
+    /// (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, common-area HBM fallback, or an inherited wide patch):
+    /// preserve the parent's `SramB` environment instead of applying `GAUDIUM_DIRECT_STOCK_CONFIG`.
+    InheritedSramB,
+    /// Private copy of the staged profile with [`WIDE_PATCH`] (`224 MiB` command pool).
+    Wide(&'a Path),
+}
+
 /// The switch of the wide command area of a NemoChonk load: `0` keeps the engine from choosing
 /// it. Unset, the engine chooses ([`nemo_area`]).
 pub(crate) const NEMO_WIDE: &str = "GAUDIUM_NEMO_WIDE_COMMANDS";
@@ -317,12 +332,20 @@ pub(crate) const NEMO_WIDE: &str = "GAUDIUM_NEMO_WIDE_COMMANDS";
 pub(crate) enum NemoArea {
     /// The workers inherit this process's profile, so its own names say it all.
     Inherited,
+    /// Eligible four-card load on an inherited `SramB` profile keeping the parent's environment
+    /// without a wide copy (`GAUDIUM_NEMO_WIDE_COMMANDS=0` or an inherited wide patch).
+    InheritedSramB,
     /// The workers start on a profile with the common area, whatever this process itself runs on.
     Common,
     /// The workers can start on a copy of this profile with the wide area
     /// ([`super::qwen4::direct::nic_profile::Wide::of_reports`]), if the plan with it fits
-    /// ([`CommandArea::choose`]).
-    Offered(PathBuf),
+    /// ([`CommandArea::choose`]); `sram_b` records whether common-area fallback preserves an
+    /// inherited `SramB` profile against `GAUDIUM_DIRECT_STOCK_CONFIG`.
+    Offered { root: PathBuf, sram_b: bool },
+}
+
+const fn accepts_sram_b_staged(cards: usize, lanes: usize) -> bool {
+    cards == 4 && lanes > 0
 }
 
 /// [`NemoArea`] of a load of `lanes` lanes on `cards` cards, with (`reader`) or without a reader
@@ -330,9 +353,9 @@ pub(crate) enum NemoArea {
 /// (`measured`) or others. No file is touched.
 ///
 /// The engine offers the wide area where the switch is unset, one card serves one to four lanes
-/// in the formats measured for that layout,
+/// or four cards serve one or more lanes in the formats measured for that layout,
 /// no reader runs, and the workers start on a staged profile: the one named for them, else this process's own with the
-/// Reports image. A process on a wide patch of its own keeps it for its workers as before.
+/// Reports image (or SramB on four cards). A process on a wide patch of its own keeps it for its workers as before.
 // TODO(proof #1217): a worker that is started on a named profile is never planned with
 // the pages of another one; the wide area is offered only with the profile its copy is made of.
 pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool) -> Result<NemoArea, String> {
@@ -342,6 +365,12 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
         std::env::var_os(ROUTED_PROFILE).map(PathBuf::from),
         wide_commands_of(config.as_deref(), images.as_deref()) > 0,
         || staged_profile().filter(|_| g2cf_exec::runtime::dag_report_preflight().is_ok()),
+        || {
+            let own_root = config.as_deref().zip(images.as_deref()).and_then(|(c, i)| {
+                c.parent().filter(|r| r.is_absolute() && c == r.join(WIDE_PATCH) && i == r.join("images")).map(Path::to_path_buf)
+            });
+            staged_profile().or(own_root).filter(|_| g2cf_exec::runtime::dag_sram_b_preflight().is_ok())
+        },
         reader,
         cards,
         lanes,
@@ -350,33 +379,49 @@ pub(crate) fn nemo_area(reader: bool, cards: usize, lanes: usize, measured: bool
 }
 
 /// [`nemo_area`] by the switch, the profile named for the workers, whether this process is on a
-/// wide patch of its own (`own`), the Reports profile it was started on (`staged`), the reader,
-/// the cards, the lanes and the formats.
+/// wide patch of its own (`own`), the G2R1 Reports (`reports`) or SramB (`sram_b`) profile it was
+/// started on, the reader, the cards, the lanes and the formats.
 // TODO(proof #1217): unset, the switch offers the wide area to no load with a reader,
-// multiple cards, more than four lanes or unmeasured formats.
+// unmeasured formats, zero/five-plus lanes on one card, unmeasured card counts, or zero lanes across four cards.
 #[allow(clippy::too_many_arguments)]
 fn nemo_area_of(
     switch: Option<&std::ffi::OsStr>,
     named: Option<PathBuf>,
     own: bool,
-    staged: impl FnOnce() -> Option<PathBuf>,
+    reports: impl FnOnce() -> Option<PathBuf>,
+    sram_b: impl FnOnce() -> Option<PathBuf>,
     reader: bool,
     cards: usize,
     lanes: usize,
     measured: bool,
 ) -> Result<NemoArea, String> {
+    let layout = (cards == 1 && (1..=4).contains(&lanes)) || (cards == 4 && lanes > 0);
+    let eligible = layout && !reader && measured;
     let offers = match switch {
-        None => cards == 1 && (1..=4).contains(&lanes) && !reader && measured,
+        None => eligible,
         Some(word) if word == "0" => false,
         Some(word) => return Err(format!("{NEMO_WIDE} is 0 or unset, not {word:?}: the engine chooses the wide command area itself")),
     };
+    let allow_sram_b = eligible && accepts_sram_b_staged(cards, lanes);
     Ok(match (named, own) {
         // (a named profile is what the workers start on: its common patch, see `spawn_with_grant`)
-        (Some(root), _) if offers => NemoArea::Offered(root),
+        (Some(root), _) if offers => NemoArea::Offered { root, sram_b: false },
         (Some(_), _) => NemoArea::Common,
-        (None, true) => NemoArea::Inherited,
-        (None, false) => match staged().filter(|_| offers) {
-            Some(root) => NemoArea::Offered(root),
+        (None, true) => {
+            if allow_sram_b && reports().is_none() && sram_b().is_some() {
+                NemoArea::InheritedSramB
+            } else {
+                NemoArea::Inherited
+            }
+        }
+        (None, false) => match reports() {
+            Some(root) if offers => NemoArea::Offered { root, sram_b: false },
+            Some(_) => NemoArea::Inherited,
+            None if allow_sram_b => match sram_b() {
+                Some(root) if offers => NemoArea::Offered { root, sram_b: true },
+                Some(_) => NemoArea::InheritedSramB,
+                None => NemoArea::Inherited,
+            },
             None => NemoArea::Inherited,
         },
     })
@@ -386,28 +431,70 @@ fn nemo_area_of(
 fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profile() {
     use std::ffi::OsStr;
     let (p, q) = (PathBuf::from("/p"), PathBuf::from("/q"));
+    let offered = |root: &PathBuf, sram_b: bool| NemoArea::Offered { root: root.clone(), sram_b };
     let on = |switch: Option<&str>, named: Option<&PathBuf>, own, staged: Option<&PathBuf>, reader, cards, lanes| {
-        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || staged.cloned(), reader, cards, lanes, true)
+        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || staged.cloned(), || None, reader, cards, lanes, true)
+    };
+    let on_sram_b = |switch: Option<&str>, named: Option<&PathBuf>, own, staged: Option<&PathBuf>, reader, cards, lanes, measured| {
+        nemo_area_of(switch.map(OsStr::new), named.cloned(), own, || None, || staged.cloned(), reader, cards, lanes, measured)
     };
     let of = |switch, named, own, staged, reader, cards| on(switch, named, own, staged, reader, cards, 1);
-    // The process's own Reports profile: offered to one lane on one card without a reader, else as before.
-    assert_eq!(of(None, None, false, Some(&p), false, 1), Ok(NemoArea::Offered(p.clone())));
-    for (reader, cards) in [(true, 1), (false, 2), (false, 4), (true, 4)] {
+    // The process's own Reports profile: offered to one lane on one or four cards without a reader, else as before.
+    assert_eq!(of(None, None, false, Some(&p), false, 1), Ok(offered(&p, false)));
+    assert_eq!(of(None, None, false, Some(&p), false, 4), Ok(offered(&p, false)));
+    for (reader, cards) in [(true, 1), (false, 2), (true, 4)] {
         assert_eq!(of(None, None, false, Some(&p), reader, cards), Ok(NemoArea::Inherited), "{reader} {cards}");
     }
     for lanes in 1..=4 {
-        assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Offered(p.clone())));
-        for (switch, reader, cards) in [(Some("0"), false, 1), (None, true, 1), (None, false, 4)] {
-            assert_eq!(on(switch, None, false, Some(&p), reader, cards, lanes), Ok(NemoArea::Inherited));
+        assert!(!accepts_sram_b_staged(1, lanes));
+        assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(offered(&p, false)));
+        // One-card Nano never takes an SramB profile offer.
+        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 1, lanes, true), Ok(NemoArea::Inherited));
+        for (switch, reader) in [(Some("0"), false), (None, true)] {
+            assert_eq!(on(switch, None, false, Some(&p), reader, 1, lanes), Ok(NemoArea::Inherited));
         }
-        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), false, 1, lanes, false), Ok(NemoArea::Inherited));
+        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), || None, false, 1, lanes, false), Ok(NemoArea::Inherited));
     }
     for lanes in [0, 5, 16] {
         assert_eq!(on(None, None, false, Some(&p), false, 1, lanes), Ok(NemoArea::Inherited), "{lanes}");
         assert_eq!(on(None, Some(&q), false, Some(&p), false, 1, lanes), Ok(NemoArea::Common), "{lanes}");
     }
+    // Four-card loads: zero lanes keep the inherited/common area; one or more lanes take the
+    // wide area without an upper slot cap whenever no reader runs and formats are measured.
+    // Unmeasured multi-card counts (2, 3, 8) keep the inherited/common area on both Reports and SramB.
+    for cards in [0, 2, 3, 8] {
+        for lanes in [0, 1, 2, 4, 8, 16] {
+            assert_eq!(on(None, None, false, Some(&p), false, cards, lanes), Ok(NemoArea::Inherited), "{cards} {lanes}");
+            assert_eq!(on(None, Some(&q), false, Some(&p), false, cards, lanes), Ok(NemoArea::Common), "{cards} {lanes}");
+            assert_eq!(on_sram_b(None, None, false, Some(&p), false, cards, lanes, true), Ok(NemoArea::Inherited), "sram_b {cards} {lanes}");
+        }
+    }
+    assert!(!accepts_sram_b_staged(4, 0));
+    assert_eq!(on(None, None, false, Some(&p), false, 4, 0), Ok(NemoArea::Inherited));
+    assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, 0), Ok(NemoArea::Common));
+    assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, 0, true), Ok(NemoArea::Inherited));
+    for lanes in [1, 2, 4, 5, 8, 16, 32] {
+        assert!(accepts_sram_b_staged(4, lanes) && !accepts_sram_b_staged(2, lanes) && !accepts_sram_b_staged(1, lanes));
+        assert_eq!(on(None, None, false, Some(&p), false, 4, lanes), Ok(offered(&p, false)));
+        assert_eq!(on(None, Some(&q), false, Some(&p), false, 4, lanes), Ok(offered(&q, false)));
+        assert_eq!(on(Some("0"), None, false, Some(&p), false, 4, lanes), Ok(NemoArea::Inherited));
+        assert_eq!(on(Some("0"), Some(&q), false, Some(&p), false, 4, lanes), Ok(NemoArea::Common));
+        assert_eq!(on(None, None, false, Some(&p), true, 4, lanes), Ok(NemoArea::Inherited));
+        assert_eq!(nemo_area_of(None, None, false, || Some(p.clone()), || None, false, 4, lanes, false), Ok(NemoArea::Inherited));
+
+        // Inherited SramB on eligible 4-card Flash: offers with sram_b=true when unset, preserves
+        // InheritedSramB on GAUDIUM_NEMO_WIDE_COMMANDS=0 or own wide patch, and stays ordinary
+        // Inherited when unmeasured or with a reader.
+        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, lanes, true), Ok(offered(&p, true)));
+        assert_eq!(on_sram_b(Some("0"), None, false, Some(&p), false, 4, lanes, true), Ok(NemoArea::InheritedSramB));
+        assert_eq!(on_sram_b(None, None, true, Some(&p), false, 4, lanes, true), Ok(NemoArea::InheritedSramB));
+        assert_eq!(on_sram_b(None, None, false, Some(&p), false, 4, lanes, false), Ok(NemoArea::Inherited));
+        assert_eq!(on_sram_b(None, None, false, Some(&p), true, 4, lanes, true), Ok(NemoArea::Inherited));
+        assert_eq!(on_sram_b(None, Some(&q), false, Some(&p), false, 4, lanes, true), Ok(offered(&q, false)));
+        assert_eq!(on_sram_b(Some("0"), Some(&q), false, Some(&p), false, 4, lanes, true), Ok(NemoArea::Common));
+    }
     // Formats the wide tiles were not measured with keep what they had, like more lanes.
-    let other = |named: Option<&PathBuf>| nemo_area_of(None, named.cloned(), false, || Some(p.clone()), false, 1, 1, false);
+    let other = |named: Option<&PathBuf>| nemo_area_of(None, named.cloned(), false, || Some(p.clone()), || None, false, 1, 1, false);
     assert_eq!((other(None), other(Some(&q))), (Ok(NemoArea::Inherited), Ok(NemoArea::Common)));
     // Stock images, or a wide patch of the process's own: the workers inherit, nothing is chosen.
     assert_eq!(of(None, None, false, None, false, 1), Ok(NemoArea::Inherited));
@@ -415,8 +502,9 @@ fn nemo_wide_area_needs_a_measured_layout_one_card_no_reader_and_a_staged_profil
     // A profile named for the workers is what they start on, also where the process itself is on
     // a wide patch: planned with a copy of the named profile, or with its common area.
     for own in [false, true] {
-        assert_eq!(of(None, Some(&q), own, Some(&p), false, 1), Ok(NemoArea::Offered(q.clone())));
-        for (switch, reader, cards) in [(None, true, 1), (None, false, 4), (Some("0"), false, 1)] {
+        assert_eq!(of(None, Some(&q), own, Some(&p), false, 1), Ok(offered(&q, false)));
+        assert_eq!(of(None, Some(&q), own, Some(&p), false, 4), Ok(offered(&q, false)));
+        for (switch, reader, cards) in [(None, true, 1), (None, false, 2), (None, true, 4), (Some("0"), false, 1), (Some("0"), false, 4)] {
             assert_eq!(of(switch, Some(&q), own, Some(&p), reader, cards), Ok(NemoArea::Common), "{own} {switch:?} {reader} {cards}");
         }
     }
@@ -1230,7 +1318,7 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let child = Command::new("bash")
             .args(["-c", script])
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+            .stdin(gaudium_base::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
             .spawn()
             .unwrap();
         (child, ours)

@@ -2535,8 +2535,7 @@ fn indexed_codespace_ranges_give_the_lengths_a_scan_gives() {
     ];
     let mut src = format!("{} begincodespacerange\n", ranges.len());
     for &(n, lo, hi) in &ranges {
-        let w = 2 * n;
-        src.push_str(&format!("<{lo:0w$X}> <{hi:0w$X}>\n"));
+        src.push_str(&format!("<{0:02$X}> <{1:02$X}>\n", lo, hi, 2 * n));
     }
     src.push_str("endcodespacerange\n");
     let mut mem = Budget::new(u64::MAX, "test", "bytes", "--test");
