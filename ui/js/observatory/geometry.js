@@ -10,6 +10,8 @@ export const banks = [
   { name: 'Shared SRAM', count: '48 MiB', color: '#32ffb2', label: 'SRAM' },
 ];
 export const rgb = hex => [1, 3, 5].map(i => parseInt(hex.slice(i, i + 2), 16) / 255);
+// How many individually clickable units each bank has on the board, in banks order.
+export const bankUnits = [1, 4, 24, 8, 1];
 const dot = (a, b) => a[0]*b[0] + a[1]*b[1] + a[2]*b[2];
 export const at = (p, u, v) => p.c.map((n, i) => n + u*p.u[i] + v*p.v[i]);
 const colors = ['#00ffdf','#009dff','#7355ff','#b24aff','#764bff','#12a0ff','#00efdf',
@@ -52,7 +54,7 @@ export function stack(count, layer, aspect) {
   return plates;
 }
 
-export function board(selected) {
+export function board(selected, selectedUnit = null) {
   const faces = [], blocks = [];
   const copper = rgb('#377ad2');
   const unitCounts = [0, 0, 0, 0, 0];
@@ -60,7 +62,9 @@ export function board(selected) {
     const color = id < 0 ? copper : rgb(banks[id].color);
     const unitIndex = id >= 0 ? unitCounts[id]++ : 0;
     const c = [x, y, z], u = [w,0,0], v = [0,0,d];
-    const top = { c, u, v, color, id, unitIndex, selected: selected === id, material: id < 0 ? 2 : 4 };
+    const top = { c, u, v, color, id, unitIndex,
+      selected: selected === id && (selectedUnit == null || selectedUnit === unitIndex),
+      material: id < 0 ? 2 : 4 };
     const base = id < 0 ? -.51 : -.23;
     for (const side of [-1, 1]) {
       const face = { ...top, material: 3, v: [0, (y-base)/2, 0] };
@@ -99,7 +103,7 @@ export const buses = (() => {
   return list;
 })();
 
-export function hit(items, cam, x, y) {
+function pickBlock(items, cam, x, y) {
   let best = null, score = Infinity;
   for (const p of items) {
     const [a,b,c,d] = [[-1,-1],[1,-1],[1,1],[-1,1]].map(([u,v]) => cam.project(at(p,u,v)));
@@ -109,7 +113,18 @@ export function hit(items, cam, x, y) {
     if (crosses.some(n => n > 0) && crosses.some(n => n < 0)) continue;
     const [px, py] = cam.project(p.c);
     const dist = (px-x)**2 + (py-y)**2;
-    if (dist < score) { score = dist; best = p.id; }
+    if (dist < score) { score = dist; best = p; }
   }
   return best;
+}
+
+export function hit(items, cam, x, y) {
+  const p = pickBlock(items, cam, x, y);
+  return p ? p.id : null;
+}
+
+// The specific board unit under the pointer: which bank, and which unit in it.
+export function hitUnit(items, cam, x, y) {
+  const p = pickBlock(items, cam, x, y);
+  return p && p.id >= 0 ? { bank: p.id, unit: p.unitIndex ?? 0 } : null;
 }

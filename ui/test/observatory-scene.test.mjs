@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { board, camera } from '../js/observatory/geometry.js';
 import { RESTORE_WAIT_MS, stage } from '../js/observatory/scene.js';
 import { parseTrace, windowFor } from '../js/observatory/trace.js';
 
@@ -245,4 +246,28 @@ test('the fresh canvas takes the pointer, and a drag begun on the old one is ove
   send(p.shown, 'pointerdown', 1, 450);
   send(p.shown, 'pointerup', 1, 450);
   assert.equal(p.picked.length, 1, 'a new press at the same spot selects a layer');
+});
+
+
+test('chip picking reports the same individual units before and after canvas replacement', t => {
+  const p = page(t);
+  p.stage.show(first, true, { bank: 2, unit: 5 });
+  p.draw();
+  const cam = camera(900, 600, .43, .69, 1, true);
+  const { blocks } = board(2, 5);
+  const click = unit => {
+    const block = blocks.find(b => b.id === 2 && b.unitIndex === unit);
+    const [clientX, clientY] = cam.project(block.c);
+    for (const type of ['pointerdown', 'pointerup']) {
+      p.shown.dispatchEvent(Object.assign(new Event(type), { button: 0, pointerId: 1, clientX, clientY }));
+    }
+  };
+  click(5);
+  p.shown.lose();
+  p.webgl = false;
+  p.wait(RESTORE_WAIT_MS);
+  assert.equal(p.status(), 'Canvas 2D');
+  p.draw();
+  click(17);
+  assert.deepEqual(p.picked, [{ bank: 2, unit: 5 }, { bank: 2, unit: 17 }]);
 });

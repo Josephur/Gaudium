@@ -4,14 +4,14 @@ import test from 'node:test';
 import {
   bf16, cellBytes, cellCoverage, CELL_ENCODING, cellValue, expertCount, followed, frame, kept,
   HIDDEN_LIMIT_MS, HIDDEN_PAGE_MS, layerCounts, layerPeaks, livePlayback, LIVE_PAGE_MS, MAX_FRAMES,
-  ordered, parseTrace, routeSlots, SCHEMA, sheetLevels, split, routed, sampledRows, timing, topCells,
+  ordered, parseTrace, routeSlots, SCHEMA, sheetLevels, split, routed, sampledRows, SRAM_CAPACITY, timing, topCells,
   windowFor,
 } from '../js/observatory/trace.js';
 import { source } from '../js/observatory/source.js';
 import { gpu } from '../js/observatory/gpu.js';
 import { BACKGROUND_KEY } from '../js/lib/settings.js';
-import { banks, board, buses, camera, hit, stack } from '../js/observatory/geometry.js';
-import { chipActivity } from '../js/observatory/chip.js';
+import { bankUnits, banks, board, buses, camera, hit, hitUnit, stack } from '../js/observatory/geometry.js';
+import { chipActivity, unitActivity } from '../js/observatory/chip.js';
 import { scale } from '../js/observatory/timeline.js';
 
 const replay = readFileSync(new URL('../observatory/replay.json', import.meta.url), 'utf8');
@@ -210,7 +210,15 @@ test('projected centers select the same layer or logical resource on both render
     const cam = camera(w,h,.43,.69,1,true);
     const {blocks} = board(2);
     assert.deepEqual(banks.map((_,i) => blocks.filter(p => p.id===i).length), [1,4,24,8,1]);
+    assert.deepEqual(bankUnits, [1,4,24,8,1]);
     for (const p of blocks) assert.equal(hit(blocks,cam,...cam.project(p.c)), p.id);
+    // every board block also names its own unit, and the 24 tensor cores are distinct
+    for (const p of blocks) {
+      assert.deepEqual(hitUnit(blocks,cam,...cam.project(p.c)), { bank: p.id, unit: p.unitIndex });
+    }
+    assert.equal(new Set(blocks.filter(p => p.id === 2).map(p => p.unitIndex)).size, 24);
+    assert.equal(board(2, 5).blocks.filter(p => p.selected).length, 1);
+    assert.equal(hitUnit(blocks,cam,-2,-2), null);
     assert.equal(buses.length, 13);
   }
 });
@@ -246,6 +254,46 @@ test('chipActivity maps prefill, steady decode, outside spikes, dense speculatio
   const late = chipActivity(frame({...rest, sample: 'late'}), moe.frames[1]);
   assert.equal(late.banks[0].warn, 1);
   assert.equal(late.banks[0].badge, 'late');
+});
+
+test('the unit inspector groups routes for display, shares bank signals, and reads optional planned SRAM', () => {
+  const f = moe.frames[1], prev = moe.frames[0];
+  const activity = chipActivity(f, prev);
+  assert.equal(activity.routeBins.length, 24);
+  assert.equal(activity.routeBins.reduce((a, b) => a + b, 0), activity.routedSlots);
+
+  const tpc5 = unitActivity(f, prev, 2, 5, activity);
+  assert.equal(tpc5.title, 'Tensor core 5');
+  assert.equal(tpc5.shared, false);
+  assert.ok(tpc5.level <= activity.banks[2].level + 1e-9);
+  const slots = Object.fromEntries(tpc5.rows);
+  assert.match(slots['Expert slots in display group'], new RegExp(`^${activity.routeBins[5]} /`));
+  assert.match(tpc5.note, /groups expert routes or layer peaks/);
+
+  // units are clamped into their bank, and single-unit banks stay single
+  assert.equal(unitActivity(f, prev, 2, 99).unit, 23);
+  assert.equal(unitActivity(f, prev, 0, 3).unit, 0);
+  assert.equal(unitActivity(f, prev, 0, 0).label, 'ARC 49');
+
+  // MME and eDMA have no per-unit counter in the record: shared bank signal, said out loud
+  for (const bank of [1, 3]) {
+    const d = unitActivity(f, prev, bank, 2, activity);
+    assert.equal(d.shared, true);
+    assert.equal(d.level, activity.banks[bank].level);
+    assert.equal(Object.fromEntries(d.rows)['Signal basis'], 'Bank aggregate · shared');
+  }
+
+  assert.deepEqual(unitActivity(f, prev, 4, 0, activity).sram,
+    { capacity: SRAM_CAPACITY, used: null, free: null });
+  const cap = SRAM_CAPACITY - 2048;
+  const withSram = frame({ ...f, sram_used: 12 * 1048576, sram_capacity: cap });
+  assert.deepEqual(unitActivity(withSram, prev, 4, 0).sram,
+    { capacity: cap, used: 12 * 1048576, free: cap - 12 * 1048576 });
+  const zero = frame({ ...f, sram_used: 0, sram_capacity: cap });
+  assert.deepEqual(unitActivity(zero, prev, 4, 0).sram, { capacity: cap, used: 0, free: cap });
+  assert.throws(() => frame({ ...f, sram_used: cap + 1, sram_capacity: cap }));
+  assert.throws(() => frame({ ...f, sram_used: SRAM_CAPACITY + 1 }));
+  assert.throws(() => frame({ ...f, sram_capacity: 0 }));
 });
 
 test('the spike replay has the same routes and 48,723 µs outside submit on its slowest step', () => {

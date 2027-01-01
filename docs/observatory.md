@@ -80,8 +80,11 @@ rows and `moe-spikes` shows three long steps. All three ran on one Gaudi 2.
   connecting bus from the current step's recorded evidence: submission share,
   descriptor counts, compute increments, host/outside intervals, active row
   width, layer samples and NIC readback. The NIC beacon identifies the
-  collector. Choose a resource to inspect its step-level evidence. Physical
-  positions, hardware busy percentages and HBM traffic remain unavailable.
+  collector. Select a block on the board or a unit in the inspector to see
+  its step signal and recent history. Matrix and data mover blocks share bank
+  totals. Tensor block lights group recorded routes or layer peaks for display.
+  Physical positions, utilization, temperatures and HBM traffic remain
+  unavailable. SRAM shows the planned footprint when the capture includes it.
 * **Analyze** pauses the window. Inspect the wall-time split, median and
   nearest-rank p95. Toggle the step number for host totals. Select a slow
   step to move the playhead to its sample. An amber bar flags an unavailable
@@ -252,6 +255,7 @@ The decode axis starts at one. A window may start partway through a run.
 | `routes` | Routed only, `[layers][k]` unsigned expert IDs in `0..experts` (distinct per layer). Present for `ok` decode steps only. Single-lane Qwen4 reads row 0 via NIC ARC 49; Qwen3.6 and multi-lane Qwen4 gather each lane's own row directly from `L{l}_rid`. |
 | `channels`, `bf16_peaks`, `sampled_rows` | 16 channels and `[layers][rows]` unsigned BF16 magnitude bits. Always present on `ok` dense decode steps, and also emitted alongside `routes` on routed engines whose NIC core samples layer outputs (Qwen3.6, multi-lane Qwen4). With `sampled_rows` the reader took only that many leading rows of the step. |
 | `cells` | Dense only, optional additive object `{"count", "hidden", "row", "encoding": "bf16-u8-v1", "data"}`. Gathers one committed output row (`row < committed`, all `hidden` BF16 channels) per layer via a planned eDMA staging buffer and reduces it on the observer thread into `count` (up to 256) contiguous channel-group peak magnitudes, base64-encoded as `layers × count` bytes (`0` = zero, `1..254` = 8 steps/octave from `2^-15`, `255` = nonfinite). Omitted when unavailable or skipped under backpressure. |
+| `sram_used`, `sram_capacity` | Optional planned peak SRAM footprint and backing capacity in bytes. Captured at observer bind from the session’s prepared programs, before the observer prepares its own copies. Frames omit the pair when the session has no SRAM footprint to report. |
 
 One completed drain precedes each sample. `prefill` has no layer sample.
 `late` means a buffer could have been reused, `busy` means the read could
