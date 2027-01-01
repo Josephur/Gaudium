@@ -970,7 +970,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `ctrl.rs`: What names a cached stage program
 - `indexer.rs`: The attention steps of a stage as nodes, and the scratch memory of a block
-- `joined_plan.rs`: The first joined plan of a stage, one row chunk with one control slab
 - `mixer_input.rs`: The normed input of a mixer in the formats its products read, for every step of a stage
 - `mtp.rs`: What names a cached drafter program, its control words, and the kernels that only it uses
 - `mtp_batch.rs`: Batched Stage-3 MTP drafting (`M = 2..=4` concurrent lanes in ONE `DraftChain(depth)` DAG)
