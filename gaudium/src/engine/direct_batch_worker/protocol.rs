@@ -52,7 +52,7 @@ pub(super) const READOUT: u8 = 18;
 pub(super) const UNREAD: u8 = 27;
 pub(super) const RADAR: u8 = 19;
 pub(super) const PROBES: u8 = 20;
-pub(super) const STEER_FRAME: u8 = 34;
+pub(super) const STEER_FRAME: u8 = 35;
 /// Asks for the soft tokens of the last request's clips; the answer has the same tag.
 pub(super) const CLIP_ROWS: u8 = 21;
 /// What the last step of a one-lane request did, behind its tokens.
@@ -61,10 +61,10 @@ pub(super) const LAUNCH: u8 = 22;
 pub(super) const REFUSED: u8 = 25;
 /// Parent to child, ahead of a request: the lane that reads it ([`GenEngine::read_ahead`]).
 pub(super) const READ_AHEAD: u8 = 33;
-/// Parent to child, ahead of a request: lane index and initial manual steering dose (f32).
+/// Parent to child, ahead of a request: lane index and initial manual steering dose (f32), then mode (u8).
 pub(super) const STEER_DOSE: u8 = 24;
 /// Parent to child, between drained steps of a lane session: lane index and updated live steering
-/// dose (f32) for an active request that follows `POST /gaudium/patch`.
+/// dose (f32) and mode (u8) for an active request that follows `POST /gaudium/patch`.
 pub(super) const STEER_DOSE_LIVE: u8 = 26;
 /// Parent to child, ahead of a request: lane index, reading index (`u64::MAX` for trigger), and
 /// prompt verdict row for a Phase-1 `Mode::Auto` probe.
@@ -76,7 +76,7 @@ pub(super) const STEER_VERDICT: u8 = 29;
 pub(super) const LANE_READ: u8 = 30;
 pub(super) const GO: u8 = 0;
 pub(super) const STOP: u8 = 1;
-/// Answer to [`STEPPED`]: continue and update lane 0's steering dose to the f32 that follows.
+/// Answer to [`STEPPED`]: continue and update lane 0's steering dose and mode (f32 then u8).
 pub(super) const GO_DOSE: u8 = 2;
 /// Steps the worker may run ahead of the parent's answers. A request whose rows the parent picks
 /// runs none: its answers and picks would share the link.
