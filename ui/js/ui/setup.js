@@ -3,7 +3,7 @@ import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';
 import { persist } from '../lib/net.js';
-import { cacheRamLine, draftClash, choose, contextFacts, contextStops, features, imagePart, keptHelp, losesImages, nearestStop, parseContext, plePart, profiles, restartWords, roomOf, roomRefused, slotContext, tokens } from '../lib/setup.js';
+import { cacheRamLine, draftClash, choose, contextFacts, contextStops, features, imagePart, keptHelp, losesImages, nearestStop, parseContext, plePart, profiles, restartWords, roomOf, roomRefused, setupDraftChoices, setupDraftHelp, slotContext, tokens } from '../lib/setup.js';
 import { pickOption, sameFormats } from '../lib/formats.js';
 import { restarting } from '../lib/setupjob.js';
 import { DFusionPanel } from './dfusion.js';
@@ -51,12 +51,14 @@ function Registration({ initial, cancel, apply, pending, folders }) {
 }
 
 // The slider steps up to the model's own limit. The field takes any size up to it.
-// The slots that share the context, the images, and the tiers and caches. `room`: the choice (lib/setup.js), `view`: the server's answer to it.
-function Room({ room, edit, view, checking, total, disabled, onChange }) {
-  const slots = view?.slots, kept = view?.kept, split = slotContext(total, room.slots);
+// The slots that share the context, default draft tokens, images, tiers and caches. `room`: the choice (lib/setup.js), `view`: the server's answer to it.
+function Room({ row, room, edit, view, checking, total, access, disabled, onChange }) {
+  const slots = view?.slots, dt = view?.draftTokens, kept = view?.kept, split = slotContext(total, room.slots);
   const part = imagePart(view?.vision, room.room.images), ple = plePart(view?.ple, room.room.ple), ram = cacheRamLine(view?.cacheRam);
-  const over = !room.error && !room.keptError && !checking && roomRefused(room, view);
+  const draftPick = room.drafts !== undefined ? setupDraftChoices(dt, room.room.drafts, room.draftsStart, row?.draft !== 'None') : null;
+  const over = !room.error && !room.keptError && !room.draftsError && !checking && roomRefused(room, view);
   const slotsOver = !checking && !!slots && room.slots > slots.fits;
+  const draftsOver = !checking && !!dt?.refused;
   const keptOver = !checking && !!kept && typeof room.kept === 'number' && room.kept > kept.fits;
   const pickKept = (mode) => {
     if (mode !== 'number') return onChange({ kept: mode });
@@ -71,6 +73,16 @@ function Room({ room, edit, view, checking, total, disabled, onChange }) {
           ${slots && !slotsOver && slots.fits < slots.most ? ` Up to ${slots.fits} fit with the current settings.` : ''}${slots && slots.start !== room.slots ? ` Started with ${slots.start}.` : ''}</small></div>
       ${room.error && html`<small class="format-why" role="alert">${room.error}</small>`}
       ${slots?.reason && html`<details class="engine-details format-why"><summary>Why not more slots?</summary><small>${slots.reason}</small></details>`}</div>
+    ${draftPick && html`<div class="format-part"><label class="format-name" for="setup-drafts">Default draft tokens</label>
+      <div class="setup-slots"><select id="setup-drafts" value=${draftPick.off ? '' : (room.room.drafts ?? '')} disabled=${disabled || draftPick.off}
+          aria-invalid=${!!(room.draftsError || draftsOver)} aria-describedby="setup-drafts-help"
+          onChange=${e => onChange({ drafts:e.target.value || null })}>
+          ${draftPick.plain.map(o => html`<option value=${o.value} disabled=${!!o.disabled}>${o.label}</option>`)}
+          ${draftPick.exact.length ? html`<optgroup label="Exactly this many">${draftPick.exact.map(o => html`<option value=${o.value}>${o.label}</option>`)}</optgroup>` : null}
+          ${draftPick.most.length ? html`<optgroup label="Engine chooses, at most">${draftPick.most.map(o => html`<option value=${o.value}>${o.label}</option>`)}</optgroup>` : null}
+        </select>
+        <small id="setup-drafts-help">${setupDraftHelp(room, dt, access)}</small></div>
+      ${room.draftsError && html`<small class="format-why" role="alert">${room.draftsError}</small>`}</div>`}
     ${part && html`<${Part} part=${part} disabled=${disabled} onPick=${o => onChange({ images:o.value || null })} />`}
     ${room.tiers && html`<div class="format-part" role="radiogroup" aria-labelledby="format-kept">
       <span class="format-name" id="format-kept">Kept prompt positions</span>
@@ -211,8 +223,8 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     return () => { alive = false; };
   }, [headsKey, supported, access, revision, !!pending]);
   // One read per model, choice and server start: the limits follow what would be loaded.
-  const room = roomOf(row, rooms[row.id], lastView?.id === row.id ? lastView.slots?.start : undefined, lastView?.id === row.id ? lastView.kept?.start : row.keptStart);
-  const badRoom = !!(room.error || room.keptError);
+  const room = roomOf(row, rooms[row.id], lastView?.id === row.id ? lastView.slots?.start : undefined, lastView?.id === row.id ? lastView.kept?.start : row.keptStart, lastView?.id === row.id ? lastView.draftTokens?.start : row.draftsStart);
+  const badRoom = !!(room.error || room.keptError || room.draftsError);
   const changeRoom = room.changed && !badRoom;
   const limitKey = [catalog?.instance, row.id, changeFormats ? JSON.stringify(wanted) : '', changeRoom ? JSON.stringify(room.room) : ''].join(' ');
   const wantLimits = access && !!row.context && !busy;
@@ -309,7 +321,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
         room:changeRoom ? room.room : null,
         formats:changeFormats ? wanted : null,
         earlier:!(changeHead || changeContext || changeRoom || changeFormats) ? null : { context:row.context, formats:row.formats || null, head:current?.name || '', disabled:row.disabled || 0,
-          room:room.can ? { slots:row.slotsSet, images:row.imagesSet, ...(row.keptSet !== undefined && { kept:row.keptSet, ple:row.pleSet ?? null }) } : null },
+          room:room.can ? { slots:row.slotsSet, images:row.imagesSet, ...(row.keptSet !== undefined && { kept:row.keptSet, ple:row.pleSet ?? null }), ...(row.draftsSet !== undefined && { drafts:row.draftsSet ?? null }) } : null },
         mode:changeMode ? mode : '', edits:{ masks, sizes, rooms, plan, formats } });
   };
   const notices = html`${(error || job?.error) && html`<small role="alert">${error || job.error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}
@@ -379,14 +391,14 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     ${row.refused && !changeContext && !changeRoom ? html`<p class="setup-down" role="alert">This model cannot run with these settings: ${row.refused}</p>` : null}
     ${!!row.context && html`<${ContextSize} row=${row} slots=${room.slots} limits=${limits} error=${bounds[limitKey]?.error} managed=${catalog.management} access=${access} text=${size ?? (reach ? tokens(reach) : undefined)}
       disabled=${!access || !!pending || !!edit} onChange=${value => setSizes({ ...sizes, [row.id]:value })} />`}
-    ${room.can && !!row.context && !row.embedding && html`<${Room} room=${room} edit=${rooms[row.id]} view=${view} checking=${view && !answer} total=${context.value || row.context}
-      disabled=${!access || !!pending || !!edit} onChange=${change => { jobs.clear(); setRooms({ ...rooms, [row.id]:{ ...rooms[row.id], ...change } }); }} />`}
+    ${room.can && !!row.context && !row.embedding && html`<${Room} row=${row} room=${room} edit=${rooms[row.id]} view=${view} checking=${view && !answer} total=${context.value || row.context}
+      access=${access} disabled=${!access || !!pending || !!edit} onChange=${change => { jobs.clear(); setRooms({ ...rooms, [row.id]:{ ...rooms[row.id], ...change } }); }} />`}
     <nav aria-label="Model options">${['Files', 'Features · ' + count, 'DFusion'].map((title, i) =>
       html`<button disabled=${!!edit || !!pending} aria-pressed=${tab === i} onClick=${() => { show(i); }}>${title}</button>`)}</nav>
     ${tab === 0 && html`<div class="setup-fields">
       ${pathField('Model path', 'path')}
       ${!byFormats && pathField('Drafter path', 'draftPath')}
-      <small>Draft width: ${row.draft === 'None' ? 'off, there is no drafter' : row.greedy?.includes('-a') ? 'adaptive' : 'the server default'}.</small>
+      ${(room.drafts === undefined || !row.context || row.embedding) && html`<small>Draft width: ${row.draft === 'None' ? 'off, there is no drafter' : row.greedy?.includes('-a') ? 'adaptive' : 'the server default'}.</small>`}
     </div>`}
     ${tab === 1 && html`<div class="setup-fields">${offered.map(f => html`
       <label class="setup-check"><input type="checkbox" disabled=${!f.available || !!pending} checked=${f.on}
@@ -424,7 +436,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       ${row.fusion && !changeHead && !changeMode && html`<details class="engine-details"><summary>Live statistics and advanced controls · changes apply immediately</summary>
         <${DFusionPanel} key=${revision} restarting=${back} resident=${engine.resident} onUpdate=${setInfo} /></details>`}
     </div>`}
-    ${(changeContext || changeFormats || changeRoom) && html`<small>${restartWords(changeFormats, changeContext, changeRoom && (room.slotsChanged ?? true), changeRoom && !!room.tiersChanged)}, then the model loads. It waits until nobody is getting a reply; other chats wait while it loads.</small>`}
+    ${(changeContext || changeFormats || changeRoom) && html`<small>${restartWords(changeFormats, changeContext, changeRoom && (room.slotsChanged ?? true), changeRoom && !!room.tiersChanged, changeRoom && !!room.draftsChanged)}, then the model loads. It waits until nobody is getting a reply; other chats wait while it loads.</small>`}
     ${changeContext && !changeFormats && row.formatsLost && html`<small>The formats chosen earlier are dropped with this change. To keep them, choose them again.</small>`}
     ${changeHead && html`<small>Switching drafts saves the previous one and restarts the server. Only one DFusion draft can be active at a time.</small>`}
     ${clash && html`<div class="setup-clash" role="alert"><p>${clash}</p>
@@ -433,7 +445,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     <div class="setup-load">${(error || job?.error || pending || waiting) && html`<div class="setup-say">${notices}</div>`}<div aria-live="polite" title=${row.id}><strong>${running ? label + ' is running with these settings' : row.resident ? label : 'Switch to ' + label}</strong>
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :
         (byFormats && answer?.label || row.formatsLabel || row.quant + ', ' + (row.draft === 'None' ? 'no drafter' : row.draft)) + ' · ' + (row.context ? tokens(changeContext ? context.value : row.context) + ' tokens · ' + (room.slots > 1 ? room.slots + ' slots · ' : '') : '') + 'DFusion off'}</small></div>
-      <button class="btn primary" disabled=${!!edit || !!pending || running || same || !engine.available || needHead || badContext || !!clash || (enabled && !!list?.checking) || ((changeFormats || changeRoom) && (!answer || !!answer.error || !!answer.plan?.refused)) || badRoom || (changeRoom && (!limits || !!roomRefused(room, answer))) || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
+      <button class="btn primary" disabled=${!!edit || !!pending || running || same || !engine.available || needHead || badContext || !!clash || (enabled && !!list?.checking) || ((changeFormats || changeRoom) && (!answer || !!answer.error || !!answer.plan?.refused || !!roomRefused(room, answer))) || badRoom || (changeRoom && !limits) || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
         onClick=${() => load()}>${pending ? waiting ? 'Waiting…' : 'Loading…' : running ? 'Running now' : changeHead || changeContext || changeFormats || changeRoom ? 'Restart and load' : row.resident ? 'Apply changes' : same ? 'Loading…' : 'Load ' + label + (moving ? ' next' : ' →')}</button></div>
   </section>`;
 }

@@ -1004,6 +1004,7 @@ fn with_load_cap(
     let next = with_load(cfg, id, ctx, choice)?;
     // (the start itself says what it leaves out)
     context::check_with(&next, id, cap_of(&next, id))?;
+    super::draft_tokens::check_model(&next, id)?;
     Ok(next)
 }
 
