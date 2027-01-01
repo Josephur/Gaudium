@@ -4,7 +4,6 @@ use super::*;
 use crate::engine::multi_card::program_cache::ctx_bucket_for;
 use crate::engine::multi_card::worker::MAX_DRAFT_BATCH;
 use crate::engine::nemochonk::cards::decode_cache::MTP_CACHE_MAX_DEPTH;
-use crate::engine::nemochonk::cards::decode_stage_join::packed::PACKED_MAX_LANES;
 
 #[derive(Default)]
 pub(super) struct Ready {
@@ -16,11 +15,11 @@ pub(super) struct Ready {
 impl Ready {
     // TODO(proof #1217): a ready lane becomes in-flight before the next selection.
     // One step owns a contiguous row interval per distinct lane within every stage's row budget.
-    pub fn can_add(&self, item: &Microbatch, limit: usize) -> bool {
+    pub fn can_add(&self, item: &Microbatch, limit: usize, max_lanes: usize) -> bool {
         let Microbatch::Decode { lane, drafts, .. } = item else {
             return false;
         };
-        self.steps.len() < PACKED_MAX_LANES
+        self.steps.len() < max_lanes
             && self.rows + 1 + drafts.len() <= limit
             && self.steps.iter().all(|s| {
                 matches!(s,
@@ -307,11 +306,11 @@ mod tests {
         let mut ready = Ready::default();
         for lane in [3, 0, 2, 1] {
             let item = decode(lane, 4, Scores::None);
-            assert!(ready.can_add(&item, 16));
+            assert!(ready.can_add(&item, 16, 4));
             ready.push(item);
-            assert!(!ready.can_add(&decode(lane, 1, Scores::None), 16));
+            assert!(!ready.can_add(&decode(lane, 1, Scores::None), 16, 4));
         }
-        assert!(!ready.can_add(&decode(4, 1, Scores::None), 16));
+        assert!(!ready.can_add(&decode(4, 1, Scores::None), 16, 4));
         let Some(Microbatch::Packed(steps)) = ready.take_step() else {
             panic!()
         };
@@ -365,9 +364,21 @@ mod tests {
             }
         ));
         ready.push(decode(0, 5, Scores::None));
-        assert!(!ready.can_add(&decode(1, 4, Scores::None), 8));
-        assert!(ready.can_add(&decode(1, 3, Scores::None), 8));
+        assert!(!ready.can_add(&decode(1, 4, Scores::None), 8, 4));
+        assert!(ready.can_add(&decode(1, 3, Scores::None), 8, 4));
         assert!(matches!(ready.take_step(), Some(Microbatch::Decode { lane: 0, .. })));
+
+        // K=0 steps pack up to `row_limit` distinct lanes (> 4) without artificial 4-lane caps.
+        for lane in 0..16 {
+            let item = decode(lane, 1, Scores::None);
+            assert!(ready.can_add(&item, 16, 16));
+            ready.push(item);
+        }
+        assert!(!ready.can_add(&decode(16, 1, Scores::None), 16, 16));
+        let Some(Microbatch::Packed(wide_steps)) = ready.take_step() else {
+            panic!("expected 16-lane packed K=0 step");
+        };
+        assert_eq!(wide_steps.len(), 16);
     }
 
     #[test]

@@ -2331,7 +2331,7 @@ Generate options:
                         apart, and a prompt that waits on a card busy with steps gets its
                         turn after four of them (same tokens; default 0, anything but 0
                         and 1 is refused),
-                        --parallel accepts 1..=16 lanes subject to per-card memory.
+                        --parallel accepts any positive lane count subject to per-card memory.
                         GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary
                         halfway to the last reusable tile (default 0). Other values
                         are refused. Requires --cache-ram or --prompt-store with saves.

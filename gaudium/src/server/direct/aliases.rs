@@ -1376,9 +1376,8 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                 continue;
             }
             if family == ModelFamily::NemoChonk {
-                let max_lanes = crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_LANES as u64;
-                if !(1..=max_lanes).contains(&parallel) {
-                    return Err(format!("Direct alias {id} serves 1 to {max_lanes} lanes (--parallel <id>=<n>)"));
+                if parallel == 0 {
+                    return Err(format!("Direct alias {id} requires at least 1 lane (--parallel <id>=<n>)"));
                 }
                 if selected || own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some() {
                     return Err(format!("Direct alias {id} takes no DFusion seed, PLE, or embedding options"));

@@ -127,7 +127,7 @@ pub(crate) fn plan_packed_stage_writing(
     v2_weights: &BTreeMap<usize, (MoeWeightSpans, V2Fp8WeightSpans)>,
     gdp_index_of_block: &BTreeMap<usize, usize>,
     sparse_index_of_block: &BTreeMap<usize, usize>,
-    key: PackedProgramKey,
+    key: &PackedProgramKey,
     max_step_rows: u32,
     use_wide_moe: bool,
     mut on_pinned: impl FnMut(&Pinned) -> Result<(), String>,

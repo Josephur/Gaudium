@@ -137,6 +137,68 @@ pub fn checked_step_bounds_in_rust(cur_pos: u64, rows: u64, ctx_bucket: u64, max
     rows > 0 && ctx_bucket <= max_ctx && cur_pos <= ctx_bucket && rows <= ctx_bucket - cur_pos
 }
 
+/// Validates packed multi-lane writing step row and border bounds (`0 < total_rows <= max_step_rows`,
+/// and when `check_border` holds, `border_offset + total_rows <= border_rows` without overflow).
+#[cfg_attr(feature = "rattle", track_caller)]
+pub fn checked_packed_rows(
+    total_rows: u64,
+    max_step_rows: u64,
+    border_offset: u64,
+    border_rows: u64,
+    check_border: bool,
+) -> bool {
+    #[cfg(feature = "rattle")]
+    return ask(
+        33,
+        || checked_packed_rows_in_rust(total_rows, max_step_rows, border_offset, border_rows, check_border),
+        || gaudium_rattle::bounds::checked_packed_rows(total_rows, max_step_rows, border_offset, border_rows, check_border),
+    );
+    #[cfg(not(feature = "rattle"))]
+    checked_packed_rows_in_rust(total_rows, max_step_rows, border_offset, border_rows, check_border)
+}
+
+#[doc(hidden)]
+pub fn checked_packed_rows_in_rust(
+    total_rows: u64,
+    max_step_rows: u64,
+    border_offset: u64,
+    border_rows: u64,
+    check_border: bool,
+) -> bool {
+    if total_rows == 0 || total_rows > max_step_rows {
+        return false;
+    }
+    if check_border && (border_offset > border_rows || total_rows > border_rows - border_offset) {
+        return false;
+    }
+    true
+}
+
+/// Computes the balanced wave count for `live` active lanes on a `stages`-stage pipeline where
+/// each wave packs at most `max_width` lanes (`0 < waves <= live`, `waves >= min(live, stages)`,
+/// and `live <= waves * max_width`).
+#[cfg_attr(feature = "rattle", track_caller)]
+pub fn checked_wave_partition(live: u64, max_width: u64, stages: u64) -> Option<u64> {
+    #[cfg(feature = "rattle")]
+    return ask(
+        24,
+        || checked_wave_partition_in_rust(live, max_width, stages),
+        || gaudium_rattle::bounds::checked_wave_partition(live, max_width, stages),
+    );
+    #[cfg(not(feature = "rattle"))]
+    checked_wave_partition_in_rust(live, max_width, stages)
+}
+
+#[doc(hidden)]
+pub fn checked_wave_partition_in_rust(live: u64, max_width: u64, stages: u64) -> Option<u64> {
+    if live == 0 || max_width == 0 || stages == 0 {
+        return None;
+    }
+    let ceil_w = (live - 1) / max_width + 1;
+    let floor_s = live.min(stages);
+    Some(ceil_w.max(floor_s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +248,30 @@ mod tests {
         assert!(!checked_step_bounds(0, 0, 512, 8192));
         assert!(!checked_step_bounds(0, 1, 8193, 8192));
         assert!(!checked_step_bounds(u64::MAX, 1, u64::MAX, u64::MAX));
+
+        assert!(checked_packed_rows(1, 16, 0, 16, true));
+        assert!(checked_packed_rows(16, 16, 0, 16, true));
+        assert!(checked_packed_rows(8, 64, 8, 16, true));
+        assert!(!checked_packed_rows(0, 16, 0, 16, true));
+        assert!(!checked_packed_rows(17, 16, 0, 64, true));
+        assert!(!checked_packed_rows(9, 64, 8, 16, true));
+        assert!(checked_packed_rows(9, 64, 8, 16, false));
+        assert!(!checked_packed_rows(1, 64, u64::MAX, u64::MAX, true));
+
+        assert_eq!(checked_wave_partition(0, 4, 4), None);
+        assert_eq!(checked_wave_partition(8, 0, 4), None);
+        assert_eq!(checked_wave_partition(8, 4, 0), None);
+        assert_eq!(checked_wave_partition(1, 4, 4), Some(1));
+        assert_eq!(checked_wave_partition(3, 4, 4), Some(3));
+        assert_eq!(checked_wave_partition(5, 4, 4), Some(4));
+        assert_eq!(checked_wave_partition(8, 4, 4), Some(4));
+        assert_eq!(checked_wave_partition(16, 4, 4), Some(4));
+        assert_eq!(checked_wave_partition(20, 4, 4), Some(5));
+        assert_eq!(checked_wave_partition(24, 4, 4), Some(6));
+        assert_eq!(checked_wave_partition(24, 16, 4), Some(4));
+        assert_eq!(checked_wave_partition(65, 4, 4), Some(17));
+        assert_eq!(checked_wave_partition(130, 16, 4), Some(9));
+        assert_eq!(checked_wave_partition(u64::MAX, 1, 4), Some(u64::MAX));
     }
 
     #[test]
@@ -241,6 +327,24 @@ mod tests {
             assert_eq!(
                 checked_step_bounds(pos, rows, bucket, max_ctx),
                 checked_step_bounds_in_rust(pos, rows, bucket, max_ctx)
+            );
+        }
+        for _ in 0..2500 {
+            let total = if next() % 6 == 0 { 0 } else { next() % 128 };
+            let max_step = if next() % 5 == 0 { 0 } else { next() % 128 };
+            let border_off = if next() % 6 == 0 { u64::MAX.wrapping_sub(next() % 8) } else { next() % 128 };
+            let border_rows = if next() % 5 == 0 { u64::MAX } else { next() % 128 };
+            let check_border = next() % 2 == 0;
+            assert_eq!(
+                checked_packed_rows(total, max_step, border_off, border_rows, check_border),
+                checked_packed_rows_in_rust(total, max_step, border_off, border_rows, check_border)
+            );
+            let live = if next() % 8 == 0 { 0 } else if next() % 16 == 0 { u64::MAX } else { next() % 512 };
+            let max_w = if next() % 8 == 0 { 0 } else { 1 + next() % 64 };
+            let stages = if next() % 8 == 0 { 0 } else { 1 + next() % 16 };
+            assert_eq!(
+                checked_wave_partition(live, max_w, stages),
+                checked_wave_partition_in_rust(live, max_w, stages)
             );
         }
     }

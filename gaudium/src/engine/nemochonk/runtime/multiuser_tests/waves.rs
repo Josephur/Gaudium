@@ -396,3 +396,68 @@ fn prefill_interleave_honors_wave_pack_opt_out_on_four_stages() {
         assert!(first_round.iter().all(|g| g.len() == want_width), "wave_pack={wave_pack} groups={first_round:?}");
     }
 }
+
+#[test]
+fn wide_uniform_mtp_draft_batches_exceed_four_lanes_without_packed_steps() {
+    let setup = Setup {
+        step_time: Duration::ZERO,
+        draft_time: Duration::ZERO,
+        tile_rows: 1024,
+        ..fast(6, true, LaneSpread::Off, CACHE_FMT_FP8)
+    };
+    let (mut cluster, seen) = cards::cards(setup, 4);
+    let mut cfg = SchedulerConfig::for_cluster(6, 4096, 1024, 4).with_builtin_mtp(3, 0);
+    cfg.packed_step = false;
+    cfg.batched_draft = true;
+    cfg.wave_pack = true;
+    cfg.synchronize_first_decode = true;
+    cfg.vocab_size = cards::VOCAB as usize;
+    let prompts: Vec<Vec<i32>> = (0..6u64)
+        .map(|id| (0..1200).map(|i| 2 + ((i + id) % 60) as i32).collect())
+        .collect();
+    let expected: std::collections::BTreeMap<u64, Vec<i32>> = prompts
+        .iter()
+        .enumerate()
+        .map(|(id, p)| (id as u64, cards::reply_alone(p, 16)))
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let jobs = prompts
+        .into_iter()
+        .enumerate()
+        .map(|(id, prompt)| {
+            let id = id as u64;
+            let tx = tx.clone();
+            LaneJob {
+                id,
+                prompt,
+                params: GenParams {
+                    spec_k: Some(3),
+                    seed: 52000 + id,
+                    max_new: 16,
+                    temperature: 0.0,
+                    stop_on_eos: false,
+                    cache_prompt: false,
+                    ..Default::default()
+                },
+                images: None,
+                audio: None,
+                cancel: Arc::default(),
+                out: Box::new(move |event| {
+                    if let LaneOut::Done(done) = event {
+                        tx.send((id, done.report.unwrap().generated_tokens)).unwrap();
+                    }
+                }),
+            }
+        })
+        .collect();
+    serve_pipelined(&mut cluster, &mut NullDrafter, cfg, jobs).unwrap();
+    cluster.close_all().unwrap();
+    drop(tx);
+    let replies = rx.into_iter().collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(replies, expected);
+    let groups = seen.draft_groups.lock().unwrap();
+    assert!(
+        groups.iter().any(|g| g.len() >= 5),
+        "expected a real worker MtpDraftBatch with >= 5 uniform lanes, saw {groups:?}"
+    );
+}
