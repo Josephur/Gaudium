@@ -2,8 +2,8 @@
 //! ledger categories and a named part of it, for the live record's `hbm`, `hbm_detail` and
 //! `sources` fields and for the plan lines in the log.
 //!
-//! Every sum here is a verified ledger (`core::hbm::HbmLedgerGuard`, law
-//! `hbm_ledger_add_conserved`): one for the five categories and one per named part. What stays
+//! Each sum uses `core::hbm::HbmLedgerGuard`, one for the five categories and one per named part.
+//! The OpenRattle counterpart for charging a category is `safety/snapshot_mem.rt::ledger_add`. What stays
 //! in this file is presentation: which buffer name goes under which part, and the JSON and log
 //! text. The names of the parts are the ones the live protocol lists, plus finer ones.
 
@@ -46,7 +46,7 @@ fn cat_index(cat: HbmCat) -> usize {
     }
 }
 
-/// One named part of a category: its verified byte sum, how many buffers it holds and the
+/// One named part of a category: its checked byte sum, how many buffers it holds and the
 /// largest of them.
 #[derive(Debug, Clone)]
 struct Part {

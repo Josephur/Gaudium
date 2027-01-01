@@ -200,9 +200,7 @@ impl LiveCardSession {
         dags: &[&PreparedDag],
     ) -> Result<(), String> {
         let ticket = self.sram_guard.begin_submit(program_name, sram_ranges)?;
-        let timing = self.timing.as_mut().filter(|_| {
-            program_name.starts_with("cached_decode_") || program_name.starts_with("cached_mtp_")
-        });
+        let timing = self.timing.as_mut().filter(|t| timed_submission(program_name, t.v2));
         let res = match timing {
             Some(t) => t.submit(&mut self.session, program_name, dags, streamed),
             None => submit(&mut self.session, dags, streamed),
@@ -541,7 +539,27 @@ fn submit(session: &mut DagSession, dags: &[&PreparedDag], streamed: bool) -> Re
 pub(super) struct SequenceTiming {
     pub(super) rank: usize,
     pub(super) marks: bool,
+    pub(super) v2: bool,
     pub(super) last_return: Option<Instant>,
+}
+
+// Preserve existing exact-format window numbering. V2 also counts packed
+// verification and the cached expert calls within a prompt tile.
+fn timed_submission(name: &str, v2: bool) -> bool {
+    name.starts_with("cached_decode_") || name.starts_with("cached_mtp_")
+        || (v2 && (name.starts_with("packed_decode_") || name.starts_with("wide_moe_cached_")))
+}
+
+#[test]
+fn v2_timing_counts_cached_experts_and_packed_steps_only_in_v2_windows() {
+    for v2 in [false, true] {
+        assert!(timed_submission("cached_decode_s2_T1", v2));
+        assert!(timed_submission("cached_mtp_chain_d3", v2));
+        assert_eq!(timed_submission("packed_decode_s1_M2_T8", v2), v2);
+        assert_eq!(timed_submission("wide_moe_cached_blk3_T1024", v2), v2);
+        assert!(!timed_submission("wide_moe_uncached_blk3_T1024", v2));
+        assert!(!timed_submission("cached_prefill_plain_s0_T1024", v2));
+    }
 }
 
 impl SequenceTiming {

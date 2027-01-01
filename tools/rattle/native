@@ -375,10 +375,16 @@ def main():
     if sys.argv[1:2] == ["test"]:
         # Another program, so that a change to it leaves the recipe of the release as it is.
         os.execv(sys.executable, [sys.executable, "-B", DRIVER.with_name("native_units.py"), *sys.argv[2:]])
+    if sys.argv[1:2] == ["lint"]:
+        os.execv(sys.executable, [sys.executable, "-B", DRIVER.with_name("native_lint.py"), *sys.argv[2:]])
     processor = identity.load_pin()["default_processor"]
     requirement = (f"Build and run native OpenRattle programs on Linux {processor} with the full "
                    "CPU feature level and OS support for AVX/YMM state.")
-    parser = argparse.ArgumentParser(description=__doc__, epilog=f"`native test` runs the unit tests of the inner crates, see `native test --help`. {requirement}")
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"`native test` runs the unit tests of the inner crates and `native lint` checks every crate and "
+               f"contract with `rattle lint`; see `native test --help` and `native lint --help`. {requirement}",
+    )
     parser.add_argument("program", choices=PROGRAMS)
     parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
     choice = parser.add_mutually_exclusive_group()

@@ -102,7 +102,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `registry.rs`: Optional private registry
 - `requests.rs`: Recent chat requests, as the server reports them
 - `response_store.rs`: The in-memory store of past responses (`POST /v1/responses` with `store`): what `GET /v1/responses/{id}`, `GET /v1/responses/{id}/input_items` and …
-- `room.rs`: The room a model is loaded with, as the model screen changes it: its context, the parallel slots that share it, and whether and where its images are read
+- `room.rs`: The room a model is loaded with, as the model screen changes it: its context, the parallel slots that share it, its default number of draft tokens, whether and …
 - `routes.rs`: The route table: every route the router in `handle_request` serves, with its kind, and the API key gate that answers or refuses a request by that kind
 - `sampling_fields.rs`: The sampler fields of a request, for every route and model: read and held to their ranges once, before the request takes a lane or wakes an engine. (Penalties …
 - `setup.rs`: The model screen's requests: what can be loaded, and the start of a load
@@ -970,7 +970,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 - `ctrl.rs`: What names a cached stage program
 - `indexer.rs`: The attention steps of a stage as nodes, and the scratch memory of a block
-- `joined_plan.rs`: The first joined plan of a stage, one row chunk with one control slab
 - `mixer_input.rs`: The normed input of a mixer in the formats its products read, for every step of a stage
 - `mtp.rs`: What names a cached drafter program, its control words, and the kernels that only it uses
 - `mtp_batch.rs`: Batched Stage-3 MTP drafting (`M = 2..=4` concurrent lanes in ONE `DraftChain(depth)` DAG)
@@ -1487,7 +1486,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `attn_out_gaudi2.c`: gaudium_attn_out: the end of an attention: the row's sum of values divided by its sum of weights, times sigmoid(gate) with ATT_GATED, as the input of the …
 - `attn_post_f32_gaudi2.c`: gaudium_attn_post_f32: output gate of Qwen3.5 attention from the f32 output of the chunked core (gaudium_attn_combine) and re-layout to the bf16 row the o_proj …
 - `attn_prep_gaudi2.c`: gaudium_attn_prep: Qwen3.5 full-attention front end for T new tokens at device cursor (+ coff). q heads (24): per-head RMSNorm (w) -> partial NeoX RoPE on …
-- `attn_qs16_gaudi2.c`: gaudium_attn_qs16: the queries of a prefill attention layer scaled by 512 log2 e, for the half-width core (GAUDIUM_PREFILL_S16): the QK GEMM then writes its …
 - `attn_rows_gaudi2.c`: gaudium_attn_rows: the front end of full attention for T new tokens, over K/V caches whose row holds every head of a position. a query per token and query …
 - `attn_shape.h`: compile-time shape of the full-attention kernels (issue #7)
 - `attn_softmax16_coeffs.h`: Coefficients of the BF16 softmax polynomial, shared with its precomputed FP8-path mantissas
@@ -1496,9 +1494,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `attn_softmax8_gaudi2.c`: gaudium_attn_softmax8: the chunk softmax with FP8 weights on 256-lane vectors
 - `attn_softmax_chunk_gaudi2.c`: gaudium_attn_softmax_chunk: chunked two-pass masked softmax with per-chunk statistics (the flash-decoding form of gaudium_attn_softmax; with nch = 1 and C = …
 - `attn_stage_gaudi2.c`: gaudium_attn_stage: the visible keys and values of a paired 512-row prompt tile's diagonal page, copied to one fixed place so that one set of diagonal …
-- `attn_v4dq_gaudi2.c`: gaudium_attn_v4dq: streaming INT4-V -> BF16 dequantization for `--kv-cache k8v4` (issue #292)
 - `attn_vnat8_gaudi2.c`: Convert the prefill V cache to the row and channel order consumed by FP8 PV
-- `attn_vnat_gaudi2.c`: gaudium_attn_vnat: the V chunks of a prefill attention layer in the key order of the half-width core's P (GAUDIUM_PREFILL_S16)
 - `attn_watch_gaudi2.c`: gaudium_attn_watch: what the context radar multiplies with the keys of a position, for T tokens of attention over K/V rows that hold every head: channel c of a …
 - `clip_bounds.h`: The bounds some checkpoints were trained with around their projections
 - `df_attn_prep_gaudi2.c`: gaudium_df_attn_prep: DFlash2 draft attention front end for the T rows of one block at positions cur + t. 32 q heads x 128: per-head RMSNorm(w) -> full NeoX …
@@ -1555,7 +1551,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `draft_shortlist_head_gaudi2.c`: gaudium_draft_shortlist_head: shared family-agnostic TPC kernels for a draft-only FP8 shortlist LM head and 24-core on-card coupled Gumbel-max / greedy sampler …
 - `ds_bridge_gaudi2.c`: gaudium_ds_read / _codes / _msg / _finish: the DSpine code bridge after each drafter layer
 - `ds_ctxr_gaudi2.c`: gaudium_ds_ctxr: context K / V rows of a block drafter's layer into RINGS of any length
-- `ds_gwalk_gaudi2.c`: gaudium_ds_gwalk: DSpine's greedy serial walk (gaudium_df_walk: same choices, same ties) that also says how sure it is of its drafts
 - `ds_softr_gaudi2.c`: gaudium_ds_softr: block attention softmax of a block drafter over two key sets, the layer's context RING and the block itself (causal inside the block; -DBIDIR …
 - `ds_tail_gaudi2.c`: gaudium_ds_base / gaudium_ds_score: DSpine's serial last-write refinement (code_bridge_second_pass = serial_table), greedy form
 - `dsa_attn_dense_gaudi2.c`: clean-room Gaudi 2 TPC kernels for opt-in NemoChonk DSA dense short-context bypass (GAUDIUM_NEMO_DSA_DENSE_SHORT=1, ctx &lt;= topk)
@@ -1591,27 +1586,17 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `ga_softcap_gaudi2.c`: gaudium_ga_softcap: the Gemma 4 final logit soft cap. y = bf16( bf16(tanh( bf16(x / cap) )) * cap )      (transformers Gemma4ForCausalLM: logits / cap; tanh; * …
 - `ga_softmax_ring_gaudi2.c`: gaudium_ga_softmax_ring: masked softmax of a Gemma 4 SLIDING layer over its K / V ring
 - `ga_subsample_gaudi2.c`: ga_subsample: a stage of the Gemma 4 audio encoder's subsampling, a 3 x 3 convolution with a step of two and one position of zeros in front of both axes (a …
-- `gdn_chunk_gaudi2.c`: gaudium_gdn_chunk: the per-row (independent) coefficient work of the chunked gated delta rule (Idea A, prefill path), one index-space point per (value head h …
 - `gdn_chunks_gaudi2.c`: gdn_chunks: what the vector cores do of the recurrence of gdn_grid.h in a prompt tile of whole chunks, between the matrix engines' products. n chunks, T = 64 n …
-- `gdn_f32_gaudi2.c`: gaudium_gdn_f32 v3: gated DeltaNet recurrence, one value head per index-space point, T tokens serially, 128x128 fp32 state resident in VLM in a …
-- `gdn_f32b_gaudi2.c`: gaudium_gdn_f32b: the committed prompt build of the gated DeltaNet recurrence (gdn_f32v_gaudi2.c, flags = 0) with the state held still for four rows at a time
-- `gdn_f32r_gaudi2.c`: gaudium_gdn_f32r: the gated DeltaNet recurrence of a speculative verify step WITHOUT per-row state checkpoints
-- `gdn_f32v_gaudi2.c`: gaudium_gdn_f32v: gaudium_gdn_f32 -DSLOT (the gated DeltaNet recurrence of the decode / verify rows, state checkpoint per row) with the two per-row gate …
 - `gdn_gate_gaudi2.c`: gaudium_gdn_gate: per-token, per-head gating of the gated delta rule. beta = sigmoid(b)            eg = exp(g),  g = -exp(A_log) * softplus(a + dt_bias)
 - `gdn_grid.h`: the vector form of the one definition of the gated DeltaNet recurrence on Direct (kernels gdn_grid*)
 - `gdn_grid_gaudi2.c`: gdn_grid: the gated DeltaNet recurrence of gdn_grid.h, in a step of T rows from any position
 - `gdn_norm_rows.h`: Reciprocal norms of 16 rows in one vector, the packing of gdn_posta_gaudi2.c (see there), for every kernel that takes them
 - `gdn_one_gaudi2.c`: gdn_one: a gated DeltaNet layer between its products, for a step of one row, in one launch
 - `gdn_ops.h`: the element functions of the gated DeltaNet kernels around the recurrence, one definition for all of them
-- `gdn_post2_gaudi2.c`: DGATE_SIGMOID build (qwen4_exp / Qwen3.8-Flash-Next): the output gate is sigmoid(z) instead of silu(z) = z * sigmoid(z)
 - `gdn_post_gaudi2.c`: DGATE_SIGMOID build (qwen4_exp / Qwen3.8-Flash-Next): the output gate is sigmoid(z) instead of silu(z) = z * sigmoid(z)
 - `gdn_post_wide_gaudi2.c`: gdn_post for a tile of 64 rows and more: the output norm and gate of two adjacent value heads per point, bit-identical to gdn_post_gaudi2.c
-- `gdn_prep2_gaudi2.c`: gaudium_gdn_prep, row-parallel prefill build (selected by flags bit6 in the MME prefill recipes, chunked layout only)
 - `gdn_prep_dec_gaudi2.c`: the DECODE / VERIFY build of gaudium_gdn_prep (integration)
-- `gdn_prep_gaudi2.c`: gaudium_gdn_prep: depthwise causal conv (kernel 4) + SiLU over the mixed q|k|v projections, with conv state in/out, then per-head l2-norm of q and k (q also …
-- `gdn_prepa_gaudi2.c`: gaudium_gdn_prepa: phase A of the row-parallel prefill conv prep as its OWN node, so that one kernel uses one special-function table. gdn_prep2 alternates the …
 - `gdn_prepb_gaudi2.c`: gaudium_gdn_prepb: phase B of the prefill conv prep: l2norm of the conv+SiLU output of the 32 q/k blocks, the q scale, the GQA repeat (x3) into the chunked …
-- `gdn_relayout_gaudi2.c`: gaudium_gdn_relayout: DeltaNet state between the gdn_f32 kernel's group-interleaved blob {64, 256, HV} and the plain row-major matrix {128(v), 128(c), HV} the …
 - `gdn_shape.h`: compile-time shape of the gated-DeltaNet (linear attention) kernels (issue #7)
 - `gdp_chunks_gaudi2.c`: TPC kernels between MME DenseF32Batch::strict() products for wide GDP prompt tiles
 - `gdp_gate_gaudi2.c`: per-token, per-head gating of NemoChonk Gated DeltaProduct (GDP). g[h] = max(-exp(A_log[h]) * softplus(decay_in[h] + dt_bias[h]), lower_bound)   eg[h] = …
@@ -1620,7 +1605,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `gdp_prep_gaudi2.c`: depthwise causal conv (kernel 4, no bias) + SiLU over [Q | K | V], then L2-norm of Q (scaled by 1/sqrt(128)) and K (3 Householder steps), projected onto the …
 - `gdp_prep_wide_gaudi2.c`: two-phase single-SFU-LUT-per-kernel wide prompt conv + SiLU + L2-norm + grid projection for NemoChonk GDP (runtime H even, &lt;= 64, T multiple of 16)
 - `hc_comb_norm_gaudi2.c`: gaudium_hc_comb_norm: fused hyper-connection write-back + next hyper-connection per-stream RMSNorm in ONE TPC node
-- `hc_combine_gaudi2.c`: gaudium_hc_combine: the hyper-connection write-back (qwen4_exp; HF Qwen4ExpTextDecoderLayer: hyper_input + injection)
 - `hc_mix_gaudi2.c`: gaudium_hc_mix: the hyper-connection read-out (qwen4_exp; HF Qwen4ExpTextGatedResidual.forward, mixed_input)
 - `hc_norm_gaudi2.c`: gaudium_hc_norm: RMSNorm per hyper-connection stream (qwen4_exp / Qwen3.8-Flash-Next; HF Qwen4ExpTextRMSNorm with group_size = HID)
 - `ik_argmax.h`: Shared greedy scan
@@ -1668,7 +1652,6 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `image_restore_gaudi2.c`: Restore natural F32 channel order and multiply by row and channel scales
 - `image_split_gaudi2.c`: Token-major F32 Q,K,V -> head-major BF16 for the two matrix products
 - `image_stream_gaudi2.c`: F32 {4096,N} x,y,out and {4096} mod
-- `kv_commit_gaudi2.c`: gaudium_kv_commit: move the accepted rows of the previous step's fresh window into the big (chunked) KV cache of the MTP layer
 - `lbf16_4e_asm_pf_gaudi2.s`: LBF16-4E v7, Gaudi 2
 - `lbf16_tile_join_gaudi2.c`: gaudium_lbf16_tile_join: reassemble contiguous PerTile MME BF16 outputs `src [128, (M * N) / 128]` (tile k of width w_k laid out row-major as `[w_k, M]` at …
 - `mg_attn_gate_batch_gaudi2.c`: gaudium_mg_attn_gate_batch: Per-lane batched Muse Glimmer attention output un-grouping + sigmoid gating
@@ -1693,12 +1676,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `mg_swa_stage_gaudi2.c`: gaudium_mg_swa_stage: copy one SWA layer's K and V caches ({128, 2560, 2} bf16 each) into shared staging buffers so all 39 SWA layers share prefill attention …
 - `mg_swiglu_gaudi2.c`: gaudium_mg_swiglu: the activation of the Muse Glimmer MLP (and of its drafter's), silu(gate) * up. out = bf16( bf16(silu(g)) up ) …
 - `moe_act_gaudi2.c`: gaudium_moe_act: the routed SwiGLU activation of a MoE layer in its DENSE-MASKED form (issue #8)
-- `moe_ar_expand_gaudi2.c`: gaudium_moe_ar_expand / gaudium_moe_ar_expandd: mixed-precision AutoRound sub-4-bit (2/3/4-bit) routed MoE expert expansion into BF16 scratch or hot BF16 slots …
-- `moe_expand_gaudi2.c`: gaudium_moe_expand: the routed experts a pass reads, expanded from the layer's packed expert store into BF16 matrices (the packed expert tier …
-- `moe_hot_gaudi2.c`: gaudium_moe_hot: the BF16 slots of a packed layer's hot experts (the packed expert tier, gaudium/src/engine/moe_pack.rs)
-- `moe_idx_gaudi2.c`: Direct 24-TPC indexed routed-MoE matvec kernels for low-batch decode and speculative verify (T = 1..32)
 - `moe_mme_gc_gaudi2.c`: The row movers of the MME prefill path
-- `moe_pack_ids_gaudi2.c`: gaudium_moe_pack_ids: which experts a pass over a packed layer expands, each once, and where each assignment then finds its expert (the packed expert tier …
 - `moe_route_gaudi2.c`: gaudium_moe_route: the MoE router's top-K selection and weights for T rows (issue #8)
 - `moe_w4_common.h`: shared pieces of the W4L / W8 routed-expert kernels (moe_w4_*_gaudi2.c)
 - `moe_wave_gaudi2.c`: On-card Wave MME routed-MoE planner, gather/quant, fused SwiGLU, and combine kernels for G2CF_MME_INDIRECT_V1 and V2
@@ -1717,11 +1695,8 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `nc_wres_fused_gaudi2.c`: fused wide-residual write + next read(s) + RMSNorm(s) in a single pass over the S residual streams (S = 3, any S &lt;= 8; H multiple of 128, up to 8192)
 - `nc_wres_gaudi2.c`: gaudium_nc_wres_{init,read_norm,write,write2}: NemoChonk S-stream wide residual operations (S = 3, any S &lt;= 8)
 - `nemo_commit_gaudi2.c`: Copy a contiguous range of opaque rows
-- `pld_scanx_gaudi2.c`: gaudium_pld_scanx: prompt-lookup search on the device with a longer match and a movable key end, part 1 of 2 (index space NM members, scalar code)
-- `pld_tailx_gaudi2.c`: gaudium_pld_tailx: prompt-lookup rows, part 2 of 2 (one member), for gaudium_pld_scanx
 - `ple_conv_gaudi2.c`: gaudium_ple_conv: the n-gram embedding's dilated causal depthwise conv and the residual update (qwen4_exp; HF Qwen4ExpTextPLELayer._short_conv: Conv1d(groups = …
 - `ple_gate_gaudi2.c`: gaudium_ple_gate: the n-gram embedding's stream gate (qwen4_exp; HF Qwen4ExpTextPLELayer.forward, gate and gated_value)
-- `ple_gather_gaudi2.c`: One work item copies one packed BF16 head
 - `qsa_flat_softmax_gaudi2.c`: gaudium_qsa_flat_softmax: the softmax of prompt rows over the first positions of the cache where they lie, in one piece
 - `qsa_flat_values_gaudi2.c`: gaudium_qsa_flat_values: the first positions of a layer's V cache with every K/V head in one piece, so that one matrix product adds a row's values over all of …
 - `qsa_gather_gaudi2.c`: gaudium_qsa_gather: gathered sparse attention core of QSA (Qwen3.8-Flash-Next), step 1 of 4: copy each query row's attended keys / values (its selected 4-token …
@@ -1943,6 +1918,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `tools/bench/`
 
+- `answer_speed.py`: Measure fresh concurrent chat streams and score three facts in each visible answer
 - `bench.py`: Gaudium bench client: one JSONL record per timed run, in the format of docs/bench.md
 - `compare.py`: Summarise and compare bench records (tools/bench/bench.py, docs/bench.md)
 - `direct_prefill.py`: Screen a Direct DSpine change and qualify survivors on long synthetic prompts
@@ -2184,6 +2160,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `slabs.rt`: Parts of one piece of memory, as `gaudium_decisions` lays them out: the nine tables of an image in the slab that the vision tower works in on the host …
 - `snapshot_mem.rt`: The memory decisions of `gaudium_base::decisions` that a load makes before it allocates: what of the card's memory is usable, whether a plan fits in it, how …
 - `snapshot_slots.rt`: The slot decisions of `gaudium_base::decisions`: how many prefix slots a plan is granted, the life of a slot that is filled, read and retired, and the pool of …
+- `v2_moe_sram.rt`: Formally proved SRAM bank bounds, 2-row FP8 route-word encoding, and run-table chunking for V2 routed MoE
 
 ### `gaudium/rattle/rt/src/server_text/`
 
@@ -2282,6 +2259,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `slabs.rs`: Parts of one piece of memory, as `rt/src/safety/slabs.rt` lays them out
 - `snapshot_mem.rs`: The memory decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_mem.rt` makes them
 - `snapshot_slots.rs`: The slot decisions of `gaudium_base::decisions`, as `rt/src/safety/snapshot_slots.rt` makes them
+- `v2_moe_sram.rs`: Proved V2 MoE `SRAM-B` bank bounds, 2-row FP8 route words, and run-table chunking from `rt/src/safety/v2_moe_sram.rt`
 
 ### `gaudium/rattle/src/server_text/`
 
@@ -2319,6 +2297,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `native`: Build a host program from source with OpenRattle, without running Cargo
 - `native_cache.py`: Local, checked OpenRattle intermediates
 - `native_features.py`: Cargo feature resolution for the crates of a native OpenRattle build
+- `native_lint.py`: Lint Gaudium's crates, binaries and host contracts with the pinned OpenRattle compiler, without Cargo
 - `native_sdk.py`: Validate a separately built G2CFirm SDK before compiling a native client
 - `native_source.py`: Catch uses of Rust's Unix child-launch extensions in shared production code
 - `native_units.py`: Compile the unit tests of the inner crates with the pinned OpenRattle compiler and run them, without Cargo
@@ -2506,6 +2485,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `token_budget.rs`: How many tokens a prompt and a reply may have
 - `tool_calls.rs`: Tool calls: the choice policy, the life of a streamed call and why a reply ended
 - `turn_prefill.rs`: Whether the start of the next turn is prefilled while the card is idle
+- `v2_moe_sram.rs`: V2 FP8-143 `SRAM-B` bank bounds, controller-pair capability gating, 2-row route-word encoding, and Compact Mode 3 run-table chunking
 - `vdec.rs`: The video decoder: which codec runs where, its memory plan and its slots
 - `vision_budget.rs`: Images and video in a request: allowed sources, sizes, pixel budgets and frames
 - `vision_suite.rs`: Whether one model and drafting method passed the vision suite

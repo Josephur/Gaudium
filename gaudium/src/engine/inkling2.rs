@@ -2073,7 +2073,7 @@ pub(super) mod tests {
     #[test]
     fn plan_sizing_goes_through_the_verified_core() {
         use crate::decisions::{ikh_buf_bytes, ikh_buf_unit, ikh_bytes_add, ikh_plan_add, ikh_stack};
-        // today's arena unit and rounding (the laws only bound them)
+        // today's arena unit and rounding
         assert_eq!(ikh_buf_unit(), 256);
         assert_eq!(ikh_buf_bytes(0), Some(256));
         assert_eq!(ikh_buf_bytes(1), Some(256));

@@ -1072,7 +1072,13 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
     // (a prompt on disk is a kept position)
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
-    let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
+    let asked = if cfg.prefix_cache_asked {
+        cfg.prefix_slots.min(super::batch::KEPT)
+    } else if cfg.prefix_slots > 0 {
+        super::batch::KEPT
+    } else {
+        0
+    };
     crate::engine::direct_lanes::lanes_config(cfg, card, asked, runtime::may_be_tall(cfg.max_ctx), plan)
 }
 

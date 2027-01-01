@@ -708,7 +708,8 @@ a { color: var(--link); }
 .setup-room { display:grid; gap:12px; }
 .setup-slots { display:flex; align-items:center; flex-wrap:wrap; gap:4px 12px; }
 .setup .setup-slots input { width:84px; margin-top:0; }
-.setup .setup-slots input[aria-invalid=true] { border-color:var(--bad); }
+.setup .setup-slots select { width:auto; max-width:100%; margin-top:0; }
+.setup .setup-slots input[aria-invalid=true], .setup .setup-slots select[aria-invalid=true] { border-color:var(--bad); }
 .setup-slots small { flex:1 1 180px; }
 .setup-context > small { margin-top:4px; }
 .setup-wait { display:flex; align-items:center; justify-content:space-between; gap:12px; }

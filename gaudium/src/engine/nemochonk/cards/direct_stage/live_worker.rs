@@ -6,7 +6,7 @@ use crate::engine::nemochonk::sparse::{
 };
 use crate::engine::nemochonk::cards::stage_loader::StageFormats;
 use crate::engine::nemochonk::cards::placement::{
-    arena_budget, plan_direct, vision_weights, BlockWorkspace,
+    arena_budget, plan_direct_for_flash_wide, vision_weights, BlockWorkspace,
 };
 use crate::engine::nemochonk::runtime::engine::{lookup_max_from_env, validate_lookup_rows};
 
@@ -63,6 +63,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
     #[cfg(feature = "rapid-stage")]
     let rapid_reserve = r_u64(&mut sock)?;
     let verify_transport = r_u64(&mut sock)? != 0;
+    let flash_single_wide = r_u64(&mut sock)? != 0;
     // The settings the parent resolved the load's formats from: this worker resolves the same from
     // them, whatever its own environment holds.
     let mut fields: [String; FormatSettings::NAMES.len()] = Default::default();
@@ -185,7 +186,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
         let include_mtp = false;
         let formats = StageFormats::resolve(&spec, settings.vars())?;
         let spec = spec.with_scan(&formats, false)?;
-        let placement = plan_direct(
+        let placement = plan_direct_for_flash_wide(
             &spec,
             SpecPlacementOpts {
                 state: state_opts,
@@ -202,6 +203,7 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
             open.vision_max_patches,
             &formats,
             PrefillOptions::from_env()?.tiles,
+            flash_single_wide,
         )?;
         if let Some(p) = &plan {
             insight::LayerShare::validate_split(p, &placement)?;
@@ -234,7 +236,8 @@ pub fn serve_live_card_worker(args: &[String]) -> Result<(), String> {
             gdp_state_slots,
             gdp_max_draft_rows,
             &formats,
-        )?;
+        )?
+        .with_flash_single_wide(flash_single_wide);
         #[cfg(feature = "rapid-stage")]
         let arena = {
             let _ = (gdp_state_slots, gdp_max_draft_rows);
@@ -339,6 +342,13 @@ pub struct LiveClusterLaunch {
     /// The profile with the wide command area every stage worker starts on, where the parent chose
     /// that area for the load ([`crate::engine::direct_owner::nemo_area`]); the plan counted on it.
     pub wide_profile: Option<PathBuf>,
+    /// Eligible four-card Flash load on an inherited `SramB` profile keeping the common area
+    /// (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, common HBM fallback, or inherited wide patch): preserve
+    /// the parent's `SramB` environment instead of applying `GAUDIUM_DIRECT_STOCK_CONFIG`.
+    pub preserve_sram_b: bool,
+    /// Explicit parent admission decision for the measured four-card single-lane Flash wide route
+    /// (`#1245`), propagated identically to coordinator placement and every stage worker.
+    pub flash_single_wide: bool,
 }
 
 /// Validates requested multi-card transport BEFORE opening any card or spawning workers
@@ -495,7 +505,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let raw_order = std::env::var_os(STAGE_ORDER_ENV);
     StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), joined, &formats)?;
     crate::engine::nemochonk::cards::lossless::authenticate(&formats, &launch.kernels_dir)?;
-    let placement = crate::engine::nemochonk::cards::placement::plan_direct(
+    let placement = plan_direct_for_flash_wide(
         spec,
         SpecPlacementOpts {
             state: state_opts,
@@ -512,6 +522,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         vision_max_patches,
         &formats,
         PrefillOptions::from_env()?.tiles,
+        launch.flash_single_wide,
     )?;
     // Validate the entire manifest before spawning even the first card worker.
     let prepared = crate::engine::nemochonk::cards::lossless::prepare(
@@ -527,7 +538,8 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
         let check = |stage: &_| {
             let arena = StageArenaPlan::plan_with_formats(
                 spec, &placement, &arena_budget(stage, vision)?, state_opts, tile_rows, 2, max_step_rows, &formats,
-            )?;
+            )?
+            .with_flash_single_wide(launch.flash_single_wide);
             crate::engine::nemochonk::cards::lossless::admission::check(
                 spec, &arena, &prepared, reports, joined, options,
             )
@@ -592,6 +604,11 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let mut children = Vec::with_capacity(n);
     for (rank, info) in resolved.iter().enumerate() {
         let (listener, spath) = sockets.bind(rank)?;
+        let worker_profile = match launch.wide_profile.as_deref() {
+            Some(root) => direct_owner::WorkerProfile::Wide(root),
+            None if launch.preserve_sram_b => direct_owner::WorkerProfile::InheritedSramB,
+            None => direct_owner::WorkerProfile::Default,
+        };
         let child = crate::engine::multi_card::live_bench::spawn_with_grant(
             &exe,
             CARD_WORKER_FLAG,
@@ -602,7 +619,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             &launch.live_tag_prefix,
             grant,
             worker_tiles(launch.lanes, launch.wide_profile.is_some()),
-            launch.wide_profile.as_deref(),
+            worker_profile,
         )?;
         let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
         listeners.push(listener);
@@ -642,6 +659,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
                     #[cfg(feature = "rapid-stage")]
                     w_u64(&mut sock, rapid_reserve)?;
                     w_u64(&mut sock, u64::from(launch.verify_transport))?;
+                    w_u64(&mut sock, u64::from(launch.flash_single_wide))?;
                     for field in launch.settings.fields() {
                         w_str(&mut sock, field)?;
                     }

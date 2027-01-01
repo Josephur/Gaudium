@@ -187,13 +187,19 @@ impl Profile {
 }
 
 fn check_reader(reader: Reader, mme: MmeImage) -> Result<()> {
-    let required = match reader {
-        Reader::Compact => MmeImage::Compact,
-        Reader::G2r1Parallel | Reader::G2r1Reports => MmeImage::Reports,
+    let ok = match reader {
+        Reader::Compact => mme == MmeImage::Compact,
+        Reader::G2r1Parallel | Reader::G2r1Reports => {
+            matches!(mme, MmeImage::Reports | MmeImage::SramB)
+        }
     };
-    if mme != required {
+    if !ok {
+        let required = match reader {
+            Reader::Compact => "Compact",
+            Reader::G2r1Parallel | Reader::G2r1Reports => "Reports or SramB",
+        };
         return Err(
-            format!("Direct-SCAL reader {reader:?} requires {required:?}, got {mme:?}").into(),
+            format!("Direct-SCAL reader {reader:?} requires {required}, got {mme:?}").into(),
         );
     }
     Ok(())
@@ -266,14 +272,14 @@ impl Wide {
         let from = root.join("images");
         let mme = from.join(mme_file()?.filename());
         let image = identify(&mme, &read(&mme, mme_file()?.size())?)?;
-        if image != MmeImage::Reports {
-            return Err(format!("{} is not the Reports MME image", mme.display()).into());
+        if !matches!(image, MmeImage::Reports | MmeImage::SramB) {
+            return Err(format!("{} is not a G2R1 Reports or SramB MME image", mme.display()).into());
         }
         Self::plain(&from, g2cf_exec::runtime::dag_override(image, true))
     }
 
     /// A copy that holds the images in `from` and `patch` as its [`WIDE_PATCH`].
-    fn plain(from: &Path, patch: &[u8]) -> Result<Self> {
+    pub(crate) fn plain(from: &Path, patch: &[u8]) -> Result<Self> {
         let copy = Self::fresh()?;
         let to = copy.profile.join("images");
         std::fs::create_dir(&copy.profile)?;

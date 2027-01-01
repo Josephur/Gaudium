@@ -1581,8 +1581,9 @@ Engine environment variables:
                         are not counted). On a --q4-direct-model: the same of the
                         steps that write, with the time of each kind of operation.
                         On exact NemoChonk, count cached decode and MTP submissions
-                        together. Report MME and TPC queue coverage and time outside
-                        both queues. Marked calls include trace costs. Set
+                        together. V2 experts also count packed decode and cached
+                        prompt expert submissions. Report MME and TPC queue coverage
+                        and time outside both queues. Marked calls include trace costs. Set
                         GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps
                         between calls on a rank and mean accepted drafts in --generate.
                         Several windows: first,count;first,count.
@@ -2192,6 +2193,11 @@ Generate options:
                         GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM
                         on 256/512/1024-row cached tiles and routed activations where
                         they fit in 1-8 row joined V2 steps, default 0,
+                        GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route 16+-row V2 FP8-143 SRAM-B
+                        expert slots with Compact MME trains that skip empty slots and clip
+                        partial slot rows when both MME controllers support SRAM-B and pitches;
+                        joined writing plans keep single-chunk blocks embedded static
+                        (default 0 for static FP32 products, set 1 to test routing),
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
@@ -2257,13 +2263,17 @@ Generate options:
                         GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,
                         GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command
                         area itself: unset, a load of one lane on one card without a reader, with V2
-                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144 and
+                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144
+                        (or one lane on four-card Flash up to 1,048,576 context with active built-in
+                        MTP, a full FP8 draft head and an FP8 index) and
                         no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers
-                        on a private copy of their staged Reports profile with the SDK's wide patch if
+                        on a private copy of their staged Reports (or four-card SramB) profile with the SDK's wide patch if
                         the plan with 96 MiB more on the card fits, and in the common area with a line
-                        in the log if not. On the same conditions, Nano with MTP and an FP8 index
-                        can also use the wide area for two to four lanes with 1,024-row tiles, no
-                        mixer split, slot height 32 and pool pinning off. Conflicting overrides
+                        in the log if not. On the same conditions, loads with MTP, a full FP8 draft
+                        head and an FP8 index also use the wide area with 1,024-row tiles, no mixer
+                        split, slot height 32 and pool pinning off for two to four lanes on one-card
+                        Nano (up to 1,048,576 total context) or, on Reports or SramB, two or more lanes on four-card
+                        Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides
                         keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,
                         GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8
                         prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer

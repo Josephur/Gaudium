@@ -1145,8 +1145,8 @@ mod tests {
 
     #[test]
     fn a_worker_is_told_what_the_other_engines_left() {
-        let mut cmd = std::process::Command::new("true");
-        let of = |cmd: &std::process::Command| cmd.get_envs().find(|(k, _)| *k == BUDGET).and_then(|(_, v)| v.map(|v| v.to_owned()));
+        let mut cmd = gaudium_base::process::Command::new("true");
+        let of = |cmd: &gaudium_base::process::Command| cmd.get_envs().find(|(k, _)| *k == BUDGET).and_then(|(_, v)| v.map(|v| v.to_owned()));
         tell(&mut cmd, Some(&Arc::new(SharedCache::new(5 << 30, 0, false, false))), 0, 1);
         assert_eq!(of(&cmd).unwrap(), (5u64 << 30).to_string().as_str());
         // (four cards hold no more together than one)

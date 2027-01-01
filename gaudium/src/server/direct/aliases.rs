@@ -706,10 +706,8 @@ pub(super) fn takes_taps(cfg: &ServerConfig, id: &str) -> bool {
     let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
     let staged = crate::engine::direct_owner::routed_nic_root().is_some();
     entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| {
-        if s.family == ModelFamily::NemoChonk {
-            if super::super::stage_cards_of(cfg, id) != Ok(1) {
-                return false;
-            }
+        if s.family == ModelFamily::NemoChonk && super::super::stage_cards_of(cfg, id) != Ok(1) {
+            return false;
         }
         has_taps(s.family, lanes, embeds(cfg, id), staged)
     })
@@ -1149,13 +1147,7 @@ pub(in crate::server) use crate::engine::direct_hbm::Refusal;
 pub(in crate::server) struct Plan {
     pub bytes: u64,
     pub engine: Qwen3Config,
-}
-
-/// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
-/// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.
-// TODO(proof #1217): an admitted context passes the same checks at the next start.
-pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<(), String>> {
-    plan(cfg, id, capacity).map(|r| r.map(drop).map_err(Refusal::text))
+    pub kept: (u64, u64),
 }
 
 /// The owner of model `id` alone; `None`: no Direct selection names it.
@@ -1195,8 +1187,10 @@ pub(in crate::server) fn load_as_run(cfg: &ServerConfig, id: &str) -> Option<Res
     }))
 }
 
-/// [`admit`] with what the checks found. A kept DFusion file that does not fit is in the way of no load: where one
-/// is refused with it, the load is planned as a start would run it, without the file.
+/// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start, with what the checks found; `None`
+/// when no Direct owner serves `id`. `cfg` gets the owner's settings, as at a start. A kept DFusion file that does not
+/// fit is in the way of no load: where one is refused with it, the load is planned as a start would run it, without the file.
+// TODO(proof #1217): an admitted context passes the same checks at the next start.
 // TODO(proof #1217): a load that passes without a kept file is not refused because of that file, unless
 // the file fits it: then a start plans it with the file too.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
@@ -1277,8 +1271,49 @@ fn plan_as_set_with(
             engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir))
         });
         route.configure(&mut engine);
-        Ok(Plan { bytes, engine })
+        let kept = crate::engine::fp8_pack::with_tables_to_come(pending, || {
+            crate::nic::options::with_configured_for(id, || {
+                route_kept(route, &spec, &engine, [reader.filter(|_| q4), schedule.filter(|_| q4)])
+            })
+        })
+        .map_err(Refusal::Other)?;
+        Ok(Plan { bytes, engine, kept })
     }))
+}
+
+/// Prompt positions `route` keeps on the card, and the most its engine supports for this shape.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn route_kept(
+    route: &Route,
+    spec: &crate::model_spec::ModelSpec,
+    engine: &Qwen3Config,
+    [reader, schedule]: [Option<&str>; 2],
+) -> Result<(u64, u64), String> {
+    let max_slots = crate::engine::direct_prefix::MAX_SLOTS;
+    let nic = route.profile().is_some();
+    Ok(match route {
+        Route::Q3Batch { beside, .. } => (beside.as_ref().map_or(0, |b| b.kept), crate::engine::qwen3::direct::LANE_KEPT),
+        Route::DSpine { .. } if engine.embed_mode => (0, 0),
+        Route::DSpine { .. } => (crate::engine::qwen3::direct::kept_config(engine, nic)?.prefix_slots, 1),
+        Route::Q4Batch { beside, .. } => (beside.as_ref().map_or(0, |b| b.kept), max_slots),
+        Route::Qwen4 { .. } => {
+            let mut resolved = spec.clone();
+            resolved.moe_routed = true;
+            crate::engine::qwen4::direct::resolve_formats(engine, &mut resolved)?;
+            let opts = crate::engine::qwen4::direct::Options::choose(reader, schedule, false)?;
+            (opts.kept_slots(&resolved, engine, nic)?, max_slots)
+        }
+        Route::Glimmer { beside: Some(b), .. } => {
+            let most = if reads_tiles(ModelFamily::MuseGlimmer, engine.lanes, engine.max_ctx) { max_slots } else { 0 };
+            (b.kept, most)
+        }
+        Route::Glimmer { beside: None, .. } => (crate::engine::muse_glimmer::direct::kept_config(engine, nic)?.prefix_slots, max_slots),
+        Route::Gemma4 { beside: Some(b), .. } => (b.kept, max_slots),
+        Route::Gemma4 { beside: None, .. } => (crate::engine::gemma4::direct::kept_slots(engine, nic)?, max_slots),
+        Route::Inkling2 { .. } => (crate::engine::inkling2::direct::worker::kept_slots(engine, nic)?, max_slots),
+        Route::NemoChonk { .. } => (u64::from(engine.prefix_slots > 0), 1),
+        Route::Refused(_) => (0, 0),
+    })
 }
 
 /// Whether a one-lane alias may name no drafter: with a DFusion seed, or on Direct Qwen3 and
@@ -1797,7 +1832,7 @@ fn q4_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<(Qwe
     let par = alias_parallel(cfg, id);
     // one lane's share of the model's context (the total of its lanes)
     let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id).per_slot().map_err(told)?;
-    let ple_reserve = Some(if cfg.prefix_slots == 0 { 0 } else { cfg.cache_ram_bytes.unwrap_or(0) });
+    let ple_reserve = Some(if super::super::prefix_cache_of(cfg, id).0 == 0 { 0 } else { cfg.cache_ram_bytes.unwrap_or(0) });
     let plan = if par > 1 {
         q4_lanes(par, req_ctx, own).map_err(|e| format!("Direct alias {id} {e}"))?;
         let (mut plan, _) = engine_config_of(cfg, id, dir, req_ctx);

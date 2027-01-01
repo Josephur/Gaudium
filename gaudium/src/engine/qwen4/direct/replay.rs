@@ -182,12 +182,10 @@ pub(super) const fn gather_space(rows: u32) -> IndexSpace {
 pub(super) const fn slices(rows: u32) -> u32 {
     if rows < 2 {
         24
+    } else if rows > 48 {
+        1
     } else {
-        if rows > 48 {
-            1
-        } else {
-            48 / rows
-        }
+        48 / rows
     }
 }
 

@@ -228,7 +228,7 @@ mod tests {
         addr_class(s.parse().unwrap())
     }
 
-    /// Today's address table (the laws fix the safety bounds; the full table is pinned here).
+    /// Check the entire address table, including entries inside the safety bounds.
     #[test]
     fn address_classes_of_today() {
         use AddrClass::*;

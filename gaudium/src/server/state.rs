@@ -190,6 +190,9 @@ pub struct ModelRunOptions {
     #[cfg(test)]
     pub(super) test_load: Option<fn(&RegisteredModel, &Qwen3Config) -> Box<dyn GenEngine>>,
     pub ple_tier: Option<crate::engine::qwen4_ple_tier::PleTier>,
+    /// Prompt positions kept for this model instead of the server-wide `--prefix-cache`
+    /// (`Some((slots, asked))`).
+    pub prefix_cache: Option<(u64, bool)>,
     /// Drafter checkpoint: enables speculative decoding for this model.
     pub draft_model: Option<PathBuf>,
     /// A second drafter beside it (`--draft-beside <id=dir>`, Direct Gemma 4 on one lane).
@@ -279,6 +282,7 @@ impl Default for ModelRunOptions {
             #[cfg(test)]
             test_load: None,
             ple_tier: None,
+            prefix_cache: None,
             draft_model: None,
             draft_beside: None,
             draft_fp8: None,

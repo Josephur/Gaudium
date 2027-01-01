@@ -22,6 +22,11 @@ echo "ran $1 in $(pwd) for $CARGO_MANIFEST_DIR"
 case $1 in
   a*) exit 50;; b*) exit 51;; c*) exit 52;; d*) exit 0;;
   e*) echo "a known message"; kill -ILL $$;; f*) kill -TRAP $$;; 9*) sleep 60;;
+  g*) printf "thread 'main' panicked at src/lib.rs:4:5:\\nexpected diagnostic here\\n" >&2; kill -ILL $$;;
+  h*) printf "panicked at src/lib.rs:8:2:\\ncore diagnostic\\n" >&2; kill -ILL $$;;
+  i*) printf "panicked: bare diagnostic\\n" >&2; kill -ILL $$;;
+  j*) printf "thread 'main' panicked: expected diagnostic\\n"; printf "panicked: wrong\\n" >&2; kill -ILL $$;;
+  k*) printf "panicked: expected diagnostic\\nthread 'main' panicked at src/lib.rs:9:1:\\nwrong\\n" >&2; kill -ILL $$;;
 esac
 """
 
@@ -37,8 +42,8 @@ class Endings(unittest.TestCase):
         self.program.write_text(PROGRAM)
         self.program.chmod(0o755)
 
-    def ending(self, key, ending="", seconds=20):
-        test = units.Test(key, "crate::it", ending)
+    def ending(self, key, ending="", message=b"", seconds=20):
+        test = units.Test(key, "crate::it", ending, message)
         return units.run_test(self.program, test, self.program.parent, dict(os.environ), seconds)[0]
 
     def test_only_the_harness_can_report_a_pass(self):
@@ -53,12 +58,31 @@ class Endings(unittest.TestCase):
         self.assertEqual(self.ending("a", "panics"), "did not panic")
         self.assertEqual(self.ending("f", "panics"), "ran out of room")
 
+    def test_should_panic_with_expected_message_checks_the_panic_payload_on_stderr(self):
+        self.assertEqual(self.ending("g", "panics", b"expected diagnostic"), "passed")
+        self.assertEqual(self.ending("h", "panics", b"core diagnostic"), "passed")
+        self.assertEqual(self.ending("i", "panics", b"bare diagnostic"), "passed")
+        # Trailing newline of the hook is not part of the panic payload.
+        self.assertEqual(self.ending("i", "panics", b"bare diagnostic\n"), "panicked without the expected message")
+        # SIGILL with text only on stdout or without a panic header must not pass.
+        self.assertEqual(self.ending("e", "panics", b"a known message"), "panicked without the expected message")
+        self.assertEqual(self.ending("j", "panics", b"expected diagnostic"), "panicked without the expected message")
+        # Earlier stderr lines that look like a panic header do not mask the final panic message.
+        self.assertEqual(self.ending("k", "panics", b"expected diagnostic"), "panicked without the expected message")
+        self.assertEqual(self.ending("a", "panics", b"expected diagnostic"), "did not panic")
+        self.assertEqual(self.ending("f", "panics", b"expected diagnostic"), "ran out of room")
+
 
 class Coverage(unittest.TestCase):
     KNOWN = [{"reason": "r", "tests": {"c::x": "no process"}}]
 
     def check(self, listed, sources, **expected):
-        tests = [units.Test(f"{i:016x}", name, ending) for i, (name, ending) in enumerate(listed.items())]
+        def make(i, name, value):
+            if isinstance(value, tuple):
+                return units.Test(f"{i:016x}", name, value[0], value[1])
+            return units.Test(f"{i:016x}", name, value)
+
+        tests = [make(i, name, value) for i, (name, value) in enumerate(listed.items())]
         return list(units.check_list(expected, tests, sources))
 
     def test_every_test_of_the_sources_is_listed_or_left_out_by_name(self):
@@ -76,6 +100,11 @@ class Coverage(unittest.TestCase):
             with self.subTest(compiler=compiler, sources=sources):
                 self.assertEqual(self.check({"c::x": compiler}, {"c::x": sources}), [
                     f"c::x is {compiler or 'to run'} in the compiler's list and {sources or 'to run'} in the sources"])
+        for compiler, sources in ((("panics", b"hi"), "panics"), ("panics", ("panics", b"hi")),
+                                  (("panics", b"hi"), ("panics", b"bye")), (("panics", b"hi"), "")):
+            with self.subTest(compiler=compiler, sources=sources):
+                self.assertEqual(len(self.check({"c::x": compiler}, {"c::x": sources})), 1)
+        self.assertEqual(self.check({"c::x": ("panics", b"hi")}, {"c::x": ("panics", b"hi")}), [])
         swapped = self.check({"c::a::x": "ignored", "c::b::x": ""}, {"c::a::x": "", "c::b::x": "ignored"})
         self.assertEqual(len(swapped), 2)
 
@@ -95,12 +124,11 @@ class Coverage(unittest.TestCase):
         self.assertIn("no such test ran", list(units.judge({"known_failures": self.KNOWN}, {"c::ok": ("passed", "")}))[0])
 
     def test_the_compilers_list_is_read(self):
-        a, b, c = "00000000000000af", "0" * 16, "f" * 16
-        self.assertEqual(units.read_list(f"{a} c::a\n{b} c::b ignored\n{c} c::d panics \n".encode()), [
-            units.Test(a, "c::a", ""), units.Test(b, "c::b", "ignored"), units.Test(c, "c::d", "panics")])
+        a, b, c, d = "00000000000000af", "0" * 16, "f" * 16, "1" * 16
+        self.assertEqual(units.read_list(f"{a} c::a\n{b} c::b ignored\n{c} c::d panics \n{d} c::e panics 6869\n".encode()), [
+            units.Test(a, "c::a", ""), units.Test(b, "c::b", "ignored"),
+            units.Test(c, "c::d", "panics"), units.Test(d, "c::e", "panics", b"hi")])
         self.assertEqual(units.read_list(b""), [])
-        with self.assertRaisesRegex(identity.IdentityError, "c::d: .* expected message is not supported"):
-            units.read_list(f"{a} c::d panics 6869\n".encode())
 
     def test_a_malformed_list_is_refused(self):
         a = "00000000000000af"
@@ -144,22 +172,45 @@ class Coverage(unittest.TestCase):
                 'fn outer() -> [u8; 2] { #[test] fn no() {} }\nstruct Z { f: fn(u8) -> u8 }\n',
             a='mod inner { mod deep; #[test] #[ignore = "opens a card"] fn after() {}\n'
               '#[ignore]\n#[cfg(feature = "x")]\n#[test]\npub fn before() {} }\n',
-            a__inner__deep="#[test]\n#[should_panic]\nfn same() {}",
+            a__inner__deep='// — multi-byte comment before attributes\n#[test]\n#[should_panic]\nfn same() {}\n'
+                           '#[test]\n#[should_panic(expected = "a \\"quote\\"\\n\\x7f\\u{3b1}",)]\nfn msg() {}\n'
+                           '#[test]\n#[should_panic /* note */ = r#"raw "msg""#]\nfn eq() {}\n'
+                           '#[test]\n#[should_panic(expected = "")]\nfn empty() {}\n',
             b__mod="mod c;\n#[test] fn same() {}", b__c="#[ignore] #[should_panic(expected = \"x\")] #[test] fn both() {}",
             far__away="mod near;\n#[test] fn same() {}", far__near="#[test] fn n() {}",
             far__native="#[test] fn m() {}")
         self.assertEqual(found, {
-            "c::a::inner::deep::same": "panics", "c::a::inner::after": "ignored", "c::a::inner::before": "ignored",
+            "c::a::inner::deep::same": "panics",
+            "c::a::inner::deep::msg": ("panics", 'a "quote"\n\x7fα'.encode("utf-8")),
+            "c::a::inner::deep::eq": ("panics", b'raw "msg"'),
+            "c::a::inner::deep::empty": "panics",
+            "c::a::inner::after": "ignored", "c::a::inner::before": "ignored",
             "c::b::c::both": "ignored", "c::b::same": "", "c::tests::near::n": "", "c::tests::same": "",
             "c::backend::m": ""})
+
+    def test_the_engine_crates_should_panic_messages_are_read(self):
+        found = units.source_tests(units.native.ENGINE / "src/lib.rs", "gaudium")
+        self.assertEqual(found["gaudium::vision::host_vit::tests::bf16_microkernel_rejects_short_a_pack"],
+                         ("panics", b"a_pack too short"))
+        self.assertEqual(found["gaudium::vision::host_vit::tests::bf16_microkernel_rejects_short_b_pack"],
+                         ("panics", b"b_pack too short"))
+        self.assertEqual(found["gaudium::engine::qwen4::graphs::tests::slot_state_form_refuses_a_wide_plain_slot"],
+                         ("panics", b"one K=0 row"))
 
     def test_sources_that_cannot_be_judged_are_refused(self):
         for text, why in (
                 ('#[cfg_attr(unix, ignore)]\n#[test]\nfn a() {}', "cannot tell"),
                 ('#[cfg_attr(feature = "openrattle-native", ignore)]\n#[test]\nfn a() {}', "cannot tell"),
+                ('#[cfg_attr(unix, should_panic(expected = "x"))]\n#[test]\nfn a() {}', "cannot tell"),
                 ('#[cfg_attr(unix, path = "x.rs")]\nmod a;', "cannot tell"),
-                ('#[test]\n#[should_panic(expected = "x")]\nfn a() {}', "expected message is not supported"),
-                ('#[should_panic = "x"]\n#[test]\nfn a() {}', "expected message is not supported"),
+                ('#[test]\n#[should_panic]\n#[should_panic]\nfn a() {}', "more than one"),
+                ('#[test]\n#[should_panic()]\nfn a() {}', "cannot read"),
+                ('#[test]\n#[should_panic("x")]\nfn a() {}', "cannot read"),
+                ('#[test]\n#[should_panic(other = "x")]\nfn a() {}', "cannot read"),
+                ('#[test]\n#[should_panic(expected = b"x")]\nfn a() {}', "cannot read"),
+                ('#[test]\n#[should_panic(expected = "\\x80")]\nfn a() {}', "cannot read"),
+                ('#[test]\n#[should_panic(expected = concat!("a", "b"))]\nfn a() {}', "cannot read"),
+                ('#[test]\n#[should_panic = 1]\nfn a() {}', "cannot read"),
                 ("#[test]\nstruct A;", "something else than a function"),
                 ("#[test] fn a() {}\n#[cfg(unix)]\n#[test] fn a() {}", "twice")):
             with self.subTest(text=text), self.assertRaisesRegex(identity.IdentityError, why):
@@ -326,28 +377,44 @@ class Compile(unittest.TestCase):
         self.assertFalse(started.exists())
 
     def test_a_panic_with_another_message_never_passes(self):
-        """The real scan of a planted source, a list without the message, and a program that ends with SIGILL."""
+        """The real scan of a planted source, compared with the compiler list and the stderr panic payload."""
         source = self.root / "lib.rs"
         source.write_text('#[test]\n#[should_panic(expected = "expected diagnostic")]\nfn t0() {}\n')
         scan = units.source_tests
         started = self.root / "started"
-        program = f"#!/bin/sh\ntouch '{started}'\necho 'a different diagnostic'\nkill -ILL $$\n"
+        wrong_program = f"#!/bin/sh\ntouch '{started}'\nprintf 'panicked: a different diagnostic\\n' >&2\nkill -ILL $$\n"
+        right_program = f"#!/bin/sh\ntouch '{started}'\nprintf \"thread 'main' panicked at src/lib.rs:3:1:\\nexpected diagnostic\\n\" >&2\nkill -ILL $$\n"
+        expected_hex = b"expected diagnostic".hex().encode()
 
         def planted(entry, crate):
             return scan(source, crate)
 
-        with patch.dict(globals(), {"PROGRAM": program}):
-            for payload in (b"", b"6578"):
-                with self.subTest(payload=payload), \
-                     self.assertRaisesRegex(identity.IdentityError, "t0: .* expected message is not supported"):
-                    self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics %s\n" % (b"a" * 16, payload))
-            self.assertFalse(started.exists())
+        with patch.dict(globals(), {"PROGRAM": wrong_program}):
+            # Disagreement between source and compiler list stops before any test runs.
+            for payload in (b"", b"6f74686572"):
+                with self.subTest(payload=payload):
+                    code, out = self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics %s\n" % (b"a" * 16, payload))
+                    self.assertIn("gaudium_files::t0 is", code)
+                    self.assertIn("none was started", out)
+                    self.assertFalse(started.exists())
+            # Matching list and source runs the test and rejects a panic with another message.
+            code, _ = self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics %s\n" % (b"a" * 16, expected_hex))
+            self.assertTrue(started.exists())
+            self.assertIn("panicked without the expected message", code)
+
+        started.unlink()
+        with patch.dict(globals(), {"PROGRAM": right_program}):
+            self.assertEqual(self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics %s\n" % (b"a" * 16, expected_hex))[0], 0)
+            self.assertTrue(started.exists())
+
             # Without a message in the sources the compiler may not bring one either, and any panic passes.
+            started.unlink()
             source.write_text("#[test]\n#[should_panic]\nfn t0() {}\n")
-            with self.assertRaisesRegex(identity.IdentityError, "expected message is not supported"):
-                self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics 6578\n" % (b"a" * 16))
+            code, _ = self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics 6578\n" % (b"a" * 16))
+            self.assertIn("gaudium_files::t0 is", code)
             self.assertFalse(started.exists())
             self.assertEqual(self.run_main("files", scan=planted, raw=b"%s gaudium_files::t0 panics \n" % (b"a" * 16))[0], 0)
+            self.assertTrue(started.exists())
 
     def test_a_crate_that_does_not_build_is_never_reported_as_passed(self):
         broken = {"both": {"does_not_build": {"step": "bodies", "error": "no such name", "reason": "why"}}}

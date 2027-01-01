@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { choose, draftClash, contextLine, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, contextFacts, loadInfo, imagePart, restartWords, roomOf, roomRefused } from '../js/lib/setup.js';
+import { cacheRamLine, choose, draftClash, contextLine, contextStops, features, keptHelp, losesImages, nearestStop, parseContext, plePart, profiles, setupDraftChoices, setupDraftHelp, slotContext, contextFacts, loadInfo, imagePart, restartWords, roomOf, roomRefused } from '../js/lib/setup.js';
 import { isDraft, restarting, setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
 import { HttpError, STOPPING, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
 import { ENGINE_READS, readEngine, stopping } from '../js/lib/api.js';
@@ -403,4 +403,162 @@ test('new slots, images and draft go to the server in one change, and all of it 
   s = wire({ deaf:true });
   await s.jobs.start({ ...plan, head:'', context:8192 });
   assert.match(s.jobs.get().error, /could not start with these slots and images/); assert.ok(!s.posts.some(p => p[0] === 'undo'), 'nothing was changed');
+});
+
+// ---------------------------------------------------------------------------------------------- tiers and caches
+test('kept prompt positions and Qwen4 lookup table follow the start, validate numbers, and say how many fit', () => {
+  const row = { slots:1, slotsSet:null, imagesSet:null, keptStart:'auto', keptSet:null, pleSet:null };
+  assert.deepEqual(roomOf(row).room, { slots:null, images:null, kept:null, ple:null });
+  assert.equal(roomOf(row).changed, false);
+  assert.equal(roomOf(row, { kept:'auto' }).changed, false, 'matching automatic start sends null');
+  assert.deepEqual(roomOf(row, { kept:'off', ple:'nvme' }).room, { slots:null, images:null, kept:'off', ple:'nvme' });
+  assert.deepEqual(roomOf(row, { kept:'6' }).room, { slots:null, images:null, kept:6, ple:null });
+
+  const started4 = { ...row, keptStart:4 };
+  assert.equal(roomOf(started4).kept, 4);
+  assert.equal(roomOf(started4, { kept:'4' }).changed, false, 'matching numeric start sends null');
+  assert.equal(roomOf(started4, { kept:'auto' }).room.kept, 'auto');
+
+  const savedOff = { ...row, keptSet:'off', pleSet:'ram' };
+  assert.deepEqual(roomOf(savedOff, { kept:'auto', ple:null }).room, { slots:null, images:null, kept:null, ple:null });
+  assert.equal(roomOf(savedOff, { kept:'auto', ple:null }).changed, true);
+
+  for (const wrong of ['', ' ', '0', '-2', '1.5', 'many']) {
+    const r = roomOf(row, { kept:wrong });
+    assert.match(r.keptError, /1 or more/, wrong);
+    assert.equal(r.changed, false);
+  }
+
+  const view = {
+    slots:{ fits:4 },
+    vision:null,
+    kept:{ start:'auto', default:8, most:16, fits:5, auto:5 },
+    ple:{ start:'auto', bytes:11 * 2 ** 30, options:[null, 'auto', 'ram', 'nvme', 'hbm'].map(value => ({ value, refused:value === 'hbm' ? '--ple-tier HBM placement is not supported on Direct Qwen4' : null })) },
+    cacheRam:{ budget:16 * 2 ** 30, used:2.5 * 2 ** 30, entries:3, named:true },
+  };
+  assert.equal(roomRefused(roomOf(row, { kept:'auto' }), { ...view, kept:{ ...view.kept, fits:0, auto:0 } }), '', 'automatic is never refused when 0 fit');
+  assert.equal(roomRefused(roomOf(row, { kept:'5' }), view), '');
+  assert.equal(roomRefused(roomOf(row, { kept:'6' }), view), 'At most 5 kept prompt positions fit with the current settings.');
+  assert.equal(roomRefused(roomOf(row, { kept:'1' }), { ...view, kept:{ ...view.kept, fits:0 } }), 'No kept prompt positions fit with the current settings.');
+  assert.equal(roomRefused(roomOf(row, { kept:'1' }), { ...view, kept:{ ...view.kept, most:0, fits:0 } }), 'This model keeps no prompt positions with the current settings.');
+  assert.match(roomRefused(roomOf(row, { ple:'hbm' }), view), /^Lookup table: --ple-tier HBM placement is not supported/);
+
+  assert.match(keptHelp(roomOf(row), view.kept, 2), /Keeps 5 of 8 prompt positions per slot \(up to 5 fit per slot with the current settings\)\./);
+  assert.match(keptHelp(roomOf(row, { kept:'off' }), view.kept, 1), /No prompt positions kept on the card.*Started with automatic\./);
+  assert.match(keptHelp(roomOf(row, { kept:'3' }), view.kept, 1), /Keeps 3 prompt positions \(up to 5 fit with the current settings\)\. Started with automatic\./);
+
+  const ple = plePart(view.ple, 'nvme');
+  assert.equal(plePart(null, 'nvme'), null);
+  assert.deepEqual(ple.options.map(o => [o.value, o.label, o.detail, o.state]), [
+    ['', 'As started', 'automatic', 'ok'],
+    ['auto', 'Automatic', 'memory or disk', 'ok'],
+    ['ram', 'Host memory', '11.0 GiB', 'ok'],
+    ['nvme', 'Disk', '', 'ok'],
+    ['hbm', 'Card memory', '', 'refused'],
+  ]);
+  assert.match(ple.options[4].why, /HBM placement is not supported/);
+
+  assert.equal(cacheRamLine(view.cacheRam), '2.5 GiB of 16.0 GiB in use (3 conversations). Shared by all models; set when the server starts (--cache-ram).');
+  assert.match(cacheRamLine({ budget:0, used:0, entries:0 }), /^Off for this server \(--cache-ram\)\./);
+  assert.equal(cacheRamLine(null), '');
+  assert.equal(restartWords(false, false, false, true), 'Other tiers or caches restart the server');
+  assert.equal(restartWords(true, false, true, true), 'New formats, other slots or images and other tiers or caches restart the server');
+});
+
+test('tiers and caches travel in the same change and undo as slots and images', async () => {
+  const first = { slotsSet:null, imagesSet:null, keptSet:null, pleSet:null, context:8192 };
+  const s = server(), change = s.api.change;
+  s.row = { ...first };
+  s.api.read = async () => ({ instance:s.instance, profiles:[{ id:'A', context:4096 }, { id:'B', ...s.row }] });
+  s.api.change = async (a, data) => {
+    const r = await change(a, data);
+    if (a === 'undo') s.row = { ...first };
+    else if (!s.deaf) s.row = { slotsSet:data.slots, imagesSet:data.images, keptSet:data.kept, pleSet:data.ple, context:data.context };
+    return r;
+  };
+  const plan = { ...planB, context:16384, room:{ slots:null, images:null, kept:4, ple:'nvme' }, earlier:{ context:8192, room:{ slots:null, images:null, kept:null, ple:null }, disabled:0 } };
+  await s.jobs.start({ ...plan });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.deepEqual([s.posts[0][0], s.posts[0][1].kept, s.posts[0][1].ple], ['set_context', 4, 'nvme']);
+
+  s.refuse = () => s.row.keptSet === 4 ? 'load failed' : '';
+  await s.jobs.start({ ...plan });
+  assert.match(s.jobs.get().error, /^load failed The model is back at its earlier settings\./);
+  assert.deepEqual(s.row, first);
+
+  s.refuse = () => ''; s.deaf = true;
+  await s.jobs.start({ ...plan, context:8192 });
+  assert.match(s.jobs.get().error, /could not start with these load settings/);
+});
+
+// ---------------------------------------------------------------------------------------------- default draft tokens
+test('default draft tokens follow the start, adapt to slots and drafter, and travel with room changes', async () => {
+  const row = { slots:1, slotsSet:null, imagesSet:null, keptStart:'auto', keptSet:null, pleSet:null, draftsStart:'auto', draftsSet:null };
+  assert.deepEqual(roomOf(row).room, { slots:null, images:null, kept:null, ple:null, drafts:null });
+  assert.equal(roomOf(row).changed, false);
+  assert.equal(roomOf(row, { drafts:'auto' }).changed, false, 'matching automatic start sends null');
+  assert.equal(roomOf(row, { drafts:'' }).changed, false, 'As started sends null');
+  assert.deepEqual(roomOf(row, { drafts:'5' }).room.drafts, '5');
+  assert.deepEqual(roomOf(row, { drafts:'max:7' }).room.drafts, 'max:7');
+  assert.deepEqual(roomOf(row, { drafts:'0' }).room.drafts, 'off');
+  assert.equal(roomOf(row, { drafts:'5' }).draftsChanged, true);
+
+  const started3 = { ...row, draftsStart:'3' };
+  assert.equal(roomOf(started3).drafts, '3');
+  assert.equal(roomOf(started3, { drafts:'3' }).changed, false, 'matching numeric start sends null');
+  assert.equal(roomOf(started3, { drafts:'auto' }).room.drafts, 'auto');
+
+  const savedMax7 = { ...row, draftsSet:'max:7' };
+  assert.equal(roomOf(savedMax7, { drafts:'' }).room.drafts, null);
+  assert.equal(roomOf(savedMax7, { drafts:'' }).changed, true);
+
+  for (const wrong of ['many', '-1', 'max:0', '1000']) {
+    const r = roomOf(row, { drafts:wrong });
+    assert.match(r.draftsError, /automatic, off/, wrong);
+    assert.equal(r.changed, false);
+  }
+
+  const dt1 = { value:null, start:'auto', max:15, drafter:'dflash2', widths:[15], sampled:false, lookup:null, reason:null, refused:null };
+  const c1 = setupDraftChoices(dt1, null);
+  assert.equal(c1.off, false);
+  assert.deepEqual(c1.plain, [{ value:'', label:'As started (auto)' }, { value:'off', label:'off' }]);
+  assert.equal(c1.exact.length, 15);
+  assert.equal(c1.most.length, 14);
+  assert.match(setupDraftHelp(roomOf(row, { drafts:'5' }), dt1), /Used when a request sets no draft tokens\. DFlash2 takes 1 to 15\..*Temperature 0 only\. Started with auto\./);
+
+  const dt2Slots = { value:null, start:'auto', max:0, drafter:null, widths:[], sampled:false, lookup:null, reason:'With 2 slots this model runs without a drafter.', refused:null };
+  assert.equal(setupDraftChoices(dt2Slots, null).off, true);
+  assert.equal(setupDraftHelp(roomOf(row, { slots:'2' }), dt2Slots), 'With 2 slots this model runs without a drafter.');
+  const dt2Refused = { ...dt2Slots, value:'5', refused:'this model is loaded without a drafter' };
+  const cRefused = setupDraftChoices(dt2Refused, '5');
+  assert.equal(cRefused.off, false, 'user can still clear an incompatible saved choice');
+  assert.equal(cRefused.plain[0].label, '5 (not supported)');
+  assert.equal(roomRefused(roomOf(row, { slots:'2', drafts:'5' }), { slots:{ fits:4 }, draftTokens:dt2Refused }), 'Draft tokens: this model is loaded without a drafter');
+
+  assert.equal(restartWords(false, false, false, false, true), 'Other default draft tokens restart the server');
+  assert.equal(restartWords(false, false, true, false, true), 'Other slots or images and other default draft tokens restart the server');
+
+  const first = { slotsSet:null, imagesSet:null, keptSet:null, pleSet:null, draftsSet:null, context:8192 };
+  const s = server(), change = s.api.change;
+  s.row = { ...first };
+  s.api.read = async () => ({ instance:s.instance, profiles:[{ id:'A', context:4096 }, { id:'B', ...s.row }] });
+  s.api.change = async (a, data) => {
+    const r = await change(a, data);
+    if (a === 'undo') s.row = { ...first };
+    else if (!s.deaf) s.row = { slotsSet:data.slots, imagesSet:data.images, keptSet:data.kept, pleSet:data.ple, draftsSet:data.drafts, context:data.context };
+    return r;
+  };
+  const plan = { ...planB, context:8192, room:{ slots:null, images:null, kept:null, ple:null, drafts:'max:7' }, earlier:{ context:8192, room:{ slots:null, images:null, kept:null, ple:null, drafts:null }, disabled:0 } };
+  await s.jobs.start({ ...plan });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.deepEqual([s.posts[0][0], s.posts[0][1].drafts], ['set_context', 'max:7']);
+
+  s.refuse = () => s.row.draftsSet === 'max:7' ? 'load failed' : '';
+  await s.jobs.start({ ...plan });
+  assert.match(s.jobs.get().error, /^load failed The model is back at its earlier settings\./);
+  assert.deepEqual(s.row, first);
+
+  s.refuse = () => ''; s.deaf = true;
+  await s.jobs.start({ ...plan });
+  assert.match(s.jobs.get().error, /could not start with these load settings/);
 });

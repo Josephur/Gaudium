@@ -18,9 +18,9 @@ REPOSITORY = "https://github.com/Josephur/G2CFirm-SDK"
 COMMIT = "c9cda10be63c45be81ee25d4e5af9fc6026cd6af"
 # Only the engine-independent host libraries and adapter enter the link. Bind
 # their bytes separately from the manifest supplied by the build directory.
-SOURCE = "0bfc808e11be28937949041bc8230a67ea8737f061b0a210afa1bffe083979b4"
+SOURCE = "4db272cd866ca13fbe4b3770b75c786b0ec14a5ca2a914b37ad48ba29aeb7ae4"
 # ARTIFACTS covers what OpenRattle compiles, which is the same on every host.
-ARTIFACTS = "75fad347aa665237c8171346cba59d602c88504abef8b72995f7699290953a34"
+ARTIFACTS = "439b7be681ce57f99531b4419c9f1afcac851254718660bf95eaa92107b9e5c5"
 # The adapter is C and comes from the host's own compiler: each object that one
 # of ours makes of the pinned source, with the options of the SDK's script.
 ADAPTERS = {

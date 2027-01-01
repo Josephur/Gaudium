@@ -716,16 +716,16 @@ impl Lower<'_> {
         }
         // The target input norm consumes the pre-rounded coefficient (an offset weight) or the
         // weight itself. Drafter RMS norms consume their original, unbiased weights.
-        if n.guid == "rms_norm_fwd_bf16" && (n.name == "L0_h_norm" || params.last() == Some(&256)) {
-            if n.name != "L0_h_norm"
+        if n.guid == "rms_norm_fwd_bf16"
+            && (n.name == "L0_h_norm" || params.last() == Some(&256))
+            && (n.name != "L0_h_norm"
                 || !matches!(params, [1, eps, 0, 0, 0, 0, 0, 0, 0 | 256] if *eps == 1e-6f32.to_bits())
                 || args.len() != 3
                 || args[1].name != "L0_w_in"
                 || args[0].name != "x0"
-                || args[2].name != "L0_h"
-            {
-                return Err("unqualified input RMS norm".into());
-            }
+                || args[2].name != "L0_h")
+        {
+            return Err("unqualified input RMS norm".into());
         }
         if self.v.shortlist && n.guid == "gaudium_df_topk1" {
             // TODO(proof #1217): the top-k reader and its only producer
