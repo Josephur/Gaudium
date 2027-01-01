@@ -31,7 +31,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 

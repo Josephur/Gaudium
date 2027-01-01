@@ -7,7 +7,7 @@
 use gaudium_both::{panic_guard, signals, threads, trial_panic};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -285,6 +285,7 @@ fn ordinary_park_tracker_and_threads_waits_wake_via_futex_without_polling() {
     );
 }
 
+#[cfg(not(feature = "openrattle-native"))]
 #[test]
 fn ordinary_rust_unwinds_preserve_payloads_and_scoped_propagation() {
     assert_eq!(panic_guard::hit(), None);

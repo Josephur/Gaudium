@@ -7,7 +7,7 @@ mod bin_path;
 
 use gaudium::server::{complete_direct_selection, ModelSpecEntry};
 use std::path::PathBuf;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "support/server_addr.rs"]
@@ -1592,7 +1592,7 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
         }
     }"#;
 
-    struct ChildGuard(std::process::Child);
+    struct ChildGuard(gaudium_base::process::Child);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -1653,8 +1653,10 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
                 "--parallel",
                 "q4=2",
             ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::from(
+                std::fs::File::create(&log).unwrap(),
+            ))
             .spawn()
             .unwrap();
         let mut guard = ChildGuard(child);
