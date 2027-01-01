@@ -194,7 +194,7 @@ impl<E: LaneEngine> SlicedLanes for LaneCard<'_, E> {
                         if let Some(r) = self.reuse.as_mut() {
                             r.forget(lane);
                         }
-                        self.engine.tell(LaneEvent::Ends { lane, restarting: true });
+                        self.engine.tell(LaneEvent::Ends { lane });
                         self.engine.tell(LaneEvent::Lost { lane });
                         pre.begun = false;
                         pre.done = 0;
@@ -761,7 +761,7 @@ impl LaneLoop {
         self.drop_spoiled(engine)?;
         for lane in restart_lanes {
             if let Some(mut st) = self.slots[lane].take() {
-                engine.tell(LaneEvent::Ends { lane, restarting: true });
+                engine.tell(LaneEvent::Ends { lane });
                 engine.tell(LaneEvent::Lost { lane });
                 st.pos = 0;
                 st.reused = [0, 0];

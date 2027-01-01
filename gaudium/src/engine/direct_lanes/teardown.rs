@@ -72,7 +72,7 @@ impl LaneLoop {
         }
     }
     pub(in crate::engine) fn clear(&mut self, engine: &mut impl LaneEngine) {
-        (0..self.slots.len()).for_each(|lane| engine.tell(LaneEvent::Ends { lane, restarting: false }));
+        (0..self.slots.len()).for_each(|lane| engine.tell(LaneEvent::Ends { lane }));
         engine.lanes_cleared();
         self.waiting.clear();
         self.tainted.fill(false);

@@ -66,8 +66,8 @@ pub(crate) enum LaneEvent<'a> {
     Runs,
     /// The last program left these rows, and they are chosen from.
     Wrote(&'a [Stepped]),
-    /// The lane's current pass is over. An armed steering probe restarts the same request.
-    Ends { lane: usize, restarting: bool },
+    /// The request of lane `lane` is over.
+    Ends { lane: usize },
 }
 
 /// How many lanes a step has rows of, and how many of each. The rows of a lane lie together, those of the
@@ -325,7 +325,7 @@ impl LaneTaps {
                     self.stop(why);
                 }
             }
-            LaneEvent::Ends { lane, .. } => self.ends(lane),
+            LaneEvent::Ends { lane } => self.ends(lane),
         }
     }
 

@@ -999,12 +999,8 @@ impl<const CAPTURE: bool> super::fusion::Target for BlockTarget<'_, CAPTURE> {
 
     fn capture(&mut self, pos: u32, width: u32, input: &[i32], output: &[i32]) -> Result<()> {
         if let Some(capture) = self.capture.as_deref_mut() {
-            let hr = self.resident.host_rows.as_mut().ok_or("missing shared HostRows")?;
             let step = crate::engine::insight::direct::Step { lane: 0, pos: pos as usize, width, committed: input.len(), odd: false };
-            let session = &mut self.resident.session;
-            capture.step_on_rows(hr, step, input, output, &[], |buf, off, len| {
-                session.download_range(buf, off, len).map_err(|e| e.to_string())
-            })?;
+            capture.step(&mut self.resident.session, step, input, output, &[])?;
         }
         Ok(())
     }

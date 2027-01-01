@@ -617,7 +617,7 @@ impl LaneEngine for MockCard {
                 }
             }
             // (a lane without a request may have lost its rows by the time all are told to end)
-            LaneEvent::Ends { lane, .. } => {
+            LaneEvent::Ends { lane } => {
                 self.views.record(LaneReportEvent::ReadersEnded(lane));
                 if std::mem::take(&mut r.reading[lane]) {
                     let held = &r.rows[lane];
@@ -4187,7 +4187,6 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         armed_mark: [Option<ImageId>; 2],
         begins: [usize; 2],
         ends: [usize; 2],
-        restarts: [usize; 2],
         lost: [usize; 2],
         staged: [Vec<usize>; 2],
         wrote_prompt: [usize; 2],
@@ -4249,10 +4248,7 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         fn tell(&mut self, event: LaneEvent<'_>) {
             match event {
                 LaneEvent::Begins { lane, .. } => self.begins[lane] += 1,
-                LaneEvent::Ends { lane, restarting } => {
-                    self.ends[lane] += 1;
-                    self.restarts[lane] += usize::from(restarting);
-                }
+                LaneEvent::Ends { lane } => self.ends[lane] += 1,
                 LaneEvent::Lost { lane } => self.lost[lane] += 1,
                 LaneEvent::Staged { lane, rows } => self.staged[lane].push(rows),
                 LaneEvent::Wrote(items) => {
@@ -4282,7 +4278,6 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
             armed_mark: [None, None],
             begins: [0, 0],
             ends: [0, 0],
-            restarts: [0, 0],
             lost: [0, 0],
             staged: [Vec::new(), Vec::new()],
             wrote_prompt: [0, 0],
@@ -4307,7 +4302,6 @@ fn auto_steer_with_lane_taps_isolates_events_and_verdicts() {
         // unarmed lane 1 begins once and never emits Lost.
         assert_eq!(card.begins, [2, 1], "tiled_all={tiled_all}");
         assert_eq!(card.ends, [2, 1], "tiled_all={tiled_all}");
-        assert_eq!(card.restarts, [1, 0], "tiled_all={tiled_all}");
         assert_eq!(card.lost, [1, 0], "tiled_all={tiled_all}");
         if tiled_all {
             // Case A: armed probe tile must NOT emit Staged before restart, so only Phase 2 stages.

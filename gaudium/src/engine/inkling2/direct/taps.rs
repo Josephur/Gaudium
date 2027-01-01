@@ -138,22 +138,8 @@ struct Rows<'a> {
     hbm: ResidentBuffer,
 }
 
-pub(super) fn bind_host_rows(
-    m: &runtime::Model,
-    bufs: &Buffers,
-    hbm: ResidentBuffer,
-    capture: Option<&decode_capture::Plan>,
-    steer: Option<&crate::engine::direct_steer::SteerPlan>,
-) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>, String> {
-    let tm = model(&m.d);
-    crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
-        &Rows { d: &m.d, p: &m.plan, bufs, hbm },
-        m.plan.lanes,
-        tm.hidden * 2,
-        tm.hidden_stride,
-        capture,
-        steer,
-    )
+pub(super) fn bind_capture(plan: decode_capture::Plan, m: &runtime::Model, bufs: &Buffers, hbm: ResidentBuffer) -> Result<decode_capture::Capture, String> {
+    plan.bind(&Rows { d: &m.d, p: &m.plan, bufs, hbm })
 }
 
 impl TapSource for Rows<'_> {

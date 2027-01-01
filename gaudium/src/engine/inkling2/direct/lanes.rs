@@ -97,10 +97,6 @@ pub(super) struct Engine {
     first: (usize, i32),
     /// Per-lane activation steering state (`None` when `--steer` is off).
     steer: Option<LaneSteerState>,
-    /// Shared host-side committed-row reader for per-token steering readouts (`None` when `--steer` is off).
-    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
-    /// Per-token steering readout state (`None` when `--steer` is off).
-    steer_readout: Option<direct_steer::SteerReadout>,
     /// Where the last step left its rows.
     planes: StepPlanes,
 }
@@ -373,28 +369,24 @@ impl LaneEngine for Engine {
             None => Ok(()),
         };
         let (ctx, vocab, n) = (self.max_ctx(), self.card.model.spec.vocab, request.prompt.len());
-        let fail_clear = |steer: &mut Option<LaneSteerState>,
-                          readout: &mut Option<crate::engine::direct_steer::SteerReadout>| {
+        let fail_clear = |steer: &mut Option<LaneSteerState>| {
             if let Some(st) = steer.as_mut() {
                 st.clear_pending(lane);
-            }
-            if let Some(ro) = readout.as_mut() {
-                ro.end(lane);
             }
         };
         if let Err(why) = begun {
             // (its dose goes with it, or the lane's next request would have it)
-            fail_clear(&mut self.steer, &mut self.steer_readout);
+            fail_clear(&mut self.steer);
             return Err(Refused(why).into());
         }
         if n == 0 || n >= ctx || request.prompt.iter().any(|&t| u64::from(t) >= vocab) {
-            fail_clear(&mut self.steer, &mut self.steer_readout);
+            fail_clear(&mut self.steer);
             return Err(Refused(format!("Inkling 2 Direct: a prompt of {n} tokens does not fit a context of {ctx}")).into());
         }
         let widths = match direct_batch_worker::request_widths(&self.counts, &request.params) {
             Ok(w) => w,
             Err(why) => {
-                fail_clear(&mut self.steer, &mut self.steer_readout);
+                fail_clear(&mut self.steer);
                 return Err(Refused(why).into());
             }
         };
@@ -409,9 +401,6 @@ impl LaneEngine for Engine {
                 SteerStart::Auto { reading, verdict_row } => {
                     if verdict_row >= n {
                         st.clear_pending(lane);
-                        if let Some(ro) = self.steer_readout.as_mut() {
-                            ro.end(lane);
-                        }
                         return Err(Refused(format!(
                             "Inkling 2 Direct: auto steering verdict row {verdict_row} is past prompt length {n}"
                         ))
@@ -549,14 +538,7 @@ impl LaneEngine for Engine {
     }
 
     fn tell(&mut self, event: LaneEvent<'_>) {
-        let doses = self.steer.as_ref().map_or(&[][..], LaneSteerState::active_doses);
-        self.card.tell(
-            event,
-            self.planes,
-            self.steer_readout.as_mut(),
-            self.host_rows.as_mut(),
-            doses,
-        );
+        self.card.tell(event, self.planes);
     }
 
     fn progress(&mut self) -> LaneProgress<'_> {
@@ -602,9 +584,6 @@ impl LaneEngine for Engine {
             other => return Err(format!("Inkling 2 Direct: auto verdict row {vrow} outside prompt tile {other:?}").into()),
         };
         let verdict = self.card.steer_eval_auto(reading, rel_row)?;
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.note_prompt_verdict(lane, &verdict);
-        }
         if verdict.armed && verdict.dose != 0.0 {
             let clean = crate::steer::dose_real(crate::steer::dose_fixed(f64::from(verdict.dose)));
             let mark = self.card.steer_plan().and_then(|p| direct_steer::fixed_dose_mark(p, clean));
@@ -618,9 +597,6 @@ impl LaneEngine for Engine {
     fn lanes_cleared(&mut self) {
         self.apart = 0;
         self.card.owner.clear();
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.clear_all();
-        }
         if let Some(p) = &mut self.pictures {
             (0..self.seats.len()).for_each(|lane| p.ended(lane));
         }
@@ -661,12 +637,7 @@ impl Server {
         let n_lanes = card.model.plan.lanes;
         let seats = (0..n_lanes).map(|_| Seat::default()).collect();
         let steer = card.steer_digest().map(|_| LaneSteerState::new(n_lanes));
-        let (host_rows, _) = match card.bind_host_rows() {
-            Ok(both) => both,
-            Err(e) => return Err(card.ends(format!("Inkling 2 Direct lanes: {e}"))),
-        };
-        let steer_readout = card.steer_plan().map(|p| direct_steer::SteerReadout::new(p, n_lanes));
-        let mut engine = Engine { card, stage: Some(stage), kept, pictures, counts, eos, seats, apart: 0, first: (0, 0), steer, host_rows, steer_readout, planes: StepPlanes::Own { width: 1, odd: false } };
+        let mut engine = Engine { card, stage: Some(stage), kept, pictures, counts, eos, seats, apart: 0, first: (0, 0), steer, planes: StepPlanes::Own { width: 1, odd: false } };
         let (hosts, files) = match engine.saved(cfg) {
             Ok(both) => both,
             Err(e) => return Err(engine.ends(format!("Inkling 2 Direct lanes: {e}"))),
@@ -733,16 +704,12 @@ impl LaneServer for Server {
         self.engine.check_steer_fault().map_err(|e| e.to_string())
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
         };
-        st.set_next(lane, dose)?;
-        if let Some(ro) = self.engine.steer_readout.as_mut() {
-            ro.set_next(lane, mode, dose);
-        }
-        Ok(())
+        st.set_next(lane, dose)
     }
 
     fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
@@ -750,14 +717,10 @@ impl LaneServer for Server {
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
         };
-        st.set_next_start(lane, SteerStart::Auto { reading, verdict_row })?;
-        if let Some(ro) = self.engine.steer_readout.as_mut() {
-            ro.set_next(lane, direct_steer::WIRE_MODE_AUTO_UNARMED, 0.0);
-        }
-        Ok(())
+        st.set_next_start(lane, SteerStart::Auto { reading, verdict_row })
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some(st) = &mut self.engine.steer else {
             return Ok(());
@@ -766,9 +729,6 @@ impl LaneServer for Server {
         let clean = crate::steer::dose_real(crate::steer::dose_fixed(f64::from(dose)));
         if st.note_live_dose(lane, clean) {
             self.lanes.steer_taint(lane);
-        }
-        if let Some(ro) = self.engine.steer_readout.as_mut() {
-            ro.note_live(lane, mode, clean);
         }
         Ok(())
     }

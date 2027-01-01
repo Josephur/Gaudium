@@ -1158,7 +1158,7 @@ impl<P> LaneObserver<P> {
                     self.wrote.push(r.lane);
                 }
             }
-            LaneEvent::Ends { lane, .. } => {
+            LaneEvent::Ends { lane } => {
                 self.wrote.retain(|&l| l != lane);
                 self.records.ends(lane)?;
             }
@@ -1437,7 +1437,7 @@ mod tests {
             say(LaneEvent::Wrote(&[wrote(lane, 2)])).unwrap();
         }
         // lane 1 ends, and the drafts are for the others. Its next request goes on behind kept rows
-        say(LaneEvent::Ends { lane: 1, restarting: false }).unwrap();
+        say(LaneEvent::Ends { lane: 1 }).unwrap();
         ran(true, 2_000);
         say(begins(1)).unwrap();
         say(LaneEvent::Stages { lane: Some(1) }).unwrap();
@@ -1452,7 +1452,7 @@ mod tests {
             ran(true, 10_000 * (1 + lane as u32));
         }
         // drafts in the step itself, and a lane that reads the end of its prompt in it
-        say(LaneEvent::Ends { lane: 2, restarting: false }).unwrap();
+        say(LaneEvent::Ends { lane: 2 }).unwrap();
         say(begins(2)).unwrap();
         say(LaneEvent::Runs).unwrap();
         ran(true, 5);
@@ -1562,7 +1562,7 @@ mod tests {
             // Wait deterministically for the worker to process this step and drop its Copied lease.
             assert_eq!(step_rx.recv_timeout(Duration::from_secs(5)).unwrap(), (i + 1) as u64);
         }
-        o.hears_with_watch(LaneEvent::Ends { lane: 0, restarting: false }, StepPlanes::Shared(EACH), false, &mut None, |_, _| Ok(())).unwrap();
+        o.hears_with_watch(LaneEvent::Ends { lane: 0 }, StepPlanes::Shared(EACH), false, &mut None, |_, _| Ok(())).unwrap();
         drop(o);
         let seen = rx.recv().unwrap();
         assert_eq!(copy_runs, 2, "copies must run ONLY on the 2 watched steps");

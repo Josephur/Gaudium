@@ -61,17 +61,14 @@ not stored in the prefix cache (card, host RAM, or disk). On Qwen 4 MoE Direct u
 prompt reading before the last token (`back > 0`), prefix reuse and keeping cover all grid positions up to
 the reading row (`<= verdict_row`).
 
-**Per-token readouts on Direct engines:** every steered Direct family (Gemma 4, Qwen 3 / 3.5 / 3.6 / 3.8, Qwen 4 MoE
-block verifier and multi-lane, Muse Glimmer, and Inkling 2) emits per-token `steer` insight frames directly from
-committed unsteered BF16 residual rows after each drained decode step (using the same fixed-point twin
-arithmetic as the NIC patcher, without requiring `--direct-nic`). Requests without `gaudium_insight` perform
-zero device downloads and emit zero frames; when decode tap capture and steering read the same retained layer
-on one lane, they share a single host download per step. Layers of a multi-layer patch whose rows are not
-retained in the active layout serialize as JSON `null` in `dot` and `norm` (distinct from a real `0.0`
-reading). Multi-lane Muse Glimmer retains one extra unsteered trigger-layer plane on steered loads only
-(13 KiB per lane plain, 221 KiB per lane with drafts, accounted in the memory plan and report); all other
-steered Direct families reuse existing retained planes at 0 B extra HBM. Qwen 4's one-lane token schedule
-continues to refuse `--steer`.
+**Per-token readouts:** Gemma 4 Direct can score the committed BF16 rows that an active one-lane
+`--tap-capture` of the steering trigger's `L<layer>_out` already reads. Requests with
+`"gaudium_insight": true` receive these scores through the ordinary insight stream. The readout
+uses the captured bytes for the same device handle, step and committed prefix. It makes zero
+additional device-to-host transfers and allocates zero HBM. A patch layer outside the capture is
+`null` in the `dot` and `norm` arrays. The per-token view requires that capture and is unavailable
+if the trigger row is missing, on multi-lane loads, and on other families. Auto prompt readouts
+and the intervention itself use their existing paths.
 
 **Not applied on Qwen 3 MoE and NemoChonk.** `/props` says so per model (`wired: false` and the reason), startup
 logs it, per-request `gaudium_steer` returns HTTP 400 with that reason unless it turns steering off
@@ -446,9 +443,9 @@ an array of frames, one for the prompt boundary and one per decode step whose re
 
 The reply's token texts come in `gaudium_insight.tokens` as for the mind reader.
 
-Both the prompt boundary's frame (in mode `auto`) and the per-token reply frames come from the host's readout of
-committed unsteered residual rows and need no NIC core (`--direct-nic`). Layers whose rows are not retained in the
-active layout serialize as JSON `null` in `dot` and `norm`. With `--context-radar`, `--mind-reader` or
+The Auto prompt frame uses the existing prompt readout. On the one-lane Gemma capture path,
+reply frames use the committed unsteered rows already read by capture. Both work without a NIC core.
+Layers outside the active capture serialize as JSON `null` in reply `dot` and `norm`. With `--context-radar`, `--mind-reader` or
 `--observatory` the stream carries their readings beside the steering frames.
 
 `--generate` prints a summary per request (the prompt's reading and the dose the reply begins with, then the

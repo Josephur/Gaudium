@@ -429,24 +429,6 @@ pub(crate) fn decode_wire_mode(raw: u8) -> std::io::Result<u8> {
     }
 }
 
-/// Packs `(dose, wire_mode, live_override)` into one atomic `u64` shared between worker link
-/// threads and 1-lane Direct decode loops.
-// TODO(proof #1217): bits 0..32 hold `dose.to_bits()`, bit 32 holds `live_override`,
-// and bits 33..35 hold `wire_mode` in `0..=3`.
-pub(crate) fn pack_dose_cell(dose: f32, wire_mode: u8, live_override: bool) -> u64 {
-    u64::from(dose.to_bits())
-        | (u64::from(live_override) << 32)
-        | (u64::from(wire_mode & 0x3) << 33)
-}
-
-/// Unpacks `(dose, wire_mode, live_override)` from a word written by [`pack_dose_cell`].
-pub(crate) fn unpack_dose_cell(word: u64) -> (f32, u8, bool) {
-    let dose = f32::from_bits(word as u32);
-    let live_override = ((word >> 32) & 1) != 0;
-    let wire_mode = ((word >> 33) & 0x3) as u8;
-    (dose, wire_mode, live_override)
-}
-
 /// Starting steering plan returned by [`resolve_start`], carrying both the initial mode
 /// (`Fixed` or `Auto`), any prior prompt verdict from an earlier run of the same reply so
 /// callers preserve that verdict across mid-reply live-control toggles (`Auto -> Off -> Auto`),
@@ -843,6 +825,24 @@ pub(crate) fn record_prompt_verdict(
             &verdict,
             t.base(),
         )));
+    }
+}
+
+/// Per-token steering readouts need a capture of the trigger's unsteered output.
+pub(crate) const NO_READOUT_REASON: &str =
+    "Per-token steering readouts require Gemma 4 Direct on one BF16 lane with the trigger layer in --tap-capture-tensors.";
+
+pub(crate) fn note_untapped_insight(
+    tap: Option<&crate::nic::insight::InsightTap>,
+    resolved: Option<(SteerStart, Option<bool>)>,
+) {
+    if let Some(tap) = tap {
+        let has_prompt_frame = resolved.is_some_and(|(start, prior)| {
+            matches!(start, SteerStart::Auto { .. }) || prior.is_some()
+        });
+        if !has_prompt_frame {
+            tap.no_readout(NO_READOUT_REASON);
+        }
     }
 }
 
@@ -1665,8 +1665,6 @@ pub(crate) fn reference_bf16_row(x: &[u16], r: &[f32], dose: f32) -> Vec<u16> {
 
 #[derive(Clone, Default)]
 struct ReadoutLane {
-    restarting: bool,
-    next: Option<(u8, f32)>,
     tap: Option<crate::nic::insight::InsightTap>,
     insight: bool,
     active: bool,
@@ -1742,7 +1740,7 @@ fn apply_wire_mode(
 /// Sits beside `decode_capture::Capture` in a worker's step context, reading committed BF16 rows
 /// through a shared [`crate::engine::insight::direct::host_rows::HostRows`] reader and scoring
 /// them with the exact fixed-point twin arithmetic (`nic::twin::steer_cells` +
-/// `nic::steer::replay`). Layers whose rows are not retained in the layout stay `None` (JSON
+/// `nic::steer::replay`). Layers with no matching capture row stay `None` (JSON
 /// `null`) in [`crate::nic::insight::SteerFrame`], never `0.0`.
 ///
 /// Requests without `gaudium_insight` perform zero downloads, zero frame allocations, and emit
@@ -1780,14 +1778,6 @@ impl SteerReadout {
         s
     }
 
-    /// Queues the steering mode and initial dose for the next request admitted on `lane`
-    /// (consumed on [`Self::told`] `LaneEvent::Begins`).
-    pub(crate) fn set_next(&mut self, lane: usize, wire_mode: u8, dose: f32) {
-        if let Some(l) = self.lanes.get_mut(lane) {
-            l.next = Some((wire_mode, dose));
-        }
-    }
-
     /// Begins a request on `lane` directly (used by 1-lane engines).
     pub(crate) fn begin(
         &mut self,
@@ -1799,8 +1789,6 @@ impl SteerReadout {
         let Some(l) = self.lanes.get_mut(lane) else {
             return;
         };
-        l.restarting = false;
-        l.next = None;
         l.active = true;
         l.base = tap.as_ref().map_or(0, crate::nic::insight::InsightTap::base);
         l.insight = tap.is_some();
@@ -1823,8 +1811,6 @@ impl SteerReadout {
         let Some(l) = self.lanes.get_mut(lane) else {
             return;
         };
-        l.restarting = false;
-        l.next = None;
         l.active = true;
         l.base = base;
         l.insight = insight;
@@ -1879,8 +1865,6 @@ impl SteerReadout {
         let Some(l) = self.lanes.get_mut(lane) else {
             return;
         };
-        l.restarting = false;
-        l.next = None;
         l.tap = None;
         l.insight = false;
         l.active = false;
@@ -1891,62 +1875,22 @@ impl SteerReadout {
         apply_wire_mode(&mut l.mode, &mut l.model, &self.rule, WIRE_MODE_OFF, 0.0, true);
     }
 
-    // TODO(proof #1217): only a scheduler restart of the same request preserves the prompt verdict.
-    fn begin_pass(&mut self, lane: usize, tap: Option<&crate::nic::insight::InsightTap>) {
-        let Some(l) = self.lanes.get_mut(lane) else { return };
-        let same = l.tap.as_ref().zip(tap).is_some_and(|(prior, next)| prior.same_request(next));
-        if l.restarting && l.next.is_none() && same {
-            l.restarting = false;
-            l.active = true;
-            return;
-        }
-        let (mode, dose) = l.next.take().unwrap_or((WIRE_MODE_OFF, 0.0));
-        self.begin(lane, tap.cloned(), mode, dose);
-    }
-
-    fn end_pass(&mut self, lane: usize, restarting: bool) {
-        if let Some(l) = self.lanes.get_mut(lane) {
-            if restarting && l.active && l.insight {
-                l.restarting = true;
-                l.active = false;
-                return;
-            }
-        }
-        self.end(lane);
-    }
-
-    /// Resets every lane's readout state (called on session clear / teardown).
-    pub(crate) fn clear_all(&mut self) {
-        for lane in 0..self.lanes.len() {
-            self.end(lane);
-        }
-    }
-
     /// Whether `lane` currently has an active request that asked for `gaudium_insight`.
-    #[allow(dead_code)]
     pub(crate) fn wants_readout(&self, lane: usize) -> bool {
         self.lanes.get(lane).is_some_and(|l| l.active && l.insight)
     }
 
-    /// Downloads (through shared `rows`) and scores `committed` rows for `lane`, returning the
-    /// resulting [`crate::nic::insight::SteerFrame`] when `lane` asked for `gaudium_insight`, or
-    /// `Ok(None)` with zero downloads/allocations when it did not.
-    // TODO(proof #1217): reads only `committed` leading rows (`0..committed`); never
-    // reads rejected drafts; leaves unretained non-trigger layers as `None` (JSON `null`);
-    // matches `nic::twin::steer_cells` + `nic::steer::replay` bit-for-bit.
-    pub(crate) fn step_lane_with<B, F>(
+    /// Scores the committed rows already captured in this exact step. An absent
+    /// trigger leaves the step unavailable, and uncaptured patch layers remain null.
+    // TODO(proof #1217): match the same SDK handle and committed slice before scoring.
+    fn step_lane_cached<B: crate::engine::insight::direct::host_rows::BufferSpan>(
         &mut self,
-        rows: &mut crate::engine::insight::direct::host_rows::HostRows<B>,
+        rows: &crate::engine::insight::direct::host_rows::HostRows<B>,
         of: crate::engine::insight::direct::lanes::StepPlanes,
         lane: usize,
         committed: usize,
         applied_dose: f32,
-        download: &mut F,
-    ) -> std::result::Result<Option<crate::nic::insight::SteerFrame>, String>
-    where
-        B: crate::engine::insight::direct::host_rows::BufferSpan,
-        F: FnMut(B, u64, u64) -> std::result::Result<Vec<u8>, String>,
-    {
+    ) -> std::result::Result<Option<crate::nic::insight::SteerFrame>, String> {
         let Some(l) = self.lanes.get_mut(lane) else {
             return Err(format!("steering readout lane {lane} out of range ({})", self.lanes.len()));
         };
@@ -1957,18 +1901,15 @@ impl SteerReadout {
         let hidden = patch.hidden as usize;
         let need = hidden * 2;
         let n_layers = patch.layers.len();
+        if rows.cached_key(of, lane, committed, self.layer_keys[self.trigger_idx])?.is_none() {
+            return Ok(None);
+        }
         let mut dot = vec![vec![None; n_layers]; committed];
         let mut norm = vec![vec![None; n_layers]; committed];
         let mut trigger_dots: Option<Vec<i32>> = None;
         let mut saturated = 0u32;
         for (idx, &key) in self.layer_keys.iter().enumerate() {
-            let Some(bytes) = rows.read_key_with(of, lane, committed, key, &mut *download)? else {
-                if idx == self.trigger_idx {
-                    return Err(format!(
-                        "steering readout trigger layer {} is not retained in HostRows",
-                        key.unit
-                    ));
-                }
+            let Some(bytes) = rows.cached_key(of, lane, committed, key)? else {
                 continue;
             };
             if bytes.len() != committed * need {
@@ -2025,64 +1966,53 @@ impl SteerReadout {
         }))
     }
 
-    /// Runs [`Self::step_lane_with`] against a live `DagSession` and pushes the resulting
-    /// [`crate::nic::insight::SteerFrame`] directly into `lane`'s [`crate::nic::insight::InsightTap`].
+    /// Pushes a readout for a lane that asked, with no device session or reader.
     pub(crate) fn step_lane(
         &mut self,
-        session: &mut DagSession,
-        rows: &mut crate::engine::insight::direct::host_rows::HostRows,
+        rows: &crate::engine::insight::direct::host_rows::HostRows,
+        of: crate::engine::insight::direct::lanes::StepPlanes,
+        lane: usize,
+        committed: usize,
+        first: u64,
+        applied_dose: f32,
+    ) {
+        if committed == 0 || !self.wants_readout(lane) {
+            return;
+        }
+        // The prefill token precedes the captured decode rows in the reply.
+        self.lanes[lane].emitted = first;
+        let frame = self.step_lane_cached(rows, of, lane, committed, applied_dose);
+        if let Some(tap) = self.lanes[lane].tap.as_ref() {
+            match frame {
+                Ok(Some(frame)) => tap.push(crate::nic::insight::Item::Steer(frame)),
+                Ok(None) => tap.no_readout("Per-token steering is unavailable because the trigger row was not captured."),
+                Err(why) => tap.no_readout(&why),
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn step_lane_with<B, F>(
+        &mut self,
+        rows: &mut crate::engine::insight::direct::host_rows::HostRows<B>,
         of: crate::engine::insight::direct::lanes::StepPlanes,
         lane: usize,
         committed: usize,
         applied_dose: f32,
-    ) -> std::result::Result<(), String> {
-        let mut dl = |buf, off, len| session.download_range(buf, off, len).map_err(|e| e.to_string());
-        if let Some(frame) = self.step_lane_with(rows, of, lane, committed, applied_dose, &mut dl)? {
-            if let Some(tap) = self.lanes[lane].tap.as_ref() {
-                tap.push(crate::nic::insight::Item::Steer(frame));
+        download: &mut F,
+    ) -> std::result::Result<Option<crate::nic::insight::SteerFrame>, String>
+    where
+        B: crate::engine::insight::direct::host_rows::BufferSpan,
+        F: FnMut(B, u64, u64) -> std::result::Result<Vec<u8>, String>,
+    {
+        if committed > 0 && self.wants_readout(lane) {
+            for &key in &self.layer_keys {
+                rows.read_key_with(of, lane, committed, key, &mut *download)?;
             }
         }
-        Ok(())
+        self.step_lane_cached(rows, of, lane, committed, applied_dose)
     }
 
-    /// Handles [`crate::engine::insight::direct::lanes::LaneEvent`] for multi-lane Direct engines,
-    /// isolating per-lane insight streams and reading committed rows only for lanes whose active
-    /// request asked for `gaudium_insight`.
-    pub(crate) fn told(
-        &mut self,
-        session: &mut DagSession,
-        rows: &mut crate::engine::insight::direct::host_rows::HostRows,
-        event: crate::engine::insight::direct::lanes::LaneEvent<'_>,
-        of: crate::engine::insight::direct::lanes::StepPlanes,
-        active_doses: &[f32],
-    ) {
-        use crate::engine::insight::direct::lanes::LaneEvent;
-        match event {
-            LaneEvent::Begins { lane, tap, .. } => self.begin_pass(lane, tap),
-            LaneEvent::Wrote(stepped) => {
-                let any = stepped
-                    .iter()
-                    .any(|s| s.reply && s.rows > 0 && self.wants_readout(s.lane));
-                if !any {
-                    return;
-                }
-                rows.begin_step();
-                for s in stepped {
-                    if !s.reply || s.rows == 0 || !self.wants_readout(s.lane) {
-                        continue;
-                    }
-                    let applied = active_doses.get(s.lane).copied().unwrap_or(0.0);
-                    if let Err(e) = self.step_lane(session, rows, of, s.lane, s.rows, applied) {
-                        if let Some(tap) = self.lanes[s.lane].tap.as_ref() {
-                            tap.no_readout(&e);
-                        }
-                    }
-                }
-            }
-            LaneEvent::Ends { lane, restarting } => self.end_pass(lane, restarting),
-            _ => {}
-        }
-    }
 }
 
 #[cfg(test)]
@@ -2829,7 +2759,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn steer_readout_shares_download_with_capture_when_same_view_and_separates_distinct_views() {
+    fn steer_readout_uses_only_identical_committed_capture_slices() {
         use crate::engine::insight::direct::{
             decode_capture::Capture,
             host_rows::{HostRows, TapKey},
@@ -2895,7 +2825,7 @@ pub(crate) mod tests {
             .step_on_rows(&mut hr_same, Step { lane: 0, pos: 5, width: 4, committed: 1, odd: false }, &[11], &[12], &[], &mut dl)
             .unwrap();
         let f_same = ro
-            .step_lane_with(&mut hr_same, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0, &mut dl)
+            .step_lane_cached(&hr_same, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0)
             .unwrap()
             .unwrap();
         assert_eq!(dl_count.get(), 1, "capture and steering on the same view must download once");
@@ -2919,7 +2849,7 @@ pub(crate) mod tests {
         cap_alone.end();
         assert_eq!(*buf_shared.0.lock().unwrap(), *buf_alone.0.lock().unwrap());
 
-        // Case B: Distinct TapPosition::PreSteer vs TapPosition::Hidden views -> 2 separate downloads!
+        // A distinct pre-steer view cannot be supplied by the captured hidden row.
         let mut own_split = BTreeMap::new();
         own_split.insert((0usize, 4u32, false), vec![Some((hbm, same_span)), Some((hbm, pre_span))]);
         let mut hr_split = HostRows::bind_with_views(
@@ -2941,11 +2871,12 @@ pub(crate) mod tests {
             .step_on_rows(&mut hr_split, Step { lane: 0, pos: 5, width: 4, committed: 1, odd: false }, &[11], &[12], &[], &mut dl)
             .unwrap();
         let f_pre = ro_pre
-            .step_lane_with(&mut hr_split, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0, &mut dl)
-            .unwrap()
+            .step_lane_cached(&hr_split, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0)
             .unwrap();
-        assert_eq!(dl_count.get(), 2, "distinct pre-steer and capture views must download separately");
-        assert!(f_pre.dot[0][0].unwrap() < -1.0, "steering readout must read its pre-steer row");
+        assert!(f_pre.is_none());
+        assert_eq!(dl_count.get(), 1, "a distinct view must never trigger a second download");
+        hr_same.begin_step();
+        assert!(ro.step_lane_cached(&hr_same, StepPlanes::Own { width: 4, odd: false }, 0, 1, 1.0).unwrap().is_none());
     }
 
     #[test]
@@ -3020,10 +2951,6 @@ pub(crate) mod tests {
         ro.begin(1, None, WIRE_MODE_MANUAL, 0.5);
         let armed_dose = ro.lanes[0].model.alpha;
         assert_ne!(armed_dose, 0);
-        ro.end_pass(0, true);
-        assert!(!ro.wants_readout(0));
-        ro.begin_pass(0, Some(&tap0));
-        assert_eq!(ro.lanes[0].model.alpha, armed_dose);
 
         host_rows.begin_step();
         let f0 = ro
@@ -3044,10 +2971,9 @@ pub(crate) mod tests {
         assert_eq!(f0.applied, Some(1.5));
 
         // Cancel lane 0 and verify next request starts cleanly at step 0, gen_from 0.
-        ro.end_pass(0, false);
-        ro.set_next(0, WIRE_MODE_MANUAL, 0.75);
+        ro.end(0);
         let next = crate::nic::insight::InsightTap::new();
-        ro.begin_pass(0, Some(&next));
+        ro.begin(0, Some(next), WIRE_MODE_MANUAL, 0.75);
         host_rows.begin_step();
         let f_after_cancel = ro
             .step_lane_with(&mut host_rows, StepPlanes::Shared(4), 0, 1, 0.75, &mut dl)
@@ -3209,7 +3135,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn steer_readout_per_lane_end_preserves_other_lanes_and_queued_next_mode() {
+    fn steer_readout_per_lane_end_preserves_other_lanes() {
         use crate::engine::insight::direct::{
             host_rows::{HostRows, TapKey},
             lanes::StepPlanes,
@@ -3235,16 +3161,9 @@ pub(crate) mod tests {
         let mut ro = SteerReadout::new(&plan, 2);
         // Lane 1 is already active in Manual mode with insight ON.
         ro.begin_headless(1, true, 0, WIRE_MODE_MANUAL, 0.75);
-        // Lane 0 queues Auto mode, then gets admitted (no clear_all!) -> lane 1 stays untouched and
-        // lane 0 keeps its queued next mode until consumed.
-        ro.set_next(0, WIRE_MODE_AUTO_UNARMED, 0.0);
-        assert!(ro.wants_readout(1));
-        assert_eq!(ro.lanes[0].next, Some((WIRE_MODE_AUTO_UNARMED, 0.0)));
-
-        // Ending or refusing lane 0 clears ONLY lane 0, never lane 1.
+        ro.begin_headless(0, true, 0, WIRE_MODE_AUTO_UNARMED, 0.0);
         ro.end(0);
         assert!(!ro.wants_readout(0));
-        assert!(ro.lanes[0].next.is_none());
         assert!(ro.wants_readout(1), "ro.end(0) must not wipe active lane 1");
 
         host_rows.begin_step();

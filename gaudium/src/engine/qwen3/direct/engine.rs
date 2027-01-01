@@ -234,9 +234,8 @@ pub(super) struct Request {
     /// Live steering dose cell (`f32` bits) for local steered 1-lane requests (`None` when
     /// `--steer` is off or when running behind a remote worker link).
     pub steer_dose: Option<Arc<std::sync::atomic::AtomicU32>>,
-    /// Single-read initial steering dose + wire mode + cache mark (used when `remote` is `None`).
+    /// Single-read initial steering dose + cache mark (used when `remote` is `None`).
     pub init_steer_dose: f32,
-    pub init_steer_mode: u8,
     pub steer_mark: Option<crate::engine::qwen3::prefix_cache::ImageId>,
     /// Optional Phase-1 `Mode::Auto` probe `(reading, verdict_row)` (local 1-lane).
     pub steer_auto: Option<(Option<usize>, usize)>,
@@ -1518,17 +1517,14 @@ impl GenEngine for Engine {
         if p.insight.is_some() && !self.ready.tapped && self.steer.is_none() {
             return Err("the Direct NIC profile has no active taps".into());
         }
-        let (steer_dose, steer_snap, steer_mode, steer_auto) = if self.is_remote {
-            (
-                None,
-                crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
-                crate::engine::direct_steer::WIRE_MODE_OFF,
-                None,
-            )
+        let mut steer_start_resolved = None;
+        let (steer_dose, steer_snap, steer_auto) = if self.is_remote {
+            (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None)
         } else {
             match &self.steer {
                 Some(st) => {
                     let res = crate::engine::direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
                     match res.start {
                         crate::engine::direct_steer::SteerStart::Fixed(local_dose) => {
                             let cell = Arc::new(std::sync::atomic::AtomicU32::new(local_dose.to_bits()));
@@ -1536,14 +1532,13 @@ impl GenEngine for Engine {
                                 &cell,
                                 self.steer_plan.as_ref(),
                             );
-                            (Some(cell), snap, res.mode, None)
+                            (Some(cell), snap, None)
                         }
                         crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row } => {
                             let cell = Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
                             (
                                 Some(cell),
                                 crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
-                                res.mode,
                                 Some((reading, verdict_row)),
                             )
                         }
@@ -1552,14 +1547,12 @@ impl GenEngine for Engine {
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Qwen3 Direct engine was started without --steer".into());
                 }
-                None => (
-                    None,
-                    crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None },
-                    crate::engine::direct_steer::WIRE_MODE_OFF,
-                    None,
-                ),
+                None => (None, crate::engine::direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             }
         };
+        if !self.ready.tapped && self.steer.is_some() {
+            crate::engine::direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved.map(|s| (s.start, s.prior_verdict)));
+        }
         crate::engine::shared::sampling::validate_sampler(p)?;
         // a request that fits the model's own context keeps its own positions, also on a longer
         // load; its reply and verify windows stay inside the context of the form it takes
@@ -1591,7 +1584,6 @@ impl GenEngine for Engine {
             positions,
             steer_dose,
             init_steer_dose: steer_snap.dose,
-            init_steer_mode: steer_mode,
             steer_mark: steer_snap.mark,
             steer_auto,
         };

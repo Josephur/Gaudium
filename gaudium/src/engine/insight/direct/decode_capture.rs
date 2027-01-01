@@ -77,15 +77,16 @@ impl Plan {
         self.tensors.iter().map(|(_, unit)| *unit as usize)
     }
 
-    pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
+    pub(crate) fn bind_rows(&self, source: &dyn TapSource) -> Result<HostRows, String> {
         let width_bytes = u64::from(self.geometry.hidden) * 2;
-        let keys: Vec<TapKey> = self
-            .tensors
-            .iter()
-            .map(|(_, unit)| TapKey::hidden(u64::from(*unit)))
-            .collect();
-        let rows = HostRows::bind(source, 1, width_bytes, self.hidden_stride, &keys)
-            .map_err(|e| format!("{CAPTURE_FLAG}: {e}"))?;
+        let keys: Vec<TapKey> = self.units().map(|unit| TapKey::hidden(unit as u64)).collect();
+        HostRows::bind(source, 1, width_bytes, self.hidden_stride, &keys)
+            .map_err(|e| format!("{CAPTURE_FLAG}: {e}"))
+    }
+
+    pub(crate) fn bind(self, source: &dyn TapSource) -> Result<Capture, String> {
+        let rows = self.bind_rows(source)?;
+        let keys: Vec<TapKey> = self.units().map(|unit| TapKey::hidden(unit as u64)).collect();
         self.open_with_rows(keys, Some(rows))
     }
 

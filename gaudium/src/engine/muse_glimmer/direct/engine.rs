@@ -441,14 +441,12 @@ struct Request {
     tap: Option<InsightTap>,
     /// Tell the host the drafts of each pass.
     shows: bool,
-    /// Active steering dose cell packed via `direct_steer::pack_dose_cell` (dose, wire mode,
-    /// and live-override flag set atomically by `LinkHost` on any live `STEER_DOSE`, even `0.0 -> 0.0`).
+    /// Active steering dose cell (`low 32 bits = f32::to_bits`, bit 32 = `STEER_LIVE_OVERRIDE`
+    /// set atomically by `LinkHost` on any live `STEER_DOSE`, even `0.0 -> 0.0`).
     /// `None` when `--steer` is not configured: zero per-request allocation and zero atomic loads.
     steer_dose: Option<Arc<AtomicU64>>,
     /// Starting dose snapshotted once with `steer_mark` so `steer_begin` and the cache label agree.
     init_steer_dose: f32,
-    /// Starting steering wire mode (`direct_steer::WIRE_MODE_*`).
-    init_steer_mode: u8,
     /// Synthetic prefix-cache mark when initial dose != 0 so steered/unsteered reuse stays separate.
     steer_mark: Option<ImageId>,
     /// Optional Phase-1 `Mode::Auto` probe `(reading, verdict_row)`.
@@ -461,19 +459,24 @@ struct Request {
     reply: SyncSender<Reply<Event>>,
 }
 
+/// Bit 32 of `Request::steer_dose`: set atomically with the new dose bits whenever a live
+/// `STEER_DOSE` arrives mid-request (including `0.0 -> 0.0` for `Auto -> Off`), eliminating any
+/// race between storing the dose and setting a separate override flag.
+pub(super) const STEER_LIVE_OVERRIDE: u64 = 1u64 << 32;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum AutoProbeNext {
     /// Prompt already ran to completion (unarmed); keep `ran` directly.
     KeepRan,
     /// Prompt already ran to completion (unarmed), then a live `STEER_DOSE` arrived: apply it
     /// before decode and keep `ran`.
-    KeepRanApplyLive(f32, u8),
+    KeepRanApplyLive(f32),
     /// Probe armed and cut short with no live override: replay the full prompt at the armed dose
     /// under `mark`.
     ReplayArmed(ImageId),
     /// Probe armed and cut short, then a concurrent live `STEER_DOSE` intervened: apply `live_d`
-    /// and `live_mode`, and replay the full prompt tainted from row 0 (never return the cut-short `Ran`).
-    ReplayLiveOverride(f32, u8),
+    /// and replay the full prompt tainted from row 0 (never return the cut-short `Ran`).
+    ReplayLiveOverride(f32),
 }
 
 // TODO(proof #1217): whenever Phase-1 `Mode::Auto` armed and cut short (`armed &&
@@ -488,27 +491,25 @@ fn resolve_auto_probe_next(
 ) -> AutoProbeNext {
     let cut_short = armed && mark.is_some();
     if let Some(cell) = steer_dose {
-        let (live_d, live_mode, live_ov) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
-        if live_ov {
+        let packed = cell.load(Ordering::Acquire);
+        if (packed & STEER_LIVE_OVERRIDE) != 0 {
+            let live_d = f32::from_bits(packed as u32);
             return if cut_short {
-                AutoProbeNext::ReplayLiveOverride(live_d, live_mode)
+                AutoProbeNext::ReplayLiveOverride(live_d)
             } else {
-                AutoProbeNext::KeepRanApplyLive(live_d, live_mode)
+                AutoProbeNext::KeepRanApplyLive(live_d)
             };
         }
     }
     if let Some(mark) = mark.filter(|_| armed) {
         if let Some(cell) = steer_dose {
-            let expected = direct_steer::pack_dose_cell(0.0, direct_steer::WIRE_MODE_AUTO_UNARMED, false);
-            let desired = direct_steer::pack_dose_cell(armed_dose, direct_steer::WIRE_MODE_AUTO_ARMED, false);
             if let Err(actual) = cell.compare_exchange(
-                expected,
-                desired,
+                u64::from(0.0f32.to_bits()),
+                u64::from(armed_dose.to_bits()),
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                let (live_d, live_mode, _) = direct_steer::unpack_dose_cell(actual);
-                return AutoProbeNext::ReplayLiveOverride(live_d, live_mode);
+                return AutoProbeNext::ReplayLiveOverride(f32::from_bits(actual as u32));
             }
         }
         on_verdict(true);
@@ -580,9 +581,9 @@ impl Request {
                     },
                 ) {
                     AutoProbeNext::KeepRan => return Ok(ran),
-                    AutoProbeNext::KeepRanApplyLive(live_d, live_mode) => {
+                    AutoProbeNext::KeepRanApplyLive(live_d) => {
                         if resident
-                            .steer_update_mode(live_d, live_mode)
+                            .steer_update(live_d)
                             .map_err(|e| format!("Muse Glimmer steering live override: {e}"))?
                         {
                             kept.failed();
@@ -602,11 +603,10 @@ impl Request {
                         return prompt::run(resident, kept, &steered_prompt, self.reuse, live, &|| lease.verify())
                             .map_err(|e| format!("Muse Glimmer steered prefill: {e}"));
                     }
-                    AutoProbeNext::ReplayLiveOverride(live_d, live_mode) => {
+                    AutoProbeNext::ReplayLiveOverride(live_d) => {
                         resident
                             .steer_begin(live_d, has_media)
                             .map_err(|e| format!("Muse Glimmer steering live override replay: {e}"))?;
-                        resident.steer_note_live(live_mode);
                         kept.failed();
                         let override_prompt = Prompt {
                             ids: &self.prompt,
@@ -1116,12 +1116,8 @@ fn serve_k0<const CAPTURE: bool>(
         generated.push(next_tok as i32);
         if CAPTURE && step != 0 {
             if let Some(capture) = capture.as_deref_mut() {
-                let hr = resident.host_rows.as_mut().ok_or("missing shared HostRows")?;
                 let at = crate::engine::insight::direct::Step { lane: 0, pos: pos as usize - 1, width: 1, committed: 1, odd: false };
-                let session = &mut resident.session;
-                capture.step_on_rows(hr, at, &generated[step - 1..step], &generated[step..], &[], |buf, off, len| {
-                    session.download_range(buf, off, len).map_err(|e| e.to_string())
-                })?;
+                capture.step(&mut resident.session, at, &generated[step - 1..step], &generated[step..], &[])?;
             }
         }
         if req.reply.send(Ok(Event::Token(next_tok as i32))).is_err() {
@@ -1139,11 +1135,10 @@ fn serve_k0<const CAPTURE: bool>(
         }
         if step + 1 < req.max_new {
             if let Some(cell) = &req.steer_dose {
-                let (live_dose, live_mode, live_ov) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
-                if live_ov
-                    && resident
-                        .steer_update_mode(live_dose, live_mode)
-                        .map_err(|e| format!("Muse Glimmer steering update: {e}"))?
+                let live_dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
+                if resident
+                    .steer_update(live_dose)
+                    .map_err(|e| format!("Muse Glimmer steering update: {e}"))?
                 {
                     // Mid-reply dose change: rows before and after differ, so never reuse them.
                     kept.failed();
@@ -1308,8 +1303,8 @@ fn serve_block<const CAPTURE: bool>(
         // (first what the step writes over of the prompt before this one goes to host memory)
         kept.before_step(&mut res.session, row.into(), &|| lease.verify())?;
         if let Some(cell) = &req.steer_dose {
-            let (live_dose, live_mode, live_ov) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
-            if live_ov && res.steer_update_mode(live_dose, live_mode)? {
+            let live_dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
+            if res.steer_update(live_dose)? {
                 steer_dirty = true;
             }
         }
@@ -1485,10 +1480,7 @@ fn owner_loop(
     if let Err(e) = resident.bind_taps(&load.model_dir, Some(&lease)) {
         return Err(load_failed(direct_refusal::settled(format!("Muse Glimmer Direct taps: {e}"), &mut resident.session), resident.close()));
     }
-    if let Err(e) = resident.bind_host_rows(load.capture.as_ref(), with_block, load.max_ctx) {
-        return Err(load_failed(e.to_string(), resident.close_with(vision.into_iter().flat_map(Vision::all))));
-    }
-    let mut capture = match load.capture.map(crate::engine::insight::direct::decode_capture::Plan::open_shared).transpose() {
+    let mut capture = match load.capture.map(|p| super::taps::bind_capture(p, &resident.layout, resident.hbm, with_block, load.max_ctx)).transpose() {
         Ok(capture) => capture,
         Err(e) => return Err(load_failed(e, resident.close_with(vision.into_iter().flat_map(Vision::all)))),
     };
@@ -1608,7 +1600,7 @@ fn owner_loop(
         };
         // Every request is announced to the taps, also one that asked for
         // no readout: the readers' per-request state starts over.
-        if let Err(e) = resident.tap_begin(req.tap.clone(), prompt_len, req.init_steer_mode, req.init_steer_dose) {
+        if let Err(e) = resident.tap_begin(req.tap.clone(), prompt_len) {
             let e = format!("Direct taps: {e}");
             end_owner(&load.teardown, e.clone());
             let _ = req.reply.send(Err(e));
@@ -2200,33 +2192,29 @@ impl Engine {
         if p.insight.is_some() && !self.tapped && self.steer.is_none() {
             return Err("this Muse Glimmer Direct engine loaded no taps".into());
         }
-        let (steer_dose, steer_snap, steer_mode, steer_auto) = match steer_dose {
+        let mut steer_start_resolved = None;
+        let (steer_dose, steer_snap, steer_auto) = match steer_dose {
             Some(cell) if self.steer_plan.is_some() => {
-                let (dose, mode, _) = direct_steer::unpack_dose_cell(cell.load(Ordering::Acquire));
+                let dose = f32::from_bits(cell.load(Ordering::Acquire) as u32);
                 let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, dose));
-                (Some(cell), direct_steer::InitialDose { dose, mark }, mode, steer_auto)
+                (Some(cell), direct_steer::InitialDose { dose, mark }, steer_auto)
             }
-            Some(_) => (
-                None,
-                direct_steer::InitialDose { dose: 0.0, mark: None },
-                direct_steer::WIRE_MODE_OFF,
-                None,
-            ),
+            Some(_) => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             None => match &self.steer {
                 Some(st) => {
                     let res = direct_steer::resolve_start(st, p.steer.as_ref(), prompt)?;
+                    steer_start_resolved = Some(res);
                     match res.start {
                         direct_steer::SteerStart::Fixed(d) => {
-                            let cell = Arc::new(AtomicU64::new(direct_steer::pack_dose_cell(d, res.mode, false)));
+                            let cell = Arc::new(AtomicU64::new(u64::from(d.to_bits())));
                             let mark = self.steer_plan.as_ref().and_then(|p| direct_steer::fixed_dose_mark(p, d));
-                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, res.mode, None)
+                            (Some(cell), direct_steer::InitialDose { dose: d, mark }, None)
                         }
                         direct_steer::SteerStart::Auto { reading, verdict_row } => {
-                            let cell = Arc::new(AtomicU64::new(direct_steer::pack_dose_cell(0.0, res.mode, false)));
+                            let cell = Arc::new(AtomicU64::new(u64::from(0.0f32.to_bits())));
                             (
                                 Some(cell),
                                 direct_steer::InitialDose { dose: 0.0, mark: None },
-                                res.mode,
                                 Some((reading, verdict_row)),
                             )
                         }
@@ -2235,14 +2223,12 @@ impl Engine {
                 None if p.steer.is_some() => {
                     return Err("gaudium_steer: this Muse Glimmer Direct engine was started without --steer".into());
                 }
-                None => (
-                    None,
-                    direct_steer::InitialDose { dose: 0.0, mark: None },
-                    direct_steer::WIRE_MODE_OFF,
-                    None,
-                ),
+                None => (None, direct_steer::InitialDose { dose: 0.0, mark: None }, None),
             },
         };
+        if !self.tapped && self.steer.is_some() {
+            direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved.map(|s| (s.start, s.prior_verdict)));
+        }
         let plain = p.non_speculative || p.draft_tokens == crate::engine::shared::spec::DraftTokens::Off;
         let route = fusion::route(self.mode, plain, p.force_tokens.is_some(), pace);
         fusion::check_width(route, self.mode != Mode::Plain, p.draft_tokens, p.spec_k, p.force_draft_k)?;
@@ -2263,11 +2249,10 @@ impl Engine {
             route,
             most: p.draft_tokens.most(),
             pick: super::sample::Choice::new(p, rows.then(|| Picker { pick: row_pick(&reply), lists }))?,
-            tap: p.insight.clone().filter(|_| self.tapped || self.steer.is_some()),
+            tap: p.insight.clone().filter(|_| self.tapped),
             shows: p.ghost.is_some(),
             steer_dose,
             init_steer_dose: steer_snap.dose,
-            init_steer_mode: steer_mode,
             steer_mark: steer_snap.mark,
             steer_auto,
             together: p.together,
@@ -3334,34 +3319,30 @@ mod tests {
 
         // 1. Armed probe cut short, then live STEER_DOSE (non-zero) arrives before check:
         //    must replay the full prompt at the live dose, never return the truncated probe Ran.
-        let cell = AtomicU64::new(direct_steer::pack_dose_cell(2.5, direct_steer::WIRE_MODE_MANUAL, true));
+        let cell = AtomicU64::new(STEER_LIVE_OVERRIDE | u64::from(2.5f32.to_bits()));
         let mut verdicts = Vec::new();
         let next = resolve_auto_probe_next(true, Some(mark), 3.5, Some(&cell), |a| verdicts.push(a));
-        assert_eq!(next, AutoProbeNext::ReplayLiveOverride(2.5, direct_steer::WIRE_MODE_MANUAL));
+        assert_eq!(next, AutoProbeNext::ReplayLiveOverride(2.5));
         assert!(verdicts.is_empty(), "superseded verdict must not be reported");
 
         // 2. Armed probe cut short, then live Auto -> Off (0.0!) arrives: STEER_LIVE_OVERRIDE bit
-        //    guarantees compare_exchange cannot overwrite 0.0 and replays at 0.0 + WIRE_MODE_OFF.
-        let cell_off = AtomicU64::new(direct_steer::pack_dose_cell(0.0, direct_steer::WIRE_MODE_OFF, true));
+        //    guarantees compare_exchange(0.0, armed_dose) cannot overwrite 0.0 and replays at 0.0.
+        let cell_off = AtomicU64::new(STEER_LIVE_OVERRIDE | u64::from(0.0f32.to_bits()));
         let next_off = resolve_auto_probe_next(true, Some(mark), 3.5, Some(&cell_off), |a| verdicts.push(a));
-        assert_eq!(next_off, AutoProbeNext::ReplayLiveOverride(0.0, direct_steer::WIRE_MODE_OFF));
-        assert_eq!(direct_steer::unpack_dose_cell(cell_off.load(Ordering::Acquire)), (0.0, direct_steer::WIRE_MODE_OFF, true));
+        assert_eq!(next_off, AutoProbeNext::ReplayLiveOverride(0.0));
+        assert_eq!(f32::from_bits(cell_off.load(Ordering::Acquire) as u32), 0.0);
 
         // 3. Unarmed probe (complete prompt), then live override arrives: keep completed Ran and
-        //    apply live dose/mode before decode without replaying the prompt.
+        //    apply live dose before decode without replaying the prompt.
         let next_unarmed = resolve_auto_probe_next(false, None, 0.0, Some(&cell), |a| verdicts.push(a));
-        assert_eq!(next_unarmed, AutoProbeNext::KeepRanApplyLive(2.5, direct_steer::WIRE_MODE_MANUAL));
+        assert_eq!(next_unarmed, AutoProbeNext::KeepRanApplyLive(2.5));
 
-        // 4. Clean armed probe initialized with pack_dose_cell(0.0, WIRE_MODE_AUTO_UNARMED, false)
-        //    and no live override: publishes verdict, updates cell to WIRE_MODE_AUTO_ARMED, replays armed.
-        let clean = AtomicU64::new(direct_steer::pack_dose_cell(0.0, direct_steer::WIRE_MODE_AUTO_UNARMED, false));
+        // 4. Clean armed probe with no live override: publishes verdict, updates cell, replays armed.
+        let clean = AtomicU64::new(u64::from(0.0f32.to_bits()));
         let next_armed = resolve_auto_probe_next(true, Some(mark), 3.5, Some(&clean), |a| verdicts.push(a));
         assert_eq!(next_armed, AutoProbeNext::ReplayArmed(mark));
         assert_eq!(verdicts, vec![true]);
-        assert_eq!(
-            clean.load(Ordering::Acquire),
-            direct_steer::pack_dose_cell(3.5, direct_steer::WIRE_MODE_AUTO_ARMED, false)
-        );
+        assert_eq!(clean.load(Ordering::Acquire), u64::from(3.5f32.to_bits()));
 
         // 5. serve_k0 / serve_block guard: rows < prompt_len is refused unless cancelled.
         assert_eq!(check_prefill_complete(64, 64, false).unwrap(), true);

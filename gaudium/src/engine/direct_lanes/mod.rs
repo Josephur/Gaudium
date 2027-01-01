@@ -447,7 +447,7 @@ pub(super) trait LaneEngine {
     fn tell(&mut self, _event: LaneEvent<'_>) {}
     /// Lane `lane` is done with its request: nothing reads its rows any more.
     fn lane_ended(&mut self, lane: usize) {
-        self.tell(LaneEvent::Ends { lane, restarting: false });
+        self.tell(LaneEvent::Ends { lane });
         let (views, live) = self.progress();
         views.retire(live, lane);
         self.lane_retired(lane);

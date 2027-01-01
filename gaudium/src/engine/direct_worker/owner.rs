@@ -29,9 +29,6 @@ impl Remote {
     pub(crate) fn steer_dose_cell(&self) -> &AtomicU32 {
         &self.steer_dose
     }
-    pub(crate) fn steer_mode_cell(&self) -> &std::sync::atomic::AtomicU8 {
-        &self.steer_mode
-    }
     pub(crate) fn steer_live_overridden(&self) -> bool {
         self.steer_live_override.load(Ordering::Acquire)
     }
@@ -105,7 +102,6 @@ fn run(ds: bool) -> io::Result<()> {
         shortlist: AtomicBool::new(false),
         previews: AtomicBool::new(false),
         steer_dose: AtomicU32::new(0.0f32.to_bits()),
-        steer_mode: std::sync::atomic::AtomicU8::new(0),
         steer_live_override: AtomicBool::new(false),
         steer_auto: Mutex::new(None),
         queue_member,

@@ -2,7 +2,7 @@
 //! for. Each family's worker adds what it says over it.
 
 use super::worker_link::Link;
-use std::sync::{atomic::{AtomicBool, AtomicU32, AtomicU8}, Mutex};
+use std::sync::{atomic::{AtomicBool, AtomicU32}, Mutex};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PickReply {
@@ -17,7 +17,6 @@ pub(crate) struct Remote {
     pub(in crate::engine) shortlist: AtomicBool,
     pub(in crate::engine) previews: AtomicBool,
     pub(in crate::engine) steer_dose: AtomicU32,
-    pub(in crate::engine) steer_mode: AtomicU8,
     pub(in crate::engine) steer_live_override: AtomicBool,
     pub(in crate::engine) steer_auto: Mutex<Option<(Option<usize>, usize)>>,
     pub(crate) queue_member: Option<u32>,

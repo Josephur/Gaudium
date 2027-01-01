@@ -117,17 +117,8 @@ pub(super) fn hidden_span(layout: &ModelLayout, unit: u64, width: u32) -> Result
         ROWS => layout.block.kept,
         _ => None,
     };
-    if let Some(span) = kept.and_then(|k| k.output(unit as usize)) {
-        return Ok(span);
-    }
-    if let Some(st) = layout.steer.filter(|st| st.layer == unit as usize) {
-        return match width {
-            1 => Ok(st.t1_raw),
-            ROWS => Ok(st.block_raw),
-            _ => Err(format!("no kept output rows of layer {unit} for a {width}-row step")),
-        };
-    }
-    Err(format!("no kept output rows of layer {unit} for a {width}-row step"))
+    kept.and_then(|k| k.output(unit as usize))
+        .ok_or_else(|| format!("no kept output rows of layer {unit} for a {width}-row step"))
 }
 
 pub(super) fn query_span(layout: &ModelLayout, unit: u64, width: u32) -> Result<Span, String> {
@@ -160,40 +151,8 @@ struct Rows<'a> {
     max_ctx: u64,
 }
 
-pub(super) fn bind_host_rows(
-    layout: &ModelLayout,
-    hbm: ResidentBuffer,
-    block: bool,
-    max_ctx: u64,
-    capture: Option<&decode_capture::Plan>,
-    steer: Option<&crate::engine::direct_steer::SteerPlan>,
-) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>, String> {
-    let m = model();
-    crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
-        &Rows { layout, hbm, block, max_ctx },
-        1,
-        m.hidden * 2,
-        m.hidden_stride,
-        capture,
-        steer,
-    )
-}
-
-pub(super) fn bind_lane_host_rows(
-    layout: &BatchLayout,
-    hbm: ResidentBuffer,
-    max_ctx: u64,
-    steer: Option<&crate::engine::direct_steer::SteerPlan>,
-) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>, String> {
-    let m = model();
-    crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
-        &LaneRows { layout, hbm, max_ctx },
-        layout.lanes as usize,
-        m.hidden * 2,
-        m.hidden_stride,
-        None,
-        steer,
-    )
+pub(super) fn bind_capture(plan: decode_capture::Plan, layout: &ModelLayout, hbm: ResidentBuffer, block: bool, max_ctx: u64) -> Result<decode_capture::Capture, String> {
+    plan.bind(&Rows { layout, hbm, block, max_ctx })
 }
 
 impl TapSource for Rows<'_> {

@@ -599,8 +599,14 @@ impl GenEngine for Proxy {
                 self.link.tag(u8::from(listed_pick::serves(p, self.spec.vocab)))?;
             }
             let mut p_wire = p.clone();
-            if !self.tapped && self.steer.is_none() {
+            let capture_steer = self.capture && self.profile.worker_arg == "--g4-direct-worker" && self.steer.is_some();
+            if !self.tapped && !capture_steer {
                 p_wire.insight = None;
+            }
+            if self.steer.is_some() && !capture_steer {
+                if let Some(tap) = &p.insight {
+                    tap.no_readout(super::super::direct_steer::NO_READOUT_REASON);
+                }
             }
             send_request(&mut self.link, prompt, &p_wire, &images, &clips)?;
             self.link.flush()?;
@@ -1026,7 +1032,12 @@ impl GenEngine for Proxy {
                     for (idx, images, clips) in &admits {
                         let job = active[*idx].as_ref().unwrap();
                         self.link.send_u64(*idx as u64)?;
-                        let stripped = if !self.tapped && self.steer.is_none() && job.params.insight.is_some() {
+                        if self.steer.is_some() {
+                            if let Some(tap) = &job.params.insight {
+                                tap.no_readout(super::super::direct_steer::NO_READOUT_REASON);
+                            }
+                        }
+                        let stripped = if !self.tapped && job.params.insight.is_some() {
                             let mut p = job.params.clone();
                             p.insight = None;
                             Some(p)

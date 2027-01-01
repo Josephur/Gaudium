@@ -400,7 +400,7 @@ fn every_live_engine_runs_the_shared_taps_or_refuses_them() {
             assert!(nic.contains("DirectPlan::select(") && nic.contains("capture_plan(model, lanes)?"));
             assert_on_shared_taps(module, &nic, &[&owner]);
             assert!(owner.contains("c.block(") && link.contains("tap.push(frame)"));
-            assert!(owner.contains("nic::bind_host_rows(") && link.contains("Ask::with_decode_capture"));
+            assert!(owner.contains("nic::bind_capture(") && link.contains("Ask::with_decode_capture"));
             continue;
         }
         if module == "direct_worker" {
@@ -417,7 +417,7 @@ fn every_live_engine_runs_the_shared_taps_or_refuses_them() {
             let taps = fs::read_to_string(live.join("taps.rs")).expect("DFlash2 taps");
             let request = fs::read_to_string(live.join("request.rs")).expect("DFlash2 owner");
             assert!(taps.contains("self.active.stage(") && taps.contains("delivery.settle()"));
-            assert!(src.contains("Ask::with_decode_capture") && request.contains("capture.step_on_rows("));
+            assert!(src.contains("Ask::with_decode_capture") && request.contains("capture.step("));
             assert_on_shared_taps(module, &taps, &[&taps]);
             assert!(request.contains("host.while_delivering(") && request.contains("host.block("));
             continue;

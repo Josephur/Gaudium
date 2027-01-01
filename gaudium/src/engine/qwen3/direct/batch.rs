@@ -2864,10 +2864,6 @@ struct Engine<'r, 'a> {
         crate::engine::direct_steer::SteerRuntime,
         crate::engine::direct_steer::LaneSteerState,
     )>,
-    /// Shared host-side committed-row reader for per-token steering readouts (`None` when `--steer` is off).
-    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
-    /// Per-token steering readout state (`None` when `--steer` is off).
-    steer_readout: Option<crate::engine::direct_steer::SteerReadout>,
     /// The drafting of a load that drafts (`None`: it has no drafter).
     drafts: Option<LaneDrafts>,
 }
@@ -3000,8 +2996,6 @@ impl<'r, 'a> Server<'r, 'a> {
             staged: None,
             taps,
             steer: None,
-            host_rows: None,
-            steer_readout: None,
             drafts: match (&lanes.drafting, load.proposals.drafter()) {
                 (Some(_), Some(d)) => Some(LaneDrafts::new(d.method(), n as usize)),
                 (None, _) => None,
@@ -3025,31 +3019,6 @@ impl<'r, 'a> Server<'r, 'a> {
                 "[q3-batch] steering ready: patch='{}' layer={} lanes={}",
                 rt.plan.steering.patch.name, rt.plan.layer, n
             );
-            let tap_m = super::nic::described(model);
-            let alone: Vec<u32> = engine
-                .lanes
-                .layout
-                .forms()
-                .zip(&engine.lanes.alone)
-                .filter(|(_, own)| !own.is_empty())
-                .map(|(of, _)| of.each)
-                .collect();
-            let rows = StepRows::of(
-                engine.lanes.hbm,
-                &engine.lanes.layout,
-                (engine.runner.slab, engine.runner.layout),
-                &tap_m,
-                &alone,
-            )?;
-            engine.host_rows = crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
-                &rows,
-                n as usize,
-                tap_m.hidden * 2,
-                tap_m.hidden_stride,
-                None,
-                Some(&rt.plan),
-            )?;
-            engine.steer_readout = Some(crate::engine::direct_steer::SteerReadout::new(&rt.plan, n as usize));
             engine.steer = Some((rt, crate::engine::direct_steer::LaneSteerState::new(n as usize)));
         }
         // An idle lane moves on whatever its state holds.
@@ -3123,16 +3092,12 @@ impl LaneServer for Server<'_, '_> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some((_, st)) = &mut self.engine.steer else {
             return Ok(());
         };
-        st.set_next(lane, dose)?;
-        if let Some(ro) = self.engine.steer_readout.as_mut() {
-            ro.set_next(lane, mode, dose);
-        }
-        Ok(())
+        st.set_next(lane, dose)
     }
 
     fn set_steer_auto_next(&mut self, lane: usize, reading: Option<usize>, verdict_row: usize) -> Reply<()> {
@@ -3140,14 +3105,10 @@ impl LaneServer for Server<'_, '_> {
         let Some((_, st)) = &mut self.engine.steer else {
             return Ok(());
         };
-        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })?;
-        if let Some(ro) = self.engine.steer_readout.as_mut() {
-            ro.set_next(lane, crate::engine::direct_steer::WIRE_MODE_AUTO_UNARMED, 0.0);
-        }
-        Ok(())
+        st.set_next_start(lane, crate::engine::direct_steer::SteerStart::Auto { reading, verdict_row })
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.engine.check_steer_fault().map_err(|e| e.to_string())?;
         let Some((rt, st)) = &mut self.engine.steer else {
             return Ok(());
@@ -3160,9 +3121,6 @@ impl LaneServer for Server<'_, '_> {
             if let Some(d) = &mut self.engine.drafts {
                 d.rings.mixes(lane);
             }
-        }
-        if let Some(ro) = self.engine.steer_readout.as_mut() {
-            ro.note_live(lane, mode, rt.current_dose(lane));
         }
         Ok(())
     }
@@ -3645,9 +3603,6 @@ impl LaneEngine for Engine<'_, '_> {
                     if let Some((_, st)) = &mut self.steer {
                         st.clear_pending(lane);
                     }
-                    if let Some(ro) = self.steer_readout.as_mut() {
-                        ro.end(lane);
-                    }
                     return Err(Refused(e).into());
                 }
             };
@@ -3665,9 +3620,6 @@ impl LaneEngine for Engine<'_, '_> {
             if let Err(e) = p.begin(lane, &request.prompt, limits) {
                 if let Some((_, st)) = &mut self.steer {
                     st.clear_pending(lane);
-                }
-                if let Some(ro) = self.steer_readout.as_mut() {
-                    ro.end(lane);
                 }
                 return Err(Refused(e.to_string()).into());
             }
@@ -3896,13 +3848,6 @@ impl LaneEngine for Engine<'_, '_> {
         if let Some(taps) = &mut self.taps {
             taps.told(self.runner.s, event, self.planes);
         }
-        if let (Some(ro), Some(rows), Some((_, st))) = (
-            self.steer_readout.as_mut(),
-            self.host_rows.as_mut(),
-            self.steer.as_ref(),
-        ) {
-            ro.told(self.runner.s, rows, event, self.planes, st.active_doses());
-        }
     }
 
     fn argmax_batch(&mut self) -> Result<Vec<u32>> {
@@ -3971,9 +3916,6 @@ impl LaneEngine for Engine<'_, '_> {
             st.record_fault(e.clone());
             e
         })?;
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.note_prompt_verdict(lane, &verdict);
-        }
         if verdict.armed && verdict.dose != 0.0 {
             st.set_started(lane, rt.current_dose(lane), mark);
         }
@@ -3982,9 +3924,6 @@ impl LaneEngine for Engine<'_, '_> {
 
     fn lanes_cleared(&mut self) {
         self.views.clear(self.runner.live);
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.clear_all();
-        }
         if let Some((rt, st)) = &mut self.steer {
             let s = &mut *self.runner.s;
             st.reset_all(|lane| rt.retire_lane(s, lane));

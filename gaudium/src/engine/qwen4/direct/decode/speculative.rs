@@ -401,12 +401,7 @@ pub(super) fn run(
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels, &load.model))
             .transpose()?;
         owner.note_sram_peak();
-        let mut host_rows = owner.bind_host_rows(load.capture.as_ref())?;
-        let mut capture = load
-            .capture
-            .map(crate::engine::insight::direct::decode_capture::Plan::open_shared)
-            .transpose()?;
-        let mut steer_readout = owner.steer_readout();
+        let mut capture = load.capture.map(|p| owner.bind_capture(p)).transpose()?;
         let loaded = owner.add_prompt_widths(&setup)?;
         if let Some(t) = load.batch.and_then(|b| b.rows()) {
             if !loaded.contains(&t) {
@@ -469,9 +464,7 @@ pub(super) fn run(
                     budget,
                     remote,
                     taps.as_mut(),
-                    host_rows.as_mut(),
                     capture.as_mut(),
-                    steer_readout.as_mut(),
                     || request.cancel.load(Ordering::Relaxed) || crate::signals::term_requested(),
                     |id| request.token(id),
                 ),

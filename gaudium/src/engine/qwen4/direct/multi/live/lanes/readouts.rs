@@ -219,38 +219,6 @@ pub(super) fn bind(plan: DirectPlan, s: &mut Session<'_, '_>, setup: &Setup, che
     LaneTaps::bind(plan, &Rows { at, buf: s.buf, top_k, steer }, watched, s.s, verified)
 }
 
-/// Binds one shared [`HostRows`] for multi-lane Qwen4 steering readouts (`Ok(None)` when
-/// `--steer` is off).
-pub(super) fn bind_host_rows(
-    s: &Session<'_, '_>,
-    setup: &Setup,
-    spec: &ModelSpec,
-) -> Answered<Option<crate::engine::insight::direct::host_rows::HostRows>> {
-    let Some(st) = s.steer.as_ref() else {
-        return Ok(None);
-    };
-    let (lanes, _) = setup.lanes.as_ref().ok_or("a load of one lane")?;
-    let names = tap_model(spec);
-    let at = Places::of(
-        lanes,
-        &setup.plans,
-        &names,
-        s.buf.model.span(),
-        s.buf.scratch.span(),
-        s.buf.sram.map(|b| b.span()),
-    )?;
-    let top_k = setup.plans[0].experts.routes as usize;
-    let steer = Some((st.arena.layer, st.buf, st.arena.input));
-    crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
-        &Rows { at, buf: s.buf, top_k, steer },
-        lanes.lanes,
-        names.hidden * 2,
-        names.hidden_stride,
-        None,
-        Some(&st.plan),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

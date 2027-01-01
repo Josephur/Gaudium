@@ -146,11 +146,6 @@ impl InsightTap {
         Self { inner: Arc::new(Inner { job: Some(job), ..Inner::default() }) }
     }
 
-    /// Whether both taps belong to the same request.
-    pub fn same_request(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.inner, &other.inner)
-    }
-
     pub fn job(&self) -> Option<u64> {
         self.inner.job
     }

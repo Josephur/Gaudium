@@ -592,7 +592,7 @@ pub(in crate::engine::nemochonk) fn write_frames(
 ) -> Result<(), String> {
     for item in items {
         if matches!(item, crate::nic::insight::Item::Steer(_)) {
-            return Err("unexpected steering tap".into());
+            return Err("unexpected NemoChonk steering readout".into());
         }
         let (step, from, 1) = link::extent_of(&item).ok_or("unexpected tap")? else {
             return Err("invalid committed frame".into());
@@ -868,7 +868,7 @@ impl Observations {
                         Readers::Single(t) => t.end()?,
                         Readers::Many(t) => t.told(
                             &mut session()?.as_mut().ok_or("closed session")?.session,
-                            LaneEvent::Ends { lane, restarting: false },
+                            LaneEvent::Ends { lane },
                             OWN,
                         ),
                     }

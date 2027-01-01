@@ -211,10 +211,10 @@ pub(in crate::engine::qwen4::direct) struct Taps {
 }
 
 impl Resident<'_, '_> {
-    pub(in crate::engine::qwen4::direct) fn bind_host_rows(
+    pub(in crate::engine::qwen4::direct) fn bind_capture(
         &mut self,
-        capture: Option<&crate::engine::insight::direct::decode_capture::Plan>,
-    ) -> Result<Option<crate::engine::insight::direct::host_rows::HostRows>> {
+        plan: crate::engine::insight::direct::decode_capture::Plan,
+    ) -> Result<crate::engine::insight::direct::decode_capture::Capture> {
         let s = &self.session;
         let model = crate::engine::qwen4::insight::tap_model(self.spec);
         let source = Rows {
@@ -223,23 +223,7 @@ impl Resident<'_, '_> {
             model: &model,
             steer: s.steer.as_ref().map(|st| (st.arena.layer, st.buf, st.arena.input)),
         };
-        Ok(crate::engine::insight::direct::host_rows::HostRows::bind_for_consumers(
-            &source,
-            1,
-            model.hidden * 2,
-            model.hidden_stride,
-            capture,
-            s.steer.as_ref().map(|st| &st.plan),
-        )?)
-    }
-
-    pub(in crate::engine::qwen4::direct) fn steer_readout(
-        &self,
-    ) -> Option<crate::engine::direct_steer::SteerReadout> {
-        self.session
-            .steer
-            .as_ref()
-            .map(|st| crate::engine::direct_steer::SteerReadout::new(&st.plan, 1))
+        Ok(plan.bind(&source)?)
     }
 
     pub(in crate::engine::qwen4::direct) fn bind_taps(

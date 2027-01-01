@@ -228,39 +228,6 @@ impl HostRows<ResidentBuffer> {
         }
         Self::bind_with_views(lanes, row_bytes, stride, keys, own, shared)
     }
-
-    /// Binds one shared [`HostRows`] for whichever of `capture` and `steer` are active on this
-    /// load. Returns `Ok(None)` when neither consumer is configured (zero host/device cost).
-    ///
-    /// Capture units and the steering trigger layer are required; non-trigger layers of the
-    /// steering patch are optional (retained when the family keeps them, `None` -> JSON `null`
-    /// otherwise).
-    pub(crate) fn bind_for_consumers(
-        source: &dyn TapSource,
-        lanes: usize,
-        row_bytes: u64,
-        stride: u64,
-        capture: Option<&super::decode_capture::Plan>,
-        steer: Option<&crate::engine::direct_steer::SteerPlan>,
-    ) -> Result<Option<Self>, String> {
-        if capture.is_none() && steer.is_none() {
-            return Ok(None);
-        }
-        let mut required = Vec::new();
-        let mut optional = Vec::new();
-        if let Some(plan) = capture {
-            required.extend(plan.units().map(|u| TapKey::hidden(u as u64)));
-        }
-        if let Some(st) = steer {
-            required.push(TapKey::hidden(st.layer as u64));
-            for l in &st.steering.patch.layers {
-                if l.layer as usize != st.layer {
-                    optional.push(TapKey::hidden(l.layer));
-                }
-            }
-        }
-        Self::bind_union(source, lanes, row_bytes, stride, &required, &optional).map(Some)
-    }
 }
 
 impl<B: BufferSpan> HostRows<B> {
@@ -381,6 +348,21 @@ impl<B: BufferSpan> HostRows<B> {
             .and_then(|n| n.checked_add(self.row_bytes))
             .ok_or("host rows: slice byte length overflow")?;
         Ok(Some((buffer, lane_off, bytes)))
+    }
+
+    /// Looks up the exact committed slice already downloaded by capture in this step.
+    /// An uncaptured layer or a different slice has no data.
+    pub(crate) fn cached_key(
+        &self, of: StepPlanes, lane: usize, committed: usize, key: TapKey,
+    ) -> Result<Option<&[u8]>, String> {
+        if !self.keys.contains(&key) {
+            return Ok(None);
+        }
+        let Some((buffer, offset, bytes)) = self.resolve_slice(of, lane, committed, key)? else {
+            return Ok(None);
+        };
+        let slice_key = SliceKey { buffer, offset, bytes };
+        Ok(self.step_cache.iter().find(|(k, _)| *k == slice_key).map(|(_, data)| data.as_slice()))
     }
 
     /// Reads and stride-packs `committed` rows for `(of, lane, key)`, reusing an earlier download

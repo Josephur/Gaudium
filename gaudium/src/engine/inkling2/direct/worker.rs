@@ -276,9 +276,7 @@ pub(super) fn holds_readers() -> bool {
 /// One loaded model and its one lane.
 pub(crate) struct Server<const CAPTURE: bool = false> {
     engine: Engine,
-    host_rows: Option<crate::engine::insight::direct::host_rows::HostRows>,
     capture: Option<crate::engine::insight::direct::decode_capture::Capture>,
-    steer_readout: Option<direct_steer::SteerReadout>,
     prompts: Prompts,
     /// The images of the request (`None`: the load reads text alone).
     pictures: Option<Pictures>,
@@ -290,8 +288,8 @@ pub(crate) struct Server<const CAPTURE: bool = false> {
     ended: Option<u64>,
     /// The drafts the last step checked.
     drafted: Vec<i32>,
-    /// Steering start and wire mode queued for the next admission on lane 0.
-    steer_next: (SteerStart, u8),
+    /// Steering start queued for the next admission on lane 0.
+    steer_next: SteerStart,
     /// Active steering dose of the running request on lane 0.
     steer_active: f32,
     /// Whether the active request had its dose changed mid-request (never store mixed-dose rows).
@@ -368,9 +366,6 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         self.steer_auto_probe = None;
         self.steer_dirty = false;
         self.steer_active = 0.0;
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.end(0);
-        }
         if self.engine.steer_plan().is_some() {
             if let Err(e) = self.engine.steer_set_doses(&[0.0]) {
                 self.steer_fault.get_or_insert(e);
@@ -385,10 +380,7 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
             return Err(format!("Inkling 2 Direct: lane {} is not free", a.lane));
         }
         // (both first: a refused request takes its dose and its images along)
-        let (start, wire_mode) = std::mem::replace(
-            &mut self.steer_next,
-            (SteerStart::Fixed(0.0), direct_steer::WIRE_MODE_OFF),
-        );
+        let start = std::mem::replace(&mut self.steer_next, SteerStart::Fixed(0.0));
         if let Err(why) = self.pictures.as_mut().map_or(Ok(()), |p| p.begin(0, &a.prompt)) {
             return Ok(Some(why));
         }
@@ -445,9 +437,6 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
         (lane.pos, lane.started, lane.reused) = (at, started, [at, from.lcp as usize]);
         self.engine.follow = lane.auxiliary.is_some();
         self.engine.readers.begin(lane.params.insight.clone(), lane.prompt.len(), self.prompts.in_place(from.resume)).map_err(taps_failed)?;
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.begin(0, lane.params.insight.clone(), wire_mode, init_dose);
-        }
         if CAPTURE {
             if let Some(capture) = self.capture.as_mut() {
                 capture.begin(&lane.prompt);
@@ -578,9 +567,6 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
                     self.steer_auto_probe = None;
                     let rel_row = vrow - before_pos;
                     let verdict = self.engine.steer_eval_auto(reading_idx, rel_row)?;
-                    if let Some(ro) = self.steer_readout.as_mut() {
-                        ro.note_prompt_verdict(0, &verdict);
-                    }
                     steer_verdicts.push((0, verdict));
                     if verdict.armed && verdict.dose != 0.0 {
                         // Armed: discard unsteered probe state and restart prompt from row 0 at
@@ -637,19 +623,14 @@ impl<const CAPTURE: bool> Server<CAPTURE> {
             (true, _) => self.engine.readers.prefilled(st.prompt.len(), st.reused[0] as u64),
             (false, rows) => {
                 self.engine.read_step(at, rows)?;
-                let wants_steer = self.steer_readout.as_ref().is_some_and(|ro| ro.wants_readout(0));
-                if CAPTURE || wants_steer {
-                    let hr = self.host_rows.as_mut().ok_or("missing shared HostRows")?;
-                    let capture = if CAPTURE { self.capture.as_mut() } else { None };
-                    let steer_ro = if wants_steer { self.steer_readout.as_mut() } else { None };
-                    let input = if capture.is_some() {
+                if CAPTURE {
+                    if let Some(capture) = self.capture.as_mut() {
+                        // The first input is the preceding token. Later inputs are the accepted
+                        // prefix already appended by take_rows, before its final output.
                         let end = st.generated.len();
                         let start = end.checked_sub(rows + 1).ok_or("capture has no decode anchor")?;
-                        &st.generated[start..end - 1]
-                    } else {
-                        &[]
-                    };
-                    self.engine.step_host_rows(hr, capture, steer_ro, at, input, &tokens, self.steer_active)?;
+                        self.engine.capture_step(capture, at, &st.generated[start..end - 1], &tokens)?;
+                    }
                 }
             }
         }
@@ -707,12 +688,12 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         self.check_steer_fault()
     }
 
-    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+    fn set_steer_dose_next(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.check_steer_fault()?;
         if lane != 0 {
             return Err(format!("Inkling 2 Direct runs one lane, not {lane}"));
         }
-        self.steer_next = (SteerStart::Fixed(dose), mode);
+        self.steer_next = SteerStart::Fixed(dose);
         Ok(())
     }
 
@@ -721,14 +702,11 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
         if lane != 0 {
             return Err(format!("Inkling 2 Direct runs one lane, not {lane}"));
         }
-        self.steer_next = (
-            SteerStart::Auto { reading, verdict_row },
-            direct_steer::WIRE_MODE_AUTO_UNARMED,
-        );
+        self.steer_next = SteerStart::Auto { reading, verdict_row };
         Ok(())
     }
 
-    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, mode: u8) -> Reply<()> {
+    fn set_steer_dose_live(&mut self, lane: usize, dose: f32, _mode: u8) -> Reply<()> {
         self.check_steer_fault()?;
         if lane != 0 {
             return Err(format!("Inkling 2 Direct runs one lane, not {lane}"));
@@ -745,9 +723,6 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             // Rows written before and after a mid-request dose change differ: drop held prefix
             // state so nothing from this request can ever be reused under a fixed-dose mark.
             self.prompts.failed();
-        }
-        if let Some(ro) = self.steer_readout.as_mut() {
-            ro.note_live(0, mode, self.steer_active);
         }
         Ok(())
     }
@@ -842,26 +817,23 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
             Ok(p) => p,
             Err(e) => return Err(engine.ends(e)),
         };
-        let (host_rows, capture) = match engine.bind_host_rows() {
-            Ok(both) => both,
+        let capture = match engine.bind_capture() {
+            Ok(capture) => capture,
             Err(e) => return Err(engine.ends(e)),
         };
-        let steer_readout = engine.steer_plan().map(|p| direct_steer::SteerReadout::new(p, 1));
         engine.note_sram_peak();
         engine.owner.live.set_phase("idle", "ready");
         let pictures = options.images.map(|i| Pictures::new(cfg, 1, i.spec));
         Ok(Self {
             engine,
-            host_rows,
             capture,
-            steer_readout,
             prompts,
             pictures,
             counts,
             lane: None,
             ended: None,
             drafted: Vec::new(),
-            steer_next: (SteerStart::Fixed(0.0), direct_steer::WIRE_MODE_OFF),
+            steer_next: SteerStart::Fixed(0.0),
             steer_active: 0.0,
             steer_dirty: false,
             steer_auto_probe: None,
