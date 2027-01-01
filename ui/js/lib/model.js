@@ -172,6 +172,11 @@ export function effortLevels(props) {
   if (!c || c.supports_reasoning_effort !== true || !Array.isArray(c.reasoning_effort_levels)) return [];
   return c.reasoning_effort_levels.filter((l) => typeof l === 'string' && l);
 }
+// Why the thinking of this model cannot be switched off ('' = it can, or the server does not say).
+export function thinkingFixed(props) {
+  const c = props && props.chat_template_caps;
+  return c && c.supports_thinking_off === false ? "This model's chat format has no way to switch thinking off." : '';
+}
 // The effort a request is built with: a saved level this model does not offer is the template's default (the saved setting stays,
 // for a model that has it).
 export function effortFor(effort, levels) { return effort && effort !== 'default' && levels.includes(effort) ? effort : 'default'; }

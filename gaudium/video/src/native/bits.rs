@@ -36,7 +36,7 @@ impl Bits {
         self.pos
     }
 
-    // TODO(rusty-bends-overhaul): a read past the end is an error, never a value.
+    // TODO(proof #1217): a read past the end is an error, never a value.
     pub fn flag(&mut self) -> Result<bool, String> {
         let b = self.data.get(self.pos / 8).ok_or("header ends early")?;
         let v = b >> (7 - self.pos % 8) & 1 == 1;
@@ -145,6 +145,43 @@ pub(crate) fn units(b: &[u8]) -> Vec<&[u8]> {
     out
 }
 
+/// Whether the first bit of a unit is set. H.264 (clause 7.4.1) and HEVC (clause 7.4.2.2) want it to be
+/// 0; a 1 says that the unit is damaged, whatever the rest of it looks like. `rt/src/video/units.rt` has
+/// the contract of this and of [`has_marked`].
+#[cfg_attr(feature = "rattle", track_caller)]
+pub(crate) fn marked_damaged(unit: &[u8]) -> bool {
+    #[cfg(feature = "rattle")]
+    return crate::container_rattle::unit_marked(unit, || marked_in_rust(unit));
+    #[cfg(not(feature = "rattle"))]
+    marked_in_rust(unit)
+}
+
+fn marked_in_rust(unit: &[u8]) -> bool {
+    unit.first().is_some_and(|b| b & 0x80 != 0)
+}
+
+/// Whether any unit of an Annex B packet is [`marked_damaged`]. A unit begins behind every `0 0 1`, also
+/// behind one inside what a file calls a single unit.
+#[cfg_attr(feature = "rattle", track_caller)]
+fn has_marked(packet: &[u8]) -> bool {
+    let rust = || units(packet).into_iter().any(marked_in_rust);
+    #[cfg(feature = "rattle")]
+    return crate::container_rattle::packet_marked(packet, rust);
+    #[cfg(not(feature = "rattle"))]
+    rust()
+}
+
+/// Refuses an H.264 or HEVC packet for a core when any of its units is [`marked_damaged`]: what a core
+/// does with such a unit was never tried.
+// TODO(proof #1217): both decoders ask this before a core gets anything of a packet. (What it answers is
+// proved of `units.rt`; the tests compare the two.)
+pub(crate) fn refuse_marked(packet: &[u8]) -> Result<(), String> {
+    if has_marked(packet) {
+        return Err("damaged video: the first bit of a unit is set".into());
+    }
+    Ok(())
+}
+
 /// The payload of a whole unit without emulation prevention bytes. Refuses what no encoder writes: a
 /// start code inside, or a prevention byte where none is needed.
 pub(crate) fn payload(b: &[u8]) -> Result<Vec<u8>, String> {
@@ -191,5 +228,86 @@ mod tests {
         let b = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 0, 0, 1, 0x65, 0, 0];
         assert_eq!(units(&b), [&[0x67, 1, 2][..], &[0x68, 3], &[0x65]]);
         assert!(units(&[1, 2, 3]).is_empty());
+    }
+
+    /// Every kind of unit, in H.264 (the kind in the low bits) and in HEVC (above the layer): the first
+    /// bit alone decides, and one such unit among good ones is enough.
+    #[test]
+    fn a_unit_with_its_first_bit_set_is_refused_whatever_its_kind() {
+        for head in 0..=u8::MAX {
+            let set = head >= 0x80;
+            assert_eq!(marked_damaged(&[head, 1, 2]), set, "{head:#x}");
+            for packet in [&[0, 0, 1, head, 1, 0x80][..], &[0, 0, 0, 1, 0x67, 1, 0, 0, 1, head, 1, 0, 0, 1, 0x65, 0x88]] {
+                assert_eq!(refuse_marked(packet).is_err(), set, "{head:#x}");
+            }
+        }
+        // The first bit of any other byte says nothing.
+        assert!(!marked_damaged(&[]) && !marked_damaged(&[0x65, 0x88, 0xff]));
+        assert_eq!(refuse_marked(&[0, 0, 1, 0x65, 0x88, 0xff]), Ok(()));
+    }
+
+    /// Whole side data before a picture in H.264 and in HEVC, then with the bit set on the second unit alone,
+    /// with short and long start codes.
+    #[test]
+    fn side_data_before_a_picture_is_fine_and_the_second_unit_counts() {
+        for (side, picture) in [(&[0x06, 5, 1, 0, 0x80][..], &[0x65, 0x88, 0x80][..]), (&[0x4e, 1, 5, 1, 0, 0x80], &[0x26, 1, 0xaf, 0x80])] {
+            for start in [&[0, 0, 1][..], &[0, 0, 0, 1]] {
+                let good = [start, side, start, picture].concat();
+                assert_eq!(units(&good), [side, picture]);
+                assert_eq!(refuse_marked(&good), Ok(()));
+                let mut bad = good.clone();
+                bad[2 * start.len() + side.len()] ^= 0x80;
+                assert!(refuse_marked(&bad).unwrap_err().contains("first bit"));
+            }
+        }
+    }
+
+    /// What the Annex B border means for the mark, beside the same loop written out: no start code, one at the
+    /// very end, bytes before the first, one inside what a sender took for a single unit, and every short
+    /// packet. With `GAUDIUM_RATTLE=both` each packet is also asked in the other language.
+    #[test]
+    fn the_mark_is_what_stands_behind_a_start_code() {
+        let plain = |b: &[u8]| (3..b.len()).any(|i| b[i - 3..i] == [0, 0, 1] && b[i] > 127);
+        let cases: [(&[u8], bool); 9] = [
+            (&[], false),
+            (&[0xe5, 0xff], false),
+            (&[0, 0, 1], false),
+            (&[0, 0, 1, 0x80], true),
+            (&[0xff, 0xff, 0, 0, 1, 0x65], false),
+            (&[0, 0, 1, 0, 0, 1, 0xe5], true),
+            (&[0, 0, 1, 0x65, 1, 0, 0, 1, 0xe5, 0, 0], true),
+            // (a prevention byte keeps these from being a start code)
+            (&[0, 0, 1, 0x65, 0, 0, 3, 1, 0xe5], false),
+            (&[0, 1, 0xe5, 0, 0, 2, 0xe5], false),
+        ];
+        for (b, marked) in cases {
+            assert_eq!((has_marked(b), plain(b)), (marked, marked), "{b:x?}");
+        }
+        // Every packet of up to seven of these bytes.
+        let bytes = [0u8, 1, 3, 0x65, 0xe5];
+        let mut marked = 0;
+        for n in 0..=7 {
+            for k in 0..bytes.len().pow(n) {
+                let b: Vec<u8> = (0..n).map(|i| bytes[k / bytes.len().pow(i) % bytes.len()]).collect();
+                assert_eq!(has_marked(&b), plain(&b), "{b:x?}");
+                assert_eq!(marked_damaged(&b), b.first() == Some(&0xe5), "{b:x?}");
+                marked += usize::from(plain(&b));
+            }
+        }
+        assert_eq!(marked, 586);
+    }
+
+    /// The same answers of both languages, asked without the switch.
+    #[cfg(feature = "rattle")]
+    #[test]
+    fn rust_and_rattle_find_the_same_marks() {
+        use gaudium_rattle::video::units as rt;
+        let mut dice = gaudium_both::both::Dice(1494);
+        for _ in 0..20_000 {
+            let n = dice.below(40);
+            let b: Vec<u8> = (0..n).map(|_| [0, 0, 1, dice.next() as u8][dice.below(4)]).collect();
+            assert_eq!(units(&b).into_iter().any(marked_in_rust), rt::packet_marked(&b), "{b:x?}");
+            assert_eq!(marked_in_rust(&b), rt::unit_marked(&b), "{b:x?}");
+        }
     }
 }

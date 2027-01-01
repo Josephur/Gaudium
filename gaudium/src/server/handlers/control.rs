@@ -1,3 +1,5 @@
+//! Handlers of everything that generates no text: model loads, engine controls, tokenizing and counting.
+
 use super::super::*;
 
 /// `POST /v1/streams/lookup`: the streamed chat replies still being written, newest first, in the
@@ -104,7 +106,7 @@ pub(in crate::server) fn handle_engine_action(state: &Arc<AppState>, req: &HttpR
         .unwrap_or("")
         .to_string();
     let model = val.get("model").and_then(|v| v.as_str());
-    if matches!(action.as_str(), "register" | "heads" | "select_head" | "set_context" | "set_formats" | "context_limits" | "load_options" | "management") {
+    if matches!(action.as_str(), "register" | "heads" | "select_head" | "set_context" | "set_formats" | "undo" | "context_limits" | "load_options" | "management") {
         return registry::handle(state, req, loopback, stream, &action, &val);
     }
     // The model screen's catalog follows the rule of `load` and the other engine actions (the

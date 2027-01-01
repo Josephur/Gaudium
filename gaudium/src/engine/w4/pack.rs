@@ -1,3 +1,5 @@
+//! Packs 4-bit experts from safetensors or GGUF files into the tiles the card reads.
+
 use super::{mxfp4_value_bf16_bits, NibbleOrder, W4Format, W4TiledExtents};
 use crate::safetensors::SafetensorsStore;
 
@@ -13,7 +15,7 @@ pub use tile::{mxfp4_tiled_code_pos, mxfp4_tiled_scale_pos, pack_mxfp4_tile_scal
 /// one single 16 KiB sequential burst to `dst_tile`. Keeping all strided stores in L1 stack RAM
 /// and streaming strictly sequential bursts to `dst_tile` avoids write-combining / pinned DMA
 /// buffer thrashing when packing directly into session `UploadBuffer`s.
-// TODO(rusty-bends-overhaul): prove bit-for-bit equivalence to per-nibble `mxfp4_tiled_code_pos`
+// TODO(proof #1217): prove bit-for-bit equivalence to per-nibble `mxfp4_tiled_code_pos`
 // for all `rb > 0` and exact coverage of `dst_tile[0..256 * rb]`.
 pub fn pack_mxfp4_tile_codes(
     src_tile: &[u8],

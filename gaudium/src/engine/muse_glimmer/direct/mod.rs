@@ -29,7 +29,7 @@ mod verify;
 pub mod worker;
 
 #[allow(unused_imports)]
-pub(crate) use engine::{admit_load, drafter_fp8, formats_of, serving_lanes, with_assistant};
+pub(crate) use engine::{admit_load, drafter_fp8, formats_of, kept_config, serving_lanes, with_assistant};
 #[allow(unused_imports)]
 pub use engine::{descriptor, load, load_spec, serving_bytes, serving_bytes_for};
 pub use verify::verify_stage3_and_4;
@@ -52,7 +52,7 @@ pub(super) const VOCAB_PAD: u32 = 202_240;
 pub(super) const HEAD_BLOCK: u32 = 32_768;
 pub(super) const HEAD_BLOCKS: usize = VOCAB_PAD.div_ceil(HEAD_BLOCK) as usize;
 /// The columns of block `j`.
-// TODO(rusty-bends-overhaul): the blocks cover the padded vocabulary once, each a multiple of 512 columns.
+// TODO(proof #1217): the blocks cover the padded vocabulary once, each a multiple of 512 columns.
 pub(super) const fn head_columns(j: usize) -> u32 {
     let left = VOCAB_PAD - j as u32 * HEAD_BLOCK;
     if left < HEAD_BLOCK { left } else { HEAD_BLOCK }
@@ -62,7 +62,7 @@ pub(super) const SLIDING_WINDOW: u32 = 2048;
 /// 5 DFlash2 drafter layers). Must be a multiple of 128 and >= SLIDING_WINDOW +
 /// max block width (256) + max speculative rewind (16) so ring wrap never
 /// aliases any key inside the active 2048-token window.
-// TODO(rusty-bends-overhaul): prove SWA_RING >= SLIDING_WINDOW + MAX_BLOCK + MAX_REWIND
+// TODO(proof #1217): prove SWA_RING >= SLIDING_WINDOW + MAX_BLOCK + MAX_REWIND
 // and SWA_RING % 128 == 0 prevent ring wrap aliasing across partial spec acceptance.
 pub(super) const SWA_RING: u32 = 2560;
 /// Full model maximum context length (`max_position_embeddings` = 1,048,576).

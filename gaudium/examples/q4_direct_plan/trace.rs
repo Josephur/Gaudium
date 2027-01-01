@@ -1,7 +1,7 @@
 //! Attribute a recorded K=0 trace to the **source** graph. Use MME interval
 //! unions, never summed master/slave times or a throughput extrapolation.
 use gaudium::engine::qwen4::direct::planner::DecodePlan;
-use gaudium::synapse::profiler::{family_of, node_of_event};
+use gaudium::profiler::{family_of, node_of_event};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;

@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use super::{Gguf, GgufError, Value};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Tensors, weights and bytes of one ggml type.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +25,28 @@ pub fn type_counts(g: &Gguf) -> BTreeMap<&'static str, TypeCount> {
         c.bytes = v::gg_count_add(c.bytes, t.nbytes).unwrap_or(u64::MAX);
     }
     m
+}
+
+/// Short description of the weight encoding stored on disk in `g` (e.g. `"GGUF Q8_0"` or
+/// `"GGUF Q4_K+Q6_K"`), derived from the actual 2-D+ weight tensors (falling back to all tensors
+/// if none have rank >= 2), ordered by descending parameter count.
+pub fn disk_weight_format(g: &Gguf) -> String {
+    let mut params_by_type: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let has_matrix = g.tensors().any(|t| t.dims.len() >= 2);
+    for t in g.tensors() {
+        if has_matrix && t.dims.len() < 2 {
+            continue;
+        }
+        let e = params_by_type.entry(t.ty.name()).or_insert(0);
+        *e = v::gg_count_add(*e, t.n_elems).unwrap_or(u64::MAX);
+    }
+    if params_by_type.is_empty() {
+        return "GGUF".into();
+    }
+    let mut ranked: Vec<(&'static str, u64)> = params_by_type.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let kinds: Vec<&'static str> = ranked.into_iter().map(|(name, _)| name).collect();
+    format!("GGUF {}", kinds.join("+"))
 }
 
 fn show(v: &Value<'_>) -> String {

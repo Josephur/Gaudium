@@ -4,10 +4,13 @@
 //! words, and looks them up in the page. Nothing here can open a card: the control node that is named does
 //! not exist, and the process has no grant.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
 use gaudium::engine::{DirectLoad, EngineConfig};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use gaudium_base::process::{Command, Output};
 
 const PAGE: &str = include_str!("../../docs/outstanding-features.md");
 
@@ -90,7 +93,7 @@ impl Folder {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
@@ -148,7 +151,7 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
 
     // Generation.
     let mtp = "Direct checkpoint MTP for Qwen is pending (#784)";
-    let formats = "needs BF16 or FP8 K/V and a BF16 readout";
+    let k8v4 = "Direct Qwen3 does not support --kv-cache k8v4: needs BF16 or FP8 K/V (#447)";
     let ik_drafter = "Inkling 2 Direct runs its drafter in BF16";
     let table = f.0.join("table.txt");
     let g4_drafter = "Gemma 4 Direct does not support --draft-head, --draft-fp8-act or --draft-fp8-calibrate";
@@ -158,17 +161,15 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
         (&q36, &["--spec", "mtp"], mtp),
         (&q4, &["--spec", "mtp"], mtp),
         (&small, &[], "has no kernels for a model of"),
-        (&q38, &["--kv-cache", "k8v4"], formats),
-        (&q38, &["--lm-head", "fp8"], formats),
+        (&q38, &["--kv-cache", "k8v4"], k8v4),
         (&q38, &["--spec", "dspine", "--draft-model", text(&dspine), "--draft-fp8-calibrate", text(&table)], "Direct Qwen3 does not support --draft-fp8-calibrate"),
         (&q38, &["--spec", "dspine", "--draft-model", text(&dspine), "--draft-head", "fp8"], "does not support --draft-head"),
-        (&qwen3, &["--spec", "layerskip"], "requires a DSpine or DFlash2 drafter or a DFusion seed"),
+        (&qwen3, &["--spec", "layerskip"], "Direct Qwen3 does not support --spec layerskip (requires a DSpine or DFlash2 drafter or a DFusion seed)"),
         (&q36, &["--moe-cache-mb", "4096"], "--moe-cache-mb is not honoured for Direct Qwen3: this engine has no routed-expert cache"),
         (&q36, &["--moe-form", "dense"], "does not support the dense form of the experts (--moe-form dense) yet"),
         (&q36, &["--spec", "dspine", "--draft-model", text(&dspine)], "does not support a drafter but DFlash2 yet"),
         (&q4, &["--mtp-gate"], "does not support --mtp-gate"),
         (&q4, &["--precision", "hybrid-moe-fp8", "--lm-head", "fp8"], "does not support --lm-head"),
-        (&q36, &["--lm-head", "fp8"], formats),
         (&g4, &["--lm-head", "fp8"], "Gemma 4 Direct keeps the readout in BF16"),
         (&g4, &["--spec", "dflash2", "--draft-model", text(&dflash), "--draft-fp8", "1"], "Gemma 4 Direct runs a block drafter (DFlash, DFlash2) in BF16"),
         (&g4, &["--spec", "dflash2", "--draft-model", text(&dflash), "--draft-head", "fp8"], g4_drafter),
@@ -206,7 +207,6 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
     assert!(PAGE.contains("Direct GGUF loading is pending (#783)"));
 
     // Options that come before the mode.
-    let general = "Direct requires --generate first or --serve first without global runtime options";
     let recording = f.0.join("recording");
     let mut front = |own: &[&str], words: &str| {
         for mode in ["--generate", "--serve"] {
@@ -215,8 +215,8 @@ fn every_missing_feature_is_refused_in_the_words_of_the_page() {
         }
     };
     front(&["--circuit-breaker"], "--circuit-breaker has been retired");
-    front(&["--flight-recorder", text(&recording)], general);
-    front(&["--flight-recorder-nic"], general);
+    front(&["--flight-recorder", text(&recording)], "--flight-recorder and its settings have been retired");
+    front(&["--flight-recorder-nic"], "--flight-recorder and its settings have been retired");
     wrong += &wrong_lanes;
     assert!(wrong.is_empty(), "{wrong}");
 }

@@ -18,6 +18,10 @@ pub(crate) const GDN_ONE_FP8: &str = "gaudium_gdn_one_fp8";
 /// The same in a whole step, with both sides of the convolution rows in one operand.
 pub(crate) const GDN_ONE_SIDES: &str = "gaudium_gdn_one_sides";
 pub(crate) const GDN_ONE_SIDES_FP8: &str = "gaudium_gdn_one_sides_fp8";
+/// The last one behind the raw FP8 product of its projection, with that product's scale per channel.
+pub(crate) const GDN_ONE_SIDES_FP8_SCALED: &str = "gaudium_gdn_one_sides_fp8_scaled";
+/// Its kernel for 48 value heads and a SiLU gate.
+pub(crate) const GDN_ONE_SCALED: (&str, &str) = ("gdn_ones_fp8c_gaudi2.o", "401fa6a6509bc34907ad48bafac9d6c0135b3198ee2bbbf3b41fc23a5ceb39ae69a59963929274493d07ee31535ebfa5");
 /// Its kernels and their hashes, with a BF16 and with an FP8 output: for 32 value heads and a sigmoid gate, for as many
 /// and a SiLU gate, and for 48 and a SiLU gate. A step of their space is two value heads.
 pub(crate) const GDN_ONE_SIGMOID: [(&str, &str); 2] = [
@@ -36,7 +40,7 @@ pub(crate) const GDN_ONE_SILU_SIDES: [[(&str, &str); 2]; 2] = [
 
 /// What a wide tile's conv prep leaves for the products, the rows of a chunk and head side by side:
 /// k then q for each value head and for each key head, k alone, v.
-// TODO(rusty-bends-overhaul): four operands of whole chunks, in the order of the prep's outputs.
+// TODO(proof #1217): four operands of whole chunks, in the order of the prep's outputs.
 fn operands(gb: &mut GraphBuilder, s: &ModelSpec, pfx: &str, t: u64) -> [TensorId; 4] {
     let mut rows = |name: &str, rows: u64, heads: u64| gb.add_intermediate(format!("{pfx}{name}"), Float, &[s.gdn_v_dim, rows, heads, t / 64]);
     [rows("kq", 128, s.gdn_v_heads), rows("kq_key", 128, s.gdn_k_heads), rows("k_key", 64, s.gdn_k_heads), rows("v", 64, s.gdn_v_heads)]
@@ -60,7 +64,7 @@ fn gates(gb: &mut GraphBuilder, s: &ModelSpec, pfx: &str, t: u64, gate: [TensorI
 
 /// What [`wide_prep`] makes, in two steps: the convolution, whose rows the cores share evenly, then
 /// the norm of q and k. The gate lies between them and needs neither.
-// TODO(rusty-bends-overhaul): the norm reads the rows of q and k that the convolution wrote, and the
+// TODO(proof #1217): the norm reads the rows of q and k that the convolution wrote, and the
 // two write the four operands of `wide_prep` once.
 fn wide_prep_in_two(gb: &mut GraphBuilder, s: &ModelSpec, pfx: &str, t: u64, conv: [TensorId; 5], cs_out: TensorId, gate: [TensorId; 3]) -> Vec<TensorId> {
     let rows @ [kq, of_key, k, v] = operands(gb, s, pfx, t);
@@ -107,7 +111,7 @@ pub(crate) fn step(gb: &mut GraphBuilder, s: &ModelSpec, pfx: &str, slots: u64, 
 /// A recurrent layer of a graph that keeps a chunk state ([`ModelSpec::chunk_slots`]), from its two
 /// projections to the rows its output norm takes. `ring`: rows of the conv state's ring, for a step
 /// that may take rows back; the others leave the state behind their last row alone.
-// TODO(rusty-bends-overhaul): a wide tile starts at an even chunk and leaves the rows of the chunk its
+// TODO(proof #1217): a wide tile starts at an even chunk and leaves the rows of the chunk its
 // prompt ends in, and every other width runs on the chunk state itself.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layer(gb: &mut GraphBuilder, s: &ModelSpec, [qkvz, ba, slot]: [TensorId; 3], ring: Option<u64>, wpfx: &str, pfx: &str, t: u64) -> TensorId {
@@ -142,7 +146,7 @@ pub(crate) fn layer(gb: &mut GraphBuilder, s: &ModelSpec, [qkvz, ba, slot]: [Ten
 /// A recurrent layer of a step of one row on a chunk state in `slots` slots, from its two projections to its gated
 /// output `core`: the four calls [`layer`] and the output norm take, in one launch. `ring`: rows of the conv state's
 /// ring, for a step that writes a checkpoint. `scale`: that of an FP8 output.
-// TODO(rusty-bends-overhaul): one row, no convolution bias, and the state written is not the one read.
+// TODO(proof #1217): one row, no convolution bias, and the state written is not the one read.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn one(gb: &mut GraphBuilder, s: &ModelSpec, [qkvz, ba, slot, cursor]: [TensorId; 4], ring: Option<u64>, slots: u64, wpfx: &str, pfx: &str, scale: Option<TensorId>, core: TensorId) {
     let (qkv, hvp) = (s.gdn_qkv_dim(), s.gdn_hvp());

@@ -86,7 +86,7 @@ impl Builder {
     }
 
     /// Adds a value, a statement or the edge of a block.
-    // TODO(rusty-bends-overhaul): what a part is made of is always there, so no `expect` here fails.
+    // TODO(proof #1217): what a part is made of is always there, so no `expect` here fails.
     fn part(&mut self, part: Part) {
         let node = match part {
             Part::Text(s) => Node::Text(s.into()),

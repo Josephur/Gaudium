@@ -9,15 +9,17 @@ streaming ghost drafts, skills, MCP tools and reviewed workspace edits.
 
 ## Status
 
-> **Gaudium is under active development**, written in **Rust with a formally verified Bend 2
-> core** (see [Architecture](#architecture)). Each part is designed for the card and has to
+> **Gaudium is under active development**, written in **Rust, with proved parts in
+> OpenRattle**, and released as an OpenRattle build (see [Architecture](#architecture)). Each part is designed for the card and has to
 > earn its place by measured speed, memory or exactness there. Interfaces and flags still
 > change, and nothing here is a stable release.
 
 What the engine does today:
 
 - Runs the Qwen3, Qwen3.5 / 3.8, Qwen3.6 MoE and Qwen4 MoE models, Muse Glimmer, Gemma 4 and Inkling 2
-  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8.
+  ([Supported models](#supported-models)), from Safetensors checkpoints in BF16 or FP8, plus
+  Qwen3 / Qwen3-VL text embedding GGUF files (explicit `--precision bf16` or `--precision fp8`
+  when quantised on disk; GGUF support is **incomplete**, see #783 and #1203).
 - Speculative decoding with several drafter kinds (DSpine, a DFlash2 block drafter, an
   assistant drafter, Inkling 2's own drafter), always token-identical to the non-speculative run.
 - [DFusion](docs/dfusion.md) learns a small proposal head from verified tokens on one
@@ -72,8 +74,8 @@ see [Features that are still missing](docs/outstanding-features.md) and [Upgradi
 | Qwen3.6 MoE | Qwen3.6-35B-A3B | BF16, FP8 | DFlash2 | yes | yes: text and images on up to 8 lanes, without a drafter or with DFlash2 |
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 (also the model's own FP8 release) | DFlash2, for greedy and sampled requests | yes | yes: text and images, without a drafter or with DFlash2 |
 | Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 or FP8 dense weights (`--precision fp8`, batched FP8 experimental) | DFlash2 assistant or DFusion seed on one lane | on the card or the host | text and images at K = 0, including DFusion teacher mode |
-| Qwen3 (dense) | Qwen3-8B | BF16, FP8 | DSpine | no | yes |
-| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
+| Qwen3 (dense) | Qwen3-8B, Qwen3-VL-Embedding-8B (text embeddings, Safetensors or GGUF) | BF16, FP8 (explicit `--precision` required for quantised GGUF; GGUF vision projector and other GGUF targets **incomplete**, #783) | DSpine (chat) | Safetensors embeddings only (GGUF vision projector **incomplete**, #783) | yes (chat lanes; embedding `--parallel N` splits context across slots) |
+| Gemma 4 | E2B, E4B, 12B (can miss facts in prompts above 131,072 tokens, [details](docs/quality.md#gemma-4-12b-facts-in-long-prompts)), 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
 | Inkling 2 | Inkling-2-Mini | BF16, or FP8 experts (`--precision hybrid-moe-fp8`) | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, without a drafter or with its own, with prefix reuse in every lane |
 
 Notes:
@@ -89,6 +91,10 @@ Notes:
   or without a drafter (`--model-ctx <id>=<N>`): the block selection ranks up to 2,490,368
   positions. A context the card cannot hold is refused when the server starts, with the memory
   figures.
+- **Gemma 4 12B with long prompts.** It accepts prompts up to its full context of 262,144 tokens,
+  including the reply. In our retrieval test it found every fact in prompts of up to 131,072 tokens.
+  In longer ones it can miss facts. At 163,840 tokens the original model, run on a CPU, missed the
+  same one. [What was measured](docs/quality.md#gemma-4-12b-facts-in-long-prompts).
 - **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters,
   Inkling 2's own drafter and Gemma 4's `-assistant` drafter all run with image input. A model
   with any other drafter is served text only.
@@ -99,19 +105,20 @@ Notes:
 
 ## Architecture
 
-Gaudium follows **"Verified Core, Rust Shell"**, built with
-[RustyBends](https://github.com/Josephur/RustyBends):
+OpenRattle compiles the release from the same Rust sources that Cargo builds for development.
+The engine builds its own command lists for the card and launches them through the
+[G2CFirm SDK](https://github.com/Josephur/G2CFirm-SDK), without a graph compiler.
 
 | Part | Where | What |
 |---|---|---|
-| Verified core | `gaudium/verified/*.bend` | Decision logic written in [Bend 2](https://github.com/bendlang/bend) with proved `law`s: device and recipe lifecycles, KV-cache and HBM accounting, token / context budgets, tensor bounds, request routing. Proofs are checked at `cargo build` time and erased; the functions are emitted as plain Rust. |
-| Rust shell | `gaudium/src/` | SynapseAI FFI, tensor buffers, Safetensors and GGUF loading (host dequantisation of the GGUF block types), tokenizer, chat templates, sampling, the HTTP server and CLI. No crates beyond the Rust standard library at run time. |
-| Device kernels | `kernels/` | TPC-C kernels (compiled with `tpc-clang`) and the Synapse Graph Compiler glue plugins. |
-| Web UI | `ui/` | A self-contained browser UI served by `gaudium --serve`. |
+| Engine, server and command line | `gaudium/src/` | Model families, scheduling, sampling, speculative decoding, the HTTP server and the CLI |
+| Shared crates | `gaudium/{both,decisions,files,text,base,pictures,video,card}/` | Processes, file formats, tokenizers and grammars, memory plans, media, card access. No crates from outside the project at run time except the SDK |
+| OpenRattle parts | `gaudium/rattle/` | Parsers and safety decisions with proofs. The proofs cover these modules, not the linked program ([details](docs/rattle.md)) |
+| Card programs | `kernels/` | TPC kernels in C and assembly, compiled with `tpc-clang` |
+| Web UI | `ui/` | A self-contained browser UI served by `gaudium --serve` |
 
-`rusty-bends-build/` is a copy of the RustyBends build crate (a build dependency only, so
-nothing of Bend reaches the binary). Proved laws are locked in `gaudium/rusty-bends.lock`
-so that a later change cannot quietly weaken one.
+Assembly is used where a measurement showed that it is faster. The
+[project layout](AGENTS.md#project-layout) in the contributor guide says where each kind of work belongs.
 
 ## Releases
 
@@ -121,9 +128,11 @@ compiled kernel: install the Intel Gaudi driver and SDK from Intel, then build t
 `make -C kernels` in the unpacked archive. `INSTALL.md` in the archive has the steps, and
 `gaudium --version` prints the version. The same files also come as `.deb`, `.rpm` and Arch
 packages with a systemd unit (not enabled); after installing one, `sudo gaudium-build-kernels`
-builds the kernels. **Most machines cannot run a model with these packages yet**
-([#1132](https://github.com/Josephur/Gaudium/issues/1132)): [Upgrading](docs/upgrading.md#what-a-machine-needs)
-lists what is missing. [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
+builds the kernels. The release is built with OpenRattle for x86-64-v3 processors, and the link of
+its executable is unproved. The files with `cargo` in their names are the same version built with
+Cargo, for any x86-64 processor. [Upgrading](docs/upgrading.md#what-a-machine-needs) lists what a
+machine needs to run a model (including accepting a host-compiled `libhl-thunk.so` build by its
+SHA-256). [`docs/releasing.md`](docs/releasing.md) describes how a release is cut.
 
 ## Building
 
@@ -135,38 +144,34 @@ You need:
   Install it from [Intel's package repository](https://vault.habana.ai/) (`habanalabs-dkms`,
   `habanalabs-firmware`, `habanalabs-graph`, `habanalabs-tools`; tested with 1.24). Its license
   does not allow redistribution, so Gaudium does not include any of it.
-- Rust (stable) and [Bend 2](https://github.com/bendlang/bend) at the version in
-  `gaudium/bend.pin` (looked up at `~/.bend/bin/bend`, or set `BEND_BIN`).
-- Lean (via `~/.elan/bin` or `PATH`), so the build also kernel-checks every proof. The
-  commands below use `BEND_VERDICT=require`, which fails without Lean; on a host without
-  it, leave `BEND_VERDICT` unset (proofs are then only type-checked, with a warning) or set
-  it to `off`.
+- Rust (stable).
 
 ```bash
-# Kernels and glue plugins (on the Gaudi host, needs the Intel Gaudi SDK)
+# Kernels (on the Gaudi host, needs the Intel Gaudi SDK)
 make -C kernels -j"$(nproc)"
 
-# Engine: checks every Bend law (needs Lean with BEND_VERDICT=require), then builds
+# Engine
 cd gaudium
-BEND_VERDICT=require cargo build --release --features release
+cargo build --release --features release
 cargo test
 
 # Web UI tests
 cd ../ui && node --test test/
 ```
 
-The verified core and the Rust tests build and run without a Gaudi card; only running a
-model needs one.
+The engine and its tests build and run without a Gaudi card. Only running a model needs one.
 
-For `tools/rattle/native`, see the [native OpenRattle build and host prerequisites](docs/reference.md#native-openrattle-prerequisites).
+This is the build for development. A release is built with OpenRattle by `packaging/engine.py build`, and
+`--builder cargo` gives the build above ([`docs/releasing.md`](docs/releasing.md)). For the compiler and the
+processor it needs, see the [native OpenRattle build and host prerequisites](docs/reference.md#native-openrattle-prerequisites).
 
 ## Running
 
 ```bash
 gaudium --help-all                  # every flag and environment variable
 gaudium --version                   # the version
-gaudium                             # verified-core self-check
-gaudium --hpu-smoke                 # small live test on the card
+gaudium                             # self-check of the decision functions
+gaudium --own-card-lock --doctor --on-card <kernel_build_dir>   # host checks and a small calculation on the card
 gaudium --serve --model <model_dir> --kernels <kernel_build_dir> --ui-dir ui \
         --h6 <h6_file> --max-ctx 32768   # API + Web UI on port 8090
 gaudium --make-cert <dir> --cert-names <host>,<address>   # a certificate for HTTPS (below)
@@ -186,12 +191,10 @@ and replays the same captures in a WebGL 2 viewer.
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md) (the project rules: verified-first logic, exactness, memory
-planning, repo hygiene) and [`BEND_GUIDE.md`](BEND_GUIDE.md) before changing code. Every
-change lands through a pull request.
+Read [`AGENTS.md`](AGENTS.md) (the project rules: proofs, exactness, memory planning, repo
+hygiene) before changing code. Every change lands through a pull request.
 
 ## License
 
-Gaudium is released under the [MIT License](LICENSE). The copy of `rusty-bends-build` is
-Apache-2.0, like RustyBends. Third-party libraries bundled with the Web UI are listed in
+Gaudium is released under the [MIT License](LICENSE). Third-party libraries bundled with the Web UI are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).

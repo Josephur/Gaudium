@@ -20,7 +20,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn opened(
 
 /// The options this stage runs with, as the engine resolved them. The first ones are always
 /// named, the others only when they are not the engine's default.
-// TODO(rusty-bends-overhaul): every value comes from the options the stage was opened with, read before any candidate changes one.
+// TODO(proof #1217): every value comes from the options the stage was opened with, read before any candidate changes one.
 fn settings(b: &DirectStageBackend) -> Result<String, String> {
     let (f, p, d) = (&b.arena.formats, &b.prefill_options, &b.dsa_geom);
     let tiles = tile_rule(&b.spec, b.arena.world_size, b.arena.max_ctx)?;
@@ -133,7 +133,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn scored(
 
 /// Serving stops when the card names no usable token, for example on scores that are not finite.
 /// Here the step ends without a token, and the scores then show what is wrong with the candidate.
-// TODO(rusty-bends-overhaul): a step without a usable token never passes the exactness check.
+// TODO(proof #1217): a step without a usable token never passes the exactness check.
 pub(in crate::engine::nemochonk::cards::direct_stage) fn picked(
     tokens: Result<Vec<i32>, String>,
     rows: u32,
@@ -162,6 +162,8 @@ struct Rank {
     /// The control's committed state, by the position a replay or a window of it ended at.
     expected: BTreeMap<u64, Vec<Vec<u8>>>,
     before: Option<[ProgramCacheStats; 5]>,
+    /// Measured 4 KiB command pages used by the active workload's control program (live mode).
+    control_cmd_pages: usize,
 }
 
 pub(in crate::engine::nemochonk::cards::direct_stage) fn install(
@@ -184,6 +186,7 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn install(
         marks: Vec::new(),
         expected: BTreeMap::new(),
         before: None,
+        control_cmd_pages: 0,
     }));
 }
 
@@ -213,7 +216,7 @@ struct Start {
     spans: Vec<(Span, Vec<u8>)>,
 }
 
-// TODO(rusty-bends-overhaul): a replay from position zero reads no KV or index row it has not written itself.
+// TODO(proof #1217): a timed replay saves, restores and compares every KV and index row written behind the prefix (`[prefix, prefix + rows)`), without copying the read-only `[0, prefix)` prefix.
 fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
     let end = t.positions().ok_or("attempt beyond loaded context")?;
     if end as u64 > b.arena.max_ctx {
@@ -226,7 +229,7 @@ fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
         return Ok(Vec::new());
     }
     Ok(b.bound_lane(0)?
-        .append_only_prefix_spans(end as u32)
+        .append_only_range_spans(t.prefix as u32, t.rows as u32)
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|(_, _, span)| span)
@@ -234,7 +237,7 @@ fn rows(b: &DirectStageBackend, t: &Trial) -> Result<Vec<Span>, String> {
 }
 
 impl Start {
-    // TODO(rusty-bends-overhaul): the saved lane covers every GDP slot and every KV and index row the replay can read or write.
+    // TODO(proof #1217): the saved lane covers every GDP slot and every KV and index row the replay can read or write.
     fn capture(b: &mut DirectStageBackend, t: &Trial) -> Result<Self, String> {
         let spans = rows(b, t)?;
         Self::at(b, t.prefix as u64, spans)
@@ -270,7 +273,7 @@ impl Start {
     }
 }
 
-// TODO(rusty-bends-overhaul): compare committed state and every live KV/index row on every rank, excluding unused scratch.
+// TODO(proof #1217): compare committed state and every live KV/index row on every rank, excluding unused scratch.
 fn state(b: &mut DirectStageBackend, t: &Trial) -> Result<Vec<Vec<u8>>, String> {
     let end = t.positions().ok_or("partial stage replay")? as u64;
     // A token replay is compared where a stretch of whole blocks ends.
@@ -316,7 +319,7 @@ impl Rank {
                     return Err("worker round out of sequence".into());
                 }
                 let dir = group::slot(&self.root, n);
-                let pinned = |file, max, pin| {
+                let pinned = |file, max, pin: &str| {
                     let raw = text(&dir.join(file), max)?;
                     if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != pin {
                         return Err(format!("round {file} changed in transit"));
@@ -328,7 +331,7 @@ impl Rank {
                     pin => Some(group::baseline(&pinned("baseline", MAX_BASELINE, pin)?)?),
                 };
                 let (control, trials) =
-                    group::batch(&pinned("plan", 262144, pin)?, base, self.cards)?;
+                    group::batch(&pinned("plan", 262144, *pin)?, base, self.cards)?;
                 for t in &trials {
                     t.depth(self.cards)?;
                     if let Some(hash) = &t.orders {
@@ -361,7 +364,7 @@ impl Rank {
                 if *id != t.id || (self.arm != 0 && self.expected.is_empty()) {
                     return Err("worker selected the wrong program".into());
                 }
-                self.pool.select(b, t)?;
+                self.pool.select_with_budget(b, t, self.control_cmd_pages)?;
                 if self.expected.is_empty() {
                     program::capture();
                     self.capturing = true;
@@ -381,7 +384,7 @@ impl Rank {
                 HEAD.set(None);
                 self.before = Some(program::stats(b));
             }
-            // TODO(rusty-bends-overhaul): a window starts only from a position the control of this round kept, with its lane and recurrent state.
+            // TODO(proof #1217): a window starts only from a position the control of this round kept, with its lane and recurrent state.
             ["mark", slot, pos] if self.arm == 0 && self.before.is_some() => {
                 let slot = slot.parse::<usize>().map_err(|_| "invalid slot")?;
                 let pos = pos.parse::<u64>().map_err(|_| "invalid position")?;
@@ -407,13 +410,134 @@ impl Rank {
             ["wait"] if self.before.is_none() => {
                 b.live.set_phase("ready", "Rapid waiting for a round")
             }
+            ["live_workload", path, pin] if self.before.is_none() => {
+                let raw = text(Path::new(path), MAX_BASELINE)?;
+                if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != *pin {
+                    return Err("live control plan changed in transit".into());
+                }
+                let control = Trial::parse(raw.trim_end_matches('\n'))?;
+                control.depth(self.cards)?;
+                self.trials = vec![control];
+                self.pool.select(b, &self.trials[0])?;
+                self.start = None;
+                self.capturing = false;
+                self.marks.clear();
+                self.expected.clear();
+                self.before = None;
+                self.control_cmd_pages = 0;
+                self.round = self.round.saturating_add(1).max(1);
+                b.reset_lane(0)?;
+            }
+            ["live_save"] if self.round > 0 && self.before.is_none() => {
+                // Zero everything the measured window writes behind the resident prefix before
+                // capturing the baseline start snapshot so every candidate starts identically.
+                for span in rows(b, &self.trials[0])? {
+                    b.upload_bytes(span, &vec![0; span.bytes() as usize])?;
+                }
+                self.start = Some(Start::capture(b, &self.trials[0])?);
+            }
+            ["live_mark_cmd"] if self.round > 0 && self.before.is_none() => {
+                let (free, total) = program::code_pool_pages(b)?;
+                self.control_cmd_pages = total.saturating_sub(free);
+                let slots = plan::code_slots_left(total, self.control_cmd_pages);
+                return Ok(format!(
+                    "{free} {total} {} {slots} {}",
+                    self.control_cmd_pages,
+                    self.pool.host_bytes()
+                ));
+            }
+            ["live_budget"] => {
+                let (free, total) = program::code_pool_pages(b)?;
+                let slots = plan::code_slots_left(total, self.control_cmd_pages);
+                return Ok(format!(
+                    "{free} {total} {} {slots} {}",
+                    self.control_cmd_pages,
+                    self.pool.host_bytes()
+                ));
+            }
+            ["live_prepare", path, pin] if self.start.is_some() && self.before.is_none() => {
+                let result: Result<(), String> = (|| {
+                    let raw = text(Path::new(path), 65536)?;
+                    if hex(&g2cf_proto::crypto::sha384(raw.as_bytes())) != *pin {
+                        return Err("live candidate request changed in transit".into());
+                    }
+                    let mut lines = raw.lines();
+                    let plan_line = lines.next().ok_or("missing live trial line")?;
+                    let trial = Trial::parse(plan_line)?;
+                    let control = self.trials.first().ok_or("no active live workload")?;
+                    if trial.control() != control.control() {
+                        return Err(
+                            "candidate changes phase, prefix or rows of the active workload".into(),
+                        );
+                    }
+                    let depth = control.depth(self.cards)?;
+                    trial.follows(control, trial.depth(self.cards)? == depth)?;
+                    let mut order_path: Option<(String, PathBuf)> = None;
+                    let mut kernel_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+                    for line in lines {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let parts: Vec<_> = line.split('\t').collect();
+                        match parts.as_slice() {
+                            ["order", hash, p] => {
+                                order_path = Some(((*hash).to_owned(), PathBuf::from(p)));
+                            }
+                            ["kernel", target, p] => {
+                                kernel_paths.insert((*target).to_owned(), PathBuf::from(p));
+                            }
+                            _ => return Err("malformed live staging entry".into()),
+                        }
+                    }
+                    let mut new_kernels = 0usize;
+                    for k in &trial.kernels {
+                        if !self.pool.has_staged(k) {
+                            new_kernels += 1;
+                        }
+                    }
+                    if new_kernels > 0 {
+                        let (_, total) = program::code_pool_pages(b)?;
+                        let slots = plan::code_slots_left(total, self.control_cmd_pages);
+                        if new_kernels > slots {
+                            return Err(format!(
+                                "code-budget-full: need {new_kernels} kernel slot(s), {slots} left"
+                            ));
+                        }
+                    }
+                    if let Some(hash) = &trial.orders {
+                        let (oh, op) = order_path
+                            .as_ref()
+                            .ok_or("missing order file path for live candidate")?;
+                        if oh != hash {
+                            return Err("order hash mismatch in live candidate".into());
+                        }
+                        self.pool.load_order_file(op, hash)?;
+                    }
+                    for k in &trial.kernels {
+                        let kp = kernel_paths
+                            .get(&k.file)
+                            .ok_or_else(|| format!("missing object path for {}", k.file))?;
+                        self.pool.check_file(kp, k)?;
+                    }
+                    if self.trials.len() > 1 {
+                        self.trials[1] = trial;
+                    } else {
+                        self.trials.push(trial);
+                    }
+                    Ok(())
+                })();
+                return match result {
+                    Ok(()) => Ok("ok".into()),
+                    Err(e) => Ok(format!("refused\t{}", e.replace(['\n', '\r', '\t'], " "))),
+                };
+            }
             _ => return Err(format!("invalid Rapid command or stage state: {cmd}")),
         }
         Ok("ok".into())
     }
 
     /// Every score of the step since the last restore, read back once from where the step left it.
-    // TODO(rusty-bends-overhaul): scores are read at most once per restored replay, before any other program runs, so they belong to that replay.
+    // TODO(proof #1217): scores are read at most once per restored replay, before any other program runs, so they belong to that replay.
     fn scores(&self, b: &mut DirectStageBackend) -> Result<Vec<f32>, String> {
         if self.before.is_none() {
             return Err("no replay to read scores from".into());
@@ -431,7 +555,7 @@ impl Rank {
 
     /// Compare the committed state with the control's at the same position, or keep it as the
     /// control's.
-    // TODO(rusty-bends-overhaul): every position a replay or a window ends at has one control state, set by the control before any candidate is compared there.
+    // TODO(proof #1217): every position a replay or a window ends at has one control state, set by the control before any candidate is compared there.
     fn settle(&mut self, b: &mut DirectStageBackend) -> Result<&'static str, String> {
         let t = self.trials.get(self.arm).ok_or("no program")?;
         let observed = state(b, t)?;

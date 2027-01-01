@@ -1,3 +1,5 @@
+//! Tests that a worker gets every setting its engine reads.
+//!
 //! Keep the worker's explicit environment in step with production reads. Match whole
 //! literals, including names held in constants and passed to helpers, as the help test does.
 use super::{settings_from, LOCAL_DIAGNOSTICS};
@@ -30,8 +32,6 @@ fn left_out(key: &str) -> Option<&'static str> {
         "GAUDIUM_CARDS" | "GAUDIUM_CARD_LAUNCH" | "GAUDIUM_LANE_SPREAD" => "parent places the workers",
         "GAUDIUM_CARD_BOARD" | "GAUDI_CARD_STAGE_RANK" | "GAUDI_CARD_WORLD_SIZE" | "GAUDI_CARD_PCI" => "assigned per seat, never inherited",
         "GAUDIUM_LANE_STORES" => "only read for multiple lanes, whose batch launcher inherits the environment",
-        "GAUDIUM_ACQUIRE_RETRIES" | "GAUDIUM_PIN_STALL_S" => "Synapse device acquisition and pinning, not Direct SCAL",
-        "GAUDIUM_SYNAPSE_LIB" | "GAUDIUM_RECIPE_CACHE" | "GAUDIUM_GC_SET" | "GAUDIUM_GC_ONLY" | "GAUDIUM_GC_TRACE" => "Synapse runtime and graph compiler",
         "GAUDIUM_MODEL" | "GAUDIUM_KERNELS" => "test inputs, the parent sends explicit model and kernel paths",
         "GAUDIUM_H6" => "image launcher input, the Qwen worker gets a verified coefficient descriptor",
         "GAUDIUM_IMAGE_F32_ATTENTION" | "GAUDIUM_IMAGE_REPLAY" => "the image worker runs in the parent process",

@@ -32,7 +32,7 @@ pub struct StageVision {
 impl StageVision {
     /// Exact HBM bytes to reserve in `DagSession` alongside `StageArenaPlan` when
     /// vision is requested. Only a zero patch limit disables the tower.
-    // TODO(rusty-bends-overhaul): prove `hbm_reserve >= DirectVit::hbm_bytes(tower)` whenever
+    // TODO(proof #1217): prove `hbm_reserve >= DirectVit::hbm_bytes(tower)` whenever
     // `max_patches > 0` and `spec.vision.is_some()`.
     pub fn hbm_reserve(spec: &NemoChonkSpec, max_patches: u64) -> Result<u64, String> {
         if max_patches == 0 {
@@ -90,7 +90,7 @@ impl StageVision {
 
     /// Encodes one or more prepared Pixtral images into row-major BF16 decoder embeddings
     /// (`[im.n_tokens() * decoder_dim]` per image), running strictly in BF16/FP32.
-    // TODO(rusty-bends-overhaul): prove `out.len() == images.len()` and for every `i`,
+    // TODO(proof #1217): prove `out.len() == images.len()` and for every `i`,
     // `out[i].len() == images[i].n_tokens() * self.decoder_dim`.
     pub fn encode_prepared(
         &self,

@@ -19,7 +19,7 @@ use crate::nic::{
     probes::{self, MindReader},
     radar::{self, Radar},
 };
-use crate::verified as v;
+use crate::decisions as v;
 use g2cf_exec::{arena::{Span, CACHE_LINE}, runtime::dag::DagSession};
 use std::{
     collections::BTreeMap,
@@ -88,7 +88,7 @@ pub(crate) enum StepPlanes {
 impl StepPlanes {
     /// The shape of the step in a load of `count` lanes, and the place that lane `lane` has among its
     /// lanes (`None`: it has no rows there).
-    // TODO(rusty-bends-overhaul): the lanes of a step have the places from 0 on, in their order, each one.
+    // TODO(proof #1217): the lanes of a step have the places from 0 on, in their order, each one.
     pub(super) fn part(self, count: usize, lane: usize) -> Option<(Shape, u64)> {
         let known = lane < count;
         match self {
@@ -124,7 +124,7 @@ impl Ring {
     /// With fewer places than this a reader would find its step written over before it had read it.
     const FEWEST: u64 = 6;
 
-    // TODO(rusty-bends-overhaul): a slot holds the query blocks and the output rows of the largest
+    // TODO(proof #1217): a slot holds the query blocks and the output rows of the largest
     // step, each from a cache line on, no byte of a slot is another one's, and all lie in `room` bytes.
     pub(super) fn new(lanes: Lanes, query_row: u64, hidden_row: u64, room: u64) -> Option<Self> {
         let part = |row: u64| row.checked_mul(lanes.rows)?.checked_next_multiple_of(CACHE_LINE);
@@ -153,7 +153,7 @@ struct Together {
 
 /// The transfers of blocks that go to these places of a copy, in order: the place, the buffer, the
 /// address and the bytes of each. Blocks that lie one behind the other there and here take one.
-// TODO(rusty-bends-overhaul): every byte of every block comes once, to its own place.
+// TODO(proof #1217): every byte of every block comes once, to its own place.
 fn transfers<B: Copy + PartialEq>(blocks: &[(u64, (B, Span))]) -> Vec<(u64, B, u64, u64)> {
     let mut out: Vec<(u64, B, u64, u64)> = Vec::new();
     for &(to, (buffer, span)) in blocks {
@@ -197,7 +197,7 @@ struct Block {
 
 /// The query block that the lane at place `place` of a step of shape `(n, each)` has in a copy at `base`,
 /// `row` bytes a row. `joined`: the lanes share one.
-// TODO(rusty-bends-overhaul): the rows named are the lane's own, inside the copied block.
+// TODO(proof #1217): the rows named are the lane's own, inside the copied block.
 fn query_block(((n, each), place): (Shape, u64), joined: bool, row: u64, base: u64) -> Block {
     let first = place * u64::from(each);
     match joined {
@@ -338,7 +338,7 @@ impl LaneTaps {
         self.stopped.get_or_insert(why);
     }
 
-    // TODO(rusty-bends-overhaul): of a lane's summaries only those of whole chunks of the kept rows
+    // TODO(proof #1217): of a lane's summaries only those of whole chunks of the kept rows
     // stay, and no key of it is read before its prompt is.
     fn begins(&mut self, lane: usize, tap: Option<&InsightTap>, kept: usize) {
         let Some(of) = self.lanes.get_mut(lane) else { return };
@@ -359,7 +359,7 @@ impl LaneTaps {
 
     /// The staging goes from the prompt of the lane it holds to lane `lane`'s. (The other lanes' steps
     /// may write over a row of the one that waits, so nothing of it is read until it has its next tile.)
-    // TODO(rusty-bends-overhaul): no key is read from the staging for a lane whose rows it does not hold.
+    // TODO(proof #1217): no key is read from the staging for a lane whose rows it does not hold.
     fn stages(&mut self, lane: Option<usize>) {
         let held = std::mem::replace(&mut self.staging, lane);
         if let Some((radar, _)) = self.radar.as_ref().filter(|_| held.is_some() && held != lane) {
@@ -406,7 +406,7 @@ impl LaneTaps {
         chunk.is_some_and(|chunk| self.lanes.iter().any(|l| l.tap.is_some() && l.valid >= chunk))
     }
 
-    // TODO(rusty-bends-overhaul): a request gets readouts of its own lane's final rows alone, each reply
+    // TODO(proof #1217): a request gets readouts of its own lane's final rows alone, each reply
     // token once and in order.
     fn wrote(&mut self, session: &mut DagSession, of: StepPlanes, rows: &[Stepped]) -> Result<(), String> {
         let Some(ring) = self.ring.filter(|_| self.stopped.is_none()) else { return Ok(()) };

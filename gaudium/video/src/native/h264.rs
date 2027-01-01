@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::bits::{payload, units, Bits};
+use super::bits::{marked_damaged, payload, refuse_marked, units, Bits};
 use super::h264_tables::CABAC;
 use super::jpeg::{swap_words, ZIGZAG_8X8};
 use super::mem::{DmaBuf, Span};
@@ -14,6 +14,7 @@ use super::regs::{self, base, h264 as f, Regs};
 use super::{Coded, Host, Look};
 use crate::mp4::Mp4VideoTrack;
 use crate::soft::h264_reader::{self, Rules, Start, ZIGZAG_4X4};
+use crate::soft::h264_vectors::{Lists, Taken};
 use crate::Colour;
 
 /// Context start values, picture order of 16 references and the current picture, scaling matrices.
@@ -332,7 +333,7 @@ impl Pps {
     }
 }
 
-/// Whether a unit is a picture parameter set for CABAC.
+/// Whether a unit is a picture parameter set for CABAC, also one that is [`marked_damaged`].
 fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
     if unit.first().is_none_or(|b| b & 31 != 8) {
         return Ok(false);
@@ -342,11 +343,12 @@ fn chooses_cabac(unit: &[u8]) -> Result<bool, String> {
     b.flag()
 }
 
-/// Whether a file's video is one that a core takes: no CABAC in any parameter set, no picture that is
-/// too small, and none that is missing or names one that is.
-// TODO(rusty-bends-overhaul): false for every track of which `refuse_cabac` refuses a packet.
+/// Whether a file's video is one that a core takes: no unit that is [`marked_damaged`], no CABAC in any
+/// parameter set, no picture that is too small, and none that is missing or names one that is.
+// TODO(proof #1217): false for every track of which `refuse_cabac` or `refuse_marked` refuses a packet.
 pub fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
     let fits = |u: &[u8]| match u.first().map(|b| b & 31) {
+        _ if marked_damaged(u) => false,
         Some(7) => Sps::read(&mut Bits::new(&u[1..], HEADER)).is_ok_and(|(_, s)| s.shape().check("H.264", SMALL, None).is_ok()),
         Some(8) => chooses_cabac(u) == Ok(false),
         _ => true,
@@ -358,7 +360,7 @@ pub fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
 
 /// Reads the slice headers of a whole file, and refuses it for what [`check`] would refuse later, when
 /// the processor can no longer take the file instead.
-// TODO(rusty-bends-overhaul): a core gets no file of which a slice names a picture that is missing.
+// TODO(proof #1217): a core gets no file of which a slice names a picture that is missing.
 fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
     let (mut sets, mut dpb) = (Sets::new(), Dpb::new());
     let mut started = false;
@@ -372,7 +374,7 @@ fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
         }
         let sps = sets.of(&h)?;
         let poc = dpb.start(sps, &h)?;
-        check_slices(&slices, &sets, &dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
+        dpb.taken = check_slices(&slices, &sets, &dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
         dpb.finish(sps, &h, poc, ());
     }
     Ok(())
@@ -381,7 +383,7 @@ fn follows(track: &Mp4VideoTrack, file: &[u8]) -> Result<(), String> {
 /// Refuses a packet with a picture parameter set for CABAC, whoever would decode it. Damaged CABAC
 /// data can send a core to context memory that nothing has written since the card was reset; the
 /// driver answers that memory error with a reset of the whole card.
-// TODO(rusty-bends-overhaul): no slice of a stream with a CABAC parameter set is given to a core.
+// TODO(proof #1217): no slice of a stream with a CABAC parameter set is given to a core.
 fn refuse_cabac(packet: &[u8]) -> Result<(), String> {
     for u in units(packet) {
         if chooses_cabac(u)? {
@@ -611,14 +613,15 @@ pub(crate) fn rules(s: &Sps, p: &Pps, until: Instant) -> Rules {
 }
 
 /// Looks at every slice of a picture before a core gets it. The slices must agree on what the core is
-/// told once for the whole picture, and the references that they name must be there. CABAC slices are
-/// also read to their end: see [`h264_reader`].
-// TODO(rusty-bends-overhaul): a core never gets a slice that names a missing reference, or a CABAC
-// slice that this did not read to its end.
-fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+/// told once for the whole picture, and the references that they name must be there. The slices of
+/// a stream with CABAC are also read to their end (see [`h264_reader`]), and so are the references of
+/// each macroblock. Returns the pictures that they take from, which stays empty for other streams.
+// TODO(proof #1217): a core never gets a slice that names a missing reference, or one of a
+// stream with CABAC that this did not read to its end or that takes from a picture not there.
+fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<Taken, String> {
     let p = sets.pps[first.pps].as_ref().ok_or("missing PPS")?;
     let s = sets.sps[p.sps].as_ref().ok_or("missing SPS")?;
-    if p.cabac && sent.len() > MB_BYTES * (s.width_mbs * s.height_mbs) as usize + 4096 {
+    if sets.cabac && sent.len() > MB_BYTES * (s.width_mbs * s.height_mbs) as usize + 4096 {
         return Err("damaged H.264: more data than a picture can have".into());
     }
     let units = units(sent);
@@ -630,12 +633,13 @@ fn check<F: Clone>(sent: &[u8], sets: &Sets, dpb: &Dpb<F>, first: &Slice, order:
 }
 
 /// [`check`] for the slices of a picture as units.
-fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<(), String> {
+fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps, cabac }: &Sets, dpb: &Dpb<F>, first: &Slice, order: i32, limit: Duration) -> Result<Taken, String> {
     let p = pps[first.pps].as_ref().ok_or("missing PPS")?;
     let s = sps[p.sps].as_ref().ok_or("missing SPS")?;
     let rules = rules(s, p, Instant::now() + limit);
     let all = rules.width_mbs * rules.height_mbs;
     dpb.check_marking(s, first, order)?;
+    let mut taken = if *cabac { Taken::new(rules.width_mbs, rules.height_mbs) } else { Taken::default() };
     let mut next = 0;
     for u in units {
         let h = Slice::read(u, sps, pps)?;
@@ -645,7 +649,7 @@ fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F
         }
         dpb.check_references(s, &h, order)?;
         let at = h.start.first_mb;
-        if !p.cabac {
+        if !*cabac {
             // (without its data nobody knows where the slice before ends)
             if at < next || next == 0 && at > 0 || at >= all {
                 return Err("damaged H.264: a slice is missing or out of order".into());
@@ -656,12 +660,13 @@ fn check_slices<F: Clone>(units: &[&[u8]], Sets { sps, pps }: &Sets, dpb: &Dpb<F
         if at != next {
             return Err("damaged H.264: a slice is missing".into());
         }
-        next = h264_reader::slice(&payload(&u[1..])?, &rules, &h.start, |_, _| Ok(()))?;
+        let lists = dpb.taken_from(s, &h, order);
+        next = h264_reader::slice(&payload(&u[1..])?, &rules, &h.start, |at, mb| Ok(taken.add(&lists, at, mb)?))?;
     }
-    if p.cabac && next != all {
+    if *cabac && next != all {
         return Err("damaged H.264: the picture is not complete".into());
     }
-    Ok(())
+    Ok(taken)
 }
 
 const MISSING: &str = "a picture that is needed for a later one is missing";
@@ -673,6 +678,10 @@ pub(crate) struct Ref<F> {
     pub frame_num: u32,
     pub long: Option<u32>,
     pub poc: [i32; 2],
+    /// Counts the pictures from 1.
+    id: u32,
+    /// The pictures that it takes from, by `id`, if [`check`] looked.
+    taken: Arc<Taken>,
 }
 
 /// The reference pictures, each in a fixed slot until it is dropped, and the counters that picture
@@ -686,6 +695,9 @@ pub(crate) struct Dpb<F> {
     prev_poc_msb: i32,
     prev_poc_lsb: i32,
     prev_reset: bool,
+    pictures: u32,
+    /// What [`check`] says about the picture that [`Self::finish`] gets next.
+    taken: Taken,
 }
 
 impl<F: Clone> Dpb<F> {
@@ -698,6 +710,8 @@ impl<F: Clone> Dpb<F> {
             prev_poc_msb: 0,
             prev_poc_lsb: 0,
             prev_reset: false,
+            pictures: 0,
+            taken: Taken::default(),
         }
     }
 
@@ -776,7 +790,7 @@ impl<F: Clone> Dpb<F> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): at most `SLOTS` pictures are held, and each keeps its slot.
+    // TODO(proof #1217): at most `SLOTS` pictures are held, and each keeps its slot.
     fn put(&mut self, r: Ref<F>) {
         if let Some(s) = self.slots.iter_mut().find(|s| s.is_none()) {
             *s = Some(r);
@@ -881,7 +895,7 @@ impl<F: Clone> Dpb<F> {
 
     /// Refuses a slice of which a list is empty or has a place without a picture, or which changes a list
     /// with one that is not there.
-    // TODO(rusty-bends-overhaul): every number that a slice may use names a picture that was sent.
+    // TODO(proof #1217): every number that a slice may use names a picture that was sent.
     fn check_references(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
         let used = [h.start.kind < 2, h.start.kind == 1];
         for (l, (list, _)) in self.named(s, h, order).iter().zip(used).enumerate().filter(|(_, (_, used))| *used) {
@@ -894,9 +908,20 @@ impl<F: Clone> Dpb<F> {
         Ok(())
     }
 
+    /// The lists of a slice, by the numbers of the pictures.
+    fn taken_from(&self, s: &Sps, h: &Slice, order: i32) -> Lists {
+        let lists = self.named(s, h, order).map(|l| l.iter().map(|i| i.and_then(|i| self.slots[i].as_ref())).collect::<Vec<_>>());
+        Lists {
+            other: lists[1].first().copied().flatten().map(|r| r.taken.clone()),
+            of: lists.map(|l| l.iter().map(|r| r.map_or(0, |r| r.id)).collect()),
+            spatial: h.spatial,
+            first_mb: h.start.first_mb,
+        }
+    }
+
     /// Refuses a picture that marks one that is not there, keeps more than the stream may, or has the
     /// place of another one in the order of showing.
-    // TODO(rusty-bends-overhaul): after a picture that passes at most `max_refs` pictures are held.
+    // TODO(proof #1217): after a picture that passes at most `max_refs` pictures are held.
     fn check_marking(&self, s: &Sps, h: &Slice, order: i32) -> Result<(), String> {
         if h.idr {
             return Ok(());
@@ -981,13 +1006,15 @@ impl<F: Clone> Dpb<F> {
             frame_num = 0;
             (self.prev_poc_msb, self.prev_poc_lsb) = (0, poc[0]);
         }
+        let taken = Arc::new(std::mem::take(&mut self.taken));
         self.prev_reset = reset;
         self.prev_frame_num = frame_num;
         if h.reference {
             self.prev_ref_frame_num = frame_num;
             self.slide(SLOTS, frame_num, max);
+            self.pictures += 1;
             if s.max_refs > 0 {
-                self.put(Ref { frame, frame_num, long, poc });
+                self.put(Ref { frame, frame_num, long, poc, id: self.pictures, taken });
             }
         }
         reset
@@ -998,21 +1025,26 @@ impl<F: Clone> Dpb<F> {
 const SMALL: u32 = 16;
 
 /// Checks the pictures of a stream as [`Stream::decode`] does before a core gets them, without a
-/// card. Returns how many pictures there are.
+/// card, and refuses units that are [`marked_damaged`]. With a parameter set for CABAC anywhere in it, every
+/// slice of the stream is read to its end.
+/// Returns how many pictures there are.
 pub fn check_h264(packets: &[Vec<u8>]) -> Result<usize, String> {
     check_within(packets, CHECK_LIMIT)
 }
 
 pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize, String> {
-    let mut s = Sets::new();
+    // Known before the first picture: a picture behind the set may take from one that comes before it.
+    let cabac = packets.iter().any(|p| units(p).iter().any(|u| chooses_cabac(u) == Ok(true)));
+    let mut s = Sets { cabac, ..Sets::new() };
     let mut dpb = Dpb::new();
     let mut n = 0;
     for p in packets {
+        refuse_marked(p).map_err(|e| format!("picture {n}: {e}"))?;
         let Some((h, slices)) = s.read(p)? else { continue };
         let sps = s.of(&h)?;
         let poc = dpb.start(sps, &h).map_err(|e| format!("picture {n}: {e}"))?;
         let sent: Vec<u8> = slices.iter().flat_map(|u| [&[0, 0, 0, 1][..], u].concat()).collect();
-        check(&sent, &s, &dpb, &h, poc[0].min(poc[1]), limit).map_err(|e| format!("picture {n}: {e}"))?;
+        dpb.taken = check(&sent, &s, &dpb, &h, poc[0].min(poc[1]), limit).map_err(|e| format!("picture {n}: {e}"))?;
         dpb.finish(sps, &h, poc, ());
         n += 1;
     }
@@ -1023,11 +1055,16 @@ pub(crate) fn check_within(packets: &[Vec<u8>], limit: Duration) -> Result<usize
 pub(crate) struct Sets {
     pub sps: Vec<Option<Sps>>,
     pub pps: Vec<Option<Pps>>,
+    /// Whether the slices are read to their end: from the first set for CABAC on, because one changed
+    /// bit can make a later one say CAVLC, or from the start if the caller knows that such a set comes.
+    /// Without that, a block that takes its reference from a picture before the set is refused, because
+    /// nobody read which pictures that one takes from.
+    cabac: bool,
 }
 
 impl Sets {
     pub fn new() -> Self {
-        Self { sps: vec![None; 32], pps: vec![None; 256] }
+        Self { sps: vec![None; 32], pps: vec![None; 256], cabac: false }
     }
 
     /// Reads the parameter sets of one access unit, and returns its first slice header and slices.
@@ -1052,6 +1089,7 @@ impl Sets {
                 }
                 8 => {
                     let (id, p) = Pps::read(&mut Bits::new(&u[1..], usize::MAX), &self.sps)?;
+                    self.cabac |= p.cabac;
                     self.pps[id] = Some(p);
                 }
                 2..=4 => return Err("H.264 with data partitions".into()),
@@ -1090,6 +1128,7 @@ impl Stream {
     pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
         // Stays until the check below is proven on a card with damaged files.
         refuse_cabac(packet)?;
+        refuse_marked(packet)?;
         let Some((h, slices)) = self.sets.read(packet)? else { return Ok(None) };
         let pps = self.sets.pps[h.pps].clone().ok_or("missing PPS")?;
         let sps = self.sets.sps[pps.sps].clone().ok_or("missing SPS")?;
@@ -1111,7 +1150,7 @@ impl Stream {
         }
         let stream = host.stream(slices.iter().copied())?;
         // What is read here is the copy that the core gets.
-        check(&host.sent()[..stream.len()], &self.sets, &self.dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
+        self.dpb.taken = check(&host.sent()[..stream.len()], &self.sets, &self.dpb, &h, poc[0].min(poc[1]), CHECK_LIMIT)?;
         let tables = write_tables(host.tables(TABLE_BYTES)?, &sps, &pps, &self.dpb, poc)?;
         let win = sps.window()?;
         let mut r = self.regs(&sps, &pps, &h, poc, &out, stream, tables)?;
@@ -1249,7 +1288,7 @@ fn write_tables(to: &mut DmaBuf, s: &Sps, p: &Pps, dpb: &Dpb<Arc<Frame>>, poc: [
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1260,6 +1299,13 @@ mod tests {
         assert!(refuse_cabac(&packet(&[0b1110_1110])).unwrap_err().contains("CABAC"));
         assert!(refuse_cabac(&packet(&[0b0010_0101, 0x80])).is_ok());
         assert!(refuse_cabac(&packet(&[0b0010_0110, 0x80])).unwrap_err().contains("CABAC"));
+        // From such a set on the slices are read, also behind one that says CAVLC.
+        let set = |pps: &[u8]| [&[0, 0, 0, 1, 0x68][..], pps].concat();
+        let mut sets = Sets::new();
+        for (pps, cabac) in [([0b1100_1110, 0x38, 0x80], false), ([0b1110_1110, 0x38, 0x80], true), ([0b1100_1110, 0x38, 0x80], true)] {
+            assert!(sets.read(&set(&pps)).unwrap().is_none());
+            assert_eq!(sets.cabac, cabac);
+        }
         // Two sets, the second for CABAC, and one that ends too early.
         assert!(refuse_cabac(&[packet(&[0b1100_1110]), packet(&[0b0101_1110])].concat()).is_err());
         assert!(refuse_cabac(&packet(&[0x01])).is_err());
@@ -1286,6 +1332,23 @@ mod tests {
         assert!(!for_card(&tiny, &file));
         // A sample that is cut short.
         assert!(!for_card(&track, &file[..file.len() - 1]));
+        // A set in the file's header whose first bit says that it is damaged.
+        for set in 0..2 {
+            let mut marked = track.clone();
+            [&mut marked.params.sps, &mut marked.params.pps][set][0][0] ^= 0x80;
+            assert!(!for_card(&marked, &file), "set {set}");
+        }
+    }
+
+    /// The first bit, which makes a file one for the processor, does not hide a set for CABAC.
+    #[test]
+    fn a_set_for_cabac_with_its_first_bit_set_still_refuses_the_card() {
+        use crate::soft::{CABAC, CAVLC};
+        for head in [0x68, 0xe8] {
+            let (cavlc, cabac) = ([&[head][..], &CAVLC].concat(), [&[head][..], &CABAC].concat());
+            assert_eq!((chooses_cabac(&cavlc), chooses_cabac(&cabac)), (Ok(false), Ok(true)), "{head:#x}");
+            assert!(refuse_cabac(&[&[0, 0, 1][..], &cabac].concat()).unwrap_err().contains("CABAC"));
+        }
     }
 
     fn sps() -> Sps {
@@ -1385,6 +1448,9 @@ mod tests {
         assert_eq!(d.named(&s, &with(&[(0, 0), (0, 6)]), 6)[0].len(), 1);
         assert!(d.check_references(&s, &with(&[(0, 0), (0, 6)]), 6).is_err());
 
+        // The lists by the numbers of the pictures, the last one first.
+        assert_eq!(d.taken_from(&s, &Slice { start: Start { refs: [3, 0], ..slice(3, 6).start }, ..slice(3, 6) }, 6).of, [vec![3, 2, 1], vec![]]);
+
         // Marking: only pictures that are there, and no more kept than the stream may.
         let marking = |ops: &[(u32, u32, u32)], order| {
             d.check_marking(&s, &Slice { marking: Marking { long_idr: false, adaptive: Some(ops.to_vec()) }, ..slice(3, 6) }, order)
@@ -1400,7 +1466,7 @@ mod tests {
 
     /// 64x48, 8 pictures in CAVLC: P and B with up to 4 references, changed lists and marking, two
     /// slices each.
-    const CAVLC_INTER: &str = "\
+    pub(crate) const CAVLC_INTER: &str = "\
         000000016764000aacd9447b011000000300100000030100f12259600000000168c938212c8b000001658884017a2111500604712f0e\
         0003dfe004bd271e57da07482643229fc8fa097a5c7abecc41873ad23be9331647bd73d0ae8de9e5964e3ce29530e9d9ed7f3628767b\
         42023312070140c00ce69c263c6ecf992f671f9e05f920dc20f774057ad6e14a64414572135b7a71d4a115011fdd87f0595c322bfa3e\
@@ -1433,8 +1499,8 @@ mod tests {
         for_card(&track, &file)
     }
 
-    #[test]
-    fn a_cavlc_file_with_a_lost_reference_is_for_the_processor() {
+    /// The units of each picture of [`CAVLC_INTER`].
+    fn cavlc_pictures() -> Vec<Vec<Vec<u8>>> {
         let bytes: Vec<u8> = (0..CAVLC_INTER.len() / 2).map(|i| u8::from_str_radix(&CAVLC_INTER[2 * i..2 * i + 2], 16).unwrap()).collect();
         let mut good: Vec<Vec<Vec<u8>>> = vec![Vec::new()];
         for u in units(&bytes) {
@@ -1445,6 +1511,32 @@ mod tests {
             good.last_mut().unwrap().push(u.to_vec());
         }
         assert_eq!(good.len(), 8);
+        good
+    }
+
+    /// Everything else in the unit is as before, so its first bit alone keeps the file from a core.
+    #[test]
+    fn a_cavlc_file_with_the_first_bit_of_a_unit_set_is_for_the_processor() {
+        let good = cavlc_pictures();
+        assert!(taken(&good));
+        for k in 0..good.len() {
+            for u in 0..good[k].len() {
+                let mut p = good.clone();
+                p[k][u][0] ^= 0x80;
+                assert!(!taken(&p), "picture {k}, unit {u}");
+            }
+            // Side data and the end of a sequence, which no core gets, tell the same about the file.
+            for (unit, fits) in [([0x06, 0x80], true), ([0x86, 0x80], false), ([0x0c, 0x80], true), ([0x8c, 0x80], false)] {
+                let mut p = good.clone();
+                p[k].insert(0, unit.to_vec());
+                assert_eq!(taken(&p), fits, "picture {k}, {unit:x?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_cavlc_file_with_a_lost_reference_is_for_the_processor() {
+        let good = cavlc_pictures();
         assert!(taken(&good));
         for k in 0..7 {
             let mut p = good.clone();

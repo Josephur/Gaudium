@@ -16,6 +16,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+# Git tells a hook, and what it starts, which repository to use. The tests make repositories of their own.
+for name in subprocess.check_output(["git", "rev-parse", "--local-env-vars"], text=True).split():
+    os.environ.pop(name, None)
 sys.path.insert(0, str(ROOT / "tools/rattle"))
 import identity  # noqa: E402
 import native_features  # noqa: E402
@@ -27,7 +30,7 @@ spec.loader.exec_module(native_record)
 
 VERSION = subprocess.run([ROOT / "packaging/crate-version.sh"], check=True, capture_output=True, text=True).stdout.strip()
 NAME = f"gaudium-{VERSION}-linux-x86_64"
-ORDINARY_ONLY = {"rustc", "bend", "lean"}
+ORDINARY_ONLY = {"rustc"}
 
 
 def build_record(binary, commit):
@@ -96,16 +99,17 @@ class Packaging(unittest.TestCase):
         path.chmod(0o755)
         return path
 
-    def package(self, *options, **env):
+    def package(self, *options, builder="cargo", **env):
         out = self.root / "out"
-        done = subprocess.run([self.checkout / "packaging/package-release.sh", "--sdk-version", "1.24.2-481", "--out", out, *options],
+        done = subprocess.run([self.checkout / "packaging/package-release.sh", "--sdk-version", "1.24.2-481", "--out", out,
+                               *(["--builder", builder] if builder else []), *options],
                               env={**os.environ, **env}, capture_output=True, text=True, timeout=120)
-        return done, out / f"{NAME}.tar.gz"
+        return done, out / f"{NAME}-cargo.tar.gz"
 
     @staticmethod
     def contents(archive):
         with tarfile.open(archive) as tar:
-            return {m.name.removeprefix(NAME + "/"): tar.extractfile(m).read() for m in tar if m.isfile()}
+            return {m.name.partition("/")[2]: tar.extractfile(m).read() for m in tar if m.isfile()}
 
 
 class Service(unittest.TestCase):
@@ -118,10 +122,12 @@ class Service(unittest.TestCase):
         settings = [line for line in (linux / "gaudium.env").read_text().splitlines() if not line.startswith("#")]
         self.assertIn("GAUDIUM_H6=auto", settings)
         self.assertFalse([line for line in settings if line.startswith("GAUDIUM_CARD_LOCK")])
+        self.assertFalse([line for line in settings if line.startswith("GAUDIUM_ACCEPT_THUNK_SHA256")])
+        self.assertIn("#GAUDIUM_ACCEPT_THUNK_SHA256=", (linux / "gaudium.env").read_text().splitlines())
 
 
 class CargoArchive(Packaging):
-    def test_the_ordinary_archive_is_the_default_and_holds_every_licence_it_names(self):
+    def test_the_cargo_archive_says_what_it_is_and_holds_every_licence_it_names(self):
         done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"))
         self.assertEqual(done.returncode, 0, done.stderr)
         files = self.contents(archive)
@@ -134,8 +140,12 @@ class CargoArchive(Packaging):
         self.assertRegex(info, r"(?m)^builder +cargo: Built with Cargo and Rust\.$")
         self.assertRegex(info, r"(?m)^processor +any x86-64 ")
         self.assertLessEqual(ORDINARY_ONLY, {line.split()[0] for line in info.splitlines() if line})
-        for word in ("unproved", "x86-64-v3", "sigill"):
-            self.assertNotIn(word, (info + files["INSTALL.md"].decode()).lower())
+        for word in ("unproved", "x86-64-v3"):
+            self.assertNotIn(word, info.lower())
+        install = files["INSTALL.md"].decode()
+        self.assertIn("This archive is: Built with Cargo and Rust.", install)
+        self.assertIn("- Any x86-64 processor.", install)
+        self.assertIn(f"tar -xzf {NAME}-cargo.tar.gz", install)
         self.assertNotIn("BUILD-RECORD.json", files)
         self.assertFalse([name for name in files if name.startswith("third_party/openrattle")])
         notices = files["THIRD_PARTY_NOTICES.md"].decode()
@@ -146,12 +156,18 @@ class CargoArchive(Packaging):
             self.assertIn(f"[{library}]", notices)
 
     def test_the_packages_do_not_depend_on_when_the_archive_was_written(self):
-        """A stand-in for nfpm writes down every date that it is given."""
+        """A stand-in for nfpm writes down every date that it is given, and one for rpm lists the files from that."""
         tools = self.root / "tools"
         tools.mkdir()
-        for name, body in (("objdump", "echo ' GLIBC_2.34 '"), ("nfpm", """
+        readelf_body = """cat <<'EOF'
+Version needs section '.gnu.version_r' contains 1 entry:
+  000000: Version: 1  File: libc.so.6  Cnt: 1
+  0x0010:   Name: GLIBC_2.34  Flags: none  Version: 2
+EOF"""
+        for name, body in (("readelf", readelf_body), ("nfpm", """
             while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
-            { echo "$SOURCE_DATE_EPOCH"; find "${config%/*}/stage" -printf '%T@ /%P\\n' | sort; } > "$target/package.rpm" """)):
+            { echo "$SOURCE_DATE_EPOCH"; find "${config%/*}/stage" -printf '%T@ /%P\\n' | sort; } > "$target/package.rpm" """),
+                           ("rpm", """sed -n 's|^[^ ]* /|/|p' "$2" """)):
             (tools / name).write_text(f"#!/bin/sh\n{body}\n")
             (tools / name).chmod(0o755)
         path = f"{tools}:{os.environ['PATH']}"
@@ -167,8 +183,106 @@ class CargoArchive(Packaging):
             self.assertEqual(epoch, commit)
             self.assertGreater(len(files), 100)
             self.assertEqual({float(line.split()[0]) for line in files}, {float(commit)})
+        (tools / "rpm").write_text("#!/bin/sh\necho not an rpm package >&2\nexit 254\n")
+        done = subprocess.run([self.checkout / "packaging/build-packages.sh", "--archive", archive, "--formats", "rpm", "--nfpm", tools / "nfpm"],
+                              env={**os.environ, "PATH": path}, capture_output=True, text=True, timeout=120)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("not an rpm package\nbuild-packages: rpm cannot read package.rpm", done.stderr)
+
+    def test_the_packages_of_the_two_builds_have_names_of_their_own(self):
+        """A stand-in for nfpm names its file as nfpm does: an Arch release is a plain number there."""
+        tools = self.root / "tools"
+        tools.mkdir()
+        readelf_body = """cat <<'EOF'
+Version needs section '.gnu.version_r' contains 1 entry:
+  000000: Version: 1  File: libc.so.6  Cnt: 2
+  0x0010:   Name: GLIBC_2.39  Flags: WEAK  Version: 3
+  0x0020:   Name: GLIBC_2.35  Flags: none  Version: 2
+EOF"""
+        for name, body in (("readelf", readelf_body), ("nfpm", """
+            while [ $# -gt 0 ]; do case $1 in --config) config=$2 ;; --target) target=$2 ;; esac; shift; done
+            release=$(sed -n 's/^release: "\\(.*\\)"$/\\1/p' "$config"); [ "$release" = 1.cargo ] || exit 3
+            cd "${config%/*}/stage" && tar --zstd -cf "$target/gaudium-0-1-x86_64.pkg.tar.zst" etc usr """)):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"}
+        done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"), PATH=env["PATH"])
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+        def build(path):
+            return subprocess.run([self.checkout / "packaging/build-packages.sh", "--archive", path, "--formats", "archlinux"],
+                                  env=env, capture_output=True, text=True, timeout=120)
+
+        # A WEAK VERNEED entry only warns at load and does not raise the required glibc floor.
+        self.assertIn("needs glibc 2.35 or later", self.contents(archive)["BUILD-INFO.txt"].decode())
+        done = build(archive)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue((archive.parent / "gaudium-0-1.cargo-x86_64.pkg.tar.zst").is_file())
+        # The archive of one build under the name of the other.
+        with tarfile.open(archive) as tar:
+            tar.extractall(self.root / "renamed", filter="data")
+        (self.root / "renamed" / f"{NAME}-cargo").rename(self.root / "renamed" / NAME)
+        with tarfile.open(self.root / f"{NAME}.tar.gz", "w:gz") as tar:
+            tar.add(self.root / "renamed" / NAME, NAME)
+        done = build(self.root / f"{NAME}.tar.gz")
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("name does not fit its builder, cargo", done.stderr)
+
+    def test_glibc_floor_follows_non_weak_verneed_entries(self):
+        """Flags: none in VERNEED is a hard load requirement even when a symbol is weak; Flags: WEAK is not."""
+        cases = [
+            ("weak_verneed_ignored", """\
+Version symbols section '.gnu.version' contains 2 entries:
+  000:   0 (*local*)       3 (GLIBC_2.99)
+
+Version needs section '.gnu.version_r' contains 2 entries:
+  000000: Version: 1  File: libm.so.6  Cnt: 1
+  0x0010:   Name: GLIBC_2.35  Flags: none  Version: 4
+  0x0020: Version: 1  File: libc.so.6  Cnt: 3
+  0x0030:   Name: GLIBC_2.39  Flags: WEAK  Version: 3
+  0x0040:   Name: GLIBC_2.34  Flags: none  Version: 2
+  0x0050:   Name: GLIBC_PRIVATE  Flags: none  Version: 5
+""", "2.35"),
+            ("non_weak_verneed_kept", """\
+Version definition section '.gnu.version_d' contains 1 entry:
+  0x0010:   Name: GLIBC_2.99  Flags: none  Version: 9
+
+Version needs section '.gnu.version_r' contains 1 entry:
+  000000: Version: 1  File: libc.so.6  Cnt: 2
+  0x0010:   Name: GLIBC_2.39  Flags: none  Version: 3
+  0x0020:   Name: GLIBC_2.34  Flags: none  Version: 2
+""", "2.39"),
+        ]
+        for label, verinfo, expected in cases:
+            with self.subTest(label=label):
+                tools = self.root / f"tools-{label}"
+                tools.mkdir()
+                (tools / "readelf").write_text(f"#!/bin/sh\ncat <<'EOF'\n{verinfo}EOF\n")
+                (tools / "readelf").chmod(0o755)
+                done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})", f"bin-{label}"),
+                                             PATH=f"{tools}:{os.environ['PATH']}")
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn(f"needs glibc {expected} or later", self.contents(archive)["BUILD-INFO.txt"].decode())
+        # Real ELF linked with GNU ld for a weak symbol: if ld emits Flags: none for GLIBC_2.39, it must be kept.
+        if shutil.which("cc") and shutil.which("readelf"):
+            src = self.root / "weak.c"
+            prog = self.root / "weak-bin"
+            src.write_text(f'#include <stdio.h>\nextern int pidfd_getpid(int) __attribute__((weak));\n'
+                           f'int main(void) {{ puts("gaudium {VERSION} ({self.head[:12]})");'
+                           f' return pidfd_getpid ? (pidfd_getpid(0) < 0 ? 0 : 0) : 0; }}\n')
+            built = subprocess.run(["cc", src, "-o", prog], capture_output=True, text=True)
+            if built.returncode == 0:
+                info = subprocess.run(["readelf", "-W", "--version-info", prog],
+                                      env={**os.environ, "LC_ALL": "C"}, capture_output=True, text=True, check=True).stdout
+                if re.search(r"Name:\s+GLIBC_2\.39\s+Flags:\s+none\b", info):
+                    done, archive = self.package("--bin", prog)
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertIn("needs glibc 2.39 or later", self.contents(archive)["BUILD-INFO.txt"].decode())
 
     def test_a_native_binary_is_not_packed_as_an_ordinary_one(self):
+        done, archive = self.package("--bin", self.binary(f" ({self.head[:12]})"), builder=None)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("which is a cargo build, not the native build asked for", done.stderr)
         done, archive = self.package("--bin", self.binary(" (OpenRattle, unproved link)"))
         self.assertEqual(done.returncode, 1)
         self.assertIn("which is a native build, not the cargo build asked for", done.stderr)
@@ -212,7 +326,7 @@ class CargoArchive(Packaging):
         self.assertRegex(info, rf"(?m)^commit date +{date}$")
 
     def test_an_unknown_builder_is_refused(self):
-        done, _ = self.package("--builder", "other")
+        done, _ = self.package(builder="other")
         self.assertIn("--builder is cargo or native", done.stderr)
 
 
@@ -273,8 +387,7 @@ class NativeArchive(Packaging):
             record = build_record(self.engine, self.head)
         record["toolchain"]["source"]["commit"] = self.pinned
         manifest = self.engine.with_suffix(".json")
-        command = [self.checkout / "packaging/package-release.sh", "--builder", "native", "--bin", self.engine,
-                   "--sdk-version", "1.24.2-481"]
+        command = [self.checkout / "packaging/package-release.sh", "--bin", self.engine, "--sdk-version", "1.24.2-481"]
         env = {**os.environ, "RATTLE_HOME": str(self.home)}
 
         def package(out):
@@ -302,13 +415,15 @@ class NativeArchive(Packaging):
         self.assertNotIn(str(self.root), info)
         self.assertFalse(ORDINARY_ONLY & {line.split()[0] for line in info.splitlines() if line})
         for text in (install, (self.root / "one/RELEASE_NOTES.md").read_text()):
-            self.assertIn("**x86-64-v3** processor", text)
+            self.assertRegex(text, r"\*\*x86-64-v3\*\* processor")
             self.assertIn("unproved", text)
         # The same script and layout: only these files are added to those of the ordinary archive.
         self.engine.write_text(self.engine.read_text().replace(", OpenRattle, unproved link", ""))
-        command[1:3] = ["--builder", "cargo"]
+        command += ["--builder", "cargo"]
         self.assertEqual(package("ordinary").returncode, 0)
-        ordinary = self.contents(self.root / "ordinary" / f"{NAME}.tar.gz")
+        ordinary = self.contents(self.root / "ordinary" / f"{NAME}-cargo.tar.gz")
+        # One release carries both, under one text.
+        self.assertEqual(*((self.root / out / "RELEASE_NOTES.md").read_text() for out in ("one", "ordinary")))
         self.assertEqual({name for name in files if name not in ordinary},
                          {"BUILD-RECORD.json"} | {f"third_party/openrattle/{name}" for name in (
                              "LICENSE", "NOTICE", "NOTICE.repository", "library/third_party/one/LICENSE-MIT",

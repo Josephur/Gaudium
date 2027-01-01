@@ -45,7 +45,7 @@ use crate::engine::qwen4::direct::{decode::{early_vision, vision_site}, planner:
 use crate::engine::shared::spec::{LaneShare, SharedWidth};
 use super::{confidence::Expected, kept::{store_key, SAVED_GRID}};
 use crate::prompt_store::{Key, Store};
-use crate::verified::{q4_pair_slot, HbmCat};
+use crate::decisions::{q4_pair_slot, HbmCat};
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -84,7 +84,7 @@ impl Apart {
         self.shared.iter().map(|p| p.rows / self.slots as u64).collect()
     }
     /// Where the part of lane `lane` starts.
-    // TODO(rusty-bends-overhaul): the parts of two lanes, the staging and the places are disjoint.
+    // TODO(proof #1217): the parts of two lanes, the staging and the places are disjoint.
     fn at(&self, one: &Layout, lane: usize) -> u64 {
         one.bytes() + self.drafter[1] + lane as u64 * (one.own_bytes() + self.drafter[1])
     }
@@ -207,7 +207,7 @@ impl LanePlan {
 
     /// All that lane `lane` alone holds between two steps: its caches, its state for steps of either parity
     /// and what its drafter knows.
-    // TODO(rusty-bends-overhaul): no byte of another lane, of the staging or of a kept position.
+    // TODO(proof #1217): no byte of another lane, of the staging or of a kept position.
     fn own(&self, one: &Layout, model: Span, lane: usize) -> Result<Vec<Span>> {
         let mut all: BTreeMap<u64, u64> = self.lane_caches(one, lane)?.into_iter().map(|(_, at, n)| (at, n)).collect();
         // (the state of a chunk has a place for each side)
@@ -230,7 +230,7 @@ impl LanePlan {
     }
 
     /// The caches of the staging and of shelf `shelf`: the first rows of each.
-    // TODO(rusty-bends-overhaul): they lie behind every place and inside model_bytes(), no two alike.
+    // TODO(proof #1217): they lie behind every place and inside model_bytes(), no two alike.
     fn shelf_caches(&self, one: &Layout, shelf: u64) -> Result<Vec<(u64, u64, u64)>> {
         let mut at = self.layout_bytes(one) + self.places() * self.state + shelf * self.shelf;
         let of = |(from, _, bytes): (u64, u64, u64)| {
@@ -247,7 +247,7 @@ impl LanePlan {
     }
 
     /// What the lanes add to the memory plan of the one-lane load laid out as `one`.
-    // TODO(rusty-bends-overhaul): the lines add up to model_bytes() less the bytes of `one`.
+    // TODO(proof #1217): the lines add up to model_bytes() less the bytes of `one`.
     pub(super) fn lines(&self, one: &Layout) -> Vec<(HbmCat, &'static str, &'static str, u64)> {
         let kept = self.lanes as u64 * self.keep.slots;
         let places = (self.lanes as u64 + 1) * self.state;
@@ -278,14 +278,14 @@ impl LanePlan {
     }
 
     /// Rows of a chunk of the staged caches.
-    // TODO(rusty-bends-overhaul): whole KV chunks, at most CHUNKS of them cover the context.
+    // TODO(proof #1217): whole KV chunks, at most CHUNKS of them cover the context.
     fn chunk_rows(&self) -> u64 {
         chunk_rows(self.max_ctx())
     }
 
     /// The staging's state, with that of a chunk on side `side`, and its place number `n`. Prompts are
     /// paused and kept on multiples of 64 rows only, where no row of a chunk is pending.
-    // TODO(rusty-bends-overhaul): no state goes to a place behind another row.
+    // TODO(proof #1217): no state goes to a place behind another row.
     fn place(&self, one: &Layout, model: Span, n: u64, side: usize) -> Result<Vec<(Span, Span)>> {
         if n >= self.places() {
             return Err("no such place for a state".into());
@@ -309,7 +309,7 @@ impl LanePlan {
 
     /// Where lane `lane`'s kept prompts lie, for host memory: its own caches, and the state of each of
     /// its positions (whose bytes are the same from either side of the chunks).
-    // TODO(rusty-bends-overhaul): a slot's spans are its place, all of it and nothing else.
+    // TODO(proof #1217): a slot's spans are its place, all of it and nothing else.
     fn saved(&self, one: &Layout, model: Span, lane: usize, heads: u64) -> Result<LaneRows> {
         let caches: BTreeMap<u64, (u64, u64)> = self.lane_caches(one, lane)?.into_iter().map(|(from, to, n)| (from, (to, n))).collect();
         let place = |at: u64, bytes: u64| match caches.get(&at) {
@@ -324,7 +324,7 @@ impl LanePlan {
 
     /// What a file holds of a lane's prompt. (Its state is what the staging leaves behind a prompt tile,
     /// less than the one-lane load keeps, so those have files of their own.)
-    // TODO(rusty-bends-overhaul): the same for any number of lanes and any context.
+    // TODO(proof #1217): the same for any number of lanes and any context.
     fn contents(&self, one: &Layout, model: Span, heads: u64) -> Result<Contents> {
         let LaneRows { rows, slots, .. } = self.saved(one, model, 0, heads)?;
         let state = slots.into_iter().next().ok_or("a lane keeps no position")?;
@@ -379,7 +379,7 @@ fn chunk(row: usize) -> usize {
 
 /// The form of [`LanePlan::pairs`] that puts the state behind `rows` rows where a step of parity `odd`
 /// reads it.
-// TODO(rusty-bends-overhaul): the side is the one the step's `cs_in` binds, and the chunk's the one the
+// TODO(proof #1217): the side is the one the step's `cs_in` binds, and the chunk's the one the
 // staging's last tile wrote.
 fn landing(odd: bool, rows: usize) -> usize {
     2 + 2 * usize::from(q4_pair_slot(false, odd)) + chunk(rows)
@@ -469,11 +469,11 @@ fn plans_within(limit: u64, spec: &ModelSpec, lanes: u64, ctx: u64, wide: bool, 
         }
     }
     let arena = command_arena(true, limit, |arena| Ok(memory(&plans, arena)?.planned()))?;
-    // TODO(rusty-bends-overhaul): room for the groups never takes a load past the limit.
+    // TODO(proof #1217): room for the groups never takes a load past the limit.
     let roomy = with(&plans, arena, grouped)?;
     let ordered = roomy.planned() <= limit;
     let (memory, room) = if ordered { (Memory { ordered, ..roomy }, grouped) } else { (memory(&plans, arena)?, 0) };
-    // TODO(rusty-bends-overhaul): the rows that wait for the drafters are the last to get room: no context,
+    // TODO(proof #1217): the rows that wait for the drafters are the last to get room: no context,
     // tile or kept position is left out for them.
     let waiting = |plan: &mut LanePlan, bytes| {
         if let Decode::Apart(apart) = &mut plan.decode {
@@ -518,7 +518,7 @@ pub(super) const OWN: [u64; 4] = [4, 1, 8, 2];
 const SHARED: [u64; 3] = [1, 2, 4];
 /// Those of `shared` that a load may miss: the narrowest serves the lanes that do not draft, and the widest
 /// those that do.
-// TODO(rusty-bends-overhaul): never the narrowest or the widest.
+// TODO(proof #1217): never the narrowest or the widest.
 fn spare(shared: &[u64]) -> Vec<u64> {
     let [least, most] = [shared.iter().min(), shared.iter().max()];
     shared.iter().copied().filter(|t| Some(t) != least && Some(t) != most).collect()
@@ -536,7 +536,7 @@ pub(in crate::engine::qwen4::direct) const DRAFTS: [u64; 3] = [
 /// Rows a lane wants of its next verify step. `drafts`: the drafter's, the last token first (empty: it
 /// has not run behind this row yet, and the step that lets it repeats the token); `best`: the rows it
 /// holds worth verifying; `widths`: the drafts the request may have; `left`: the tokens it still takes.
-// TODO(rusty-bends-overhaul): 1, 2, 4 or 8 rows, and one of a request that may have no drafts.
+// TODO(proof #1217): 1, 2, 4 or 8 rows, and one of a request that may have no drafts.
 fn wanted(drafts: &[i32], best: usize, widths: &[u64], left: usize) -> Result<usize> {
     let most = allowed(drafts, best, widths, left);
     if !VERIFY.contains(&(most as u64)) {
@@ -553,12 +553,12 @@ fn admitted(prompt: &[u32], p: &GenParams, max_ctx: usize) -> std::result::Resul
 
 /// The drafts the steps of a load verify, from the rows each has of a lane: the steps its lanes share,
 /// and those of one that writes alone. None: nothing drafts.
-// TODO(rusty-bends-overhaul): exactly the loaded steps of more than one row, each once.
+// TODO(proof #1217): exactly the loaded steps of more than one row, each once.
 fn drafts_of(shared: &[u64], own: &[u64]) -> Vec<u64> {
     DRAFTS.into_iter().filter(|k| shared.iter().chain(own).any(|t| *t == k + 1)).collect()
 }
 
-// TODO(rusty-bends-overhaul): a paired load must verify four rows per lane
+// TODO(proof #1217): a paired load must verify four rows per lane
 // even when both lanes write together. A private step alone cannot do that.
 fn loaded_drafts(shared: &[u64], own: &[u64], fixed: bool) -> Result<Vec<u64>> {
     if fixed {
@@ -570,7 +570,7 @@ fn loaded_drafts(shared: &[u64], own: &[u64], fixed: bool) -> Result<Vec<u64>> {
     Ok(drafts_of(shared, own))
 }
 
-// TODO(rusty-bends-overhaul): when fewer than four rows fit, a fixed K=3
+// TODO(proof #1217): when fewer than four rows fit, a fixed K=3
 // pair takes one real row, never an adaptive K=1 step.
 fn permitted_step(fixed: bool, rows: usize) -> bool {
     !fixed || matches!(rows, 1 | 4)
@@ -598,12 +598,12 @@ fn allowed(drafts: &[i32], best: usize, widths: &[u64], left: usize) -> usize {
         _ if left < 2 => 1,
         &[k] => k as usize + 1,
         _ if drafts.is_empty() => 2,
-        _ => best,
+        _ => best.min(widths.iter().max().map_or(1, |&k| k as usize + 1)),
     }
 }
 
 /// The rows a lane verifies when it may have `t`: its last token, then drafts.
-// TODO(rusty-bends-overhaul): they start with the last token and are no more than `t`.
+// TODO(proof #1217): they start with the last token and are no more than `t`.
 fn verify_block(last: i32, drafts: &[i32], widths: &[u64], left: usize, t: usize) -> Result<Vec<i32>> {
     let most = allowed(drafts, t, widths, left).min(t);
     if most == 1 {
@@ -620,7 +620,7 @@ fn verify_block(last: i32, drafts: &[i32], widths: &[u64], left: usize, t: usize
 
 /// Which of the steps of `rows` rows a lane takes when `want` are wanted and `room` are left: the
 /// narrowest that has them all, or else the widest.
-// TODO(rusty-bends-overhaul): the step ends inside the context.
+// TODO(proof #1217): the step ends inside the context.
 fn fitting(rows: impl Iterator<Item = usize> + Clone, want: usize, room: usize) -> Option<usize> {
     let rows = rows.filter(|&t| t <= room);
     rows.clone().filter(|&t| t >= want).min().or(rows.max())
@@ -628,7 +628,7 @@ fn fitting(rows: impl Iterator<Item = usize> + Clone, want: usize, room: usize) 
 
 /// What a lane may have in a step that lanes share, and the rows that step must have at least.
 /// `expected`: what its drafter promises.
-// TODO(rusty-bends-overhaul): a lane without drafts has one row, one whose request named their number
+// TODO(proof #1217): a lane without drafts has one row, one whose request named their number
 // has all of them, and the step of one that drafts has two rows, which its drafter runs behind.
 fn share(drafts: &[i32], expected: &Expected, widths: &[u64], left: usize) -> (LaneShare, usize) {
     match allowed(drafts, expected.len(), widths, left) {
@@ -645,7 +645,7 @@ fn share(drafts: &[i32], expected: &Expected, widths: &[u64], left: usize) -> (L
 
 /// The steps of `rows` rows a lane that have the `need` some lane needs and no more than `room`. The
 /// drafters run behind a step of more than one row: where nobody drafts it is that.
-// TODO(rusty-bends-overhaul): every option has the rows each lane needs and ends inside the context.
+// TODO(proof #1217): every option has the rows each lane needs and ends inside the context.
 fn options(rows: impl Iterator<Item = usize>, need: usize, room: usize) -> Vec<usize> {
     rows.filter(|&t| t >= need && t <= room && (need > 1 || t == 1)).collect()
 }
@@ -653,7 +653,7 @@ fn options(rows: impl Iterator<Item = usize>, need: usize, room: usize) -> Vec<u
 /// The step without drafts that lanes which need a step of `need` rows may take instead, as
 /// [`SharedWidth::drafts`] names it: the own one of a lane that writes alone, or that of the steps they
 /// share. `None`: nobody drafts, there is none, or a step of the lane's own (`own`: their rows) has drafts.
-// TODO(rusty-bends-overhaul): a step of one row that is loaded, and one that ends inside the context.
+// TODO(proof #1217): a step of one row that is loaded, and one that ends inside the context.
 fn plain_step(own: &[usize], mut shared: impl Iterator<Item = usize>, need: usize, room: usize) -> Option<usize> {
     if need < 2 || room == 0 || own.iter().any(|&t| t > 1) {
         return None;
@@ -662,14 +662,6 @@ fn plain_step(own: &[usize], mut shared: impl Iterator<Item = usize>, need: usiz
         return Some(SharedWidth::OWN_ROW);
     }
     shared.any(|t| t == 1).then_some(1)
-}
-
-/// Whether the program that lists a step's rows found no room beside all others: neither its commands, nor its
-/// code, which goes to the top of the command pages.
-// TODO(rusty-bends-overhaul): only what the session refuses before it changes anything counts; an upload or a check that failed ends the load.
-fn no_room_for_lists(e: &str) -> bool {
-    const CODE: [&str; 2] = ["shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window"];
-    short_of_pages(e) || !e.contains(super::super::cleanup::ALSO) && CODE.iter().any(|c| e.contains(c))
 }
 
 /// The bytes of the drafter of `cfg` at its context (`None`: it has none).
@@ -781,7 +773,7 @@ impl Setup {
 /// The next tile of a lane's prompt from row `pos` and the prompt rows in it: the one a one-lane load
 /// reads ([`request::prompt_block`]), but the last rows of a prompt take a padded tile that commits
 /// its state, never one of 8 rows, which leaves its rows to replay.
-// TODO(rusty-bends-overhaul): every tile commits, starts on a multiple of 64 and ends there or at
+// TODO(proof #1217): every tile commits, starts on a multiple of 64 and ends there or at
 // the prompt's end, and none runs past the context.
 fn lane_block(prompt: &[i32], pos: usize, limit: usize, widths: &[usize], keep: Option<usize>, edge: usize) -> Result<(Vec<i32>, usize)> {
     let left = prompt.len().checked_sub(pos).filter(|&n| n > 0).ok_or("a prompt tile behind its prompt")?;
@@ -908,7 +900,7 @@ fn clear_spans(s: &mut Session<'_, '_>, zero: Span, spans: &[Span], what: &str) 
 }
 
 /// Per-lane non-finite spoil/soundness state owned by [`Lanes`].
-// TODO(rusty-bends-overhaul): a lane is sound only while every row written to it since it was
+// TODO(proof #1217): a lane is sound only while every row written to it since it was
 // cleared had finite scores, or none; clearing a sound lane is a no-op and clearing an unsound
 // lane runs the clear callback once before marking it sound again.
 struct LaneSpoil {
@@ -1035,7 +1027,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
         let fixed = cfg.spec.as_ref().is_some_and(|s| s.draft_k == [3]);
         let wanted: [&[u64]; 2] = if !fixed && matches!(decoder, Decoder::Apart(..)) { [&OWN, &spare] } else { [&[], &[]] };
         let loaded = model.add_parts(setup, Some(wanted), &mut |model, loaded, part| {
-            // TODO(rusty-bends-overhaul): a position's row adds its values in the same order in a prompt tile
+            // TODO(proof #1217): a position's row adds its values in the same order in a prompt tile
             // and in a reply step ([`Resident::add_width`]), or nothing is loaded.
             if !loaded.contains(&RING) {
                 return Err(format!("no room for the {RING}-row prompt programs beside {} lanes{}", plan.lanes, direct_lanes::pool_note(model.session.s)).into());
@@ -1088,10 +1080,10 @@ impl<'a, 'b> Lanes<'a, 'b> {
         // (a program takes its rows from one allocation and leaves the lists in another)
         let of = |rows: &Span| Ok((lists, *rows, lists.span().subspan(0, rows.bytes() / (2 * VOCAB as u64) * LIST_BYTES)?));
         let launches = listed.iter().map(of).collect::<Result<Vec<_>>>()?;
-        // TODO(rusty-bends-overhaul): the lists come behind all else a load has, and a load never fails for want of command pages for them.
+        // TODO(proof #1217): the lists come behind all else a load has, and a load never fails for want of command pages for them.
         let lister = match Lister::build(s.s, &cfg.kernels_dir, VOCAB as u32, &launches) {
             Ok(lister) => lister,
-            Err(e) if no_room_for_lists(&e.to_string()) => {
+            Err(e) if no_room(&e.to_string()) => {
                 eprintln!("[gaudium] Qwen4 Direct lanes: no room in the command pages for the lists of a step's rows ({} free): a request that picks from them reads whole rows", s.s.free_command_pages());
                 listed.clear();
                 Lister::none()
@@ -1170,7 +1162,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// Adds the step of `t` rows of every lane, with the drafters behind it, or nothing where the command
     /// pages do not hold both.
-    // TODO(rusty-bends-overhaul): a step that is left out leaves no program behind, and the steps stay in
+    // TODO(proof #1217): a step that is left out leaves no program behind, and the steps stay in
     // the order of their rows.
     fn shared_step(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &'b Apart, libs: &[Library], shared: &mut Shared<'b>, t: u64) -> Result<()> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
@@ -1202,7 +1194,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// Adds what brings the rows of steps without drafts to the drafters, or nothing where the command pages
     /// do not hold it.
-    // TODO(rusty-bends-overhaul): one that is left out leaves no program behind.
+    // TODO(proof #1217): one that is left out leaves no program behind.
     fn feed(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &Apart, turns: &[Turn<'b>], shared: &mut Shared<'b>) -> Result<()> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
         let Resident { session: s, draft: Proposer::Flash(staging), .. } = model else { return Err("lanes that draft without a drafter".into()) };
@@ -1238,7 +1230,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// Adds the verify steps of `t` rows of a lane that writes alone, with their drafter, for every lane or
     /// for none: `false` where the command pages do not hold them.
-    // TODO(rusty-bends-overhaul): a width that is left out leaves no program behind.
+    // TODO(proof #1217): a width that is left out leaves no program behind.
     fn own_step(model: &mut Resident<'a, 'b>, setup: &'b Setup, apart: &Apart, turns: &mut [Turn<'b>], t: u64) -> Result<bool> {
         let (one, drafter) = (&setup.plans[0].layout, setup.draft.as_ref().ok_or("lanes that draft without a drafter")?);
         let Resident { session: s, draft: Proposer::Flash(staging), .. } = model else { return Err("lanes that draft without a drafter".into()) };
@@ -1281,7 +1273,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// Before the staging takes the rows of another prompt: it has no row that is not finite behind them,
     /// where the tiles read whole chunks ([`super::old_rows`]).
-    // TODO(rusty-bends-overhaul): behind a tile whose scores are not finite, no prompt of another lane
+    // TODO(proof #1217): behind a tile whose scores are not finite, no prompt of another lane
     // is read before the rows are cleared.
     fn sound_staging(&mut self) -> Result<()> {
         if !self.model.session.old_rows.bad() {
@@ -1300,7 +1292,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// The rows of the last step or tile whose scores are not finite are those of these lanes. (A shared
     /// step may have more slots than there are lanes.)
-    // TODO(rusty-bends-overhaul): a lane is sound only while every row written to it since it was cleared
+    // TODO(proof #1217): a lane is sound only while every row written to it since it was cleared
     // had finite scores, or none.
     fn spoil(&mut self, rows: Vec<(usize, usize)>) {
         self.spoil.spoil(rows);
@@ -1352,7 +1344,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
 
     /// The scores of the last verify step of lane `lane`, all rows of the step, which of them is the lane's
     /// first, and how many the lane has. `row`: one of the lane's.
-    // TODO(rusty-bends-overhaul): the rows named are the lane's own.
+    // TODO(proof #1217): the rows named are the lane's own.
     fn verified(&self, lane: usize, row: usize) -> Result<(Span, usize, usize)> {
         let Decoder::Apart(turns, Shared { steps, .. }) = &self.decoder else { return Err("lanes without verify steps".into()) };
         let turn = turns.get(lane).ok_or("no such lane")?;
@@ -1417,7 +1409,7 @@ impl LaneEngine for Lanes<'_, '_> {
     // the lanes that write are on one side between two rounds, and one that joins lands there. Where
     // drafts give less than they cost ([`SharedWidth::drafts`]) nobody drafts for a while, and a lane alone
     // whose own steps have no room for drafts takes the shared one while that pays.
-    // TODO(rusty-bends-overhaul): the step starts at each lane's own row with its last token and ends
+    // TODO(proof #1217): the step starts at each lane's own row with its last token and ends
     // inside the context, and what the staging expects next stays with it.
     fn verify(&mut self, asks: &[Ask<'_>], parked: &[u32]) -> Result<Vec<Verified>> {
         self.lister.stale();
@@ -1471,6 +1463,8 @@ impl LaneEngine for Lanes<'_, '_> {
         for ((ask, widths), most) in asks.iter().zip(&widths).zip(most) {
             let drafts = &turns[ask.lane].next.tokens;
             let mut input = verify_block(ask.last, drafts, widths, ask.left, most)?;
+            // (rows behind the number of drafts the request takes are no rows of it)
+            input.truncate(ask.params.draft_tokens.most().saturating_add(1));
             // (a lane whose drafter has not run yet repeats its last token)
             ask.preview(if drafts.is_empty() { &[] } else { &input })?;
             used.push(input.len());
@@ -1632,7 +1626,7 @@ impl LaneEngine for Lanes<'_, '_> {
         len
     }
 
-    // TODO(rusty-bends-overhaul): between two tiles of a lane its cursor, state and embedding
+    // TODO(proof #1217): between two tiles of a lane its cursor, state and embedding
     // context are those behind the same rows.
     fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, _stride: Stride, keep: Option<usize>) -> Result<usize> {
         let prompt: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
@@ -1758,7 +1752,7 @@ impl LaneEngine for Lanes<'_, '_> {
         direct_host::with_copies(s.s, &[s.buf.model], &|| lease.verify(), work)
     }
 
-    // TODO(rusty-bends-overhaul): a lane that reads no token writes a row behind those it keeps, the
+    // TODO(proof #1217): a lane that reads no token writes a row behind those it keeps, the
     // last of the context at most, which no request goes on from.
     fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], _need_logits: bool) -> Result<()> {
         let b = self.plan.lanes;
@@ -1843,7 +1837,7 @@ impl LaneEngine for Lanes<'_, '_> {
         // Check every `pick == 0` slot so a non-finite copy into `Values` on an idle or padding
         // slot still soils `Values` and spoils its lane: read the full `2 * VOCAB` row for `live`
         // active lanes and only the first `CACHE_LINE` (128 B) for idle/padding slots.
-        // TODO(rusty-bends-overhaul): every slot of `step_parked` is checked on `pick == 0` so
+        // TODO(proof #1217): every slot of `step_parked` is checked on `pick == 0` so
         // `Values` stays finite, with full-row reads restricted to `live` active lanes.
         let bad = s.not_finite(
             &self.picks,
@@ -1858,7 +1852,7 @@ impl LaneEngine for Lanes<'_, '_> {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): a token read off the card is one of the vocabulary.
+    // TODO(proof #1217): a token read off the card is one of the vocabulary.
     fn argmax_batch(&mut self) -> Result<Vec<u32>> {
         let b = self.plan.lanes;
         let tokens = match self.out {
@@ -1911,7 +1905,7 @@ impl LaneEngine for Lanes<'_, '_> {
         self.check_steer_fault()
     }
 
-    // TODO(rusty-bends-overhaul): the loop reads all it takes from a step or a tile before it says so here,
+    // TODO(proof #1217): the loop reads all it takes from a step or a tile before it says so here,
     // and no lane's drafts or rows for its drafter wait behind the step.
     fn release_step(&mut self) {
         let drafting = matches!(&self.decoder, Decoder::Apart(turns, _) if turns.iter().any(|t| t.behind.is_some() || t.row.is_some()));
@@ -1936,7 +1930,7 @@ impl LaneEngine for Lanes<'_, '_> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a request starts in a sound lane, before any row comes back into it.
+    // TODO(proof #1217): a request starts in a sound lane, before any row comes back into it.
     fn lane_starts(&mut self, lane: usize, request: &mut ServerLane<u32>) -> Result<()> {
         self.check_steer_fault()?;
         if let Err(e) = admitted(&request.prompt, &request.params, self.max_ctx()) {
@@ -2150,7 +2144,7 @@ impl LaneServer for Server<'_, '_> {
     fn step_lanes(&mut self, admits: Vec<BatchLaneAdmit>, cancels: &[usize], host: HostRows<'_>) -> Stepped {
         self.engine.check_steer_fault()?;
         let done = self.lanes.step(&mut self.engine, admits, cancels, host);
-        // TODO(rusty-bends-overhaul): behind a failed step of the lanes nobody reads its workspace (behind
+        // TODO(proof #1217): behind a failed step of the lanes nobody reads its workspace (behind
         // any other the lanes say when: [`LaneEngine::lanes_stepped`]).
         if done.is_err() {
             self.engine.running = None;
@@ -2226,7 +2220,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
 
 /// `cfg` with the shelves it asks for settled, as its worker is told them: a worker decides nothing about
 /// them.
-// TODO(rusty-bends-overhaul): the worker's plan of this configuration is the parent's of `cfg`.
+// TODO(proof #1217): the worker's plan of this configuration is the parent's of `cfg`.
 pub(crate) fn told(cfg: &EngineConfig, profile: bool) -> Answered<EngineConfig> {
     let shelves = if cfg.park.is_some() { planned(cfg, &model_spec(cfg)?.0, profile)?.0.park_told } else { cfg.park_told };
     Ok(with_told(cfg, shelves))
@@ -2307,16 +2301,6 @@ mod tests {
         assert_eq!(wanted(&[1; 8], 8, &ks, 12).unwrap(), 4);
         assert_eq!(wanted(&[1; 8], 8, &ks, 1).unwrap(), 1);
         assert_eq!(loaded_drafts(&[1, 2, 8], &OWN, false).unwrap(), DRAFTS);
-    }
-
-    #[test]
-    fn a_load_goes_on_without_lists_only_where_they_find_no_room() {
-        let full = ["shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window", "insufficient free shared HBM command pages"];
-        assert!(full.iter().all(|e| no_room_for_lists(e)));
-        let broken = ["kernel code readback mismatch", "upload kernel code: DMA timed out", "invalid packet length or count", "release a list: a program is lost"];
-        assert!(!broken.iter().any(|e| no_room_for_lists(e)));
-        let lost = super::super::super::cleanup::finish::<()>(Err(full[2].into()), "release a list", Err("a program is lost".into())).unwrap_err();
-        assert!(!no_room_for_lists(&lost.to_string()));
     }
 
     /// The targets of copies, those that several of them write once.
@@ -2850,7 +2834,7 @@ mod tests {
         assert_eq!((c.max_ctx, c.direct_tall, c.prefix_slots), (32_768, Some(true), 3));
         assert!(memory.planned() <= hbm_limit().unwrap());
         // places for parked prompts come behind all of that, as many as their bytes and the card hold
-        let park = Some(crate::prefix_park::Config { bytes: 4 << 30, rows: 16_384, copy: Default::default() });
+        let park = Some(crate::prefix_park::Config { bytes: 4 << 30, rows: 16_384 });
         let (c, parked, _) = planned(&EngineConfig { park, ..cfg(16, 32_768, 3) }, &spec, false).unwrap();
         let (n, rows) = c.park_told.unwrap();
         assert!(n > 0 && rows == 16_384 && parked.planned() <= hbm_limit().unwrap() && parked.planned() - memory.planned() <= 4 << 30, "{n}");

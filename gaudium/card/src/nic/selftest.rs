@@ -9,15 +9,12 @@
 //! ([`super::twin`]). It prints the cycles each request took on
 //! its core (976 MHz), which is what the features' time on a core is made of.
 
-use std::sync::Arc;
-
+use super::cores::CoreLink;
 use super::layout as fw;
 use super::twin::{self, KeyRun, RadarShape, Summary};
 use super::wire::{self, Piece, ProbeSetup, RadarSetup, WatchdogSetup};
 use crate::fp8::{e4m3_to_f32, f32_to_bf16_rne};
-use crate::synapse::device::HpuDevice;
-use crate::synapse::ffi::SynapseApi;
-use crate::verified::{self as v, HbmCat};
+use crate::decisions as v;
 
 /// The command-line mode.
 pub const FLAG: &str = "--nic-selftest";
@@ -79,7 +76,31 @@ enum Keys {
     Packed,
 }
 
-/// Device memory of the test: the keys' arena, the summary buffer and the query block.
+/// Device memory as the checks use it: whole transfers to and from addresses inside the test's own buffers.
+pub trait Memory {
+    /// Asked before every request to a core, when the one before is done: an error ends the test there.
+    fn may_go_on(&mut self) -> Result<(), String>;
+    fn write(&mut self, bytes: &[u8], addr: u64) -> Result<(), String>;
+    fn read(&mut self, addr: u64, out: &mut [u8]) -> Result<(), String>;
+}
+
+/// The buffers of the test, in the order of [`Places`]: a name and the bytes of each. The keys' arena is wide
+/// enough to hold the end of an address window. `watchdog`: with the rows the watchdog's core scans.
+pub fn buffers(watchdog: bool) -> [(&'static str, u64); 6] {
+    [
+        ("keys", 2 * fw::WIN_SPAN),
+        ("summaries", v::nc_rows_bytes(fw::MAX_CHUNKS, v::rd_row_bytes(4, 256, fw::EXP_PAD))),
+        ("queries", 4 * 6 * 16 * 256 * 2),
+        ("weights", 8 * 5120),
+        ("hidden rows", 32 * 5120 * 2),
+        ("logits", if watchdog { v::nc_rows_bytes(WD_ROWS, v::nc_bf16_row(WD_ELEMS)) } else { 0 }),
+    ]
+}
+
+/// The address of each of [`buffers`].
+pub type Places = [u64; 6];
+
+/// Device memory of the radar's checks: the keys' arena, the summary buffer and the query block.
 #[derive(Clone, Copy)]
 struct Room {
     arena: u64,
@@ -90,7 +111,7 @@ struct Room {
 
 /// Checks summaries of `pos` positions and the scores against them. `full`: also the time of a
 /// step's scores with every summary of the table present.
-fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, pos: usize, full: bool, room: Room, rng: &mut Rng) -> Result<(), String> {
+fn radar_pass(mem: &mut dyn Memory, core: &mut CoreLink, keys: Keys, pos: usize, full: bool, room: Room, rng: &mut Rng) -> Result<(), String> {
     let Room { arena, arena_bytes, sum_addr, qb_addr } = room;
     let (nkv, dh, gq, trows) = (4usize, 256usize, 6usize, 16usize);
     let packed = keys == Keys::Packed;
@@ -117,6 +138,7 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
         packed,
     };
     let setup = RadarSetup { shape: shape.clone(), cap: fw::MAX_CHUNKS, sum_addr };
+    mem.may_go_on()?;
     setup.configure(core)?;
     let row1 = if packed { dh } else { dh * elem };
     let (head_bytes, step_bytes) = (pos * row1, if packed { 2 * pos } else { 0 });
@@ -149,11 +171,11 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
             if !across {
                 at += head_bytes as u64;
             }
-            dev.copy_h2d_sync(&bytes, addr).map_err(|e| format!("upload keys: {e}"))?;
+            mem.write(&bytes, addr).map_err(|e| format!("upload keys: {e}"))?;
             // a step is a 127th of the largest value of its row
             let steps: Vec<u8> = (0..step_bytes / 2).flat_map(|_| f32_to_bf16_rne(rng.value().abs() / 24.0).to_le_bytes()).collect();
             if packed {
-                dev.copy_h2d_sync(&steps, steps_at).map_err(|e| format!("upload steps: {e}"))?;
+                mem.write(&steps, steps_at).map_err(|e| format!("upload steps: {e}"))?;
             }
             let ps = cut(addr, steps_at, g)?;
             crossed += if across { ps.len() - 1 } else { 0 };
@@ -168,6 +190,7 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
             steps_at += step_bytes as u64;
             list.extend(ps);
         }
+        mem.may_go_on()?;
         let ack = wire::radar_chunk(core, chunk, &list)?;
         cyc += u64::from(ack.value);
         let runs: Vec<KeyRun> = data.iter().map(|(head, chan, bytes, steps)| KeyRun { head: *head, chan: *chan, bytes, steps }).collect();
@@ -177,7 +200,7 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
         }
         // the row the core wrote, read back from device memory
         let mut row = vec![0u8; shape.row_bytes() as usize];
-        dev.copy_d2h_sync(sum_addr + v::nc_row_off(chunk, shape.row_bytes()), &mut row)
+        mem.read(sum_addr + v::nc_row_off(chunk, shape.row_bytes()), &mut row)
             .map_err(|e| format!("read a summary back: {e}"))?;
         let got: Vec<i8> = row[..nkv * dh].iter().map(|&b| b as i8).collect();
         if got != want.row || row[nkv * dh..nkv * dh + nkv] != want.exps[..] {
@@ -199,8 +222,9 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
     );
     // queries: every row of a 16-row step
     let qb = if elem == 2 { rng.bf16(nkv * gq * trows * dh) } else { rng.bytes(nkv * gq * trows * dh) };
-    dev.copy_h2d_sync(&qb, qb_addr).map_err(|e| format!("upload queries: {e}"))?;
+    mem.write(&qb, qb_addr).map_err(|e| format!("upload queries: {e}"))?;
     for rows in [vec![0u32], vec![3, 7, 15], (0..16).collect::<Vec<u32>>()] {
+        mem.may_go_on()?;
         let (got, gmax, ack) = wire::radar_score(core, qb_addr, trows as u64, &rows, 10)?;
         let list: Vec<usize> = rows.iter().map(|&r| r as usize).collect();
         let cs: Vec<Option<&Summary>> = (0..10).map(|c| sums.get(c)).collect();
@@ -226,11 +250,14 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
     }
     let t0 = std::time::Instant::now();
     for chunk in 8..fw::MAX_CHUNKS {
+        mem.may_go_on()?;
         wire::radar_chunk(core, chunk, &list)?;
     }
     let fill_s = t0.elapsed().as_secs_f64();
     let rows: Vec<u32> = (0..16).collect();
+    mem.may_go_on()?;
     let (_, _, a16) = wire::radar_score(core, qb_addr, trows as u64, &rows, fw::MAX_CHUNKS)?;
+    mem.may_go_on()?;
     let (_, _, a1) = wire::radar_score(core, qb_addr, trows as u64, &[15], fw::MAX_CHUNKS)?;
     println!(
         "NIC SELFTEST radar {name}: {} more summaries in {fill_s:.2} s ({:.3} ms each with the host round trip); scores of all {} chunks: {:.3} ms for 16 step rows, {:.3} ms for one; {} elements saturated in all",
@@ -244,17 +271,19 @@ fn radar_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, keys: Keys, po
     Ok(())
 }
 
-fn probe_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, w_addr: u64, tap_addr: u64, rng: &mut Rng) -> Result<(), String> {
+fn probe_pass(mem: &mut dyn Memory, core: &mut CoreLink, w_addr: u64, tap_addr: u64, rng: &mut Rng) -> Result<(), String> {
     let (probes, hidden, trows, x_base) = (8u64, 5120u64, 32usize, 128);
     let weights: Vec<u8> = rng.bytes((probes * hidden) as usize);
-    dev.copy_h2d_sync(&weights, w_addr).map_err(|e| format!("upload weights: {e}"))?;
+    mem.write(&weights, w_addr).map_err(|e| format!("upload weights: {e}"))?;
     let stride = v::nc_bf16_row(hidden);
     let tap = rng.bf16(trows * hidden as usize);
-    dev.copy_h2d_sync(&tap, tap_addr).map_err(|e| format!("upload hidden rows: {e}"))?;
+    mem.write(&tap, tap_addr).map_err(|e| format!("upload hidden rows: {e}"))?;
     let setup = ProbeSetup { probes, hidden, x_base, w_addr };
+    mem.may_go_on()?;
     setup.configure(core)?;
     let w: Vec<i8> = weights.iter().map(|&b| b as i8).collect();
     for rows in [vec![0u32], vec![31, 2, 17], (0..16).collect::<Vec<u32>>(), (0..32).collect::<Vec<u32>>()] {
+        mem.may_go_on()?;
         let (got, ack) = setup.step(core, tap_addr, stride, &rows)?;
         let xr: Vec<&[u8]> = rows
             .iter()
@@ -288,7 +317,7 @@ fn probe_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, w_addr: u64, t
 const WD_ELEMS: u64 = 248_320;
 const WD_ROWS: u64 = 16;
 
-fn watchdog_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, addr: u64, rng: &mut Rng) -> Result<(), String> {
+fn watchdog_pass(mem: &mut dyn Memory, core: &mut CoreLink, addr: u64, rng: &mut Rng) -> Result<(), String> {
     let stride = v::nc_bf16_row(WD_ELEMS);
     let setup = WatchdogSetup { elems: WD_ELEMS, stride };
     let mut buf = rng.bf16((WD_ROWS * WD_ELEMS) as usize);
@@ -303,9 +332,11 @@ fn watchdog_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, addr: u64, 
         let at = r * WD_ELEMS as usize * 2 + 2 * e;
         buf[at..at + 2].copy_from_slice(&bits.to_le_bytes());
     }
-    dev.copy_h2d_sync(&buf, addr).map_err(|e| format!("upload the watchdog's rows: {e}"))?;
+    mem.write(&buf, addr).map_err(|e| format!("upload the watchdog's rows: {e}"))?;
+    mem.may_go_on()?;
     setup.configure(core)?;
     for rows in [vec![0u32], vec![3], vec![1, 2, 4], vec![5], (0..WD_ROWS as u32).collect::<Vec<_>>()] {
+        mem.may_go_on()?;
         let (found, ack) = setup.scan(core, addr, &rows)?;
         let data: Vec<&[u8]> = rows.iter().map(|&r| &buf[(r as u64 * stride) as usize..((r as u64 * stride) + 2 * WD_ELEMS) as usize]).collect();
         let (bad, first) = twin::nonfinite(&data, WD_ELEMS as usize);
@@ -322,90 +353,96 @@ fn watchdog_pass(dev: &HpuDevice, core: &mut super::cores::CoreLink, addr: u64, 
     Ok(())
 }
 
-/// Runs the self-check. Needs `--no-comm-layer --nic-firmware <image>` in front.
-pub fn run() -> Result<(), String> {
-    if super::start::started().is_none() {
-        return Err(format!("{FLAG} needs {} <image> (and --no-comm-layer) before it", super::start::FLAG));
-    }
-    let api = Arc::new(SynapseApi::load_default().map_err(|e| e.to_string())?);
-    let mut dev = HpuDevice::open_gaudi2(api).map_err(|e| e.to_string())?;
-    let cores = dev.nic_cores().cloned().ok_or("the engine's firmware does not answer on the NIC cores")?;
-    let (radar, probes) = match (cores.radar, cores.probes) {
-        (Some(r), Some(p)) => (r, p),
-        _ => return Err("one of the two cores with a role does not answer".into()),
-    };
-    // planned, then allocated: a key arena wide enough to hold a window end, the summary buffer
-    // of a full radar, a query block, the probe weights and a step's hidden rows
-    let arena_bytes = 2 * fw::WIN_SPAN;
-    let sum_bytes = v::nc_rows_bytes(fw::MAX_CHUNKS, v::rd_row_bytes(4, 256, fw::EXP_PAD));
-    let (qb_bytes, w_bytes, tap_bytes) = (4 * 6 * 16 * 256 * 2u64, 8 * 5120u64, 32 * 5120 * 2u64);
-    // the watchdog's rows, when its core answers
-    let wd_bytes = if cores.watchdog.is_some() { v::nc_rows_bytes(WD_ROWS, v::nc_bf16_row(WD_ELEMS)) } else { 0 };
-    let planned = arena_bytes + sum_bytes + qb_bytes + w_bytes + tap_bytes + wd_bytes + 4096;
-    dev.check_plan_fits(planned, 64 << 20).map_err(|e| e.to_string())?;
-    let mut alloc = |bytes: u64, label: &str| dev.dmalloc(bytes, HbmCat::CatOther, label).map_err(|e| e.to_string());
-    let arena = alloc(arena_bytes, "nic_selftest_keys")?;
-    let sum_addr = alloc(sum_bytes, "nic_selftest_summaries")?;
-    let qb_addr = alloc(qb_bytes, "nic_selftest_queries")?;
-    let w_addr = alloc(w_bytes, "nic_selftest_weights")?;
-    let tap_addr = alloc(tap_bytes, "nic_selftest_hidden")?;
-    let wd_addr = if wd_bytes > 0 { Some(alloc(wd_bytes, "nic_selftest_logits")?) } else { None };
-    dev.seal_with_shared_workspace(4096).map_err(|e| e.to_string())?;
-    if let Some(a) = wd_addr {
-        if !wire::in_device_range(a, wd_bytes) {
-            return Err(format!("the logits buffer at {a:#x} is outside the device range the firmware accepts"));
+/// Every check, on the cores of an open device whose firmware answered in the roles asked here. `at`: where the
+/// buffers of [`buffers`] lie. The caller stops the cores and closes the device, also behind an error.
+// TODO(proof #1217): no request names an address outside the device range that the firmware accepts.
+pub fn check(mem: &mut dyn Memory, at: &Places, radar: &mut CoreLink, probes: &mut CoreLink, watchdog: Option<&mut CoreLink>) -> Result<(), String> {
+    let sizes = buffers(watchdog.is_some());
+    for ((what, bytes), &addr) in sizes.iter().zip(at) {
+        if *bytes > 0 && !wire::in_device_range(addr, *bytes) {
+            return Err(format!("the buffer of the {what} at {addr:#x} is outside the device range the firmware accepts"));
         }
     }
-    for (what, addr, bytes) in [("keys", arena, arena_bytes), ("summaries", sum_addr, sum_bytes), ("queries", qb_addr, qb_bytes), ("weights", w_addr, w_bytes), ("hidden rows", tap_addr, tap_bytes)] {
-        if !wire::in_device_range(addr, bytes) {
-            return Err(format!("the {what} buffer at {addr:#x} is outside the device range the firmware accepts"));
-        }
-    }
+    let &[arena, sum_addr, qb_addr, w_addr, tap_addr, wd_addr] = at;
     println!(
         "NIC SELFTEST: device open, firmware answering on ARC {} and {}{}",
         fw::ARC_RADAR,
         fw::ARC_PROBES,
-        if cores.watchdog.is_some() { format!(" and {}", fw::ARC_WATCHDOG) } else { String::new() }
+        if watchdog.is_some() { format!(" and {}", fw::ARC_WATCHDOG) } else { String::new() }
     );
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    {
-        let mut c = radar.lock().map_err(|_| "radar core lock")?;
-        let room = Room { arena, arena_bytes, sum_addr, qb_addr };
-        let (wide, packed) = (fw::CAP_RADAR_WIDE, fw::CAP_RADAR_PACKED);
-        for (keys, pos, full, needs) in [
-            (Keys::Bf16, 256, true, 0),
-            (Keys::OneByte, 256, true, 0),
-            (Keys::Packed, 256, true, packed),
-            (Keys::Bf16, 2048, false, wide),
-            (Keys::OneByte, 4096, false, wide),
-            (Keys::Packed, 4096, false, wide | packed),
-        ] {
-            if c.caps() & needs != needs {
-                println!("NIC SELFTEST radar: {pos} positions{} skipped (an older image)", if keys == Keys::Packed { " of packed rows" } else { "" });
-                continue;
-            }
-            radar_pass(&dev, &mut c, keys, pos, full, room, &mut rng)?;
+    let room = Room { arena, arena_bytes: sizes[0].1, sum_addr, qb_addr };
+    let (wide, packed) = (fw::CAP_RADAR_WIDE, fw::CAP_RADAR_PACKED);
+    for (keys, pos, full, needs) in [
+        (Keys::Bf16, 256, true, 0),
+        (Keys::OneByte, 256, true, 0),
+        (Keys::Packed, 256, true, packed),
+        (Keys::Bf16, 2048, false, wide),
+        (Keys::OneByte, 4096, false, wide),
+        (Keys::Packed, 4096, false, wide | packed),
+    ] {
+        if radar.caps() & needs != needs {
+            println!("NIC SELFTEST radar: {pos} positions{} skipped (an older image)", if keys == Keys::Packed { " of packed rows" } else { "" });
+            continue;
         }
+        radar_pass(mem, radar, keys, pos, full, room, &mut rng)?;
     }
-    {
-        let mut c = probes.lock().map_err(|_| "probe core lock")?;
-        probe_pass(&dev, &mut c, w_addr, tap_addr, &mut rng)?;
+    probe_pass(mem, probes, w_addr, tap_addr, &mut rng)?;
+    match watchdog {
+        Some(core) => watchdog_pass(mem, core, wd_addr, &mut rng)?,
+        None => println!("NIC SELFTEST watchdog: skipped (ARC {} does not answer with the watchdog role)", fw::ARC_WATCHDOG),
     }
-    match (&cores.watchdog, wd_addr) {
-        (Some(wd), Some(a)) => {
-            let mut c = wd.lock().map_err(|_| "watchdog core lock")?;
-            watchdog_pass(&dev, &mut c, a, &mut rng)?;
-        }
-        _ => println!("NIC SELFTEST watchdog: skipped (ARC {} does not answer with the watchdog role)", fw::ARC_WATCHDOG),
-    }
-    drop(dev); // stops the cores (windows back), frees the buffers, releases the device
-    println!("NIC SELFTEST PASS");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memory of a session that was told to stop while the request number `left` ran.
+    struct Stopped(usize);
+
+    impl Memory for Stopped {
+        fn may_go_on(&mut self) -> Result<(), String> {
+            self.0 = self.0.checked_sub(1).ok_or("told to stop")?;
+            Ok(())
+        }
+        fn write(&mut self, _: &[u8], _: u64) -> Result<(), String> {
+            Ok(())
+        }
+        fn read(&mut self, _: u64, _: &mut [u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn no_core_gets_a_request_after_a_stop() {
+        let mut words = vec![0u32; (fw::DCCM_BYTES / 4) as usize];
+        let before = words.clone();
+        let mut core = crate::nic::cores::tests::fake(&mut words);
+        let (mut mem, mut rng) = (Stopped(0), Rng(1));
+        let room = Room { arena: 0, arena_bytes: 2 * fw::WIN_SPAN, sum_addr: 0, qb_addr: 0 };
+        for keys in [Keys::Bf16, Keys::OneByte, Keys::Packed] {
+            assert_eq!(radar_pass(&mut mem, &mut core, keys, 256, true, room, &mut rng).unwrap_err(), "told to stop");
+        }
+        assert_eq!(probe_pass(&mut mem, &mut core, 0, 0, &mut rng).unwrap_err(), "told to stop");
+        assert_eq!(watchdog_pass(&mut mem, &mut core, 0, &mut rng).unwrap_err(), "told to stop");
+        std::mem::forget(core);
+        assert_eq!(words, before, "a request was written");
+    }
+
+    #[test]
+    fn every_request_asks_first_whether_to_go_on() {
+        let source = include_str!("selftest.rs");
+        let code = source.split_once("#[cfg(test)]").unwrap().0;
+        let sends = ["setup.configure(core)", "wire::radar_chunk(core", "wire::radar_score(core", "setup.step(core", "setup.scan(core"];
+        let lines: Vec<&str> = code.lines().collect();
+        let sent: Vec<usize> = (0..lines.len()).filter(|&i| sends.iter().any(|s| lines[i].contains(s))).collect();
+        assert_eq!(sent.len(), 10);
+        for i in sent {
+            assert_eq!(lines[i - 1].trim(), "mem.may_go_on()?;", "line {}: {}", i + 1, lines[i]);
+        }
+    }
 
     #[test]
     fn the_fp8_table_fits_the_firmware() {

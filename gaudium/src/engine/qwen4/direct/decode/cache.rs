@@ -19,7 +19,7 @@ pub(super) struct Layout {
 }
 
 impl Layout {
-    // TODO(rusty-bends-overhaul): Each slot covers the identical live interval
+    // TODO(proof #1217): Each slot covers the identical live interval
     // and is a disjoint checked eDMA destination in the owner's HBM budget.
     pub fn new(plan: &DecodePlan, count: u64) -> Result<Self> {
         if count == 0 {
@@ -72,7 +72,7 @@ impl Cache {
         self.0.verify(session)
     }
 
-    // TODO(rusty-bends-overhaul): Only an exact strict prefix is reusable.
+    // TODO(proof #1217): Only an exact strict prefix is reusable.
     // Cursor parity follows the absolute position and PLE replays the same
     // prompt IDs. A mismatched suffix must re-enter through a real input row.
     pub fn begin(&mut self, session: &mut DagSession, r: &Request, lease: &Lease) -> Result<Plan> {
@@ -83,7 +83,7 @@ impl Cache {
         self.0.capture(session, plan, rows, &|| lease.verify())
     }
 
-    // TODO(rusty-bends-overhaul): A skipped step, error or cancellation can
+    // TODO(proof #1217): A skipped step, error or cancellation can
     // leave partially overwritten slots. Publish only after successful drain.
     pub fn end(&mut self, prompt: &[i32], result: &Result<GenReport>) {
         match result {

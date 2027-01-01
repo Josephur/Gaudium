@@ -1,0 +1,203 @@
+//! Parts of one piece of memory, as `gaudium_decisions` lays them out: the nine tables of an image in the slab that the
+//! vision tower works in on the host (`host_vision`), and the buffers of a plan (`inkling2_hbm`).
+#![dialect(Rust)]
+use super::snapshot_mem::align_up;
+use super::{num, product, sum, Num};
+
+/// Where the nine parts of a slab begin, how long they are, and the bytes that they take together. The first part
+/// begins at 0. There are five of `row` bytes, two of `rope`, and one each of `strip` and `merged`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Slab {
+    pub(crate) norm: u64,
+    pub(crate) q: u64,
+    pub(crate) k: u64,
+    pub(crate) v: u64,
+    pub(crate) cos: u64,
+    pub(crate) sin: u64,
+    pub(crate) strip: u64,
+    pub(crate) merged: u64,
+    pub(crate) row_bytes: u64,
+    pub(crate) rope_bytes: u64,
+    pub(crate) strip_bytes: u64,
+    pub(crate) merged_bytes: u64,
+    pub(crate) raw: u64,
+    pub(crate) mapped: u64,
+}
+
+/// `vis_host_slab_layout`.
+pub(crate) fn slab(row: u64, rope: u64, strip: u64, merged: u64, align: u64, page: u64) -> Option<Slab>
+    ensures every_part_is_long_enough {
+        (s : _) → result ≡ Some s →
+        (row ≤ s.row_bytes) × (rope ≤ s.rope_bytes) × (strip ≤ s.strip_bytes) × (merged ≤ s.merged_bytes)
+    }
+    ensures no_two_overlap {
+        (s : _) → result ≡ Some s →
+        (s.row_bytes ≤ s.norm) × (s.norm + s.row_bytes ≤ s.q) × (s.q + s.row_bytes ≤ s.k) × (s.k + s.row_bytes ≤ s.v) ×
+        (s.v + s.row_bytes ≤ s.cos) × (s.cos + s.rope_bytes ≤ s.sin) × (s.sin + s.rope_bytes ≤ s.strip) ×
+        (s.strip + s.strip_bytes ≤ s.merged)
+    }
+    ensures inside_the_mapping { (s : _) → result ≡ Some s → (s.merged + s.merged_bytes ≤ s.raw) × (s.raw ≤ s.mapped) }
+    ensures sizes_aligned {
+        (s : _) → result ≡ Some s → 0 < align →
+        (s.row_bytes % align ≡ 0) × (s.rope_bytes % align ≡ 0) × (s.strip_bytes % align ≡ 0) × (s.merged_bytes % align ≡ 0)
+    }
+    ensures parts_aligned {
+        (s : _) → result ≡ Some s → 0 < align →
+        (s.norm % align ≡ 0) × (s.q % align ≡ 0) × (s.k % align ≡ 0) × (s.v % align ≡ 0) × (s.cos % align ≡ 0) ×
+        (s.sin % align ≡ 0) × (s.strip % align ≡ 0) × (s.merged % align ≡ 0)
+    }
+    ensures whole_pages { (s : _) → result ≡ Some s → 0 < page → (s.mapped % page ≡ 0) × (s.mapped < s.raw + page) }
+    ensures no_waste {
+        (s : _) → result ≡ Some s → 0 < align → s.raw < 5 * row + 2 * rope + strip + merged + 9 * align
+    }
+    ensures none { result ≡ None → 18446744073709551615 < 5 * row + 2 * rope + strip + merged + 9 * align + page }
+{
+    let Some(row_bytes) = align_up(row, align) else { return None };
+    let Some(rope_bytes) = align_up(rope, align) else { return None };
+    let Some(strip_bytes) = align_up(strip, align) else { return None };
+    let Some(merged_bytes) = align_up(merged, align) else { return None };
+    let norm = row_bytes;
+    let Some(q) = behind(norm, row_bytes, align) else { return None };
+    let Some(k) = behind(q, row_bytes, align) else { return None };
+    let Some(v) = behind(k, row_bytes, align) else { return None };
+    let Some(cos) = behind(v, row_bytes, align) else { return None };
+    let Some(sin) = behind(cos, rope_bytes, align) else { return None };
+    let Some(strip) = behind(sin, rope_bytes, align) else { return None };
+    let Some(merged) = behind(strip, strip_bytes, align) else { return None };
+    let Some(raw) = behind(merged, merged_bytes, align) else { return None };
+    let Some(mapped) = align_up(raw, page) else { return None };
+    Some(Slab { norm, q, k, v, cos, sin, strip, merged, row_bytes, rope_bytes, strip_bytes, merged_bytes, raw, mapped })
+}
+
+/// Where the next part begins. It is aligned if this one and its length are.
+fn behind(at: u64, len: u64, align: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ at + len }
+    ensures aligned { (r : ℕ) → result ≡ Some r → 0 < align → at % align ≡ 0 → len % align ≡ 0 → r % align ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < at + len }
+{
+    sum(at, len)
+}
+
+/// `vis_host_work_bytes`: the host memory for one image of `patches` patches: the slab in whole pages, and the rows of
+/// the answer beside it.
+pub(crate) fn work_bytes(patches: u64, each: u64, fixed: u64, answer: u64, page: u64) -> Option<u64>
+    ensures enough { (r : ℕ) → result ≡ Some r → patches * each + fixed + answer ≤ r }
+    ensures no_waste { (r : ℕ) → result ≡ Some r → 0 < page → r < patches * each + fixed + answer + page }
+    ensures without_pages { (r : ℕ) → result ≡ Some r → page ≡ 0 → r ≡ patches * each + fixed + answer }
+    ensures none { result ≡ None → 18446744073709551615 < patches * each + fixed + answer + page }
+{
+    let Some(rows) = product(patches, each) else { return None };
+    let Some(slab) = sum(rows, fixed) else { return None };
+    let Some(mapped) = align_up(slab, page) else { return None };
+    sum(mapped, answer)
+}
+
+/// `vis_host_strip_elems`: the values in the one strip that every pass over `patches` patches and `merged` tokens uses.
+pub(crate) fn strip_values(patches: u64, tokens: u64, hidden: u64, inner: u64, patch: u64, merger: u64, most_patches: u64, most_tokens: u64) -> Option<u64>
+    ensures every_pass_fits {
+        (r : ℕ) → (p : ℕ) → result ≡ Some r → p ≤ patches → p ≤ most_patches →
+        (p * inner ≤ r) × (p * (3 * hidden) ≤ r) × (p * patch ≤ r)
+    }
+    ensures none {
+        result ≡ None → 0 < patches → 0 < most_patches → 0 < tokens → 0 < most_tokens →
+        18446744073709551615 < most_patches * (inner + 3 * hidden + patch) + most_tokens * merger
+    }
+    ensures the_merger_fits { (r : ℕ) → (t : ℕ) → result ≡ Some r → t ≤ tokens → t ≤ most_tokens → t * merger ≤ r }
+{
+    let rows = if patches < most_patches { patches } else { most_patches };
+    let merged = if tokens < most_tokens { tokens } else { most_tokens };
+    let Some(qkv) = product(3, hidden) else { return None };
+    let wide = if inner < qkv { qkv } else { inner };
+    let width = if wide < patch { patch } else { wide };
+    prove! { (rows * inner ≤ rows * width) × (rows * (3 * hidden) ≤ rows * width) × (rows * patch ≤ rows * width) };
+    prove! { (p : ℕ) → p ≤ rows → (p * inner ≤ rows * inner) × (p * (3 * hidden) ≤ rows * (3 * hidden)) × (p * patch ≤ rows * patch) };
+    let Some(a) = product(rows, width) else { return None };
+    prove! { merged * merger ≤ most_tokens * merger };
+    let Some(b) = product(merged, merger) else { return None };
+    Some(if a < b { b } else { a })
+}
+
+/// `vis_host_budget`: the host memory that images may take: what is left beside `reserve`, and no more than was named.
+pub(crate) fn budget(named: u64, available: u64, reserve: u64) -> u64
+    ensures beside_the_reserve { (result ≡ 0) ⊎ (reserve + result ≤ available) }
+    ensures no_more_than_named { 0 < named → result ≤ named }
+    ensures all_of_it { reserve ≤ available → (reserve + result ≡ available) ⊎ ((0 < named) × (result ≡ named)) }
+{
+    let left = if reserve <= available { available - reserve } else { 0 };
+    if named == 0 || left < named { left } else { named }
+}
+
+/// `vis_host_admit`: whether an image that needs `need` bytes is taken.
+pub(crate) fn admits(need: u64, named: u64, available: u64, reserve: u64) -> bool
+    ensures beside_the_reserve { result ≡ true → (need ≡ 0) ⊎ (reserve + need ≤ available) }
+    ensures no_more_than_named { result ≡ true → 0 < named → need ≤ named }
+    ensures each { reserve + need ≤ available → ((named ≡ 0) ⊎ (need ≤ named)) → result ≡ true }
+{
+    need <= budget(named, available, reserve)
+}
+
+/// `ikh_buf_bytes`: the bytes that a plan gives a buffer of `n` bytes: whole units of 256, and one at least.
+pub(crate) fn buffer_bytes(n: u64) -> Option<u64>
+    ensures enough { (r : ℕ) → result ≡ Some r → (n ≤ r) × (256 ≤ r) }
+    ensures whole_units { (r : ℕ) → result ≡ Some r → r % 256 ≡ 0 }
+    ensures no_waste { (r : ℕ) → result ≡ Some r → (r < n + 256) ⊎ (r ≡ 256) }
+    ensures minimum { (r : ℕ) → result ≡ Some r → n ≡ 0 → r ≡ 256 }
+    ensures stride { (r : ℕ) → result ≡ Some r → 0 < n → r ≡ ((n + 255) / 256) * 256 }
+    ensures representable { (r : ℕ) → result ≡ Some r → n ≤ 18446744073709551360 }
+    ensures none { result ≡ None → 18446744073709551360 < n }
+{
+    align_up(if n < 256 { 256 } else { n }, 256)
+}
+
+/// `ikh_plan_add`: a plan's bytes with one buffer more.
+pub(crate) fn plan_with(plan: u64, n: u64) -> Option<u64>
+    ensures enough { (r : ℕ) → result ≡ Some r → (plan + n ≤ r) × (plan + 256 ≤ r) }
+    ensures whole_units { (r : ℕ) → result ≡ Some r → plan % 256 ≡ 0 → r % 256 ≡ 0 }
+    ensures no_waste { (r : ℕ) → result ≡ Some r → r ≤ plan + n + 256 }
+    ensures none { result ≡ None → 18446744073709551615 < plan + n + 256 }
+{
+    let Some(bytes) = buffer_bytes(n) else { return None };
+    behind(plan, bytes, 256)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_slab(row: u64, rope: u64, strip: u64, merged: u64, align: u64, page: u64, out: &mut Slab) -> bool {
+    match slab(row, rope, strip, merged, align, page) {
+        Some(it) => {
+            *out = it;
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_work_bytes(patches: u64, each: u64, fixed: u64, answer: u64, page: u64) -> Num {
+    num(work_bytes(patches, each, fixed, answer, page))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_strip_values(patches: u64, tokens: u64, hidden: u64, inner: u64, patch: u64, merger: u64, most_patches: u64, most_tokens: u64) -> Num {
+    num(strip_values(patches, tokens, hidden, inner, patch, merger, most_patches, most_tokens))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_budget(named: u64, available: u64, reserve: u64) -> u64 {
+    budget(named, available, reserve)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_admits(need: u64, named: u64, available: u64, reserve: u64) -> bool {
+    admits(need, named, available, reserve)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_buffer_bytes(n: u64) -> Num {
+    num(buffer_bytes(n))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_slabs_plan_with(plan: u64, n: u64) -> Num {
+    num(plan_with(plan, n))
+}

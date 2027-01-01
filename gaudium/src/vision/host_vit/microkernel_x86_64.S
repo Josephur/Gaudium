@@ -1,3 +1,4 @@
+// The matrix products of the host vision tower (AVX2 and FMA).
 // Linux x86-64 System V ABI AVX2+FMA 6x16 microkernels for host vision GEMM and attention.
 // Callers must verify CPU and OS support for AVX2 and FMA (via `vision::cpu::has_avx2_fma`)
 // and enforce `a_pack.len() >= kc * 6`, `b_pack.len() >= kc * 16`, and `c.len() >= 96`.

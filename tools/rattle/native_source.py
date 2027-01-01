@@ -8,7 +8,7 @@ import re
 FORBIDDEN = {"CommandExt", "pre_exec"}
 TOKEN = re.compile(
     r'(?P<ignore>//[^\n]*|(?:br|cr|r)(?P<hash>\#*)"(?s:.*?)"(?P=hash)'
-    r'|"(?:\\.|[^"\\])*"|\'(?:[^\'\\\n]|\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.))\')'
+    r'|"(?:\\(?s:.)|[^"\\])*"|\'(?:[^\'\\\n]|\\(?:u\{[\da-fA-F_]+\}|x[\da-fA-F]{2}|.))\')'
     r'|(?P<block>/\*)|[A-Za-z_][A-Za-z0-9_]*|[^\s]'
 )
 COMMENT = re.compile(r"/\*|\*/")

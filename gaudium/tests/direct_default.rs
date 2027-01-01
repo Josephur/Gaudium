@@ -1,8 +1,13 @@
+//! Tests that every start command selects the Direct engine and refuses what it cannot run.
+//!
 //! Resolve real modes from a tiny, valid config. There are no weights,
 //! authenticated deployments or device handles in these tests.
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::server::{complete_direct_selection, ModelSpecEntry};
 use std::path::PathBuf;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[path = "support/server_addr.rs"]
@@ -30,7 +35,7 @@ impl Checkpoint {
     /// Build a subprocess command isolated from host device/control-node discovery and
     /// inherited serving environment variables using a nonexistent fixture path.
     fn isolated_command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        let mut cmd = Command::new(bin_path::gaudium());
         cmd.env_remove("GAUDIUM_H6")
             .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
             .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -1587,7 +1592,7 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
         }
     }"#;
 
-    struct ChildGuard(std::process::Child);
+    struct ChildGuard(gaudium_base::process::Child);
     impl Drop for ChildGuard {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -1648,8 +1653,10 @@ fn serve_routed_setup_catalog_reports_formats_for_direct_aliases() {
                 "--parallel",
                 "q4=2",
             ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::from(
+                std::fs::File::create(&log).unwrap(),
+            ))
             .spawn()
             .unwrap();
         let mut guard = ChildGuard(child);
@@ -1806,11 +1813,11 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
     for (args, expected) in [
         (
             &["--mme-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "without global runtime options for firmware",
+            "--mme-firmware has been retired",
         ),
         (
             &["--nic-firmware", "missing", "--vision-suite", "missing.json"][..],
-            "without global runtime options for firmware",
+            "--nic-firmware has been retired",
         ),
         (
             &["--circuit-breaker", "--vision-suite", "missing.json"][..],
@@ -1822,11 +1829,11 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--flight-recorder", fr_str, "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--flight-recorder and its settings have been retired",
         ),
         (
             &["--flight-recorder-nic", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--flight-recorder and its settings have been retired",
         ),
         (
             &["--no-comm-layer", "--vision-suite", "missing.json"][..],
@@ -1834,7 +1841,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         ),
         (
             &["--prefix-park-gb", "1", "--vision-suite", "missing.json"][..],
-            "watchdog, wait, recorder and other global runtime controls are unsupported",
+            "--prefix-park-gb",
         ),
         (
             &["--prompt-store", fr_str, "--vision-suite", "missing.json"][..],
@@ -1897,7 +1904,7 @@ fn vision_suite_rejects_unsupported_front_controls_and_accepts_h6_and_direct_tap
         &["--vision-suite", "missing.json", "--h6", "a.bin", "--", "--h6", "b.bin", "--help"][..],
         &["--trim-cache", "--dry-run", "--help"][..],
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args(help_args)
             .output()
             .unwrap();
@@ -2047,7 +2054,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
             }
             runnable += 1;
             let cmd = child_command(&suite, &opts, row, method, &row_dir).unwrap();
-            let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+            let out = Command::new(bin_path::gaudium())
                 .env_remove("GAUDIUM_H6")
                 .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
                 .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -2070,7 +2077,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
 
     // Selecting only a deferred row must fail cleanly with its reason and never create `--out`.
     let deferred_out = root.join("deferred-out");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .args([
             "--vision-suite",
             suite_path.to_str().unwrap(),
@@ -2092,7 +2099,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
 
     // Configuring NIC taps for a Qwen4 vision row must fail before creating `--out`.
     let tap_out = root.join("q4-tap-out");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .args([
             "--context-radar",
             "--vision-suite",
@@ -2116,7 +2123,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
     // Qwen4 K=0 with `-- --system --spec` must NOT treat `--spec` (value of `--system`) as
     // speculation: the spawned child command must omit `--compare-k0` and pass Qwen4 CLI admission.
     let q4_collision_out = root.join("q4-collision-out");
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -2181,7 +2188,7 @@ fn shipped_vision_suite_runnable_rows_pass_cli_admission_and_deferred_rows_fail_
         (&bad_h6_path, "duplicate --h6"),
     ] {
         let must_not_create = root.join("manifest-must-not-create");
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .args([
                 "--vision-suite",
                 manifest.to_str().unwrap(),
@@ -2362,14 +2369,13 @@ fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() 
     std::fs::write(c.0.join("model.safetensors"), b"test").unwrap();
     let record = c.0.join("flight");
     let front = ["--flight-recorder", record.to_str().unwrap()];
-    let took_effect = |msg: &str| msg.contains("flight recorder on");
     for mode in ["--generate", "--serve", "--embed", "--fp8-calibrate"] {
         for selector in ["--h6", "--q3-direct"] {
             let args = [&front[..], &[mode, selector, "file"]].concat();
             let msg = c.reject(&args, &[]);
-            assert!(msg.contains("without global runtime options"), "{args:?} {msg}");
+            assert!(msg.contains("--flight-recorder and its settings have been retired"), "{args:?} {msg}");
             // (also where only the checkpoint is going to name the owner)
-            assert!(!took_effect(&msg), "{args:?} {msg}");
+            assert!(!record.exists(), "{args:?} {msg}");
         }
         // the threads of the weight load are taken by every one of them
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
@@ -2380,11 +2386,13 @@ fn global_options_a_direct_load_does_not_take_are_refused_with_every_selector() 
         }
     }
     // a selector that does not fit the checkpoint is refused before the options take effect
+    let store = c.0.join("store");
+    let store_front = ["--prompt-store", store.to_str().unwrap()];
     for (flag, why) in [
         ("--g4-direct", "conflicts with the checkpoint"),
         ("--ik2-direct", "no FP8 activation scale collector"),
     ] {
-        let msg = c.reject(&[&front[..], &["--fp8-calibrate", flag, "file"]].concat(), &[]);
-        assert!(msg.contains(why) && !took_effect(&msg), "{flag} {msg}");
+        let msg = c.reject(&[&store_front[..], &["--fp8-calibrate", flag, "file"]].concat(), &[]);
+        assert!(msg.contains(why) && !store.exists(), "{flag} {msg}");
     }
 }

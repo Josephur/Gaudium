@@ -45,7 +45,7 @@ impl Together {
         of.map_or([0; 2], |t| [1 + (t.home as u64) * 2 + u64::from(t.goes_on), t.number])
     }
 
-    // TODO(rusty-bends-overhaul): a worker gets the request its parent sent, or none.
+    // TODO(proof #1217): a worker gets the request its parent sent, or none.
     pub fn of_words([who, number]: [u64; 2]) -> Result<Option<Self>, String> {
         let Some(who) = who.checked_sub(1) else { return Ok(None) };
         let home = usize::try_from(who / 2).ok().filter(|&h| h < rotation::MAX_CARDS).ok_or("no such card")?;

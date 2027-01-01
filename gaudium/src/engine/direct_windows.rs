@@ -48,7 +48,7 @@ pub(crate) struct Windows {
 
 impl Windows {
     /// Windows of up to 64 KiB for those of `kernels` that `order` launches close to each other.
-    // TODO(rusty-bends-overhaul): every kernel lies in one window at most, whole and at a place of its own.
+    // TODO(proof #1217): every kernel lies in one window at most, whole and at a place of its own.
     pub(crate) fn pack<'k>(kernels: &BTreeMap<Text, impl Borrow<Authenticated<'k>>>, order: &Order) -> Result<Self> {
         let texts: Vec<Text> = kernels.keys().copied().collect();
         let of = |&(text, workers): &(Text, u32)| -> Result<(usize, u32)> {
@@ -75,7 +75,7 @@ impl Windows {
 
     /// The number of the window that holds `k`, whose text is `text`, and `k` as it lies there: what to stage
     /// and to launch. None: it is by itself.
-    // TODO(rusty-bends-overhaul): an entry keeps its kernel's operands, grid and local memory mode.
+    // TODO(proof #1217): an entry keeps its kernel's operands, grid and local memory mode.
     pub(crate) fn entry<'a>(&'a self, text: &Text, k: &Authenticated<'a>) -> Result<Option<(usize, Authenticated<'a>)>> {
         let Some(&i) = self.of.get(text) else { return Ok(None) };
         let entry = self.windows[i].entry(k)?;
@@ -138,8 +138,7 @@ mod tests {
     ];
 
     /// What lets a kernel lie at any place of a window: no relocations (`Kernel::elf` refuses them) and a halt
-    /// at its end, so it neither names an address nor runs on into the kernel behind it. (Two kernels of the graph
-    /// compiler are longer than a window. `Kernel::elf` refuses them too, so no Direct engine launches them.)
+    /// at its end, so it neither names an address nor runs on into the kernel behind it.
     #[test]
     #[ignore = "reads the kernels in GAUDIUM_KERNELS"]
     fn every_built_kernel_can_share_a_window() {
@@ -158,8 +157,7 @@ mod tests {
             seen += 1;
         }
         long.sort();
-        // (by their stems: a whole file name in this folder counts as a kernel that has a pin)
-        assert_eq!(long.iter().map(|f| f.to_str().unwrap().trim_end_matches(".o")).collect::<Vec<_>>(), ["ik_w4_gu_gaudi2", "ik_w8_gu_gaudi2"]);
+        assert!(long.is_empty(), "kernels longer than a window: {long:?}");
         assert!(seen > 500, "{seen} kernels");
     }
 }

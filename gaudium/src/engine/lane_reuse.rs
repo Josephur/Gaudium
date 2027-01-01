@@ -18,7 +18,7 @@
 //! With host memory ([`HostSide`]) a prompt that no lane holds any more comes back into the
 //! request's own lane first, when that saves more than any lane's rows do.
 use crate::core::lanes::{best_offer, Offer};
-use crate::verified::{hc_save_ok, ln_fork_takes, pk_must_park, pk_park_pick, pk_save_first, pk_slot_better, LaneState};
+use crate::decisions::{hc_save_ok, ln_fork_takes, pk_must_park, pk_park_pick, pk_save_first, pk_slot_better, LaneState};
 use crate::engine::{
     direct_host::HostSide,
     direct_prefix::{block_captures, next_capture},
@@ -174,7 +174,7 @@ impl LaneReuse {
     /// Before [`Self::bring`] and [`Self::begin`] of the same request, between two tiles or steps: where
     /// the prompt lane `lane` holds goes when the request drops it. The caller copies it before it does
     /// anything else.
-    // TODO(rusty-bends-overhaul): a prompt goes to a shelf only when the request cannot go on from its
+    // TODO(proof #1217): a prompt goes to a shelf only when the request cannot go on from its
     // last kept position and no other place holds it; never to the shelf the request goes on from; and
     // a shelf holds a kept position's rows, all of them inside its caches.
     pub(super) fn park(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool) -> Option<Park> {
@@ -247,7 +247,7 @@ impl LaneReuse {
     /// there, or a later turn of its chat. Rows that were only read ahead are no such copy: they go to no
     /// shelf. The later turn counts once something was read ahead: a chat that went on from there
     /// no longer has the positions it would have stopped at.
-    // TODO(rusty-bends-overhaul): a place that counts gives a request that goes on with the prompt at least
+    // TODO(proof #1217): a place that counts gives a request that goes on with the prompt at least
     // `rows` rows, and still has them to give when its lane gets another prompt.
     fn has(&self, p: usize, tokens: &[i32], images: &[ImageId], rows: u64) -> bool {
         if self.runs[p].is_some() {
@@ -291,7 +291,7 @@ impl LaneReuse {
     /// Before [`Self::begin`] of the same request, between two tiles or steps: what the lane still
     /// holds of a conversation is saved before the request writes over it, and a saved prompt it
     /// starts like comes back into the lane's caches.
-    // TODO(rusty-bends-overhaul): a prompt comes back only when it saves more than the rows any lane
+    // TODO(proof #1217): a prompt comes back only when it saves more than the rows any lane
     // holds, and only into the lane of the request, which reads nothing then.
     pub(super) fn bring(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool, copier: &mut dyn Copier) -> Result<(), Box<dyn std::error::Error>> {
         self.brought = None;
@@ -318,7 +318,7 @@ impl LaneReuse {
 
     /// Before the card writes to lane `lane`'s rows below `rows` or to the rest of their last chunk, to kept
     /// slot `slot`, or to both: what is there and still to go to host memory goes first.
-    // TODO(rusty-bends-overhaul): no row and no slot of a lane is written while the prompt behind its
+    // TODO(proof #1217): no row and no slot of a lane is written while the prompt behind its
     // request lacks it.
     pub(super) fn before(&mut self, lane: usize, rows: usize, slot: Option<usize>, copier: &mut dyn Copier) -> Result<(), Box<dyn std::error::Error>> {
         let (Kept { tile, chunk, .. }, first) = (self.kept, self.slot(lane, 0));
@@ -387,7 +387,7 @@ impl LaneReuse {
         }
     }
 
-    // TODO(rusty-bends-overhaul): no two positions of two places have one slot.
+    // TODO(proof #1217): no two positions of two places have one slot.
     fn slot(&self, place: usize, of: usize) -> usize {
         let slots = self.kept.slots as usize;
         place.min(self.lanes) * slots + place.saturating_sub(self.lanes) + of
@@ -395,7 +395,7 @@ impl LaneReuse {
 
     /// The rows of `prompt` a request can go on from in what lane `lane` holds: up to a kept position,
     /// or, where the rows are all there is, up to the last tile that ends inside both prompts.
-    // TODO(rusty-bends-overhaul): the rows are whole tiles, fewer than the two prompts share.
+    // TODO(proof #1217): the rows are whole tiles, fewer than the two prompts share.
     fn rows(&self, lane: usize, prompt: &[i32], marks: &[ImageId], wanted: bool) -> u64 {
         let held = self.tables[lane].peek(prompt, marks, wanted, false);
         if self.kept.state > 0 || !wanted {
@@ -421,7 +421,7 @@ impl LaneReuse {
 
     /// Forgets the rows that were only read ahead for the chat of `prompt`, whatever they were read with:
     /// its request may not go on from them ([`Reuse::Asked`]).
-    // TODO(rusty-bends-overhaul): no lane that has a request, and no other chat, loses a row.
+    // TODO(proof #1217): no lane that has a request, and no other chat, loses a row.
     pub(super) fn drop_ahead(&mut self, prompt: &[i32]) {
         for (table, _) in self.tables.iter_mut().zip(&self.runs).filter(|(_, run)| run.is_none()) {
             let same = table.held().0.iter().zip(prompt).take_while(|(a, b)| a == b).count() as u64;
@@ -432,7 +432,7 @@ impl LaneReuse {
     }
 
     /// Lane `lane` gets a request. It may end before its prompt begins here.
-    // TODO(rusty-bends-overhaul): one that never begins reports no reuse, and not that of the lane's
+    // TODO(proof #1217): one that never begins reports no reuse, and not that of the lane's
     // request before it.
     pub(super) fn admitted(&mut self, lane: usize) {
         self.tables[lane].not_begun();
@@ -443,7 +443,7 @@ impl LaneReuse {
 
     /// Lane `lane` starts to read `prompt` (`marks`: what its rows hold besides its tokens). `reuse`:
     /// it may go on from kept rows, and what becomes of those it reads.
-    // TODO(rusty-bends-overhaul): the rows a request goes on from are rows of the same tokens and
+    // TODO(proof #1217): the rows a request goes on from are rows of the same tokens and
     // marks, all in the caches of the lane they are taken from, and the last row is read again.
     pub(super) fn begin(&mut self, lane: usize, prompt: &[i32], marks: &[ImageId], reuse: impl Into<Reuse>) -> Result<Start, String> {
         let reuse = reuse.into();
@@ -515,7 +515,7 @@ impl LaneReuse {
     /// state of ([`position_at`](crate::engine::direct_prefix::position_at)), and the rows up to `to`
     /// are read with the next tile. So a position stands behind that one, or behind [`Self::end`] if
     /// its rows are all read by then.
-    // TODO(rusty-bends-overhaul): a position is readable only behind the copy of its state, which
+    // TODO(proof #1217): a position is readable only behind the copy of its state, which
     // the caller makes before anything else runs, and when every row in front of it was read.
     pub(super) fn read(&mut self, lane: usize, from: usize, to: usize, whole: bool) -> Option<usize> {
         let run = self.runs[lane].as_mut()?;
@@ -576,7 +576,7 @@ impl LaneReuse {
     }
 
     /// Lane `lane`'s caches hold nothing to go on from.
-    // TODO(rusty-bends-overhaul): forgetting `lane` drops only `lane`'s active run, held table,
+    // TODO(proof #1217): forgetting `lane` drops only `lane`'s active run, held table,
     // pending brought mark, and unsaved host state; every other lane and every shelf stay intact.
     pub(super) fn forget(&mut self, lane: usize) {
         self.runs[lane] = None;
@@ -592,7 +592,7 @@ impl LaneReuse {
 
     /// Where a prompt read up to row `done` stops when it is cancelled: at the next row that can be a
     /// kept position, or, where the rows are all there is or the request keeps nothing, at once.
-    // TODO(rusty-bends-overhaul): less than one kept position's rows are read after a cancel, and a
+    // TODO(proof #1217): less than one kept position's rows are read after a cancel, and a
     // request that keeps nothing reads none.
     pub(super) fn stop(&self, lane: usize, done: usize) -> usize {
         if self.kept.state > 0 && self.tables.get(lane).is_some_and(PrefixCache::may_keep) {
@@ -613,7 +613,7 @@ impl LaneReuse {
     }
 
     /// The tables' counters together, and those of lane `lane`'s last request.
-    // TODO(rusty-bends-overhaul): a request that ends reports its own reuse, whatever began since.
+    // TODO(proof #1217): a request that ends reports its own reuse, whatever began since.
     pub(super) fn stats_of(&self, lane: usize) -> PrefixStats {
         let last = self.tables[lane].stats();
         let mut all = PrefixStats { slots: 0, held_positions: 0, held_rows: 0, requests: 0, hits: 0, reused_rows: 0, ahead_rows: 0, ..last };
@@ -645,7 +645,7 @@ impl LaneHomes {
 
     /// The lane of `free` that takes `prompt`: the one whose conversation it goes on with, else the
     /// one that loses least, else the one that got its last prompt longest ago ([`best_offer`]).
-    // TODO(rusty-bends-overhaul): the lane is a free one, and there is one whenever any is free.
+    // TODO(proof #1217): the lane is a free one, and there is one whenever any is free.
     pub(super) fn choose(&self, prompt: &[i32], free: impl Fn(usize) -> bool) -> Option<usize> {
         best_offer(self.lanes.iter().enumerate().filter(|l| free(l.0)).map(|(l, (held, _, at))| {
             let (shared, _) = shared_rows(prompt, &[], held, &[]);
@@ -685,7 +685,11 @@ mod tests {
 
     /// Reads `prompt` in lane `lane` in tiles of 512 rows; where it went on from.
     fn read(r: &mut LaneReuse, lane: usize, prompt: &[i32], marks: &[ImageId]) -> Start {
-        let start = r.begin(lane, prompt, marks, true).unwrap();
+        read_with(r, lane, prompt, marks, Reuse::Keep)
+    }
+
+    fn read_with(r: &mut LaneReuse, lane: usize, prompt: &[i32], marks: &[ImageId], reuse: Reuse) -> Start {
+        let start = r.begin(lane, prompt, marks, reuse).unwrap();
         let mut at = start.rows;
         while at < prompt.len() {
             let to = (at + 512).min(prompt.len());
@@ -694,6 +698,59 @@ mod tests {
         }
         assert_eq!(r.end(lane, prompt.len(), false, false), None);
         start
+    }
+
+    #[test]
+    fn uncached_recovery_after_decode_cancel_keeps_only_shared_rows() {
+        // Gemma 4 keeps a position every two 512-row tiles. Distinct chats share a five-token header.
+        let chat = |tag| {
+            let mut p = ids(2302, tag);
+            p[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+            p
+        };
+        let (e, f, x) = (chat(5), chat(6), chat(7));
+        for (order, shared, positions, rows) in [([1, 0], 5, 4, 9218), ([0, 1], 2302, 6, 11515)] {
+            let mut r = LaneReuse::new(2, Kept::of(1024, 3, 640 << 20, 4096)).unwrap()
+                .with_shelves(Shelves { count: 4, rows: 4096, row_bytes: 16384 });
+            let mut homes = LaneHomes::new(2);
+            let mut request = |r: &mut LaneReuse, expected, prompt: &[i32], reuse: Reuse| {
+                let lane = homes.choose(prompt, |_| true).unwrap();
+                assert_eq!(lane, expected);
+                homes.give(lane, prompt, 0);
+                r.admitted(lane);
+                let parked = r.park(lane, prompt, &[], reuse.keeps());
+                if reuse == Reuse::Not {
+                    assert_eq!(parked.unwrap().rows, 2048);
+                }
+                let start = read_with(r, lane, prompt, &[], reuse);
+                r.scored(lane);
+                start
+            };
+            // Fill the four shelves, then replay F and E in their own lanes.
+            for (i, p) in [chat(1), chat(2), chat(3), chat(4), f.clone(), e.clone()].iter().enumerate() {
+                assert_eq!(request(&mut r, i % 2, p, Reuse::Keep).rows, 0);
+            }
+            for lane in order {
+                assert_eq!(request(&mut r, lane, [&f, &e][lane], Reuse::Keep).rows, 2048);
+            }
+            // X takes the older lane. Cancellation during decode leaves its scored prompt intact.
+            let [cancelled, other] = order;
+            assert_eq!(request(&mut r, cancelled, &x, Reuse::Keep).rows, 0);
+            let before = r.stats();
+            assert_eq!((before.held_positions, before.held_rows), (8, 13812));
+            for (lane, p, common) in [(other, &e, shared), (cancelled, &f, 5)] {
+                let start = request(&mut r, lane, p, Reuse::Not);
+                assert_eq!((start.common, start.rows, r.held(lane)), (common, 0, common));
+            }
+            let after = r.stats();
+            assert_eq!((after.hits, after.reused_rows), (before.hits, before.reused_rows));
+            assert_eq!((after.slots, after.held_positions, after.held_rows), (10, positions, rows));
+            // A matching lane keeps its own state. Otherwise the parked prompt supplies it.
+            let resumed = request(&mut r, other, &e, Reuse::Keep);
+            assert_eq!((resumed.rows, resumed.common), (2048, 2302));
+            assert_eq!(resumed.from == other, shared == e.len());
+            assert_eq!(request(&mut r, cancelled, &f, Reuse::Keep).rows, 2048);
+        }
     }
 
     #[test]

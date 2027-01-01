@@ -5,15 +5,16 @@
 //! unless both write the same tokens; `--draft-k` names the draft counts a step may take.
 
 use super::draft;
-use super::runtime::{check_host, describe, experts, weights, Engine, Options};
-use crate::engine::direct_close::Left;
+use super::runtime::{check_host, describe, experts, profile::Sheets, weights, Engine, Options};
+use crate::engine::direct_close::{Failed, Left};
 use crate::engine::direct_owner::command::{batch::{Batch, check_room}, Replies};
 use crate::engine::direct_owner::finish_command;
-use crate::engine::shared::spec::{SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{DraftBudget, SpecConfig, SpecMethod};
 use crate::engine::GenReport;
 use crate::engine::shared::sampling::dev_params;
 use crate::live_profile::{during, Phase};
 use crate::logprobs::row_logprobs_u16;
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -23,10 +24,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
 
 fn run(args: &[String]) -> Result<(), String> {
     let (mut hbm_gib, mut verbose, mut plan_only) = (None, false, false);
-    let (mut step_prompt, mut drafting, mut draft_check) = (false, false, false);
+    let (mut step_prompt, mut drafting, mut draft_check, mut draft_trace) = (false, false, false, false);
     let mut widths = None;
     let mut score_last = 0u64;
-    let (mut profile, mut profile_at) = (None, None);
+    let (mut profile, mut profile_at, mut time_at) = (None, None, Vec::new());
     let mut dump = crate::engine::inkling2::dump_dir_from_env();
     let mut diagnostic = dump.is_some();
     let batch = Batch::new("ik2", 1, 64).parse(args, |b, flag, value| {
@@ -38,10 +39,12 @@ fn run(args: &[String]) -> Result<(), String> {
             "--dump" => dump = Some(PathBuf::from(value()?)),
             "--profile" => profile = Some(PathBuf::from(value()?)),
             "--profile-at" => profile_at = Some(number(value()?)?),
+            "--time-at" => time_at = value()?.split(',').map(|v| number(v.trim().into())).collect::<Result<Vec<_>, _>>()?,
             "--verbose" | "-v" => verbose = true,
             "--plan-only" => plan_only = true,
             "--step-prompt" => step_prompt = true,
             "--draft-check" => (drafting, draft_check) = (true, true),
+            "--draft-trace" => (drafting, draft_trace) = (true, true),
             "--score-last" => score_last = number(value()?)?,
             _ => return Err(b.unknown(flag)),
         }
@@ -119,11 +122,14 @@ fn run(args: &[String]) -> Result<(), String> {
     if let Some(pos) = profile_at.filter(|&p| p >= max_ctx) {
         return Err(format!("--profile-at {pos} is past the context of {max_ctx}"));
     }
+    if let Some(pos) = time_at.iter().find(|&&p| p >= max_ctx) {
+        return Err(format!("--time-at {pos} is past the context of {max_ctx}"));
+    }
     let mut reqs = batch.read(m.spec.vocab, tokenizer.as_ref())?;
     let mut forced: Vec<Vec<i32>> = Vec::new();
     for (id, ids, n) in &mut reqs {
         // Scoring moves the end of the prompt into the reply, token for token.
-        // TODO(rusty-bends-overhaul): prompt + forced == the request's ids, and the prompt keeps
+        // TODO(proof #1217): prompt + forced == the request's ids, and the prompt keeps
         // at least one token.
         if score_last >= ids.len() as u64 {
             return Err(format!("{id}: --score-last {score_last} leaves nothing of {} prompt tokens", ids.len()));
@@ -149,8 +155,10 @@ fn run(args: &[String]) -> Result<(), String> {
         p.code
     );
     check_host(&m, o.images.as_ref(), [])?;
+    // (ahead of the card: whatever ends the command from here on, the files say so)
+    let mut sheets = profile.as_deref().map(Sheets::create).transpose()?;
     let mut e = Engine::open(&o, m, &Default::default())?;
-    let run = |e: &mut Engine, differ: &mut Vec<String>| {
+    let body = |e: &mut Engine, differ: &mut Vec<String>, sheets: Option<&mut Sheets>| -> Result<(), Failed> {
         let mut replies = Replies::new(1, None, batch.out.as_deref())?;
         // Every request with the way it is written: with `--draft-check` both.
         let ways: &[bool] = if draft_check { &[false, true] } else { &[drafting] };
@@ -172,10 +180,12 @@ fn run(args: &[String]) -> Result<(), String> {
             e.owner.live.begin_request(ids.len() as u64, "direct", if drafted { "mtp" } else { "" });
             e.follow = drafted;
             let mut drafts = crate::engine::direct_batch_pick::Drafts::default();
-            let mut policy = drafted.then(|| draft::policy(&counts)).flatten();
+            let mut policy = drafted.then(|| DraftBudget::new(&counts)).flatten();
             // The steps of this request and their time, by draft count.
             let mut ran: std::collections::BTreeMap<u64, (usize, f64)> = Default::default();
             let mut cycles = 0usize;
+            // With `--draft-trace`, how many drafts of a whole block each token would have kept.
+            let mut kept_at = String::new();
             let prep = e.programs.spent;
             let t = Instant::now();
             let mut next = 0;
@@ -224,11 +234,21 @@ fn run(args: &[String]) -> Result<(), String> {
                 }
                 cycles += 1;
                 let room = if drafted && forced.is_empty() { e.drafts_at(pos) } else { 0 };
+                if draft_trace && room > 0 {
+                    let (tried, picks) = during(Phase::Verify, || e.draft_step(next, pos, room as u64))?;
+                    let row = tried.iter().zip(&picks).take_while(|(a, b)| a == b).count();
+                    kept_at.push_str(&row.to_string());
+                    next = picks[0];
+                    e.kept(1);
+                    e.owner.live.step(1, room as u64, 0);
+                    pos += 1;
+                    continue;
+                }
                 let room = e.choose(None, policy.as_ref(), pos, room, n as usize - report.generated_tokens.len()) as usize;
                 if room == 0 {
                     next = during(Phase::Verify, || e.step(next, pos))?;
                     if let Some(p) = &mut policy {
-                        p.observe_acceptance(0, 0);
+                        p.saw(0, 0, Some(e.spent()));
                         let of = ran.entry(0).or_default();
                         *of = (of.0 + 1, of.1 + e.step_ms);
                     }
@@ -247,7 +267,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 e.kept(row + 1);
                 drafts.step(room, row);
                 if let Some(p) = &mut policy {
-                    p.observe_acceptance(room as u64, row);
+                    p.saw(room as u64, row, Some(e.spent()));
                 }
                 let of = ran.entry(room as u64).or_default();
                 *of = (of.0 + 1, of.1 + e.step_ms);
@@ -276,7 +296,9 @@ fn run(args: &[String]) -> Result<(), String> {
                 made as f64 / step_run,
                 if report.stopped_by_eos { ", stopped at EOS" } else { "" }
             );
-            if drafted && forced.is_empty() {
+            if draft_trace {
+                eprintln!("[ik2-direct] {id}: drafts kept behind each token: {kept_at}");
+            } else if drafted && forced.is_empty() {
                 let kept: Vec<String> = drafts.rates().iter().map(|r| format!("{:.0}%", 100.0 * r)).collect();
                 eprintln!("[ik2-direct] {id}: {:.2} tokens a step, drafts kept by place: {}", made as f64 / steps as f64, kept.join(" "));
                 let ran: Vec<String> = ran.iter().map(|(k, (n, ms))| format!("{n} of {k} at {:.2} ms", ms / *n as f64)).collect();
@@ -318,17 +340,43 @@ fn run(args: &[String]) -> Result<(), String> {
             "[ik2-direct] DONE: prompt {prompt_total} tok in {:.1} s, generated {gen_total} tok in {:.1} s",
             prompt_s, gen_s
         );
-        if let Some(dir) = &profile {
-            // The results stand without it: a program the tracer refuses is reported only.
+        for &pos in &time_at {
+            for line in e.time_at(pos)? {
+                eprintln!("[ik2-direct] {line}");
+            }
+        }
+        if let Some(sheets) = sheets {
+            // The results stand without it: a program the session has no place for is reported only. Behind
+            // any other failure the session takes no more work, and the command ends with the reason.
             let pos = profile_at.unwrap_or(end.min(max_ctx - 1));
-            eprintln!("[ik2-direct] a step at position {pos}: {:.2} ms (median of 9)", e.time_step(pos)?);
-            if let Err(why) = e.profile(pos, dir) {
-                eprintln!("[ik2-direct] profile: {why}");
+            for why in e.profile(pos, sheets)? {
+                eprintln!("[ik2-direct] profile without {why}");
             }
         }
         Ok(())
     };
-    run_and_close(&mut e, run, |e| e.close(Left::Whole))
+    let left = Cell::new(Left::Whole);
+    run_and_close(
+        &mut e,
+        |e, differ| {
+            let ran = body(e, differ, sheets.as_mut());
+            ended(ran, &left, sheets.as_mut())
+        },
+        |e| e.close(left.get()),
+    )
+}
+
+/// How the work of the command ended, told to its close and to the files of a profile.
+// TODO(proof #1217): behind a refused route word the session is closed without a release.
+fn ended(ran: Result<(), Failed>, left: &Cell<Left>, sheets: Option<&mut Sheets>) -> Result<(), String> {
+    ran.map_err(|failed| {
+        left.set(failed.left());
+        let why = String::from(failed);
+        match sheets.map(|sheets| sheets.stop(&why)) {
+            Some(Err(also)) => format!("{why} ({also})"),
+            _ => why,
+        }
+    })
 }
 
 fn run_and_close<E>(
@@ -356,7 +404,7 @@ fn run_and_close<E>(
 /// refuse PCI placement (`cfg.cards`) before planning and require a physical card probe
 /// (tightened by `--hbm-gib` if provided). Offline `--plan-only` runs preserve `--hbm-gib <n>`
 /// without a card and continue to resolve `cfg.cards` when named.
-// TODO(rusty-bends-overhaul): a live diagnostic Inkling 2 run never plans against `cfg.cards`
+// TODO(proof #1217): a live diagnostic Inkling 2 run never plans against `cfg.cards`
 // while opening the process's default card, and `--plan-only --hbm-gib <n>` works without a card.
 fn resolve_diagnostic_hbm(
     cfg: &crate::engine::EngineConfig,
@@ -421,6 +469,41 @@ mod tests {
             ))
         );
         assert_eq!(closes, 1);
+    }
+
+    /// A refused route word anywhere in the command, the runs ahead of the profile too, leaves a session that is
+    /// only closed, and files that do not pass for complete ones.
+    #[test]
+    fn a_refused_route_word_reaches_the_close_and_the_files() {
+        let dir = std::env::temp_dir().join(format!("gaudium-ik2-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+        std::fs::write(dir.join("step.tsv"), "an earlier profile\n# complete\n").unwrap();
+        let mut sheets = Sheets::create(&dir).unwrap();
+        assert_eq!(read("step.tsv"), "", "an earlier profile is gone before the card is opened");
+        let left = Cell::new(Left::Whole);
+        let mut closed = None;
+        let out = run_and_close(
+            &mut (),
+            |(), _| ended(Err(Failed::refused_route_word("invalid MME report pair for request 11639, fault 4")), &left, Some(&mut sheets)),
+            |()| {
+                closed = Some(left.get());
+                Ok(())
+            },
+        );
+        assert_eq!(closed, Some(Left::Refused));
+        let why = out.unwrap_err();
+        assert!(why.contains("fault 4") && !why.contains("tainted"), "{why}");
+        for file in ["chain.tsv", "step.tsv", "draft.tsv", "prompt.tsv"] {
+            assert_eq!(read(file), format!("# incomplete: {why}\n"));
+        }
+        // One that ends in another way: the load was refused, or the thread panicked.
+        drop(Sheets::create(&dir).unwrap());
+        assert!(read("chain.tsv").starts_with("# incomplete: the command ended"));
+        left.set(Left::Whole);
+        assert_eq!((ended(Ok(()), &left, None), left.get()), (Ok(()), Left::Whole));
+        assert_eq!((ended(Err("counts".into()), &left, None), left.get()), (Err("counts".to_string()), Left::Whole));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

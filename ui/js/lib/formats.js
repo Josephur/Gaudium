@@ -8,7 +8,7 @@ const GIB = 2 ** 30;
 export const gib = (bytes) => (bytes / GIB).toFixed(1) + ' GiB';
 
 // Why an option is grey, in two words: open work of this project, or something no work on this model changes.
-export const greyWord = (o) => (o.state === 'later' ? 'Not built yet' : o.state === 'never' ? 'Not possible' : '');
+export const greyWord = (o) => (o.state === 'later' ? 'Not built yet' : o.state === 'never' ? 'Not possible' : o.state === 'refused' ? 'Not with these settings' : '');
 export const reason = (o) => (o.why || '') + (o.state === 'later' && o.issue ? ` (issue #${o.issue})` : '');
 
 // The grey options of all parts in two lists: { later: [{ name, why }], never: [...] }.

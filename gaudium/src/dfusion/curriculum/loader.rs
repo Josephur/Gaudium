@@ -1,8 +1,10 @@
+//! Loads the owner's labelled examples and deals them out for training and for evaluation.
+
 use super::prompts::{builtin, cases, prompt_tail, requested_format, Prompt};
 use super::segments::Segments;
 use super::{CASES, LANGS, UNCLASSIFIED};
 use crate::dfusion::config::{Options, Source, MAX_GOALS};
-use crate::{synapse::recipe_cache::Sha256, tokenizer::Tokenizer};
+use crate::{sha256::Sha256, tokenizer::Tokenizer};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,

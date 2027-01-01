@@ -1,3 +1,5 @@
+//! The bytes of an adapter in a checkpoint: lengths, checksums and the checks on reading.
+
 use std::mem::size_of;
 
 use super::features::validate_rank;
@@ -62,7 +64,7 @@ impl Adapter {
     ///
     /// Inference-only payloads keep only the weights and shape metadata.
     /// They carry no heap allocation for optimizer moments or clocks.
-    // TODO(rusty-bends-overhaul): prove decode validates header bounds, exact length, CRC-64, and finiteness before any heap allocation
+    // TODO(proof #1217): prove decode validates header bounds, exact length, CRC-64, and finiteness before any heap allocation
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < CHECKPOINT_HEADER_LEN {
             return Err(format!(

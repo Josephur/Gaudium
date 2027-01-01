@@ -1,3 +1,5 @@
+//! DFusion for the standalone batch commands.
+//!
 //! The standalone Direct batch commands own their session until final drain.
 //! Collect the same verified labels as HTTP without opening a second device.
 use super::*;
@@ -39,7 +41,7 @@ impl BatchTeacher {
         self.runtime.foreground()
     }
 
-    // TODO(rusty-bends-overhaul): a batch completion only references its own
+    // TODO(proof #1217): a batch completion only references its own
     // prompt tail. Never copy unpermitted prompt IDs or retain a long input.
     pub(crate) fn prompt<T: Copy>(&self, ids: &[T], convert: impl Fn(T) -> i32) -> Vec<i32> {
         if self.runtime.shared.options.source.prompts() {
@@ -101,7 +103,7 @@ impl BatchTeacher {
     }
 }
 
-// TODO(rusty-bends-overhaul): compare the open descriptor with both
+// TODO(proof #1217): compare the open descriptor with both
 // checkpoint files before truncating, including aliases through links.
 fn checked_output(checkpoint: &Path, path: &Path) -> Result<File, String> {
     let file = OpenOptions::new()

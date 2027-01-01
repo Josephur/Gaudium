@@ -1,20 +1,20 @@
 //! Coordinator for the native per-card workers. Selection, snapshots and
 //! validation are barriers outside the timed pipeline calls.
 use super::*;
-use crate::engine::multi_card::worker::{pump_card, read_reply, write_cmd, WorkerCmd, WorkerReply};
+use crate::engine::multi_card::worker::{pump_card_peer, read_reply, write_cmd, WorkerCmd, WorkerReply};
 use plan::Phase;
 
 pub(super) struct Cluster {
     pub(super) cards: CardCluster,
-    vocab: usize,
-    pids: Vec<u32>,
-    operation: u64,
+    pub(super) vocab: usize,
+    pub(super) pids: Vec<u32>,
+    pub(super) operation: u64,
     seq: u64,
 }
 
-struct Output {
-    tokens: Vec<i32>,
-    compute: Vec<f64>,
+pub(super) struct Output {
+    pub(super) tokens: Vec<i32>,
+    pub(super) compute: Vec<f64>,
 }
 
 impl Cluster {
@@ -28,7 +28,7 @@ impl Cluster {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a joined run can start only after every expected opener confirms a matching rank, slice and allocation.
+    // TODO(proof #1217): a joined run can start only after every expected opener confirms a matching rank, slice and allocation.
     pub(super) fn verify(
         &mut self,
         pcis: &[String],
@@ -78,7 +78,7 @@ impl Cluster {
         Ok(settings)
     }
 
-    // TODO(rusty-bends-overhaul): no work follows a missing, stale or partial acknowledgement from any group member.
+    // TODO(proof #1217): no work follows a missing, stale or partial acknowledgement from any group member.
     fn exchange(&mut self, operation: &str) -> Result<Vec<(String, Vec<f32>)>, String> {
         if !self.cards.is_healthy() || self.pids.len() != self.cards.members.len() {
             return Err("incomplete worker group".into());
@@ -94,7 +94,8 @@ impl Cluster {
         }
         let mut all = Vec::new();
         for (i, m) in self.cards.members.iter_mut().enumerate() {
-            match read_reply(&mut m.sock).map_err(|e| format!("rank {i} {operation}: {e}"))? {
+            let mut input = m.reader(None);
+            match read_reply(&mut input).map_err(|e| format!("rank {i} {operation}: {e}"))? {
                 WorkerReply::Rapid(data, scores) => {
                     let text = group::receipt(&data, i, self.pids[i], self.operation)?;
                     all.push((text.to_owned(), scores));
@@ -106,7 +107,7 @@ impl Cluster {
         Ok(all)
     }
 
-    fn send(&mut self, operation: &str) -> Result<Vec<String>, String> {
+    pub(super) fn send(&mut self, operation: &str) -> Result<Vec<String>, String> {
         Ok(self
             .exchange(operation)?
             .into_iter()
@@ -115,7 +116,7 @@ impl Cluster {
     }
 
     /// Every score of the replay that just ended, from the last stage.
-    fn scores(&mut self) -> Result<Vec<f32>, String> {
+    pub(super) fn scores(&mut self) -> Result<Vec<f32>, String> {
         let mut all = self.exchange("scores")?;
         let (_, scores) = all.pop().ok_or("incomplete worker group")?;
         if all.iter().any(|(_, early)| !early.is_empty()) {
@@ -131,7 +132,7 @@ impl Cluster {
         Ok(())
     }
 
-    fn tile(&mut self, start: usize, tokens: &[i32]) -> Result<Output, String> {
+    pub(super) fn tile(&mut self, start: usize, tokens: &[i32]) -> Result<Output, String> {
         self.padded(start, tokens, tokens.len())
     }
 
@@ -177,7 +178,7 @@ impl Cluster {
     }
 
     /// The replay as serving runs it. The scores stay on the card.
-    fn replay(&mut self, t: &Trial, s: &Session) -> Result<Output, String> {
+    pub(super) fn replay(&mut self, t: &Trial, s: &Session) -> Result<Output, String> {
         let tokens = &s.tokens[t.prefix..t.prefix + t.rows];
         if t.phase == Phase::Decode {
             return self.step(t.prefix, tokens);
@@ -190,7 +191,7 @@ impl Cluster {
 
     // Use the same per-card command pump as the runtime. A slot returns
     // only once every stage has replied, even with overlapping borders.
-    // TODO(rusty-bends-overhaul): a switch or snapshot cannot overtake a tile or its acknowledgement on any worker.
+    // TODO(proof #1217): a switch or snapshot cannot overtake a tile or its acknowledgement on any worker.
     fn pipeline(&mut self, s: &Session, t: &Trial, tokens: &[i32]) -> Result<Output, String> {
         use std::sync::mpsc;
         let tiles = tokens.len() / t.tile;
@@ -211,11 +212,13 @@ impl Cluster {
                 inputs.push(tx);
                 let report = done.clone();
                 let sock = &member.sock;
+                let peer = member.handle.peer();
                 let live = &*cards.live;
                 let rings = &cards.rings;
                 scope.spawn(move || {
-                    pump_card(
+                    pump_card_peer(
                         sock,
+                        peer,
                         (live, rank),
                         rx,
                         |&i| WorkerCmd::RunTile {
@@ -286,22 +289,22 @@ impl Cluster {
 }
 
 #[derive(Default)]
-struct Evidence {
-    signature: String,
-    graphs: usize,
-    nodes: usize,
-    moved: usize,
-    binds: usize,
-    times: Vec<u64>,
+pub(super) struct Evidence {
+    pub(super) signature: String,
+    pub(super) graphs: usize,
+    pub(super) nodes: usize,
+    pub(super) moved: usize,
+    pub(super) binds: usize,
+    pub(super) times: Vec<u64>,
 }
 
 #[derive(Default)]
-struct Trace {
-    stages: Vec<Evidence>,
-    targets: BTreeMap<String, (usize, String)>,
-    hits: BTreeSet<String>,
-    catalog: BTreeMap<String, (usize, String)>,
-    seen: BTreeMap<String, usize>,
+pub(super) struct Trace {
+    pub(super) stages: Vec<Evidence>,
+    pub(super) targets: BTreeMap<String, (usize, String)>,
+    pub(super) hits: BTreeSet<String>,
+    pub(super) catalog: BTreeMap<String, (usize, String)>,
+    pub(super) seen: BTreeMap<String, usize>,
 }
 
 fn size(raw: &str) -> Result<usize, String> {
@@ -309,7 +312,7 @@ fn size(raw: &str) -> Result<usize, String> {
 }
 
 impl Trace {
-    fn add(&mut self, lines: &mut std::str::Lines<'_>) -> Result<(), String> {
+    pub(super) fn add(&mut self, lines: &mut std::str::Lines<'_>) -> Result<(), String> {
         let head: Vec<_> = lines
             .next()
             .ok_or("missing trace")?
@@ -359,7 +362,7 @@ impl Trace {
         Ok(())
     }
 
-    fn save(&self, dir: &Path, n: usize) -> Result<(), String> {
+    pub(super) fn save(&self, dir: &Path, n: usize) -> Result<(), String> {
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::File::create(dir.join(format!("graphs-{n:03}.tsv")))?;
             for (hash, (count, shape)) in &self.catalog {
@@ -377,7 +380,7 @@ impl Trace {
         write().map_err(|e| e.to_string())
     }
 
-    fn signature(&self) -> String {
+    pub(super) fn signature(&self) -> String {
         let bytes: Vec<u8> = self
             .stages
             .iter()
@@ -832,7 +835,7 @@ impl Walks {
 /// it, or with windows the blocks around every depth of the ladder, and the control repeats
 /// its own after it. With windows the control also replays them once before the first
 /// candidate, in a candidate's order.
-// TODO(rusty-bends-overhaul): no candidate replays before the control's own replay has shown that all of them fit the lease.
+// TODO(proof #1217): no candidate replays before the control's own replay has shown that all of them fit the lease.
 fn stream(s: &mut Session, b: &mut Cluster, n: usize, batch: &Batch) -> Result<bool, String> {
     let begun = Instant::now();
     let Batch {
@@ -895,7 +898,7 @@ fn stream(s: &mut Session, b: &mut Cluster, n: usize, batch: &Batch) -> Result<b
 }
 
 /// Measure one round. False means its candidates do not fit the lease, so none was measured.
-// TODO(rusty-bends-overhaul): no candidate starts before the round's own control has shown that the whole round fits.
+// TODO(proof #1217): no candidate starts before the round's own control has shown that the whole round fits.
 pub(super) fn round(
     s: &mut Session,
     b: &mut Cluster,

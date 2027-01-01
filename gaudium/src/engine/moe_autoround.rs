@@ -2,7 +2,7 @@
 //!
 //! Reads Hugging Face AutoRound / GPTQ `quantization_config` (including per-layer, per-tensor,
 //! and per-expert `extra_config` overrides), validates every bitwidth, group size, alignment,
-//! GPTQ shape, and HBM budget through `gaudium/verified/moe_autoround.bend`, and repacks streamed
+//! GPTQ shape, and HBM budget through `gaudium/decisions/src/moe_autoround.rs`, and repacks streamed
 //! safetensors shards (`qweight`, `scales`, `qzeros`) into Gaudi 2 TPC 512-weight superblocks
 //! expanded on-card by `kernels/tpc/moe_ar_expand_gaudi2.c`.
 //!
@@ -19,7 +19,7 @@ use crate::fp8::f32_to_bf16_rne;
 use crate::json::JsonValue;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
-use crate::verified::{
+use crate::decisions::{
     ar_acc_layer, ar_bf16_layer_bytes, ar_bits_ok, ar_cols_ok, ar_gptq_qweight_rows,
     ar_gptq_qzeros_cols, ar_gptq_shape_ok, ar_group_ok, ar_groups_per_row, ar_hot_slots,
     ar_layer_bytes, ar_layer_kind, ar_mat_bytes, ar_mat_codes_bytes, ar_mat_scales_bytes,
@@ -390,22 +390,24 @@ impl ArPlan {
 
         let mut hot = 0u64;
         let mut hot_rows = 0u64;
-        if allow_hot && budget_bytes > base_total && pass_rows > 0 {
-            if mp_pass_ok(k, pass_rows, crate::engine::moe_pack::MAX_PASS_IDS) == Some(true) {
-                if let Some(need) = mp_entries(k, pass_rows) {
-                    if let Some(slots) = ar_hot_slots(
-                        ar_layers,
-                        ne,
-                        eb,
-                        base_total,
-                        budget_bytes,
-                        need,
-                        crate::engine::moe_pack::MAX_HOT_TABLE,
-                    ) {
-                        if slots > 0 {
-                            hot = slots;
-                            hot_rows = pass_rows;
-                        }
+        if allow_hot
+            && budget_bytes > base_total
+            && pass_rows > 0
+            && mp_pass_ok(k, pass_rows, crate::engine::moe_pack::MAX_PASS_IDS) == Some(true)
+        {
+            if let Some(need) = mp_entries(k, pass_rows) {
+                if let Some(slots) = ar_hot_slots(
+                    ar_layers,
+                    ne,
+                    eb,
+                    base_total,
+                    budget_bytes,
+                    need,
+                    crate::engine::moe_pack::MAX_HOT_TABLE,
+                ) {
+                    if slots > 0 {
+                        hot = slots;
+                        hot_rows = pass_rows;
                     }
                 }
             }
@@ -1431,7 +1433,7 @@ mod tests {
     #[test]
     fn pins_current_admitted_autoround_values() {
         // Pin today's admitted bitwidths, group sizes, and geometry bounds in Rust tests
-        // (leaving sealed Bend laws as future-safe bounds per AGENTS.md §3a).
+        // (the wider bounds of the decision crate stay as they are).
         assert!(!ar_bits_ok(0));
         assert!(!ar_bits_ok(1));
         assert!(ar_bits_ok(2));

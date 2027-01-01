@@ -1,5 +1,5 @@
 //! What a Direct model is loaded in, as the model screen offers it and changes it: the formats of its
-//! weights and of its cache, its drafter and that one's format.
+//! weights, output layer and cache, its drafter and that one's format.
 //!
 //! What a family can do at all is one table ([`crate::engine::load_formats`]). What is possible here is
 //! what a server start would take: every choice on offer has passed the start's own checks for this
@@ -10,6 +10,7 @@ use super::direct::Refusal;
 use super::*;
 use crate::engine::load_formats::{self as table, Cache, Kind, Loaded, Shape, Support, Weights};
 use crate::json::JsonValue;
+use crate::engine::lm_head::LmHeadPrecision;
 
 /// Where a drafter comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -23,6 +24,7 @@ pub(super) enum Drafter {
 /// One complete choice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Choice {
+    pub head_fp8: bool,
     pub weights: Weights,
     pub cache: Cache,
     pub drafter: Drafter,
@@ -33,26 +35,31 @@ pub(super) struct Choice {
 /// The options of a model that a choice replaces, as the server was started with them.
 #[derive(Debug, Clone)]
 pub(crate) struct Started {
+    lm_head: Option<LmHeadPrecision>,
     precision: Option<crate::engine::fp8_graph::WeightPrecision>,
-    kv: (Option<crate::verified::KvDtype>, Option<bool>, Option<PathBuf>),
-    drafter: (Option<PathBuf>, bool, Option<bool>, Option<PathBuf>),
+    parts: crate::engine::part_formats::PartFormats,
+    kv: (Option<crate::decisions::KvDtype>, Option<bool>, Option<PathBuf>),
+    drafter: (Option<PathBuf>, bool, Option<bool>, Option<crate::engine::step_opts::DraftHead>, Option<PathBuf>),
     fp8: (Option<PathBuf>, Option<PathBuf>),
 }
 
 impl Started {
     fn of(o: &ModelRunOptions) -> Self {
         Self {
+            lm_head: o.lm_head,
             precision: o.precision,
+            parts: o.parts,
             kv: (o.kv_dtype, o.kv_fp8_values, o.kv_scales.clone()),
-            drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_beside.clone()),
+            drafter: (o.draft_model.clone(), o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside.clone()),
             fp8: (o.fp8_act.clone(), o.fp8_cache.clone()),
         }
     }
 
     fn restore(self, o: &mut ModelRunOptions) {
-        o.precision = self.precision;
+        (o.precision, o.parts) = (self.precision, self.parts);
+        o.lm_head = self.lm_head;
         (o.kv_dtype, o.kv_fp8_values, o.kv_scales) = self.kv;
-        (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_beside) = self.drafter;
+        (o.draft_model, o.own_mtp, o.draft_fp8, o.draft_head, o.draft_beside) = self.drafter;
         (o.fp8_act, o.fp8_cache) = self.fp8;
     }
 }
@@ -153,18 +160,11 @@ fn same_files(cfg: &ServerConfig, a: &str, b: &str) -> bool {
     direct::family_of(a).is_some() && direct::family_of(b).is_some() && of(a).is_some_and(|x| Some(x) == of(b))
 }
 
-/// The formats of this alias. When placement can change the target weights, ask the load planner.
-/// Other choices use the family's format check alone and can still fail placement.
-// TODO(rusty-bends-overhaul): a plan can only change a format the engine settles by available memory.
+/// The formats of this alias, by the family's format check alone: the load can still fail its placement, which
+/// changes no format.
 pub(super) fn judged(cfg: &ServerConfig, id: &str) -> Result<(Choice, Option<Kind>), String> {
     let mut cfg = cfg.clone();
     let engine = direct::settings(&mut cfg, id).ok_or("This server has no Direct engine for this model.")??;
-    // The target as well as the head can change when the larger command area fits.
-    if (2..=4).contains(&engine.lanes) && engine.precision == crate::engine::fp8_graph::WeightPrecision::Auto
-        && direct::family_of(id) == Some(crate::model_spec::ModelFamily::NemoChonk)
-    {
-        return loaded_as(&cfg, id, None).map(|a| (a.choice, a.kind)).map_err(Refusal::text);
-    }
     let l = loaded_at_start(&cfg, &engine)?;
     Ok((choice_of(&cfg, id, &l), l.drafter))
 }
@@ -183,7 +183,7 @@ fn loaded(_: &crate::engine::EngineConfig) -> Result<Loaded, String> {
 
 /// Ensures a server-discovered drafter path is absolute so `json_of` / `parse` round-trips
 /// cleanly in the registry and model screen without touching already-absolute symlink spellings.
-// TODO(rusty-bends-overhaul): every persisted or offered `Drafter::File` path is absolute and
+// TODO(proof #1217): every persisted or offered `Drafter::File` path is absolute and
 // accepted by `parse`, while already-absolute paths incur no filesystem I/O.
 fn persistable_drafter(path: PathBuf) -> PathBuf {
     if path.is_absolute() {
@@ -204,12 +204,12 @@ fn choice_of(cfg: &ServerConfig, id: &str, l: &Loaded) -> Choice {
             .and_then(|o| o.draft_model.clone())
             .map_or(Drafter::None, |p| Drafter::File(persistable_drafter(p))),
     };
-    Choice { weights: l.weights, cache: l.cache, drafter, draft_fp8: l.draft_fp8 }
+    Choice { head_fp8: l.head_fp8, weights: l.weights, cache: l.cache, drafter, draft_fp8: l.draft_fp8 }
 }
 
 /// Whether two drafter selections refer to the same drafter, resolving symlinks and relative
 /// spellings only when raw path equality differs (so equal paths incur no filesystem I/O).
-// TODO(rusty-bends-overhaul): equivalent canonical drafter paths compare equal everywhere in
+// TODO(proof #1217): equivalent canonical drafter paths compare equal everywhere in
 // format resolution and admission, while distinct files or missing paths never conflate.
 fn same_drafter(a: &Drafter, b: &Drafter) -> bool {
     if a == b {
@@ -225,7 +225,8 @@ fn same_drafter(a: &Drafter, b: &Drafter) -> bool {
 
 /// Whether two complete format choices match, comparing drafter paths by [`same_drafter`].
 fn choices_match(a: &Choice, b: &Choice) -> bool {
-    a.weights == b.weights
+    a.head_fp8 == b.head_fp8
+        && a.weights == b.weights
         && a.cache == b.cache
         && a.draft_fp8 == b.draft_fp8
         && same_drafter(&a.drafter, &b.drafter)
@@ -235,7 +236,7 @@ fn choices_match(a: &Choice, b: &Choice) -> bool {
 /// changed, so the formats of the start leave them exactly as they were. When the start's own options are
 /// not loadable on their own (for example FP8 without a scale table under a card queue), `choice` is still
 /// applied in full so a supported saved or requested format can override the unusable default.
-// TODO(rusty-bends-overhaul): a choice is applied to the options of the start, never to another choice;
+// TODO(proof #1217): a choice is applied to the options of the start, never to another choice;
 // `with(cfg, id, start's own choice)` keeps the options of the start, and an unusable default never blocks
 // applying a supported explicit choice.
 pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<ServerConfig, String> {
@@ -270,8 +271,13 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
         });
     let o = options_of(&mut cfg, id);
     o.started = Some(Box::new(Started::of(o)));
+    if from.as_ref().is_none_or(|f| f.head_fp8 != choice.head_fp8) {
+        o.lm_head = Some(if choice.head_fp8 { LmHeadPrecision::Fp8 } else { LmHeadPrecision::Bf16 });
+    }
     if from.as_ref().is_none_or(|f| f.weights != choice.weights) {
         o.precision = Some(choice.weights.precision().ok_or("Low-bit files are models of their own.")?);
+        // (the choice names the format of all layers and experts, in place of an option for one of them)
+        o.parts = crate::engine::part_formats::PartFormats { draft_experts: o.parts.draft_experts, ..Default::default() };
     }
     let fp8 = choice.weights.precision().is_some_and(|p| p.converts());
     if (fp8 || choice.draft_fp8 == Some(true)) && o.fp8_act.is_none() && o.fp8_cache.is_none() {
@@ -297,7 +303,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     };
     // Explicit K=0 on NemoChonk must record `"off"` so `direct::prepare` does not auto-enable
     // built-in MTP again across pre-`prepare` checks and reload.
-    // TODO(rusty-bends-overhaul): an explicit NemoChonk `Drafter::None` choice preserves K=0
+    // TODO(proof #1217): an explicit NemoChonk `Drafter::None` choice preserves K=0
     // across `formats::with`, `direct::prepare`, and registry reload.
     let none_drafter = (shape.family == ModelFamily::NemoChonk).then(|| PathBuf::from("off"));
     let unchanged_drafter = same_drafter(from.as_ref().map_or(&start_drafter, |f| &f.drafter), &choice.drafter);
@@ -307,7 +313,7 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
             Drafter::Own => (None, true),
             Drafter::File(path) => (Some(path.clone()), false),
         };
-        o.draft_fp8 = None;
+        (o.draft_fp8, o.draft_head) = (None, None);
         // (the second drafter was asked for beside the first one)
         o.draft_beside = None;
     } else if from.is_none() && choice.drafter == Drafter::None {
@@ -318,13 +324,20 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     let probe_own = options_of(&mut probe, id);
     probe_own.direct_family = probe_own.direct_family.or_else(|| direct::family_of(id));
     let kind = planned_drafter_of(&probe, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
-    // (a drafter with one format has no option for it)
-    let chosen = kind.is_some_and(|k| table::draft_format(&shape, k, true) == Some(Support::Built));
+    // (a drafter with one format has no option for it. FP8 stays named where it is not built: the load says why)
+    let chosen = kind.and_then(|k| table::draft_format(&shape, k, true, choice.weights)).is_some_and(|s| s == Support::Built || choice.draft_fp8 == Some(true));
     let o = options_of(&mut cfg, id);
     if !chosen {
-        o.draft_fp8 = None;
+        (o.draft_fp8, o.draft_head) = (None, None);
     } else if from.as_ref().is_none_or(|f| (f.weights, f.draft_fp8) != (choice.weights, choice.draft_fp8) || !same_drafter(&f.drafter, &choice.drafter)) {
-        o.draft_fp8 = choice.draft_fp8;
+        // (the part of a NemoChonk drafter that has a choice here is its head)
+        if shape.family == ModelFamily::NemoChonk {
+            use crate::engine::step_opts::DraftHead;
+            let named = o.draft_head.filter(|h| h.fp8()).unwrap_or(DraftHead::Fp8);
+            o.draft_head = choice.draft_fp8.map(|fp8| if fp8 { named } else { DraftHead::Bf16 });
+        } else {
+            o.draft_fp8 = choice.draft_fp8;
+        }
     }
     Ok(cfg)
 }
@@ -345,7 +358,7 @@ pub(super) struct Gate(pub(super) Mutex<usize>, pub(super) std::sync::Condvar);
 static PLANS: Gate = Gate(Mutex::new(0), std::sync::Condvar::new());
 
 impl Gate {
-    // TODO(rusty-bends-overhaul): never more than `most` guards are held, and each frees its place once.
+    // TODO(proof #1217): never more than `most` guards are held, and each frees its place once.
     pub(super) fn enter(&self, most: usize) -> impl Drop + '_ {
         struct Place<'a>(&'a Gate);
         impl Drop for Place<'_> {
@@ -368,15 +381,11 @@ fn plans_at_once() -> usize {
 
 /// The formats model `id` runs with the options of `cfg`, by the checks of a server start on a card of
 /// `capacity` bytes. Without a capacity the size of the plan refuses nothing.
-fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admitted, Refusal> {
+pub(super) fn loaded_as(cfg: &ServerConfig, id: &str, capacity: Option<u64>) -> Result<Admitted, Refusal> {
     let _place = PLANS.enter(plans_at_once());
     let mut cfg = cfg.clone();
     let plan = direct::plan(&mut cfg, id, capacity).ok_or_else(|| Refusal::Other("This server has no Direct engine for this model.".into()))??;
-    let mut l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
-    if let Some((weights, fp8)) = plan.planned_nemo {
-        l.weights = weights;
-        l.draft_fp8 = l.drafter.map(|_| fp8);
-    }
+    let l = loaded_at_start(&cfg, &plan.engine).map_err(Refusal::Other)?;
     Ok(Admitted {
         choice: choice_of(&cfg, id, &l),
         kind: l.drafter,
@@ -415,7 +424,7 @@ fn admit_loaded(next: &ServerConfig, id: &str, choice: &Choice, capacity: Option
 }
 
 /// [`loaded_as`] with `choice`, which must be what the load runs in every part, including drafter format.
-// TODO(rusty-bends-overhaul): an admitted choice matches the resolved load in every part, never silently rewriting drafter format.
+// TODO(proof #1217): an admitted choice matches the resolved load in every part, never silently rewriting drafter format.
 pub(super) fn admit(cfg: &ServerConfig, id: &str, choice: &Choice, capacity: Option<u64>) -> Result<Admitted, Refusal> {
     let next = with(cfg, id, choice).map_err(Refusal::Other)?;
     check_judged_refusal(&next, id, choice)?;
@@ -443,7 +452,8 @@ pub(super) fn label(c: &Choice, kind: Option<Kind>) -> String {
         (Drafter::None, _) | (_, None) => "no drafter".into(),
         (_, Some(fp8)) => format!("{} in {}", kind.map_or("drafter", Kind::label), format_word(fp8).to_uppercase()),
     };
-    format!("{} weights, {cache}, {drafter}", c.weights.label())
+    let head = if c.head_fp8 { ", FP8 output layer" } else { "" };
+    format!("{} weights{head}, {cache}, {drafter}", c.weights.label())
 }
 
 /// A choice as the page gets it and sends it back.
@@ -454,18 +464,14 @@ pub(super) fn json_of(c: &Choice) -> String {
         Drafter::File(path) => path.to_string_lossy().into_owned(),
     };
     format!(
-        r#"{{"weights":{},"keys":{},"values":{},"drafter":{},"draft":{}}}"#,
+        r#"{{"weights":{},"keys":{},"values":{},"drafter":{},"draft":{},"head":{}}}"#,
         jq(c.weights.word()), jq(c.cache.keys()), jq(c.cache.values()), jq(&drafter),
-        c.draft_fp8.map_or("null".into(), |fp8| jq(format_word(fp8)))
+        c.draft_fp8.map_or("null".into(), |fp8| jq(format_word(fp8))), jq(format_word(c.head_fp8))
     )
 }
 
 /// Reads [`json_of`].
 pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
-    // TODO(rusty-bends-overhaul): a registry entry cannot change its explicit output layer on restore.
-    if v.get("head").is_some_and(|head| head.as_str() != Some("bf16")) {
-        return Err("Only a BF16 output layer can be selected through the model registry.".into());
-    }
     let field = |k: &str| v.get(k).and_then(JsonValue::as_str).unwrap_or("");
     let weights = Weights::ALL.into_iter().find(|w| w.word() == field("weights")).ok_or("Unknown format of the weights.")?;
     let cache = Cache::ALL.into_iter().find(|c| (c.keys(), c.values()) == (field("keys"), field("values"))).ok_or("No engine has this pair of cache formats.")?;
@@ -481,7 +487,17 @@ pub(super) fn parse(v: &JsonValue) -> Result<Choice, String> {
         ("bf16", _) => Some(false),
         _ => return Err("Unknown format of the drafter.".into()),
     };
-    Ok(Choice { weights, cache, drafter, draft_fp8 })
+    // A stored choice names the output layer it ran; one from before there was a
+    // choice ran BF16.
+    let head_fp8 = match v.get("head") {
+        None => false,
+        Some(word) => match word.as_str() {
+            Some("bf16") => false,
+            Some("fp8") => true,
+            _ => return Err("Unknown format of the output layer.".into()),
+        },
+    };
+    Ok(Choice { weights, cache, drafter, draft_fp8, head_fp8 })
 }
 
 /// The drafters that can be offered for model `id`: those of the served models of its checkpoint, the
@@ -638,6 +654,23 @@ fn entry_of(names: &[(String, Option<Choice>, Option<Weights>)], c: &Choice) -> 
         .or_else(|| find(&|(_, _, own)| *own == Some(Weights::Bf16)))
 }
 
+/// Whether the checkpoint of model `id` holds an MTP head to draft with.
+fn own_mtp(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> Result<bool, String> {
+    Ok(match &spec.nemochonk {
+        Some(nc) => nc.mtp.is_some(),
+        None => spec.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(cfg, id)?, spec.family),
+    })
+}
+
+/// The first part of `c`, whose drafter is a `kind`, that a family does not run, by the table.
+fn unbuilt(shape: &Shape, own_mtp: bool, kind: Option<Kind>, c: &Choice) -> Option<Support> {
+    let drafter = kind.map(|k| table::drafter(shape, k, own_mtp));
+    let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(shape, k, fp8, c.weights));
+    let head = c.head_fp8.then(|| table::fp8_head(shape));
+    [Some(table::weights(shape, c.weights)), Some(table::cache(shape, c.cache, c.weights)), drafter, draft, head]
+        .into_iter().flatten().find(|s| *s != Support::Built)
+}
+
 impl Screen<'_> {
     fn kind_of(&self, d: &Drafter) -> Option<Kind> {
         let mut cfg = started(self.base, self.id);
@@ -654,11 +687,7 @@ impl Screen<'_> {
 
     /// The first part of `c` this family does not run, by the table.
     fn unbuilt(&self, c: &Choice) -> Option<Support> {
-        let kind = self.kind_of(&c.drafter);
-        let drafter = kind.map(|k| table::drafter(&self.shape, k, self.own_mtp));
-        let draft = kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&self.shape, k, fp8));
-        [Some(table::weights(&self.shape, c.weights)), Some(table::cache(&self.shape, c.cache, c.weights)), drafter, draft]
-            .into_iter().flatten().find(|s| *s != Support::Built)
+        unbuilt(&self.shape, self.own_mtp, self.kind_of(&c.drafter), c)
     }
 
     /// The served model a choice belongs to: one that runs it already, else the one whose own weights are
@@ -694,7 +723,7 @@ impl Screen<'_> {
     }
 
     /// Tries the choices in turn: the first one a start would take, or why the first of them is not.
-    // TODO(rusty-bends-overhaul): an option is `Ok` only with a choice that passed the checks of a start.
+    // TODO(proof #1217): an option is `Ok` only with a choice that passed the checks of a start.
     fn first(&self, tries: Vec<Choice>) -> State {
         let mut refused = None;
         for c in tries {
@@ -718,13 +747,19 @@ impl Screen<'_> {
         refused.unwrap_or_else(|| State::NotPossible("Nothing here can be combined with it.".into()))
     }
 
+    /// Whether the output layer stays FP8 beside weights in `w`: NemoChonk selects it independently of the layers.
+    fn head_beside(&self, w: Weights) -> bool {
+        self.choice.head_fp8 && (w == Weights::Fp8 || self.shape.family == ModelFamily::NemoChonk)
+    }
+
     /// The formats a load with these weights and this drafter has unasked.
     fn unasked(&self, weights: Weights, drafter: &Drafter) -> Option<Choice> {
         let mut cfg = started(self.base, self.id);
-        let act = with(&cfg, self.id, &Choice { weights, ..self.choice.clone() }).ok()?;
+        let act = with(&cfg, self.id, &Choice { weights, head_fp8: self.head_beside(weights), ..self.choice.clone() }).ok()?;
         let files = own(&act, self.id).map(|o| (o.fp8_act.clone(), o.fp8_cache.clone()))?;
         let o = options_of(&mut cfg, self.id);
-        (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8) = (weights.precision(), None, None, None);
+        (o.precision, o.kv_dtype, o.kv_fp8_values, o.draft_fp8, o.draft_head) = (weights.precision(), None, None, None, None);
+        o.lm_head = own(&act, self.id).and_then(|o| o.lm_head);
         (o.fp8_act, o.fp8_cache) = files;
         (o.draft_model, o.own_mtp) = match drafter {
             Drafter::None if self.shape.family == ModelFamily::NemoChonk => (Some(PathBuf::from("off")), false),
@@ -741,7 +776,7 @@ impl Screen<'_> {
     fn weights_to(&self, w: Weights) -> Vec<Choice> {
         let now = &self.choice;
         let usual = |c: &Choice| self.unasked(c.weights, &c.drafter).is_some_and(|u| u.cache == c.cache && u.draft_fp8 == c.draft_fp8);
-        let same = Choice { weights: w, ..now.clone() };
+        let same = Choice { weights: w, head_fp8: self.head_beside(w), ..now.clone() };
         let mut all = Vec::new();
         // (formats nobody chose follow the weights, as they do at a start)
         if usual(now) {
@@ -820,14 +855,10 @@ impl Screen<'_> {
                 all
             }
             Part::DraftFormat => each(&[false, true], |&fp8| of(format_word(fp8), &format_word(fp8).to_uppercase(), "", self.draft_format(fp8))),
-            Part::Head => vec![
-                of("bf16", "BF16", "", State::Ok { entry: self.id.into(), choice: self.choice.clone(), smaller: None }),
-                of("fp8", "FP8", "", match table::fp8_head(&self.shape) {
-                    Support::NotYet(issue, why) => State::NotBuilt(issue, why.into()),
-                    Support::Never(why) => State::NotPossible(why.into()),
-                    Support::Built => State::NotPossible("It cannot be chosen here yet.".into()),
-                }),
-            ],
+            Part::Head => each(&[false, true], |&head_fp8| {
+                let word = format_word(head_fp8);
+                of(word, &word.to_uppercase(), "", self.first(vec![Choice { head_fp8, ..self.choice.clone() }]))
+            }),
         }
     }
 
@@ -836,19 +867,16 @@ impl Screen<'_> {
             return State::NotPossible("No drafter is chosen.".into());
         };
         let next = Choice { draft_fp8: Some(fp8), ..self.choice.clone() };
-        if table::draft_format(&self.shape, kind, fp8).is_some() || self.choice.draft_fp8 == Some(fp8) {
+        if table::draft_format(&self.shape, kind, fp8, self.choice.weights).is_some() || self.choice.draft_fp8 == Some(fp8) {
             return self.first(vec![next]);
         }
         // the engine settles it: the other format is told apart by what decides it
-        match (self.choice.weights, fp8) {
-            (Weights::Fp8, true) => State::NotPossible("BF16, because the drafter's FP8 scale table is not on this machine.".into()),
-            _ => State::NotBuilt(447, format!("This drafter takes the format of the model's weights, {}.", self.choice.weights.label())),
-        }
+        State::NotBuilt(447, format!("This drafter takes the format of the model's weights, {}.", self.choice.weights.label()))
     }
 }
 
 /// `make` of every item, side by side: each asks the checks of a start.
-// TODO(rusty-bends-overhaul): worker threads inherit any thread-local Direct selection scope
+// TODO(proof #1217): worker threads inherit any thread-local Direct selection scope
 // without mutating process-wide `SELECTION`, preserving nested scopes and concurrent isolation.
 pub(super) fn each<T: Sync, R: Send>(items: &[T], make: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let scoped = direct::scoped_selection_snapshot();
@@ -895,7 +923,7 @@ pub(super) fn describe(base: &ServerConfig, id: &str, v: &JsonValue, roots: &[Pa
 }
 
 /// [`describe`] with an injectable per-alias capacity resolver (`cap_of`).
-// TODO(rusty-bends-overhaul): every alias evaluated by the screen (both `id` and any redirected
+// TODO(proof #1217): every alias evaluated by the screen (both `id` and any redirected
 // sibling alias in `names`) is checked against its own resolved card capacity, failing closed on
 // missing or unreadable cards without falling back to another alias's capacity.
 pub(super) fn describe_with_capacity(
@@ -924,10 +952,7 @@ pub(super) fn describe_with_capacity(
         .unwrap_or_else(|| cap_of(base, id))
         .map_err(|e| format!("Direct alias {id}: {e}"))?;
     let screen = Screen {
-        base, id, shape, own_mtp: match &spec.nemochonk {
-            Some(nc) => nc.mtp.is_some(),
-            None => shape.family == ModelFamily::Inkling2 || has_mtp_head(&dir_of(base, id)?, shape.family),
-        },
+        base, id, shape, own_mtp: own_mtp(base, id, &spec)?,
         choice: asked.unwrap_or_else(|| set.choice.clone()),
         ctx: v.get("context").and_then(JsonValue::as_u64), capacities, drafters, names, asked: Default::default(),
     };
@@ -938,7 +963,7 @@ pub(super) fn describe_with_capacity(
             Part::Values => screen.choice.cache.values().into(),
             Part::Drafter => match &screen.choice.drafter { Drafter::None => "none".into(), Drafter::Own => "own".into(), Drafter::File(p) => p.to_string_lossy().into_owned() },
             Part::DraftFormat => screen.choice.draft_fp8.map(format_word).unwrap_or_default().into(),
-            Part::Head => "bf16".into(),
+            Part::Head => format_word(screen.choice.head_fp8).into(),
         };
         let weights = screen.choice.weights;
         let note = (*part == Part::Weights).then(|| format!("{}: {}.", weights.label(), weights.covers(&screen.shape)));
@@ -950,7 +975,7 @@ pub(super) fn describe_with_capacity(
         Err(e) => format!(r#"{{"bytes":null,"refused":{},"images":null}}"#, jq(&plain(e.text()))),
     };
     let kind = screen.kind_of(&screen.choice.drafter);
-    let untested = (!table::ran_on_card(&screen.shape, &table::Loaded { weights: screen.choice.weights, cache: screen.choice.cache, drafter: kind, draft_fp8: screen.choice.draft_fp8 }))
+    let untested = (!table::ran_on_card(&screen.shape, &table::Loaded { head_fp8: screen.choice.head_fp8, weights: screen.choice.weights, cache: screen.choice.cache, drafter: kind, draft_fp8: screen.choice.draft_fp8 }))
         .then_some("No card run of this combination is on record for this model family.");
     Ok(format!(
         r#"{{"id":{},"formats":{},"set":{},"changed":{},"label":{},"limit":{},"plan":{plan},"untested":{},"parts":[{}]}}"#,
@@ -966,6 +991,7 @@ fn option_json(o: &Opt, part: Part, screen: &Screen) -> String {
             // the parts that go with the click, besides the one clicked
             let (now, mut also) = (&screen.choice, Vec::new());
             let mut say = |own: Part, moved: bool, what: String| if moved && own != part { also.push(jq(&what)) };
+            say(Part::Head, now.head_fp8 != choice.head_fp8, format!("output layer {}", format_word(choice.head_fp8).to_uppercase()));
             say(Part::Weights, now.weights != choice.weights, format!("weights {}", choice.weights.label()));
             say(Part::Keys, now.cache.keys() != choice.cache.keys(), format!("keys {}", choice.cache.keys().to_uppercase()));
             say(Part::Values, now.cache.values() != choice.cache.values(), format!("values {}", choice.cache.values().to_uppercase()));
@@ -997,7 +1023,7 @@ fn offered(choice: Choice, drafters: &[Drafter]) -> Result<Choice, String> {
 
 /// The formats nearest to `now` (without: those model `id` is set to) that a DFusion file with `needs` was
 /// made for, when a start would take them, and the served model they belong to. The caller holds the file against them: names alone prove nothing.
-// TODO(rusty-bends-overhaul): only a part that a file is tied to changes, and the result is admitted.
+// TODO(proof #1217): only a part that a file is tied to changes, and the result is admitted.
 pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs: &crate::dfusion::Needs, roots: &[PathBuf]) -> Option<(String, Choice)> {
     let now = now.cloned().or_else(|| current(cfg, id).map(|(c, _)| c))?;
     // (the two hold the same numbers)
@@ -1024,8 +1050,9 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
         _ => vec![now.draft_fp8.or(Some(false)), Some(false), Some(true)],
     };
     formats.dedup();
+    let head_fp8 = now.head_fp8 && (weights == Weights::Fp8 || shape_of(cfg, id).ok()?.1.family == ModelFamily::NemoChonk);
     caches.iter().flat_map(|&cache| formats.iter().map(move |&draft_fp8| (cache, draft_fp8)))
-        .map(|(cache, draft_fp8)| Choice { weights, cache, drafter: drafter.clone(), draft_fp8 })
+        .map(|(cache, draft_fp8)| Choice { head_fp8, weights, cache, drafter: drafter.clone(), draft_fp8 })
         .find_map(|c| {
             let entry = entry_of(&names, &c).unwrap_or_else(|| id.into());
             crate::engine::quietly(|| admit(cfg, &entry, &c, None)).ok().map(|_| (entry, c))
@@ -1033,9 +1060,23 @@ pub(super) fn matching(cfg: &ServerConfig, id: &str, now: Option<&Choice>, needs
 }
 
 /// The choice in a request for model `id`. Every use of a client's choice starts here.
-// TODO(rusty-bends-overhaul): a choice from here names no folder that this server did not find itself.
+// TODO(proof #1217): a choice from here names no folder that this server did not find itself.
 pub(super) fn asked(cfg: &ServerConfig, id: &str, v: &JsonValue, roots: &[PathBuf]) -> Result<Choice, String> {
     offered(parse(v)?, &drafters(cfg, id, &folders(cfg, id, roots)))
+}
+
+/// Refuses a choice with a part that the family of model `id` does not run, in the words of the table and
+/// before anything is planned: a plan of it could only be one of other formats.
+// TODO(proof #1217): no context is told for formats other than the ones that were asked for.
+pub(super) fn refuse_unbuilt(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<(), String> {
+    let (spec, shape) = shape_of(cfg, id)?;
+    let next = with(cfg, id, choice)?;
+    let kind = (choice.drafter != Drafter::None).then(|| planned_drafter_of(&next, id)).flatten()
+        .and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
+    match unbuilt(&shape, own_mtp(cfg, id, &spec)?, kind, choice) {
+        Some(Support::NotYet(_, why) | Support::Never(why)) => Err(why.into()),
+        _ => Ok(()),
+    }
 }
 
 /// The registry's line for `choice` ([`asked`]) of model `id`, after the checks of a start: at `cfg`, which has the

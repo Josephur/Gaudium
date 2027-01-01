@@ -33,7 +33,7 @@ struct V2PoolUploadDesc {
 }
 
 /// Shared V2 Pass 4b FP8-143 living-row expert-pool packer & DMA uploader used by both trunk
-/// [`upload_moe_block_weights_v2`] and single-stream MTP [`upload_mtp_moe_weights_v2`].
+/// [`upload_moe_block_weights_v2`] and single-stream MTP [`upload_mtp_v2_with_threads`].
 fn upload_v2_expert_pool(
     session: &mut DagSession,
     buf: ResidentBuffer,
@@ -137,20 +137,6 @@ pub fn upload_moe_block_weights_v2(
     upload_v2_expert_pool(session, buf, base_offset, &desc, scan, moe, store, direct_load::packing::load_threads())
 }
 
-/// Uploads all dense/FP8 projections + V2 FP8-143 living-row compacted experts of one single-stream
-/// MTP MoE layer (`mtp_layers.{i}`) into `buf` at `base_offset` (`GAUDIUM_NEMO_MTP_MOE_V2=1`).
-pub fn upload_mtp_moe_weights_v2(
-    session: &mut DagSession,
-    buf: ResidentBuffer,
-    base_offset: u64,
-    v2_plan: &V2Fp8MtpWeightsPlan,
-    scan: &MoeLiveScan,
-    layer: &MtpLayerTensors,
-    store: &SafetensorsStore,
-) -> Result<V2UploadStats, String> {
-    upload_mtp_v2_with_threads(session, buf, base_offset, v2_plan, scan, layer, store, direct_load::packing::load_threads())
-}
-
 pub(crate) fn upload_mtp_v2_with_threads(
     session: &mut DagSession,
     buf: ResidentBuffer,
@@ -162,7 +148,7 @@ pub(crate) fn upload_mtp_v2_with_threads(
     threads: usize,
 ) -> Result<V2UploadStats, String> {
     let plan = &v2_plan.base;
-    // TODO(rusty-bends-overhaul): MTP layer index, scan count, and upload extent agree before any DMA.
+    // TODO(proof #1217): MTP layer index, scan count, and upload extent agree before any DMA.
     if layer.layer_idx != plan.layer_idx
         || scan.block_idx != plan.layer_idx
         || scan.experts.len() != plan.num_experts as usize
@@ -256,131 +242,6 @@ pub(crate) fn upload_mtp_v2_with_threads(
         saved_bytes: v2_plan.saved_bytes,
     };
     upload_v2_expert_pool(session, buf, base_offset, &desc, scan, &layer.moe, store, threads)
-}
-
-/// Streams and packs all MoE weights of one single-stream MTP layer (`mtp_layers.{i}`).
-pub fn upload_mtp_moe_weights(
-    session: &mut DagSession,
-    buf: ResidentBuffer,
-    base_offset: u64,
-    plan: &MtpMoeWeightsPlan,
-    layer: &MtpLayerTensors,
-    store: &SafetensorsStore,
-) -> Result<(), String> {
-    upload_mtp_moe_weights_checked(session, buf, base_offset, plan, layer, store).map(|_| ())
-}
-
-/// Like [`upload_mtp_moe_weights`], additionally returning `[w1_all_normal, w2_all_normal]`
-/// verified over every uploaded MXFP4 UE8M0 scale byte (safe fast-path gate for `mxfp4_deq_sel`).
-pub fn upload_mtp_moe_weights_checked(
-    session: &mut DagSession,
-    buf: ResidentBuffer,
-    base_offset: u64,
-    plan: &MtpMoeWeightsPlan,
-    layer: &MtpLayerTensors,
-    store: &SafetensorsStore,
-) -> Result<[bool; 2], String> {
-    if let (Some(sl), Some(ts)) = (plan.shortcut_norm_w, &layer.shortcut_moe_pre_norm) {
-        upload_bf16_tensor(session, buf, base_offset, sl, store, ts)?;
-    }
-    upload_bf16_tensor(session, buf, base_offset, plan.ffn_norm_w, store, &layer.ffn_norm)?;
-    upload_linear_bf16(session, buf, base_offset, plan.gate_w, store, &layer.moe.gate)?;
-    upload_f32_vector(session, buf, base_offset, plan.router_biases, store, &layer.moe.router_biases)?;
-    upload_bf16_tensor(
-        session,
-        buf,
-        base_offset,
-        plan.latent_norm_w,
-        store,
-        &layer.moe.routed_expert_norm,
-    )?;
-    match plan.proj_precision {
-        DensePrecision::Bf16 => {
-            upload_linear_bf16(
-                session,
-                buf,
-                base_offset,
-                plan.down_proj_w,
-                store,
-                &layer.moe.routed_expert_down_proj,
-            )?;
-            upload_linear_bf16(
-                session,
-                buf,
-                base_offset,
-                plan.up_proj_w,
-                store,
-                &layer.moe.routed_expert_up_proj,
-            )?;
-            upload_linear_bf16(session, buf, base_offset, plan.shared_w1, store, &layer.moe.shared_w1)?;
-            upload_linear_bf16(session, buf, base_offset, plan.shared_w2, store, &layer.moe.shared_w2)?;
-        }
-        DensePrecision::Fp8 => {
-            let sd = plan.down_proj_scale.ok_or("FP8 MTP MoE missing down_proj_scale")?;
-            let su = plan.up_proj_scale.ok_or("FP8 MTP MoE missing up_proj_scale")?;
-            let s1 = plan.shared_w1_scale.ok_or("FP8 MTP MoE missing shared_w1_scale")?;
-            let s2 = plan.shared_w2_scale.ok_or("FP8 MTP MoE missing shared_w2_scale")?;
-            upload_linear_fp8(
-                session,
-                buf,
-                base_offset,
-                plan.down_proj_w,
-                sd,
-                store,
-                &layer.moe.routed_expert_down_proj,
-            )?;
-            upload_linear_fp8(
-                session,
-                buf,
-                base_offset,
-                plan.up_proj_w,
-                su,
-                store,
-                &layer.moe.routed_expert_up_proj,
-            )?;
-            upload_linear_fp8(
-                session,
-                buf,
-                base_offset,
-                plan.shared_w1,
-                s1,
-                store,
-                &layer.moe.shared_w1,
-            )?;
-            upload_linear_fp8(
-                session,
-                buf,
-                base_offset,
-                plan.shared_w2,
-                s2,
-                store,
-                &layer.moe.shared_w2,
-            )?;
-        }
-    }
-    let w1_norm = upload_mxfp4_pool(
-        session,
-        buf,
-        base_offset,
-        plan.w1_codes,
-        plan.w1_scales,
-        plan.w1_extents,
-        &layer.moe,
-        true,
-        store,
-    )?;
-    let w2_norm = upload_mxfp4_pool(
-        session,
-        buf,
-        base_offset,
-        plan.w2_codes,
-        plan.w2_scales,
-        plan.w2_extents,
-        &layer.moe,
-        false,
-        store,
-    )?;
-    Ok([w1_norm, w2_norm])
 }
 
 #[allow(clippy::too_many_arguments)]

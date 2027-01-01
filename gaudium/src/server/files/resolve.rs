@@ -1,3 +1,5 @@
+//! Puts the content of an uploaded file where a request names its `file_id`.
+
 use crate::base64;
 use crate::json::JsonValue;
 
@@ -165,7 +167,7 @@ impl Resolver<'_> {
     /// A Responses `input_image` part that names an uploaded file (`file_id`), rewritten into an
     /// `input_image` carrying its `image_url` data URL (keeping any other non-null fields such as
     /// `detail`). Refuses non-image files and parts that set both `image_url` and `file_id`.
-    // TODO(rusty-bends-overhaul): every Responses input_image file_id is read through Resolver::read
+    // TODO(proof #1217): every Responses input_image file_id is read through Resolver::read
     // under the shared request byte budget and accepted only when its recorded MIME type is image/*.
     fn responses_image_part(&self, part: &mut JsonValue, path: &str) -> Result<(), String> {
         let Some(fid) = part.get("file_id").filter(|v| !matches!(v, JsonValue::Null)) else {

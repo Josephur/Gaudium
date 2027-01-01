@@ -49,7 +49,7 @@ impl Drafter {
         }
     }
     /// The proposals a verify step may check, widest first.
-    // TODO(rusty-bends-overhaul): the widest width is the whole block, and a width and its anchor
+    // TODO(proof #1217): the widest width is the whole block, and a width and its anchor
     // are the rows of a verify program.
     pub fn widths(&self) -> &'static [u64] {
         match self {
@@ -92,7 +92,7 @@ impl Drafter {
         }
     }
 
-    // TODO(rusty-bends-overhaul): a ring retains the draft window, three
+    // TODO(proof #1217): a ring retains the draft window, three
     // 512-row prefix marks, a pending prompt tile and the softmax guard.
     /// Plans its caches for the programs of a served context `n` (any whole number of pages: the
     /// memory plan decides whether it fits, the load whether paged attention reaches it).
@@ -121,8 +121,8 @@ impl Drafter {
     /// The step that verifies `rows` rows and proposes the next block.
     pub fn step(&self, s: &ModelSpec, ctx: u64, rows: u64, slots: u64, kernels: &[(String, String)]) -> GraphBuilder {
         match self {
-            Self::DSpine(d) => spec::build_spec_step_graph_ir(s, ctx, 1, rows, slots, Some(d), kernels),
-            Self::DFlash2(d) => spec::dflash2_step::build_step_graph_ir(s, d, ctx, 1, rows, slots, kernels),
+            Self::DSpine(d) => spec::build_spec_step_graph(s, ctx, 1, rows, slots, Some(d), kernels),
+            Self::DFlash2(d) => spec::dflash2_step::build_step_graph(s, d, ctx, 1, rows, slots, kernels),
         }
     }
 

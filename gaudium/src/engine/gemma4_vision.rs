@@ -23,12 +23,12 @@
 //! `0, 1, 2, ...`; the 12B and the 31B (`use_bidirectional_attention: "vision"`) let the rows of
 //! one image attend each other both ways in their sliding layers.
 //!
-//! The resized size and its token bound come from `verified/gemma4_vision.bend`.
+//! The resized size and its token bound come from `gaudium/decisions/src/gemma4_vision.rs`.
 
 use crate::fp8::f32_to_bf16_rne;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
-use crate::verified::{
+use crate::decisions::{
     g4v_grid_ok, g4v_pool_count, g4v_pool_x, g4v_pool_y, g4v_rope_freq, g4v_rope_row_axis, g4v_rot_quarter,
     g4v_row_values, g4v_size_ok, g4v_soft_budget, g4v_table_holds, g4v_target_h, g4v_target_w, g4v_token_patches,
     g4v_token_pixels, g4v_token_side, g4v_tokens, g4v_tower_ok, g4v_unified_ok, g4v_width_ok,
@@ -436,7 +436,7 @@ pub fn soft_budget(vs: &VisionSpec) -> u64 {
 
 /// The resized `(height, width)` of a `width x height` image: the processor's aspect-preserving
 /// size (its floating-point steps here, exactly as the reference evaluates them; the integer rule
-/// and the token bound in the verified core).
+/// and the token bound in the decision crate).
 pub fn target_size(width: usize, height: usize, vs: &VisionSpec) -> Result<(usize, usize), String> {
     target_size_within(width, height, vs, soft_budget(vs))
 }
@@ -676,7 +676,7 @@ fn rope_turn(d: &G4vDims) -> impl Fn(u64, usize, usize) -> [u16; 2] {
 /// The cosines and sines `[N, dh / 2]` of the rotation pairs of a head, for the tower's patches in
 /// pooling order: the pairs of the first half of the head (channels `j` and `j + dh / 4`), then
 /// those of the second.
-// TODO(rusty-bends-overhaul): both channels of a pair turn by the pair's angle (`rope_turn`).
+// TODO(proof #1217): both channels of a pair turn by the pair's angle (`rope_turn`).
 pub fn tower_pairs(d: &G4vDims, gh: usize, gw: usize) -> [Vec<f32>; 2] {
     let (quart, turn) = (g4v_rot_quarter(d.dh), rope_turn(d));
     let firsts: Vec<u64> = (0..quart).chain(2 * quart..3 * quart).collect();

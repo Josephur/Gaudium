@@ -24,7 +24,7 @@ use super::dequant::{rows_bf16 as gg_rows_bf16, rows_f32 as gg_rows_f32};
 use super::{err, GgmlType, Gguf, GgufError, TensorInfo, MAX_ELEMS};
 use crate::fp8::f32_to_bf16_rne;
 use crate::safetensors::{LazyRows, SafetensorsStore};
-use crate::verified as v;
+use crate::decisions as v;
 
 /// Element type a view is registered as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -115,6 +115,11 @@ impl ViewSpec {
         self
     }
 }
+
+/// Maximum `f32` row-width scratch buffers allocated inside one [`GgufView::try_f32`] call:
+/// one decoded row buffer `row`, plus a second buffer `tmp` when the view reorders columns via
+/// `col_map`.
+pub const TRY_F32_SCRATCH_ROWS: u64 = 2;
 
 /// The checkpoint view of (part of) a GGUF tensor: a [`LazyRows`] producer.
 pub struct GgufView {

@@ -143,8 +143,8 @@ const CARD_OWNER_START: &str = "startup waits for the actual card owner; it cann
 
 const ALLOWED_RECEIVES: &[(&str, usize, &str)] = &[
     ("src/engine/direct_load/packing.rs", 4, "unwinding-only packing; native uses recv_or_stop"),
-    ("src/engine/direct_worker/dspine.rs", 27, SOCKET_WORD),
-    ("src/engine/direct_worker/embed.rs", 2, SOCKET_WORD),
+    ("src/engine/direct_worker/dspine.rs", 28, SOCKET_WORD),
+    ("src/engine/direct_worker/embed.rs", 3, SOCKET_WORD),
     ("src/engine/direct_worker/fusion.rs", 14, SOCKET_WORD),
     ("src/engine/direct_worker/link.rs", 1, SOCKET_WORD),
     ("src/engine/direct_worker/owner.rs", 1, SOCKET_WORD),
@@ -160,7 +160,6 @@ const ALLOWED_RECEIVES: &[(&str, usize, &str)] = &[
 const ALLOWED_CONDITION_WAITS: &[(&str, usize, &str)] = &[
     ("src/engine/direct_load/packing.rs", 1, "unwinding-only packing; native uses a bounded check"),
     ("src/engine/multi_card/rotation.rs", 4, "bounded interprocess board wait"),
-    ("src/engine/multi_card/users.rs", 1, "unwinding-only feed wait preserves poison recovery"),
     ("src/engine/nemochonk/runtime/scheduler.rs", 1, "records a queued prefix follower without blocking"),
     ("video/src/native/loan.rs", 1, "never release a real card until every borrowed descriptor and mapping returns"),
     ("video/src/native/vcmd.rs", 1, "bounded driver ioctl while draining a submitted video command"),

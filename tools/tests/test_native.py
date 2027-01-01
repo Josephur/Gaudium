@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -41,12 +42,13 @@ def crate_of(command):
 class DriverCli(unittest.TestCase):
     PROGRAMS = {
         "gaudium": ["--sdk", "sdk"],
+        "rapid-stage": ["--sdk", "sdk"],
+        "rapid-family": ["--sdk", "sdk"],
         "checkpoint": [],
         "host-check": [],
         "environment-check": [],
         "process-check": [],
         "panic-check": [],
-        "stream-check": [],
         "decoder-check": [],
     }
 
@@ -101,20 +103,22 @@ class DriverCli(unittest.TestCase):
                      patch.object(sys, "argv", ["native", program, *options, "--no-cache"]), \
                      redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
                     native.main()
-                    name = "gaudium" if program == "gaudium" else f"gaudium-{program}"
+                    is_engine = program in native.ENGINE_PROGRAMS
+                    name = program if is_engine else f"gaudium-{program}"
                     binary = Path(folder) / "openrattle" / name
                     self.assertEqual(out.getvalue(), f"{binary}\n")
                     self.assertIn(f"Linux {self.processor}", err.getvalue())
                     manifest = json.loads(binary.with_suffix(".json").read_text())
                     self.assertEqual(manifest["program"], program)
                     self.assertEqual(manifest["processor"], self.processor)
-                    features = native_features.resolve(native.ENGINE) if program == "gaudium" else None
+                    features = (native_features.resolve(native.ENGINE, native.ENGINE_PROGRAMS[program])
+                                if is_engine else None)
                     self.assertEqual(manifest.get("features"), features)
                     self.assertEqual(manifest["c_toolchain"], C_TOOLS)
                     self.assertEqual(manifest.get("sdk", {}).get("commit"),
-                                     sdk.COMMIT if program == "gaudium" else None)
+                                     sdk.COMMIT if is_engine else None)
                     self.assertEqual(manifest.get("sdk", {}).get("adapter_sha256"),
-                                     hashlib.sha256(b"adapter").hexdigest() if program == "gaudium" else None)
+                                     hashlib.sha256(b"adapter").hexdigest() if is_engine else None)
 
 
 class ReleaseFeatures(unittest.TestCase):
@@ -148,6 +152,12 @@ class ReleaseFeatures(unittest.TestCase):
         for crate in sdk.CRATES:
             self.assertEqual(cargo.pop(crate.replace("_", "-")), [])
         self.assertEqual(native_set, cargo)
+        for rapid_feature in ("rapid-stage", "rapid-family"):
+            with self.subTest(feature=rapid_feature):
+                rapid_cargo = enabled(rapid_feature)
+                for crate in sdk.CRATES:
+                    self.assertEqual(rapid_cargo.pop(crate.replace("_", "-")), [])
+                self.assertEqual(native_features.resolve(native.ENGINE, (rapid_feature,)), rapid_cargo)
 
     def test_every_crate_of_the_engine_is_compiled_with_its_features(self):
         features = {package: [f"{package}-only"] for package in native_features.resolve(native.ENGINE)}
@@ -351,10 +361,17 @@ class ClientBuild(unittest.TestCase):
                 if name in {"gaudium", "gaudium_cli", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_base"}:
                     self.assertIn(name + "/openrattle-native", command)
                 self.assertFalse(Path(command[-1]).is_absolute())
+            guard = next(cmd for cmd in calls if "-c" in cmd and any(a.endswith(".c") for a in cmd))
+            self.assertIn("-march=x86-64", guard)
+            self.assertIn("-std=c11", guard)
+            self.assertIn("-fPIE", guard)
+            self.assertIn(f"gaudium/{native.PROCESSOR_CHECK}", guard)
+            guard_obj = guard[guard.index("-o") + 1]
             host = next(cmd for cmd in calls if "-pie" in cmd)
-            leaves = [arg for arg in host if arg.endswith((".S", ".s"))]
-            self.assertEqual(len(leaves), 9)
-            self.assertEqual(sorted(leaves), sorted({
+            asm_leaves = [arg for arg in host if arg.endswith((".S", ".s")) and arg.startswith("gaudium/")]
+            self.assertEqual(len(asm_leaves), 8)
+            self.assertIn(guard_obj, host)
+            self.assertEqual(sorted([*asm_leaves, f"gaudium/{native.PROCESSOR_CHECK}"]), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
             self.assertIn(str(work / "sdk" / sdk.ADAPTER), host)
             # Every compiler step names the processor instead of relying on a default.
@@ -377,8 +394,8 @@ class ClientBuild(unittest.TestCase):
             ("environment-check", "process-check", "panic-check", "host-check", "decoder-check"),
             [native.PROCESS_ASM, native.PANIC_PARK_ASM],
         )
-        leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
-        self.assertEqual(set(leaves), set(native.PROGRAMS) - {"gaudium"})
+        leaves |= {"checkpoint": []}
+        self.assertEqual(set(leaves), set(native.PROGRAMS) - set(native.ENGINE_PROGRAMS))
         for program, required in leaves.items():
             with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
@@ -427,24 +444,124 @@ class ClientBuild(unittest.TestCase):
                         self.assertNotEqual(digest, native.source_snapshot(crates)[0])
                         (root / name).write_bytes(b"original")
 
-    def test_stream_contract_hashes_only_its_module_test_and_leaf(self):
-        files = {path.relative_to(native.ENGINE.parent).as_posix()
-                 for crate in native.PROGRAMS["stream-check"] for path in native.crate_files(*crate)}
-        self.assertEqual(files, {
-            "gaudium/card/src/synapse/xfer/stream.rs", "gaudium/card/tests/stream_contract.rs",
-            "gaudium/" + native.STREAM_ASM})
-
     def test_every_leaf_beside_an_engine_source_is_linked(self):
         crates = native.PROGRAMS["gaudium"]
         found = {path.relative_to(native.ENGINE).as_posix()
                  for _, entry in crates for path in native.module_files((native.ENGINE / entry).parent)
-                 if path.suffix in {".S", ".s"}}
+                 if path.suffix in {".S", ".s", ".c"}}
         linked = native.assembly_inputs(crates)
+        self.assertIn(native.PROCESSOR_CHECK, found)
         self.assertIn(native.PROCESS_ASM, found)
         self.assertIn(native.PANIC_PARK_ASM, found)
-        self.assertIn(native.STREAM_ASM, found)
         self.assertLessEqual(found, set(linked))
         self.assertEqual(len(linked), len(set(linked)))
+
+    def test_an_older_processor_gets_a_message_before_main(self):
+        """The check as the driver compiles it, with real and faked CPUID/XGETBV answers across compilers."""
+        source = native.ENGINE / native.PROCESSOR_CHECK
+        needs = re.findall(r'NEED\([^,]+,\s*"([^"]+)"\)', source.read_text())
+        names = {"cx16": "cmpxchg16b", "pni": "sse3", "sse4_1": "sse4.1", "sse4_2": "sse4.2",
+                 "bmi1": "bmi", "abm": "lzcnt", "xsave": "osxsave"}
+        self.assertEqual(sorted(needs), sorted(names.get(flag, flag) for flag in identity.PROCESSOR_FLAGS["x86-64-v3"]))
+        compilers = ["cc"]
+        for extra in ("clang-19", "clang"):
+            if shutil.which(extra) and extra not in compilers:
+                compilers.append(extra)
+                break
+        ready = identity.PROCESSOR_FLAGS["x86-64-v3"] <= set(
+            Path("/proc/cpuinfo").read_text().partition("flags")[2].split("\n")[0].split())
+        full_l1 = ((1 << 0) | (1 << 9) | (1 << 12) | (1 << 13) | (1 << 19) | (1 << 20)
+                   | (1 << 22) | (1 << 23) | (1 << 26) | (1 << 27) | (1 << 28) | (1 << 29))
+        full_l7 = (1 << 3) | (1 << 5) | (1 << 8)
+        full_ext1 = (1 << 0) | (1 << 5)
+        feature_bits = {
+            "cmpxchg16b": ("l1", 1 << 13), "lahf_lm": ("ext1", 1 << 0), "popcnt": ("l1", 1 << 23),
+            "sse3": ("l1", 1 << 0), "sse4.1": ("l1", 1 << 19), "sse4.2": ("l1", 1 << 20),
+            "ssse3": ("l1", 1 << 9), "avx": ("l1", 1 << 28), "avx2": ("l7", 1 << 5),
+            "bmi": ("l7", 1 << 3), "bmi2": ("l7", 1 << 8), "f16c": ("l1", 1 << 29),
+            "fma": ("l1", 1 << 12), "lzcnt": ("ext1", 1 << 5), "movbe": ("l1", 1 << 22),
+            "osxsave": ("l1", 1 << 27),
+        }
+        self.assertEqual(set(feature_bits), set(needs))
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            main = root / "main.c"
+            main.write_text('#include <stdio.h>\nint main(void) { puts("started"); }\n')
+            stub = root / "stub.h"
+            stub.write_text("""\
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+static uint32_t env_u32(const char *name, uint32_t fallback) {
+    const char *v = getenv(name);
+    return v ? (uint32_t)strtoul(v, NULL, 0) : fallback;
+}
+static void fake_cpuid(uint32_t leaf, uint32_t subleaf,
+                       uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx) {
+    (void)subleaf;
+    *eax = *ebx = *ecx = *edx = 0;
+    if (leaf == 0u) { *eax = env_u32("FAKE_MAX_LEAF", 7u); }
+    else if (leaf == 1u) { *ecx = env_u32("FAKE_L1_ECX", 0u); }
+    else if (leaf == 7u) { *ebx = env_u32("FAKE_L7_EBX", 0u); }
+    else if (leaf == 0x80000000u) { *eax = env_u32("FAKE_MAX_EXT", 0x80000001u); }
+    else if (leaf == 0x80000001u) { *ecx = env_u32("FAKE_EXT1_ECX", 0u); }
+}
+static uint64_t fake_xgetbv(uint32_t xcr) {
+    (void)xcr;
+    if (getenv("FAKE_FORBID_XGETBV")) _exit(99);
+    return env_u32("FAKE_XCR0", 0u);
+}
+""")
+            for cc in compilers:
+                with self.subTest(cc=cc):
+                    real_obj = root / f"{cc}-real.o"
+                    real_prog = root / f"{cc}-real"
+                    subprocess.run([cc, "-std=c11", "-march=x86-64", "-O2", "-Wall", "-Wextra", "-Werror",
+                                    "-fPIE", "-c", source, "-o", real_obj], check=True)
+                    subprocess.run([cc, "-fPIE", "-pie", main, real_obj, "-o", real_prog], check=True)
+                    done = subprocess.run([real_prog], capture_output=True, text=True, timeout=60)
+                    self.assertEqual(done.returncode, 0 if ready else 2, done.stderr)
+                    if ready:
+                        self.assertEqual(done.stdout, "started\n")
+
+                    fake_obj = root / f"{cc}-fake.o"
+                    fake_prog = root / f"{cc}-fake"
+                    subprocess.run([cc, "-std=c11", "-march=x86-64", "-O2", "-Wall", "-Wextra", "-Werror",
+                                    "-fPIE", "-include", stub, "-DCPUID_QUERY=fake_cpuid",
+                                    "-DXGETBV_QUERY=fake_xgetbv", "-c", source, "-o", fake_obj], check=True)
+                    subprocess.run([cc, "-fPIE", "-pie", main, fake_obj, "-o", fake_prog], check=True)
+
+                    def run_fake(l1=full_l1, l7=full_l7, ext1=full_ext1, xcr0=0x6,
+                                 max_leaf=7, max_ext=0x80000001, forbid_xgetbv=False):
+                        env = {**os.environ, "FAKE_L1_ECX": hex(l1), "FAKE_L7_EBX": hex(l7),
+                               "FAKE_EXT1_ECX": hex(ext1), "FAKE_XCR0": hex(xcr0),
+                               "FAKE_MAX_LEAF": hex(max_leaf), "FAKE_MAX_EXT": hex(max_ext)}
+                        if forbid_xgetbv:
+                            env["FAKE_FORBID_XGETBV"] = "1"
+                        return subprocess.run([fake_prog], env=env, capture_output=True, text=True, timeout=60)
+
+                    ok = run_fake()
+                    self.assertEqual((ok.returncode, ok.stdout), (0, "started\n"), ok.stderr)
+                    # Low max leaves report all 16 features and must never execute xgetbv.
+                    old = run_fake(max_leaf=0, max_ext=0, forbid_xgetbv=True)
+                    self.assertEqual((old.returncode, old.stdout), (2, ""))
+                    self.assertIn(f"missing here: {' '.join(needs)}. Nothing was started.\n", old.stderr)
+                    self.assertIn("x86-64-v3", old.stderr)
+                    self.assertIn("Cargo build", old.stderr)
+                    # Each individual feature missing alone is reported by name.
+                    for need in needs:
+                        reg, bit = feature_bits[need]
+                        kwargs = {"l1": full_l1, "l7": full_l7, "ext1": full_ext1,
+                                  "forbid_xgetbv": need == "osxsave"}
+                        kwargs[reg] &= ~bit
+                        done = run_fake(**kwargs)
+                        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                        self.assertIn(f"missing here: {need}. Nothing was started.\n", done.stderr)
+                    # OSXSAVE set without OS saving both XMM (bit 1) and YMM (bit 2) state fails closed.
+                    for xcr0 in (0x0, 0x2, 0x4):
+                        done = run_fake(xcr0=xcr0)
+                        self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                        self.assertIn("missing here: avx-state. Nothing was started.\n", done.stderr)
 
     def test_unreadable_or_linked_sources_are_never_silently_omitted(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -549,7 +666,7 @@ class OneDefinition(unittest.TestCase):
         # The x86-64-v3 level of the x86-64 psABI beyond the baseline, in the names of /proc/cpuinfo.
         # OSXSAVE has no name there: `xsave` and the AVX flags stand for it.
         self.assertEqual(identity.PROCESSOR_FLAGS, {"x86-64-v3": {
-            "cx16", "lahf_lm", "popcnt", "sse4_1", "sse4_2", "ssse3", "avx", "avx2",
+            "cx16", "lahf_lm", "popcnt", "pni", "sse4_1", "sse4_2", "ssse3", "avx", "avx2",
             "bmi1", "bmi2", "f16c", "fma", "abm", "movbe", "xsave"}})
 
     def test_the_link_name_is_written_once(self):
@@ -928,24 +1045,77 @@ class CheckedCache(unittest.TestCase):
         crates = len(native.PROGRAMS["checkpoint"])
         self.assertEqual(hits, [False] * crates + [True] * crates)
 
+    def test_rapid_targets_compile_with_own_features_and_entry_points(self):
+        for program, crate, feature in (
+            ("rapid-stage", native.RAPID_STAGE, "rapid-stage"),
+            ("rapid-family", native.RAPID_FAMILY, "rapid-family"),
+        ):
+            with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
+                work = Path(folder)
+                calls = []
+                tool = {"RATTLE_COMPILER": "frontend", "RATTLE_STD_CRATES": "std",
+                        "RATTLE_LIBRARY": str(work / "lib"),
+                        "RATTLE_DEFAULT_PROCESSOR": "cpu-of-the-pin"}
+
+                def record(command, **options):
+                    calls.append(list(map(str, command)))
+                    self.assertTrue(options["check"])
+
+                crates = native.PROGRAMS[program]
+                features = native_features.resolve(native.ENGINE, native.ENGINE_PROGRAMS[program])
+                _, inputs = native.source_snapshot(crates)
+                with patch.object(subprocess, "run", side_effect=record):
+                    native.compile_program(crates, tool, work, work / program, inputs, work / "sdk",
+                                           features=features)
+                steps = [cmd for cmd in calls if cmd[1] == "bodies"]
+                self.assertEqual([crate_of(cmd) for cmd in steps][-2:], [native.ENGINE_LIB, crate])
+                for command in steps[-2:]:
+                    name = crate_of(command)
+                    self.assertIn(f"{name}/openrattle-native", command)
+                    self.assertIn(f"{name}/{feature}", command)
+                    self.assertNotIn(f"{name}/release", command)
+                guard = next(cmd for cmd in calls if "-c" in cmd and any(a.endswith(".c") for a in cmd))
+                self.assertIn("-march=x86-64", guard)
+                self.assertIn("-std=c11", guard)
+                self.assertIn("-fPIE", guard)
+                self.assertIn(f"gaudium/{native.PROCESSOR_CHECK}", guard)
+                guard_obj = guard[guard.index("-o") + 1]
+                host = next(cmd for cmd in calls if "-pie" in cmd)
+                self.assertIn(guard_obj, host)
+                link = calls[-1]
+                self.assertEqual(link[1], "link")
+                self.assertEqual(link[link.index("--table-space") + 1], str(16 << 20))
+
     def test_cli_tree_is_separate_from_engine_and_nested_cli_modules(self):
         engine = self.target / "gaudium"
         library, cli = native.PROGRAMS["gaudium"][-2:]
+        stage = native.PROGRAMS["rapid-stage"][-1]
+        family = native.PROGRAMS["rapid-family"][-1]
         files = ["gaudium/Cargo.toml", "gaudium/src/lib.rs", "gaudium/src/main.rs",
                  "gaudium/src/cli/serve.rs", "gaudium/src/vision/cli/mod.rs",
+                 "gaudium/src/bin/rapid-stage.rs", "gaudium/src/bin/rapid-family.rs",
                  "third_party/gguf-iq-grids/grids.rs", "ui/observatory/replay.json",
-                 *["gaudium/" + leaf for leaf in native.ASSEMBLY[library[0]]]]
+                 *["gaudium/" + leaf for crate in (library, cli) for leaf in native.ASSEMBLY[crate[0]]]]
         for name in files:
             (self.target / name).parent.mkdir(parents=True, exist_ok=True)
             (self.target / name).write_text("v1")
         with patch.object(native, "ENGINE", engine):
             before = native.source_snapshot([library])[1]
             previous = native.source_snapshot([cli])[1]
+            stage_before = native.source_snapshot([stage])[1]
+            family_before = native.source_snapshot([family])[1]
             for module in ["src/cli/serve.rs", "src/main.rs"]:
                 (engine / module).write_text("v2")
                 self.assertEqual(native.source_snapshot([library])[1], before)
+                self.assertEqual(native.source_snapshot([stage])[1], stage_before)
+                self.assertEqual(native.source_snapshot([family])[1], family_before)
                 self.assertNotEqual(native.source_snapshot([cli])[1], previous)
                 previous = native.source_snapshot([cli])[1]
+            (engine / "src/bin/rapid-stage.rs").write_text("v2")
+            self.assertEqual(native.source_snapshot([library])[1], before)
+            self.assertEqual(native.source_snapshot([cli])[1], previous)
+            self.assertEqual(native.source_snapshot([family])[1], family_before)
+            self.assertNotEqual(native.source_snapshot([stage])[1], stage_before)
             (engine / "src/vision/cli/mod.rs").write_text("v2")
             self.assertNotEqual(native.source_snapshot([library])[1], before)
 

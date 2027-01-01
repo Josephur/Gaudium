@@ -3,7 +3,6 @@
 mod open;
 mod run;
 mod prefix;
-use crate::engine::direct_close::unless_tainted;
 use crate::engine::multi_card::worker::{PrefixPart, PrefixData};
 
 use super::*;
@@ -14,7 +13,7 @@ fn stage_hbm_report(
     arena: &StageArenaPlan, vision: u64, transport: u64, readers: u64,
 ) -> Result<crate::engine::mem_report::MemReport, String> {
     use crate::engine::mem_report::MemReport;
-    use crate::verified::HbmCat;
+    use crate::decisions::HbmCat;
 
     let mut report = MemReport::new();
     let summary = arena.lane_state.summary;
@@ -36,7 +35,7 @@ fn stage_hbm_report(
     // The earlier arena sections already include their alignment from the layout cursor.
     let line_padding: u64 = [kept_scores, step_scratch, step_rx, step_tx]
         .into_iter().map(|bytes| bytes.next_multiple_of(CACHE_LINE) - bytes).sum();
-    // TODO(rusty-bends-overhaul): no unnamed HBM span counts as arena alignment or SDK headroom.
+    // TODO(proof #1217): no unnamed HBM span counts as arena alignment or SDK headroom.
     if report.total_bytes() + line_padding != arena.layout_hbm_bytes {
         return Err("stage HBM report does not enumerate the arena layout".into());
     }
@@ -341,7 +340,7 @@ impl CardStageBackend for DirectStageBackend {
         // - `world_size == 1` (`is_first && is_last`): non-last tiles with `builtin_mtp_depth > 0`
         //   carry `active_rows + 1` tokens (`[..active_rows]` for trunk, `[1..active_rows+1]` for
         //   MTP online prime); last tiles and legacy callers carry `active_rows` tokens unchanged.
-        // TODO(rusty-bends-overhaul): `mtp_prime_tokens.len() <= tile.active_rows` on every rank,
+        // TODO(proof #1217): `mtp_prime_tokens.len() <= tile.active_rows` on every rank,
         // and `trunk_tokens` covers all `tile.active_rows` rows on rank 0.
         let (trunk_tokens, mtp_prime_tokens): (&[i32], &[i32]) = if !is_first && is_last {
             if self.arena.mtp.is_some() && !input_tokens.is_empty() {
@@ -748,6 +747,18 @@ impl CardStageBackend for DirectStageBackend {
             );
             write_stage_stderr_line(&line);
         }
+        if !self.moe_v2_plans.is_empty() || self.profile_enabled {
+            let route_arena_bytes = self.routes.as_ref().map_or(0, Routes::taken_bytes);
+            let total = self.v2_moe_selection.total();
+            for (label, stats) in [
+                ("v2_moe_prefill", self.v2_moe_selection.prefill),
+                ("v2_moe_writing", self.v2_moe_selection.writing),
+                ("v2_moe_selection", total),
+            ] {
+                let line = stats.format_named_close_line(self.arena.rank, label, route_arena_bytes);
+                write_stage_stderr_line(&line);
+            }
+        }
         let mut closed = self.observations.take().map_or(Ok(()), |o| o.close().map_err(Into::into));
         closed = finish_stage_tap_writer(closed, self.tap_writer.as_mut());
         let mut guard = match self.shared.lock() {
@@ -755,35 +766,53 @@ impl CardStageBackend for DirectStageBackend {
             Err(_) => return both(closed, Err("SharedCardSession poisoned")).map_err(|e| e.to_string()),
         };
         if let Some(mut live) = guard.take() {
-            let gone = Released::default();
-            if let Some(vision) = self.vision.take() {
-                gone.note(vision.release(&mut live.session).map_err(Into::into));
+            let tainted = live.session.is_tainted();
+            if tainted {
+                // Drop owned handles without touching the tainted session; close() still runs below.
+                let _ = self.vision.take();
+                self.prefill_cache.release_all(|_| {});
+                self.decode_packed_cache.release_all(|_| {});
+                self.decode_cache.release_all(|_| {});
+                self.wide_moe_cache.release_all(|_| {});
+                self.mtp_cache.release_all(|_| {});
             }
-            // Count actual owner releases so shared prompt DAGs are charged just once.
-            let before = live.session.free_command_pages();
-            self.prefill_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            if self.profile_enabled {
-                let packed = self.decode_packed_cache.stats();
-                let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
-                write_stage_stderr_line(&format!(
-                    "[PROFILE residency stage {}] packed={}/{}/{} pages packed={} decode={} mtp={} wide={} prefill={}\n",
-                    self.arena.rank, packed.hits, packed.misses, packed.evictions,
-                    self.decode_packed_cache.used_command_pages(),
-                    self.decode_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
-                    self.mtp_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
-                    self.wide_moe_cache.iter().map(|(_, ds)| pages(ds)).sum::<usize>(),
-                    live.session.free_command_pages().saturating_sub(before),
-                ));
-            }
-            self.decode_packed_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            self.decode_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
-            self.mtp_cache
-                .release_all(|prog| gone.note(prog.release(&mut live.session)));
-            closed = programs_released(self.arena.rank, closed, gone.ended(), write_stage_stderr_line);
+            closed = programs_released(
+                self.arena.rank,
+                closed,
+                tainted,
+                || {
+                    let gone = Released::default();
+                    if let Some(vision) = self.vision.take() {
+                        gone.note(vision.release(&mut live.session).map_err(Into::into));
+                    }
+                    // Count actual owner releases so shared prompt DAGs are charged just once.
+                    let before = live.session.free_command_pages();
+                    self.prefill_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    if self.profile_enabled {
+                        let packed = self.decode_packed_cache.stats();
+                        let pages = |dags: &[PreparedDag]| dags.iter().map(PreparedDag::command_pages).sum::<usize>();
+                        write_stage_stderr_line(&format!(
+                            "[PROFILE residency stage {}] packed={}/{}/{} pages packed={} decode={} mtp={} wide={} prefill={}\n",
+                            self.arena.rank, packed.hits, packed.misses, packed.evictions,
+                            self.decode_packed_cache.used_command_pages(),
+                            self.decode_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
+                            self.mtp_cache.iter().map(|(_, p)| pages(&p.dags)).sum::<usize>(),
+                            self.wide_moe_cache.iter().map(|(_, ds)| pages(ds)).sum::<usize>(),
+                            live.session.free_command_pages().saturating_sub(before),
+                        ));
+                    }
+                    self.decode_packed_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    self.decode_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    self.wide_moe_cache.release_all(|dags| gone.note(release(&mut live.session, dags)));
+                    self.mtp_cache
+                        .release_all(|prog| gone.note(prog.release(&mut live.session)));
+                    gone.ended()
+                },
+                write_stage_stderr_line,
+            );
             live.sram_guard.mark_all_drained();
             let ended = live.session.close();
             closed = both(closed, ended.map_err(|e| format!("stage {} DagSession close: {e}", self.arena.rank)));
@@ -809,44 +838,71 @@ fn finish_stage_tap_writer(
     both(closed, ended)
 }
 
-/// `closed`, behind the release of the vision tower and the cached programs of stage `rank`. A session that takes no
-/// more work refuses them and may still close well, so that alone is told and does not make the stage unclean.
+/// `closed`, behind the release of the vision tower and the cached programs of stage `rank`.
+/// When `tainted` is already true before the first release, those releases are skipped and logged once
+/// so the session close itself decides whether the stage ended cleanly; otherwise every release error counts.
+// TODO(proof #1217): program releases are skipped only when the session was already tainted
+// before the first release; otherwise every release failure is preserved alongside `closed`.
 fn programs_released(
-    rank: usize, closed: Result<(), Box<dyn std::error::Error>>, released: Result<(), Box<dyn std::error::Error>>, tell: impl FnOnce(&str),
+    rank: usize,
+    closed: Result<(), Box<dyn std::error::Error>>,
+    tainted: bool,
+    release_all: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
+    tell: impl FnOnce(&str),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    both(closed, unless_tainted(released, |e| tell(&format!("[nemochonk] stage {rank} did not release its programs: {e}\n"))))
+    if tainted {
+        tell(&format!(
+            "[nemochonk] stage {rank} did not release its programs: session tainted by previous hardware or transfer error\n"
+        ));
+        closed
+    } else {
+        both(closed, release_all())
+    }
 }
 
 #[cfg(test)]
 mod close_tests {
     use super::*;
 
-    /// A stage with vision behind a failed step: the refused release is told, and the close of the session decides.
-    /// Any other failure of the release counts, and so does one of the readers.
+    /// A stage behind a failed step: when `is_tainted()` is true before the first release, program releases are
+    /// skipped and logged once, and the session close decides. When `is_tainted()` is false, every release runs
+    /// and every failure counts (even one that taints the session on the way), alongside reader and close errors.
     #[test]
     fn a_tainted_session_does_not_make_a_good_close_unclean() {
-        const TAINTED: &str = "DAG session tainted by previous hardware or transfer error";
+        const TAINTED_ERR: &str = "DAG session tainted by previous hardware or transfer error";
         const BUSY: &str = "released or invalid PreparedDag command slot";
         const CLOSE: &str = "stage 1 DagSession close: D2H did not drain";
-        let mixed = format!("{BUSY}; then {TAINTED}");
-        for (readers, vision, session, tells, ends) in [
-            (None, None, None, false, None),
-            (None, Some(TAINTED), None, true, None),
-            (None, Some(TAINTED), Some(CLOSE), true, Some(CLOSE.to_owned())),
-            (None, None, Some(CLOSE), false, Some(CLOSE.to_owned())),
-            (None, Some(BUSY), None, false, Some(BUSY.to_owned())),
-            (None, Some(&mixed), None, false, Some(mixed.clone())),
-            (Some("reader stopped"), Some(TAINTED), None, true, Some("reader stopped".to_owned())),
+        let mixed = format!("{BUSY}; then {TAINTED_ERR}");
+        for (readers, tainted, release_err, session, ran_want, tells, ends) in [
+            (None, false, None, None, true, false, None),
+            (None, true, Some(BUSY), None, false, true, None),
+            (None, true, Some(BUSY), Some(CLOSE), false, true, Some(CLOSE.to_owned())),
+            (None, false, None, Some(CLOSE), true, false, Some(CLOSE.to_owned())),
+            (None, false, Some(BUSY), None, true, false, Some(BUSY.to_owned())),
+            // An untainted session that fails or taints during release keeps every error.
+            (None, false, Some(TAINTED_ERR), None, true, false, Some(TAINTED_ERR.to_owned())),
+            (None, false, Some(&mixed), None, true, false, Some(mixed.clone())),
+            (Some("reader stopped"), true, Some(BUSY), None, false, true, Some("reader stopped".to_owned())),
         ] {
             let of = |e: Option<&str>| e.map_or(Ok(()), |e| Err(e.to_owned()));
             let mut told = String::new();
-            // The tower and three cached programs are refused for one cause, which is told once.
-            let gone = Released::default();
-            (0..4).for_each(|_| gone.note(of(vision).map_err(Into::into)));
-            let closed = programs_released(1, of(readers).map_err(Into::into), gone.ended(), |e| told = e.to_owned());
+            let mut ran = false;
+            let closed = programs_released(
+                1,
+                of(readers).map_err(Into::into),
+                tainted,
+                || {
+                    ran = true;
+                    let gone = Released::default();
+                    (0..4).for_each(|_| gone.note(of(release_err).map_err(Into::into)));
+                    gone.ended()
+                },
+                |e| told = e.to_owned(),
+            );
             let closed = both(closed, of(session));
+            assert_eq!(ran, ran_want);
             assert_eq!(closed.err().map(|e| e.to_string()), ends);
-            assert_eq!((!told.is_empty(), told.contains(TAINTED)), (tells, tells), "{told}");
+            assert_eq!((!told.is_empty(), told.contains("tainted")), (tells, tells), "{told}");
         }
     }
 
@@ -915,5 +971,49 @@ mod close_tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v2_moe_selection_stats_and_close_line_track_routed_and_static_counts() {
+        assert_eq!(V2MoeProgramKind::of(16, true), V2MoeProgramKind::Routed);
+        assert_eq!(V2MoeProgramKind::of(1024, false), V2MoeProgramKind::StaticWide);
+        assert_eq!(V2MoeProgramKind::of(15, false), V2MoeProgramKind::StaticShort);
+        assert_eq!(V2MoeProgramKind::of(1, false), V2MoeProgramKind::StaticShort);
+
+        let mut prefill = V2MoeSelectionStats::default();
+        prefill.note_compiled(V2MoeProgramKind::Routed, 9);
+        prefill.note_executed(V2MoeProgramKind::Routed, 72);
+        prefill.note_compiled(V2MoeProgramKind::StaticWide, 2);
+        prefill.note_executed(V2MoeProgramKind::StaticWide, 4);
+
+        let mut writing = V2MoeSelectionStats::default();
+        writing.note_compiled_counts(V2MoeBlockCounts {
+            routed: 0,
+            static_wide: 0,
+            static_short: 9,
+        });
+        writing.note_executed_counts(V2MoeBlockCounts {
+            routed: 0,
+            static_wide: 0,
+            static_short: 864,
+        });
+
+        let total = prefill.plus(writing);
+        assert_eq!(
+            prefill.format_named_close_line(3, "v2_moe_prefill", 33_280),
+            "[stage 3] v2_moe_prefill: compiled_routed=9 compiled_static_wide=2 compiled_static_short=0 executed_routed=72 executed_static_wide=4 executed_static_short=0 route_arena_bytes=33280\n"
+        );
+        assert_eq!(
+            writing.format_named_close_line(3, "v2_moe_writing", 33_280),
+            "[stage 3] v2_moe_writing: compiled_routed=0 compiled_static_wide=0 compiled_static_short=9 executed_routed=0 executed_static_wide=0 executed_static_short=864 route_arena_bytes=33280\n"
+        );
+        let line = total.format_close_line(3, 33_280);
+        assert_eq!(
+            line,
+            "[stage 3] v2_moe_selection: compiled_routed=9 compiled_static_wide=2 compiled_static_short=9 executed_routed=72 executed_static_wide=4 executed_static_short=864 route_arena_bytes=33280\n"
+        );
+        let mut sink = Vec::new();
+        write_single_line(&mut sink, &line);
+        assert_eq!(String::from_utf8(sink).unwrap(), line);
     }
 }

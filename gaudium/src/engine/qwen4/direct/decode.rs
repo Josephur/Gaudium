@@ -1,3 +1,5 @@
+//! The one-lane Qwen4 engine: its load, its requests and how it ends.
+//!
 //! One Direct-SCAL context per engine. The worker owns every SCAL handle
 //! from open through drain and close, including when a caller disconnects.
 #[cfg(feature = "rapid-family")]
@@ -23,11 +25,11 @@ use crate::{
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
-    synapse::profiler::ProfileWindow,
+    profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::qwen_vl::{self, Early, Site};
-use crate::verified::VisDevice;
+use crate::decisions::VisDevice;
 use g2cf_exec::{
     arena::{Arena, SRAM_BYTES},
     runtime::dag::{CompactSetupPolicy, DagConfig, DagReservation, DagSession, ResidentBuffer},
@@ -75,7 +77,7 @@ impl std::fmt::Display for NotFinite {
 impl std::error::Error for NotFinite {}
 
 /// Whether `e` ends its request alone: it follows a completed row, and nothing is in flight.
-// TODO(rusty-bends-overhaul): an error of the card, the ledger, the lease or a readback is never one.
+// TODO(proof #1217): an error of the card, the ledger, the lease or a readback is never one.
 pub(super) fn ends_alone(e: &(dyn std::error::Error + 'static)) -> bool {
     e.is::<PickRejected>() || e.is::<NotFinite>()
 }
@@ -176,7 +178,7 @@ impl<'a> OwnerEnd<'a> {
 
     /// A Rapid run that a stop cut short is a partial session, also behind a clean close: the owner
     /// ends with the stop as its error, and the runner never reports `closed`.
-    // TODO(rusty-bends-overhaul): with a Rapid run attached, `close` returns no stop as a success.
+    // TODO(proof #1217): with a Rapid run attached, `close` returns no stop as a success.
     #[cfg(any(test, feature = "rapid-family"))]
     fn tell_stops(&mut self) {
         self.asked = || false;
@@ -189,7 +191,7 @@ impl<'a> OwnerEnd<'a> {
     /// Delivers a fatal request error before teardown begins. Non-recoverable errors are noted in
     /// `teardown` before replying; recoverable refusals and requested stops stay unnoted until a
     /// later verification, close, or unwind fails.
-    // TODO(rusty-bends-overhaul): fatal request errors are delivered before teardown, and every
+    // TODO(proof #1217): fatal request errors are delivered before teardown, and every
     // non-recoverable failure is noted in teardown before any close step runs.
     fn fail_request(
         &mut self,
@@ -208,7 +210,7 @@ impl<'a> OwnerEnd<'a> {
         Ok(left?)
     }
 
-    // TODO(rusty-bends-overhaul): end each request once, including a failed flush, and deliver its
+    // TODO(proof #1217): end each request once, including a failed flush, and deliver its
     // reply before teardown begins.
     fn finish_request(
         &mut self,
@@ -254,7 +256,7 @@ impl<'a> OwnerEnd<'a> {
         Ok(None)
     }
 
-    // TODO(rusty-bends-overhaul): a refusal permits reload only after verification and both closes
+    // TODO(proof #1217): a refusal permits reload only after verification and both closes
     // succeed; any failure or unwind during teardown preserves every earlier cause in `teardown`.
     // `retire_taps` follows `session` so any moved tap guard still drops before `session` on unwind.
     fn close<S: CloseSession, D: std::fmt::Display>(
@@ -393,7 +395,7 @@ struct Load {
 
 /// Resolve the requested weight formats before the card opens. FP8 codes
 /// come from the shared converter and run on the block verifier only.
-// TODO(rusty-bends-overhaul): a Direct load runs BF16 or FP8 weights from a BF16 or an FP8
+// TODO(proof #1217): a Direct load runs BF16 or FP8 weights from a BF16 or an FP8
 // checkpoint, and neither FP8 weights nor an FP8 checkpoint reach the resident step. A format
 // setting this load would not use is refused, never dropped.
 pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnostic: Option<&str>) -> Result<super::weights::packed::Fp8Source> {
@@ -420,7 +422,7 @@ pub(super) fn direct_precision(cfg: &EngineConfig, spec: &mut ModelSpec, diagnos
 
 /// The weight format in the key of a load's saved prompts. The activation scales of FP8 weights
 /// decide the bytes of the state too.
-// TODO(rusty-bends-overhaul): loads of other formats or other activation scales never have
+// TODO(proof #1217): loads of other formats or other activation scales never have
 // equal names.
 pub(super) fn stored_weights(cfg: &EngineConfig, spec: &ModelSpec) -> String {
     let dense = crate::engine::direct_files::weights(cfg, spec.fp8_weights);
@@ -574,7 +576,7 @@ pub(in crate::engine) fn capture_plan(cfg: &EngineConfig, spec: &ModelSpec, opti
 
 /// The HBM a load of one lane of `cfg` reserves: the plan of the engine [`admit`] chooses for it, the
 /// block verifier with the prompt positions it keeps, or the one that reads one row a step.
-// TODO(rusty-bends-overhaul): the engine whose bytes are told is the one the load runs.
+// TODO(proof #1217): the engine whose bytes are told is the one the load runs.
 pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout: Option<&Path>, profile: bool) -> Reply<u64> {
     let adm = admit(cfg, Ask { resume: None, options, readout, profile, remote: false }, false)?;
     match adm.draft {
@@ -587,14 +589,14 @@ pub(crate) fn serving_bytes(cfg: &EngineConfig, options: super::Options, readout
 /// ([`load_with_transport`]), so nothing is refused there that is not refused here. `settle`: whether the prompt positions
 /// the load keeps are fitted to the card's memory, which plans the load and needs its kernels: a load
 /// does, the check ahead of it leaves that to the load.
-// TODO(rusty-bends-overhaul): every refusal of a load of one lane that needs no card is made here, in
+// TODO(proof #1217): every refusal of a load of one lane that needs no card is made here, in
 // one order, for the load and for the check before it.
 pub(in crate::engine) fn admit(cfg: &EngineConfig, ask: Ask<'_>, settle: bool) -> Reply<Admitted> {
     let Ask { resume, options, readout, profile, remote } = ask;
     if cfg.fp8_calibrate && crate::nic::options::get().capture_dir.is_some() {
         return Err("--tap-capture requires a Qwen4 Direct generation load".into());
     }
-    // TODO(rusty-bends-overhaul): a calibration measures an ordinary BF16 load that keeps no prompt.
+    // TODO(proof #1217): a calibration measures an ordinary BF16 load that keeps no prompt.
     let calib = Calibration::of(cfg, !matches!(cfg.precision, WeightPrecision::Bf16 | WeightPrecision::Auto))?;
     let measured;
     let cfg = if calib.is_some() {
@@ -721,7 +723,7 @@ pub(in crate::engine) fn load_with_transport(
         Some(Firmware::Reports) => None,
         None => nic.map(Path::to_owned).or(own),
     };
-    // TODO(rusty-bends-overhaul): no load opens a card whose size could not be read, also without a drafter.
+    // TODO(proof #1217): no load opens a card whose size could not be read, also without a drafter.
     let limit = crate::engine::direct_hbm::limit_for(cfg)?;
     let hbm_limit = draft.is_some().then_some(limit);
     let load = Load {
@@ -1007,6 +1009,10 @@ impl super::Options {
         self.verifier_bytes_for(spec, cfg, profile, true)
     }
 
+    pub(crate) fn kept_slots(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+        Ok(self.kept_plan_for(spec, cfg, profile, true)?.0.prefix_slots)
+    }
+
     pub(super) fn verifier_bytes_for(
         self,
         spec: &ModelSpec,
@@ -1021,7 +1027,7 @@ impl super::Options {
     /// diagnostic option asked for. `None`: the load is a block verifier, as every load with a
     /// drafter or a seed. `taps_here`: this process gets the NIC profile (a worker's parent asks
     /// for the taps itself).
-    // TODO(rusty-bends-overhaul): a load that names no diagnostic option is a block verifier, so
+    // TODO(proof #1217): a load that names no diagnostic option is a block verifier, so
     // no context, image or prompt reuse is refused for want of a drafter.
     pub fn diagnostic(self, cfg: &EngineConfig, readout: bool, resume: bool, taps_here: bool) -> Option<&'static str> {
         self.diagnostic_flags(
@@ -1098,7 +1104,7 @@ impl super::Options {
             },
         )?;
         // (the rest is the caller's own: a load has a stop and a teardown slot of its own)
-        // TODO(rusty-bends-overhaul): this is what `settled` makes of `cfg`.
+        // TODO(proof #1217): this is what `settled` makes of `cfg`.
         Ok((EngineConfig { prefix_slots, park_told, park: None, ..cfg.clone() }, plan))
     }
 
@@ -1138,7 +1144,7 @@ impl super::Options {
     ) -> Reply<u64> {
         let taps = self.tap_plan(spec, probes, profile, KV_CHUNK)?;
         let report = self.serving_plan(spec, slots, taps.as_ref())?;
-        // TODO(rusty-bends-overhaul): The five disjoint classes, including
+        // TODO(proof #1217): The five disjoint classes, including
         // page padding and SDK reservations, fit the reported capacity.
         report
             .totals()
@@ -1208,10 +1214,10 @@ fn memory_plan(
     nic_bytes: u64,
     shortlist_bytes: u64,
 ) -> Result<crate::engine::mem_report::MemReport> {
-    use crate::verified::HbmCat::{CatCheckpoints, CatOther, CatScratch};
+    use crate::decisions::HbmCat::{CatCheckpoints, CatOther, CatScratch};
     let s = &plan.storage;
     let mut report = s.report();
-    // TODO(rusty-bends-overhaul): Slab intervals and SDK reservations cover the total allocation once.
+    // TODO(proof #1217): Slab intervals and SDK reservations cover the total allocation once.
     let padding = config
         .hbm_bytes
         .checked_sub(s.bytes())
@@ -1275,7 +1281,7 @@ pub(super) fn check_before_open(config: DagConfig) -> std::result::Result<(), St
 impl Reader {
     /// Checks the images [`Self::open`] asks for, without a card. The SDK takes no folder that holds a NIC
     /// image as well.
-    // TODO(rusty-bends-overhaul): images that pass here pass the SDK's check of [`Self::open`].
+    // TODO(proof #1217): images that pass here pass the SDK's check of [`Self::open`].
     pub(super) fn preflight(self) -> std::result::Result<(), String> {
         match self {
             Self::Compact => g2cf_exec::runtime::dag_compact_preflight(),
@@ -1284,7 +1290,7 @@ impl Reader {
         .map_err(|e| e.to_string())
     }
 
-    // TODO(rusty-bends-overhaul): The original opener only admits the original
+    // TODO(proof #1217): The original opener only admits the original
     // Compact digest. Either G2R1 mode requires both report ports on this owner.
     fn open(self, config: DagConfig) -> Result<DagSession> {
         check_before_open(config)?;
@@ -1294,7 +1300,7 @@ impl Reader {
         })
     }
 
-    // TODO(rusty-bends-overhaul): Only one reader can own each drained
+    // TODO(proof #1217): Only one reader can own each drained
     // snapshot. Explicit G2R1 modes never retry or fall back on failure.
     pub(super) fn configure(self, session: &mut DagSession, lease: &Lease, verbose: bool) -> Result<Counters> {
         match self {
@@ -1319,7 +1325,7 @@ impl Reader {
 // table continues from the idle cursor, identical tables are shared and a
 // verified idle state carries to the next submission. A short spin on the
 // completion counter needs a spare CPU and is skipped without one.
-// TODO(rusty-bends-overhaul): Every option keeps the SDK's per-row
+// TODO(proof #1217): Every option keeps the SDK's per-row
 // activation and completion checks. Only where they are read changes.
 fn configure_token(session: &mut DagSession, verbose: bool) -> Result<()> {
     const SPIN: Duration = Duration::from_millis(10);
@@ -1347,7 +1353,7 @@ fn configure_token(session: &mut DagSession, verbose: bool) -> Result<()> {
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): Select once before submission. Only a healthy
+// TODO(proof #1217): Select once before submission. Only a healthy
 // Compact session can fall back to serial snapshots of both drained ARCs.
 fn configure_readback(mut set: impl FnMut(bool) -> Result<()>, verbose: bool) -> Result<()> {
     if let Err(error) = set(true) {
@@ -1445,7 +1451,7 @@ fn run(
         mem_report.log_plan();
         note_engine(load.diagnostic, &mem_report);
         mem_report.publish_live(&live);
-        // TODO(rusty-bends-overhaul): The complete model fits in a single
+        // TODO(proof #1217): The complete model fits in a single
         // checked user slab and all activation views lie in the owned SRAM.
         if session.hbm_max_alloc() < plan.storage.bytes() {
             return Err("no contiguous direct model segment".into());
@@ -1700,7 +1706,7 @@ fn diagnostic_request_readouts_preserve_results_and_report_fatal_failures() {
 /// What an owner comes to behind the step `what` of its close, which ended as `closed`: every error once,
 /// the earlier ones first ([`direct_close::both`]). A step that failed keeps the card closed and is noted at
 /// once, ahead of the next step. Behind one that did not, `outcome` stays as it is, with its type.
-// TODO(rusty-bends-overhaul): no step of a close takes an earlier error back, and none fails without a note.
+// TODO(proof #1217): no step of a close takes an earlier error back, and none fails without a note.
 fn closed_behind(outcome: Result<()>, what: &str, closed: std::result::Result<(), impl std::fmt::Display>, teardown: &Teardown) -> Result<()> {
     let Err(e) = closed else { return outcome };
     direct_close::both(outcome, Err(format!("{what} close: {e}"))).map_err(|e| direct_close::keep_closed(teardown, e.to_string()).into())
@@ -2938,7 +2944,7 @@ fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given(
         assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
         // parking is a server-wide option and never picks the engine
         let mut parked = cfg(ctx, patches);
-        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096 });
         assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
     }
     let gib = 3u64 << 29;

@@ -1,3 +1,5 @@
+//! Runs the next block while the results of the last one are delivered.
+//!
 //! A worker can verify the successor while the previous block's readouts
 //! run on staged rows. The parent alone decides when to display proposals.
 use super::{InsightTap, Remote};
@@ -26,7 +28,7 @@ impl Remote {
 
 use std::sync::mpsc::{channel, Sender};
 
-// TODO(rusty-bends-overhaul): only the compute owner touches the DAG.
+// TODO(proof #1217): only the compute owner touches the DAG.
 // The reader publishes its pending block first and waits for the parent's
 // acknowledgment before sending a new preview. At most one drained result
 // can be discarded, and no reader outlives the step or its staging buffer.

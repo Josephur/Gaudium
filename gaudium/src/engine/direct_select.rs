@@ -9,11 +9,10 @@
 //! Geometry (`vocab_pad`, `vocab`, `rows`, `hidden`, `rank`, `chunks`) comes from the caller's
 //! model description; every kernel contract checks its tensor extents, alignment, disjointness
 //! and VLM bounds before staging.
-use crate::engine::direct_abi::pin;
+use crate::engine::direct_abi::{admit_object, pin};
 use crate::engine::direct_pages::kernels::{box_edge, space, CORES};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
-    kernel::Kernel as Elf,
     packets::{
         dag::{Node, Operation},
         PacketError,
@@ -115,7 +114,7 @@ fn ok(pass: bool) -> Result<(), PacketError> {
     if pass { Ok(()) } else { Err(PacketError::Job) }
 }
 
-// TODO(rusty-bends-overhaul): prove df_topk1's VLM buffer CODE[256] is never exceeded
+// TODO(proof #1217): prove df_topk1's VLM buffer CODE[256] is never exceeded
 // (2 * ceil(VB / CH) <= 256) and every point (c, t) writes inside pv/pi {64, CH, T}.
 fn topk1_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [logits, pv, pi] = t else { return Err(PacketError::Job) };
@@ -141,7 +140,7 @@ fn topk1_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(
         && disjoint(pv, pi))
 }
 
-// TODO(rusty-bends-overhaul): prove df_topk2 reads CH <= 64 chunk lists per row and
+// TODO(proof #1217): prove df_topk2 reads CH <= 64 chunk lists per row and
 // writes exact top-16 ids/vals {16, T} with disjoint inputs and outputs.
 fn topk2_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [pv, pi, ids, vals] = t else { return Err(PacketError::Job) };
@@ -170,7 +169,7 @@ fn topk2_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(
         && disjoint(ids, vals))
 }
 
-// TODO(rusty-bends-overhaul): prove df_score indexes pred/succ only with in-vocab token IDs
+// TODO(proof #1217): prove df_score indexes pred/succ only with in-vocab token IDs
 // (ensured by masking padded logits below all real logits) and writes scores {16, 16, T-1}.
 fn score_contract(t: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [cand, unary, hproj, pred, succ, ids_blk, scores] = t else {
@@ -337,14 +336,13 @@ impl SelectTexts {
 
     fn authenticate(&self, i: usize) -> Result<Authenticated<'_>, Error> {
         let def = &DEFS[i];
-        KernelSpec {
+        let spec = KernelSpec {
             text_sha384: def.pin,
             operands: def.operands,
             scalar_words: def.scalars,
             validate: def.validate,
-        }
-        .authenticate(Elf::elf(&self.files[i], ".text")?)
-        .map_err(|e| format!("authenticate {}: {e}", def.file).into())
+        };
+        Ok(admit_object(def.file, spec, &self.files[i], None)?)
     }
 
     pub(crate) fn stage(&self, session: &mut DagSession) -> Result<SelectKernels<'_>, Error> {
@@ -483,6 +481,18 @@ mod tests {
     }
 
     const BASE: u64 = 0x1001_6000_8000_0000;
+
+    #[test]
+    fn a_selector_kernel_of_another_build_is_named_with_its_pin() {
+        use crate::engine::direct_abi::fixtures::{is_pin_mismatch, object_of};
+        let dir = crate::gguf::tests::temp_dir("select-pins");
+        for def in &DEFS {
+            std::fs::write(dir.join(def.file), object_of(&[0; 32])).unwrap();
+        }
+        let why = SelectTexts::load(&dir).err().unwrap().to_string();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(is_pin_mismatch(&why, DEFS[0].file), "{why}");
+    }
 
     #[test]
     fn contracts_accept_arbitrary_model_geometries_and_reject_violations() {

@@ -1,3 +1,5 @@
+//! The products of prompt tiles and of the output head with compressed weights.
+//!
 //! Standalone readouts and prefill panels. Short writing steps share the banks in inline.rs.
 use super::super::decode_cache::{JoinedNodeGroup, PinnedLauncher};
 use super::super::stage_loader::MtpWeightSpans;
@@ -56,7 +58,7 @@ impl Packed {
         }
         let mut nodes = Vec::new();
         let mut readers: [Vec<usize>; 2] = Default::default();
-        // TODO(rusty-bends-overhaul): each full-K product writes one complete [rows,cols] score block before its unpack slot is reused.
+        // TODO(proof #1217): each full-K product writes one complete [rows,cols] score block before its unpack slot is reused.
         for (i, t) in w.tiles().iter().enumerate() {
             if t.tile_rows() != cols || t.tile_offset() != i as u32 * cols {
                 return Err("LBF16 score tile mismatch".into());
@@ -100,7 +102,7 @@ impl Packed {
         Ok(nodes)
     }
 
-    // TODO(rusty-bends-overhaul): only bank zero may receive a larger tile. Every rewrite waits on that slot's readers.
+    // TODO(proof #1217): only bank zero may receive a larger tile. Every rewrite waits on that slot's readers.
     fn unpack_slot(&self, index: usize, bytes: u64) -> usize {
         if bytes > self.banks.bank_bytes() { 0 } else { index % 2 }
     }
@@ -125,7 +127,7 @@ impl Packed {
         let mut tiles = w.tiles().iter().collect::<Vec<_>>();
         tiles.sort_by_key(|t| t.tile_rows());
         let join = m > 1 && tiles.len() > 1;
-        // TODO(rusty-bends-overhaul): unpack once per 1024-row panel, protect every reader and write disjoint 256-row chunks.
+        // TODO(proof #1217): unpack once per 1024-row panel, protect every reader and write disjoint 256-row chunks.
         for (i, t) in tiles.into_iter().enumerate() {
             let slot = self.unpack_slot(i, t.decompressed_bytes());
             let b = sub(self.banks.banks()[slot], 0, t.decompressed_bytes())?;
@@ -217,7 +219,7 @@ impl Packed {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): every logical product is fully replaced before submission. Earlier programs finish before any removed dependency.
+    // TODO(proof #1217): every logical product is fully replaced before submission. Earlier programs finish before any removed dependency.
     pub(in crate::engine::nemochonk::cards) fn lower_panels(
         &self,
         launcher: &dyn PinnedLauncher,
@@ -260,7 +262,7 @@ impl Packed {
                         )
                     };
                     let (x, y) = (view(a, ab)?, view(c, cb)?);
-                    // TODO(rusty-bends-overhaul): only independent, adjacent decode projections with disjoint destinations can share a bank schedule.
+                    // TODO(proof #1217): only independent, adjacent decode projections with disjoint destinations can share a bank schedule.
                     if m == 1 && w.tiles()[0].decompressed_bytes() <= self.banks.bank_bytes() {
                         let mut products = vec![Lbf16Projection {
                             m,

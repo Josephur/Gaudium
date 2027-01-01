@@ -1,3 +1,5 @@
+//! Reads and checks the configuration files of an image pipeline, and its time schedule.
+
 use super::*;
 use crate::json::{parse_json, JsonValue as J};
 use crate::model_spec::ModelSpec;
@@ -105,7 +107,7 @@ impl Schedule {
         }
     }
 
-    // TODO(rusty-bends-overhaul): every accepted schedule descends strictly from one to zero, once.
+    // TODO(proof #1217): every accepted schedule descends strictly from one to zero, once.
     pub fn grid(&self, tokens: usize, steps: Option<usize>) -> Result<Vec<f32>> {
         let n = steps.unwrap_or(self.steps());
         let mut grid = match self {

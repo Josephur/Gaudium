@@ -34,7 +34,7 @@ impl Beside {
 
     /// What `other`, the same load without images, has and this one gave up for them: its last kept
     /// prompt position, a wide prompt tile, the order its steps add in.
-    // TODO(rusty-bends-overhaul): empty if and only if this load reads every prompt as fast as `other`
+    // TODO(proof #1217): empty if and only if this load reads every prompt as fast as `other`
     // and in the same order.
     pub(crate) fn gave_up(&self, other: &Self) -> Vec<String> {
         let tiles = other.tiles.iter().filter(|t| !self.tiles.contains(t)).map(|t| format!("its {t}-row prompt tiles"));

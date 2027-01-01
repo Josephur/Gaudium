@@ -642,6 +642,8 @@ def parse(log, *, expected=None, interim=False, partial=False):
     complete = closed and not cut and (result["rounds"] or skipped) and (len(result["rounds"]) >= result["input"]["initial_rounds"] or skipped)
     if not complete:
         if not partial or not result["rounds"]:
+            if cut and not result["rounds"]:
+                raise ValueError("session stopped before any round finished. Start a new run when ready")
             raise ValueError("incomplete session. Need input, one model load, all controls, all rounds and a clean close")
         # Each kept round ended with its own exact control. The session as a whole did not.
         result["partial"] = True
@@ -724,6 +726,17 @@ WIDE_AREA = ("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF. For on
              "engine reads prompts in wider tiles from its wide command area. Rapid ran the common command area with tiles of 1,024 rows: "
              "the engine with GAUDIUM_NEMO_WIDE_COMMANDS=0. A lead here is a lead over that program only.")
 
+# Four-card Flash: Rapid omits the MTP block and runs trunk-only in the 128 MiB common area,
+# whereas served four-card Flash always stages MTP on the last rank and chooses its command area at load time.
+FLASH_MTP_WIDE_AREA = (
+    "RAPID OMITTED THE MTP BLOCK AND RAN TRUNK-ONLY IN THE 128 MIB COMMON COMMAND AREA (1,024-ROW TILES). "
+    "Served four-card Flash always keeps the MTP block resident on the last rank (different last-rank memory and placement inputs): "
+    "a load with MTP disabled (--draft-model <id>=off) chooses the 128 MiB common area (1,024-row tiles) at load time, whereas "
+    "an eligible one-lane load with active built-in MTP and --draft-head fp8 chooses the 224 MiB wide command area at load time "
+    "(selecting 1,024-row tiles for unread lengths <=65,536 and 4,096-row tiles above 65,536 within that area; a K=0 request on "
+    "that active-MTP load uses the very same plan as K=3, and GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the common area)."
+)
+
 
 def attach_receipt(result, folder):
     """Reconcile the saved queue result and the worker log when both are present."""
@@ -787,7 +800,25 @@ def next_step(result):
     prompt = result.get("settings",{}).get("prompt")
     retry = {"a":"with --prompt b","b":"with --prompt a"}.get(prompt,"on a different prompt")
     if any(v in ("SCREEN LEADER","SHORTLIST") for v in verdicts):
-        return f"Screen complete. Repeat the contenders in reverse order {retry}, then qualify end to end."
+        settings = result.get("settings", {})
+        model = settings.get("model") or "nano"
+        lead_rounds = [b for b in result["rounds"] if b["verdict"] in ("SCREEN LEADER", "SHORTLIST")]
+        lead_names = ", ".join(
+            f"round {b['index']} ({b['phase']}): {', '.join(b.get('shortlist') or ([b['winner']] if b.get('winner') else []))}"
+            for b in lead_rounds
+        )
+        phase = lead_rounds[0]["phase"] if lead_rounds else "prefill"
+        return (
+            f"Screen complete. Repeat the contenders in reverse order {retry}, then qualify end to end.\n"
+            f"Next steps to main for {lead_names}:\n"
+            f"  1. Confirm twice with a fresh control in reversed order (`--repeat 2 {retry if retry.startswith('with ') else ''}`).\n"
+            f"  2. Run a long-context screen (`tools/rapid run {phase} --model {model} --replay max`) where applicable.\n"
+            "  3. Put the winning kernel/schedule change in a clean worktree, update `.text` pins and `kernels/tpc/direct_sources.txt` "
+            "(never lay live `.o` objects over `--kernels` of a finished release), and build a staged binary (`g2r stage <worktree> --quick`).\n"
+            "  4. Verify full-model token equality in every format that loads it (FP8 and BF16, without and with drafts), then open an issue and draft PR.\n"
+            "  5. Run the full-model `AGENTS.md` §5 ladder (8K, 32K, 64K, 128K, 250K, and model max) in both orders.\n"
+            "  6. Run the host and native suite, obtain review, and merge."
+        )
     if any(b.get("compute_leads") for b in result["rounds"]):
         return ("Screen complete. No elapsed lead. Repeat the compute leads with more samples "
                 "(next ID PHASE --variants FILE --samples 9) before spending more on them.")
@@ -818,9 +849,16 @@ def control_note(result, batch):
         return "Control as served: named by the plan, which is not here (baseline given)."
     if batch.get("switches_off"):
         return "Control: without chain or time order, as the plan of an older client means it."
+    # A replay can carry the load's format marker without a separate settings record.
+    served_mode = result.get("formats", {}).get("served")
+    if served_mode == "flash-mtp-wide-tiles":
+        return ("The Rapid control omits MTP and uses the 128 MiB common area. "
+                "Four-card serving keeps MTP resident even at K=0. "
+                "Within the wide area chosen at load time, the tile width changes "
+                "from 1,024 to 4,096 rows above 65,536 unread tokens.")
     if result.get("resolved"):
         # (a NemoChonk load the engine would serve from its wide command area runs here in the common one)
-        if result.get("formats", {}).get("served") == "wide-tiles":
+        if served_mode == "wide-tiles":
             return "Control: the engine's program in the common command area, not the one it serves by itself (see above)."
         return "Control: the engine's own program."
     return None
@@ -830,16 +868,31 @@ def replay_summary(result):
     """What the replays of a session leave an agent with, and what they do not."""
     replays = [b for b in result["rounds"] if "replay" in b]
 
-    def named(pick):
+    def is_quick(b):
+        return bool(b["replay"]["window"] and b["candidate_blocks"] < b["replay"]["blocks"])
+
+    def named(pick, subset=None):
         found = []
-        for b in replays:
+        for b in (replays if subset is None else subset):
             ids = [r["id"] for r in b["ranking"] if pick(r)]
             if ids:
                 found.append(f"{b['phase'].removeprefix('replay-')} round {b['index']}: {', '.join(ids)}")
         return "; ".join(found)
 
-    quick = any(b["replay"]["window"] and b["candidate_blocks"] < b["replay"]["blocks"] for b in replays)
-    text = f"Exact against the control{' in the windows' if quick else ''}: {named(lambda r: r['status'] == 'ok') or 'none'}."
+    quick_rounds = [b for b in replays if is_quick(b)]
+    full_rounds = [b for b in replays if not is_quick(b)]
+    if quick_rounds and full_rounds:
+        parts = []
+        exact_full = named(lambda r: r["status"] == "ok", full_rounds)
+        exact_quick = named(lambda r: r["status"] == "ok", quick_rounds)
+        if exact_full:
+            parts.append(f"Exact against the control: {exact_full}.")
+        if exact_quick:
+            parts.append(f"Exact against the control in the windows: {exact_quick}.")
+        text = " ".join(parts) or "Exact against the control: none."
+    else:
+        quick = bool(quick_rounds)
+        text = f"Exact against the control{' in the windows' if quick else ''}: {named(lambda r: r['status'] == 'ok') or 'none'}."
     changed = named(lambda r: r["status"] in ("same-tokens", "wrong-tokens") and r.get("new_arithmetic"))
     if changed:
         text += f" Not exact, new arithmetic: {changed}. Their figures are a first screen. The quality suite decides (AGENTS.md §5)."
@@ -1049,6 +1102,8 @@ def display(result):
                                                                                if v not in ("0", "") and k != "served") + ".")
         if result["formats"].get("served") == "wide-tiles":
             print(WIDE_AREA)
+        elif result["formats"].get("served") == "flash-mtp-wide-tiles":
+            print(FLASH_MTP_WIDE_AREA)
     if result.get("resolved"):
         print("Engine settings: " + ", ".join(f"{k}={v}" for k, v in result["resolved"].items()))
     m = result["memory"]

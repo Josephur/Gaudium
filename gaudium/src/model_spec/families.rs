@@ -324,16 +324,16 @@ impl ModelSpec {
         let kv_dtype = match default_state.kv_format {
             super::nemochonk::KvCacheFormat::Fp8Group128F32Scale
             | super::nemochonk::KvCacheFormat::Fp8Group128Ue8m0 => {
-                crate::verified::KvDtype::KvFp8
+                crate::decisions::KvDtype::KvFp8
             }
-            super::nemochonk::KvCacheFormat::Bf16 => crate::verified::KvDtype::KvBf16,
+            super::nemochonk::KvCacheFormat::Bf16 => crate::decisions::KvDtype::KvBf16,
         };
         let indexer_kv_dtype = Some(match default_state.indexer_format {
             super::nemochonk::IndexerCacheFormat::Fp8Group128 => {
-                crate::verified::KvDtype::KvFp8
+                crate::decisions::KvDtype::KvFp8
             }
             super::nemochonk::IndexerCacheFormat::Bf16 => {
-                crate::verified::KvDtype::KvBf16
+                crate::decisions::KvDtype::KvBf16
             }
         });
 
@@ -394,6 +394,7 @@ impl ModelSpec {
             nemochonk: Some(Box::new(nc)),
             is_embedding: false,
             pooling: PoolingType::Last,
+            disk_format: None,
         }
     }
 }

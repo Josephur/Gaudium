@@ -263,7 +263,7 @@ impl ModelSpec {
             moe_slots: MoeSlots::default(),
             autoround,
             autoround_plan: None,
-            kv_dtype: crate::verified::KvDtype::KvBf16,
+            kv_dtype: crate::decisions::KvDtype::KvBf16,
             bf16_values: false,
             indexer_kv_dtype: None,
             fp8_values: false,
@@ -274,6 +274,7 @@ impl ModelSpec {
             nemochonk: None,
             is_embedding,
             pooling,
+            disk_format: None,
         })
     }
 }

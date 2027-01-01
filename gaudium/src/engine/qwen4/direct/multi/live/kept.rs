@@ -40,7 +40,7 @@ use crate::engine::shared::prefix_cache::{ImageId, Plan, PrefixCache, PrefixStat
 
 /// Bytes of one kept position of a load whose target state is laid out as `layout`, with
 /// `draft` bytes of drafter state (0: a DFusion seed).
-// TODO(rusty-bends-overhaul): a kept position holds every byte that a step behind a settled lane reads
+// TODO(proof #1217): a kept position holds every byte that a step behind a settled lane reads
 // before it is written, except the append-only K/V and indexer rows.
 pub(super) fn slot_bytes(layout: &Layout, ids: u64, draft: u64) -> Result<u64> {
     let state = target_state(layout)?.iter().try_fold(0u64, |sum, s| sum.checked_add(s.1)).ok_or("Direct prefix state overflow")?;
@@ -95,7 +95,7 @@ fn record(lane: &Lane) -> Vec<u8> {
 
 /// The lane that [`record`] wrote behind the tokens `read`, on from `fresh`, a lane at the start
 /// of a prompt.
-// TODO(rusty-bends-overhaul): a recorded lane comes back equal to the one that was saved, or not
+// TODO(proof #1217): a recorded lane comes back equal to the one that was saved, or not
 // at all; its cursor is the number of rows the position covers.
 fn recorded(record: &[u8], read: &[i32], fresh: Lane) -> Result<Lane> {
     let n: Vec<usize> = record.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap()) as usize).collect();
@@ -114,7 +114,7 @@ fn recorded(record: &[u8], read: &[i32], fresh: Lane) -> Result<Lane> {
 /// How a load reads its prompts, for the key of the saved ones: `(rows, whether the width's tile
 /// settles its lane)` of every loaded width, and the position up to which they read the cache in place
 /// (0: none do), where the sums behind a state change their order.
-// TODO(rusty-bends-overhaul): two loads that read one prompt row in different forms have different names.
+// TODO(proof #1217): two loads that read one prompt row in different forms have different names.
 pub(super) fn tiles(widths: impl Iterator<Item = (u64, bool)>, in_place: usize) -> String {
     let mut wide: Vec<_> = widths.filter(|&(t, _)| t >= 8).collect();
     wide.sort_unstable();
@@ -129,7 +129,7 @@ pub(super) fn tiles(widths: impl Iterator<Item = (u64, bool)>, in_place: usize) 
 /// The key of the files of a load that keeps its state in the order `state` names: all that decides the
 /// bytes behind a prompt block but the tokens. `weights`: their format; `bytes`: what they take;
 /// `tiles`: [`tiles`] of the widths that found room.
-// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
+// TODO(proof #1217): two loads of one build with equal keys write the same bytes for the
 // same prompt.
 pub(super) fn store_key(state: &str, [kernels, target]: [&Path; 2], draft: Option<&Path>, weights: &str, bytes: u64, tiles: String, of: &Contents) -> Result<Vec<(&'static str, String)>> {
     let mut key = direct_files::identity(state, kernels, &["GAUDIUM_DIRECT_", "GAUDIUM_Q4_DIRECT_"], target)?;
@@ -177,7 +177,7 @@ impl Parked {
     }
 
     /// HBM bytes of these slots (the same on every grid).
-    // TODO(rusty-bends-overhaul): the arena the load allocates for them has just these bytes.
+    // TODO(proof #1217): the arena the load allocates for them has just these bytes.
     pub(super) fn bytes(self, layout: &Layout, max_ctx: u64, slot: u64) -> Result<u64> {
         if self.slots == 0 {
             return Ok(0);
@@ -237,7 +237,7 @@ pub(super) const SAVED_GRID: u64 = 128;
 /// Rows between the positions a load with these prompt widths keeps: its widest prompt block, but
 /// no more than 64 rows, or 128 rows when they are `saved` in host memory. A wider tile covers
 /// several of them.
-// TODO(rusty-bends-overhaul): every loaded prompt width divides the grid or is a multiple of it.
+// TODO(proof #1217): every loaded prompt width divides the grid or is a multiple of it.
 pub(super) fn grid(widths: impl Iterator<Item = u64>, saved: bool) -> u64 {
     if saved { SAVED_GRID } else { widths.max().unwrap_or(8).min(RING) }
 }
@@ -323,7 +323,7 @@ impl Kept {
     }
 
     /// The live state is that of `lane`, settled, and its record says so.
-    // TODO(rusty-bends-overhaul): no position is saved of a lane that is not even at slot 0.
+    // TODO(proof #1217): no position is saved of a lane that is not even at slot 0.
     fn stamp(&self, s: &mut Session<'_, '_>, lane: &mut Lane) -> Result<()> {
         s.lease.verify()?;
         if !lane.settled() {
@@ -354,7 +354,7 @@ impl Kept {
     }
 
     /// The next row behind `pos` whose state the plan keeps: a prompt block must not end past it.
-    // TODO(rusty-bends-overhaul): no row to keep lies strictly between `pos` and it.
+    // TODO(proof #1217): no row to keep lies strictly between `pos` and it.
     pub(super) fn next(&self, plan: &Plan, pos: usize) -> Option<usize> {
         direct_prefix::next_capture(plan, self.tile() as u64, pos as u64).map(|at| at as usize)
     }
@@ -374,7 +374,7 @@ impl Kept {
 
     /// Plan a request and restore the state of its resume position: the lane to go on with
     /// (`None`: a cold read, after the request reset).
-    // TODO(rusty-bends-overhaul): a lane comes back only with the device state of its own slot,
+    // TODO(proof #1217): a lane comes back only with the device state of its own slot,
     // and its replay control word is uploaded again before the next step reads it.
     pub(super) fn begin(
         &mut self,
@@ -593,7 +593,7 @@ mod tests {
             for tile in [64, 128] {
                 assert_eq!(parked.plan(&r, tile, 128 * 9, 3).unwrap().unwrap().bytes(), parked.bytes(&l, ctx, 128 * 9).unwrap());
             }
-            let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1, copy: Default::default() };
+            let ask = crate::prefix_park::Config { bytes: 1 << 30, rows: 1 };
             assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 0, None).unwrap(), Parked { slots: 2, rows: KV_CHUNK });
             assert_eq!(Parked::grant(&ask, &l, ctx, [3, 1 << 28], 100, Some(200)).unwrap(), Parked::default());
             // host memory and files take the same caches, by rows

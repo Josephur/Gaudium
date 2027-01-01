@@ -1,6 +1,6 @@
 // End-to-end checks of the Web UI in a real headless browser against the real server, with no card.
 //
-//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--chrome <binary>] [--webgl] [--shots <dir>] [--keep]
+//   node ui/e2e/run.mjs --gaudium <binary> --model-dir <Qwen3.5 / 3.8 checkpoint> [--draft-model <its drafter>] [--chrome <binary>] [--webgl] [--shots <dir>] [--keep]
 //
 // Starts `gaudium --serve --mock-engine` (the card-free stand-in engine, which reads only the model's
 // config.json, tokenizer, chat template and image settings) on a free loopback port with this checkout's
@@ -16,7 +16,9 @@
 // reaches the engine; an interface (A2UI) in a scripted reply is drawn, filled in and sent back, and a faulty one
 // leaves the chat whole (--shots saves pictures of both, wide and narrow, light and dark); both chats are still listed after a reload and open with their messages; the Engine &
 // Model dialog switches to a second alias of the checkpoint, which then answers; every request named the local day
-// on which its chat began, and a chat changes that day only after 12 hours without a message. Exit status 0 when every check passed.
+// on which its chat began, and a chat changes that day only after 12 hours without a message; the number of draft tokens is offered up to what the
+// drafter takes and sent as picked, or shown switched off with the reason without a drafter; a changed setting of a reply is
+// marked, sent and put back. Exit status 0 when every check passed.
 
 import { spawn } from 'node:child_process';
 import { attach, findChrome, launch, sleep } from './browser.mjs';
@@ -90,6 +92,7 @@ async function main() {
   // 40 tokens a second: a reply streams for about two seconds, long enough to stop it
   const server = spawn(a.gaudium, ['--serve', '--mock-engine', '--mock-speed', '40', '--host', '127.0.0.1',
     '--port', String(port), '--model', `${a.model}=${a['model-dir']}`, '--model', `${alt}=${a['model-dir']}`, '--ui-dir', UI_DIR, '--idle-park', '0',
+    ...(a['draft-model'] ? ['--draft-model', `${a.model}=${a['draft-model']}`, '--draft-model', `${alt}=${a['draft-model']}`] : []),
     '--cache-ram', '0', '--max-ctx', '32768', '--a2ui'], { stdio: ['ignore', fd, fd] });
   const base = `http://127.0.0.1:${port}`;
   let browser;
@@ -193,6 +196,23 @@ async function main() {
       await page.until(`document.querySelectorAll('.msg').length === 0`, 'an empty chat');
     });
 
+    await check('a new chat stays open when the last chat has not loaded yet', async () => {
+      // the stored messages come 1.5 s late, and New chat is pressed as soon as it can be
+      const { identifier } = await page.send('Page.addScriptToEvaluateOnNewDocument', { source: `
+        const get = IDBObjectStore.prototype.get;
+        IDBObjectStore.prototype.get = function (...a) {
+          const until = Date.now() + 1500, r = get.apply(this, a);
+          if (this.name === 'trees') { window.lateLoads = (window.lateLoads || 0) + 1; const hold = () => { if (Date.now() < until) this.get('').onsuccess = hold; }; if (a[0]) hold(); }
+          return r;
+        };` });
+      await page.send('Page.reload');
+      await page.until('window.lateLoads > 0', 'the last chat to be asked for');
+      await page.eval(`[...document.querySelectorAll('.rail-actions button')].find((b) => b.textContent.includes('New chat')).click()`);
+      await sleep(2500);
+      eq(await page.eval(`document.querySelectorAll('.msg').length`), 0, 'messages in the new chat');
+      await page.send('Page.removeScriptToEvaluateOnNewDocument', { identifier });
+    });
+
     await check('a message is answered and its Markdown rendered, with the reasoning block', async () => {
       await page.until(`document.querySelector('button.chip[aria-pressed]')?.getAttribute('aria-pressed') === 'true'`, 'thinking on (the default)');
       await page.send_message('Say hello.');
@@ -282,6 +302,12 @@ async function main() {
       await page.idle();
     });
 
+    // waits at most 10 s until the page has sent more than `n` of what `list` collects
+    const captured = async (list, n, what) => {
+      for (let t = 0; t < 100 && list.length <= n; t++) await sleep(100);
+      ok(list.length > n, `no ${what}`);
+    };
+
     await check('every chat request names the local day on which its chat began', async () => {
       ok(sent.length >= 8, `only ${sent.length} chat requests seen`);
       const other = sent.filter((b) => ![firstDay, today()].includes(b.gaudium_date)).map((b) => b.gaudium_date);
@@ -295,8 +321,7 @@ async function main() {
       // what the page sends for `act`, and what it counts beside it, name `day`
       const names = async (day, what, act) => {
         const seen = async (list, n, kind) => {
-          for (let t = 0; t < 100 && list.length <= n; t++) await sleep(100);
-          ok(list.length > n, `no ${kind} for ${what}`);
+          await captured(list, n, `${kind} for ${what}`);
           eq(list.at(-1).gaudium_date, day, `the day of the ${kind} for ${what}`);
         };
         const n = sent.length, c = counted.length;
@@ -321,6 +346,50 @@ async function main() {
       await names(today(late), 'a summary', () => page.send_message('/compact'));
     });
 
+    await check('the number of draft tokens is offered as the model takes it', async () => {
+      const field = `document.querySelector('.overlay #s-drafts')`;
+      await page.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Settings').click()`);
+      await page.eval(`[...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Replies').click()`);
+      await page.until(`!!${field}`, 'the field in the settings');
+      if (!a['draft-model']) {
+        ok(await page.eval(`${field}.disabled && ${field}.title.includes('without a drafter')`), 'switched off, with the reason');
+        await page.eval(`document.querySelector('.dlg-close').click()`);
+        return;
+      }
+      const range = (await (await fetch(`${base}/gaudium/engine`)).json()).models[0].draft_tokens;
+      const values = await page.eval(`[...${field}.options].map((o) => o.value)`);
+      for (const v of ['', 'off', '1', String(range.max)]) ok(values.includes(v), `the choice ${v}`);
+      ok(!values.includes(String(range.max + 1)), 'nothing above the largest');
+      const pick = (v) => page.eval(`{ const s = document.querySelector('#s-drafts') || document.querySelector('.composer .draft-pick'); s.value = ${JSON.stringify(v)}; s.dispatchEvent(new Event('change', { bubbles: true })); }`);
+      await pick('1');
+      await page.eval(`document.querySelector('.dlg-close').click()`);
+      eq(await page.eval(`document.querySelector('.composer .draft-pick').value`), '1', 'the message box follows the settings');
+      const ask = async (text) => { const n = sent.length; await page.send_message(text); await captured(sent, n, `request for "${text}"`); await page.idle(); return sent.at(-1).gaudium_draft_tokens; };
+      eq(await ask('One draft.'), '1', 'the number sent');
+      await pick('');
+      eq(await ask('As the engine likes.'), undefined, 'nothing sent for the default');
+    });
+
+    await check('a changed setting is marked, sent, kept for its model and put back by one button', async () => {
+      const type = (id, v) => page.eval(`{ const f = document.querySelector('#${id}'); f.value = ${JSON.stringify(v)}; f.dispatchEvent(new Event('input', { bubbles: true })); }`);
+      const press = (sel) => page.eval(`document.querySelector('${sel}').click()`);
+      await page.eval(`[...document.querySelectorAll('button')].find((b) => b.textContent.trim() === 'Settings').click()`);
+      await page.eval(`[...document.querySelectorAll('.overlay button')].find((b) => b.textContent.trim() === 'Replies').click()`);
+      await page.until(`!!document.querySelector('#s-top_p')`, 'the settings of a reply');
+      await type('s-top_p', '1.5');
+      await page.until(`document.querySelector('#s-top_p-help').textContent === 'Top-p takes a number from 0 to 1.'`, 'the range');
+      await type('s-top_p', '0.9');
+      await press('.dlg-close');
+      await page.until(`document.querySelector('.changed-chip')?.textContent === '1 changed'`, 'the mark beside the message box');
+      const ask = async (text) => { const n = sent.length; await page.send_message(text); await captured(sent, n, `request for "${text}"`); await page.idle(); return sent.at(-1).top_p; };
+      eq(await ask('With a setting.'), 0.9, 'the value sent');
+      await press('.changed-chip');
+      await page.until(`!!document.querySelector('#s-reset')`, 'the settings of a reply');
+      await press('#s-reset'); await press('.dlg-close');
+      await page.until(`!document.querySelector('.changed-chip')`, 'no mark after the reset');
+      eq(await ask('Without it.'), undefined, 'nothing sent at the default');
+    });
+
     await check('the Direct observatory replays both hardware captures without a card', async () => {
       const stream = await fetch(base + '/gaudium/observatory?view=report');
       eq(stream.status, 200, 'report status');
@@ -329,7 +398,7 @@ async function main() {
       eq(pageReport.runs.length, 0, 'no invented live observations');
       await page.send('Page.navigate', { url: base + '/ui/observatory.html' });
       await page.until("document.querySelectorAll('.cell.on').length === 8", 'eight MoE routes');
-      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Replay', 'capture source');
+      eq(await page.eval("document.querySelector('#source-label').textContent"), 'Demo', 'capture source');
       await page.eval("document.querySelector('#breakdown').click()");
       eq(await page.eval("document.querySelectorAll('#outliers button').length"), 5, 'slow-step links');
       await page.eval("document.querySelector('#outliers button').click()");

@@ -4,14 +4,15 @@
 const HALFPROBE: &str = "tools/rapid times the parts of a Direct prompt tile (docs/rapid.md)";
 
 const IK2_CHECK: &str = "--ik2-direct-batch --draft-check checks the drafts of a prompt";
+const RUNTIME: &str = "it was a setting of the vendor's runtime, which the engine no longer uses";
 const GRAPH: &str = "it steered the old graph engine, and nothing replaces it";
 
 /// Each retired variable and what to use now. A line of `--help` names it too.
 const RETIRED: &[(&str, &str)] = &[
-    ("GAUDIUM_Q4_CAPTURE_HOT", "no build records these files any more (issue #1074), --q4-direct-hot and --q4-direct-hc still replay an existing one"),
+    ("GAUDIUM_Q4_CAPTURE_HOT", "no build records or replays these files any more (issue #1074)"),
     (
         "GAUDIUM_Q4_CAPTURE_W12",
-        "no build records these files any more (issue #1074), --q4-direct-w12, -experts and -dag and --q4-v5-experts still replay an existing one",
+        "no build records these files any more (issue #1074), --q4-direct-experts, --q4-direct-dag and --q4-v5-experts still replay an existing one",
     ),
     (
         "GAUDIUM_PREFILL_LOGITS_DUMP",
@@ -36,11 +37,26 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_REQUEST_RESET", "a Direct engine clears the state a request starts from by itself"),
     ("GAUDIUM_CIRCUIT_BREAKER_TEST_NAN", "it tested --circuit-breaker, which is retired; the logits of every request are checked for NaN and infinity"),
     ("GAUDIUM_SPEC_DEFER", "a Direct engine orders its steps by itself; there is no setting"),
+    ("GAUDIUM_SYNAPSE_LIB", RUNTIME),
+    ("GAUDIUM_ACQUIRE_RETRIES", RUNTIME),
+    ("GAUDIUM_PIN_STALL_S", RUNTIME),
+    ("GAUDIUM_RECIPE_CACHE", "no engine compiles recipes; --cache-dir names the folder of edited weights and draft tables"),
+    ("GAUDIUM_GC_SET", RUNTIME),
+    ("GAUDIUM_GC_ONLY", RUNTIME),
+    ("GAUDIUM_GC_TRACE", RUNTIME),
     ("GAUDIUM_VDEC_LIB", "the vendor decoder library is removed; --vdec auto/gaudi2 drives the card's decoder cores directly"),
+    (
+        "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
+    (
+        "GAUDIUM_NEMO_PREFILL_ZERO_EDMA",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
 ];
 
 /// The notice of every retired variable that `set` finds.
-// TODO(rusty-bends-overhaul): a retired variable that is set is always named, one that is not never is.
+// TODO(proof #1217): a retired variable that is set is always named, one that is not never is.
 fn notices(set: impl Fn(&str) -> bool) -> Vec<String> {
     RETIRED.iter().filter(|(name, _)| set(name)).map(|(name, now)| format!("[gaudium] {name} is retired and has no effect: {now}")).collect()
 }

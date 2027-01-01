@@ -27,7 +27,19 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("mtp", &[DEFAULT_MTP_DEPTH as u64])],
         beside_widths: None,
+        lookup: Some(lookup_drafts),
     };
+
+/// The most drafts this process lets a prompt lookup put in a step beside `kind`.
+fn lookup_drafts(kind: &str) -> u64 {
+    let width = if kind == "mtp" { super::engine::lookup_max_from_env().unwrap_or(0) } else { 0 };
+    longest_lookup(width, prompt_lookup_min()) as u64
+}
+
+/// A lookup of `width` drafts that is on only with a shortest match `min`.
+pub(crate) fn longest_lookup(width: usize, min: Option<usize>) -> usize {
+    min.map_or(0, |_| width)
+}
 
 /// Identifies which speculative drafter occupies the generic drafter slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,7 +115,7 @@ pub struct DraftContext<'a> {
 impl DraftContext<'_> {
     /// Maximum number of draft tokens that can legally be verified without overflowing
     /// `remaining_tokens` or `remaining_ctx`.
-    // TODO(rusty-bends-overhaul): capped draft count never causes target verify to exceed max_ctx or max_tokens.
+    // TODO(proof #1217): capped draft count never causes target verify to exceed max_ctx or max_tokens.
     pub fn allowed_drafts(&self, drafter_max_k: usize) -> usize {
         // Target verify runs `1` anchor + `k` drafts and can emit up to `1 + k` tokens,
         // consuming up to `1 + k` context positions. Since the anchor itself produces 1 token,
@@ -196,7 +208,7 @@ pub struct VerifyOutcome {
 ///     and `target_picks[i + 1..]` are discarded while the lane rolls back to `new_pos`.
 /// - If all `drafts.len()` drafts match (and neither EOS nor `remaining_tokens` stopped us),
 ///   append the bonus token `target_picks[drafts.len()]`.
-// TODO(rusty-bends-overhaul): for every draft vector (including all-wrong, partial, all-right,
+// TODO(proof #1217): for every draft vector (including all-wrong, partial, all-right,
 // and mid-block EOS), committed tokens equal sequential K=0 target picks token for token.
 pub fn verify_draft_block(
     start_pos: u64,
@@ -392,7 +404,7 @@ impl ExternalDrafterConfig {
     }
 
     /// Parses a DFlash2 or DSpine `config.json` and validates compatibility against `target`.
-    // TODO(rusty-bends-overhaul): every external drafter accepted matches target hidden_size,
+    // TODO(proof #1217): every external drafter accepted matches target hidden_size,
     // vocab_size, has block_size >= 2, and taps only valid target layer indices.
     pub fn from_json(text: &str, target: &NemoChonkSpec) -> Result<Self, String> {
         let j = parse_json(text).map_err(|e| format!("external drafter config: {e}"))?;

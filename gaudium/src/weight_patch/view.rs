@@ -10,7 +10,7 @@ use crate::engine::EngineConfig;
 use crate::json::quote_json;
 use crate::own_files::{self, OwnFolder};
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -72,7 +72,7 @@ impl Matrix<'_> {
 }
 
 /// The edits of every tensor of `store` that `edits` name.
-// TODO(rusty-bends-overhaul): every name of a patch is one BF16 tensor of the checkpoint, or the
+// TODO(proof #1217): every name of a patch is one BF16 tensor of the checkpoint, or the
 // patch is refused.
 fn by_tensor<'e>(store: &SafetensorsStore, prefix: &str, layers: usize, edits: &'e Edits) -> Result<BTreeMap<String, Vec<(&'e Edit, f64)>>, String> {
     let mut all = BTreeMap::<String, Vec<_>>::new();
@@ -130,7 +130,7 @@ impl View {
 
     /// The checkpoint in `model` with `edits`, in a new folder in `place`. `None` without edits.
     /// The checkpoint is only read.
-    // TODO(rusty-bends-overhaul): the edits start from the checkpoint's own bytes every time, a
+    // TODO(proof #1217): the edits start from the checkpoint's own bytes every time, a
     // tensor nobody names is the checkpoint's, and two different lists of edits give two names.
     pub fn new(model: &Path, edits: &Edits, place: &Path) -> Result<Option<Self>, String> {
         if edits.is_empty() {
@@ -185,7 +185,7 @@ impl View {
 /// Disk space the edited weights leave free.
 const SPARE: u64 = 1 << 30;
 
-// TODO(rusty-bends-overhaul): a folder is started only where its weights and SPARE fit.
+// TODO(proof #1217): a folder is started only where its weights and SPARE fit.
 fn room(need: u64, free: u64) -> Result<(), String> {
     match need.checked_add(SPARE) {
         Some(all) if all <= free => Ok(()),

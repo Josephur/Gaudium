@@ -79,7 +79,7 @@ impl StateLayoutConfig {
 
     /// Applies explicit attention K/V and/or indexer format overrides uniformly to both trunk
     /// Sparse MQA blocks and built-in MTP layers (`None` preserves the existing format).
-    // TODO(rusty-bends-overhaul): prove StateLayoutConfig::with_cache_formats mirrors
+    // TODO(proof #1217): prove StateLayoutConfig::with_cache_formats mirrors
     // StatePlanOpts::with_cache_formats for both trunk and MTP cache layouts.
     pub const fn with_cache_formats(
         mut self,
@@ -272,7 +272,7 @@ fn alloc(cursor: &mut u64, bytes: u64) -> Result<u64> {
 
 impl LaneStatePlan {
     /// Plans the exact 128-byte-aligned per-lane device state layout from [`NemoChonkSpec`].
-    // TODO(rusty-bends-overhaul): prove every planned block offset range lies strictly inside
+    // TODO(proof #1217): prove every planned block offset range lies strictly inside
     // [0, lane_stride_bytes), is 128-byte aligned, and pairwise disjoint across all blocks and lanes.
     pub fn plan(spec: &NemoChonkSpec, cfg: &StateLayoutConfig) -> Result<Self> {
         let default_conv_side = if cfg.rollback_slots > 0 { 1 } else { 0 };
@@ -282,7 +282,7 @@ impl LaneStatePlan {
     /// Plans the exact 128-byte-aligned per-lane device state layout with explicit two-sided
     /// `gdp_preps` conv rollback capacity `conv_side_rows` (`2 * conv_side_rows` conv slots when
     /// `cfg.rollback_slots > 0`, `0` -> single conv slot for K=0).
-    // TODO(rusty-bends-overhaul): prove `conv_total_bytes == conv_slot_bytes * max(1, 2 * max_draft_rows)`
+    // TODO(proof #1217): prove `conv_total_bytes == conv_slot_bytes * max(1, 2 * max_draft_rows)`
     // and every planned offset stays 128-byte aligned and pairwise disjoint.
     pub fn plan_with_conv_side(
         spec: &NemoChonkSpec,
@@ -436,7 +436,7 @@ impl LaneStatePlan {
         let mut mtp_lane = 0u64;
         if cfg.include_mtp {
             if let Some(mtp) = &spec.mtp {
-                // TODO(rusty-bends-overhaul): prove MTP cache offsets and row strides match
+                // TODO(proof #1217): prove MTP cache offsets and row strides match
                 // StatePlanOpts::mtp_kv_format and StatePlanOpts::mtp_indexer_format byte-for-byte
                 // so PlacementPlan, StageArenaPlan, LaneStatePlan, and DsaGeometry never diverge.
                 let mtp_fp8_kv = matches!(cfg.mtp_kv_format, KvCacheFormat::Fp8Group128F32Scale);
@@ -756,7 +756,7 @@ pub struct BoundLaneState {
 impl BoundLaneState {
     /// Returns the overwrite-in-place live spans (active GDP `S` and `conv_ring` per `M` block)
     /// in canonical order for `direct_prefix::Compact` / `Linear` on-card prefix slot save/restore.
-    // TODO(rusty-bends-overhaul): prove every returned span lies inside lane_span, is pairwise
+    // TODO(proof #1217): prove every returned span lies inside lane_span, is pairwise
     // disjoint, and together captures 100% of mutable state overwritten by later tokens at a
     // 16-token boundary.
     pub fn live_prefix_spans(&self, active_rec_slot: u32, active_conv_side: u32) -> Result<Vec<Span>> {
@@ -774,42 +774,40 @@ impl BoundLaneState {
     /// Note: byte lengths are `prefix_len * row_bytes` (aligned to 128B when `prefix_len % 32 == 0`,
     /// or 4B-aligned for every `prefix_len % 16 == 0` since `idx_k_scale_row_bytes == 4`).
     pub fn append_only_prefix_spans(&self, prefix_len: u32) -> Result<Vec<(usize, bool, Span)>> {
-        let n = u64::from(prefix_len);
+        self.append_only_range_spans(0, prefix_len)
+    }
+
+    /// Returns the exact `[start, start + count)` append-only spans (KV + KV scales + `Full`
+    /// indexer keys + indexer scales) for one tile or step slice behind a resident prefix.
+    pub fn append_only_range_spans(
+        &self,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<(usize, bool, Span)>> {
         let mut out = Vec::new();
-        if n == 0 {
+        if count == 0 {
             return Ok(out);
         }
+        let slice = |buf: Span, row_bytes: u64| -> Result<Span> {
+            let (off, len) =
+                crate::decisions::kv_rows_span(start.into(), count.into(), row_bytes, buf.bytes())?;
+            buf.subspan(off, len).map_err(Into::into)
+        };
         for s in self.sparse.iter().chain(&self.mtp) {
             let o = &s.offsets;
-            out.push((
-                s.block_idx,
-                s.is_mtp,
-                s.cache.k_cache.subspan(0, n * o.k_row_bytes)?,
-            ));
-            out.push((
-                s.block_idx,
-                s.is_mtp,
-                s.cache.v_cache.subspan(0, n * o.v_row_bytes)?,
-            ));
+            out.push((s.block_idx, s.is_mtp, slice(s.cache.k_cache, o.k_row_bytes)?));
+            out.push((s.block_idx, s.is_mtp, slice(s.cache.v_cache, o.v_row_bytes)?));
             if let Some(sc) = s.cache.kv_scale {
-                out.push((
-                    s.block_idx,
-                    s.is_mtp,
-                    sc.subspan(0, n * o.kv_scale_row_bytes)?,
-                ));
+                out.push((s.block_idx, s.is_mtp, slice(sc, o.kv_scale_row_bytes)?));
             }
             if let Some(ik) = s.cache.idx_k_cache {
-                out.push((
-                    s.block_idx,
-                    s.is_mtp,
-                    ik.subspan(0, n * o.idx_k_row_bytes)?,
-                ));
+                out.push((s.block_idx, s.is_mtp, slice(ik, o.idx_k_row_bytes)?));
             }
             if let Some(iks) = s.cache.idx_k_scale {
                 out.push((
                     s.block_idx,
                     s.is_mtp,
-                    iks.subspan(0, n * o.idx_k_scale_row_bytes)?,
+                    slice(iks, o.idx_k_scale_row_bytes)?,
                 ));
             }
         }
@@ -897,7 +895,7 @@ fn parse_tag_idx(t: u8) -> Result<IndexerCacheFormat> {
 
 impl PrefixSnapshot {
     /// Validates every tensor length and FP32 finiteness against `plan`.
-    // TODO(rusty-bends-overhaul): prove validate_against_plan guarantees restored bytes cannot
+    // TODO(proof #1217): prove validate_against_plan guarantees restored bytes cannot
     // overwrite out-of-range slots or inject NaN/Inf into recurrent state or FP8 scale caches.
     pub fn validate_against_plan(&self, plan: &LaneStatePlan) -> Result<()> {
         plan.validate_prefix_len(self.prefix_len)?;
@@ -1483,5 +1481,17 @@ mod tests {
         bf16_cfg.block_range = 39..flash.num_blocks;
         let bf16_plan = LaneStatePlan::plan(&flash, &bf16_cfg).unwrap();
         assert!(PrefixSnapshot::from_bytes(&bytes, &bf16_plan).is_err());
+
+        // Range spans behind a non-zero prefix stay contiguous, disjoint, and bounded by max_ctx.
+        let head = l0.append_only_range_spans(0, 32).unwrap();
+        let tail = l0.append_only_range_spans(32, 32).unwrap();
+        let both = l0.append_only_prefix_spans(64).unwrap();
+        assert_eq!(head.len(), tail.len());
+        for ((h, t), b) in head.iter().zip(&tail).zip(&both) {
+            assert_eq!(h.2.address() + h.2.bytes(), t.2.address());
+            assert_eq!(h.2.bytes() + t.2.bytes(), b.2.bytes());
+        }
+        assert!(l0.append_only_range_spans(256, 1).is_err());
+        assert!(l0.append_only_range_spans(u32::MAX, 1).is_err());
     }
 }

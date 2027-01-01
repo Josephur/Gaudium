@@ -24,7 +24,7 @@ pub(in super::super) fn applies(l: &Layout) -> bool {
 
 /// Whether a program with `calls` calls has no room for another layer of a step over `reach`. The
 /// layer then starts the next program.
-// TODO(rusty-bends-overhaul): no program of a whole step has more calls than the SDK takes.
+// TODO(proof #1217): no program of a whole step has more calls than the SDK takes.
 pub(super) fn full(v: &Views<'_>, reach: Reach, calls: usize) -> bool {
     calls + v.layout.attend().reply_steps(v.t, reach.count().into()) + REST > CALLS
 }
@@ -35,7 +35,7 @@ pub(super) fn name(parts: &mut [Section], v: &Views<'_>, reach: Reach) -> Result
     if v.t != 1 && drafts == 0 || v.t >= 64 || !applies(v.layout) || v.attention != super::super::commands::Attention::Full || v.pair || v.packed {
         return Err("only a one-row or verify step of a long load runs in whole programs".into());
     }
-    if !parts.last().is_some_and(|p| if v.t == 1 { p.name == "logits_gemm" } else { p.is_readout() }) {
+    if !parts.last().is_some_and(|p| if v.t == 1 { matches!(p.name.as_str(), "logits_gemm" | "h_final_lmcast") } else { p.is_readout() }) {
         return Err("a step without its readout".into());
     }
     let own = parts.len().checked_sub(drafts + 1).filter(|&n| n > 0).ok_or("a step without its drafter")?;
@@ -69,7 +69,7 @@ fn share(rows: &[u32], t: u32) -> f64 {
 
 /// The steps of the widths `rows` over less than `all` pages, in the order to prepare them: places
 /// in `rows` and numbers of pages.
-// TODO(rusty-bends-overhaul): every width has every size below `all` once.
+// TODO(proof #1217): every width has every size below `all` once.
 fn order(rows: &[u32], all: u32) -> Vec<(usize, u32)> {
     let kinds: Vec<_> = rows.iter().map(|&t| (share(rows, t), saving_order(&sizes(all)))).collect();
     merged(&kinds).into_iter().filter(|x| x.1 != all).collect()
@@ -136,7 +136,7 @@ impl Steps {
     /// `tables`: first those of every width over the whole context, all or none, then the shorter
     /// ones in the [`order`] of what they save. Without the first the load needs the programs
     /// `alone`, so their tables come before any other step's. `sram`: where the scores and probabilities go.
-    // TODO(rusty-bends-overhaul): with the first form every position of the context has a program of
+    // TODO(proof #1217): with the first form every position of the context has a program of
     // every width, whichever others there are.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn plan<'a>(
@@ -216,10 +216,11 @@ mod tests {
             Ok((gs, l))
         };
         const SMALL: &[u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 10, 12];
+        const FAR: &[u32] = &[1, 2, 4, 8, 12, 16, 24, 32, 40, 48, 56, 64];
         let drafted = |more: &[u32]| [&[1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16], more].concat();
         let powers = |most: u32| (0..).map(|b| 1 << b).take_while(|&n| n <= most).collect::<Vec<_>>();
         let loads = [
-            ("27B 262,144", dense(262_144, tests::model(true))?, vec![(1, powers(64)), (8, drafted(&[32, 64])), (16, drafted(&[20, 24, 32, 64]))], 15_035),
+            ("27B 262,144", dense(262_144, tests::model(true))?, vec![(1, vec![2, 4, 16, 32, 64]), (8, FAR.to_vec()), (16, FAR.to_vec())], 15_373),
             ("8B 131,072", dense(131_072, tests::model_8b_in(true))?, vec![(1, powers(32)), (8, drafted(&[20, 32])), (16, drafted(&[20, 32]))], 13_940),
             ("8B 49,152", dense(49_152, tests::model_8b_in(true))?, vec![(1, SMALL.to_vec()), (8, SMALL.to_vec()), (16, SMALL.to_vec())], 8_235),
             ("35B 262,144", tests::load_35b(true, 262_144, true)?, vec![(1, vec![2, 4, 8, 16, 32, 64]), (8, [SMALL, &[14, 16, 32, 64]].concat().into_iter().filter(|n| *n != 7).collect())], 10_906),
@@ -289,9 +290,10 @@ mod tests {
                                 (true, true, false) => "gdn_ones_k16r2_gaudi2.o",
                                 (true, true, true) => "gdn_ones_fp8_k16r2_gaudi2.o",
                                 (true, false, false) => "gdn_ones_gaudi2.o",
-                                (true, false, true) => "gdn_ones_fp8_gaudi2.o",
+                                (true, false, true) => "gdn_ones_fp8c_gaudi2.o",
                                 (false, true, _) => "gdn_prepgs_k16r2_gaudi2.o",
-                                (false, false, _) => "gdn_prepgs_gaudi2.o",
+                                (false, false, false) => "gdn_prepgs_gaudi2.o",
+                                (false, false, true) => "gdn_prepgsc_gaudi2.o",
                             };
                             assert_eq!(uses, [(file, word, kept)], "layer {layer}, {t} rows over {n} pages");
                         }

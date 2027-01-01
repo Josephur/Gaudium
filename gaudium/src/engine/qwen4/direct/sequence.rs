@@ -159,7 +159,7 @@ const CHUNK: u32 = 4096;
 const BLOCKS: u32 = CHUNK / 4;
 const MAX_CHUNKS: u32 = 256;
 
-// TODO(rusty-bends-overhaul): Each point covers 1024 disjoint block scores.
+// TODO(proof #1217): Each point covers 1024 disjoint block scores.
 // A final partial box is trimmed to the grid. At most 24 boxes are dispatched.
 fn score_space(chunks: u32, rows: u32) -> IndexSpace {
     let height = super::replay::row_box(rows);
@@ -180,7 +180,7 @@ enum Attention {
     Gather,
 }
 
-// TODO(rusty-bends-overhaul): Only the caches, position tables, masks and
+// TODO(proof #1217): Only the caches, position tables, masks and
 // indexer grow. The query is compact even when many KV chunks are visible.
 fn validate_attention<const R: u32>(
     op: Attention,
@@ -248,7 +248,7 @@ fn validate_attention<const R: u32>(
             &[128, ctx],
             &[128, blocks],
         ]),
-        // TODO(rusty-bends-overhaul): the sums of a short scan start each row of the context's
+        // TODO(proof #1217): the sums of a short scan start each row of the context's
         // own tensor, which is never narrower than the products it reads.
         Score => {
             let whole = args.get(3).ok_or(PacketError::Job)?.size[0];
@@ -309,7 +309,7 @@ pub(super) fn replay_ctx(guid: &str, rows: u64, lmax: u64) -> Option<Program> {
 /// widths (`rows` in `{1, 4}`), failing closed on every other geometry or
 /// non-slot-bound sequence operation (`gdn_post` and `ple_gate` run shared
 /// across all packed rows).
-// TODO(rusty-bends-overhaul): Only per-slot replay GUIDs at the planned
+// TODO(proof #1217): Only per-slot replay GUIDs at the planned
 // `(slot_rows, ring, lmax)` geometry pass; shared sequence ops and wider
 // contexts fail closed until their slot-indexed attention validators exist.
 pub(super) fn slot_replay(guid: &str, slot_rows: u64, ring: u64, lmax: u64) -> Option<Program> {

@@ -168,12 +168,12 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
     for m in &site.models {
         for weights in Weights::ALL.into_iter().filter(|w| w.precision().is_some()) {
             for cache in Cache::ALL {
-                asked.push((m, None, Choice { weights, cache, drafter: Drafter::None, draft_fp8: None }));
+                asked.push((m, None, Choice { head_fp8: false, weights, cache, drafter: Drafter::None, draft_fp8: None }));
                 // (a drafter meets each format of the weights and of the cache once, not every pair)
                 let pairs = [(Weights::Bf16, Cache::Bf16), (Weights::Fp8, Cache::Bf16), (Weights::Fp8, Cache::Bf16Fp8), (Weights::Fp8Experts, Cache::Bf16)];
                 for (kind, drafter) in m.drafters.iter().filter(|_| pairs.contains(&(weights, cache))) {
                     for fp8 in [false, true] {
-                        asked.push((m, Some(*kind), Choice { weights, cache, drafter: drafter.clone(), draft_fp8: Some(fp8) }));
+                        asked.push((m, Some(*kind), Choice { head_fp8: false, weights, cache, drafter: drafter.clone(), draft_fp8: Some(fp8) }));
                     }
                 }
             }
@@ -185,16 +185,19 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
         let own = m.drafters.iter().any(|(k, d)| *k == Kind::Mtp && *d == Drafter::Own);
         let mut parts = vec![table::weights(&shape, c.weights), table::cache(&shape, c.cache, c.weights)];
         parts.extend(kind.map(|k| table::drafter(&shape, k, own)));
-        parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8)));
-        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8).is_none());
+        parts.extend(kind.zip(c.draft_fp8).and_then(|(k, fp8)| table::draft_format(&shape, k, fp8, c.weights)));
+        let settled = kind.zip(c.draft_fp8).is_some_and(|(k, fp8)| table::draft_format(&shape, k, fp8, c.weights).is_none());
         let built = parts.iter().all(|p| *p == Support::Built)
             && (!settled
                 || formats::with(&site.cfg, &m.id, c)
                     .ok()
                     .and_then(|cfg| formats::current(&cfg, &m.id))
                     .is_some_and(|(got, _)| got.draft_fp8 == c.draft_fp8));
+        #[cfg(not(feature = "openrattle-native"))]
         let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
             .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
+        #[cfg(feature = "openrattle-native")]
+        let start = formats::admit(&site.cfg, &m.id, c, None);
         // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
         // do not have, before or behind the check of its formats: that check is then asked by itself. Of the
         // drafters of Qwen4 it says nothing.
@@ -217,6 +220,268 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
     assert!(wrong.is_empty(), "{} of {} choices:\n{}", wrong.len(), asked.len(), wrong.join("\n"));
 }
 
+/// A part of a load has the format that its option names, and BF16 where no option names it (these files are
+/// in BF16): with every count of slots, every context and every size of card alike. A start that cannot have
+/// it is refused with a reason. This is the settling of the formats alone, for every pair of options; the plan
+/// and the worker of a load follow it in [`a_format_that_is_named_is_planned_and_told_to_the_worker`].
+// No number format is a function of slots, cards, context or free memory, and one
+// that was named is the one that runs or the load is refused.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn no_layout_and_no_other_format_moves_a_format() {
+    use crate::engine::{direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES}, fp8_graph::WeightPrecision};
+    let site = site();
+    let card = |bytes| TestFixture::from_cards(&[("01:00.0", 0, Some(bytes))], Ok(Some("/dev/accel/accel_controlD0".into())));
+    let layouts = [(1, 4096), (1, 32_768), (1, 262_144), (2, 8192), (3, 8192), (4, 32_768), (8, 4096), (16, 16_384)];
+    let places: Vec<_> = site.models.iter().filter(|m| m.id.ends_with("-1"))
+        .flat_map(|m| layouts.iter().flat_map(move |&(slots, ctx)| [TEST_CARD_BYTES, 64 << 30, 32 << 30].map(|bytes| (m, slots, ctx, bytes))))
+        .collect();
+    let named = |c: Cache| crate::core::kv_cache::parse_kv_cache(c.word()).unwrap();
+    let seen = formats::each(&places, |&(m, slots, ctx, bytes)| {
+        with_test_probes(card(bytes), || {
+            let name = m.id.split('-').nth(1).unwrap();
+            let scales = Some(site.dir.join(format!("{name}.scales"))).filter(|_| !["glimmer", "inkling"].contains(&name));
+            let mut cfg = site.cfg.clone();
+            cfg.models.retain(|e| e.id == m.id);
+            let (mut wrong, mut ran) = (Vec::new(), Vec::new());
+            let weights = std::iter::once(None).chain(Weights::ALL.into_iter().filter(|w| w.precision().is_some()).map(Some));
+            for (weights, table) in weights.flat_map(|w| {
+                // (a table of scales names no format: a load that names none may have one)
+                let tables = if w.is_none() { vec![None, scales.clone()] } else { vec![scales.clone().filter(|_| w.and_then(Weights::precision).is_some_and(WeightPrecision::converts))] };
+                tables.into_iter().map(move |t| (w, t))
+            }) {
+                for cache in std::iter::once(None).chain(Cache::ALL.map(Some)) {
+                    let drafts = m.drafters.iter().flat_map(|(_, d)| [None, Some(false), Some(true)].map(|fp8| (d.clone(), fp8)));
+                    for (drafter, draft_fp8) in std::iter::once((Drafter::None, None)).chain(drafts) {
+                        let (kv_dtype, kv_fp8_values) = cache.map_or((None, None), |c| { let (d, v) = named(c); (Some(d), v) });
+                        let own = ModelRunOptions {
+                            parallel: Some(slots), max_ctx: Some(slots * ctx), precision: weights.and_then(Weights::precision), fp8_act: table.clone(),
+                            kv_dtype, kv_fp8_values, draft_fp8, own_mtp: drafter == Drafter::Own,
+                            draft_model: if let Drafter::File(p) = &drafter { Some(p.clone()) } else { None },
+                            ..Default::default()
+                        };
+                        cfg.per_model = vec![(m.id.clone(), own)];
+                        let what = format!(
+                            "{name}, {slots} x {ctx}, {} GiB, weights {weights:?}{}, cache {cache:?}, {drafter:?} {draft_fp8:?}",
+                            bytes >> 30, if table.is_some() { " with scales" } else { "" }
+                        );
+                        match formats::judged(&cfg, &m.id) {
+                            // (a reason is a sentence of its own, not a word or a bare error of the system)
+                            Err(e) if e.split_whitespace().count() < 5 || e.contains("os error") => wrong.push(format!("{what}: refused with {e:?}")),
+                            Err(_) => {}
+                            Ok((got, _)) => {
+                                let want = (weights.unwrap_or(Weights::Bf16), cache.unwrap_or(Cache::Bf16), (drafter != Drafter::None).then(|| draft_fp8 == Some(true)));
+                                if (got.weights, got.cache, got.draft_fp8) != want {
+                                    wrong.push(format!("{what}: runs {:?} {:?} {:?}", got.weights, got.cache, got.draft_fp8));
+                                }
+                                ran.push((name, weights, cache, drafter != Drafter::None));
+                            }
+                        }
+                    }
+                }
+            }
+            (wrong, ran)
+        })
+    });
+    let wrong: Vec<_> = seen.iter().flat_map(|(w, _)| w.iter().map(String::as_str)).collect();
+    assert!(wrong.is_empty(), "{} loads run a format nobody named:\n{}", wrong.len(), wrong[..wrong.len().min(60)].join("\n"));
+    for name in ["q3", "q38", "q36", "q4", "glimmer", "gemma", "inkling"] {
+        assert!(seen.iter().any(|(_, ran)| ran.contains(&(name, None, None, false))), "{name} loads with nothing named");
+    }
+    // what each family runs with its options named, beside what it runs with none
+    let fp8 = (Some(Weights::Fp8), Some(Cache::Bf16));
+    let values = (Some(Weights::Fp8), Some(Cache::Bf16Fp8));
+    for (name, (weights, cache), drafts) in [
+        ("q3", fp8, true), ("q3", values, true), ("q38", fp8, true), ("q38", values, true), ("q36", fp8, true), ("q36", values, true),
+        ("glimmer", fp8, true), ("glimmer", values, true), ("gemma", fp8, true), ("gemma", (Some(Weights::Fp8), Some(Cache::Fp8)), false),
+    ] {
+        let ran = |d| seen.iter().any(|(_, ran)| ran.contains(&(name, weights, cache, d)));
+        assert!(ran(false) && (!drafts || ran(true)), "{name} loads with {weights:?} and {cache:?} named");
+    }
+    let count: usize = seen.iter().map(|(_, ran)| ran.len()).sum();
+    assert!(count > 1000, "{count} loads");
+}
+
+/// A checkpoint that is stored in FP8 loads in FP8 where nothing is named, and brings no other part along: with
+/// every count of slots and context.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_checkpoint_in_fp8_brings_no_other_part_in_fp8_along() {
+    let site = site();
+    let mut ran = Vec::new();
+    for name in ["q3", "q38", "q36"] {
+        let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+        let dir = site.dir.join(format!("{name}-stored-fp8"));
+        fs::create_dir_all(&dir).unwrap();
+        let config = fs::read_to_string(site.dir.join(name).join("config.json")).unwrap();
+        let stored = r#"{"quantization_config": {"activation_scheme": "dynamic", "fmt": "e4m3", "quant_method": "fp8", "weight_block_size": [128, 128]},"#;
+        fs::write(dir.join("config.json"), format!("{stored}{}", config.trim_start().strip_prefix('{').unwrap())).unwrap();
+        assert!(crate::engine::model_spec(&dir).unwrap().fp8_quantized, "{name}");
+        let flash = m.drafters.iter().find(|(k, _)| *k == Kind::DFlash2).unwrap().1.clone();
+        let Drafter::File(flash) = flash else { unreachable!() };
+        for (slots, ctx) in [(1u64, 8192u64), (1, 32_768), (3, 8192), (4, 32_768)] {
+            for (weights, cache, draft) in [
+                (None, None, None), (Some(Weights::Fp8), None, None), (None, Some(Cache::Bf16Fp8), None),
+                (None, None, Some(None)), (None, None, Some(Some(true))), (Some(Weights::Bf16), None, None),
+            ] {
+                let mut cfg = site.cfg.clone();
+                cfg.models = vec![ModelSpecEntry { id: m.id.clone(), dir: dir.clone() }];
+                let (kv_dtype, kv_fp8_values) = cache.map_or((None, None), |c: Cache| crate::core::kv_cache::parse_kv_cache(c.word()).map(|(d, v)| (Some(d), v)).unwrap());
+                let own = ModelRunOptions {
+                    parallel: Some(slots), max_ctx: Some(slots * ctx), precision: weights.and_then(Weights::precision), kv_dtype, kv_fp8_values,
+                    fp8_act: (weights != Some(Weights::Bf16)).then(|| site.dir.join(format!("{name}.scales"))),
+                    draft_model: draft.map(|_| flash.clone()), draft_fp8: draft.flatten(), ..Default::default()
+                };
+                cfg.per_model = vec![(m.id.clone(), own)];
+                let what = format!("{name} stored in FP8, {slots} x {ctx}, weights {weights:?}, cache {cache:?}, drafter {draft:?}");
+                match formats::judged(&cfg, &m.id) {
+                    Ok((got, _)) => {
+                        let want = (weights.unwrap_or(Weights::Fp8), cache.unwrap_or(Cache::Bf16), draft.map(|fp8| fp8 == Some(true)));
+                        assert_eq!((got.weights, got.cache, got.draft_fp8), want, "{what}");
+                        ran.push((name, slots, weights, cache, draft));
+                    }
+                    Err(e) => assert!(weights == Some(Weights::Bf16) && e.split_whitespace().count() >= 5, "{what}: {e}"),
+                }
+            }
+        }
+    }
+    assert!(ran.len() >= 60, "{} loads", ran.len());
+}
+
+/// The formats that are named pass the whole way of a start: the admission of the server, the memory plan of
+/// the family's own planner, and the words that the worker reads. The plan has the size of these formats, and
+/// a worker that settles what it was told settles on the same ones.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn a_format_that_is_named_is_planned_and_told_to_the_worker() {
+    use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+    let site = site();
+    let card = || TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into())));
+    type Named = (Option<Weights>, Option<Cache>, Option<(Kind, Option<bool>)>);
+    let (bf16, fp8) = (Some(Weights::Bf16), Some(Weights::Fp8));
+    // nothing named; FP8 weights alone, which bring nothing else along; and each part named
+    let plain: [Named; 4] = [(None, None, None), (bf16, Some(Cache::Bf16), None), (fp8, None, None), (fp8, Some(Cache::Bf16Fp8), None)];
+    let block = |fp8| Some((Kind::DFlash2, fp8));
+    let drafted: [Named; 5] = [
+        (None, None, block(None)), (fp8, Some(Cache::Bf16Fp8), block(None)), (fp8, Some(Cache::Bf16Fp8), block(Some(false))),
+        (fp8, Some(Cache::Bf16Fp8), block(Some(true))), (fp8, None, block(Some(true))),
+    ];
+    let spine: Named = (fp8, Some(Cache::Bf16Fp8), Some((Kind::DSpine, Some(true))));
+    let keys: Named = (fp8, Some(Cache::Fp8), None);
+    let mut asked = Vec::new();
+    for name in ["q3", "q38", "q36", "glimmer", "gemma"] {
+        let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+        for (slots, ctx) in [(1u64, 32_768u64), (4, 8192)] {
+            // (Gemma 4 keeps its values in FP8 only together with the keys, and several lanes draft with its assistant)
+            let own = Some((if slots == 1 { Kind::DFlash2 } else { Kind::Mtp }, None));
+            let all: Vec<Named> = match name {
+                "gemma" => vec![plain[0], plain[1], plain[2], keys, (None, None, own), (fp8, None, own)],
+                "q3" | "q38" => plain.into_iter().chain(drafted).chain([spine]).collect(),
+                _ => plain.into_iter().chain(drafted).collect(),
+            };
+            asked.extend(all.into_iter().map(|named| (name, m, slots, ctx, named)));
+        }
+    }
+    let seen = formats::each(&asked, |&(name, m, slots, ctx, (weights, cache, draft))| {
+        let what = format!("{name}, {slots} x {ctx}, weights {weights:?}, cache {cache:?}, drafter {draft:?}");
+        let mut cfg = site.cfg.clone();
+        cfg.models.retain(|e| e.id == m.id);
+        let (kv_dtype, kv_fp8_values) = cache.map_or((None, None), |c| crate::core::kv_cache::parse_kv_cache(c.word()).map(|(d, v)| (Some(d), v)).unwrap());
+        let folder = draft.map(|(kind, _)| m.drafters.iter().find(|(k, _)| *k == kind).unwrap().1.clone());
+        let own = ModelRunOptions {
+            parallel: Some(slots), max_ctx: Some(slots * ctx), precision: weights.and_then(Weights::precision), kv_dtype, kv_fp8_values,
+            fp8_act: (weights == Some(Weights::Fp8) && name != "glimmer").then(|| site.dir.join(format!("{name}.scales"))),
+            draft_model: folder.map(|d| match d { Drafter::File(p) => p, _ => unreachable!() }),
+            draft_fp8: draft.and_then(|(_, fp8)| fp8),
+            ..Default::default()
+        };
+        cfg.per_model = vec![(m.id.clone(), own)];
+        let want = (weights.unwrap_or(Weights::Bf16), cache.unwrap_or(Cache::Bf16), draft.map(|(k, _)| k), draft.map(|(_, fp8)| fp8 == Some(true)));
+        let of = |l: table::Loaded| (l.weights, l.cache, l.drafter, l.draft_fp8);
+        with_test_probes(card(), || {
+            let plan = direct::plan(&mut cfg, &m.id, Some(TEST_CARD_BYTES)).unwrap().map_err(|e| format!("{what}: {}", e.text()))?;
+            let planned = table::loaded(&plan.engine).map(of).map_err(|e| format!("{what}: planned, {e}"))?;
+            if planned != want {
+                return Err(format!("{what}: planned as {planned:?}"));
+            }
+            let told = table::told(&plan.engine).and_then(|c| table::loaded(&c)).map(of).map_err(|e| format!("{what}: the worker, {e}"))?;
+            if told != want {
+                return Err(format!("{what}: the worker is told {told:?}"));
+            }
+            Ok(plan.bytes)
+        })
+    });
+    let wrong: Vec<_> = seen.iter().filter_map(|r| r.as_ref().err().map(String::as_str)).collect();
+    assert!(wrong.is_empty(), "{} of {} loads:\n{}", wrong.len(), asked.len(), wrong.join("\n"));
+    // the plan is one of the formats: smaller weights and smaller values take less of the card
+    let bytes = |name, slots, ctx, named: Named| {
+        let i = asked.iter().position(|a| (a.0, a.2, a.3, a.4) == (name, slots, ctx, named)).unwrap();
+        *seen[i].as_ref().unwrap()
+    };
+    for name in ["q3", "q38", "q36", "glimmer", "gemma"] {
+        for (slots, ctx) in [(1, 32_768), (4, 8192)] {
+            let at = |named| bytes(name, slots, ctx, named);
+            let small = if name == "gemma" { keys } else { plain[3] };
+            assert_eq!(at(plain[0]), at(plain[1]), "{name}, {slots} x {ctx}: nothing named is BF16 named");
+            assert!(at(plain[2]) < at(plain[1]) && at(small) < at(plain[2]), "{name}, {slots} x {ctx}: {:?}", [plain[1], plain[2], small].map(at));
+        }
+    }
+}
+
+/// The context told for a choice is one of these formats: a choice that a family does not run gets the reason
+/// and no number, though the same load in other formats would fit.
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn no_context_is_told_for_formats_that_a_load_refuses() {
+    let site = site();
+    let model = |name: &str| site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
+    let of = |name: &str, kind| model(name).drafters.iter().find(|(k, _)| *k == kind).unwrap().1.clone();
+    let bf16 = |drafter, fp8| Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter, draft_fp8: fp8, head_fp8: false };
+    for (name, kind) in [("q3", Kind::DSpine), ("q38", Kind::DSpine), ("gemma", Kind::DFlash2), ("q4", Kind::DFlash2)] {
+        let (id, choice) = (&model(name).id, bf16(of(name, kind), Some(true)));
+        let why = formats::refuse_unbuilt(&site.cfg, id, &choice).unwrap_err();
+        assert!(why.contains("drafter"), "{name}: {why}");
+        // the option stays named on the way to a load, which refuses it as well
+        let next = formats::with(&site.cfg, id, &choice).unwrap();
+        assert_eq!(next.per_model.iter().find(|(k, _)| k == id).unwrap().1.draft_fp8, Some(true), "{name}");
+        assert!(formats::admit(&site.cfg, id, &choice, None).is_err(), "{name}");
+        formats::refuse_unbuilt(&site.cfg, id, &bf16(of(name, kind), Some(false))).unwrap();
+    }
+    let values = Choice { cache: Cache::Bf16Fp8, ..bf16(Drafter::None, None) };
+    assert!(formats::refuse_unbuilt(&site.cfg, &model("q38").id, &values).unwrap_err().contains("FP8 weights"));
+    // the page's own request: a reason and no context for the FP8 drafter, a context for the BF16 one
+    let id = &model("q3").id;
+    let mut e = build_embed_harness(&[(id, false, None)], 4096, 64, 1, Vec::new(), None);
+    let state = Arc::get_mut(&mut e.h.state).unwrap();
+    (state.cfg.mock_engine, state.cfg.models, state.cfg.per_model) = (None, site.cfg.models.clone(), site.cfg.per_model.clone());
+    let req = crate::server::http_io::HttpRequest {
+        method: "POST".into(),
+        target: "/gaudium/engine".into(),
+        path: "/gaudium/engine".into(),
+        query: Default::default(),
+        headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")].map(|(k, v)| (k.into(), v.into())).into(),
+        body: Vec::new(),
+        streamed: None,
+    };
+    let reply = |fp8| {
+        let words = formats::json_of(&bf16(of("q3", Kind::DSpine), Some(fp8)));
+        let asked = json::parse_json(&format!(r#"{{"action":"context_limits","id":"{id}","formats":{words}}}"#)).unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+        let card = crate::engine::direct_hbm::TestFixture::from_cards(
+            &[("01:00.0", 0, Some(crate::engine::direct_hbm::TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into())),
+        );
+        crate::engine::direct_hbm::with_test_probes(card, || {
+            crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, "context_limits", &asked, &site.dir, &|| Ok(()));
+        });
+        let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        text
+    };
+    let (yes, no) = (reply(false), reply(true));
+    assert!(yes.starts_with("HTTP/1.1 200") && yes.contains(r#""fits":"#), "{yes}");
+    assert!(no.starts_with("HTTP/1.1 400") && no.contains("FP8 only beside FP8 weights") && !no.contains(r#""fits":"#), "{no}");
+}
+
 /// The check ahead of the first calibration takes, without a table of scales, every load whose route is
 /// planned with one: it refuses no start that would have worked. What the owner of a load refuses for its
 /// lanes, context or drafter it refuses there, so nothing is measured for it.
@@ -229,7 +494,7 @@ fn a_start_is_refused_before_scales_are_measured_only_where_its_route_is() {
         return; // (this machine names a table for every load)
     }
     let families = ["q3", "q38", "q36", "q4", "glimmer", "gemma"];
-    let none = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let none = Choice { head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
     let mut asked = Vec::new();
     for name in families {
         let m = site.models.iter().find(|m| m.id == format!("formats-{name}-1")).unwrap();
@@ -392,8 +657,10 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     let fp8 = option(&screen(&site.cfg, id, "{}"), "weights", "fp8").clone();
     let ask = |formats: &JsonValue| screen(&site.cfg, id, &format!(r#"{{"formats":{}}}"#, formats::json_of(&formats::parse(formats).unwrap())));
     let s = ask(at(&fp8, &["formats"]));
-    // (FP8 values come with FP8 weights unasked, as at a start)
-    assert_eq!(["keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["bf16", "fp8", "none"]);
+    // (the weights take no other part along)
+    assert_eq!(["keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["bf16", "bf16", "none"]);
+    let s = ask(at(option(&s, "values", "fp8"), &["formats"]));
+    assert_eq!(["weights", "keys", "values", "drafter"].map(|k| text(&s, &["formats", k])), ["fp8", "bf16", "fp8", "none"]);
     let state = |s: &JsonValue, part: &str, value: &str| text(option(s, part, value), &["state"]).to_string();
     assert_eq!(["bf16", "fp8"].map(|v| state(&s, "keys", v)), ["ok", "later"]);
     assert_eq!(["bf16", "fp8", "int4"].map(|v| state(&s, "values", v)), ["ok", "ok", "later"]);
@@ -404,10 +671,11 @@ fn glimmer_offers_values_drafter_and_the_drafters_format() {
     assert!(text(flash, &["value"]).ends_with("glimmer-dflash2") && text(flash, &["state"]) == "ok");
     let s = ask(at(flash, &["formats"]));
     assert_eq!(["bf16", "fp8"].map(|v| state(&s, "draft", v)), ["ok", "ok"]);
-    assert_eq!(text(&s, &["formats", "draft"]), "fp8", "it follows the model until it is chosen");
-    let s = ask(at(option(&s, "draft", "bf16"), &["formats"]));
-    assert_eq!((text(&s, &["formats", "draft"]), text(&s, &["formats", "weights"])), ("bf16", "fp8"));
+    assert_eq!(text(&s, &["formats", "draft"]), "bf16", "it does not follow the model");
     assert_eq!(text(&s, &["label"]), "FP8 weights, BF16 keys and FP8 values, DFlash2 in BF16");
+    let s = ask(at(option(&s, "draft", "fp8"), &["formats"]));
+    assert_eq!(["weights", "keys", "values", "draft"].map(|k| text(&s, &["formats", k])), ["fp8", "bf16", "fp8", "fp8"]);
+    assert_eq!(text(&s, &["label"]), "FP8 weights, BF16 keys and FP8 values, DFlash2 in FP8");
     // a drafter from elsewhere is refused, also one that exists
     let other = site.dir.join("q38-dflash2");
     let v = json::parse_json(&format!(r#"{{"formats":{{"weights":"fp8","keys":"bf16","values":"fp8","drafter":"{}","draft":"bf16"}}}}"#, other.display())).unwrap();
@@ -426,7 +694,7 @@ fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card(
     use crate::engine::multi_card::pci::PciAddr;
     // Isolate `GAUDIUM_CARD_LAUNCH` in a child process so parallel tests never see it.
     if std::env::var_os("TEST_FORMATS_ALONE").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "server::http_tests::formats_tests::load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card",
@@ -538,7 +806,7 @@ fn a_choice_reaches_the_next_start_whole_or_not_at_all() {
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("roots"), "").unwrap();
     let flash = Drafter::File(site.dir.join("glimmer-dflash2"));
-    let choice = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: flash, draft_fp8: Some(false) };
+    let choice = Choice { head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: flash, draft_fp8: Some(false) };
     let (line, next) = formats::record(&site.cfg, id, &choice).unwrap();
     let line = line.unwrap();
     assert_eq!(formats::current(&next, id).unwrap().0, choice);
@@ -588,7 +856,7 @@ fn an_accepted_line_that_no_longer_loads_does_not_end_a_trial() {
     let base = site.dir.join("registry-stale");
     fs::create_dir_all(&base).unwrap();
     fs::write(base.join("roots"), "").unwrap();
-    let choice = Choice { weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let choice = Choice { head_fp8: false, weights: Weights::Fp8, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
     let good = formats::record(&site.cfg, id, &choice).unwrap().0.unwrap() + "\n";
     let gone = format!("{{\"formats\":{},\"id\":\"{id}\"}}\n", formats::json_of(&Choice { drafter: Drafter::File("/gone".into()), draft_fp8: Some(true), ..choice.clone() }));
     let context = |id: &str, n: u64| format!("{{\"context\":{n},\"id\":\"{id}\"}}\n");
@@ -653,8 +921,8 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     cfg.dfusion = Some(crate::dfusion::Options { model: Some(id.into()), ..options.clone() });
     let fit = |cfg: &ServerConfig| Runtime::fit(options.clone(), &direct::load_as_run(cfg, id).unwrap().unwrap().0).unwrap();
 
-    let bf16 = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
-    let set = |weights| formats::with(&cfg, id, &Choice { weights, ..bf16.clone() }).unwrap();
+    let bf16 = Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::File(drafter), draft_fp8: Some(false) };
+    let set = |weights| formats::with(&cfg, id, &Choice { head_fp8: false, weights, ..bf16.clone() }).unwrap();
     let (stored, fp8) = (set(Weights::Lbf16), set(Weights::Fp8));
     assert!(formats::changed(&stored, id) && formats::changed(&fp8, id) && !formats::changed(&cfg, id));
     assert_eq!(fit(&cfg).file_name("coding"), "coding.bf16.dflash2.dfusion");
@@ -706,7 +974,7 @@ fn a_dfusion_file_of_other_formats_is_left_out_and_names_its_own() {
     assert!(refused.contains("--draft-k") && refused.contains("no other model drafts with it"), "{refused}");
 
     // the screen lists it with the formats to load instead, and it fits them
-    let now = Choice { weights: Weights::Fp8, ..bf16.clone() };
+    let now = Choice { head_fp8: false, weights: Weights::Fp8, ..bf16.clone() };
     let rows = saved(&cfg, Some(&now));
     assert_eq!(rows.len(), 1);
     let said = |key: &str| rows[0].get(key).and_then(JsonValue::as_str).unwrap_or("");
@@ -804,11 +1072,11 @@ fn explicit_registry_heads_are_preserved_or_refused() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn the_scales_of_a_name_that_runs_bf16_now_are_still_found() {
     let site = site();
-    let plain = Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
+    let plain = Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None };
     let (line, cfg) = formats::record(&site.cfg, "formats-q38-scales", &plain).unwrap();
     assert!(line.is_some());
     for id in ["formats-q38-1", "formats-q38-4"] {
-        let next = formats::with(&cfg, id, &Choice { weights: Weights::Fp8, ..plain.clone() }).unwrap();
+        let next = formats::with(&cfg, id, &Choice { head_fp8: false, weights: Weights::Fp8, ..plain.clone() }).unwrap();
         assert_eq!(formats::judged(&next, id).unwrap().0.weights, Weights::Fp8, "{id}");
     }
 }
@@ -832,6 +1100,24 @@ fn holo4_aliases_plan_native_context_and_separate_formats() {
             let bytes = qwen3::direct::serving_bytes(&cfg, false).unwrap();
             eprintln!("{id} at {} positions with vision: {bytes} bytes", cfg.max_ctx);
             sizes.push(bytes);
+            use crate::engine::lm_head::LmHeadPrecision;
+            cfg.lm_head = LmHeadPrecision::Fp8;
+            if weights == Weights::Fp8 {
+                assert!(table::loaded(&cfg).unwrap().head_fp8);
+                let smaller = qwen3::direct::serving_bytes(&cfg, false).unwrap();
+                eprintln!("{id} FP8 head at {} positions with vision: {smaller} bytes", cfg.max_ctx);
+                assert!(smaller < bytes);
+                let first = formats::current(&site.cfg, &id).unwrap().0;
+                let head = Choice { head_fp8: true, ..first.clone() };
+                let (_, next) = formats::record(&site.cfg, &id, &head).unwrap();
+                assert_eq!(formats::current(&next, &id).unwrap().0, head);
+                assert_eq!(formats::parse(&json::parse_json(&formats::json_of(&head)).unwrap()).unwrap(), head);
+                assert_eq!(formats::record(&next, &id, &first).unwrap().0, None);
+            } else {
+                assert!(table::loaded(&cfg).is_err());
+            }
+            cfg.lm_head = LmHeadPrecision::Fp8Amax;
+            assert!(table::loaded(&cfg).is_err());
         }
         assert!(sizes[0] > sizes[1] && sizes[1] > 1 << 30);
     }

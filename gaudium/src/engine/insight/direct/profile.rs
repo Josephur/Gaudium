@@ -109,7 +109,7 @@ pub(crate) enum Release {
 impl Release {
     pub(crate) const ALL: [Self; 4] = [Self::RadarProbes, Self::FiveRoles, Self::Observer, Self::LongRadar];
 
-    // TODO(rusty-bends-overhaul): The complete image pin determines the ABI and every role.
+    // TODO(proof #1217): The complete image pin determines the ABI and every role.
     pub(crate) fn identify(hash: [u8; 32]) -> Result<Self> {
         for release in Self::ALL {
             if hash == release.hash()? {
@@ -211,7 +211,7 @@ impl Release {
         Ok(overrides)
     }
 
-    // TODO(rusty-bends-overhaul): Both samples must identify the same idle, healthy physical ARC.
+    // TODO(proof #1217): Both samples must identify the same idle, healthy physical ARC.
     pub(crate) fn validate(self, arc: u32, first: &[u32], second: &[u32]) -> Result<()> {
         let role = self.role(arc)?;
         for s in [first, second] {
@@ -271,7 +271,7 @@ impl VerifiedArcs {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): The owner may send work only to an
+    // TODO(proof #1217): The owner may send work only to an
     // independently authenticated physical ARC with the requested role and
     // pinned radar capabilities.
     pub(super) fn take(
@@ -304,6 +304,14 @@ impl VerifiedArcs {
             ));
         }
         Ok(())
+    }
+
+    /// As [`Self::take`] for the radar and the probes. Whether the watchdog's core was confirmed in its role too.
+    pub(super) fn take_with_watchdog(&self) -> std::result::Result<bool, String> {
+        let (mask, release) = (self.observed.get(), self.release.get());
+        self.take(true, 0, true, false)?;
+        let role = release.and_then(|r| r.role(fw::ARC_WATCHDOG).ok());
+        Ok(mask & (1 << (fw::ARC_WATCHDOG - fw::ARC_RADAR)) != 0 && role == Some(fw::ROLE_WATCHDOG))
     }
 }
 

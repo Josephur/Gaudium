@@ -130,7 +130,7 @@ impl Route {
     /// The route of `id` over the card memory of its plan. A plan the planner refused for its size
     /// refuses this model alone. Any other failure is of the options or the checkpoint, and ends
     /// the start.
-    // TODO(rusty-bends-overhaul): Refused iff the plan's error is one of `direct_hbm::no_room`.
+    // TODO(proof #1217): Refused iff the plan's error is one of `direct_hbm::no_room`.
     pub(in crate::server) fn planned<T>(id: &str, plan: Result<T, String>, route: impl FnOnce(T) -> Self) -> Result<Self, String> {
         match plan.map_err(|e| format!("Direct alias {id}: {e}")) {
             Ok(plan) => Ok(route(plan)),
@@ -141,7 +141,7 @@ impl Route {
 
     /// The device memory this owner allocates, refused when a load may plan less on a card
     /// stating `capacity` bytes (`direct_hbm::limit_of`, the limit the load itself has).
-    // TODO(rusty-bends-overhaul): a plan passes here exactly when `direct_hbm::check_free` lets the
+    // TODO(proof #1217): a plan passes here exactly when `direct_hbm::check_free` lets the
     // load plan it, and a refused plan holds no kept prompt position (`direct_prefix::fit_kept`).
     fn fits(&self, id: &str, capacity: Option<u64>) -> Result<u64, String> {
         // A split multi-card NemoChonk placement checks each stage against its own card's usable
@@ -243,7 +243,7 @@ impl Route {
 
     /// The owner a load of one lane has where this one runs several only. A model that makes its own
     /// probes reads its rows on one lane first, however many it is served with.
-    // TODO(rusty-bends-overhaul): no owner of several lanes alone opens a load of one lane.
+    // TODO(proof #1217): no owner of several lanes alone opens a load of one lane.
     fn of_one_lane(&self, cfg: &Qwen3Config) -> Option<Self> {
         match self {
             _ if cfg.lanes != 1 => None,
@@ -285,7 +285,7 @@ impl Route {
             Self::Q4Batch { .. } => validate_q4_batch(cfg)?,
             _ => (),
         }
-        // TODO(rusty-bends-overhaul): exactly the owners that open no prompt store are asked here.
+        // TODO(proof #1217): exactly the owners that open no prompt store are asked here.
         if !crate::engine::direct_lanes::stores(cfg.lanes) {
             crate::engine::option_support::check_direct(cfg, "several lanes with GAUDIUM_LANE_STORES=0")?;
         }
@@ -429,7 +429,7 @@ impl Route {
     }
 }
 
-// TODO(rusty-bends-overhaul): Resolve only named aliases, never a directory
+// TODO(proof #1217): Resolve only named aliases, never a directory
 // or a family. A repeated or unknown selector cannot change another owner.
 #[cfg(test)]
 fn selected<'a>(models: impl Iterator<Item = &'a str>, requested: &[String]) -> Result<(), String> {
@@ -442,6 +442,15 @@ pub fn complete_direct_selection(
     models: &[crate::server::ModelSpecEntry],
     selected: &mut PerFamily<Vec<String>>,
 ) -> Result<(), String> {
+    complete_direct_selection_for(models, selected, false)
+}
+
+/// Like [`complete_direct_selection`], forwarding server-wide `--embeddings` (`explicit_embed`).
+pub fn complete_direct_selection_for(
+    models: &[crate::server::ModelSpecEntry],
+    selected: &mut PerFamily<Vec<String>>,
+    explicit_embed: bool,
+) -> Result<(), String> {
     if selected.iter().any(|group| !group.is_empty()) {
         select_families(models.iter().map(|m| m.id.as_str()), selected.each_ref().map(Vec::as_slice))?;
     }
@@ -449,8 +458,10 @@ pub fn complete_direct_selection(
         if model.dir.join("model_index.json").is_file() || selected.iter().any(|ids| ids.contains(&model.id)) {
             continue;
         }
-        let text = crate::model_text::ModelText::open(&model.dir)?;
-        let owner = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{}': {e}", model.id))?;
+        let text = crate::model_text::ModelText::open(&model.dir)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
+        let owner = DirectTarget::checkpoint_for(&text, explicit_embed)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
         let slot = FAMILIES.iter().position(|&t| t == owner).ok_or("unknown Direct family")?;
         selected[slot].push(model.id.clone());
     }
@@ -458,7 +469,7 @@ pub fn complete_direct_selection(
 }
 
 // Validate every checkpoint before the first calibration can take a card.
-// TODO(rusty-bends-overhaul): each live text alias has exactly one matching Direct owner.
+// TODO(proof #1217): each live text alias has exactly one matching Direct owner.
 fn check_owners(cfg: &ServerConfig, owners: &PerFamily<Option<DirectAliases<'_>>>) -> Result<(), String> {
     for (family, aliases) in FAMILIES.iter().zip(owners) {
         if aliases.as_ref().is_some_and(|a| !a.h6.is_file()) {
@@ -480,8 +491,10 @@ fn check_owners(cfg: &ServerConfig, owners: &PerFamily<Option<DirectAliases<'_>>
         {
             return Err(format!("model '{}': Direct checkpoint MTP for Qwen is pending (#784)", model.id));
         }
-        let text = crate::model_text::ModelText::open(&model.dir)?;
-        let actual = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{}': {e}", model.id))?;
+        let text = crate::model_text::ModelText::open(&model.dir)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
+        let actual = DirectTarget::checkpoint_for(&text, cfg.embeddings)
+            .map_err(|e| format!("model '{}': {e}", model.id))?;
         if target != actual {
             return Err(format!("{} '{}' conflicts with the checkpoint. Its selector is {}", target.alias, model.id, actual.flag));
         }
@@ -558,13 +571,13 @@ fn validate_q4_batch(cfg: &Qwen3Config) -> Result<(), String> {
 
 /// The lanes of Qwen3 also keep an FP8 KV. An FP8 checkpoint takes its scales without `--precision`,
 /// as it does on one lane. They draft with the block drafters of one lane.
-// TODO(rusty-bends-overhaul): every format and drafter that passes reaches the worker.
+// TODO(proof #1217): every format and drafter that passes reaches the worker.
 fn validate_q3_batch(cfg: &Qwen3Config) -> Result<(), String> {
     crate::engine::qwen3::direct::batch_worker::options(cfg)
 }
 
 fn validate_options(cfg: &Qwen3Config) -> Result<(), String> {
-    use crate::verified::IkMoeForm;
+    use crate::decisions::IkMoeForm;
     use crate::engine::qwen3::spec::SpecMethod;
     // (the load takes FP8 values with every format of the weights)
     crate::engine::fp8_graph::require_bf16_or_converted(&Qwen3Config { kv_fp8_values: None, ..cfg.clone() }, "Direct Qwen4")?;
@@ -612,7 +625,7 @@ pub fn run_alias_server(
 // `images` is where images go when the alias does not say: nowhere, or that device.
 fn resolve_tower(
     own: &mut super::super::ModelRunOptions,
-    images: Option<crate::verified::VisDevice>,
+    images: Option<crate::decisions::VisDevice>,
     alone: bool,
     allow_ple: bool,
 ) -> Result<(), String> {
@@ -630,9 +643,9 @@ fn resolve_tower(
 
 /// Places the images of an alias that does not say where they go: `images`, or, where it only says how
 /// large they are, the card.
-fn resolve_images(own: &mut super::super::ModelRunOptions, images: Option<crate::verified::VisDevice>) {
+fn resolve_images(own: &mut super::super::ModelRunOptions, images: Option<crate::decisions::VisDevice>) {
     if own.vision_patches != Some(0) && own.vision_device.is_none() {
-        own.vision_device = images.or(own.vision_patches.map(|_| crate::verified::VisDevice::VisCard));
+        own.vision_device = images.or(own.vision_patches.map(|_| crate::decisions::VisDevice::VisCard));
     }
 }
 
@@ -651,18 +664,24 @@ fn reads_tiles(family: crate::model_spec::ModelFamily, lanes: u64, ctx: u64) -> 
 /// Resolves an alias on several lanes. Those of the Qwen3 family, of Qwen4 and of Muse Glimmer read images
 /// and draft. `tiles`: [`reads_tiles`]; the lanes would attend in another way with
 /// images where it is false, so they take some only if the alias asks for them.
-// TODO(rusty-bends-overhaul): an alias whose lanes read text alone is refused where it asks for images
+// TODO(proof #1217): an alias whose lanes read text alone is refused where it asks for images
 // itself, and runs without them where the server's default would give it some.
 fn resolve_lanes(
     own: &mut super::super::ModelRunOptions,
     family: crate::model_spec::ModelFamily,
     seeded: bool,
-    images: Option<crate::verified::VisDevice>,
+    images: Option<crate::decisions::VisDevice>,
     tiles: bool,
 ) -> Result<(), String> {
-    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen35Dense, Qwen4Moe};
-    if own.own_mtp || own.pooling.is_some() || own.embed_batch.is_some() {
-        return Err("runs several lanes without MTP or embedding options".into());
+    use crate::model_spec::ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe, Qwen4Moe};
+    if own.own_mtp {
+        if matches!(family, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe) {
+            return Err("cannot use checkpoint MTP on several lanes: Direct checkpoint MTP for Qwen is pending (#784)".into());
+        }
+        return Err("runs several lanes without MTP".into());
+    }
+    if own.pooling.is_some() || own.embed_batch.is_some() {
+        return Err("runs several lanes without embedding options".into());
     }
     if own.draft_model.is_some() && (!matches!(family, Qwen35Dense | Qwen4Moe | MuseGlimmer) || seeded) {
         return Err("runs several lanes at K=0: only those of the Qwen3 family, Qwen4 and Muse Glimmer take a drafter, and no DFusion seed beside it".into());
@@ -694,10 +713,8 @@ pub(super) fn takes_taps(cfg: &ServerConfig, id: &str) -> bool {
     let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel);
     let staged = crate::engine::direct_owner::routed_nic_root().is_some();
     entry.and_then(|m| crate::engine::model_spec(&m.dir).ok()).is_none_or(|s| {
-        if s.family == ModelFamily::NemoChonk {
-            if super::super::stage_cards_of(cfg, id) != Ok(1) {
-                return false;
-            }
+        if s.family == ModelFamily::NemoChonk && super::super::stage_cards_of(cfg, id) != Ok(1) {
+            return false;
         }
         has_taps(s.family, lanes, embeds(cfg, id), staged)
     })
@@ -719,7 +736,7 @@ fn images_routed(family: ModelFamily) -> bool {
 }
 
 /// The staged NIC profile the worker of `id` opens, where the server has one (`nic`).
-// TODO(rusty-bends-overhaul): a worker that routes experts never opens the profile of the stock MME.
+// TODO(proof #1217): a worker that routes experts never opens the profile of the stock MME.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(super) fn nic_profile_of(cfg: &ServerConfig, id: &str, nic: Option<PathBuf>) -> Option<PathBuf> {
     let nic = nic.filter(|_| takes_taps(cfg, id))?;
@@ -730,17 +747,19 @@ pub(super) fn nic_profile_of(cfg: &ServerConfig, id: &str, nic: Option<PathBuf>)
     Some(nic)
 }
 
-/// An alias that embeds runs its prompt programs alone, on one lane. `images`: where the server
-/// encodes images unless the alias says otherwise; a checkpoint without a tower takes none.
-// TODO(rusty-bends-overhaul): an embedding alias has one lane and no drafter.
+/// An alias that embeds runs its prompt programs across any memory-planned count of parallel
+/// slots (`parallel >= 1`), where up to `parallel` requests join one batch and total context is
+/// split evenly across the slots. `images`: where the server encodes images unless the alias says
+/// otherwise; a checkpoint without a tower takes none.
+// TODO(proof #1217): an embedding alias has `parallel >= 1` slots and no drafter.
 fn resolve_embedding(
     own: &mut super::super::ModelRunOptions,
     parallel: u64,
     seeded: bool,
-    images: Option<crate::verified::VisDevice>,
+    images: Option<crate::decisions::VisDevice>,
 ) -> Result<(), String> {
-    if parallel != 1 {
-        return Err("embeds texts on one lane: requests that wait are joined into one batch (--parallel <id>=1)".into());
+    if parallel == 0 {
+        return Err("needs at least one parallel slot (--parallel <id>=<n>)".into());
     }
     if seeded || own.draft_model.is_some() || own.own_mtp || own.ple_tier.is_some() {
         return Err("embeds texts, so it takes no drafter, DFusion seed, MTP or PLE options".into());
@@ -749,7 +768,7 @@ fn resolve_embedding(
         match images {
             Some(device) => own.vision_device = Some(device),
             None if own.vision_patches.is_none() => own.vision_patches = Some(0),
-            None => own.vision_device = Some(crate::verified::VisDevice::VisCard),
+            None => own.vision_device = Some(crate::decisions::VisDevice::VisCard),
         }
     }
     Ok(())
@@ -758,9 +777,9 @@ fn resolve_embedding(
 /// An alias that drafts with nothing but the checkpoint's own drafter (`--draft-model <id>=mtp`), on every
 /// one of its lanes, and encodes images on the card alone, also where the server's `images` are encoded on
 /// the host.
-// TODO(rusty-bends-overhaul): such an alias has 1 to 64 lanes, no drafter from another folder and no host
+// TODO(proof #1217): such an alias has 1 to 64 lanes, no drafter from another folder and no host
 // encoder.
-fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded: bool, images: Option<crate::verified::VisDevice>) -> Result<(), String> {
+fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded: bool, images: Option<crate::decisions::VisDevice>) -> Result<(), String> {
     if !(1..=64).contains(&parallel) {
         return Err("serves 1 to 64 lanes (--parallel <id>=<n>)".into());
     }
@@ -770,16 +789,14 @@ fn resolve_plain(own: &mut super::super::ModelRunOptions, parallel: u64, seeded:
     if own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some() {
         return Err("takes no PLE or embedding options".into());
     }
-    if own.vision_patches != Some(0) && own.vision_device == Some(crate::verified::VisDevice::VisHost) {
+    if own.vision_patches != Some(0) && own.vision_device == Some(crate::decisions::VisDevice::VisHost) {
         return Err("encodes images on the card alone (--model-vision <id>=card:<patches>)".into());
     }
-    resolve_images(own, images.map(|_| crate::verified::VisDevice::VisCard));
+    resolve_images(own, images.map(|_| crate::decisions::VisDevice::VisCard));
     Ok(())
 }
 
-// No stale precision override crosses into a fresh DSpine owner. Of the server's host memory the
-// owner is told only what is left of the budget (`direct_host::tell`).
-// The worker derives drafter precision from this alias's own target and the drafter's table.
+// Of the server's host memory the owner is told only what is left of the budget (`direct_host::tell`).
 fn configure_dspine(cfg: &mut Qwen3Config) {
     cfg.prefix_slots = cfg.prefix_slots.min(1);
     cfg.prefix_ram_reservation = Some(0);
@@ -790,8 +807,11 @@ fn configure_dspine(cfg: &mut Qwen3Config) {
 /// lookup rows and drafter steering no Direct engine takes are refused before
 /// ([`check_direct_server_step`]).
 fn configure_block(cfg: &mut Qwen3Config) {
-    // (the format of a DSpine drafter follows its files, that of DFlash2 the alias)
-    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, crate::engine::qwen3::spec::SpecMethod::DFlash2 { .. })) {
+    use crate::engine::qwen3::spec::SpecMethod::{DFlash2, DSpine};
+    // (GAUDIUM_DRAFT_FP8 speaks for the drafters of a whole server: a load without a drafter's checkpoint, a
+    // DFusion seed too, has nothing to name. What its own option names was checked by `check_draft_format`)
+    // TODO(proof #1217): a drafter that is loaded has the format that was named for it.
+    if !cfg.spec.as_ref().is_some_and(|s| matches!(s.method, DFlash2 { .. } | DSpine { .. })) {
         cfg.step.draft_fp8 = None;
     }
     if let Some(spec) = cfg.spec.as_mut().filter(|_| cfg.lanes > 1) {
@@ -809,22 +829,24 @@ pub(in crate::server) fn lanes_widths(ks: &mut Vec<u64>) {
 /// alias's own (`--draft-lookup <id=L>`, where 0 opts out of the server's), before a calibration or a
 /// load can take the card. Every text model of a server has a Direct owner, so there is no other
 /// model beside this one that such an option could be meant for.
-// TODO(rusty-bends-overhaul): no server drops a draft option of a Direct alias without a refusal.
+// TODO(proof #1217): no server drops a draft option of a Direct alias without a refusal.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn check_direct_server_step(cfg: &ServerConfig, id: &str, engine: &str) -> Result<(), String> {
     super::super::admission::draft_step_of(cfg, id).check_direct_step_flags(engine)
 }
 
 fn validate_dspine(cfg: &Qwen3Config) -> Result<(), String> {
+    let lanes_ok = if cfg.embed_mode { cfg.lanes >= 1 } else { cfg.lanes == 1 };
     if !crate::engine::qwen3::direct_context_supported(cfg.max_ctx)
-        || cfg.lanes != 1
+        || !lanes_ok
         || cfg.audio_max_tokens != 0
         || cfg.kv_scales.as_ref().is_some_and(|p| p.as_os_str() != "auto")
         || cfg.moe_cache_mb != 0
         || cfg.moe_cache_host_mb != 0
     {
         return Err(format!(
-            "Direct Qwen3 requires one lane, no K/V scale table and a context that is a multiple of 4096 up to {}",
+            "Direct Qwen3 requires {}, no K/V scale table and a context that is a multiple of 4096 up to {}",
+            if cfg.embed_mode { "at least one parallel slot" } else { "one lane" },
             crate::engine::qwen3::DIRECT_REACH
         ));
     }
@@ -910,7 +932,7 @@ impl Selection {
         self.families.each_ref().map(|f| f.as_ref().map_or(&[][..], |(ids, ..)| ids.as_slice()))
     }
 
-    // TODO(rusty-bends-overhaul): a NIC or schedule has a surviving owner of its
+    // TODO(proof #1217): a NIC or schedule has a surviving owner of its
     // family, or a skipped accepted registration accounts for its warning.
     pub(in crate::server) fn check_restored_targets<'a>(
         &self,
@@ -958,7 +980,7 @@ impl Selection {
     }
 
     /// Remove an alias from its family owner, clearing the family slot if no aliases remain.
-    // TODO(rusty-bends-overhaul): removing a stale deferred alias leaves no orphaned or empty
+    // TODO(proof #1217): removing a stale deferred alias leaves no orphaned or empty
     // family owner in `Selection`.
     pub(in crate::server) fn remove_alias(&mut self, id: &str) {
         for slot in &mut self.families {
@@ -973,7 +995,7 @@ impl Selection {
 
     /// Bind a newly registered or restored text alias using the same checkpoint policy as
     /// startup, preserving existing per-family H6/NIC profiles or using shared defaults.
-    // TODO(rusty-bends-overhaul): a bound alias matches its checkpoint family, never overwrites
+    // TODO(proof #1217): a bound alias matches its checkpoint family, never overwrites
     // an existing assignment or profile, and never borrows another family's H6 or Qwen4 NIC.
     pub(in crate::server) fn bind_added(
         &mut self,
@@ -990,8 +1012,10 @@ impl Selection {
         }) {
             return Err(format!("model alias '{id}' is already assigned to a Direct owner"));
         }
-        let text = crate::model_text::ModelText::open(dir)?;
-        let target = DirectTarget::checkpoint(&text).map_err(|e| format!("model '{id}': {e}"))?;
+        let text = crate::model_text::ModelText::open(dir)
+            .map_err(|e| format!("model '{id}': {e}"))?;
+        let target = DirectTarget::checkpoint_for(&text, cfg.embeddings)
+            .map_err(|e| format!("model '{id}': {e}"))?;
         let slot = FAMILIES
             .iter()
             .position(|&t| t == target)
@@ -1059,7 +1083,7 @@ impl Selection {
     /// Run Direct preflight admission for a newly bound alias on a cloned configuration
     /// so `cfg` stays clean (pre-`prepare`) for `registry::BASE` and speculative state
     /// never mutates the running server's process-wide policy.
-    // TODO(rusty-bends-overhaul): a registered live text alias is admitted by its Direct
+    // TODO(proof #1217): a registered live text alias is admitted by its Direct
     // planner and shared card/embedding rules inside `planned_apart`, never leaving
     // process-wide `several_models`, probes, or `LOAD_NOTES` mutated on return or failure.
     pub(in crate::server) fn admit_added(
@@ -1089,10 +1113,7 @@ impl Selection {
             plan_with(self, &mut check, id, capacity, lanes_ready)
                 .ok_or_else(|| format!("missing Direct owner for alias '{id}'"))?
                 .map_err(Refusal::text)?;
-            let spec = crate::engine::model_spec(dir)?;
-            if !super::super::embed_settings_of(&check, id, &spec).is_ok_and(|(emb, _, _)| emb) {
-                super::super::ctx_budget::CtxBudget::of(&check, id).per_slot()?;
-            }
+            super::super::ctx_budget::CtxBudget::of(&check, id).per_slot()?;
             let ctx = served_max_ctx(&check, id, dir);
             super::super::vision_serve_of(&check, id, dir, ctx)?;
             Ok(())
@@ -1133,15 +1154,7 @@ pub(in crate::server) use crate::engine::direct_hbm::Refusal;
 pub(in crate::server) struct Plan {
     pub bytes: u64,
     pub engine: Qwen3Config,
-    /// Only placement can settle the automatic expert and draft formats.
-    pub planned_nemo: Option<(crate::engine::load_formats::Weights, bool)>,
-}
-
-/// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start; `None` when no
-/// Direct owner serves `id`. `cfg` gets the owner's settings, as at a start.
-// TODO(rusty-bends-overhaul): an admitted context passes the same checks at the next start.
-pub(in crate::server) fn admit(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<(), String>> {
-    plan(cfg, id, capacity).map(|r| r.map(drop).map_err(Refusal::text))
+    pub kept: (u64, u64),
 }
 
 /// The owner of model `id` alone; `None`: no Direct selection names it.
@@ -1163,7 +1176,9 @@ pub(in crate::server) fn settings(cfg: &mut ServerConfig, id: &str) -> Option<Re
         prepare(cfg, one.each_ref().map(Option::as_ref))?;
         super::super::check_draft_format_of(cfg, id)?;
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
-        Ok(engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0)
+        Ok(crate::nic::options::with_configured_for(id, || {
+            engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0
+        }))
     })())
 }
 
@@ -1179,9 +1194,11 @@ pub(in crate::server) fn load_as_run(cfg: &ServerConfig, id: &str) -> Option<Res
     }))
 }
 
-/// [`admit`] with what the checks found. A kept DFusion file that does not fit is in the way of no load: where one
-/// is refused with it, the load is planned as a start would run it, without the file.
-// TODO(rusty-bends-overhaul): a load that passes without a kept file is not refused because of that file, unless
+/// Whether the Direct owner of `id` takes `cfg`, by the checks of a server start, with what the checks found; `None`
+/// when no Direct owner serves `id`. `cfg` gets the owner's settings, as at a start. A kept DFusion file that does not
+/// fit is in the way of no load: where one is refused with it, the load is planned as a start would run it, without the file.
+// TODO(proof #1217): an admitted context passes the same checks at the next start.
+// TODO(proof #1217): a load that passes without a kept file is not refused because of that file, unless
 // the file fits it: then a start plans it with the file too.
 pub(in crate::server) fn plan(cfg: &mut ServerConfig, id: &str, capacity: Option<u64>) -> Option<Result<Plan, Refusal>> {
     let sel = selection_snapshot()?;
@@ -1216,7 +1233,7 @@ fn plan_with(
 /// The scale table that the next start measures before it loads `engine`, so that a check plans what that
 /// start loads. `None`: there is nothing to measure, or this server measures nothing (the mock engine, or a
 /// card handed out by a queue).
-// TODO(rusty-bends-overhaul): `Some` only where a start of `cfg` calls `first_scales::ensure` with a free card.
+// TODO(proof #1217): `Some` only where a start of `cfg` calls `first_scales::ensure` with a free card.
 pub(in crate::server) fn scales_to_come(cfg: &ServerConfig, engine: &Qwen3Config) -> Option<PathBuf> {
     (cfg.mock_engine.is_none() && cfg.card_queue.is_none())
         .then(|| crate::engine::first_scales::table_to_make(engine))
@@ -1245,7 +1262,9 @@ fn plan_as_set_with(
         super::super::check_draft_format_of(cfg, id).map_err(Refusal::Other)?;
         let q4 = one[1].is_some();
         let (reader, schedule) = (sel.reader.as_deref(), sel.schedule.as_deref());
-        let engine = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0;
+        let engine = crate::nic::options::with_configured_for(id, || {
+            engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir)).0
+        });
         let pending = scales_to_come(cfg, &engine);
         let routes = crate::engine::fp8_pack::with_tables_to_come(pending.clone(), || {
             planned_routes(cfg, one, [reader.filter(|_| q4), schedule.filter(|_| q4)], lanes_ready, capacity)
@@ -1255,17 +1274,53 @@ fn plan_as_set_with(
         if pending.is_some() {
             crate::engine::first_scales::check_calibration_plan(&engine, &format!("Direct alias {id}"), capacity)?;
         }
-        let (mut engine, _) = engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir));
+        let (mut engine, _) = crate::nic::options::with_configured_for(id, || {
+            engine_config_of(cfg, id, &dir, served_max_ctx(cfg, id, &dir))
+        });
         route.configure(&mut engine);
-        let planned_nemo = match route {
-            Route::NemoChonk { formats, .. } => Some((
-                crate::engine::load_formats::nemochonk_weights(formats),
-                formats.draft_head.has_fp8_head(),
-            )),
-            _ => None,
-        };
-        Ok(Plan { bytes, engine, planned_nemo })
+        let kept = crate::engine::fp8_pack::with_tables_to_come(pending, || {
+            crate::nic::options::with_configured_for(id, || {
+                route_kept(route, &spec, &engine, [reader.filter(|_| q4), schedule.filter(|_| q4)])
+            })
+        })
+        .map_err(Refusal::Other)?;
+        Ok(Plan { bytes, engine, kept })
     }))
+}
+
+/// Prompt positions `route` keeps on the card, and the most its engine supports for this shape.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn route_kept(
+    route: &Route,
+    spec: &crate::model_spec::ModelSpec,
+    engine: &Qwen3Config,
+    [reader, schedule]: [Option<&str>; 2],
+) -> Result<(u64, u64), String> {
+    let max_slots = crate::engine::direct_prefix::MAX_SLOTS;
+    let nic = route.profile().is_some();
+    Ok(match route {
+        Route::Q3Batch { beside, .. } => (beside.as_ref().map_or(0, |b| b.kept), crate::engine::qwen3::direct::LANE_KEPT),
+        Route::DSpine { .. } if engine.embed_mode => (0, 0),
+        Route::DSpine { .. } => (crate::engine::qwen3::direct::kept_config(engine, nic)?.prefix_slots, 1),
+        Route::Q4Batch { beside, .. } => (beside.as_ref().map_or(0, |b| b.kept), max_slots),
+        Route::Qwen4 { .. } => {
+            let mut resolved = spec.clone();
+            resolved.moe_routed = true;
+            crate::engine::qwen4::direct::resolve_formats(engine, &mut resolved)?;
+            let opts = crate::engine::qwen4::direct::Options::choose(reader, schedule, false)?;
+            (opts.kept_slots(&resolved, engine, nic)?, max_slots)
+        }
+        Route::Glimmer { beside: Some(b), .. } => {
+            let most = if reads_tiles(ModelFamily::MuseGlimmer, engine.lanes, engine.max_ctx) { max_slots } else { 0 };
+            (b.kept, most)
+        }
+        Route::Glimmer { beside: None, .. } => (crate::engine::muse_glimmer::direct::kept_config(engine, nic)?.prefix_slots, max_slots),
+        Route::Gemma4 { beside: Some(b), .. } => (b.kept, max_slots),
+        Route::Gemma4 { beside: None, .. } => (crate::engine::gemma4::direct::kept_slots(engine, nic)?, max_slots),
+        Route::Inkling2 { .. } => (crate::engine::inkling2::direct::worker::kept_slots(engine, nic)?, max_slots),
+        Route::NemoChonk { .. } => (u64::from(engine.prefix_slots > 0), 1),
+        Route::Refused(_) => (0, 0),
+    })
 }
 
 /// Whether a one-lane alias may name no drafter: with a DFusion seed, or on Direct Qwen3 and
@@ -1283,7 +1338,7 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
         let Some(aliases) = aliases else { continue };
         check_profile_dir(aliases.profile.as_deref())?;
         let images = {
-            use crate::verified::VisDevice::{VisCard, VisHost};
+            use crate::decisions::VisDevice::{VisCard, VisHost};
             cfg.vision.then_some(if cfg.vision_host { VisHost } else { VisCard })
         };
         for id in aliases.ids {
@@ -1296,6 +1351,12 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
             });
             let own = &mut cfg.per_model[i].1;
             let initial = own.direct_family.is_none();
+            if family != ModelFamily::NemoChonk && own.parts != Default::default() {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let spec = crate::engine::model_spec(&entry.dir)?;
+                let asked = own.precision.unwrap_or(crate::engine::fp8_graph::WeightPrecision::Auto);
+                own.precision = Some(own.parts.with(asked, &spec).map_err(|e| format!("Direct alias {id}: {e}"))?);
+            }
             own.direct_family = Some(family);
             // (settings that were planned before are planned anew)
             if own.images_left_out.take().is_some() {
@@ -1329,10 +1390,10 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                 if selected || own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some() {
                     return Err(format!("Direct alias {id} takes no DFusion seed, PLE, or embedding options"));
                 }
-                if own.vision_patches != Some(0) && own.vision_device.or(images) == Some(crate::verified::VisDevice::VisHost) {
+                if own.vision_patches != Some(0) && own.vision_device.or(images) == Some(crate::decisions::VisDevice::VisHost) {
                     return Err(format!("Direct alias {id} encodes images on the card alone (--model-vision <id>=card:<patches>)"));
                 }
-                let kv_dtype = own.kv_dtype.unwrap_or(crate::verified::KvDtype::KvBf16);
+                let kv_dtype = own.kv_dtype.unwrap_or(crate::decisions::KvDtype::KvBf16);
                 crate::engine::nemochonk::runtime::engine::resolve_kv_format(
                     kv_dtype,
                     own.kv_fp8_values == Some(true),
@@ -1351,7 +1412,7 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                 // Default to built-in 3-deep MTP + prompt lookup whenever the checkpoint ships an
                 // MTP block and no external drafter was specified (per-request `gaudium_method="0"`
                 // and `/gaudium/speculative` toggle K=0 cleanly at runtime).
-                // TODO(rusty-bends-overhaul): re-admission preserves K=0 and subsequent explicit format choices.
+                // TODO(proof #1217): re-admission preserves K=0 and subsequent explicit format choices.
                 if let Some(path) = &own.draft_model {
                     if path.as_os_str() != "off" || own.own_mtp {
                         return Err(format!("Direct alias {id}: --draft-model takes mtp or off"));
@@ -1368,7 +1429,7 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                         own.own_mtp = true;
                     }
                 }
-                resolve_images(own, images.map(|_| crate::verified::VisDevice::VisCard));
+                resolve_images(own, images.map(|_| crate::decisions::VisDevice::VisCard));
                 continue;
             }
             if own.indexer_kv_dtype.is_some() {
@@ -1415,17 +1476,25 @@ fn log_prefill_commit(q4: &[String]) -> Result<(), String> {
 pub(super) fn choose_probes(cfg: &ServerConfig, id: &str) -> Result<(), String> {
     use crate::nic::options;
     let o = options::configured();
-    let Some(file) = o.probes_file.as_deref().filter(|p| !options::probes_auto(p)) else {
+    let Some(file) = o
+        .probes_file
+        .as_deref()
+        .filter(|p| !options::probes_auto(p) && !options::probes_on(p) && !options::probes_off(p))
+    else {
         return Ok(());
     };
-    if o.probes_by_model.iter().any(|(m, _)| m == id) {
+    if o.probes_by_model
+        .iter()
+        .any(|(m, p)| m == id && !options::probes_off(p) && !options::probes_on(p))
+    {
         return Ok(());
     }
     let entry = cfg.models.iter().find(|m| m.id == id).ok_or("missing Direct alias")?;
     let spec = crate::engine::model_spec(&entry.dir)?;
     let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, served_max_ctx(cfg, id, &entry.dir));
     let why = crate::engine::insight::calibrate::foreign(&qcfg, file, crate::engine::insight::hidden_width(&spec), spec.n_layers)?;
-    if let (true, Some(why)) = (options::set_own_probes(id, why.is_some()), why) {
+    let changed = options::set_own_probes(id, why.is_some());
+    if let (true, false, Some(why)) = (changed, o.probes_off_for(id), why) {
         eprintln!("[server] model {id}: {} {} is not for this model ({why}); it makes its own probes at its first load", options::PROBES_FLAG, file.display());
     }
     Ok(())
@@ -1434,7 +1503,7 @@ pub(super) fn choose_probes(cfg: &ServerConfig, id: &str) -> Result<(), String> 
 /// [`routes_of`] for a card stating `capacity` bytes, with [`leave_out_images`]. `lanes_ready`: the
 /// start's check of the firmware that Qwen4 lanes without a profile run on; with it the other owners'
 /// profiles are checked too.
-// TODO(rusty-bends-overhaul): with `lanes_ready` every set of Qwen4 lanes without a profile that is
+// TODO(proof #1217): with `lanes_ready` every set of Qwen4 lanes without a profile that is
 // served has passed it, whether or not its images were left out.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn planned_routes(
@@ -1480,7 +1549,7 @@ pub(in crate::server) fn planned_routes_for(
 /// images of its own worker that the calibration runs on (`images_ready`), before any child is started.
 /// Nothing is measured for a model whose serving plan is larger than the card: its table is returned, for
 /// the last plan, which refuses that model alone.
-// TODO(rusty-bends-overhaul): `measure` runs only behind a passed serving plan of every alias and a passed
+// TODO(proof #1217): `measure` runs only behind a passed serving plan of every alias and a passed
 // BF16 calibration plan for every alias to be calibrated.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn measure_first(
@@ -1585,7 +1654,7 @@ fn measure_first_with(
 /// why, and so does a line at the start. Its context, its lanes and its drafter stay as they were asked
 /// for. A model that asks for images itself has them, and the line says what they took. `plan` plans one
 /// model of a configuration again.
-// TODO(rusty-bends-overhaul): images are left out only of a model that did not ask for any and fits
+// TODO(proof #1217): images are left out only of a model that did not ask for any and fits
 // without them, and never without `images_left_out`.
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 pub(in crate::server) fn leave_out_images(cfg: &mut ServerConfig, routes: &mut Routes, capacity: Option<u64>, plan: &dyn Fn(&ServerConfig, &str) -> Option<Route>) {
@@ -1673,7 +1742,7 @@ fn q4_choice(
 /// Resolve and validate `--q4-direct-g2r1` and `--q4-direct-plan` for every routed
 /// Qwen4 alias in `q4` (checking alias membership in `cfg.models` and each alias's
 /// effective `--parallel` count) before calibration, side effects, or route planning.
-// TODO(rusty-bends-overhaul): every routed Qwen4 alias resolves its reader and schedule
+// TODO(proof #1217): every routed Qwen4 alias resolves its reader and schedule
 // against its effective lane count before calibration (`first_scales::ensure`) or card open.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn validate_q4_options(
@@ -1705,9 +1774,26 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
     let told = |e: String| format!("Direct alias {id}: {e}");
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let par = alias_parallel(cfg, id);
-    // one lane's share of the model's context (the total of its lanes)
+    let is_embed = embeds(cfg, id);
+    // one slot's share of the model's context (the total of its slots)
     let budget = super::super::ctx_budget::CtxBudget::of(cfg, id);
     let req_ctx = budget.per_slot().map_err(told)?;
+    if is_embed {
+        if par == 0 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
+            return Err(format!(
+                "Direct alias {id} (--parallel {par}) requires at least one slot and a per-slot context that is a multiple of 4096 up to {}, got {req_ctx} per slot ({} in total)",
+                crate::engine::qwen3::DIRECT_REACH, budget.total
+            ));
+        }
+        let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
+        plan.embed_mode = true;
+        plan.lanes = par;
+        let spec = crate::engine::model_spec(dir).map_err(told)?;
+        crate::engine::fp8_graph::check_gguf_precision(plan.precision, &spec).map_err(told)?;
+        configure_dspine(&mut plan);
+        validate_dspine(&plan).map_err(told)?;
+        return Ok(plan);
+    }
     if par > 1 {
         if par > 64 || !crate::engine::qwen3::direct_context_supported(req_ctx) {
             return Err(format!(
@@ -1723,6 +1809,16 @@ fn q3_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<Qwen
     }
     let (mut plan, _) = engine_config_of(cfg, id, dir, served_max_ctx(cfg, id, dir));
     if par > 1 {
+        if plan.lanes <= 1 && plan.prefix_slots > 1 && own.is_some_and(|o| !o.moe_lanes) {
+            let slots_desc = if plan.prefix_cache_asked {
+                format!("--prefix-cache {}", plan.prefix_slots)
+            } else {
+                format!("default --prefix-cache {}", plan.prefix_slots)
+            };
+            return Err(told(format!(
+                "--moe-lanes {id}=off leaves one lane (overriding --parallel {par}), and Direct Qwen3 keeps at most one resident prefix on one lane ({slots_desc}); omit --moe-lanes {id}=off or pass --parallel {id}=1 / --prefix-cache 1"
+            )));
+        }
         configure_block(&mut plan);
         validate_q3_batch(&plan).map_err(told)?;
     } else {
@@ -1743,7 +1839,7 @@ fn q4_config(cfg: &ServerConfig, id: &str, dir: &std::path::Path) -> Result<(Qwe
     let par = alias_parallel(cfg, id);
     // one lane's share of the model's context (the total of its lanes)
     let req_ctx = super::super::ctx_budget::CtxBudget::of(cfg, id).per_slot().map_err(told)?;
-    let ple_reserve = Some(if cfg.prefix_slots == 0 { 0 } else { cfg.cache_ram_bytes.unwrap_or(0) });
+    let ple_reserve = Some(if super::super::prefix_cache_of(cfg, id).0 == 0 { 0 } else { cfg.cache_ram_bytes.unwrap_or(0) });
     let plan = if par > 1 {
         q4_lanes(par, req_ctx, own).map_err(|e| format!("Direct alias {id} {e}"))?;
         let (mut plan, _) = engine_config_of(cfg, id, dir, req_ctx);
@@ -1842,38 +1938,40 @@ pub(in crate::server) fn routes_of(
         }
         let mut profiles = std::collections::BTreeSet::new();
         for id in *ids {
-            let entry = cfg
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or("missing Direct alias")?;
-            let plan = q3_config(cfg, id, &entry.dir)?;
-            let profile = nic_profile_of(cfg, id, profile.clone());
-            let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
-            profiles.extend(profile.clone().map(|p| (p, routed)));
-            if routed {
-                crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
-            }
-            if plan.lanes > 1 {
-                let plan = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
-                    crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some())
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                let plan = q3_config(cfg, id, &entry.dir)?;
+                let profile = nic_profile_of(cfg, id, profile.clone());
+                let routed = crate::engine::model_spec(&entry.dir)?.is_moe();
+                profiles.extend(profile.clone().map(|p| (p, routed)));
+                if routed {
+                    crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
+                }
+                let _caps = crate::engine::insight::direct::profile::enter_profile_lazy(|| {
+                    if routed { profile.as_deref().and_then(|_| crate::engine::direct_owner::routed_nic_root()) } else { profile.clone() }
                 });
-                routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
-                continue;
-            }
-            let bytes = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
-                crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some())
-            });
-            let images = plan.vision_max_patches > 0;
-            routes.insert(
-                id.clone(),
-                Route::planned(id, bytes, |bytes| Route::DSpine {
-                    h6: h6.clone(),
-                    profile: profile.clone(),
-                    images,
-                    bytes,
-                })?,
-            );
+                if plan.lanes > 1 && !plan.embed_mode {
+                    let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
+                    routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
+                    return Ok(());
+                }
+                let bytes = crate::engine::qwen3::direct::serving_bytes(&plan, profile.is_some());
+                let images = plan.vision_max_patches > 0;
+                routes.insert(
+                    id.clone(),
+                    Route::planned(id, bytes, |bytes| Route::DSpine {
+                        h6: h6.clone(),
+                        profile: profile.clone(),
+                        images,
+                        bytes,
+                    })?,
+                );
+                Ok(())
+            })?;
         }
         for (p, routed) in profiles.iter().filter(|_| preflight) {
             direct::worker::preflight_dspine(h6, p, *routed)?;
@@ -1885,41 +1983,40 @@ pub(in crate::server) fn routes_of(
         }
         let mut need_preflight = false;
         for id in ids {
-            let entry = cfg
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or("missing Direct alias")?;
-            need_preflight = true;
-            let (plan, mut spec) = q4_config(cfg, id, &entry.dir)?;
-            direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let profile = profile.clone();
-            if plan.lanes > 1 {
-                let planned = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
-                    direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some())
-                });
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                need_preflight = true;
+                let (plan, mut spec) = q4_config(cfg, id, &entry.dir)?;
+                direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
+                let profile = profile.clone();
+                let _caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
+                if plan.lanes > 1 {
+                    routes.insert(
+                        id.clone(),
+                        Route::planned(id, direct::batch_worker::serving_lanes(&plan, &spec, profile.is_some()), |(bytes, beside)| Route::Q4Batch {
+                            h6: h6.clone(),
+                            profile,
+                            bytes,
+                            beside: Some(beside),
+                        })?,
+                    );
+                    return Ok(());
+                }
+                let options = q4_options
+                    .get(id)
+                    .and_then(|o| *o)
+                    .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
+                let bytes = options.verifier_bytes(&spec, &plan, profile.is_some());
                 routes.insert(
                     id.clone(),
-                    Route::planned(id, planned, |(bytes, beside)| Route::Q4Batch {
-                        h6: h6.clone(),
-                        profile,
-                        bytes,
-                        beside: Some(beside),
-                    })?,
+                    Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
                 );
-                continue;
-            }
-            let options = q4_options
-                .get(id)
-                .and_then(|o| *o)
-                .ok_or_else(|| format!("Direct alias {id}: missing resolved Qwen4 Direct options"))?;
-            let bytes = crate::engine::insight::direct::profile::with_profile(profile.as_deref(), || {
-                options.verifier_bytes(&spec, &plan, profile.is_some())
-            });
-            routes.insert(
-                id.clone(),
-                Route::planned(id, bytes, |bytes| Route::Qwen4 { h6: h6.clone(), profile, bytes })?,
-            );
+                Ok(())
+            })?;
         }
         if need_preflight && preflight {
             // (lanes without a profile are checked behind [`leave_out_images`], which may add some)
@@ -1933,17 +2030,19 @@ pub(in crate::server) fn routes_of(
             return Err("--mg-direct-model needs an H6 file".into());
         }
         for id in ids {
-            let entry = cfg
-                .models
-                .iter()
-                .find(|m| m.id == *id)
-                .ok_or("missing Direct alias")?;
-            let qcfg = mg_config(cfg, id, &entry.dir)?;
-            use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
-            let plan = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
-                if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) }
-            });
-            routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg
+                    .models
+                    .iter()
+                    .find(|m| m.id == *id)
+                    .ok_or("missing Direct alias")?;
+                let qcfg = mg_config(cfg, id, &entry.dir)?;
+                use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
+                let _caps = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
+                let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
+                routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+                Ok(())
+            })?;
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -1954,14 +2053,16 @@ pub(in crate::server) fn routes_of(
             return Err("--g4-direct-model needs an H6 file".into());
         }
         for id in ids {
-            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            use crate::engine::gemma4::direct::{serving_bytes, serving_lanes};
-            let plan = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
-                if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) }
-            });
-            routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let ctx = served_max_ctx(cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+                use crate::engine::gemma4::direct::{serving_bytes, serving_lanes};
+                let _caps = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
+                let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) };
+                routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
+                Ok(())
+            })?;
         }
         if let Some(p) = nic.as_ref().filter(|_| preflight) {
             crate::engine::insight::direct::stock::preflight(p)?;
@@ -1972,15 +2073,19 @@ pub(in crate::server) fn routes_of(
             return Err("--ik2-direct-model needs an H6 file".into());
         }
         for id in ids {
-            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
-            let nic = nic_profile_of(cfg, id, profile.clone());
-            let bytes = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
-                crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some())
-            });
-            routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let ctx = served_max_ctx(cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+                crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
+                let nic = nic_profile_of(cfg, id, profile.clone());
+                let _caps = crate::engine::insight::direct::profile::enter_profile_lazy(|| {
+                    crate::engine::inkling2::direct::worker::own_profile(nic.as_deref())
+                });
+                let bytes = crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some());
+                routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
+                Ok(())
+            })?;
         }
     }
     if let Some(DirectAliases { ids, h6, profile }) = nc {
@@ -1989,85 +2094,88 @@ pub(in crate::server) fn routes_of(
         }
         use crate::engine::nemochonk::runtime::engine as nc_engine;
         for id in ids {
-            let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
-            let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
-            let ctx = served_max_ctx(cfg, id, &entry.dir);
-            let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
-            if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
-                o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
-            }) {
-                return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
-            }
-            if !own.is_some_and(|o| o.own_mtp) && own.and_then(|o| o.draft_model.as_deref()).is_some() {
-                return Err(format!(
-                    "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
-                ));
-            }
-            let explicit_budgets = if cfg.mock_engine.is_some()
-                || (cfg!(test) && !crate::engine::direct_hbm::has_test_probes())
-            {
-                let pci_list = nc_engine::resolve_cards_list(qcfg.cards.as_deref())
-                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
-                let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
-                    .map_err(|e| format!("Direct alias {id}: {e}"))?;
-                Some(
-                    parsed
-                        .into_iter()
-                        .map(crate::engine::nemochonk::cards::placement::CardBudget::test_hl225)
-                        .collect(),
+            crate::nic::options::with_configured_for(id, || -> Result<(), String> {
+                let entry = cfg.models.iter().find(|m| m.id == *id).ok_or("missing Direct alias")?;
+                let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+                let ctx = served_max_ctx(cfg, id, &entry.dir);
+                let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
+                if qcfg.vision_max_patches == 0 && own.is_some_and(|o| {
+                    o.vision_patches != Some(0) && (o.vision_patches.is_some() || o.vision_device.is_some())
+                }) {
+                    return Err(format!("Direct alias {id}: requested vision tower is unavailable"));
+                }
+                if !own.is_some_and(|o| o.own_mtp) && own.and_then(|o| o.draft_model.as_deref()).is_some() {
+                    return Err(format!(
+                        "Direct alias {id}: NemoChonk Direct takes --draft-model {id}=mtp or {id}=off"
+                    ));
+                }
+                let explicit_budgets = if cfg.mock_engine.is_some()
+                    || (cfg!(test) && !crate::engine::direct_hbm::has_test_probes())
+                {
+                    let pci_list = nc_engine::resolve_cards_list(qcfg.cards.as_deref())
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    let parsed = crate::engine::nemochonk::cards::pci::parse_pci_list(&pci_list)
+                        .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                    Some(
+                        parsed
+                            .into_iter()
+                            .map(crate::engine::nemochonk::cards::placement::CardBudget::test_hl225)
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                // before any card is opened, like the rule for the network engines below
+                let mut unhonoured = crate::engine::option_support::check_direct_served(
+                    &qcfg,
+                    crate::engine::option_support::DirectEngine::NemoChonk,
+                    &server_wide_options(cfg),
+                    crate::nic::options::several_models(),
                 )
-            } else {
-                None
-            };
-            // before any card is opened, like the rule for the network engines below
-            let mut unhonoured = crate::engine::option_support::check_direct_served(
-                &qcfg,
-                crate::engine::option_support::DirectEngine::NemoChonk,
-                &server_wide_options(cfg),
-                crate::nic::options::several_models(),
-            )
-            .map_err(|e| format!("Direct alias {id}: {e}"))?;
-            for u in &unhonoured {
-                eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
-            }
-            // Share the exact admission and placement inputs used by standalone Rust, CLI, and
-            // live launch (`nc_engine::place_load`), so registry admission and server routes never
-            // diverge on verify width, MTP staging, formats, or per-card budgets.
-            let plan = nc_engine::place_load(&qcfg, profile.as_deref(), id, false, explicit_budgets);
-            routes.insert(
-                id.clone(),
-                Route::planned(id, plan, |placed| {
-                    for u in &placed.nic_policy.options_off {
-                        eprintln!(
-                            "[server] model '{id}' ({}-card): disabling {} ({})",
-                            placed.cards, u.flag, u.why
-                        );
-                    }
-                    let per_card_bytes = placed.per_card_bytes();
-                    let per_card_usable = placed.per_card_usable();
-                    let bytes = placed.card_bytes();
-                    let route_profile = if placed.nic_policy.nic_cores_available_for_tools {
-                        profile.clone()
-                    } else {
-                        None
-                    };
-                    Route::NemoChonk {
-                        formats: placed.formats,
-                        alias: id.clone(),
-                        h6: h6.clone(),
-                        profile: route_profile,
-                        bytes,
-                        per_card_bytes,
-                        per_card_usable,
-                        cards: placed.plan.cards,
-                        transport: placed.plan.transport,
-                        options_off: {
-                            unhonoured.extend(placed.nic_policy.options_off);
-                            unhonoured
-                        },
-                    }
-                })?,
-            );
+                .map_err(|e| format!("Direct alias {id}: {e}"))?;
+                for u in &unhonoured {
+                    eprintln!("[server] model '{id}' is served without {} ({})", u.flag, u.why);
+                }
+                // Share the exact admission and placement inputs used by standalone Rust, CLI, and
+                // live launch (`nc_engine::place_load`), so registry admission and server routes never
+                // diverge on verify width, MTP staging, formats, or per-card budgets.
+                let plan = nc_engine::place_load(&qcfg, profile.as_deref(), id, false, explicit_budgets);
+                routes.insert(
+                    id.clone(),
+                    Route::planned(id, plan, |placed| {
+                        for u in &placed.nic_policy.options_off {
+                            eprintln!(
+                                "[server] model '{id}' ({}-card): disabling {} ({})",
+                                placed.cards, u.flag, u.why
+                            );
+                        }
+                        let per_card_bytes = placed.per_card_bytes();
+                        let per_card_usable = placed.per_card_usable();
+                        let bytes = placed.card_bytes();
+                        let route_profile = if placed.nic_policy.nic_cores_available_for_tools {
+                            profile.clone()
+                        } else {
+                            None
+                        };
+                        Route::NemoChonk {
+                            formats: placed.formats,
+                            alias: id.clone(),
+                            h6: h6.clone(),
+                            profile: route_profile,
+                            bytes,
+                            per_card_bytes,
+                            per_card_usable,
+                            cards: placed.plan.cards,
+                            transport: placed.plan.transport,
+                            options_off: {
+                                unhonoured.extend(placed.nic_policy.options_off);
+                                unhonoured
+                            },
+                        }
+                    })?,
+                );
+                Ok(())
+            })?;
         }
     }
     Ok(routes)
@@ -2086,14 +2194,14 @@ fn cards_opened(family: ModelFamily, asked: Option<&str>) -> Result<usize, Strin
 
 /// What a routed server refuses of its card, card queue and profile options without reading a file.
 /// The CLI asks before its global options take effect. `cards`: those of an alias without its own.
-// TODO(rusty-bends-overhaul): every alias names cards its load accepts, and with a queue, which
+// TODO(proof #1217): every alias names cards its load accepts, and with a queue, which
 // grants one card, opens one.
 pub fn check_routed_options(
     ids: PerFamily<&[String]>,
     per_model: &[(String, crate::server::ModelRunOptions)],
     cards: Option<&str>,
     queue: Option<&CardQueueConfig>,
-    profile: &[crate::synapse::profiler::ProfileWindow],
+    profile: &[crate::profiler::ProfileWindow],
 ) -> Result<(), String> {
     if queue.is_some_and(|g| g.owner.is_empty() || !g.dir.is_absolute()) {
         return Err("Direct routing requires a named card owner and absolute queue directory".into());
@@ -2119,7 +2227,7 @@ pub fn check_routed_options(
 /// What a routed server refuses of the reader and the schedule of its Qwen4 aliases `ids`, without reading
 /// a file. The CLI asks before it opens the H6 file. `parallel`: the lanes of an alias without its own.
 /// Without an alias only the values are checked: the registry can still bring one.
-// TODO(rusty-bends-overhaul): no H6 file is read, no global option set and no scales measured for a start
+// TODO(proof #1217): no H6 file is read, no global option set and no scales measured for a start
 // whose own aliases do not run the named reader or schedule.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn check_q4_choice(
@@ -2195,7 +2303,7 @@ fn run_routed_server_inner(
     // The registry can still bring the Qwen4 alias that takes these selectors. Until then only their
     // values are checked: binding checks each restored alias, and the check after the restore refuses
     // selectors that no alias takes.
-    // TODO(rusty-bends-overhaul): a managed start refuses unowned Qwen4 selectors only after its
+    // TODO(proof #1217): a managed start refuses unowned Qwen4 selectors only after its
     // restore, and always before calibration.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if managed && initial_owners[1].is_none() {
@@ -2262,12 +2370,6 @@ fn run_routed_server_inner(
     prepare(&mut cfg, owners.each_ref().map(Option::as_ref))?;
     let ids = owners.each_ref().map(|a| a.as_ref().map_or(&[][..], |a| a.ids));
     check_routed_options(ids, &cfg.per_model, None, cfg.card_queue.as_ref(), &cfg.profile)?;
-    let options = crate::nic::options::get();
-    if options.recorder {
-        return Err(
-            "Direct aliases support context radar, mind reader, observatory and steering".into(),
-        );
-    }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     {
         let _ = (owners, reader, schedule);
@@ -2285,7 +2387,7 @@ fn run_routed_server_inner(
                 let cards = super::super::stage_cards_of(&cfg, id)?;
                 crate::engine::multi_card::nic_policy::check_and_note_process_nic_policy(
                     cards, own.and_then(|o| o.nemochonk_transport).unwrap_or_default().kind,
-                    id, nc.profile.is_some(), false, false,
+                    id, nc.profile.is_some(),
                 )?;
             }
         }
@@ -2325,7 +2427,7 @@ fn run_routed_server_inner(
             )
         })?;
         // (a wrong option is told first: it needs no card)
-        // TODO(rusty-bends-overhaul): every routed alias has readable physical HBM before
+        // TODO(proof #1217): every routed alias has readable physical HBM before
         // the server reserves its listener, including aliases that use the default card.
         for (id, cap) in capacities {
             cap.map_err(|e| format!("Direct alias {id}: {e}"))?;
@@ -2414,18 +2516,33 @@ mod tests {
                     _ => validate_batch(&cfg).unwrap(),
                 }
             }
-            cfg.kv_dtype = crate::verified::KvDtype::KvFp8;
+            cfg.kv_dtype = crate::decisions::KvDtype::KvFp8;
             if matches!(route, Route::Q3Batch { .. }) {
                 validate_q3_batch(&cfg).unwrap();
-                (cfg.kv_dtype, cfg.kv_fp8_values) = (crate::verified::KvDtype::KvBf16, Some(true));
+                (cfg.kv_dtype, cfg.kv_fp8_values) = (crate::decisions::KvDtype::KvBf16, Some(true));
                 validate_q3_batch(&cfg).unwrap();
-                cfg.kv_dtype = crate::verified::KvDtype::KvK8v4;
+                cfg.kv_dtype = crate::decisions::KvDtype::KvK8v4;
             }
             assert!(matches!(route.load(&cfg, None), Err(e) if e.contains("only implements") && e.contains("BF16")));
             let routes = Comparison::Aliases(Routes::from([("batch".into(), route)]));
             assert_eq!(routes.host_readout("batch"), Some(true));
             assert_eq!(routes.host_readout("graph"), None);
         }
+    }
+
+    #[test]
+    fn several_lanes_take_an_fp8_output_layer_on_the_qwen3_family_only() {
+        use crate::engine::lm_head::LmHeadPrecision;
+        let mut cfg = Qwen3Config::new("model".into(), "kernels".into());
+        cfg.lanes = 3;
+        cfg.max_ctx = 8192;
+        cfg.precision = WeightPrecision::Fp8All;
+        cfg.lm_head = LmHeadPrecision::Fp8;
+        validate_q3_batch(&cfg).unwrap();
+        assert_eq!(cfg.lm_head, LmHeadPrecision::Fp8);
+        assert!(validate_q4_batch(&cfg).is_err());
+        cfg.lm_head = LmHeadPrecision::Fp8Amax;
+        assert!(validate_q3_batch(&cfg).is_err());
     }
 
     /// Lanes take the scales of an FP8 checkpoint without `--precision`, and refuse them beside a
@@ -2436,7 +2553,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut cfg = Qwen3Config::new(dir.clone(), "kernels".into());
         (cfg.max_ctx, cfg.lanes, cfg.fp8_act) = (8192, 2, Some("scales".into()));
-        cfg.kv_dtype = crate::verified::KvDtype::KvFp8;
+        cfg.kv_dtype = crate::decisions::KvDtype::KvFp8;
         for (quantized, takes) in [(r#""quantization_config": {"quant_method": "fp8"},"#, true), ("", false)] {
             let config = format!(
                 r#"{{"architectures": ["Qwen3ForCausalLM"], "model_type": "qwen3", {quantized}
@@ -2495,7 +2612,7 @@ mod tests {
     fn the_qwen4_lanes_take_images() {
         use super::super::super::ModelRunOptions;
         use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
-        use crate::verified::VisDevice::{VisCard, VisHost};
+        use crate::decisions::VisDevice::{VisCard, VisHost};
         for device in [VisCard, VisHost] {
             for method in [None, Some(SpecMethod::DFlash2 { draft_model: "drafter".into() })] {
                 let mut own = ModelRunOptions { vision_patches: Some(4096), vision_device: Some(device), draft_model: method.as_ref().map(|_| "drafter".into()), ..Default::default() };
@@ -2566,7 +2683,7 @@ mod tests {
             |c| c.max_ctx = 1_048_576 + 4096,
             |c| c.embed_mode = true,
             |c| c.fp8_act = Some("scales".into()),
-            |c| c.kv_dtype = crate::verified::KvDtype::KvFp8,
+            |c| c.kv_dtype = crate::decisions::KvDtype::KvFp8,
             |c| c.moe_cache_mb = 128,
             |c| c.ple_tier = Some("hbm".parse().unwrap()),
             |c| c.ple_tier = Some("hbm:8g,ram:16g,nvme".parse().unwrap()),
@@ -2614,7 +2731,7 @@ mod tests {
             fp8.lanes = 2;
             assert!(validate_options(&fp8).is_err());
             fp8.lanes = 1;
-            fp8.kv_dtype = crate::verified::KvDtype::KvFp8;
+            fp8.kv_dtype = crate::decisions::KvDtype::KvFp8;
             assert!(validate_options(&fp8).is_err());
             fp8.kv_dtype = c.kv_dtype;
             // with or without a drafter
@@ -2662,7 +2779,7 @@ mod tests {
     #[test]
     fn image_policy_is_resolved_per_dspine_alias() {
         use super::super::super::ModelRunOptions;
-        use crate::verified::VisDevice::{VisCard, VisHost};
+        use crate::decisions::VisDevice::{VisCard, VisHost};
         let mut own = ModelRunOptions::default();
         assert!(resolve_tower(&mut own, Some(VisCard), false, false).is_err());
         assert!(resolve_tower(&mut own, Some(VisCard), true, false).is_ok());
@@ -2699,7 +2816,7 @@ mod tests {
     fn several_lanes_read_images_where_the_family_can() {
         use super::super::super::ModelRunOptions;
         use crate::model_spec::ModelFamily::{Inkling2, MuseGlimmer, Qwen35Dense, Qwen4Moe};
-        use crate::verified::VisDevice::{VisCard, VisHost};
+        use crate::decisions::VisDevice::{VisCard, VisHost};
         let with = |family, patches, device, server, tiles| {
             let mut own = ModelRunOptions { vision_patches: patches, vision_device: device, ..Default::default() };
             resolve_lanes(&mut own, family, false, server, tiles).map(|()| (own.vision_patches, own.vision_device))
@@ -2732,7 +2849,12 @@ mod tests {
             assert_eq!(resolve_lanes(&mut own, family, seeded, None, true).is_ok(), runs);
         }
         let mut own = ModelRunOptions { own_mtp: true, ..Default::default() };
-        assert!(resolve_lanes(&mut own, Qwen35Dense, false, None, true).is_err());
+        for family in [ModelFamily::Qwen3, Qwen35Dense, ModelFamily::Qwen35Moe, Qwen4Moe] {
+            let err = resolve_lanes(&mut own, family, false, None, true).unwrap_err();
+            assert!(err.contains("#784"), "{family:?}: {err}");
+        }
+        let err = resolve_lanes(&mut own, MuseGlimmer, false, None, true).unwrap_err();
+        assert!(err.contains("without MTP"), "{err}");
     }
 
     /// Server-wide radar, reader and observatory options leave these aliases alone.
@@ -2757,15 +2879,18 @@ mod tests {
     }
 
     #[test]
-    fn an_embedding_alias_runs_alone_on_one_lane() {
+    fn an_embedding_alias_runs_alone_on_memory_planned_slots() {
         use super::super::super::ModelRunOptions;
-        let mut own = ModelRunOptions { embed_batch: Some(1024), pooling: Some(crate::model_spec::PoolingType::Mean), ..Default::default() };
-        resolve_embedding(&mut own, 1, false, None).unwrap();
-        assert_eq!((own.vision_patches, own.embed_batch), (Some(0), Some(1024)));
-        assert!(resolve_embedding(&mut own, 2, false, None).unwrap_err().contains("one lane"));
+        for slots in [1u64, 3, 16] {
+            let mut own = ModelRunOptions { embed_batch: Some(1024), pooling: Some(crate::model_spec::PoolingType::Mean), ..Default::default() };
+            resolve_embedding(&mut own, slots, false, None).unwrap();
+            assert_eq!((own.vision_patches, own.embed_batch), (Some(0), Some(1024)));
+        }
+        let mut own = ModelRunOptions { embed_batch: Some(1024), ..Default::default() };
+        assert!(resolve_embedding(&mut own, 0, false, None).unwrap_err().contains("at least one parallel slot"));
         assert!(resolve_embedding(&mut own, 1, true, None).is_err());
         // images follow the server, and the alias where it says something itself
-        use crate::verified::VisDevice::{VisCard, VisHost};
+        use crate::decisions::VisDevice::{VisCard, VisHost};
         for (patches, device, server, want) in [
             (None, None, Some(VisHost), (None, Some(VisHost))),
             (Some(256), None, None, (Some(256), Some(VisCard))),
@@ -2798,8 +2923,8 @@ mod tests {
             assert!(resolve_plain(&mut own, 1, true, None).unwrap_err().contains("own drafter alone"));
             assert!([0, 65].iter().all(|&n| resolve_plain(&mut own, n, false, None).unwrap_err().contains("1 to 64 lanes")));
             // its images are encoded on the card alone, also where the server's are encoded on the host
-            // TODO(rusty-bends-overhaul): no Inkling 2 alias ends with a host encoder.
-            use crate::verified::VisDevice::{VisCard, VisHost};
+            // TODO(proof #1217): no Inkling 2 alias ends with a host encoder.
+            use crate::decisions::VisDevice::{VisCard, VisHost};
             for (patches, device, server, want) in [
                 (None, None, None, (None, None)),
                 (None, None, Some(VisHost), (None, Some(VisCard))),
@@ -2885,6 +3010,21 @@ mod tests {
         assert_eq!(none.check_memory("df", Some(card)).unwrap_err(), format!("Direct alias df: lanes: {large}; none fits"));
         let e = Route::planned("df", Err("no such option".into()), |_: u64| unreachable!()).err();
         assert_eq!(e.as_deref(), Some("Direct alias df: no such option"));
+        // a format named for the drafters of the server reaches each drafter with a checkpoint, and no seed
+        use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+        for (method, named) in [
+            (SpecMethod::DSpine { draft_model: "d".into() }, true),
+            (SpecMethod::DFlash2 { draft_model: "d".into() }, true),
+            (SpecMethod::DFusion, false),
+        ] {
+            for fp8 in [false, true] {
+                let mut c = Qwen3Config::new("model".into(), "kernels".into());
+                c.spec = Some(SpecConfig { method: method.clone(), draft_k: vec![] });
+                c.step.draft_fp8 = Some(fp8);
+                q3.configure(&mut c);
+                assert_eq!(c.step.draft_fp8, named.then_some(fp8), "{method:?}");
+            }
+        }
         for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
             let mut c = Qwen3Config::new("model".into(), "kernels".into());
             c.precision = precision;
@@ -2903,7 +3043,7 @@ mod tests {
             assert!(c.precision == precision);
             validate_dspine(&c).unwrap();
             c.vision_max_patches = 256;
-            for device in [crate::verified::VisDevice::VisCard, crate::verified::VisDevice::VisHost] {
+            for device in [crate::decisions::VisDevice::VisCard, crate::decisions::VisDevice::VisHost] {
                 c.vision_device = device;
                 validate_dspine(&c).unwrap();
             }
@@ -2971,5 +3111,268 @@ mod tests {
         // Replicated families (whole model copy per card) still enforce the smallest card's budget.
         let q4_60g = Route::Qwen4 { h6: "h6".into(), profile: None, bytes: 60 * G };
         assert!(q4_60g.fits("q4", Some(card48)).is_err());
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn gguf_embed_server_start_options_two_aliases_and_named_refusals() {
+        use super::super::super::{ModelRunOptions, ModelSpecEntry, ServerConfig};
+        use crate::engine::fp8_graph::WeightPrecision;
+        use crate::model_spec::PoolingType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "gaudium-gguf-aliases-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let h6 = dir.join("coeff.h6");
+        std::fs::write(&h6, b"stub-h6").unwrap();
+
+        let gguf = dir.join("Qwen3-VL-Embedding-8B-Q8_0.gguf");
+        crate::gguf::qwen3::fixture::write_gguf(
+            &gguf,
+            &crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed(),
+        );
+        let chat_dir = dir.join("Qwen3-8B");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::write(
+            chat_dir.join("config.json"),
+            r#"{"architectures":["Qwen3ForCausalLM"],"model_type":"qwen3","hidden_size":4096,"intermediate_size":12288,"vocab_size":151936,"num_hidden_layers":36,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"max_position_embeddings":40960}"#,
+        )
+        .unwrap();
+        let table = dir.join("act_scales_lc.txt");
+        let mut table_text = String::new();
+        for l in 0..36 {
+            for site in ["h", "core", "h2", "m"] {
+                table_text.push_str(&format!("L{l}_{site} 1 16.0 1.0\n"));
+            }
+        }
+        std::fs::write(&table, table_text).unwrap();
+
+        let base_cfg = |models: Vec<ModelSpecEntry>, per_model: Vec<(String, ModelRunOptions)>| ServerConfig {
+            dfusion: None,
+            host: "127.0.0.1".into(),
+            port: 0,
+            models,
+            kernels_dir: dir.join("kernels"),
+            ui_dir: None,
+            max_ctx: 524_288,
+            cache_dir: None,
+            no_cache: true,
+            lazy: true,
+            mock_engine: None,
+            idle_park_secs: 0,
+            queue_config: None,
+            card_queue: None,
+            api_key: None,
+            a2ui: false,
+            a2ui_prompt: None,
+            ghost_drafts: false,
+            verbose: false,
+            debug_endpoints: false,
+            xray: false,
+            per_model,
+            draft_k: Vec::new(),
+            draft_tokens: None,
+            draft_step: crate::engine::step_opts::StepOpts::default(),
+            vision: true,
+            vision_max_patches: 8192,
+            vision_max_tokens: 16_384,
+            vision_host: false,
+            vision_host_mb: 0,
+            audio_max_tokens: 0,
+            prefix_slots: 0,
+            prefix_cache_asked: false,
+            mcp_proxy: Default::default(),
+            pdf: Default::default(),
+            tls_cert: None,
+            tls_key: None,
+            tls_http: crate::core::listener::PlainHttpMode::LsHttpRedirect,
+            hsts_max_age: 0,
+            http_head: Default::default(),
+            ple_tier: None,
+            cache_ram_bytes: Some(0),
+            parallel: 2,
+            max_choices: 1,
+            profile: Vec::new(),
+            response_store: Default::default(),
+            files: Default::default(),
+            batches: Default::default(),
+            turn_prefill: false,
+            vdec: Default::default(),
+            loop_guard: Default::default(),
+            embed_batch: 512,
+            pooling: None,
+            embeddings: false,
+            switch_hold_secs: 0,
+            exit_on_card_fault: None,
+        };
+
+        let emb_live = || ModelRunOptions {
+            precision: Some(WeightPrecision::Bf16),
+            max_ctx: Some(65_536),
+            embed_batch: Some(1024),
+            parallel: Some(1),
+            switch_hold_secs: Some(90),
+            ..Default::default()
+        };
+        let chat_opts = || ModelRunOptions {
+            max_ctx: Some(32_768),
+            parallel: Some(2),
+            ..Default::default()
+        };
+        let run_routes = |cfg: &mut ServerConfig, capacity: Option<u64>| -> Result<BTreeMap<String, Route>, String> {
+            let mut ids: PerFamily<Vec<String>> = Default::default();
+            complete_direct_selection_for(&cfg.models, &mut ids, cfg.embeddings)?;
+            let owners_owned = ids.map(|v| {
+                (!v.is_empty()).then(|| (v, h6.clone(), None::<PathBuf>))
+            });
+            let owners = owners_owned.each_ref().map(|o| {
+                o.as_ref().map(|(ids, h6, profile)| DirectAliases {
+                    ids: ids.as_slice(),
+                    h6: h6.clone(),
+                    profile: profile.clone(),
+                })
+            });
+            prepare(cfg, owners.each_ref().map(Option::as_ref))?;
+            let routes = planned_routes(cfg, owners, [None, None], None, capacity)?;
+            for (id, route) in &routes {
+                route.check_memory(id, capacity)?;
+            }
+            Ok(routes)
+        };
+
+        // 1. Live start options with explicit --precision bf16 pass alone and beside a chat model.
+        let mut alone = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let routes_1 = run_routes(&mut alone, Some(96 << 30)).unwrap();
+        let bytes_64k = routes_1["qwen3vl-embed"].fits("qwen3vl-embed", Some(96 << 30)).unwrap();
+
+        let mut beside = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+                ModelSpecEntry { id: "qwen3-chat".into(), dir: chat_dir.clone() },
+            ],
+            vec![
+                ("qwen3vl-embed".into(), emb_live()),
+                ("qwen3-chat".into(), chat_opts()),
+            ],
+        );
+        run_routes(&mut beside, Some(96 << 30)).unwrap();
+
+        // 2. Omitting --precision on Q8_0 GGUF is refused before opening the card, naming alias & options (#1203).
+        let mut no_prec = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), ModelRunOptions { precision: None, ..emb_live() })],
+        );
+        let err = run_routes(&mut no_prec, Some(96 << 30)).err().unwrap();
+        assert!(
+            err.contains("qwen3vl-embed") && err.contains("--precision bf16") && err.contains("--precision fp8"),
+            "expected explicit precision refusal: {err}"
+        );
+
+        // 3. Two aliases of the same GGUF (explicit BF16 + FP8 with scale table) pass admission.
+        let mut two = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+                ModelSpecEntry { id: "qwen3vl-embed-fp8".into(), dir: gguf.clone() },
+            ],
+            vec![
+                ("qwen3vl-embed".into(), emb_live()),
+                (
+                    "qwen3vl-embed-fp8".into(),
+                    ModelRunOptions {
+                        precision: Some(WeightPrecision::Fp8),
+                        fp8_act: Some(table.clone()),
+                        pooling: Some(PoolingType::Mean),
+                        ..emb_live()
+                    },
+                ),
+            ],
+        );
+        run_routes(&mut two, Some(96 << 30)).unwrap();
+
+        // 4. --parallel N works for any N that fits, splitting --model-ctx evenly in 4096-token
+        //    chunks via CtxBudget (test 1, 3, 16 slots + full 16x64K budget) (#1213).
+        for (slots, total, want_per_slot) in [
+            (1u64, 65_536u64, 65_536u64),
+            (3, 65_536, 20_480),
+            (16, 65_536, 4_096),
+            (16, 1_048_576, 65_536),
+        ] {
+            let mut par = base_cfg(
+                vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+                vec![(
+                    "qwen3vl-embed".into(),
+                    ModelRunOptions { parallel: Some(slots), max_ctx: Some(total), ..emb_live() },
+                )],
+            );
+            run_routes(&mut par, Some(96 << 30)).unwrap();
+            let qcfg = q3_config(&par, "qwen3vl-embed", &gguf).unwrap();
+            assert_eq!((qcfg.lanes, qcfg.max_ctx), (slots, want_per_slot), "slots={slots} total={total}");
+        }
+
+        // Too many slots for the total context budget refuses cleanly with minimum context (#1213).
+        let mut par17 = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), ModelRunOptions { parallel: Some(17), ..emb_live() })],
+        );
+        let err = run_routes(&mut par17, Some(96 << 30)).err().unwrap();
+        assert!(err.contains("qwen3vl-embed") && err.contains("69632"), "{err}");
+
+        // Memory-based refusal: a tighter card refuses 1x64K (~28 GiB) while admitting 16x4K (~19.5 GiB).
+        let mut tight_1 = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let tight_cap = bytes_64k - (1 << 30);
+        let err = run_routes(&mut tight_1, Some(tight_cap)).err().unwrap();
+        assert!(err.contains("qwen3vl-embed") && err.contains("card memory"), "{err}");
+        let mut tight_16 = base_cfg(
+            vec![ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() }],
+            vec![("qwen3vl-embed".into(), ModelRunOptions { parallel: Some(16), ..emb_live() })],
+        );
+        run_routes(&mut tight_16, Some(tight_cap)).unwrap();
+
+        // 5. A server with one valid model and one unusable GGUF (including tied causal + add_eos,
+        //    #1212) names the unusable model alias.
+        let causal_gguf = dir.join("Qwen3-8B-Q8_0.gguf");
+        crate::gguf::qwen3::fixture::write_gguf(
+            &causal_gguf,
+            &crate::gguf::qwen3::fixture::Qwen3GgufOpts {
+                arch: "qwen3",
+                is_embedding: false,
+                tied_head: true,
+                add_eos: Some(true),
+                ..crate::gguf::qwen3::fixture::Qwen3GgufOpts::full_8b_embed()
+            },
+        );
+        let mut mixed = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf.clone() },
+                ModelSpecEntry { id: "bad-causal-gguf".into(), dir: causal_gguf },
+            ],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let err = run_routes(&mut mixed, Some(96 << 30)).err().unwrap();
+        assert!(err.contains("bad-causal-gguf") && err.contains("#783"), "{err}");
+
+        // Truncated GGUF beside valid model also names the broken model alias.
+        let trunc = dir.join("truncated.gguf");
+        std::fs::write(&trunc, b"GGUF\x03\x00\x00\x00").unwrap();
+        let mut mixed_trunc = base_cfg(
+            vec![
+                ModelSpecEntry { id: "qwen3vl-embed".into(), dir: gguf },
+                ModelSpecEntry { id: "broken-gguf".into(), dir: trunc },
+            ],
+            vec![("qwen3vl-embed".into(), emb_live())],
+        );
+        let err = run_routes(&mut mixed_trunc, Some(96 << 30)).err().unwrap();
+        assert!(err.contains("broken-gguf"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

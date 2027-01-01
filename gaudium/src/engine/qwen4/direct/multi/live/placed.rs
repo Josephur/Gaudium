@@ -24,7 +24,7 @@ pub(super) struct Pictures {
 }
 
 impl Pictures {
-    // TODO(rusty-bends-overhaul): a row of a picture is as long as one of the token table.
+    // TODO(proof #1217): a row of a picture is as long as one of the token table.
     pub(super) fn new(model: &ModelSpec, sections: [u64; 3], images: Images) -> Result<Self> {
         if images.row_bytes() as u64 != TOKEN_ROW || images.deep() != 0 {
             return Err("pictures of another model".into());
@@ -49,7 +49,7 @@ pub(super) struct Placed {
 impl Placed {
     /// The IDs and the second word of the cursor of the tile that reads `input` from `pos`, whose
     /// rotary tables have `ctx` rows of their own.
-    // TODO(rusty-bends-overhaul): every row takes the embedding of its slot, and every slot from the
+    // TODO(proof #1217): every row takes the embedding of its slot, and every slot from the
     // first of the block of four `pos` lies in to the tile's last takes the row of its positions: one
     // of the table, or one written here. Tiles of one step share no written row.
     pub(super) fn tile<'a>(&mut self, pictures: Option<&Pictures>, ctx: u64, pos: usize, input: &'a [i32]) -> Result<(Cow<'a, [i32]>, i64)> {
@@ -82,7 +82,7 @@ impl Placed {
 
     /// Puts the rows behind the tables of `b`, before the step that reads them. One place serves every
     /// tile and every lane.
-    // TODO(rusty-bends-overhaul): no launch that reads these rows is in flight while they are written, and
+    // TODO(proof #1217): no launch that reads these rows is in flight while they are written, and
     // nothing writes them again before the step they are for is done.
     pub(super) fn write(&self, s: &mut DagSession, buf: Buffers, b: &RowsBindings<'_>, ctx: u64) -> Result<()> {
         let tables = [("embed_table", VOCAB as u64 * TOKEN_ROW, &self.tokens), ("rope_c", ctx * ROPE_ROW, &self.rope[0]), ("rope_s", ctx * ROPE_ROW, &self.rope[1])];
@@ -96,7 +96,7 @@ impl Placed {
 }
 
 /// Both words of a cursor: the slot of the first row, and the way from a slot to its rotary row.
-// TODO(rusty-bends-overhaul): every cursor of a step is written whole, so no step takes the way of
+// TODO(proof #1217): every cursor of a step is written whole, so no step takes the way of
 // the one before it.
 pub(in super::super) fn cursor(pos: usize, way: i64) -> Result<[u8; 8]> {
     let mut words = [0; 8];

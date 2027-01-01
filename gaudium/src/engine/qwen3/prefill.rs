@@ -1,16 +1,16 @@
 //! The groups an attention core over a long K/V cache is split into: `QK_g -> softmax_g -> PV_g`, so the MME
 //! multiplies one group of chunks while the TPCs sweep another.
 
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::TensorId;
+use crate::graph::DataType;
+use crate::graph::TensorId;
 
 pub use crate::engine::shared::kv::TILE_MAX;
 
 /// Sizes of the chunk groups of an `nch`-chunk attention core split into at most `groups`.
 pub fn chunk_groups(nch: u64, groups: u64) -> Vec<u64> {
-    let ng = crate::verified::attn_group_count(nch, groups);
+    let ng = crate::decisions::attn_group_count(nch, groups);
     (0..ng)
-        .map(|g| crate::verified::attn_group_len(nch, groups, g))
+        .map(|g| crate::decisions::attn_group_len(nch, groups, g))
         .collect()
 }
 
@@ -20,7 +20,7 @@ pub(super) fn group_views(
     gb: &mut crate::graph::GraphBuilder,
     src: TensorId,
     name: &str,
-    dtype: SynDataType,
+    dtype: DataType,
     d0: u64,
     d1: u64,
     nkv: u64,

@@ -8,7 +8,7 @@ use super::{
 use crate::engine::direct_load::Bank;
 use crate::engine::shared::lease::Lease;
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::recipe_cache::{sha256_hex, Sha256};
+use crate::sha256::{sha256_hex, Sha256};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     runtime::scheduler_program::DirectFeedback,
@@ -78,7 +78,7 @@ impl Capture {
     }
 }
 
-// TODO(rusty-bends-overhaul): check the entire bounded file before exposing
+// TODO(proof #1217): check the entire bounded file before exposing
 // any activation, including the exact number of full records and every ID.
 fn parse(file: &[u8]) -> Result<Vec<&[u8]>> {
     let data = file.get(HEADER..).ok_or("short readout header")?;
@@ -109,7 +109,7 @@ struct Memory {
 }
 
 impl Memory {
-    // TODO(rusty-bends-overhaul): all tiles, including the short tail, stay
+    // TODO(proof #1217): all tiles, including the short tail, stay
     // between the two output guards. Every upload covers whole owner pages.
     fn new(layout: ProgramLayout) -> Result<Self> {
         if layout.h6().is_some() || layout.sram().is_some() {
@@ -238,7 +238,7 @@ fn execute(owner: &mut ProgramOwner<'_>, p: &CompiledProgram, reuse: bool) -> Re
     Ok(report.tokens[0])
 }
 
-// TODO(rusty-bends-overhaul): each row receives all vocabulary slices in
+// TODO(proof #1217): each row receives all vocabulary slices in
 // order exactly once. Extra execution rows are zero padded and discarded.
 fn append(rows: &mut [Vec<u8>], column: usize, n: usize, data: &[u8], receipt: u32) -> Result<()> {
     if !matches!(n, TILE | TAIL)

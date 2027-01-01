@@ -28,7 +28,7 @@ fn block(d: &IkDims) -> u64 {
 }
 
 /// Rows between two positions a request can resume at.
-// TODO(rusty-bends-overhaul): a position is the end of a prompt tile of a cold read, and never
+// TODO(proof #1217): a position is the end of a prompt tile of a cold read, and never
 // inside a block of permuted value rows.
 pub(super) fn interval(d: &IkDims, tile: u64) -> u64 {
     tile.max(block(d))
@@ -37,7 +37,7 @@ pub(super) fn interval(d: &IkDims, tile: u64) -> u64 {
 /// The state of the load `plan` describes, whose buffers lie at `at` in the allocation `within`: that of
 /// `place`, or of the buffers the prompts are read on. (A drafter's rings are the checkpoint's own, so they
 /// are state like the target's.)
-// TODO(rusty-bends-overhaul): the state and the append-only caches are every K/V and history buffer of the
+// TODO(proof #1217): the state and the append-only caches are every K/V and history buffer of the
 // plan, each in exactly one of the two.
 pub(super) fn state(d: &IkDims, plan: &Plan, at: &BTreeMap<String, Span>, place: Option<Place>, within: Span) -> Result<PromptState> {
     // (by name, as a file holds them: the addresses follow the context of the load)
@@ -213,7 +213,7 @@ mod tests {
         }
         assert!(s.plan_kept(&cfg, base, Some(base - 1)).unwrap_err().contains(&base.to_string()));
         // parked prompts are whole chunks of the caches with a copy of the rest
-        cfg.park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 5000, copy: Default::default() });
+        cfg.park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 5000 });
         let park = s.plan_kept(&cfg, base, None).unwrap().park.unwrap();
         assert_eq!((park.slot_rows() % s.chunk_rows, park.state_bytes), (0, s.each()));
     }

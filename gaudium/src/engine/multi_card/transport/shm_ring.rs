@@ -1,3 +1,5 @@
+//! The ring in shared memory that carries spans from one card's process to the next.
+
 mod async_ops;
 
 use super::{
@@ -82,7 +84,7 @@ const _: () = {
 
 /// Computes the exact byte size of a directed shared-memory ring with `ring_slots` slots of
 /// `slot_payload_bytes` each (64-byte aligned stride).
-// TODO(rusty-bends-overhaul): every slot header and payload is 64-byte aligned and fits inside total_bytes.
+// TODO(proof #1217): every slot header and payload is 64-byte aligned and fits inside total_bytes.
 pub fn shm_ring_bytes(ring_slots: usize, slot_payload_bytes: usize) -> Result<(usize, usize), String> {
     if ring_slots == 0 || slot_payload_bytes == 0 {
         return Err("shm ring requires nonzero slots and payload bytes".into());

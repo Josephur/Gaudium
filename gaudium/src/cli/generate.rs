@@ -79,16 +79,17 @@ pub(super) fn run_generate_with(
     let mut verbose = false;
     let mut precision = WeightPrecision::Auto;
     let mut ple_tier = None;
-    let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
+    let mut parts = gaudium::engine::part_formats::PartFormats::default();
+    let mut lm_head = None;
     let mut fp8_act: Option<PathBuf> = None;
     let mut fp8_cache: Option<PathBuf> = None;
-    let mut kv_dtype = gaudium::verified::KvDtype::KvBf16;
+    let mut kv_dtype = gaudium::decisions::KvDtype::KvBf16;
     let mut kv_cache_asked = false;
     let mut kv_fp8_values = None;
-    let mut indexer_kv_dtype: Option<gaudium::verified::KvDtype> = None;
+    let mut indexer_kv_dtype: Option<gaudium::decisions::KvDtype> = None;
     let mut kv_scales: Option<PathBuf> = None;
     let mut rope_scaling = gaudium::engine::rope::RopeScaling::default();
-    let mut moe_form = gaudium::verified::IkMoeForm::IkMoeAuto;
+    let mut moe_form = gaudium::decisions::IkMoeForm::IkMoeAuto;
     let mut moe_cache_mb = 0u64;
     let mut moe_cache_host_mb = 0u64;
     let mut moe_cache_tier = gaudium::engine::qwen3::MoeCacheTier::Auto;
@@ -124,10 +125,10 @@ pub(super) fn run_generate_with(
     let mut embed_mode = false;
     let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
     let mut embed_pooling: Option<gaudium::model_spec::PoolingType> = None;
-    let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile_windows: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     let mut draft_vocab_set = false;
     let mut draft_fp8: Option<bool> = None;
-    let mut draft_head_fp8: Option<bool> = None;
+    let mut draft_head = None;
     let mut draft_fp8_act: Option<PathBuf> = None;
     let mut draft_fp8_calibrate: Option<PathBuf> = None;
     let mut gdn_verify: Option<gaudium::engine::step_opts::GdnVerify> = None;
@@ -145,7 +146,7 @@ pub(super) fn run_generate_with(
     let mut draft_block: Option<u64> = None;
     let mut draft_lookup: Option<u64> = None;
     let mut draft_lookup_match: Option<u64> = None;
-    let mut draft_lookup_branch: Option<gaudium::verified::LookupMode> = None;
+    let mut draft_lookup_branch: Option<gaudium::decisions::LookupMode> = None;
     let mut draft_lookup_branch_min: Option<u64> = None;
     let mut draft_lookup_branch_rows: Option<u64> = None;
     let mut draft_lookup_branch_low: Option<u64> = None;
@@ -366,7 +367,7 @@ pub(super) fn run_generate_with(
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile_windows.push(gaudium::synapse::profiler::ProfileWindow::parse(
+                profile_windows.push(gaudium::profiler::ProfileWindow::parse(
                     &options.value()?,
                 )?)
             }
@@ -430,15 +431,9 @@ pub(super) fn run_generate_with(
             }
             "--draft-head" => {
                 let s = options.value()?;
-                draft_head_fp8 = Some(match s.trim().to_ascii_lowercase().as_str() {
-                    "bf16" | "0" | "false" | "off" => false,
-                    "fp8" | "1" | "true" | "on" => true,
-                    other => {
-                        return Err(format!(
-                            "invalid --draft-head '{other}' (expected bf16 or fp8)"
-                        ));
-                    }
-                });
+                draft_head = Some(gaudium::engine::step_opts::DraftHead::parse(&s).ok_or_else(|| {
+                    format!("invalid --draft-head '{s}' (expected bf16, fp8 or fp8-groups)")
+                })?);
             }
             "--draft-fp8-act" => {
                 draft_fp8_act = Some(options.path()?)
@@ -480,7 +475,7 @@ pub(super) fn run_generate_with(
                 draft_lookup_match = Some(n);
             }
             "--draft-lookup-branch" => {
-                use gaudium::verified::LookupMode as M;
+                use gaudium::decisions::LookupMode as M;
                 draft_lookup_branch = Some(
                     match options.value()?.as_str() {
                         "off" => M::LookTail,
@@ -617,6 +612,10 @@ pub(super) fn run_generate_with(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
             }
+            "--draft-tokens" => {
+                params.draft_tokens = gaudium::engine::shared::spec::DraftTokens::parse(&options.value()?)
+                    .map_err(|e| format!("--draft-tokens: {e}"))?;
+            }
             "--oracle-file" => {
                 options.repeatable();
                 oracle_streams.push((Text::File("--oracle-file", options.value()?), oracle_corrupt.clone()));
@@ -633,15 +632,16 @@ pub(super) fn run_generate_with(
             "--no-cache" => no_cache = true,
             "--precision" => {
                 let s = options.value()?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
-                })?;
+                precision = WeightPrecision::named(&s)?;
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                parts.set(option, &options.value()?)?;
             }
             "--ple-tier" => ple_tier = Some(options.value()?.parse()?),
             "--lm-head" => {
                 let s = options.value()?;
-                lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
-                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16, fp8, fp8-amax)"))?;
+                lm_head = Some(gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
+                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16 or fp8)"))?);
             }
             "--fp8-act" => fp8_act = Some(options.path()?),
             "--fp8-cache" => fp8_cache = Some(options.path()?),
@@ -654,8 +654,8 @@ pub(super) fn run_generate_with(
             "--indexer-cache" => {
                 let s = options.value()?;
                 indexer_kv_dtype = Some(match s.as_str() {
-                    "fp8" => gaudium::verified::KvDtype::KvFp8,
-                    "bf16" => gaudium::verified::KvDtype::KvBf16,
+                    "fp8" => gaudium::decisions::KvDtype::KvFp8,
+                    "bf16" => gaudium::decisions::KvDtype::KvBf16,
                     _ => return Err(format!("invalid --indexer-cache '{s}' (fp8, bf16)")),
                 });
             }
@@ -665,9 +665,9 @@ pub(super) fn run_generate_with(
             }
             "--moe-form" => {
                 moe_form = match options.value()?.as_str() {
-                    "auto" => gaudium::verified::IkMoeForm::IkMoeAuto,
-                    "dense" => gaudium::verified::IkMoeForm::IkMoeDense,
-                    "routed" => gaudium::verified::IkMoeForm::IkMoeRouted,
+                    "auto" => gaudium::decisions::IkMoeForm::IkMoeAuto,
+                    "dense" => gaudium::decisions::IkMoeForm::IkMoeDense,
+                    "routed" => gaudium::decisions::IkMoeForm::IkMoeRouted,
                     other => {
                         return Err(format!("invalid --moe-form '{other}' (auto, dense, routed)"))
                     }
@@ -695,7 +695,7 @@ pub(super) fn run_generate_with(
                 prefix_slots = s
                     .parse()
                     .ok()
-                    .filter(|&n| gaudium::verified::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
+                    .filter(|&n| gaudium::decisions::ln_prefix_arg_ok(n, MAX_PREFIX_SLOTS))
                     .ok_or_else(|| {
                         format!("invalid --prefix-cache '{s}' (0..={MAX_PREFIX_SLOTS} positions)")
                     })?;
@@ -769,7 +769,7 @@ pub(super) fn run_generate_with(
     if save_prefill.is_some() && save_readout.is_some() {
         return Err("saving prefill requires a separate greedy request without a readout capture".into());
     }
-    // TODO(rusty-bends-overhaul): `--q4-save-readout` admits only one unforced greedy request
+    // TODO(proof #1217): `--q4-save-readout` admits only one unforced greedy request
     // with no extra prompts, repeats, after-prompts, scoring, sampling or speculative modes.
     if save_readout.is_some() {
         let wrong_plan = if part {
@@ -797,7 +797,7 @@ pub(super) fn run_generate_with(
     }
     // `--g4-direct-check` runs a fixed single-prompt greedy self-check and never enters the
     // request loop that consumes forced streams, writes `--score-rows`, or runs extra requests.
-    // TODO(rusty-bends-overhaul): `--g4-direct-check` refuses forced, scored, sampled,
+    // TODO(proof #1217): `--g4-direct-check` refuses forced, scored, sampled,
     // speculative, media or multi-request runs before setup or card access.
     if g4_check {
         super::direct::check_steering(DirectEngine::Gemma4Check, turn.front());
@@ -942,6 +942,7 @@ pub(super) fn run_generate_with(
     // A task checks its checkpoint and settings before anything is set up. The older commands
     // set up first and read their input before the model, as scripts expect of them.
     let read_first = if task {
+        super::direct::refuse_front_for(turn.front(), "--generate");
         None
     } else {
         direct.check_inferred_front(turn.front());
@@ -1037,8 +1038,11 @@ pub(super) fn run_generate_with(
             return Err("Direct Muse Glimmer supports --max-ctx up to 1048576".into());
         }
     }
-    if q3 && (!profile_windows.is_empty() || audio_max_tokens.is_some_and(|n| n != 0)) {
-        return Err("Direct Qwen3 does not profile Synapse steps or accept audio".into());
+    if q3 && !profile_windows.is_empty() {
+        return Err("Direct Qwen3 does not support --profile-steps (Direct engines compile no Synapse steps; use tools/rapid to measure step timings)".into());
+    }
+    if q3 && audio_max_tokens.is_some_and(|n| n != 0) {
+        return Err("Direct Qwen3 does not support --audio-max-tokens (audio input is unsupported)".into());
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -1066,7 +1070,7 @@ pub(super) fn run_generate_with(
     };
     if q4 {
         if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-            return Err("Qwen4 direct comparisons require Linux x86-64".into());
+            return Err("Qwen4 Direct requires Linux x86-64".into());
         }
         if resume_prefill.is_some() && profile_windows.iter().any(|w| w.prefill) {
             return Err("restored prefixes have no prefill steps to profile".into());
@@ -1079,7 +1083,7 @@ pub(super) fn run_generate_with(
         }
         let sample_check = settings.iter().any(|p| p.sample_check);
         check_direct_options(&generation_flags, settings[0].temperature, precision, max_ctx, diagnostic, sample_check)?;
-        let bf16_keys = kv_dtype == gaudium::verified::KvDtype::KvBf16;
+        let bf16_keys = kv_dtype == gaudium::decisions::KvDtype::KvBf16;
         if let Some(name) = diagnostic.filter(|_| !bf16_keys || kv_fp8_values == Some(true)) {
             return Err(format!("{name} runs the diagnostic engine that requires --kv-cache bf16"));
         }
@@ -1109,7 +1113,7 @@ pub(super) fn run_generate_with(
             read_inputs()?
         }
     };
-    // TODO(rusty-bends-overhaul): construct Qwen3Config only after `turn.begin()` so global
+    // TODO(proof #1217): construct Qwen3Config only after `turn.begin()` so global
     // options (weight patches, probes, steering, prefix park and prompt store) are installed
     // before their OnceLocks are read.
     let mut cfg = Qwen3Config::new(model_dir, kernels_dir);
@@ -1133,7 +1137,7 @@ pub(super) fn run_generate_with(
     if !gaudium::engine::direct_masks_suppressed(spec.family) {
         let ids = text.suppressed_ids()?;
         if !ids.is_empty() {
-            params.penalties.vocab = gaudium::verified::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
+            params.penalties.vocab = gaudium::decisions::pen_emit_vocab(spec.vocab, tok.vocab_size() as u64);
             params.penalties.ban(&ids)?;
         }
     }
@@ -1143,12 +1147,12 @@ pub(super) fn run_generate_with(
     // `--chat`: the family's built-in chat form, or the model's own template (`mt_cli_chat`)
     let template = text.chat_template_source();
     let builtin_chat = use_builtin_chat_form(spec.family, template.is_some());
-    let one_turn = if gaudium::verified::mt_cli_wants_template(chat, builtin_chat) {
+    let one_turn = if gaudium::decisions::mt_cli_wants_template(chat, builtin_chat) {
         gaudium::server::OneTurnTemplate::load(&text)?
     } else {
         None
     };
-    let chat_form = gaudium::verified::mt_cli_chat(
+    let chat_form = gaudium::decisions::mt_cli_chat(
         tok.token_id("<|turn>").is_some(),
         builtin_chat,
         one_turn.is_some(),
@@ -1250,7 +1254,7 @@ pub(super) fn run_generate_with(
     // a text prompt as token ids, through the chat form when `--chat` is given
     let encode_text =
         |raw_prompt: String, imgs: Option<&gaudium::vision::cli::CliImages>| -> Result<Vec<i32>, String> {
-            use gaudium::verified::MtChatForm;
+            use gaudium::decisions::MtChatForm;
             let sys = system_prompt.as_deref();
             // Mistral v15 / Tekken: segment-safe chat protocol with reasoning effort and images.
             if chat && tekken_meta.is_some() {
@@ -1352,7 +1356,8 @@ pub(super) fn run_generate_with(
     cfg.verbose = verbose;
     cfg.precision = precision;
     cfg.ple_tier = ple_tier;
-    cfg.lm_head = lm_head;
+    (cfg.lm_head, cfg.lm_head_named) = (lm_head.unwrap_or_default(), lm_head.is_some());
+    cfg.parts = parts;
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;
@@ -1361,10 +1366,10 @@ pub(super) fn run_generate_with(
             cfg.kv_dtype = match nc_spec.default_state_opts(1, 1).kv_format {
                 gaudium::engine::nemochonk::spec::KvCacheFormat::Fp8Group128F32Scale
                 | gaudium::engine::nemochonk::spec::KvCacheFormat::Fp8Group128Ue8m0 => {
-                    gaudium::verified::KvDtype::KvFp8
+                    gaudium::decisions::KvDtype::KvFp8
                 }
                 gaudium::engine::nemochonk::spec::KvCacheFormat::Bf16 => {
-                    gaudium::verified::KvDtype::KvBf16
+                    gaudium::decisions::KvDtype::KvBf16
                 }
             };
         }
@@ -1384,7 +1389,7 @@ pub(super) fn run_generate_with(
     cfg.kv_scales = kv_scales;
     cfg.rope_scaling = rope_scaling;
     cfg.moe_form = moe_form;
-    cfg.moe_routed = matches!(moe_form, gaudium::verified::IkMoeForm::IkMoeRouted);
+    cfg.moe_routed = matches!(moe_form, gaudium::decisions::IkMoeForm::IkMoeRouted);
     cfg.moe_cache_mb = moe_cache_mb;
     cfg.moe_cache_host_mb = moe_cache_host_mb;
     cfg.moe_cache_tier = moe_cache_tier;
@@ -1396,8 +1401,8 @@ pub(super) fn run_generate_with(
     if let Some(v) = draft_fp8 {
         cfg.step.draft_fp8 = Some(v);
     }
-    if let Some(v) = draft_head_fp8 {
-        cfg.step.draft_head_fp8 = Some(v);
+    if draft_head.is_some() {
+        cfg.step.draft_head = draft_head;
     }
     if draft_fp8_act.is_some() {
         cfg.step.draft_fp8_act = draft_fp8_act;
@@ -1483,7 +1488,7 @@ pub(super) fn run_generate_with(
         cfg.vision_max_patches = vision_max_patches;
     }
     if vision_host {
-        cfg.vision_device = gaudium::verified::VisDevice::VisHost;
+        cfg.vision_device = gaudium::decisions::VisDevice::VisHost;
         cfg.vision_precompile.clear();
     }
     cfg.vision_host_budget_bytes = vision_host_mb.saturating_mul(1 << 20);
@@ -1614,6 +1619,20 @@ pub(super) fn run_generate_with(
             "--draft-model / --draft-k / --oracle-file / --tree / --draft-vocab / --layer-skip need --spec <method>"
                 .into(),
         );
+    }
+
+    {
+        use gaudium::engine::shared::spec::DraftTokens::{Auto, Fixed, Off, UpTo};
+        match params.draft_tokens {
+            Fixed(_) | UpTo(_) if cfg.spec.is_none() => {
+                return Err("--draft-tokens with a number needs --spec <method>".into())
+            }
+            Fixed(_) | UpTo(_) | Off if sweep_draft_k || width_sweep => {
+                return Err("--draft-tokens and --sweep-draft-k / --width-sweep both set the width of a step: use one".into())
+            }
+            Off => settings.iter_mut().for_each(|s| s.non_speculative = true),
+            Auto | Fixed(_) | UpTo(_) => {}
+        }
     }
 
     // The requests, built on the host before anything is loaded. Every `--prompt-ids-file`
@@ -1802,6 +1821,7 @@ pub(super) fn run_generate_with(
             } else if wants_k0 {
                 let mut p0 = params.clone();
                 p0.non_speculative = true;
+                p0.draft_tokens = Default::default();
                 // the reference is the plain K=0 loop, also for a non-speculative engine (whose
                 // greedy requests otherwise decode enqueue-ahead)
                 p0.k0_plain = true;
@@ -1945,7 +1965,7 @@ pub(super) fn run_generate_with(
                     );
                 }
                 if let Some(f) = &score_rows {
-                    // TODO(rusty-bends-overhaul): the file holds one row per requested reference token, in order.
+                    // TODO(proof #1217): the file holds one row per requested reference token, in order.
                     let rows = f.rows.finish(report.generated_tokens.len() as u64)
                         .map_err(|e| format!("--score-rows: {e}"))?;
                     eprintln!("[gaudium] --score-rows: {rows} rows");
@@ -2144,7 +2164,7 @@ pub(super) fn run_generate_with(
         }
         Ok(())
     })?;
-    // TODO(rusty-bends-overhaul): publish complete reference rows only after a clean Direct close.
+    // TODO(proof #1217): publish complete reference rows only after a clean Direct close.
     if let (Some(staged), Some(path)) = (score_rows, score_rows_path) {
         check_scored_to_the_end(true, gaudium::signals::term_requested())?;
         staged.publish(&path).map_err(|e| format!("--score-rows {}: {e}", path.display()))?;
@@ -2153,7 +2173,7 @@ pub(super) fn run_generate_with(
 }
 
 /// A run that writes `--score-rows` and was cancelled, in whichever request, publishes none.
-// TODO(rusty-bends-overhaul): no score file appears once any request of its run was cancelled.
+// TODO(proof #1217): no score file appears once any request of its run was cancelled.
 fn check_scored_to_the_end(scoring: bool, cancelled: bool) -> Result<(), String> {
     if scoring && cancelled {
         return Err("--score-rows: generation cancelled".into());
@@ -2176,7 +2196,7 @@ pub(super) fn run_and_close<E, T>(
     work: impl FnOnce(&mut E) -> Result<T, String>,
 ) -> Result<T, String> {
     let done = work(&mut engine);
-    // TODO(rusty-bends-overhaul): read teardown status only after the engine finishes dropping.
+    // TODO(proof #1217): read teardown status only after the engine finishes dropping.
     let status = status(&engine);
     drop(engine);
 
@@ -2308,6 +2328,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn direct_close_preserves_the_poisoned_status_diagnostic() {
         let status = Arc::new(Mutex::new(None));

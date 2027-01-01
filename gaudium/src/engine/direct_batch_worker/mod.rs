@@ -37,11 +37,11 @@ pub(crate) type Stepped = Result<BatchLaneStepResult, Failed>;
 // widths and forced tokens, and the readouts of a `tapped` load's requests.
 // A load that does not draft (`drafts`) and other host callbacks refuse the
 // request before a header is sent or a lane is occupied.
-// TODO(rusty-bends-overhaul): every admitted batch request decodes K=0 unless
+// TODO(proof #1217): every admitted batch request decodes K=0 unless
 // the load drafts, and has no steering, ghost draft or insight callback the
 // worker would drop.
 pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: bool) -> Option<&'static str> {
-    if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some()) {
+    if !drafts && (p.spec_k.is_some_and(|k| k != 0) || p.force_draft_k.is_some() || p.draft_tokens.check(0).is_err()) {
         Some("speculative decoding (only K=0)")
     } else if (p.steer.is_some() && !steered) || (p.ghost.is_some() && !drafts) || (p.insight.is_some() && !tapped && !steered) {
         Some("steering, ghost drafts or insight taps")
@@ -50,11 +50,11 @@ pub(crate) fn untransmitted(p: &GenParams, tapped: bool, drafts: bool, steered: 
     }
 }
 
-/// The draft widths a request runs on a load that has `loaded`: all of them, the one it pins, or
-/// none. A pinned width the load does not have is refused.
-// TODO(rusty-bends-overhaul): every returned width is a loaded one.
+/// The draft widths a request runs on a load that has `loaded`: all of them, those for the number of
+/// drafts it names, the one it pins, or none. What the load does not have is refused.
+// TODO(proof #1217): every returned width is a loaded one.
 pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
-    if loaded.is_empty() || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
+    if (loaded.is_empty() && p.draft_tokens.check(0).is_ok()) || p.non_speculative || (p.spec_k == Some(0) && p.force_draft_k.is_none()) {
         return Ok(Vec::new());
     }
     super::option_support::pinned_widths(loaded, p)
@@ -62,14 +62,14 @@ pub(crate) fn request_widths(loaded: &[u64], p: &GenParams) -> Reply<Vec<u64>> {
 
 /// The draft widths of the drafter that `cfg.spec` names, for the worker's own plan: `drafting` also holds
 /// those of the drafter beside it, which the worker finds itself.
-// TODO(rusty-bends-overhaul): a worker plans the drafters, and so the buffers, that its parent planned.
+// TODO(proof #1217): a worker plans the drafters, and so the buffers, that its parent planned.
 fn own_widths<'a>(cfg: &'a EngineConfig, drafting: &'a SpecInfo) -> &'a [u64] {
     cfg.spec.as_ref().filter(|_| cfg.draft_beside.is_some()).map_or(&drafting.draft_k, |s| &s.draft_k)
 }
 
 /// The drafting of a load whose worker says which draft widths it `loaded` (`None`: all it was asked
 /// for). Without any it does not draft.
-// TODO(rusty-bends-overhaul): a load announces no draft width that no step of it verifies.
+// TODO(proof #1217): a load announces no draft width that no step of it verifies.
 fn announced(drafter: Option<SpecInfo>, loaded: Option<Vec<u64>>) -> Option<SpecInfo> {
     match loaded {
         Some(draft_k) => drafter.filter(|_| !draft_k.is_empty()).map(|d| SpecInfo { draft_k, ..d }),
@@ -81,7 +81,7 @@ fn announced(drafter: Option<SpecInfo>, loaded: Option<Vec<u64>>) -> Option<Spec
 /// row for a reply, or a setting the link cannot carry. `widths`: the draft widths the lanes are
 /// loaded with. `tapped`: whether they run the step taps. (What its images and clips must be:
 /// [`Proxy::admit_media`].)
-// TODO(rusty-bends-overhaul): an admitted request has 1 <= prompt length < max_ctx.
+// TODO(proof #1217): an admitted request has 1 <= prompt length < max_ctx.
 pub(crate) fn lane_refusal(
     short: &str,
     prompt_len: usize,
@@ -255,7 +255,7 @@ pub(crate) fn open_serve_close<S: BatchLaneServer>(o: Opening<'_>, serve: Serve<
     both(served.map(drop), closed.map_err(|e| format!("Direct batch close: {e}"))).map_err(|e| e.to_string())
 }
 
-/// Human-readable representation of a worker wire version (`G4DRAW05`, or hex if non-ASCII).
+/// Human-readable representation of a worker wire version (`G4DRAW06`, or hex if non-ASCII).
 pub(super) fn format_wire_version(version: u64) -> String {
     let bytes = version.to_le_bytes();
     if bytes.iter().all(|b| b.is_ascii_graphic()) {
@@ -288,12 +288,14 @@ use super::lane_reuse::LaneHomes;
 use super::listed_pick;
 use super::rope::RopeScaling;
 use super::shared::spec::SpecInfo;
-use crate::verified::VisDevice;
+use crate::decisions::VisDevice;
 
 mod client;
 mod protocol;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::told;
 mod worker;
 pub use self::protocol::*;
 pub(crate) use self::{client::*, worker::*};

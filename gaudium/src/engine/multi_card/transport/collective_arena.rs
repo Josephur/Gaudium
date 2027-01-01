@@ -1,3 +1,5 @@
+//! The shared memory of an exchange between several cards at once, and the tags of its steps.
+
 #[cfg(target_os = "linux")]
 use super::shm_ring::{linux_ftruncate, linux_memfd_create, linux_mmap, linux_munmap};
 use super::shm_ring::{payload_checksum, CacheLine, MappingKind};
@@ -185,7 +187,7 @@ const _: () = {
 };
 
 /// Computes `(slot_stride, bank_stride, total_bytes)` for a 2-bank shared-memory collective arena.
-// TODO(rusty-bends-overhaul): every (bank in 0..2, rank in 0..world_size) slot header and payload
+// TODO(proof #1217): every (bank in 0..2, rank in 0..world_size) slot header and payload
 // is 64-byte aligned, pairwise disjoint, and strictly inside total_bytes.
 pub fn shm_collective_bytes(
     world_size: usize,

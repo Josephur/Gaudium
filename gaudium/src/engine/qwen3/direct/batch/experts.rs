@@ -15,7 +15,7 @@ const INTER: u32 = 512;
 
 /// The numbers of lanes that a pass has programs for, with drafts to verify or without: it groups the rows
 /// of a step whose slot words one program writes.
-// TODO(rusty-bends-overhaul): every admitted number of lanes has a pass for exactly its rows and for exactly
+// TODO(proof #1217): every admitted number of lanes has a pass for exactly its rows and for exactly
 // the rows of its drafts, and each of their programs has whole boxes.
 pub(in super::super) fn lanes(n: u64) -> std::result::Result<(), String> {
     let fits = u32::try_from(n).is_ok_and(|n| Width::new(n).is_ok());

@@ -1,3 +1,5 @@
+//! Plans the programs of one prompt tile through a stage.
+
 use super::compile::{
     apply_next_handoff, emit_moe_write_boundary, emit_prefill_final_head,
 };
@@ -7,12 +9,10 @@ use super::layout::{
     PrefillCtrlLayout, PrefillDagKind, PrefillProgramKey, WideMoeStepSpec,
 };
 use super::options::PrefillOptions;
-use super::page_budget::{direct_offsets, DirectOffsets};
 use super::plan_dense::{emit_dense_rows, DenseInput};
 use super::plan_dsa::emit_sparse_mqa_mixer;
 use super::plan_gdp::emit_gdp_mixer;
-use super::split::{emit_gdp_hoisted, emit_gdp_loop, emit_sparse_hoisted, emit_sparse_loop, Staging, Tile};
-use super::tile_options::MixerSplit;
+use super::split::{emit_gdp_loop, emit_sparse_loop, Staging, Tile};
 use crate::engine::direct_abi::Pinned;
 use crate::engine::nemochonk::cards::decode_cache::{MixerFormats, MixerInput, PinnedLauncher};
 use crate::engine::nemochonk::cards::direct_stage::{ScratchBump, PREFILL_MIXER_CHUNK_ROWS};
@@ -39,7 +39,7 @@ use crate::engine::nemochonk::recurrent::{
     GdpGeometry, GDP_CHUNK_TOKENS,
 };
 use crate::engine::nemochonk::sparse::DsaGeometry;
-use crate::engine::nemochonk::spec::{DsaSharing, NemoChonkSpec};
+use crate::engine::nemochonk::spec::NemoChonkSpec;
 use crate::engine::nemochonk::state::BoundLaneState;
 use g2cf_exec::{
     arena::Span,
@@ -75,8 +75,7 @@ pub(crate) fn plan_cached_stage_prefill(
         ));
     }
     let pieces = options.tiles.split.pieces(sub_rows);
-    let hoisted = pieces.is_some() && matches!(options.tiles.split, MixerSplit::Hoisted(_));
-    // TODO(rusty-bends-overhaul): a tile above 4,096 rows never plans a program per piece, whose
+    // TODO(proof #1217): a tile above 4,096 rows never plans a program per piece, whose
     // pages no card holds, nor the experts without wide programs.
     if sub_rows > MAX_WIDE_MOE_ROWS && (pieces.is_none() || !use_wide_moe) {
         return Err(format!("prompt tiles of {sub_rows} rows need mixers in pieces and the wide experts"));
@@ -108,7 +107,7 @@ pub(crate) fn plan_cached_stage_prefill(
     // (a wider tile runs its mixers in chunks and always has all its rows)
     let mask = key.mask_slab(options);
     // Reserve the same slab in both programs so all wide experts see identical addresses.
-    // TODO(rusty-bends-overhaul): without a mask validate_and_pack rejects every short input.
+    // TODO(proof #1217): without a mask validate_and_pack rejects every short input.
     let mut ctrl = PrefillCtrlLayout::allocate(&mut fixed_sc, sub_rows, mask.then_some(arena.lane_state.slots))?;
     if key.full_only {
         ctrl.mask = None;
@@ -120,7 +119,7 @@ pub(crate) fn plan_cached_stage_prefill(
     // The buffers one residual launch hands to the next: a pair for the mixers (in each format
     // they read), one for the parts after them and a pair for the shortcut reads only where the stage's formats and expert
     // path use them, so the wide experts keep the scratch their placement planned.
-    // TODO(rusty-bends-overhaul): what is taken here stays within `placement::stream_ping_pong(sub_rows)`,
+    // TODO(proof #1217): what is taken here stays within `placement::stream_ping_pong(sub_rows)`,
     // so `block_work` holds the V2 experts' scratch in every format.
     let hands_ffn = |p: DensePrecision| {
         arena.blocks.iter().any(|b| match &b.ffn {
@@ -165,18 +164,9 @@ pub(crate) fn plan_cached_stage_prefill(
         None
     };
     let block_work = fixed_sc.remaining_span()?;
-    if hoisted && has_fp8_mix_handoff {
-        return Err("mixers in FP8 cannot run their products over the whole prompt tile".into());
-    }
     let staging = match pieces {
-        Some(_) if !hoisted => Some(Staging::take(block_work, d, s, dsa_geom.topk)?),
-        _ => None,
-    };
-    let direct = match (arena.blocks.first(), arena.blocks.last()) {
-        (Some(first), Some(last)) if hoisted => {
-            direct_offsets(spec, first.block_idx..last.block_idx + 1, sub_rows, u64::from(key.ctx_bucket), options)?
-        }
-        _ => DirectOffsets::default(),
+        Some(_) => Some(Staging::take(block_work, d, s, dsa_geom.topk)?),
+        None => None,
     };
 
     let rx_sub = if !is_first_stage {
@@ -481,38 +471,21 @@ pub(crate) fn plan_cached_stage_prefill(
             let bf16 = (formats != MixerFormats::Fp8).then_some(s_h_mix_pair[0]);
             MixerInput { bf16, fp8, deps: Vec::new() }.slice(d, 0, PREFILL_MIXER_CHUNK_ROWS)
         };
-        match (&blk_plan.mixer, &tile) {
-            (MixerWeightsPlan::Gdp(gp), Some(tile)) => {
+        match (&blk_plan.mixer, &tile, &staging) {
+            (MixerWeightsPlan::Gdp(gp), Some(tile), Some(staging)) => {
                 let state = bound_lane.gdp[state_of(gdp_index_of_block)?];
-                if let Some(staging) = &staging {
-                    emit_gdp_loop(
-                        launcher, tile, blk_plan, gp, state, gdp_geom, staging, piece_input()?, &mut dags, &mut on_pinned,
-                    )?;
-                } else {
-                    let input = (cur_h_mix.take(), s_h_mix_pair[mix_parity]);
-                    emit_gdp_hoisted(
-                        launcher, tile, blk_plan, gp, state, gdp_geom, block_work, direct.gdp, input, mixer_write_next,
-                        &mut dags, &mut on_pinned,
-                    )?;
-                }
+                emit_gdp_loop(
+                    launcher, tile, blk_plan, gp, state, gdp_geom, staging, piece_input()?, &mut dags, &mut on_pinned,
+                )?;
             }
-            (MixerWeightsPlan::SparseMqa(sp), Some(tile)) => {
+            (MixerWeightsPlan::SparseMqa(sp), Some(tile), Some(staging)) => {
                 let state = bound_lane.sparse[state_of(sparse_index_of_block)?];
-                if let Some(staging) = &staging {
-                    emit_sparse_loop(
-                        launcher, tile, blk_plan, sp, state, dsa_geom, staging, s_out_pos, piece_input()?, &mut dags,
-                        &mut on_pinned,
-                    )?;
-                } else {
-                    let direct = if state.sharing == DsaSharing::Shared { direct.shared_sparse } else { direct.full_sparse };
-                    let input = (cur_h_mix.take(), s_h_mix_pair[mix_parity]);
-                    emit_sparse_hoisted(
-                        launcher, tile, blk_plan, sp, state, dsa_geom, block_work, s_out_pos, direct, input,
-                        mixer_write_next, &mut dags, &mut on_pinned,
-                    )?;
-                }
+                emit_sparse_loop(
+                    launcher, tile, blk_plan, sp, state, dsa_geom, staging, s_out_pos, piece_input()?, &mut dags,
+                    &mut on_pinned,
+                )?;
             }
-            (MixerWeightsPlan::Gdp(gp), None) => {
+            (MixerWeightsPlan::Gdp(gp), _, _) => {
                 emit_gdp_mixer(
                     launcher,
                     blk_plan,
@@ -543,7 +516,7 @@ pub(crate) fn plan_cached_stage_prefill(
                     &mut on_pinned,
                 )?;
             }
-            (MixerWeightsPlan::SparseMqa(sp), None) => {
+            (MixerWeightsPlan::SparseMqa(sp), _, _) => {
                 emit_sparse_mqa_mixer(
                     launcher,
                     blk_plan,
@@ -621,8 +594,7 @@ pub(crate) fn plan_cached_stage_prefill(
                     })?);
                 } else {
                     // Programs of at most 1,024 rows keep their size and scratch at any tile width.
-                    // With hoisted mixers one program takes the whole tile.
-                    let step = if hoisted { sub_rows } else { sub_rows.min(PREFILL_MIXER_CHUNK_ROWS) };
+                    let step = sub_rows.min(PREFILL_MIXER_CHUNK_ROWS);
                     for r0 in (0..sub_rows).step_by(step as usize) {
                         let t = (sub_rows - r0).min(step);
                         let part = |streams: Span| {
@@ -923,9 +895,6 @@ pub(crate) fn plan_cached_stage_prefill(
 
     let total_nodes = dags.iter().map(PlannedPrefillDag::node_count).sum();
     Ok(PlannedStagePrefill {
-        zero_edma_tiers: direct,
-        // Attention over all keys of a short context depends on the context length as the scans do.
-        can_splice_ctx_scans: hoisted && !dsa_geom.dsa_dense_short && !dsa_geom.dsa_contig_kv,
         ctrl,
         dags,
         next_conv_slot: final_conv_slot,

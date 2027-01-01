@@ -1,12 +1,13 @@
+// The model screen: pick a model, its formats and features, and load it.
 import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';
 import { persist } from '../lib/net.js';
-import { draftClash, choose, contextFacts, contextStops, features, losesImages, nearestStop, parseContext, profiles, slotContext, tokens } from '../lib/setup.js';
+import { cacheRamLine, draftClash, choose, contextFacts, contextStops, features, imagePart, keptHelp, losesImages, nearestStop, parseContext, plePart, profiles, restartWords, roomOf, roomRefused, setupDraftChoices, setupDraftHelp, slotContext, tokens } from '../lib/setup.js';
 import { pickOption, sameFormats } from '../lib/formats.js';
 import { restarting } from '../lib/setupjob.js';
 import { DFusionPanel } from './dfusion.js';
-import { Formats } from './formats.js';
+import { Formats, Part } from './formats.js';
 
 const unique = values => [...new Set(values)];
 
@@ -50,7 +51,60 @@ function Registration({ initial, cancel, apply, pending, folders }) {
 }
 
 // The slider steps up to the model's own limit. The field takes any size up to it.
-function ContextSize({ row, limits, error, managed, access, text, disabled, onChange }) {
+// The slots that share the context, default draft tokens, images, tiers and caches. `room`: the choice (lib/setup.js), `view`: the server's answer to it.
+function Room({ row, room, edit, view, checking, total, access, disabled, onChange }) {
+  const slots = view?.slots, dt = view?.draftTokens, kept = view?.kept, split = slotContext(total, room.slots);
+  const part = imagePart(view?.vision, room.room.images), ple = plePart(view?.ple, room.room.ple), ram = cacheRamLine(view?.cacheRam);
+  const draftPick = room.drafts !== undefined ? setupDraftChoices(dt, room.room.drafts, room.draftsStart, row?.draft !== 'None') : null;
+  const over = !room.error && !room.keptError && !room.draftsError && !checking && roomRefused(room, view);
+  const slotsOver = !checking && !!slots && room.slots > slots.fits;
+  const draftsOver = !checking && !!dt?.refused;
+  const keptOver = !checking && !!kept && typeof room.kept === 'number' && room.kept > kept.fits;
+  const pickKept = (mode) => {
+    if (mode !== 'number') return onChange({ kept: mode });
+    const def = typeof room.kept === 'number' ? room.kept : Math.max(1, Math.min(kept?.fits || kept?.default || 1, kept?.default || 8));
+    onChange({ kept: String(def) });
+  };
+  return html`<div class="setup-room" aria-busy=${!!checking}>
+    <div class="format-part"><label class="format-name" for="setup-slots">Parallel slots</label>
+      <div class="setup-slots"><input id="setup-slots" type="number" min="1" max=${slots?.most} step="1" value=${edit?.slots ?? room.slots} disabled=${disabled}
+        aria-invalid=${!!(room.error || slotsOver)} aria-describedby="setup-slots-help" onInput=${e => onChange({ slots:e.target.value })} />
+        <small id="setup-slots-help">${room.error ? '' : split.error || (split.slots > 1 ? `Up to ${split.slots} replies at once, ${tokens(split.perSlot)} tokens for each.` : `One reply at a time, with all ${tokens(split.perSlot)} tokens.`)}
+          ${slots && !slotsOver && slots.fits < slots.most ? ` Up to ${slots.fits} fit with the current settings.` : ''}${slots && slots.start !== room.slots ? ` Started with ${slots.start}.` : ''}</small></div>
+      ${room.error && html`<small class="format-why" role="alert">${room.error}</small>`}
+      ${slots?.reason && html`<details class="engine-details format-why"><summary>Why not more slots?</summary><small>${slots.reason}</small></details>`}</div>
+    ${draftPick && html`<div class="format-part"><label class="format-name" for="setup-drafts">Default draft tokens</label>
+      <div class="setup-slots"><select id="setup-drafts" value=${draftPick.off ? '' : (room.room.drafts ?? '')} disabled=${disabled || draftPick.off}
+          aria-invalid=${!!(room.draftsError || draftsOver)} aria-describedby="setup-drafts-help"
+          onChange=${e => onChange({ drafts:e.target.value || null })}>
+          ${draftPick.plain.map(o => html`<option value=${o.value} disabled=${!!o.disabled}>${o.label}</option>`)}
+          ${draftPick.exact.length ? html`<optgroup label="Exactly this many">${draftPick.exact.map(o => html`<option value=${o.value}>${o.label}</option>`)}</optgroup>` : null}
+          ${draftPick.most.length ? html`<optgroup label="Engine chooses, at most">${draftPick.most.map(o => html`<option value=${o.value}>${o.label}</option>`)}</optgroup>` : null}
+        </select>
+        <small id="setup-drafts-help">${setupDraftHelp(room, dt, access)}</small></div>
+      ${room.draftsError && html`<small class="format-why" role="alert">${room.draftsError}</small>`}</div>`}
+    ${part && html`<${Part} part=${part} disabled=${disabled} onPick=${o => onChange({ images:o.value || null })} />`}
+    ${room.tiers && html`<div class="format-part" role="radiogroup" aria-labelledby="format-kept">
+      <span class="format-name" id="format-kept">Kept prompt positions</span>
+      <div class="format-options">${[['auto', 'Automatic'], ['off', 'Off'], ['number', 'Number']].map(([mode, label]) => {
+        const on = room.keptMode === mode, noNum = mode === 'number' && kept?.most === 0;
+        return html`<button type="button" key=${mode} class=${'format-option ' + (noNum ? 'refused' : 'ok')} role="radio" aria-checked=${on} aria-disabled=${disabled || noNum}
+          onClick=${() => { if (!disabled && !noNum && !on) pickKept(mode); }}><b>${label}</b>${noNum && html`<small class="format-grey">Not with these settings</small>`}</button>`;
+      })}</div>
+      ${room.keptMode === 'number' ? html`<div class="setup-slots"><input id="setup-kept" type="number" min="1" max=${kept?.most || 16} step="1"
+          value=${edit?.kept !== undefined && edit.kept !== 'auto' && edit.kept !== 'off' && edit.kept !== null ? edit.kept : room.kept} disabled=${disabled}
+          aria-label="Number of kept prompt positions" aria-invalid=${!!(room.keptError || keptOver)} aria-describedby="setup-kept-help"
+          onInput=${e => onChange({ kept:e.target.value })} />
+        <small id="setup-kept-help">${keptHelp(room, kept, room.slots)}</small></div>`
+        : html`<small id="setup-kept-help" class="format-why">${keptHelp(room, kept, room.slots)}</small>`}
+      ${room.keptError && html`<small class="format-why" role="alert">${room.keptError}</small>`}</div>`}
+    ${ple && html`<${Part} part=${ple} disabled=${disabled} onPick=${o => onChange({ ple:o.value || null })} />`}
+    ${ram && html`<div class="format-part"><span class="format-name">Host memory cache</span><small class="format-why">${ram}</small></div>`}
+    ${over && html`<small class="format-why" role="alert">${over}</small>`}
+  </div>`;
+}
+
+function ContextSize({ row, slots, limits, error, managed, access, text, disabled, onChange }) {
   const current = row.context;
   const facts = contextFacts(row);
   const typed = parseContext(text ?? current, limits, current);
@@ -60,7 +114,7 @@ function ContextSize({ row, limits, error, managed, access, text, disabled, onCh
   const top = limits?.model;
   const off = disabled || !top || (stops.length < 2 && top === current);
   return html`<div class="setup-context">
-    <label for="setup-context">Context size${row.slots > 1 ? ` (total of ${row.slots} slots)` : ''}</label>
+    <label for="setup-context">Context size${slots > 1 ? ` (total of ${slots} slots)` : ''}</label>
     <div class="setup-context-row">
       <input type="range" min="0" max=${Math.max(stops.length - 1, 1)} step="1" value=${stops.length < 2 ? 1 : at} disabled=${off || stops.length < 2}
         aria-label="Context size" aria-valuetext=${tokens(stops[at] || current) + ' tokens'}
@@ -111,6 +165,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   const [list, setList] = useState(null);
   const [plan, stage] = useState(kept?.edits.plan || {});
   const [sizes, setSizes] = useState(kept?.edits.sizes || {});
+  const [rooms, setRooms] = useState(kept?.edits.rooms || {});
   const [bounds, setBounds] = useState({});
   // the formats chosen here, by model; the server's answers to them; the last answer, shown while the next one is on its way
   const [formats, setFormats] = useState(kept?.edits.formats || {});
@@ -128,7 +183,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   // the job of the button is done: its choices are what runs now
   useEffect(() => {
     if (job?.ended !== 'ok') return;
-    add(null); stage({}); setMasks({}); setSizes({}); setFormats({}); setFormatNote(''); select(chosen => chosen === job.plan.target ? '' : chosen); reload(); jobs.clear();
+    add(null); stage({}); setMasks({}); setSizes({}); setRooms({}); setFormats({}); setFormatNote(''); select(chosen => chosen === job.plan.target ? '' : chosen); reload(); jobs.clear();
   }, [job?.ended]);
   useEffect(() => {
     if (!catalog?.management) return;
@@ -168,20 +223,25 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     return () => { alive = false; };
   }, [headsKey, supported, access, revision, !!pending]);
   // One read per model, choice and server start: the limits follow what would be loaded.
-  const limitKey = [catalog?.instance, row.id, changeFormats ? JSON.stringify(wanted) : ''].join(' ');
+  const room = roomOf(row, rooms[row.id], lastView?.id === row.id ? lastView.slots?.start : undefined, lastView?.id === row.id ? lastView.kept?.start : row.keptStart, lastView?.id === row.id ? lastView.draftTokens?.start : row.draftsStart);
+  const badRoom = !!(room.error || room.keptError || room.draftsError);
+  const changeRoom = room.changed && !badRoom;
+  const limitKey = [catalog?.instance, row.id, changeFormats ? JSON.stringify(wanted) : '', changeRoom ? JSON.stringify(room.room) : ''].join(' ');
   const wantLimits = access && !!row.context && !busy;
   useEffect(() => {
     if (!wantLimits || bounds[limitKey]?.stops) return;
     let alive = true;
     const keep = value => { if (alive) setBounds(all => ({ ...all, [limitKey]:value })); };
-    read(() => readEngine('context_limits', { id:row.id, ...(changeFormats && { formats:wanted }) })).then(keep).catch(e => keep({ error:e.message }));
+    read(() => readEngine('context_limits', { id:row.id, ...(changeFormats && { formats:wanted }), ...(changeRoom && room.room) })).then(keep).catch(e => keep({ error:e.message }));
     return () => { alive = false; };
   }, [limitKey, wantLimits]);
   const limits = bounds[limitKey]?.stops ? bounds[limitKey] : null;
   const size = sizes[row.id];
-  const context = parseContext(size ?? row.context, limits, row.context);
+  // (fewer slots can reach less in total: the context then goes down to what they reach)
+  const reach = size == null && changeRoom && limits?.model < row.context ? limits.model : 0;
+  const context = parseContext(size ?? (reach || row.context), limits, row.context);
   const badContext = size != null && !!context.error;
-  const changeContext = size != null && !context.error && context.value !== row.context;
+  const changeContext = (size != null || reach > 0) && !context.error && context.value !== row.context;
   // The rows of formats: read again for every choice and every valid context.
   const byFormats = access && !!row.formats;
   const viewKey = [limitKey, changeContext ? context.value : ''].join(' ');
@@ -191,8 +251,8 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     let alive = true;
     const keep = value => { if (alive) { setViews(all => ({ ...all, [viewKey]:value })); if (value.parts) setLastView(value); } };
     // (a moving slider asks once, when it rests)
-    const timer = setTimeout(() => read(() => readEngine('load_options', { id:row.id, ...(changeFormats && { formats:wanted }), ...(changeContext && { context:context.value }) }))
-      .then(keep).catch(e => keep({ error:e.message })), changeContext ? 400 : 0);
+    const timer = setTimeout(() => read(() => readEngine('load_options', { id:row.id, ...(changeFormats && { formats:wanted }), ...(changeContext && { context:context.value }), ...(changeRoom && room.room) }))
+      .then(keep).catch(e => keep({ error:e.message })), changeContext || changeRoom ? 400 : 0);
     return () => { alive = false; clearTimeout(timer); };
   }, [viewKey, byFormats, !!busy]);
   const answer = views[viewKey];
@@ -204,6 +264,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     setFormats({ ...formats, [next.id]:next.formats });
     if (next.id !== row.id) {
       if (size != null) setSizes({ ...sizes, [next.id]:size });
+      if (rooms[row.id]) setRooms({ ...rooms, [next.id]:rooms[row.id] });
       if (view) setLastView({ ...view, id:next.id });
       select(next.id);
     }
@@ -224,7 +285,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     setFormats({ ...formats, [to]:selected.formats });
     stage({ ...plan, [to]: { ...draft, enabled:true, head, mode } });
     setFormatNote(''); setError(''); jobs.clear();
-    if (to !== row.id) { if (size != null) setSizes({ ...sizes, [to]:size }); select(to); }
+    if (to !== row.id) { if (size != null) setSizes({ ...sizes, [to]:size }); if (rooms[row.id]) setRooms({ ...rooms, [to]:rooms[row.id] }); select(to); }
   };
   const changeMode = changeHead || !!(row.fusion && info?.model === row.id && mode !== info.state.modes);
   const learn = !['paused','disabled'].includes(mode);
@@ -232,7 +293,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   const needHead = enabled && !head && !row.fusion;
   const toggle = checked => update({ enabled:checked, mode:checked ? 'paused' : 'disabled',
     head: checked ? (head || (list?.heads?.find(h => h.fits !== false) || list?.heads?.[0])?.name || '') : current?.name || '' });
-  const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead || changeContext || badContext || changeFormats;
+  const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead || changeContext || badContext || changeFormats || changeRoom || badRoom;
   // The screen can always be closed. What the button started goes on without it, so there is nothing to discard then.
   guard.current = { dirty: dirty && !pending };
   // The selected settings are what the engine runs with: there is nothing to load.
@@ -256,9 +317,12 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     jobs.start(registration
       ? { target:registration.id, label:registration.id, disabled:0, instance:catalog.instance, register:registration, edits:{} }
       : { target:row.id, label, disabled, instance:catalog.instance,
-        head:changeHead ? name : '', create:changeHead && create, context:changeContext ? context.value : 0, before:changeContext ? row.context : 0,
-        formats:changeFormats ? wanted : null, formatsBefore:changeFormats ? row.formats : null,
-        mode:changeMode ? mode : '', edits:{ masks, sizes, plan, formats } });
+        head:changeHead ? name : '', create:changeHead && create, context:changeContext || changeRoom ? context.value : 0,
+        room:changeRoom ? room.room : null,
+        formats:changeFormats ? wanted : null,
+        earlier:!(changeHead || changeContext || changeRoom || changeFormats) ? null : { context:row.context, formats:row.formats || null, head:current?.name || '', disabled:row.disabled || 0,
+          room:room.can ? { slots:row.slotsSet, images:row.imagesSet, ...(row.keptSet !== undefined && { kept:row.keptSet, ple:row.pleSet ?? null }), ...(row.draftsSet !== undefined && { drafts:row.draftsSet ?? null }) } : null },
+        mode:changeMode ? mode : '', edits:{ masks, sizes, rooms, plan, formats } });
   };
   const notices = html`${(error || job?.error) && html`<small role="alert">${error || job.error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}
     ${waiting && html`<div class="setup-wait"><strong role="status">${back && !job.stops ? `The server restarts with your settings, which takes about half a minute. ${job.plan.label} then loads by itself, also when you leave this page.` : waiting === 'server' ? `${job.stops || 'Waiting for the server.'} ${job.plan.label} loads as soon as ${job.stops ? 'the next one is up' : 'it is back'}.` :
@@ -324,15 +388,17 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       html`<small>${row.formatsLabel ? `Loads ${row.formatsLabel}. ` : ''}${!row.direct ? 'This entry’s formats are set when the server starts.' :
         !catalog.management ? 'The formats cannot be changed here: this server was started without model management.' :
         !access ? 'The formats cannot be changed over this address: a change restarts the server, so it is allowed only over HTTPS on the local network.' : ''}</small>`}
-    ${row.refused && !changeContext ? html`<p class="setup-down" role="alert">This model cannot run with these settings: ${row.refused}</p>` : null}
-    ${!!row.context && html`<${ContextSize} row=${row} limits=${limits} error=${bounds[limitKey]?.error} managed=${catalog.management} access=${access} text=${size}
+    ${row.refused && !changeContext && !changeRoom ? html`<p class="setup-down" role="alert">This model cannot run with these settings: ${row.refused}</p>` : null}
+    ${!!row.context && html`<${ContextSize} row=${row} slots=${room.slots} limits=${limits} error=${bounds[limitKey]?.error} managed=${catalog.management} access=${access} text=${size ?? (reach ? tokens(reach) : undefined)}
       disabled=${!access || !!pending || !!edit} onChange=${value => setSizes({ ...sizes, [row.id]:value })} />`}
+    ${room.can && !!row.context && !row.embedding && html`<${Room} row=${row} room=${room} edit=${rooms[row.id]} view=${view} checking=${view && !answer} total=${context.value || row.context}
+      access=${access} disabled=${!access || !!pending || !!edit} onChange=${change => { jobs.clear(); setRooms({ ...rooms, [row.id]:{ ...rooms[row.id], ...change } }); }} />`}
     <nav aria-label="Model options">${['Files', 'Features · ' + count, 'DFusion'].map((title, i) =>
       html`<button disabled=${!!edit || !!pending} aria-pressed=${tab === i} onClick=${() => { show(i); }}>${title}</button>`)}</nav>
     ${tab === 0 && html`<div class="setup-fields">
       ${pathField('Model path', 'path')}
       ${!byFormats && pathField('Drafter path', 'draftPath')}
-      <small>Draft width: ${row.draft === 'None' ? 'off, there is no drafter' : row.greedy?.includes('-a') ? 'adaptive' : 'the server default'}.</small>
+      ${(room.drafts === undefined || !row.context || row.embedding) && html`<small>Draft width: ${row.draft === 'None' ? 'off, there is no drafter' : row.greedy?.includes('-a') ? 'adaptive' : 'the server default'}.</small>`}
     </div>`}
     ${tab === 1 && html`<div class="setup-fields">${offered.map(f => html`
       <label class="setup-check"><input type="checkbox" disabled=${!f.available || !!pending} checked=${f.on}
@@ -370,7 +436,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       ${row.fusion && !changeHead && !changeMode && html`<details class="engine-details"><summary>Live statistics and advanced controls · changes apply immediately</summary>
         <${DFusionPanel} key=${revision} restarting=${back} resident=${engine.resident} onUpdate=${setInfo} /></details>`}
     </div>`}
-    ${(changeContext || changeFormats) && html`<small>${changeFormats ? changeContext ? 'New formats and a new context size restart' : 'New formats restart' : 'A new context size restarts'} the server, then the model loads. It waits until nobody is getting a reply; other chats wait while it loads.</small>`}
+    ${(changeContext || changeFormats || changeRoom) && html`<small>${restartWords(changeFormats, changeContext, changeRoom && (room.slotsChanged ?? true), changeRoom && !!room.tiersChanged, changeRoom && !!room.draftsChanged)}, then the model loads. It waits until nobody is getting a reply; other chats wait while it loads.</small>`}
     ${changeContext && !changeFormats && row.formatsLost && html`<small>The formats chosen earlier are dropped with this change. To keep them, choose them again.</small>`}
     ${changeHead && html`<small>Switching drafts saves the previous one and restarts the server. Only one DFusion draft can be active at a time.</small>`}
     ${clash && html`<div class="setup-clash" role="alert"><p>${clash}</p>
@@ -378,8 +444,8 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       <button class="btn" disabled=${!!pending} onClick=${() => toggle(false)}>Keep my settings, DFusion off</button></div>`}
     <div class="setup-load">${(error || job?.error || pending || waiting) && html`<div class="setup-say">${notices}</div>`}<div aria-live="polite" title=${row.id}><strong>${running ? label + ' is running with these settings' : row.resident ? label : 'Switch to ' + label}</strong>
       <small>${enabled ? (create ? draft.name || 'New draft' : displayDraft(head) || 'DFusion') + ' · Learning ' + (learn ? 'on' : 'off') :
-        (byFormats && answer?.label || row.formatsLabel || row.quant + ', ' + (row.draft === 'None' ? 'no drafter' : row.draft)) + ' · ' + (row.context ? tokens(changeContext ? context.value : row.context) + ' tokens · ' : '') + 'DFusion off'}</small></div>
-      <button class="btn primary" disabled=${!!edit || !!pending || running || same || !engine.available || needHead || badContext || !!clash || (enabled && !!list?.checking) || (changeFormats && (!answer || !!answer.error || !!answer.plan?.refused)) || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
-        onClick=${() => load()}>${pending ? waiting ? 'Waiting…' : 'Loading…' : running ? 'Running now' : changeHead || changeContext || changeFormats ? 'Restart and load' : row.resident ? 'Apply changes' : same ? 'Loading…' : 'Load ' + label + (moving ? ' next' : ' →')}</button></div>
+        (byFormats && answer?.label || row.formatsLabel || row.quant + ', ' + (row.draft === 'None' ? 'no drafter' : row.draft)) + ' · ' + (row.context ? tokens(changeContext ? context.value : row.context) + ' tokens · ' + (room.slots > 1 ? room.slots + ' slots · ' : '') : '') + 'DFusion off'}</small></div>
+      <button class="btn primary" disabled=${!!edit || !!pending || running || same || !engine.available || needHead || badContext || !!clash || (enabled && !!list?.checking) || ((changeFormats || changeRoom) && (!answer || !!answer.error || !!answer.plan?.refused || !!roomRefused(room, answer))) || badRoom || (changeRoom && !limits) || (changeHead && !list?.heads) || (create && !draft.name?.trim())}
+        onClick=${() => load()}>${pending ? waiting ? 'Waiting…' : 'Loading…' : running ? 'Running now' : changeHead || changeContext || changeFormats || changeRoom ? 'Restart and load' : row.resident ? 'Apply changes' : same ? 'Loading…' : 'Load ' + label + (moving ? ' next' : ' →')}</button></div>
   </section>`;
 }

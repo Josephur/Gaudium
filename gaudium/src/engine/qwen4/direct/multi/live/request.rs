@@ -1,3 +1,5 @@
+//! One request on the served load, from its prompt to its last token.
+//!
 //! One committed stream. Proposal rows may run ahead of the cursor, but
 //! only the exact accepted prefix can reach the callback or the PLE history.
 use super::super::super::{
@@ -26,7 +28,7 @@ enum Proposal {
 
 use lookup::{StepOrigin, SuffixLookup};
 
-// TODO(rusty-bends-overhaul): every scheduled verify block begins at the
+// TODO(proof #1217): every scheduled verify block begins at the
 // last committed anchor, fits the loaded lane, honors pinned k, and never
 // invokes confidence::choose on a context-only lookup proposal.
 fn prepare_step(
@@ -92,7 +94,7 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
     p.stop_on_eos && (spec.eos_token_ids.contains(&id) || p.extra_eos_ids.contains(&id))
 }
 
-// TODO(rusty-bends-overhaul): ragged prompt suffixes consume only their valid
+// TODO(proof #1217): ragged prompt suffixes consume only their valid
 // prefix. The uncommitted tail and the replay checkpoint are replaced next step.
 /// The next prompt tile from `pos`: a full tile of a committed wide width, or a block of several, while more
 /// than that is left and the lane is `settled`, else the width the remaining length asks for, or
@@ -107,7 +109,7 @@ fn eos(p: &GenParams, spec: &ModelSpec, id: i32) -> bool {
 ///
 /// `edge` is the position up to which the tiles above 8 rows read the cache in place (0: none do). It
 /// is a stop like `keep`: such a tile lies on one side of it.
-// TODO(rusty-bends-overhaul): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
+// TODO(proof #1217): the tile width is 1, 2, 4, 8 or a member of `wide`, and never
 // runs past `limit`. No tile of prompt rows crosses `edge`. A tile above 64 rows holds prompt rows only and never the prompt's last.
 // No tile ends past `keep`, and a tile before `keep` holds prompt rows only. Whatever `keep` is
 // and wherever on the grid the pass resumes, the same rows go to tiles above 8 rows.
@@ -115,18 +117,18 @@ pub(super) fn prompt_block(prompt: &[i32], pos: usize, limit: usize, wide: &[usi
     prompt_tile(prompt, pos, limit, wide, settled, keep, edge, None)
 }
 
-// TODO(rusty-bends-overhaul): padding never advances the draft cursor. Only a restored
+// TODO(proof #1217): padding never advances the draft cursor. Only a restored
 // slice has a new starting position and contains exactly its width of real rows.
 fn draft_rows(committed: usize, width: usize, restored: bool) -> usize {
     if restored { width } else { committed }
 }
 
-// TODO(rusty-bends-overhaul): never cross a requested cache, read-ahead or saved position.
+// TODO(proof #1217): never cross a requested cache, read-ahead or saved position.
 fn uncached_end(reuse: crate::engine::shared::prefix_cache::Reuse, block: Option<usize>, left: usize) -> bool {
     reuse == crate::engine::shared::prefix_cache::Reuse::Not && block == Some(left)
 }
 
-// TODO(rusty-bends-overhaul): only the loaded block with a separate final readout can end
+// TODO(proof #1217): only the loaded block with a separate final readout can end
 // the prompt above 64 rows. All earlier stops (kept states, alignment and edge) still apply.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prompt_tile(prompt: &[i32], pos: usize, limit: usize, wide: &[usize], settled: bool, keep: Option<usize>, edge: usize, final_block: Option<usize>) -> Result<(Vec<i32>, usize)> {
@@ -189,7 +191,7 @@ enum CancelBlock {
     CaptureBlock,
 }
 
-// TODO(rusty-bends-overhaul): drafter catchup, settle and lane-record stamp run on a cancelled
+// TODO(proof #1217): drafter catchup, settle and lane-record stamp run on a cancelled
 // block only when `committed` will write a planned or stop snapshot; `RetainBlock` advances the
 // drained cursor only across unpadded blocks within `begin_prompt` without launching device work,
 // and drops any uncopied planned captures in the block via `drained(..., false)`.
@@ -221,7 +223,7 @@ fn width_for_ctx(k: usize, pos: usize, limit: usize) -> usize {
     }
 }
 
-// TODO(rusty-bends-overhaul): select the final real input row of a
+// TODO(proof #1217): select the final real input row of a
 // padded prompt, then only row zero of the plain replay continuation.
 pub(super) fn logits_row(logits: Span, t: usize, row: usize) -> Result<Span> {
     let bytes = 2 * VOCAB as u64;
@@ -244,7 +246,7 @@ impl Reply {
         self.tokens[row] = id;
     }
 
-    // TODO(rusty-bends-overhaul): request exactly one choice per commit.
+    // TODO(proof #1217): request exactly one choice per commit.
     // Row i+1 is valid only if the chosen token for row i matches its input.
     // Stop before reading another row on a mismatch, EOS, budget or cancel.
     fn verify(
@@ -273,6 +275,44 @@ impl Reply {
         self.count = n;
         Ok(n)
     }
+}
+
+/// The pick behind the prompt is the request's first token, unless it was cancelled meanwhile. A pick the
+/// host has made is `owed` a block all the same. Whether the request goes on with it.
+// TODO(proof #1217): a successful host ROW needs one matching BLOCK before DONE, even if shutdown
+// intervenes. A local draw or a greedy worker has no pending host pick.
+fn take_first(report: &mut GenReport, budget: &mut SequenceBudget, id: i32, [stopping, owed, ends]: [bool; 3]) -> bool {
+    if stopping && !owed {
+        report.stopped_by_cancel = true;
+        return false;
+    }
+    report.generated_tokens.push(id);
+    report.stopped_by_eos = ends;
+    budget.record_emitted(1);
+    true
+}
+
+/// Takes the pick of the next row of a verify step, which is told at once. None: the request was cancelled,
+/// and nothing is picked. The flag: the request ends with it.
+// TODO(proof #1217): behind a cancel no row is picked, written or told.
+fn take_row(
+    report: &mut GenReport,
+    budget: &mut SequenceBudget,
+    cancelled: impl Fn() -> bool,
+    ends: impl Fn(i32) -> bool,
+    pick: impl FnOnce() -> Result<i32>,
+    tell: impl FnOnce(i32) -> Result<()>,
+) -> Result<Option<(i32, bool)>> {
+    if cancelled() {
+        report.stopped_by_cancel = true;
+        return Ok(None);
+    }
+    let id = pick()?;
+    report.generated_tokens.push(id);
+    budget.record_emitted(1);
+    tell(id)?;
+    report.stopped_by_eos = ends(id);
+    Ok(Some((id, report.stopped_by_eos || budget.is_exhausted())))
 }
 
 // The process that owns the request owns its random draws. The standalone
@@ -306,7 +346,7 @@ impl<'a> Readout<'a> {
         self.remote.is_some() || self.local.is_some()
     }
 
-    // TODO(rusty-bends-overhaul): the sampler advances exactly once per
+    // TODO(proof #1217): the sampler advances exactly once per
     // emitted token, including a sampled mismatch that ends the draft block.
     fn choose(&mut self, predicted: i32, scores: &mut [u16]) -> Result<i32> {
         let token = if let Some(host) = self.remote {
@@ -370,7 +410,7 @@ impl Session<'_, '_> {
         row: usize,
         shortlist: Option<&ShortlistRow>,
     ) -> Result<i32> {
-        // TODO(rusty-bends-overhaul): no token is picked from scores that are not finite.
+        // TODO(proof #1217): no token is picked from scores that are not finite.
         if self.not_finite.contains(&row) {
             return Err(not_finite(&mut self.old_rows));
         }
@@ -662,7 +702,7 @@ impl Resident<'_, '_> {
             // `&prompt[..=vrow]` guarantees `plan.resume <= vrow`, so reuse never skips `vrow`.
             // (cards that read together all start at the first row)
             let begin_wanted = if together.is_some() { params.reuse().afresh() } else { params.reuse() }.only_if(!steer_tainted);
-            // TODO(rusty-bends-overhaul): no prompt starts from its first row while the rows are `unsure`, and
+            // TODO(proof #1217): no prompt starts from its first row while the rows are `unsure`, and
             // none is cleared that is still to go to host memory.
             s.old_rows.begin();
             if s.old_rows.bad() {
@@ -892,7 +932,7 @@ impl Resident<'_, '_> {
                         }
                     }
                 }
-                // TODO(rusty-bends-overhaul): a position is kept only behind a full block that is not
+                // TODO(proof #1217): a position is kept only behind a full block that is not
                 // the prompt's last, lies within `begin_prompt`, and that the loaded drafter reads
                 // too, and never behind mixed doses.
                 let eligible = !steer_tainted
@@ -992,17 +1032,10 @@ impl Resident<'_, '_> {
                     }
                 }
                 if last && !budget.is_exhausted() {
-                    // TODO(rusty-bends-overhaul): a successful host ROW needs one
-                    // matching BLOCK before DONE, even if shutdown intervenes.
-                    // A local draw or a greedy worker has no pending host pick.
                     let stopping = cancelled();
-                    if stopping && reader.remote.is_none() {
-                        report.stopped_by_cancel = true;
+                    if !take_first(&mut report, &mut budget, anchor, [stopping, reader.remote.is_some(), eos(params, self.spec, anchor)]) {
                         return Ok(report);
                     }
-                    report.generated_tokens.push(anchor);
-                    report.stopped_by_eos = eos(params, self.spec, anchor);
-                    budget.record_emitted(1);
                     if let Some(tap) = taps.as_deref_mut() {
                         tap.commit(s, start, 0, prompt.len(), 1)?;
                     }
@@ -1034,7 +1067,7 @@ impl Resident<'_, '_> {
             if use_lookup {
                 return prepare_step(if single && remaining == 1 { 0 } else { k }, adaptive, lane.pos, lane.limit,
                     prompt.len(), &report.generated_tokens, proposal,
-                    || flash.ok_or("missing DFlash2 device")?.choose(s, lane.prev, remaining.try_into()?));
+                    || flash.ok_or("missing DFlash2 device")?.choose(s, lane.prev, remaining.try_into()?).map(|t| t.min(k + 1)));
             }
             let mut inputs = match proposal {
                 Proposal::Empty => Vec::new(),
@@ -1044,7 +1077,7 @@ impl Resident<'_, '_> {
             let next = &mut inputs;
             let max = width_for_ctx(k, lane.pos, lane.limit);
             let mut t = if adaptive && max > 1 {
-                flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?
+                flash.ok_or("adaptive width needs draft scores")?.choose(s, lane.prev, remaining.try_into()?)?.min(k + 1)
             } else {
                 max
             };
@@ -1079,7 +1112,7 @@ impl Resident<'_, '_> {
                     tap.charge(start.elapsed());
                 }
             }
-            // TODO(rusty-bends-overhaul): no host-generated proposal may change the
+            // TODO(proof #1217): no host-generated proposal may change the
             // verified anchor, requested row count, vocabulary or cursor.
             if next.first() != Some(&anchor)
                 || next.len() != t
@@ -1090,6 +1123,7 @@ impl Resident<'_, '_> {
             }
             Ok((inputs, StepOrigin::Plain))
         };
+        let most = params.draft_tokens.most();
         let mut next = Vec::new();
         let mut active_origin = StepOrigin::Plain;
 
@@ -1136,29 +1170,24 @@ impl Resident<'_, '_> {
             let t = block.len();
             let block_shortlists = s.extract_shortlists(reader.remote, t)?;
             let n = r.verify(block, |row, predicted| {
-                if cancelled() {
-                    report.stopped_by_cancel = true;
-                    return Ok(None);
-                }
                 let sl = block_shortlists.as_deref().map(|v| &v[row]);
-                let id = s.pick(&mut reader, predicted, t, lane.odd, row, sl)?;
-                report.generated_tokens.push(id);
-                budget.record_emitted(1);
-                if remote.is_none() {
-                    token(id)?;
-                }
-                report.stopped_by_eos = eos(params, self.spec, id);
-                Ok(Some((id, report.stopped_by_eos || budget.is_exhausted())))
+                let pick = || s.pick(&mut reader, predicted, t, lane.odd, row, sl);
+                let tell = |id| if remote.is_none() { Ok(token(id)?) } else { Ok(()) };
+                let taken = take_row(&mut report, &mut budget, &cancelled, |id| eos(params, self.spec, id), pick, tell)?;
+                // (no row behind the number of drafts the request takes gives a token)
+                Ok(taken.map(|(id, stop)| (id, stop || row >= most)))
             })?;
+            // The card may have accepted rows that the request did not take.
+            r.repicked |= params.draft_tokens.cuts(t - 1);
             part(Phase::Other);
             if n == 0 {
                 break;
             }
             report.launches += 1;
-            report.drafted += (t - 1) as u64;
+            report.drafted += (t - 1).min(most) as u64;
             report.draft_accepted += (n - 1) as u64;
             if t > 1 {
-                for attempts in &mut attempts[..t - 1] {
+                for attempts in &mut attempts[..(t - 1).min(most)] {
                     *attempts += 1;
                 }
                 for v in &mut hits[..n - 1] {
@@ -1174,7 +1203,7 @@ impl Resident<'_, '_> {
                 }
             }
             if let Some(index) = &mut lookup {
-                index.observe_step(active_origin, t, n, last)?;
+                index.observe_step(active_origin, t, n, last || n > most)?;
                 index.push_committed(ids)?;
             }
             let drafted = (t - 1) as u64;
@@ -1193,7 +1222,7 @@ impl Resident<'_, '_> {
             } else {
                 None
             };
-            s.live.step(n as u64, drafted, (n - 1) as u64);
+            s.live.step(n as u64, drafted.min(most as u64), (n - 1) as u64);
             let advance = |s: &mut Session<'_, '_>,
                            lane: &mut Lane,
                            lookup: &mut Option<SuffixLookup>|
@@ -1398,6 +1427,34 @@ mod tests {
                     assert_eq!(resume, short.saturating_sub(9) / grid * grid, "{short} then {long} rows, {wide:?}");
                 }
             }
+        }
+    }
+
+    // The kept positions are prepared before the prompt block, on whole blocks. A load that then finds no room for
+    // the block reads the same rows tile by tile, keeps the same positions and resumes at them.
+    #[test]
+    fn a_prompt_without_its_block_is_read_tile_by_tile() {
+        const TILES: [usize; 4] = [32, 64, 128, 512];
+        const WITH: [usize; 5] = [32, 64, 128, 512, 2048];
+        let limit = 262_144;
+        for len in (1..6_000).step_by(173).chain([2_048, 4_096, 6_144, 8_192, 65_536, 200_000, limit]) {
+            let prompt: Vec<i32> = (0..len).map(|i| (i % 91) as i32).collect();
+            let [with, without] = [&WITH[..], &TILES].map(|wide| {
+                let mut kept = table(&WITH);
+                [0, 1].map(|_| read(&mut kept, &prompt, &[], wide, limit))
+            });
+            for ((resume, blocks), (from, tiles)) in with.iter().zip(&without) {
+                assert_eq!(resume, from, "{len} rows");
+                assert!(tiles.iter().all(|t| t.1 <= 512), "{len} rows");
+                // every row once and in order, up to the prompt's end
+                for pass in [blocks, tiles] {
+                    assert_eq!(pass.iter().fold(*from, |at, t| { assert_eq!(t.0, at); at + t.2 }), len);
+                }
+                // the tiles end wherever a block does, so the state there is the same
+                let ends: BTreeSet<usize> = tiles.iter().map(|t| t.0 + t.2).collect();
+                assert!(blocks.iter().all(|b| ends.contains(&(b.0 + b.2))), "{len} rows");
+            }
+            assert!(len < 40_000 || with[0].1.iter().any(|b| b.1 == 2048), "{len} rows");
         }
     }
 
@@ -1717,6 +1774,76 @@ mod tests {
         })?;
         assert_eq!(n, 1);
         assert!(!reply.repicked);
+        Ok(())
+    }
+
+    /// A request that is cancelled at its first pick, behind its prompt or at row 0 of its first verify step,
+    /// writes nothing more and leaves the workspace free, and the next one draws the tokens it draws alone.
+    #[test]
+    fn a_request_cancelled_at_its_first_pick_spoils_nothing_for_the_next() -> Result<()> {
+        use crate::engine::direct_vit::room::Room;
+        use std::cell::{Cell, RefCell};
+        const LAST: usize = 9; // tokens of a whole reply
+        // ten tokens of like scores a row, others at each position of each prompt
+        let scores = |salt: usize, at: usize| {
+            let mut row = vec![0xC1A0u16; VOCAB];
+            (0..10).for_each(|i| row[(salt * 7919 + at * 131 + i * 17) % VOCAB] = 0x4080 + i as u16);
+            row
+        };
+        let best = |salt, at| (salt * 7919 + at * 131 + 9 * 17) as i32 % VOCAB as i32;
+        // the reply to prompt `salt`, cancelled once `stop` tokens were picked: what was told, the picks, the report
+        let reply = |room: &mut Room, salt: usize, temperature: f32, stop: Option<usize>| -> Result<(Vec<i32>, usize, GenReport)> {
+            let p = GenParams { temperature, top_p: 0.95, seed: 7, max_new: LAST as u64, ..Default::default() };
+            let mut reader = Readout::new(None, &p, 13);
+            let (mut report, mut budget) = (GenReport::default(), SequenceBudget::admit(13, Some(LAST as u64), 4096).map_err(|e| format!("{e:?}"))?);
+            let (told, picks) = (RefCell::new(Vec::new()), Cell::new(0));
+            let mut pick = |predicted: i32, at: usize| {
+                picks.set(picks.get() + 1);
+                if reader.needs_row() { reader.choose(predicted, &mut scores(salt, at)) } else { Ok(predicted) }
+            };
+            room.request()?;
+            let prompt = Reply { tokens: vec![best(salt, 0)], count: 1, repicked: false, running: room.step() };
+            let first = pick(prompt.tokens[0], 0)?;
+            drop(prompt);
+            if take_first(&mut report, &mut budget, first, [stop == Some(0), false, false]) {
+                told.borrow_mut().push(first);
+                while !report.stopped_by_cancel && !budget.is_exhausted() {
+                    let from = report.generated_tokens.len();
+                    let tokens: Vec<i32> = (from..from + 4).map(|at| best(salt, at)).collect();
+                    let block: Vec<i32> = report.generated_tokens.last().into_iter().chain(&tokens[..3]).copied().collect();
+                    let mut step = Reply { tokens: tokens.clone(), count: 4, repicked: false, running: room.step() };
+                    let n = step.verify(&block, |row, predicted| {
+                        let tell = |id| { told.borrow_mut().push(id); Ok(()) };
+                        take_row(&mut report, &mut budget, || stop == Some(told.borrow().len()), |_| false, || pick(predicted, from + row), tell)
+                    })?;
+                    assert_eq!((n == 0, step.count), (report.stopped_by_cancel && stop == Some(from), n));
+                    assert!(n > 0 || step.tokens == tokens && !step.repicked, "a step nobody picked from is as it was");
+                    assert!(room.lend().is_err(), "it is still read");
+                }
+            }
+            assert_eq!(budget.remaining(), (LAST - report.generated_tokens.len()) as u64);
+            Ok((told.into_inner(), picks.get(), report))
+        };
+        for temperature in [0.0, 0.8] {
+            let alone = |salt| reply(&mut Room::default(), salt, temperature, None).map(|r| r.0);
+            let (want, other) = (alone(2)?, alone(1)?);
+            assert!(want.len() == LAST && want.iter().all(|id| !other.contains(id)));
+            let mut room = Room::default();
+            for stop in [0, 1] {
+                let (told, picks, report) = reply(&mut room, 1, temperature, Some(stop))?;
+                assert_eq!((&told[..], &report.generated_tokens[..], picks), (&other[..stop], &other[..stop], 1));
+                assert!(report.stopped_by_cancel && !report.stopped_by_eos);
+                room.request()?;
+                assert!(room.lend().is_ok(), "the workspace is free");
+                for (salt, want) in [(2, &want), (1, &other)] {
+                    let (told, picks, report) = reply(&mut room, salt, temperature, None)?;
+                    assert_eq!((&told, &report.generated_tokens, picks), (want, want, LAST), "behind a cancel at pick {stop}");
+                }
+            }
+        }
+        // a pick of the host is written, for it counts it already
+        let (mut report, mut budget) = (GenReport::default(), SequenceBudget::admit(13, Some(4), 4096).map_err(|e| format!("{e:?}"))?);
+        assert!(take_first(&mut report, &mut budget, 5, [true, true, false]) && report.generated_tokens == [5]);
         Ok(())
     }
 

@@ -83,8 +83,10 @@ impl LiveReporter {
     }
 
     /// Start the PID's only writer before the driver can show an active context.
-    /// This runs after grant checks and gives no card-lock authority.
+    /// This runs after grant checks and gives no card-lock authority. Every opener passes here, so
+    /// the host memory that the open needs is noted here too.
     pub fn for_device_open() -> Self {
+        crate::preflight::note_free_blocks();
         let site = Path::new(super::SITE);
         let live = if site.is_symlink() && site.is_dir() {
             Self::device_in(site, live_dir_from_env(), true)
@@ -98,19 +100,6 @@ impl LiveReporter {
     fn preparing(&self, model: &Path) {
         self.set_model(model.file_name().and_then(|s| s.to_str()).unwrap_or("gaudium-model"));
         self.set_phase("loading", "preparing recipes");
-    }
-
-    /// Keep the device writer across acquisition, model load and teardown.
-    /// Recipe-only builds have no device and must not publish a record.
-    pub fn for_device(
-        device: Option<&crate::synapse::device::HpuDevice>,
-        model: &Path,
-    ) -> Arc<Self> {
-        let Some(dev) = device else {
-            return Arc::new(Self::disabled());
-        };
-        dev.live.preparing(model);
-        Arc::clone(&dev.live)
     }
 
     /// Direct workers start this after verifying their grant, before opening SCAL. It counts what
@@ -136,7 +125,7 @@ impl LiveReporter {
     }
 
     /// What this process's card counted since the last call, if anything.
-    // TODO(rusty-bends-overhaul): every counted window is handed out once.
+    // TODO(proof #1217): every counted window is handed out once.
     pub fn take_counts(&self) -> Option<CardCounts> {
         let mut st = self.shared.as_ref()?.state.lock().unwrap();
         (st.untold != CardCounts::default()).then(|| std::mem::take(&mut st.untold))

@@ -1,3 +1,5 @@
+//! Tests of the live record: its file, its fields and what a stop leaves behind.
+
 use super::*;
 use crate::json;
 
@@ -107,29 +109,6 @@ impl Drop for ReleaseFlush {
 fn read_record(rep: &LiveReporter, path: &Path) -> json::JsonValue {
     rep.flush_for_test();
     json::parse_json(&fs::read_to_string(path).unwrap()).expect("valid JSON record")
-}
-
-#[test]
-fn model_load_reuses_the_opening_writer_through_device_release() {
-    use crate::synapse::device::tests::{mock_api, mock_device};
-    let dir = env::temp_dir().join(format!("gaudium_open_{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
-    let mut dev = mock_device(mock_api(), 0);
-    dev.live = Arc::new(LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false));
-    dev.live.set_phase("loading", "opening device");
-    let path = dev.live.path().unwrap().to_owned();
-    let writer = writer_of(&dev.live);
-    let record = read_record(&dev.live, &path);
-    assert_eq!(record.get("notes").unwrap().as_str(), Some("opening device"));
-    let model = LiveReporter::for_device(Some(&dev), Path::new("models/example"));
-    assert!(Arc::ptr_eq(&dev.live, &model));
-    assert_eq!(read_record(&model, &path).get("model").unwrap().as_str(), Some("example"));
-    drop(model);
-    assert!(path.is_file());
-    drop(dev);
-    writer.wait_retired_for_test();
-    assert!(!path.exists());
-    fs::remove_dir(dir).unwrap();
 }
 
 /// (other tests of this process may hold some too)
@@ -419,24 +398,26 @@ fn records_off_still_check_the_card_lock() {
         }
     };
 
+    let refusal = |get: &dyn Fn(&str) -> Option<OsString>| lock_refusal_in(&card_lock_dir_in(get)?, owner_in(get).as_deref());
+
     // GAUDI_LIVE=0: no records, the lock still checked
     let off = env_of(true, "dev/second");
     assert_eq!(live_dir_in(&off), None, "GAUDI_LIVE=0 turns the records off");
     assert_eq!(card_lock_dir_in(&off), Some(root.clone()));
-    let why = card_lock_refusal_in(&off).expect("another owner's record refuses the open");
+    let why = refusal(&off).expect("another owner's record refuses the open");
     assert!(why.contains("dev/first"), "{why}");
-    assert_eq!(card_lock_refusal_in(&env_of(true, "dev/first")), None, "the record's owner opens");
+    assert_eq!(refusal(&env_of(true, "dev/first")), None, "the record's owner opens");
 
     // a live directory that does not exist: no records, the lock still checked
     fs::remove_dir_all(&dir).unwrap();
     let gone = env_of(false, "dev/second");
     assert_eq!(live_dir_in(&gone), None, "a missing live directory turns the records off");
     assert_eq!(card_lock_dir_in(&gone), Some(root.clone()));
-    assert!(card_lock_refusal_in(&gone).is_some());
-    assert_eq!(card_lock_refusal_in(&env_of(false, "dev/first")), None);
+    assert!(refusal(&gone).is_some());
+    assert_eq!(refusal(&env_of(false, "dev/first")), None);
 
     // no lock directory named at all: nothing to check
-    assert_eq!(card_lock_refusal_in(&|_: &str| None), None);
+    assert_eq!(refusal(&|_: &str| None), None);
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -530,9 +511,9 @@ fn device_destination_survives_job_overrides_and_missing_environment() {
     fs::create_dir_all(&site).unwrap();
     fs::create_dir_all(&job).unwrap();
     for (live, tag) in [("1", "override"), ("0", ".hidden"), ("", "")] {
-        let mut cmd = std::process::Command::new(env::current_exe().unwrap());
+        let mut cmd = gaudium_base::process::Command::new(env::current_exe().unwrap());
         cmd.args(["--ignored", "--exact", "live_report::tests::device_child"])
-            .current_dir(&root).env_remove("GAUDIUM_LIVE_ROOT")
+            .env("GAUDIUM_TEST_DEST_ROOT", &root).env_remove("GAUDIUM_LIVE_ROOT")
             .env_remove("GAUDI_LIVE").env_remove("GAUDI_LIVE_DIR").env_remove("GAUDI_LIVE_TAG");
         if !live.is_empty() {
             cmd.env("GAUDI_LIVE_DIR", &job).env("GAUDI_LIVE", live).env("GAUDI_LIVE_TAG", tag);
@@ -549,14 +530,16 @@ fn device_destination_survives_job_overrides_and_missing_environment() {
 #[test]
 #[ignore = "invoked in a subprocess with private destination directories"]
 fn device_child() {
-    if !Path::new("site").is_dir() || !Path::new("job").is_dir() { return; }
-    assert!(!LiveReporter::for_device(None, Path::new("test")).is_enabled());
-    let rep = LiveReporter::device_in(Path::new("site"), live_dir_from_env(), false);
+    let Some(root) = env::var_os("GAUDIUM_TEST_DEST_ROOT").map(PathBuf::from) else { return; };
+    let site = root.join("site");
+    let job = root.join("job");
+    if !site.is_dir() || !job.is_dir() { return; }
+    let rep = LiveReporter::device_in(&site, live_dir_from_env(), false);
     rep.set_model("example");
     let path = rep.path().unwrap();
     assert!(!path.file_name().unwrap().to_string_lossy().starts_with('.'));
     assert_eq!(read_record(&rep, path).get("model").unwrap().as_str(), Some("example"));
-    let copy = Path::new("job").join(path.file_name().unwrap());
+    let copy = job.join(path.file_name().unwrap());
     assert_eq!(copy.exists(), env::var("GAUDI_LIVE").as_deref() == Ok("1"));
     if copy.exists() { assert_eq!(fs::read(path).unwrap(), fs::read(&copy).unwrap()); }
     let path = path.to_owned();
@@ -1118,6 +1101,62 @@ fn engines_without_progress_reports_keep_the_base_protocol_fields() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A dashboard looks at the record every few seconds. These replies start and end between two looks.
+#[test]
+fn a_decode_between_two_looks_is_named_by_the_next_record() {
+    let dir = env::temp_dir().join(format!("gaudium_published_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false);
+    let path = rep.path().unwrap().to_path_buf();
+    let phase = |r: &json::JsonValue| r.get("phase").unwrap().as_str().unwrap().to_string();
+    let decode = |r: &json::JsonValue| {
+        let p = r.get("published")?.get("decode")?;
+        Some((p.get("ts")?.as_f64()?, p.get("request_seq")?.as_u64()?, p.get("gen_tokens")?.as_u64()?))
+    };
+
+    rep.set_phase("loading", "weights");
+    read_record(&rep, &path);
+    rep.begin_request(8192, "greedy", "");
+    let first = read_record(&rep, &path);
+    assert_eq!(phase(&first), "prefill");
+    assert!(first.get("published").unwrap().get("loading").is_some());
+    assert_eq!(decode(&first), None, "nothing decoded yet");
+
+    // the reply is published while no one looks
+    rep.first_token(Some(1.0), 1);
+    rep.step(255, 0, 0);
+    rep.flush_for_test();
+    rep.end_request();
+    rep.begin_request(131072, "greedy", "");
+    let second = read_record(&rep, &path);
+    assert_eq!(phase(&second), "prefill", "the look itself misses the decode");
+    assert_eq!(second.get("pid").unwrap().as_u64(), first.get("pid").unwrap().as_u64());
+    let ts = |r: &json::JsonValue| r.get("ts").unwrap().as_f64().unwrap();
+    let (at, seq, tokens) = decode(&second).expect("the record names the published decode");
+    assert!(ts(&first) <= at && at <= ts(&second), "{} {at} {}", ts(&first), ts(&second));
+    assert_eq!((seq, tokens), (1, 256));
+
+    // a decode whose record never reached the directory is not claimed
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    rep.first_token(Some(1.0), 1);
+    rep.flush_for_test();
+    rep.end_request();
+    rep.flush_for_test();
+    fs::remove_dir(&path).unwrap();
+    assert_eq!(decode(&read_record(&rep, &path)), Some((at, 1, 256)));
+
+    drop_and_retire(rep);
+    // another opener starts with no history
+    let next = LiveReporter::in_dir(&dir, "gaudium-rust", "test", "engine", false);
+    next.begin_request(1, "greedy", "");
+    let r = read_record(&next, next.path().unwrap());
+    assert_eq!(decode(&r), None);
+    drop_and_retire(next);
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn startup_and_request_updates_are_written_by_the_worker() {
     let (root, dir) = lock_root("writer");
@@ -1169,13 +1208,88 @@ fn stalled_metadata(name: &str) -> (PathBuf, PathBuf) {
 fn block_metadata(root: &Path) {
     let meta = root.join(".meta");
     fs::remove_file(&meta).unwrap();
-    assert!(std::process::Command::new("mkfifo").arg(&meta).status().unwrap().success());
+    assert!(gaudium_base::process::Command::new("mkfifo").arg(&meta).status().unwrap().success());
 }
 
 fn read_metadata_fifo(root: &Path) -> fs::File {
     use std::os::unix::fs::OpenOptionsExt;
     const O_NONBLOCK: i32 = 0o4000;
     fs::OpenOptions::new().read(true).custom_flags(O_NONBLOCK).open(root.join(".meta")).unwrap()
+}
+
+#[test]
+fn a_stall_is_charged_to_its_part_and_to_the_update_that_waited() {
+    let (root, dir) = lock_root("stall-parts");
+    hold(&root, OWNER);
+    let rep = LiveReporter::in_dir_as(&dir, &root, Some(OWNER), false);
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    let before = writer.path_writes_for_test();
+    block_metadata(&root);
+    rep.set_phase("prefill", "holds the writer");
+    writer.wait_path_writes_for_test(before + 1); // its record is in place, the holder note blocks
+    rep.set_phase("decode", "waits for the writer");
+    let stall = Duration::from_millis(60);
+    thread::sleep(stall);
+    let _reader = read_metadata_fifo(&root);
+    rep.flush_for_test();
+
+    let tally = writer.tally_for_test.lock().unwrap().clone();
+    let (longest, _) = tally.longest.unwrap();
+    assert!(tally.slow >= 1 && longest.of(timing::Part::Holder) >= stall, "{tally:?}");
+    assert!(longest.of(timing::Part::Rename) < longest.of(timing::Part::Holder), "{tally:?}");
+    assert!(tally.forced_longest >= stall, "{tally:?}");
+    assert!(tally.oldest >= stall, "{tally:?}");
+    drop_and_retire(rep);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_slow_wake_before_a_fast_publication_is_told() {
+    let (root, dir) = lock_root("slow-wake");
+    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    let delay = Duration::from_millis(60);
+    writer.request_with_slow_wake_for_test(delay);
+    rep.flush_for_test();
+    let tally = writer.tally_for_test.lock().unwrap().clone();
+    assert!(tally.wake_longest >= delay / 2 && tally.forced_longest >= delay, "{tally:?}");
+    drop_and_retire(rep);
+    writer.wait_closed_for_test();
+    let line = writer.closing_for_test.lock().unwrap().clone();
+    assert!(line.contains("writer awake after"), "{line}");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_update_asked_for_before_the_state_is_read_counts_for_that_record() {
+    let (root, dir) = lock_root("early-update");
+    let rep = LiveReporter::in_dir(&dir, "gaudium-rust", "v0.1", "engine", false);
+    let writer = writer_of(&rep);
+    rep.flush_for_test();
+    let before = writer.tally_for_test.lock().unwrap().clone();
+    let shared = Arc::clone(rep.shared.as_ref().unwrap());
+    let target;
+    {
+        let mut st = shared.state.lock().unwrap();
+        st.phase = "prefill".into();
+        writer::request_write(&shared, true);
+        let start = Instant::now();
+        while writer.pending_for_test() > 0 {
+            assert!(start.elapsed() < writer::TEST_WATCHDOG, "the writer did not take the update");
+            thread::sleep(Duration::from_millis(1));
+        }
+        // taken, and the writer waits for the state: this one is in the same record
+        writer::request_write(&shared, true);
+        target = writer.requested_for_test();
+    }
+    writer.wait_completed_for_test(target);
+    let after = writer.tally_for_test.lock().unwrap().clone();
+    assert_eq!(after.publications, before.publications + 2, "{after:?}");
+    assert_eq!(after.forced, before.forced + 1, "the second write held no new update: {after:?}");
+    drop_and_retire(rep);
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1283,7 +1397,7 @@ fn a_detached_writer_removes_the_hbm_sidecar_before_releasing_the_owner() {
     ));
     let run = Arc::clone(&w);
     let rep = LiveReporter {
-        worker: Some(thread::spawn(move || run.run())),
+        worker: Some(gaudium_base::threads::spawn(move || run.run())),
         shared: Some(Arc::new(Shared {
             state, writer: Some(Arc::clone(&w)), sink: Mutex::new(None), model: Mutex::new(None), meter: Mutex::new(None),
         })),
@@ -1375,10 +1489,10 @@ fn stalled_exit_child() {
 fn a_blocked_writer_does_not_hold_the_process_open() {
     let (root, dir) = lock_root("stalled-exit");
     hold(&root, OWNER);
-    let mut child = std::process::Command::new(env::current_exe().unwrap())
+    let mut child = gaudium_base::process::Command::new(env::current_exe().unwrap())
         .args(["--ignored", "--exact", "live_report::tests::stalled_exit_child"])
         .env("GAUDIUM_TEST_STALLED_EXIT", &root)
-        .stdout(std::process::Stdio::piped())
+        .stdout(gaudium_base::process::Stdio::piped())
         .spawn().unwrap();
     let start = Instant::now();
     let exited = loop {
@@ -1653,4 +1767,16 @@ fn step_timed_with_records_busy_pct_and_clamps_queue_ahead() {
     assert!(busy_pct > 0.0 && busy_pct <= 100.0, "busy_pct={busy_pct}");
     drop_and_retire(rep);
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_job_tag_wins_over_the_fallback_unless_it_is_empty() {
+    use std::os::unix::ffi::OsStrExt;
+    let of = |tag: Option<OsString>| {
+        job_tag_in(&move |k| (k == "GAUDI_LIVE_TAG").then(|| tag.clone()).flatten(), "tool")
+    };
+    assert_eq!(of(Some(OsString::from("ig-20261226-1"))), "ig-20261226-1");
+    assert_eq!(of(Some(OsString::from(""))), "tool");
+    assert_eq!(of(Some(std::ffi::OsStr::from_bytes(b"bad\xff").to_os_string())), "tool");
+    assert_eq!(of(None), "tool");
 }

@@ -108,7 +108,7 @@ pub(super) const ATTENTION_BLOCKS: [Blocks; 2] = {
 
 impl LayerSpans {
     /// Bytes of the V of as many tokens as have `k` bytes of K (BF16 values take as many, FP8 values half).
-    // TODO(rusty-bends-overhaul): K and V hold the same number of elements, so the ratio is exact.
+    // TODO(proof #1217): K and V hold the same number of elements, so the ratio is exact.
     fn v_bytes(&self, k: u64) -> u64 {
         k * self.v_cache.bytes() / self.k_cache.bytes()
     }
@@ -230,7 +230,7 @@ pub(super) struct Kept {
 impl Kept {
     /// The planes `retain` asks for, each of the bytes `take` is given: the output rows of a layer take
     /// `rows`, its query block `queries`.
-    // TODO(rusty-bends-overhaul): kept planes are disjoint from every other span, and a query block is
+    // TODO(proof #1217): kept planes are disjoint from every other span, and a query block is
     // kept only for a full-attention layer.
     pub(super) fn take(retain: Retain, [rows, queries]: [u64; 2], mut take: impl FnMut(u64) -> Result<Span>) -> Result<Self> {
         if retain.query.is_some_and(|l| l >= N_LAYERS || !is_full_layer(l)) {
@@ -246,7 +246,7 @@ impl Kept {
         Ok(Self { outputs, query })
     }
 
-    // TODO(rusty-bends-overhaul): residual index 2l+2 is layer l's output and
+    // TODO(proof #1217): residual index 2l+2 is layer l's output and
     // layer l+1's input, and no other index maps to a kept plane.
     pub(super) fn residual(kept: &Option<Self>, idx: usize, rotating: [Span; 3]) -> Span {
         let plane = kept.as_ref().filter(|_| idx >= 2 && idx % 2 == 0).and_then(|k| k.output((idx - 2) / 2));
@@ -276,7 +276,7 @@ impl Kept {
 
 impl BlockScratch {
     /// Leaves the rows of a step in the planes `kept` too, those of a steered layer before its steering.
-    // TODO(rusty-bends-overhaul): every layer writes its output rows to the plane its readers take.
+    // TODO(proof #1217): every layer writes its output rows to the plane its readers take.
     pub(super) fn keep(&mut self, kept: Option<Kept>) {
         self.kept = kept;
         if let Some((layer, raw, _)) = &mut self.steer {
@@ -382,7 +382,7 @@ pub(super) const PF_SLOTS8: usize = 3;
 
 /// The slots for scores (BF16) and weights (in the format of the values) that the units of a prompt program take in turn, each
 /// of `PF_M_ATTN` rows: [`PF_SLOTS`] of both with BF16 values, [`PF_SLOTS8`] with FP8 ones.
-// TODO(rusty-bends-overhaul): the slots in use are pairwise disjoint, and `bytes` holds all of them.
+// TODO(proof #1217): the slots in use are pairwise disjoint, and `bytes` holds all of them.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PfSlots {
     scores: [Span; PF_SLOTS8],
@@ -433,7 +433,7 @@ pub(super) const DECODE_QUAD_SLOTS: usize = 4;
 /// Scratch of queries-as-rows paged attention (`engine::direct_pages::row_pipe`) for both
 /// decode (`T=1`, `T=16`) and 512-row prefill. Ping-pong score/prob/decode-partial slots are
 /// allocated in HBM by default and repointed into device SRAM at session open.
-// TODO(rusty-bends-overhaul): every span below is exactly the extent its accessor's
+// TODO(proof #1217): every span below is exactly the extent its accessor's
 // dimensions name, 128-byte aligned, and disjoint from every other span of the layout.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PagesScratch {
@@ -447,6 +447,11 @@ pub(super) struct PagesScratch {
     pub(super) stage_v: Span,
     /// Decode ping-pong BF16 scores `[256 x 4096]` each (SRAM `[0..4 MiB)`).
     pub(super) decode_scores: [Span; PF_SLOTS],
+    /// The scores of the joined launches of a one-row step over a chunk, one place for each chunk of a program: no place can be
+    /// written again head by head once a launch has read it as a whole. A program of one chunk takes the first.
+    pub(super) row_scores: [Span; DECODE_QUAD_SLOTS],
+    /// The same for the window layers of a program, each at its number in it.
+    pub(super) swa_scores: [Span; PF_SWA_FUSED],
     /// Decode ping-pong BF16 probabilities `[256 x 4096]` each (SRAM `[4..8 MiB)`).
     pub(super) decode_probs: [Span; PF_SLOTS],
     /// Decode single-assignment chunk PV256 partials `[256, 256, 8]` F32 x 4 (SRAM `[8..16 MiB)`).
@@ -484,6 +489,9 @@ pub(super) struct PagesScratch {
 
 impl PagesScratch {
     pub(super) const DECODE_SLOT_BYTES: u64 = BLOCK_Q_ROWS as u64 * PF_PAGE as u64 * 2;
+    /// The BF16 scores of one row over a chunk, and over the ring of a window layer: both K/V heads.
+    pub(super) const ROW_SCORES_BYTES: u64 = N_KV_HEADS as u64 * T1_Q_ROWS as u64 * KV_CHUNK as u64 * 2;
+    pub(super) const SWA_SCORES_BYTES: u64 = N_KV_HEADS as u64 * T1_Q_ROWS as u64 * SWA_RING as u64 * 2;
 
     /// View of the leading `kv_chunks` cursor cache lines (`[32, kv_chunks]` I32).
     pub(super) fn group_cursors_view(&self, kv_chunks: u32) -> Result<Span> {
@@ -518,24 +526,10 @@ impl PagesScratch {
         Ok(self.stage_v.subspan(page as u64 * page_bytes, page_bytes)?)
     }
 
-    /// Decode PV256 partial `[256, rows]` F32 for `(slot, page, head)`.
-    pub(super) fn decode_part_unit(&self, slot: usize, rows: u32, page: usize, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 256 * 4;
-        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
-        Ok(self.decode_ao_part[slot].subspan(idx * unit_bytes, unit_bytes)?)
-    }
-
     /// Decode PV256 partials `[256, rows, pages * 2]` F32 for `combine_vp_acc`.
     pub(super) fn decode_part_view(&self, slot: usize, rows: u32, pages: usize) -> Result<Span> {
         let bytes = pages as u64 * u64::from(N_KV_HEADS) * u64::from(rows) * 256 * 4;
         Ok(self.decode_ao_part[slot].subspan(0, bytes)?)
-    }
-
-    /// Decode softmax stats `[64, 2, rows]` F32 for `(slot, page, head)`.
-    pub(super) fn decode_stats_unit(&self, slot: usize, rows: u32, page: usize, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 128 * 4;
-        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
-        Ok(self.decode_stats[slot].subspan(idx * unit_bytes, unit_bytes)?)
     }
 
     /// Decode softmax stats `[64, 2, rows, pages * 2]` F32 for `combine_vp_acc`.
@@ -544,21 +538,9 @@ impl PagesScratch {
         Ok(self.decode_stats[slot].subspan(0, bytes)?)
     }
 
-    /// Decode SWA PV256 partial `[256, rows]` F32 for fused layer `idx`, KV head `head`.
-    pub(super) fn decode_swa_part_unit(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 256 * 4;
-        Ok(self.decode_swa_part[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
-    }
-
     /// Decode SWA PV256 partials `[256, rows, 2]` F32 for fused layer `idx`.
     pub(super) fn decode_swa_part_view(&self, idx: usize, rows: u32) -> Result<Span> {
         Ok(self.decode_swa_part[idx].subspan(0, u64::from(N_KV_HEADS) * u64::from(rows) * 256 * 4)?)
-    }
-
-    /// Decode SWA softmax stats `[64, 2, rows]` F32 for fused layer `idx`, KV head `head`.
-    pub(super) fn decode_swa_stats_unit(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 128 * 4;
-        Ok(self.decode_swa_stats[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
     }
 
     /// Decode SWA softmax stats `[64, 2, rows, 2]` F32 for fused layer `idx`.
@@ -587,7 +569,7 @@ impl PagesScratch {
     }
 
     /// The place of `(page, unit)` among the partials of a chunk: page after page.
-    // TODO(rusty-bends-overhaul): one place for each page and unit, below `PF_PAGES * PF_UNITS`.
+    // TODO(proof #1217): one place for each page and unit, below `PF_PAGES * PF_UNITS`.
     fn pf_place(page: usize, unit: u32) -> u64 {
         page as u64 * u64::from(PF_UNITS) + u64::from(unit)
     }
@@ -669,10 +651,10 @@ pub(crate) enum Drafter {
 }
 
 impl Drafter {
-    /// `asked`: the explicit choice (`--draft-fp8`); the target's format without one.
-    // TODO(rusty-bends-overhaul): an explicit choice is never replaced by the target's format.
-    pub(crate) fn resolve(present: bool, target_fp8: bool, asked: Option<bool>) -> Self {
-        match (present, asked.unwrap_or(target_fp8)) {
+    /// `fp8`: `--draft-fp8 1` names it. Without a name the drafter runs BF16, beside every format of the target.
+    // TODO(proof #1217): no format of the target decides the drafter's.
+    pub(crate) const fn resolve(present: bool, fp8: bool) -> Self {
+        match (present, fp8) {
             (false, _) => Self::Absent,
             (true, false) => Self::Bf16,
             (true, true) => Self::Fp8,
@@ -854,16 +836,14 @@ pub(crate) struct Formats {
 impl Formats {
     pub(crate) const BF16: Self = Self { weights: WeightMode::Bf16, values8: false };
 
-    /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`). Without it FP8 weights
-    /// go with FP8 values (GAUDIUM_DIRECT_FP8_VALUES=0 opts out), and BF16 or LBF16 weights keep BF16 ones.
-    // TODO(rusty-bends-overhaul): the values asked for win over the environment; FP8 ones need FP8 weights.
+    /// `asked`: the values `--kv-cache` names (`core::kv_cache::parse_kv_cache`); BF16 ones without a name.
+    // TODO(proof #1217): FP8 values are never in a load that did not name them.
     pub(super) fn resolve(weights: WeightMode, asked: Option<bool>) -> Self {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::of_words(weights, asked, || crate::engine::direct_pages::grid::opt_out(&ON, "GAUDIUM_DIRECT_FP8_VALUES"))
+        Self { weights, values8: asked == Some(true) }
     }
 
     /// The formats of the load that `spec` describes ([`super::descriptor`]).
-    // TODO(rusty-bends-overhaul): a load plans, runs and shows the formats of its one description.
+    // TODO(proof #1217): a load plans, runs and shows the formats of its one description.
     pub(crate) fn of(spec: &crate::model_spec::ModelSpec) -> Self {
         let weights = match (spec.fp8_weights, spec.lbf16_weights) {
             (true, _) => WeightMode::Fp8,
@@ -873,16 +853,12 @@ impl Formats {
         Self { weights, values8: crate::engine::fp8_values(spec) }
     }
 
-    fn of_words(weights: WeightMode, asked: Option<bool>, unasked: impl FnOnce() -> bool) -> Self {
-        Self { weights, values8: weights.is_fp8() && asked.unwrap_or_else(unasked) }
-    }
-
     pub(crate) fn fp8(self) -> bool {
         self.weights.is_fp8()
     }
 }
 
-/// A plan of a test with these weights and the values they have unasked.
+/// A plan of a test with these weights, which names FP8 values beside FP8 weights.
 #[cfg(test)]
 impl From<bool> for Formats {
     fn from(fp8: bool) -> Self {
@@ -893,7 +869,7 @@ impl From<bool> for Formats {
 #[cfg(test)]
 impl From<WeightMode> for Formats {
     fn from(weights: WeightMode) -> Self {
-        Self::resolve(weights, None)
+        Self::resolve(weights, Some(weights.is_fp8()))
     }
 }
 
@@ -940,13 +916,13 @@ impl ModelLayout {
     #[cfg(test)]
     pub(super) fn required_hbm_bytes_mode(draft: bool, fp8: bool) -> u64 {
         let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
-        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8, None), mode, None, MAX_CTX)
+        Self::required_hbm_bytes_for_ctx(Drafter::resolve(draft, fp8), mode, None, MAX_CTX)
     }
 
     /// What a drafted step writes for its [`ROWS`] rows, a span each: the target's buffers and the
     /// drafter's. Several lanes that step together have their rows in them one lane behind the other
     /// ([`super::joint`]).
-    // TODO(rusty-bends-overhaul): every span but the last ones is a whole number of cache lines for each
+    // TODO(proof #1217): every span but the last ones is a whole number of cache lines for each
     // lane, and the list has the same spans in the same order for equal formats.
     pub(super) fn block_rows(&mut self) -> Vec<&mut Span> {
         let b = &mut self.block;
@@ -1044,7 +1020,7 @@ impl ModelLayout {
         retain: Option<Retain>,
     ) -> Result<Self> {
         let mode = if fp8 { WeightMode::Fp8 } else { WeightMode::Bf16 };
-        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8, None), mode, retain, MAX_CTX)
+        Self::build_for_ctx(base, capacity, Drafter::resolve(draft, fp8), mode, retain, MAX_CTX)
     }
 
     /// `formats`: with FP8 weights the seven dense projections of every layer are FP8-143 (1 byte per weight) with a
@@ -1053,7 +1029,7 @@ impl ModelLayout {
     /// `retain`: also lay out the planes the taps read, after everything
     /// else, so every other span is where an untapped layout has it.
     /// `max_ctx`: sizes full-attention KV caches to `ceil(max_ctx / KV_CHUNK)` chunks (1..=64).
-    // TODO(rusty-bends-overhaul): prove kv_chunks = ceil(min(max_ctx, MAX_CTX) / KV_CHUNK).clamp(1, MAX_CHUNKS)
+    // TODO(proof #1217): prove kv_chunks = ceil(min(max_ctx, MAX_CTX) / KV_CHUNK).clamp(1, MAX_CHUNKS)
     // covers every admitted token in 0..max_ctx without exceeding MAX_CTX.
     #[cfg(test)]
     pub(super) fn build_for_ctx(
@@ -1091,7 +1067,7 @@ impl ModelLayout {
         let vpad = u64::from(VOCAB_PAD);
         let ctx = u64::from(MAX_CTX);
         let kv_chunks = max_ctx.min(MAX_CTX).div_ceil(KV_CHUNK).clamp(1, MAX_CHUNKS);
-        // TODO(rusty-bends-overhaul): context = min(max_ctx, MAX_CTX, kv_chunks * KV_CHUNK), so a
+        // TODO(proof #1217): context = min(max_ctx, MAX_CTX, kv_chunks * KV_CHUNK), so a
         // request is admitted against the configured context, never the rounded-up allocation.
         let context = max_ctx.min(MAX_CTX).min(kv_chunks * KV_CHUNK);
         let full_kv_len = u64::from(kv_chunks) * u64::from(KV_CHUNK);
@@ -1106,7 +1082,7 @@ impl ModelLayout {
         let rope_cos = a.alloc(bf16_bytes(ctx * dh))?;
         let rope_sin = a.alloc(bf16_bytes(ctx * dh))?;
 
-        // TODO(rusty-bends-overhaul): dense weight span bytes equal exact BF16 (2B), FP8 (1B), or
+        // TODO(proof #1217): dense weight span bytes equal exact BF16 (2B), FP8 (1B), or
         // LBF16 deterministic slab upper bound per matrix geometry.
         let dense = |n: u32, k: u32, tile_n: u32| -> Result<u64> {
             match mode {
@@ -1146,7 +1122,7 @@ impl ModelLayout {
         let kv_start = a.used;
         let ring_bytes = bf16_bytes(nkv * ring * dh);
         let sliding = (0..N_LAYERS).filter(|&l| !is_full_layer(l)).count() as u64;
-        // TODO(rusty-bends-overhaul): FP8 values take one byte an element, BF16 values two; every
+        // TODO(proof #1217): FP8 values take one byte an element, BF16 values two; every
         // V span of the layout (rings, chunks, staging) has the format `values8` names.
         let v_of = |k: u64| if values8 { k / 2 } else { k };
         let mut rings = vec![a.alloc(sliding * (ring_bytes + v_of(ring_bytes)))?];
@@ -1283,7 +1259,7 @@ impl ModelLayout {
             let dec_stats_bytes = PF_PAGES as u64 * nkv * b_rows * 128 * 4;
             let dec_acc_bytes = nkv * b_rows * dh * 4;
             let pf_acc_bytes = units * pm * dh * 4;
-            PagesScratch {
+            let mut pages = PagesScratch {
                 group_cursors: a.alloc(u64::from(MAX_CHUNKS) * CACHE_LINE)?,
                 stage_cursor: a.alloc(CACHE_LINE)?,
                 stage_k: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
@@ -1292,6 +1268,9 @@ impl ModelLayout {
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                 ],
+                // (set below)
+                row_scores: [pf_ao_flat; DECODE_QUAD_SLOTS],
+                swa_scores: [pf_ao_flat; PF_SWA_FUSED],
                 decode_probs: [
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
@@ -1338,7 +1317,21 @@ impl ModelLayout {
                 ],
                 pf_swa_part_b: a.alloc(units * pm * 256 * 4)?,
                 pf_swa_stats_b: a.alloc(units * pm * 128 * 4)?,
+            };
+            // (a writing step runs beside no prompt program, so its scores may lie where those have theirs)
+            let place = pages.pf_slots.first::<1>()[0][0];
+            let mut at = 0;
+            let mut take = |bytes: u64| {
+                at += bytes;
+                place.subspan(at - bytes, bytes)
+            };
+            for scores in &mut pages.row_scores {
+                *scores = take(PagesScratch::ROW_SCORES_BYTES)?;
             }
+            for scores in &mut pages.swa_scores {
+                *scores = take(PagesScratch::SWA_SCORES_BYTES)?;
+            }
+            pages
         };
         let pf_o_buf = a.alloc(bf16_bytes(h * pr))?;
         let pf_mlp_gate = a.alloc(bf16_bytes(inter * pr))?;
@@ -1802,15 +1795,14 @@ mod tests {
         assert!(!l.draft.present && l.draft_bytes == 0);
     }
 
+    /// The values are in FP8 when they were named, and in no other case: the weights imply nothing.
     #[test]
-    fn the_values_asked_for_win_over_the_environment() {
-        for on in [false, true] {
-            let of = |fp8, asked| Formats::of_words(fp8, asked, || on).values8;
-            assert_eq!([None, Some(false), Some(true)].map(|asked| of(WeightMode::Fp8, asked)), [on, false, true]);
-            for weights in [WeightMode::Bf16, WeightMode::Lbf16] {
-                assert_eq!([None, Some(false), Some(true)].map(|asked| of(weights, asked)), [false; 3]);
-            }
+    fn the_values_are_fp8_only_when_named() {
+        for weights in [WeightMode::Bf16, WeightMode::Fp8, WeightMode::Lbf16] {
+            let of = |asked| Formats::resolve(weights, asked).values8;
+            assert_eq!([None, Some(false)].map(of), [false; 2], "{weights:?}");
         }
+        assert!(Formats::resolve(WeightMode::Fp8, Some(true)).values8);
     }
 
     #[test]
@@ -1914,10 +1906,9 @@ mod tests {
                 assert_eq!(p_all.address() % 128, 0);
                 assert_eq!(s_all.address() % 128, 0);
                 assert!(!p_all.overlaps(s_all));
-                let last_p = pg.decode_part_unit(slot, rows, PF_PAGES - 1, N_KV_HEADS as usize - 1).unwrap();
-                assert_eq!(last_p.address() + last_p.bytes(), p_all.address() + p_all.bytes());
-                let last_s = pg.decode_stats_unit(slot, rows, PF_PAGES - 1, N_KV_HEADS as usize - 1).unwrap();
-                assert_eq!(last_s.address() + last_s.bytes(), s_all.address() + s_all.bytes());
+                // (every page and head of a chunk: 256 value columns and a pair of 64-lane statistics for each row, F32)
+                let units = PF_PAGES as u64 * u64::from(N_KV_HEADS) * u64::from(rows);
+                assert_eq!((p_all.bytes(), s_all.bytes()), (units * 256 * 4, units * 128 * 4));
             }
             assert!(!pg.decode_ao_part[0].overlaps(pg.decode_ao_part[1]));
             assert!(!pg.decode_stats[0].overlaps(pg.decode_stats[1]));

@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const FLAG: &str = "--own-card-lock";
+pub const ACCEPT_THUNK_FLAG: &str = "--accept-thunk-sha256";
+pub const ACCEPT_THUNK_ENV: &str = "GAUDIUM_ACCEPT_THUNK_SHA256";
 pub(crate) const OWNER: &str = "GAUDI_CARD_OWNER";
 pub(crate) const LOCK_DIR: &str = "GAUDI_CARDLOCK_DIR";
 /// What a card queue, or a job that it started, sets.
@@ -41,11 +43,91 @@ pub(crate) fn refusal(missing: &str) -> String {
 
 /// [`FLAG`] in front of a command that opens no card.
 pub fn no_card_command() -> String {
-    format!("{FLAG} goes in front of a command that opens the card: --serve, --generate, --embed, --fp8-calibrate, --kv-calibrate or --vision-suite")
+    format!("{FLAG} goes in front of a command that opens the card: --serve, --generate, --embed, --fp8-calibrate, --kv-calibrate, --vision-suite, --nic-selftest <image> or --doctor --on-card <kernel_dir>")
+}
+
+/// [`ACCEPT_THUNK_FLAG`] in front of a command that opens no card.
+pub fn no_card_thunk_command() -> String {
+    format!("{ACCEPT_THUNK_FLAG} goes in front of a command that opens the card: --serve, --generate, --embed, --fp8-calibrate, --kv-calibrate, --vision-suite or a card self-test")
+}
+
+fn is_sha256(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validates and merges caller-accepted `libhl-thunk.so` SHA-256 digests from CLI values and [`ACCEPT_THUNK_ENV`].
+// TODO(proof #1217): every accepted digest is 64 lowercase hexadecimal characters; malformed input is refused
+// and sets nothing.
+pub fn parse_thunk_digests(cli: &[String], env: Option<&OsStr>) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut push_list = |source: &str, raw: &str| -> Result<(), String> {
+        for part in raw.split(',') {
+            if !is_sha256(part) {
+                return Err(format!(
+                    "{source}: expected 64 lowercase hexadecimal digits (sha256sum /usr/lib/habanalabs/libhl-thunk.so), got {part:?}"
+                ));
+            }
+            if !out.iter().any(|seen| seen == part) {
+                out.push(part.to_owned());
+            }
+        }
+        Ok(())
+    };
+    for value in cli {
+        push_list(ACCEPT_THUNK_FLAG, value)?;
+    }
+    if let Some(raw) = env {
+        let text = raw.to_str().ok_or_else(|| format!("{ACCEPT_THUNK_ENV}: value is not UTF-8"))?;
+        if !text.is_empty() {
+            push_list(ACCEPT_THUNK_ENV, text)?;
+        }
+    }
+    Ok(out)
+}
+
+/// Registers validated `libhl-thunk.so` digests from CLI and [`ACCEPT_THUNK_ENV`] with `g2cf-exec`, and installs the
+/// merged list into [`ACCEPT_THUNK_ENV`] so Direct workers and child processes inherit it.
+/// Call once while the process has one thread, before any vendor library is loaded.
+pub fn install_accepted_thunks(cli: &[String]) -> Result<(), String> {
+    let digests = parse_thunk_digests(cli, std::env::var_os(ACCEPT_THUNK_ENV).as_deref())?;
+    install_parsed_thunks(&digests)
+}
+
+/// Installs already-validated `libhl-thunk.so` digests into [`ACCEPT_THUNK_ENV`] and registers them with `g2cf-exec`.
+/// Call once while the process has one thread, before any vendor library is loaded.
+pub fn install_parsed_thunks(digests: &[String]) -> Result<(), String> {
+    if digests.is_empty() {
+        return Ok(());
+    }
+    let joined = digests.join(",");
+    // SAFETY: the caller has one thread and no vendor library is loaded yet.
+    unsafe { gaudium_base::environment::install(&[(ACCEPT_THUNK_ENV, OsStr::new(&joined))])? };
+    register_accepted_thunks(digests)
+}
+
+/// Registers any `libhl-thunk.so` digests from [`ACCEPT_THUNK_ENV`] with `g2cf-exec` in a worker or standalone entry
+/// point that does not pass through front-option setup.
+pub fn accept_env_thunks() -> Result<(), String> {
+    let digests = parse_thunk_digests(&[], std::env::var_os(ACCEPT_THUNK_ENV).as_deref())?;
+    if digests.is_empty() {
+        return Ok(());
+    }
+    register_accepted_thunks(&digests)
+}
+
+fn register_accepted_thunks(digests: &[String]) -> Result<(), String> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        let refs: Vec<&str> = digests.iter().map(String::as_str).collect();
+        g2cf_exec::runtime::accept_thunk_builds(&refs).map_err(|e| format!("{ACCEPT_THUNK_FLAG}: {e}"))?;
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    let _ = digests;
+    Ok(())
 }
 
 /// Refuses a load that names its cards (`--cards`), before anything is taken.
-// TODO(rusty-bends-overhaul): a load never opens a card but the one that is locked.
+// TODO(proof #1217): a load never opens a card but the one that is locked.
 pub fn one_card(named: bool) -> Result<(), String> {
     if named {
         return Err(format!("{FLAG} holds one card, so it does not go together with --cards. Name the card with {}", probe::CARD_CONTROL_ENV));
@@ -54,7 +136,7 @@ pub fn one_card(named: bool) -> Result<(), String> {
 }
 
 /// The first sign that this machine or this job has a card queue.
-// TODO(rusty-bends-overhaul): any variable of a queue that is set, even to nothing, any installed link and any answer
+// TODO(proof #1217): any variable of a queue that is set, even to nothing, any installed link and any answer
 // but "not found" is a sign.
 fn queue_sign(get: impl Fn(&str) -> Option<OsString>, installed: &Path) -> Option<String> {
     if let Some(name) = QUEUE.into_iter().find(|name| get(name).is_some()) {
@@ -81,7 +163,7 @@ fn place(control: &CardControl) -> Result<PathBuf, String> {
     }
 }
 
-// TODO(rusty-bends-overhaul): one process at a time has the lock of a card, and no child of it inherits the lock.
+// TODO(proof #1217): one process at a time has the lock of a card, and no child of it inherits the lock.
 fn lock(place: &Path) -> Result<File, String> {
     let dir = File::open(place).map_err(|e| format!("open {}: {e}", place.display()))?;
     match dir.try_lock() {
@@ -92,7 +174,7 @@ fn lock(place: &Path) -> Result<File, String> {
 }
 
 /// Asks the driver, until nobody has the card open. Only a card that is being given back is waited for.
-// TODO(rusty-bends-overhaul): a card with an active context, and one whose driver does not answer, is never taken.
+// TODO(proof #1217): a card with an active context, and one whose driver does not answer, is never taken.
 fn free(mut ask: impl FnMut() -> Result<CardState, String>, mut pause: impl FnMut(Duration), wait: Duration) -> Result<(), String> {
     const STEP: Duration = Duration::from_millis(250);
     let mut waited = Duration::ZERO;
@@ -133,18 +215,38 @@ pub fn check_driver_library() -> Result<(), String> {
 fn unknown_library(why: &str) -> Option<String> {
     let rest = &why[why.find("unverified lib")?..];
     let reason = if rest.starts_with("unverified libhl-thunk.so") {
-        "The vendor's package compiles this library on each machine, so a new machine can have a build of its own. This \
-         version of Gaudium has no way to accept one yet (https://github.com/Josephur/Gaudium/issues/1132)"
+        if rest.contains("not accepted by the caller") {
+            let digest = rest
+                .split_once("SHA-256 ")
+                .and_then(|(_, tail)| tail.get(..64))
+                .filter(|d| is_sha256(d))
+                .unwrap_or("<sha256>");
+            format!(
+                "The vendor's package compiles this library on each machine, so a new machine can have a build of its \
+                 own. Verify that the file comes from your installed habanalabs-thunk package (the digest is the \
+                 trust), then pass {ACCEPT_THUNK_FLAG} {digest} or set {ACCEPT_THUNK_ENV}={digest} (docs/upgrading.md)"
+            )
+        } else if rest.contains("accepted by the caller") {
+            "This digest was accepted, but its version text or exported functions do not match the Intel Gaudi SDK \
+             release this version of Gaudium was tested with. Install that release (docs/upgrading.md)"
+                .into()
+        } else {
+            format!(
+                "The vendor's package compiles this library on each machine, so a new machine can have a build of its \
+                 own. Verify the file and pass {ACCEPT_THUNK_FLAG} <sha256> or set {ACCEPT_THUNK_ENV} (docs/upgrading.md)"
+            )
+        }
     } else {
         "It belongs to another release of the vendor's SDK than this version of Gaudium was tested with. Install that \
          release (docs/upgrading.md)"
+            .into()
     };
     Some(format!("the driver library is a build that this version does not know: {rest}. {reason}"))
 }
 
 /// Takes the card for this process and all it starts, for the rest of its life. Call it once, while the process has
 /// one thread, before anything asks for a grant.
-// TODO(rusty-bends-overhaul): the grant is written only by the process that has the lock, on a machine without a sign
+// TODO(proof #1217): the grant is written only by the process that has the lock, on a machine without a sign
 // of a queue, after the driver said that nobody has the card open.
 pub fn take() -> Result<(), String> {
     take_at(Path::new(crate::live_report::SITE))

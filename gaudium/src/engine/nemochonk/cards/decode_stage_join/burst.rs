@@ -4,7 +4,7 @@ use crate::engine::direct_schedule::{reissue, time_order, Queue, Work};
 use g2cf_exec::packets::dag::{Node, Operation};
 use g2cf_proto::mem_map::SRAM_BASE_ADDR;
 
-// TODO(rusty-bends-overhaul): every SRAM B panel names its actual TPC producer first, including offset readers.
+// TODO(proof #1217): every SRAM B panel names its actual TPC producer first, including offset readers.
 pub(super) fn schedule(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     let mut products = Vec::with_capacity(nodes.len());
     let mut fills = vec![false; nodes.len()];
@@ -38,7 +38,7 @@ pub(super) fn schedule(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
     reissue(nodes, &order)
 }
 
-// TODO(rusty-bends-overhaul): adjacent products with identical parents are independent. Expanding them in order preserves every reader wait and every fill's position relative to other fills.
+// TODO(proof #1217): adjacent products with identical parents are independent. Expanding them in order preserves every reader wait and every fill's position relative to other fills.
 fn burst_order<'a>(
     products: &[Option<u64>],
     fills: &[bool],

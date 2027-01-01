@@ -34,7 +34,7 @@ pub(crate) const STOPPED: &str = "stop requested while the model was loading";
 
 /// An error once SIGINT or SIGTERM asked this process to stop. A loader asks before each upload,
 /// each weight it converts and each program it prepares, so none of them starts afterwards.
-// TODO(rusty-bends-overhaul): a load starts no device work after it saw a stop request.
+// TODO(proof #1217): a load starts no device work after it saw a stop request.
 pub(crate) fn check_stop() -> std::result::Result<(), String> {
     stop_error(crate::signals::term_requested())
 }
@@ -48,7 +48,7 @@ const AHEAD: usize = 8;
 
 /// Hands `take` what `make` gives for each of `items`, in their order, on this thread. A few
 /// threads make the next ones meanwhile. The first error ends it.
-// TODO(rusty-bends-overhaul): `take` sees the results of the first items, each once and in order,
+// TODO(proof #1217): `take` sees the results of the first items, each once and in order,
 // and no more than AHEAD of them exist at a time.
 pub(crate) fn in_order<T: Sync, R: Send, E: From<String> + Send>(
     items: &[T],
@@ -84,7 +84,7 @@ pub(crate) fn in_order<T: Sync, R: Send, E: From<String> + Send>(
 
 /// `bytes` in order, in pieces of at most [`UPLOAD_CHUNK`], each with its offset. `check` is asked
 /// before every piece, and its error ends the walk.
-// TODO(rusty-bends-overhaul): the pieces cover `bytes` once, in order, up to the first refusal.
+// TODO(proof #1217): the pieces cover `bytes` once, in order, up to the first refusal.
 fn in_pieces(
     bytes: &[u8],
     check: impl Fn() -> std::result::Result<(), String>,
@@ -134,7 +134,7 @@ pub(crate) fn zero_spans(
 }
 
 /// Zero `spans` like [`zero_spans`], from the zeros `zero_tile` already holds.
-// TODO(rusty-bends-overhaul): the copies of a span cover it once, without gaps, and no other byte.
+// TODO(proof #1217): the copies of a span cover it once, without gaps, and no other byte.
 pub(crate) fn zero_from(session: &mut DagSession, zero_tile: Span, spans: impl IntoIterator<Item = Span>) -> Result<()> {
     for nodes in zero_copies(zero_tile, spans)? {
         check_stop()?;

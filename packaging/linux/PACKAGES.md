@@ -4,10 +4,13 @@ The `.deb`, `.rpm` and Arch packages hold the same files as the release archive,
 the system. Like the archive they contain **no Intel Gaudi software and no compiled kernel**:
 install the Intel Gaudi driver, firmware and SDK from Intel, then build the kernels on the host.
 
-**Most machines cannot run a model with this package yet**
-(<https://github.com/Josephur/Gaudium/issues/1132>): the vendor's package compiles the driver library on each
-machine, and the engine knows two builds of it. Some models also need Gaudium's own firmware, which is not in the
-package. `docs/upgrading.md` lists every part, the options that changed since older versions and the way back to one.
+Stock-firmware models run on the vendor's own firmware images; routed-expert models also need
+Gaudium's own firmware from G2CFirm, which is not in the package. Because the vendor's package
+compiles `libhl-thunk.so` on each machine, an unlisted build is refused at start with its SHA-256;
+verify the file comes from your installed `habanalabs-thunk` package and set
+`GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>` in `/etc/gaudium/gaudium.env` (or pass
+`--accept-thunk-sha256 <sha256>`). `docs/upgrading.md` lists every part, the options that changed
+since older versions and the way back to one.
 
 | Path | What |
 |---|---|
@@ -39,7 +42,9 @@ package. `docs/upgrading.md` lists every part, the options that changed since ol
    is reachable from other machines. `GAUDIUM_H6=auto` takes the coefficient table of the Direct
    engines from the installed `libSynapse.so`; a settings file from an older package needs that line.
    The service takes a lock of its own on the machine's one card (`--own-card-lock`). Where a card
-   queue hands out the card, set `GAUDIUM_CARD_LOCK=` (empty) there.
+   queue hands out the card, set `GAUDIUM_CARD_LOCK=` (empty) there. If the first start refuses a
+   host-compiled `libhl-thunk.so` with its SHA-256, verify the file and set
+   `GAUDIUM_ACCEPT_THUNK_SHA256=<sha256>` in `/etc/gaudium/gaudium.env`.
 4. Start the service, and at boot if wanted: `sudo systemctl enable --now gaudium`.
    `journalctl -u gaudium -f` shows the server's log; the API and the Web UI answer on port 8090.
 
@@ -51,6 +56,33 @@ before running anything else on it. Never `kill -9` (`SIGKILL`) or `docker rm -f
 card-holding process: interrupting `habanalabs` teardown can wedge a task in uninterruptible `D`
 state holding `/dev/accel/accel*` until reboot (`gaudium.service` sets `TimeoutStopSec=360` for
 clean drainage, and `gaudium --doctor` / startup preflight detects wedged `D`-state holders).
+
+## Which build this is, and the way back
+
+A release has two sets of packages. `gaudium --version` says which one is installed:
+
+| Release number | `gaudium --version` | Runs on |
+|---|---|---|
+| `1`: the release | `gaudium <version> (<commit>, OpenRattle, unproved link)` | x86-64-v3 processors |
+| `1.cargo`: the same version built with Cargo | `gaudium <version> (<commit>)` | any x86-64 processor |
+
+In an Arch package only the file name has `1.cargo`, and `pacman -Q` shows `1` for both. The two builds can need
+different glibc versions: the package manager checks it. "Unproved link" means that no proof covers the
+finished executable. On an older processor the first one
+refuses to start and names what is missing. If it misbehaves, install the other one in its place. Models,
+settings, built kernels and caches stay as they are:
+
+```bash
+sudo systemctl stop gaudium
+sudo apt install ./gaudium_<version>-1.cargo_amd64.deb       # or
+sudo dnf install ./gaudium-<version>-1.cargo.x86_64.rpm      # or
+sudo pacman -U gaudium-<version>-1.cargo-x86_64.pkg.tar.zst
+gaudium --version
+sudo systemctl start gaudium
+```
+
+To return to the release: `apt install --allow-downgrades`, `dnf downgrade` or `pacman -U` with its file. The
+next version replaces either one.
 
 ## Host prerequisites & tuning
 

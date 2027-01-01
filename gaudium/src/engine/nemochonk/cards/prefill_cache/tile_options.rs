@@ -2,7 +2,6 @@
 //! command pages are kept for, and which programs the users share.
 use crate::engine::nemochonk::cards::direct_stage::PREFILL_MIXER_CHUNK_ROWS;
 use crate::engine::nemochonk::cards::stage_loader::StageFormats;
-use crate::engine::nemochonk::experts::weights::DensePrecision;
 use crate::engine::nemochonk::experts::wide::{
     parse_prefill_slot_h, DEFAULT_PREFILL_SLOT_H, MAX_WIDE_MOE_ROWS, PREFILL_SLOT_H_ENV, V2_MAX_WIDE_MOE_ROWS,
 };
@@ -21,10 +20,10 @@ pub(crate) const LANE_TILES: [(&str, &str); 4] = [
     (SPLIT_ENV, "0"),
 ];
 
-const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
-const HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
-const ZERO_EDMA_ENV: &str = "GAUDIUM_NEMO_PREFILL_ZERO_EDMA";
-const ADAPTIVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE";
+pub(crate) const SPLIT_ENV: &str = "GAUDIUM_NEMO_PREFILL_SPLIT_MIXER";
+const RETIRED_HOIST_ENV: &str = "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS";
+const RETIRED_ZERO_EDMA_ENV: &str = "GAUDIUM_NEMO_PREFILL_ZERO_EDMA";
+pub(crate) const ADAPTIVE_ENV: &str = "GAUDIUM_NEMO_PREFILL_ADAPTIVE_TILE";
 const SHORT_TILE_ENV: &str = "GAUDIUM_NEMO_PREFILL_SHORT_TILE";
 const SHARE_LANES_ENV: &str = "GAUDIUM_NEMO_CROSS_LANE_CACHE";
 
@@ -36,21 +35,6 @@ pub(crate) const SHORT_TILE_ROWS: u32 = 512;
 /// The most pieces of 1,024 rows a tile has.
 pub(crate) const MAX_PIECES: usize = 8;
 
-/// Which hoisted mixers address the pieces of a tile in place, where the others copy each piece
-/// into a staging buffer and back.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub(crate) enum ZeroEdma {
-    #[default]
-    Off,
-    /// Every kind of mixer whose pages fit.
-    All,
-    /// The recurrent mixers alone.
-    Gdp,
-    /// As `All` up to 8K, where the programs are prepared at the start; above it only what adds at
-    /// most [`super::page_budget::AUTO_LONG_CTX_PAGES`].
-    Auto,
-}
-
 /// How a tile wider than 1,024 rows runs its mixers and dense layers. The wide experts always take
 /// the whole tile.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -60,13 +44,11 @@ pub(crate) enum MixerSplit {
     Off,
     /// One program of 1,024 rows that runs once for each piece.
     Loop,
-    /// The products that no row depends on another in run over the whole tile, outside the loop.
-    Hoisted(ZeroEdma),
 }
 
 impl MixerSplit {
     /// The pieces of a tile of `rows` when it runs in a loop.
-    // TODO(rusty-bends-overhaul): the pieces are whole, cover the tile and are at most MAX_PIECES.
+    // TODO(proof #1217): the pieces are whole, cover the tile and are at most MAX_PIECES.
     pub(crate) fn pieces(self, rows: u32) -> Option<u32> {
         let n = rows / PREFILL_MIXER_CHUNK_ROWS;
         (self != Self::Off && n > 1 && n as usize <= MAX_PIECES && rows.is_multiple_of(PREFILL_MIXER_CHUNK_ROWS))
@@ -106,7 +88,7 @@ impl Default for TileOptions {
 }
 
 impl TileOptions {
-    // TODO(rusty-bends-overhaul): a setting that needs another one is refused without it, never dropped.
+    // TODO(proof #1217): a setting that needs another one is refused without it, never dropped.
     #[cfg(test)]
     pub(super) fn parse(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
         Self::parse_in(get, None)
@@ -115,7 +97,7 @@ impl TileOptions {
     /// [`Self::parse`] with the command area of the load: `area` where the parent of a load chose
     /// it for the load it is starting, else that of the profile the process itself runs on (a
     /// worker's is the one its parent started it on).
-    // TODO(rusty-bends-overhaul): a parent plans with its choice and a worker with the patch it was
+    // TODO(proof #1217): a parent plans with its choice and a worker with the patch it was
     // started on, which is the one its parent planned with.
     pub(super) fn parse_in(get: impl Fn(&str) -> Option<String>, area: Option<u64>) -> Result<Self, String> {
         let word = |name: &str| get(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
@@ -123,13 +105,6 @@ impl TileOptions {
             None | Some("0") => Ok(false),
             Some("1") => Ok(true),
             Some(other) => Err(format!("{name} is 0 or 1, not {other:?}")),
-        };
-        let direct = match word(ZERO_EDMA_ENV).map(|v| v.to_ascii_lowercase()).as_deref() {
-            None | Some("0") => ZeroEdma::Off,
-            Some("1") => ZeroEdma::All,
-            Some("gdp") => ZeroEdma::Gdp,
-            Some("auto") => ZeroEdma::Auto,
-            Some(other) => return Err(format!("{ZERO_EDMA_ENV} is 0, 1, gdp or auto, not {other:?}")),
         };
         let pool_pages = {
             let [config, images] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH"].map(|name| get(name).map(PathBuf::from));
@@ -139,17 +114,18 @@ impl TileOptions {
         // unset: mixers in pieces, expert slots of 64 rows and the pin. A name that is set, to 0 as
         // well, keeps its meaning, and so does a load in the common area.
         let chosen = |names: &[&str]| pool_pages > POOL_PAGES && names.iter().all(|name| word(name).is_none());
-        let hoist = on(HOIST_ENV)?;
-        let pieces = on(SPLIT_ENV)? || (chosen(&[SPLIT_ENV]) && !hoist && direct == ZeroEdma::Off);
-        let split = match (pieces, hoist, direct) {
-            (true, true, direct) => MixerSplit::Hoisted(direct),
-            (_, _, direct) if direct != ZeroEdma::Off => {
-                return Err(format!("{ZERO_EDMA_ENV} needs {SPLIT_ENV}=1 and {HOIST_ENV}=1"));
+        for name in [RETIRED_HOIST_ENV, RETIRED_ZERO_EDMA_ENV] {
+            match word(name).as_deref() {
+                None | Some("0") => {}
+                Some(other) => {
+                    return Err(format!(
+                        "{name}={other:?} is retired: the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use {SPLIT_ENV}=1"
+                    ));
+                }
             }
-            (false, true, _) => return Err(format!("{HOIST_ENV}=1 needs {SPLIT_ENV}=1")),
-            (true, false, _) => MixerSplit::Loop,
-            (false, false, _) => MixerSplit::Off,
-        };
+        }
+        let pieces = on(SPLIT_ENV)? || chosen(&[SPLIT_ENV]);
+        let split = if pieces { MixerSplit::Loop } else { MixerSplit::Off };
         let short = match word(SHORT_TILE_ENV).as_deref() {
             None | Some("1024") => NEMOCHONK_TILE_ROWS,
             Some("512") => SHORT_TILE_ROWS,
@@ -177,17 +153,30 @@ impl TileOptions {
     }
 
     /// The widest tile whose load on `cards` cards takes the chained schedule without being asked:
-    /// on one card the widest one the engine admits by itself, on more cards 1,024 rows, the
-    /// widest their chain was measured with.
-    // TODO(rusty-bends-overhaul): the plan of a load and the stage that opens the card name the same
+    /// on one card (or one lane of four-card Flash with two resident widths) up to 4,096 rows,
+    /// elsewhere 1,024 rows, the widest their chain was measured with.
+    // TODO(proof #1217): the plan of a load and the stage that opens the card name the same
     // width, so a chain the plan kept scratch for is the chain the stage runs.
+    pub(crate) const fn auto_chain_rows_for(
+        &self,
+        flash_four_card: bool,
+        cards: usize,
+        lanes: usize,
+    ) -> u32 {
+        if self.two_resident() && (cards == 1 || (cards == 4 && lanes == 1 && flash_four_card)) {
+            MAX_WIDE_MOE_ROWS
+        } else {
+            NEMOCHONK_TILE_ROWS
+        }
+    }
+
     pub(crate) const fn auto_chain_rows(&self, cards: usize) -> u32 {
-        if cards == 1 && self.two_resident() { MAX_WIDE_MOE_ROWS } else { NEMOCHONK_TILE_ROWS }
+        self.auto_chain_rows_for(false, cards, 1)
     }
 
     /// The width of a prompt's tiles on cards opened with tiles of `full`, where the length of
     /// the prompt asks for `rows`: with two resident widths, one of those two.
-    // TODO(rusty-bends-overhaul): with two resident widths no prompt asks for a third one.
+    // TODO(proof #1217): with two resident widths no prompt asks for a third one.
     pub(crate) fn resident_width(&self, rows: u32, full: u32) -> u32 {
         if self.two_resident() && rows < full { NEMOCHONK_TILE_ROWS.min(full) } else { rows.min(full) }
     }
@@ -195,7 +184,7 @@ impl TileOptions {
     /// The rows a masked prompt cuts its rest into below a full tile of `full`: with two resident
     /// widths the narrow one, which is prepared at the start, so the rest never asks for a third
     /// width. Without them `None`, and the rest takes its largest power of two.
-    // TODO(rusty-bends-overhaul): `Some` only where the narrow width is resident beside a wider full one.
+    // TODO(proof #1217): `Some` only where the narrow width is resident beside a wider full one.
     pub(crate) const fn rest_rows(&self, full: u32) -> Option<usize> {
         if self.two_resident() && full > NEMOCHONK_TILE_ROWS { Some(NEMOCHONK_TILE_ROWS as usize) } else { None }
     }
@@ -209,7 +198,7 @@ impl TileOptions {
     /// was asked for is that of tiles wider than 1,024 rows, and narrower tiles keep the common one:
     /// their experts have few rows each, so slots of 64 rows are mostly padding (a tile of 1,024
     /// rows ran 280 ms with them and 247 to 251 ms with slots of 32).
-    // TODO(rusty-bends-overhaul): the height a program is built with is the one its pages and its
+    // TODO(proof #1217): the height a program is built with is the one its pages and its
     // scratch were counted with; outside the wide command area it is the one asked for.
     pub(crate) const fn slot_rows(&self, rows: u32) -> u32 {
         if self.wide_commands() > 0 && rows <= NEMOCHONK_TILE_ROWS { DEFAULT_PREFILL_SLOT_H } else { self.slot_h }
@@ -224,7 +213,7 @@ impl TileOptions {
         }
     }
 
-    // TODO(rusty-bends-overhaul): no card opens with tiles above 4,096 rows unless the experts have
+    // TODO(proof #1217): no card opens with tiles above 4,096 rows unless the experts have
     // slots of 64 rows, the mixers run in pieces and one context length is resident at a time.
     pub(crate) fn check_rows(&self, rows: u32) -> Result<(), String> {
         if rows == 0 || rows > V2_MAX_WIDE_MOE_ROWS {
@@ -239,17 +228,13 @@ impl TileOptions {
     }
 
     /// Refuses, before a card opens, the weight formats and attention settings these have no programs for.
-    // TODO(rusty-bends-overhaul): a load that runs in pieces has a program for each of its formats.
+    // TODO(proof #1217): a load that runs in pieces has a program for each of its formats.
     pub(crate) fn check_formats(&self, rows: u32, formats: &StageFormats) -> Result<(), String> {
         if self.split == MixerSplit::Off || rows <= PREFILL_MIXER_CHUNK_ROWS {
             return Ok(());
         }
         if formats.checked_tiles(rows) {
             return Err(format!("{SPLIT_ENV}=1 needs FP8 experts (GAUDIUM_NEMO_MOE_V2=1), not a load all in BF16"));
-        }
-        let bf16 = [formats.recurrent_mixers, formats.attention_mixers] == [DensePrecision::Bf16; 2];
-        if !bf16 && matches!(self.split, MixerSplit::Hoisted(_)) {
-            return Err(format!("{HOIST_ENV}=1 runs BF16 mixers only, not GAUDIUM_NEMO_MIXERS=fp8 or GAUDIUM_NEMO_FULL_FP8=1"));
         }
         Ok(())
     }
@@ -260,7 +245,7 @@ impl TileOptions {
     /// Short prompts need enough tiles to keep every card busy: twice as many as there are cards.
     /// With 512 as the short width there are only two widths, so no prompt waits for a third set
     /// of programs.
-    // TODO(rusty-bends-overhaul): a width in 512..=rows; one card or no setting keeps `rows`.
+    // TODO(proof #1217): a width in 512..=rows; one card or no setting keeps `rows`.
     pub(crate) fn prompt_width(&self, left: usize, rows: u32, cards: usize) -> u32 {
         let Some(short) = self.short_tile.filter(|_| cards > 1 && rows > SHORT_TILE_ROWS) else {
             return rows;
@@ -311,6 +296,15 @@ mod tests {
         let o = with(&[]).unwrap();
         assert_eq!((o.split, o.slot_h, o.pool_pin), (MixerSplit::Loop, 64, true));
         assert!(o.two_resident() && o.auto_chain_rows(1) == 4_096 && o.auto_chain_rows(4) == 1_024 && o.check_rows(4_096).is_ok());
+        assert_eq!(
+            (
+                o.auto_chain_rows_for(false, 1, 2),
+                o.auto_chain_rows_for(true, 4, 1),
+                o.auto_chain_rows_for(true, 4, 2),
+                o.auto_chain_rows_for(false, 4, 1),
+            ),
+            (4_096, 4_096, 1_024, 1_024)
+        );
         assert_eq!([512, 1_024, 4_096].map(|rows| o.slot_rows(rows)), [32, 32, 64]);
         // Each name that is set keeps its meaning, also when it says 0, and leaves the others chosen.
         for (name, value, want) in [
@@ -323,11 +317,6 @@ mod tests {
             let o = with(&[(name, value)]).unwrap();
             assert_eq!((o.split, o.slot_h, o.pool_pin), want, "{name}={value}");
         }
-        assert_eq!(with(&[(SPLIT_ENV, "1"), (HOIST_ENV, "1")]).unwrap().split, MixerSplit::Hoisted(ZeroEdma::Off));
-        // A setting that needs another one is refused as in the common area, never completed.
-        assert!(with(&[(HOIST_ENV, "1")]).unwrap_err().contains(SPLIT_ENV));
-        assert!(with(&[(ZERO_EDMA_ENV, "1")]).unwrap_err().contains(SPLIT_ENV));
-        assert_eq!(with(&[(HOIST_ENV, "0"), (ZERO_EDMA_ENV, "0")]).unwrap().split, MixerSplit::Loop);
         // Without the pin one width is resident, and the chain keeps its range.
         let loose = with(&[(PREFILL_POOL_PIN_ENV, "0")]).unwrap();
         assert!(!loose.two_resident() && loose.auto_chain_rows(1) == 1_024);
@@ -400,23 +389,28 @@ mod tests {
     #[test]
     fn a_setting_without_the_one_it_needs_is_refused() {
         assert_eq!(set(&[]), Ok(TileOptions::default()));
-        let (split, hoist) = ((SPLIT_ENV, "1"), (HOIST_ENV, "1"));
-        assert_eq!(set(&[split]).unwrap().split, MixerSplit::Loop);
-        for (word, direct) in [("0", ZeroEdma::Off), ("1", ZeroEdma::All), ("GDP", ZeroEdma::Gdp), ("auto", ZeroEdma::Auto)] {
-            assert_eq!(set(&[split, hoist, (ZERO_EDMA_ENV, word)]).unwrap().split, MixerSplit::Hoisted(direct));
-            for less in [vec![], vec![split], vec![hoist]] {
-                let vars: Vec<_> = less.into_iter().chain([(ZERO_EDMA_ENV, word)]).collect();
-                let refused = direct != ZeroEdma::Off || vars.contains(&hoist);
-                assert_eq!(set(&vars).is_err(), refused, "{vars:?}");
-            }
-        }
+        assert_eq!(set(&[(SPLIT_ENV, "1")]).unwrap().split, MixerSplit::Loop);
         assert!(set(&[(SHORT_TILE_ENV, "512")]).unwrap_err().contains(ADAPTIVE_ENV));
         assert_eq!(set(&[(ADAPTIVE_ENV, "1"), (SHORT_TILE_ENV, "512")]).unwrap().short_tile, Some(512));
         assert_eq!(set(&[(ADAPTIVE_ENV, "1")]).unwrap().short_tile, Some(1_024));
         assert!(set(&[(SHARE_LANES_ENV, "1")]).unwrap().share_lanes);
-        for name in [SPLIT_ENV, HOIST_ENV, ZERO_EDMA_ENV, ADAPTIVE_ENV, SHORT_TILE_ENV, SHARE_LANES_ENV, PREFILL_SLOT_H_ENV, PREFILL_POOL_PIN_ENV] {
+        for name in [SPLIT_ENV, ADAPTIVE_ENV, SHORT_TILE_ENV, SHARE_LANES_ENV, PREFILL_SLOT_H_ENV, PREFILL_POOL_PIN_ENV] {
             assert!(set(&[(name, "2")]).unwrap_err().contains(name), "{name}");
         }
+        // Retired hoisted-mixer env vars must be refused before card open (standalone or with SPLIT_MIXER=1).
+        for vars in [
+            &[(RETIRED_HOIST_ENV, "1")][..],
+            &[(SPLIT_ENV, "1"), (RETIRED_HOIST_ENV, "1")][..],
+            &[(SPLIT_ENV, "1"), (RETIRED_HOIST_ENV, "1"), (RETIRED_ZERO_EDMA_ENV, "auto")][..],
+            &[(RETIRED_ZERO_EDMA_ENV, "auto")][..],
+            &[(RETIRED_ZERO_EDMA_ENV, "1")][..],
+            &[(RETIRED_HOIST_ENV, "bogus")][..],
+        ] {
+            let err = set(vars).unwrap_err();
+            assert!(err.contains("retired"), "expected retired refusal for {vars:?}, got: {err}");
+        }
+        // Explicit "0" remains harmless (disabled).
+        assert_eq!(set(&[(RETIRED_HOIST_ENV, "0"), (RETIRED_ZERO_EDMA_ENV, "0")]).unwrap().split, MixerSplit::Off);
     }
 
     #[test]
@@ -481,7 +475,6 @@ mod tests {
         for (split, ok) in [
             (MixerSplit::Off, [true, true, true]),
             (MixerSplit::Loop, [false, true, true]),
-            (MixerSplit::Hoisted(ZeroEdma::Auto), [false, true, false]),
         ] {
             let o = TileOptions { split, ..Default::default() };
             assert_eq!([&bf16, &hybrid, &full].map(|f| o.check_formats(4_096, f).is_ok()), ok, "{split:?}");

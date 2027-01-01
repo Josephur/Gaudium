@@ -52,7 +52,7 @@ fn behind(layout: &Layout, t: u64) -> Result<Vec<Commit>> {
 impl Settle {
     /// The copies behind prompt tiles of `t` rows, for a session that may have those of other widths: all
     /// of them, or nothing changes.
-    // TODO(rusty-bends-overhaul): the copy of a whole side is there with the first width.
+    // TODO(proof #1217): the copy of a whole side is there with the first width.
     pub(super) fn add(s: &mut Session<'_, '_>, t: u64) -> Result<()> {
         use crate::engine::direct_prefix::{copy_programs, each, release};
         let model = s.buf.model.span();
@@ -97,7 +97,7 @@ impl Settle {
 
     /// Behind a full prompt tile of `t` rows: go on from it as an even lane at slot 0.
     /// `last` is the width whose tile wrote it: `t`, or the part a block of `t` rows is made of.
-    // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, and the lane
+    // TODO(proof #1217): afterwards side 0 holds the state at the lane's cursor, and the lane
     // reads slot 0.
     pub(super) fn tile(&self, s: &mut DagSession, lane: &mut Lane, t: usize, last: usize) -> Result<()> {
         let (_, rows) = self.rows.iter().find(|(w, _)| *w == last).ok_or("no state copy for this prompt tile")?;
@@ -111,7 +111,7 @@ impl Settle {
 
     /// The last tile of a prompt has `lane.slot + 1` rows of it: go on from there as [`Self::tile`]
     /// does. A slot of its own has no program: its few rows go through the host.
-    // TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, as behind
+    // TODO(proof #1217): afterwards side 0 holds the state at the lane's cursor, as behind
     // a full tile.
     pub(super) fn short(&self, s: &mut DagSession, model: ResidentBuffer, layout: &Layout, lane: &mut Lane) -> Result<()> {
         if !lane.odd || lane.slot >= lane.prev || lane.prev as u64 > RING {
@@ -121,7 +121,7 @@ impl Settle {
     }
 
     /// Turns an odd lane even, its slots as they are.
-    // TODO(rusty-bends-overhaul): only the parity changes: side 0 becomes the side 1 the lane read.
+    // TODO(proof #1217): only the parity changes: side 0 becomes the side 1 the lane read.
     pub(super) fn turn(&self, s: &mut DagSession, lane: &mut Lane) -> Result<()> {
         if lane.odd {
             // An odd step reads side 1: that side holds the lane's state.
@@ -134,7 +134,7 @@ impl Settle {
 
 /// `(from, to, bytes)` of the convolution states of a lane at slot `slot` of side `odd`, up to 64 rows into
 /// its step, and where an even step at slot 0 reads them.
-// TODO(rusty-bends-overhaul): every convolution state once, from the side the lane reads, and no place that
+// TODO(proof #1217): every convolution state once, from the side the lane reads, and no place that
 // is written is read later.
 fn ahead_of(layout: &Layout, odd: bool, slot: usize) -> Result<Vec<(u64, u64, u64)>> {
     let mut out = Vec::new();
@@ -148,7 +148,7 @@ fn ahead_of(layout: &Layout, odd: bool, slot: usize) -> Result<Vec<(u64, u64, u6
 
 /// Settles a lane behind narrow blocks or a part of a tile: even, at slot 0. It has no program of its own;
 /// a few rows go through the host.
-// TODO(rusty-bends-overhaul): afterwards side 0 holds the state at the lane's cursor, as behind a full tile.
+// TODO(proof #1217): afterwards side 0 holds the state at the lane's cursor, as behind a full tile.
 pub(super) fn ahead(s: &mut DagSession, model: ResidentBuffer, layout: &Layout, lane: &mut Lane) -> Result<()> {
     if lane.slot >= lane.prev || lane.prev as u64 > RING {
         return Err("only a lane behind a step of up to 64 rows settles by itself".into());

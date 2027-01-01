@@ -1,11 +1,11 @@
-//! Rust Shell wrappers for tensor alignment, channel permutation, kernel-baked dimension
-//! validation, ViT patch grids, draft-tree bounds, and lane state-block relocation.
+//! Wrappers for tensor alignment, channel permutation, kernel-baked dimension
+//! validation, ViT patch grids, and lane state-block relocation.
 //!
-//! All predicates and bounds math delegate directly to `verified/tensor_bounds.bend`.
+//! All predicates and bounds math delegate directly to `gaudium/decisions/src/tensor_bounds.rs`.
 
-use crate::verified::{
+use crate::decisions::{
     align128, gdn_dims_valid, gqa_dims_valid, hidden_dims_valid, kv8_vpos, kv8_vpos128,
-    lane128, lane256, moe_dims_valid, tree_node_valid, tree_shape_bounds_valid,
+    lane128, lane256, moe_dims_valid,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,16 +28,6 @@ pub enum ShapeError {
         n_experts: u64,
         top_k: u64,
         expert_ff: u64,
-    },
-    InvalidTreeShape {
-        n_nodes: u64,
-        spine: u64,
-    },
-    InvalidTreeNode {
-        idx: u64,
-        parent: u64,
-        depth: u64,
-        rank: u64,
     },
 }
 
@@ -114,70 +104,10 @@ pub fn validate_moe(n_experts: u64, top_k: u64, expert_ff: u64) -> Result<(), Sh
     }
 }
 
-/// Draft-tree node metadata matching `dtree::Node`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TreeNodeSpec {
-    pub parent: u64,
-    pub depth: u64,
-    pub rank: u64,
-}
-
-/// Validates a speculative caterpillar draft tree against verified node/depth/bitmask bounds.
-pub fn validate_draft_tree(
-    nodes: &[TreeNodeSpec],
-    spine: u64,
-    max_nodes: u64,
-    max_depth: u64,
-    topk: u64,
-) -> Result<(), ShapeError> {
-    let n_nodes = nodes.len() as u64;
-    if !tree_shape_bounds_valid(n_nodes, spine, max_nodes, max_depth, topk) {
-        return Err(ShapeError::InvalidTreeShape { n_nodes, spine });
-    }
-    // Root node 0 must be at depth 0, rank 0
-    if nodes[0].depth != 0 || nodes[0].rank != 0 {
-        return Err(ShapeError::InvalidTreeNode {
-            idx: 0,
-            parent: nodes[0].parent,
-            depth: nodes[0].depth,
-            rank: nodes[0].rank,
-        });
-    }
-    for (idx, node) in nodes.iter().enumerate().skip(1) {
-        let parent_idx = node.parent as usize;
-        if parent_idx >= idx {
-            return Err(ShapeError::InvalidTreeNode {
-                idx: idx as u64,
-                parent: node.parent,
-                depth: node.depth,
-                rank: node.rank,
-            });
-        }
-        let parent_depth = nodes[parent_idx].depth;
-        if !tree_node_valid(
-            idx as u64,
-            node.parent,
-            node.depth,
-            parent_depth,
-            node.rank,
-            spine,
-            topk,
-        ) {
-            return Err(ShapeError::InvalidTreeNode {
-                idx: idx as u64,
-                parent: node.parent,
-                depth: node.depth,
-                rank: node.rank,
-            });
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verified::align_up;
+    use crate::decisions::align_up;
 
     #[test]
     fn alignment_bounds() {
@@ -255,96 +185,5 @@ mod tests {
         assert!(validate_hidden(5120, 248_321).is_err());
         assert!(validate_moe(0, 8, 512).is_err());
         assert!(validate_moe(256, 16, 512).is_err()); // ek > 12
-    }
-
-    #[test]
-    fn draft_tree_validation_mirrors_tree_manager_test() {
-        // Shape "4:1-4@2": 5 spine nodes (0..=4) + 4 leaves (5..=8)
-        let mut t = vec![
-            TreeNodeSpec {
-                parent: 0,
-                depth: 0,
-                rank: 0,
-            },
-            TreeNodeSpec {
-                parent: 0,
-                depth: 1,
-                rank: 0,
-            },
-            TreeNodeSpec {
-                parent: 1,
-                depth: 2,
-                rank: 0,
-            },
-            TreeNodeSpec {
-                parent: 2,
-                depth: 3,
-                rank: 0,
-            },
-            TreeNodeSpec {
-                parent: 3,
-                depth: 4,
-                rank: 0,
-            },
-            TreeNodeSpec {
-                parent: 0,
-                depth: 1,
-                rank: 1,
-            },
-            TreeNodeSpec {
-                parent: 1,
-                depth: 2,
-                rank: 1,
-            },
-            TreeNodeSpec {
-                parent: 2,
-                depth: 3,
-                rank: 1,
-            },
-            TreeNodeSpec {
-                parent: 3,
-                depth: 4,
-                rank: 1,
-            },
-        ];
-        validate_draft_tree(&t, 4, 32, 8, 4).unwrap();
-
-        // Child of a leaf (parent == 5 >= spine 4) is rejected
-        t.push(TreeNodeSpec {
-            parent: 5,
-            depth: 2,
-            rank: 0,
-        });
-        assert!(validate_draft_tree(&t, 4, 32, 8, 4).is_err());
-
-        // Self-parent is rejected
-        let cyclic = vec![
-            TreeNodeSpec {
-                parent: 0,
-                depth: 0,
-                rank: 0,
-            },
-            TreeNodeSpec {
-                parent: 1,
-                depth: 1,
-                rank: 0,
-            },
-        ];
-        assert!(validate_draft_tree(&cyclic, 1, 32, 8, 4).is_err());
-
-        // Exceeding adapter max_nodes (32 for u32 ancestor bitmask) is rejected
-        let mut oversized = vec![TreeNodeSpec {
-            parent: 0,
-            depth: 0,
-            rank: 0,
-        }];
-        for i in 1..33u64 {
-            oversized.push(TreeNodeSpec {
-                parent: i - 1,
-                depth: i,
-                rank: 0,
-            });
-        }
-        assert!(validate_draft_tree(&oversized, 32, 32, 32, 4).is_err());
     }
 }

@@ -54,10 +54,13 @@ pub use mtp::WideMtpSchedule;
 pub use mtp_inline::emit_bf16_sram_mtp_moe_inline;
 pub use paired_v2::check_v2_overlap;
 pub use plan::{WideMoeScratchLayout, WidePlan};
+pub(crate) use plan_v2::{session_mme_pair_caps, v2_compact_mme_from_env};
 pub use plan_v2::{
-    estimate_v2_moe_block_pages, parse_prefill_slot_h,
-    v2_fp8_128_short_rows_active, V2ScratchLayout, V2WidePlan, DEFAULT_PREFILL_SLOT_H,
-    PREFILL_SLOT_H_ENV, SUPPORTED_PREFILL_SLOT_H, V2_MAX_WIDE_MOE_ROWS, V2_SRAM_BANK_MAX_BYTES,
+    estimate_v2_moe_block_pages, parse_prefill_slot_h, parse_v2_compact_mme_env,
+    v2_compact_route_reason, v2_fp8_128_short_rows_active, v2_fp8_compact_128_short_rows_active,
+    V2ScratchLayout, V2WidePlan, DEFAULT_PREFILL_SLOT_H, PREFILL_SLOT_H_ENV,
+    SUPPORTED_PREFILL_SLOT_H, V2_COMPACT_MIN_ROWS, V2_COMPACT_MME_ENV, V2_MAX_WIDE_MOE_ROWS,
+    V2_SRAM_BANK_MAX_BYTES,
 };
 pub use schedule::{V2JoinedInput, V2JoinedOutput, WideMoeSchedule};
 pub use sram::{ExpertSramMap, ExpertSramUser, SramPhase, SramReservation};
@@ -68,7 +71,7 @@ use g2cf_exec::arena::Span;
 /// Maximum token rows per unified wide MoE pass (`WidePlan` / `V2WidePlan` / `WideMoeSchedule`).
 /// Supports canonical `1,024` as well as opt-in large-tile prefill (`2,048` and `4,096`) while
 /// keeping `slot_rows <= 32` (`m_fp8 <= 64`) for 0-bit-exact arithmetic across every width.
-// TODO(rusty-bends-overhaul): every pooled tensor view and V2 slot_meta index for
+// TODO(proof #1217): every pooled tensor view and V2 slot_meta index for
 // rows <= MAX_WIDE_MOE_ROWS fits within V2_MAX_SLOTS (2048), MAX_COMPACT_TRAINS_TOTAL (480),
 // and signed 32-bit TPC tensor coordinates.
 pub const MAX_WIDE_MOE_ROWS: u32 = 4_096;

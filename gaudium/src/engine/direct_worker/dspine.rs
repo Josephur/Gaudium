@@ -5,10 +5,10 @@ use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{direct_owner, listed_pick, mem_report::MemReport, rope::RopeScaling, qwen3::{self, direct as ds}},
-    synapse::ffi::SynDataType,
+    graph::DataType,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
-use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod};
+use crate::engine::shared::spec::{DraftTokens, SpecInfo, SpecConfig, SpecMethod};
 use std::{collections::VecDeque, path::PathBuf};
 
 const MAX_CTX: usize = 1_048_576;
@@ -46,7 +46,7 @@ impl Kind {
         }
     }
 
-    // TODO(rusty-bends-overhaul): the first token consumes the last prompt
+    // TODO(proof #1217): the first token consumes the last prompt
     // row. Every later block stays within this owner's admitted draft set.
     fn valid_block(self, pos: usize, pin: u64, drafted: u64, emitted: u64) -> bool {
         if pos == 0 || pin == 0 {
@@ -57,7 +57,7 @@ impl Kind {
             && (1..=drafted + 1).contains(&emitted)
     }
 
-    // TODO(rusty-bends-overhaul): only the last token of the request may come
+    // TODO(proof #1217): only the last token of the request may come
     // from an adaptive DFlash2 step without drafts, and no preview precedes it.
     fn plain_end(self, pin: u64, left: usize, drafted: u64, previewed: bool) -> bool {
         self == Self::DFlash2 && pin == u64::MAX && left == 1 && drafted == 0 && !previewed
@@ -121,6 +121,23 @@ pub(crate) fn preflight_dspine(h6: &Path, profile: &Path, routed: bool) -> Resul
     ds::preflight(profile, routed)
 }
 
+/// What the one lane of `cfg` drafts with: whether that is a DFusion seed, the drafter's folder, the widths and
+/// the source of the blocks, with the model as it is loaded.
+#[allow(clippy::type_complexity)]
+fn drafting(cfg: &EngineConfig) -> Result<(bool, PathBuf, Vec<u64>, ModelSpec, Source), String> {
+    // A DFusion seed names no drafter: the child loads the target alone.
+    let seed = matches!(cfg.spec.as_ref().map(|s| &s.method), Some(SpecMethod::DFusion));
+    Ok(if seed {
+        let (width, model) = ds::seed_descriptor(cfg)?;
+        (true, PathBuf::new(), vec![width], model, Source::Seed)
+    } else if cfg.spec.is_none() {
+        (false, PathBuf::new(), vec![], ds::plain_descriptor(cfg)?, Source::Seed)
+    } else {
+        let (draft, widths, model, block) = ds::descriptor(cfg)?;
+        (false, draft.to_owned(), widths, model, Source::Block { method: block.method(), fp8: block.fp8() })
+    })
+}
+
 pub(crate) fn start_dspine(
     cfg: &EngineConfig,
     h6: &Path,
@@ -134,20 +151,7 @@ pub(crate) fn start_dspine(
         Some(profile) => preflight_dspine(h6, profile, crate::engine::model_spec(&cfg.model_dir)?.is_moe())?,
         None => drop(coefficients(h6)?),
     }
-    // A DFusion seed names no drafter: the child loads the target alone.
-    let seed = matches!(
-        cfg.spec.as_ref().map(|s| &s.method),
-        Some(SpecMethod::DFusion)
-    );
-    let (draft, widths, model, source) = if seed {
-        let (width, model) = ds::seed_descriptor(cfg)?;
-        (PathBuf::new(), vec![width], model, Source::Seed)
-    } else if cfg.spec.is_none() {
-        (PathBuf::new(), vec![], ds::plain_descriptor(cfg)?, Source::Seed)
-    } else {
-        let (draft, widths, model, block) = ds::descriptor(cfg)?;
-        (draft.to_owned(), widths, model, Source::Block { method: block.method(), fp8: block.fp8() })
-    };
+    let (seed, draft, widths, model, source) = drafting(cfg)?;
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
@@ -199,7 +203,7 @@ pub(crate) fn start_dspine(
         tapped: plan.is_some(),
     };
     let worker = spawn(cfg, model, h6, profile, lease, taps, client)?;
-    // TODO(rusty-bends-overhaul): accept only an exact itemized match
+    // TODO(proof #1217): accept only an exact itemized match
     // for one whole program set previously admitted by the parent.
     let total = worker.total()?;
     let expected = allocated_plan(&plans, worker.ledger, total)
@@ -263,9 +267,9 @@ impl Client {
         fusion::send_vision(w, cfg)?;
         w.ids(&self.widths.iter().map(|&x| x as i32).collect::<Vec<_>>())?;
         w.tag(self.seed as u8)?;
-        // TODO(rusty-bends-overhaul): the worker loads a DFlash2 drafter in the format the parent planned.
+        // TODO(proof #1217): the worker loads a drafter in the format the parent planned.
         w.tag(matches!(self.source, Source::Block { method: "dflash2", .. }) as u8)?;
-        w.tag(matches!(self.source, Source::Block { method: "dflash2", fp8: true }) as u8)?;
+        w.tag(matches!(self.source, Source::Block { fp8: true, .. }) as u8)?;
         w.path(cfg.step.draft_fp8_act.as_deref().unwrap_or(Path::new("")))?;
         w.send(self.park.0)?;
         w.send(self.park.1)?;
@@ -304,8 +308,8 @@ impl Client {
             tree: None,
             drafter_matrix: match self.source {
                 Source::Seed => None,
-                Source::Block { fp8: true, .. } => Some(SynDataType::Fp8_143),
-                Source::Block { .. } => Some(SynDataType::Bf16),
+                Source::Block { fp8: true, .. } => Some(DataType::Fp8_143),
+                Source::Block { .. } => Some(DataType::Bf16),
             },
         })
     }
@@ -351,23 +355,22 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
         return Err(bad("invalid Direct context"));
     }
     direct_owner::recv_weight_files(w, cfg)?;
-    // TODO(rusty-bends-overhaul): the worker loads the positions the parent planned.
+    // TODO(proof #1217): the worker loads the positions the parent planned.
     cfg.rope_scaling = RopeScaling::of_words([w.recv()?, w.recv()?]).ok_or_else(|| bad("invalid worker positions"))?;
     cfg.prefix_slots = u64::from(w.flag()?);
-    // TODO(rusty-bends-overhaul): the worker loads the prompt tiles the parent planned.
+    // TODO(proof #1217): the worker loads the prompt tiles the parent planned.
     cfg.direct_tall = Some(w.flag()?);
     let images = w.flag()?;
     fusion::recv_vision(w, cfg)?;
     let ks = w.recv_ids(2)?;
     let (seed, dflash2, draft_fp8) = (w.flag()?, w.flag()?, w.flag()?);
-    if draft_fp8 && !dflash2 {
+    let draft_act = w.recv_path()?;
+    // TODO(proof #1217): an owner opened without a width has no drafter and no head.
+    let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
+    if draft_fp8 && (plain || seed) {
         return Err(bad("a drafter format without its drafter"));
     }
-    // (a DSpine drafter's follows its files, which the worker reads as the parent did)
-    cfg.step.draft_fp8 = dflash2.then_some(draft_fp8);
-    let draft_act = w.recv_path()?;
-    // TODO(rusty-bends-overhaul): an owner opened without a width has no drafter and no head.
-    let plain = ks.is_empty() && !seed && draft_model.as_os_str().is_empty();
+    cfg.step.draft_fp8 = (!plain && !seed).then_some(draft_fp8);
     if !draft_act.as_os_str().is_empty() && (plain || seed || dflash2) {
         return Err(bad("a drafter FP8 table without a DSpine drafter"));
     }
@@ -375,7 +378,7 @@ pub(super) fn configure(w: &mut Link, cfg: &mut EngineConfig) -> io::Result<bool
     if !plain && !matches!(ks.as_slice(), [7] | [15] | [15, 7]) || dflash2 && (seed || ks != [7]) {
         return Err(bad("invalid worker draft widths"));
     }
-    // TODO(rusty-bends-overhaul): a seed owner is opened with one width and
+    // TODO(proof #1217): a seed owner is opened with one width and
     // no drafter path, and can never load a drafter checkpoint.
     let method = if seed {
         if ks.len() != 1 || !draft_model.as_os_str().is_empty() {
@@ -531,7 +534,7 @@ fn recv_report(w: &mut Link, r: &mut GenReport, steps: u64) -> io::Result<(Optio
     r.park = w.recv_park()?;
     let prefix = w.recv_prefix()?;
     r.host_tier = prefix.and_then(|p| p.tier());
-    // TODO(rusty-bends-overhaul): all returned rows after the first are
+    // TODO(proof #1217): all returned rows after the first are
     // either target anchors or accepted proposals in the reported launches.
     if r.launches != steps
         || r.draft_accepted > r.drafted
@@ -601,7 +604,7 @@ impl Remote {
         w.flush()?;
         let adjusted = w.recv_words(MAX_WIDTH)?;
         let vocab = w.vocab();
-        // TODO(rusty-bends-overhaul): the parent may choose only members of
+        // TODO(proof #1217): the parent may choose only members of
         // the corresponding candidate set and cannot replace the anchor.
         if adjusted[0] != ids[0]
             || adjusted[1..]
@@ -614,7 +617,7 @@ impl Remote {
         ids.copy_from_slice(&adjusted);
         Ok(())
     }
-    // TODO(rusty-bends-overhaul): one bounded request per verify step. The
+    // TODO(proof #1217): one bounded request per verify step. The
     // answer has exactly the requested rows or an explicit anchor-only
     // decision. Only a verifier that supports switching can take the latter.
     /// The next chain of a seed verifier, anchor first, from the parent's
@@ -757,6 +760,7 @@ impl Remote {
             if !matches!(pin, 0 | u64::MAX) && !kind.supports(pin) {
                 return Err(bad("invalid Direct block width"));
             }
+            let draft_tokens = DraftTokens::of_word(w.recv()?).ok_or_else(|| bad("an unknown number of draft tokens"))?;
             if w.flag()? {
                 let home = w.count(crate::engine::multi_card::rotation::MAX_CARDS)?;
                 sampler.together = Some(crate::engine::multi_card::Together { home, goes_on: w.flag()?, number: w.recv()? });
@@ -781,7 +785,9 @@ impl Remote {
                 extra_eos_ids,
                 insight,
                 non_speculative: pin == 0,
-                spec_k: kind.supports(pin).then_some(pin),
+                // (a worker that knows the number of drafts finds the width itself)
+                spec_k: (kind.supports(pin) && draft_tokens == DraftTokens::Auto).then_some(pin),
+                draft_tokens,
                 ..sampler
             };
             // The SCAL thread performs the synchronous grouped send. There
@@ -867,12 +873,17 @@ impl Client {
             Kind::DFlash2 => {
                 let (mut widths, limit) = dflash_widths_at(prompt, p, self.max_ctx)?;
                 if self.widths.is_empty() {
-                    // TODO(rusty-bends-overhaul): an owner without a drafter is never asked for a draft.
+                    // TODO(proof #1217): an owner without a drafter is never asked for a draft.
                     if p.spec_k.or(p.force_draft_k).is_some_and(|k| k != 0) {
                         return Err("this model is loaded without a drafter: it runs at K=0".into());
                     }
+                    p.draft_tokens.check(0)?;
                     widths.clear();
-                } else if self.seed {
+                } else if !widths.is_empty() && p.draft_tokens != DraftTokens::Auto {
+                    // (a load of one width, or of the learned head, has no other)
+                    widths = p.draft_tokens.widths(&self.widths)?;
+                }
+                if self.seed && !self.widths.is_empty() {
                     if !p.dfusion.as_ref().is_some_and(|tap| tap.active) {
                         widths.clear();
                     } else if !widths.is_empty() {
@@ -1044,6 +1055,7 @@ impl Client {
         w.tag((p.insight.is_some() && !suppress_insight) as u8)?;
         w.send(base)?;
         w.send(pin)?;
+        w.send(p.draft_tokens.word())?;
         w.tag(p.together.is_some() as u8)?;
         if let Some(t) = p.together {
             w.send(t.home as u64)?;
@@ -1062,6 +1074,8 @@ impl Client {
         let mut pending_row = None;
         let mut step = 0;
         let mut total_drafted = 0;
+        // The drafts of a block that may count.
+        let most = p.draft_tokens.most();
         let mut preview_width = None;
         let mut received_lattice = false;
         // The chain this parent supplied for the seed step now in flight.
@@ -1145,7 +1159,7 @@ impl Client {
                     tap.charge(readout.saturating_add(began.elapsed()));
                     received_lattice = true;
                 }
-                // TODO(rusty-bends-overhaul): one chain per verify step, built
+                // TODO(proof #1217): one chain per verify step, built
                 // from the committed prefix, before any of its rows is picked.
                 SEED if self.seed
                     && pin != 0
@@ -1202,7 +1216,7 @@ impl Client {
                     }
                 }
                 PREFILL if pos == 0 => {
-                    // TODO(rusty-bends-overhaul): cached rows are a fixed prefix of
+                    // TODO(proof #1217): cached rows are a fixed prefix of
                     // every monotonically advancing progress event in this job.
                     let n = w.count(prompt.len())?;
                     let cached = w.count(n)?;
@@ -1230,7 +1244,7 @@ impl Client {
                         .as_ref()
                         .ok_or_else(|| bad("unsolicited Direct preview"))?;
                     let inputs = w.recv_ids(MAX_WIDTH)?;
-                    // TODO(rusty-bends-overhaul): a preview is a whole verify block
+                    // TODO(proof #1217): a preview is a whole verify block
                     // beginning at the last committed token of this request.
                     let k = inputs.len().saturating_sub(1) as u64;
                     if !self.kind.valid_block(pos, pin, k, 1)
@@ -1240,7 +1254,7 @@ impl Client {
                     {
                         return Err(bad("invalid Direct preview"));
                     }
-                    tap.preview_inputs(&inputs, (limit - pos) as u64);
+                    tap.preview_inputs(&inputs[..inputs.len().min(most.saturating_add(1))], (limit - pos) as u64);
                     preview_width = Some(k);
                 }
                 SHORTLIST
@@ -1354,7 +1368,7 @@ impl Client {
                         && pin != 0
                         && pos > 0
                         && prompt.len() as u64 + pos as u64 - 1 + pin.min(7) >= self.max_ctx;
-                    // TODO(rusty-bends-overhaul): a single-row seed step
+                    // TODO(proof #1217): a single-row seed step
                     // needs the parent's explicit decision, never a missing
                     // preview, and can commit just one target token.
                     let single = self.seed && chain.as_ref().is_some_and(|ids| ids.len() == 1);
@@ -1370,13 +1384,14 @@ impl Client {
                         return Err(bad("Direct preview disagrees with verified width"));
                     }
                     if !self.kind.valid_block(pos, expected, drafted, emitted)
+                        || pos > 0 && ids.len() > most.saturating_add(1)
                         || pos + ids.len() > limit
                         || ids.iter().any(|&i| i < 0 || i as usize >= w.vocab())
                         || rows && picked.len() != ids.len()
                     {
                         return Err(bad("unexpected committed row count"));
                     }
-                    // TODO(rusty-bends-overhaul): a seed owner verifies only the
+                    // TODO(proof #1217): a seed owner verifies only the
                     // chain this parent supplied. Each committed row before the
                     // last is one of its accepted proposals, in order.
                     let needs_chain = self.seed
@@ -1446,8 +1461,9 @@ impl Client {
                     // Publish after its probes and token callbacks, before the
                     // next launch can replace the pending Radar map.
                     if pos != 0 {
-                        total_drafted += drafted;
-                        live.step(emitted, drafted, emitted - 1);
+                        let counted = drafted.min(most as u64);
+                        total_drafted += counted;
+                        live.step(emitted, counted, emitted - 1);
                     }
                     send_ack(w, control(), &self.steer, &mut steer_state)?;
                 }
@@ -1491,7 +1507,7 @@ fn q4_needs_row(p: &GenParams) -> bool {
     p.temperature > 0. || p.host_picked() || p.logprobs.is_some() || p.force_tokens.is_some()
 }
 
-// TODO(rusty-bends-overhaul): ordinary seeded sampling can verify a block
+// TODO(proof #1217): ordinary seeded sampling can verify a block
 // in order. Never advance grammar, penalties or forced-token state past a pick.
 #[cfg(test)]
 fn dflash_widths(prompt: &[i32], p: &GenParams) -> Result<(Vec<u64>, usize), String> {
@@ -1509,8 +1525,13 @@ fn dflash_widths_at(
     // A host-picked request (penalties, logit_bias, a grammar) keeps the drafter, and so does one
     // that asks for log probabilities: the parent picks and scores each verified row in order
     // with the request's picker, and the block stops at the first draft that differs from its pick.
+    let named = p.draft_tokens != DraftTokens::Auto;
+    if named && pin.is_some() {
+        return Err("a pinned Direct DFlash2 width beside a number of draft tokens".into());
+    }
     let plain = p.force_tokens.is_some()
         || p.non_speculative
+        || p.draft_tokens == DraftTokens::Off
         || p.k0_plain
         || pin == Some(0);
     if pin.is_some_and(|k| k != 0 && (plain || !Kind::DFlash2.supports(k))) {
@@ -1520,7 +1541,7 @@ fn dflash_widths_at(
     base.ghost = None;
     base.spec_k = None;
     base.force_draft_k = None;
-    // TODO(rusty-bends-overhaul): parent-side DFlash2 width selection accepts steering after
+    // TODO(proof #1217): parent-side DFlash2 width selection accepts steering after
     // Client::generate validates that this load was started with --steer.
     base.steer = None;
     let budget = decode::step::admit_at(prompt, &base, max_ctx)?;
@@ -1529,19 +1550,19 @@ fn dflash_widths_at(
     } else if let Some(k) = pin {
         vec![k]
     } else {
-        vec![1, 3, 7]
+        p.draft_tokens.widths(&[1, 3, 7])?
     };
     Ok((widths, budget.max_new() as usize))
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::prompt_store::{self, SaveAt};
 
     #[test]
     fn memory_search_skips_smaller_pools_and_checks_the_full_ledger() {
-        use crate::verified::HbmCat::{CatOther, CatScratch};
+        use crate::decisions::HbmCat::{CatOther, CatScratch};
         let plans = [1, 4].map(|pages| {
             let mut r = MemReport::new();
             r.add(CatScratch, "step", "values", 4096);
@@ -1560,6 +1581,13 @@ mod tests {
     fn dflash_admission_keeps_the_drafter_for_every_row_the_parent_picks() {
         let mut p = GenParams::default();
         assert_eq!(dflash_widths(&[3], &p).unwrap().0, [1, 3, 7]);
+        for (named, widths) in [(DraftTokens::Fixed(2), &[3][..]), (DraftTokens::UpTo(4), &[1, 3, 7]), (DraftTokens::UpTo(2), &[1, 3]), (DraftTokens::Off, &[])] {
+            p.draft_tokens = named;
+            assert_eq!(dflash_widths(&[3], &p).unwrap().0, widths, "{named}");
+        }
+        p.draft_tokens = DraftTokens::Fixed(8);
+        assert!(dflash_widths(&[3], &p).is_err());
+        p.draft_tokens = DraftTokens::Auto;
         for k in [1, 3, 7] {
             p.spec_k = Some(k);
             assert_eq!(dflash_widths(&[3], &p).unwrap().0, [k]);
@@ -1675,6 +1703,7 @@ mod tests {
             assert!(!w.flag().unwrap()); // no taps
             assert_eq!(w.recv().unwrap(), 0);
             assert_eq!(w.recv().unwrap(), u64::MAX);
+            assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
             assert!(!w.flag().unwrap()); // read by this card alone
             if capture {
                 assert_eq!(w.recv().unwrap(), 1);
@@ -1812,6 +1841,7 @@ mod tests {
                     w.flag()?; // cache, rows, shortlist, sampler, previews, taps
                 }
                 assert_eq!((w.recv()?, w.recv()?), (0, u64::MAX));
+                assert_eq!(w.recv()?, 0); // draft tokens: auto
                 assert!(!w.flag()?); // read by this card alone
                 assert_eq!(w.recv()?, 0);
                 w.flag()?;
@@ -1857,6 +1887,19 @@ mod tests {
         assert!(!Kind::DFlash2.plain_end(7, 1, 0, false) && !Kind::DSpine.plain_end(u64::MAX, 1, 0, false));
     }
 
+    pub(in crate::engine) fn told(cfg: &EngineConfig) -> Result<EngineConfig, String> {
+        let (seed, draft, widths, model, source) = drafting(cfg)?;
+        let (fp8, kv) = (model.fp8_weights, crate::engine::kv_word(&model));
+        let client = Client { family: model.family, max_ctx: cfg.max_ctx, fp8, kv, widths, draft, source, seed, ..seed_client() };
+        let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+        let mut w = Link::new(a).map_err(|e| e.to_string())?;
+        client.open(&mut w, cfg).and_then(|()| w.flush()).map_err(|e| e.to_string())?;
+        // (the two folders go ahead of these words)
+        let mut child = EngineConfig::new(cfg.model_dir.clone(), cfg.kernels_dir.clone());
+        configure(&mut Link::new(b).map_err(|e| e.to_string())?, &mut child).map_err(|e| e.to_string())?;
+        Ok(child)
+    }
+
     fn seed_client() -> Client {
         Client {
             family: crate::model_spec::ModelFamily::Qwen35Dense,
@@ -1878,6 +1921,26 @@ mod tests {
             last: None,
             prefix: None,
             park: (0, 0),
+        }
+    }
+
+    #[test]
+    fn a_worker_of_one_lane_receives_the_requested_readout() {
+        use crate::engine::lm_head::LmHeadPrecision;
+        let mut plain = seed_client();
+        (plain.seed, plain.widths) = (false, vec![]);
+        plain.fp8 = true;
+        for family in [crate::model_spec::ModelFamily::Qwen35Dense, crate::model_spec::ModelFamily::Qwen35Moe] {
+            plain.family = family;
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.lm_head = LmHeadPrecision::Fp8;
+            plain.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!((child.lm_head, child.precision), (cfg.lm_head, crate::engine::fp8_graph::WeightPrecision::Fp8));
         }
     }
 
@@ -1957,6 +2020,10 @@ mod tests {
         );
         assert_eq!(spec.draft_k, [15, 7]);
         assert_eq!(dspine.spec_info().unwrap().method, "dspine");
+        for fp8 in [false, true] {
+            dspine.source = Source::Block { method: "dspine", fp8 };
+            assert_eq!(round(&dspine).unwrap().step.draft_fp8, Some(fp8));
+        }
         assert!(dspine.spec_info().unwrap().drafter_matrix.is_some());
         // A DFlash2 drafter keeps its kind, its path and its one width.
         let mut dflash2 = seed_client();
@@ -2158,6 +2225,7 @@ mod tests {
             assert!(!w.flag()?);
             assert_eq!(w.recv()?, 0);
             assert_eq!(w.recv()?, if hot { 7 } else { 0 });
+            assert_eq!(w.recv()?, 0); // draft tokens: auto
             assert!(!w.flag()?); // read by this card alone
             if hot {
                 assert_eq!(w.recv()?, 0); // no capture stride
@@ -2467,6 +2535,7 @@ mod tests {
             assert!(!w.flag().unwrap()); // insight = false
             assert_eq!(w.recv().unwrap(), 0); // base
             assert_eq!(w.recv().unwrap(), 3); // pin K=3
+            assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
             assert!(!w.flag().unwrap()); // read by this card alone
             assert_eq!(w.recv().unwrap(), 0); // images = 0
             assert!(!w.flag().unwrap()); // cancelled = false
@@ -2648,6 +2717,7 @@ mod tests {
         assert!(!w.flag().unwrap()); // insight
         assert_eq!(w.recv().unwrap(), 0); // base
         assert_eq!(w.recv().unwrap(), k as u64); // the drafter keeps its K
+        assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
         assert!(!w.flag().unwrap()); // read by this card alone
         assert_eq!(w.recv().unwrap(), 0); // images
         assert!(!w.flag().unwrap()); // cancelled
@@ -2821,6 +2891,7 @@ mod tests {
             let _ = w.flag().unwrap();
             let _ = w.recv().unwrap();
             let _ = w.recv().unwrap();
+            assert_eq!(w.recv().unwrap(), 0); // draft tokens: auto
             assert!(!w.flag().unwrap()); // read by this card alone
             let _ = w.recv().unwrap();
             let _ = w.flag().unwrap();

@@ -24,8 +24,8 @@ use super::rope::{positions_id, Positions};
 use crate::cache_ram::{digest128, EngineId, SavedPrompt, SharedCache};
 use crate::checkpoint_id::hash_checkpoint;
 use crate::prompt_store::{kernels_id, switches, Body, Card, Config, Fault, SaveAt, Store, FLAG_DIR, FLAG_SAVE};
-use crate::synapse::recipe_cache::{sha256_hex, Sha256};
-use crate::synapse::xfer::Piece;
+use crate::sha256::{sha256_hex, Sha256};
+use crate::xfer::Piece;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},
@@ -83,7 +83,7 @@ impl Contents {
     }
 
     /// Groups of a file of `rows` rows.
-    // TODO(rusty-bends-overhaul): they hold every row below `rows`.
+    // TODO(proof #1217): they hold every row below `rows`.
     fn groups(&self, rows: u64) -> u64 {
         rows.div_ceil(self.group)
     }
@@ -112,7 +112,7 @@ impl Contents {
 
     /// Whether `state`, the parts of a lane's state in host memory, is that of a file, the target's part and
     /// the drafter's behind it. (A file without either says nothing of what a lane keeps in their place.)
-    // TODO(rusty-bends-overhaul): the two are then the same bytes in the same order, so a drafter's part is
+    // TODO(proof #1217): the two are then the same bytes in the same order, so a drafter's part is
     // never taken for the target's.
     fn check_state(&self, state: &[(u64, u64)]) -> std::result::Result<(), String> {
         let of_file: Vec<(u64, u64)> = self.state.iter().chain(&self.drafter).map(|s| (s.address(), s.bytes())).collect();
@@ -147,7 +147,7 @@ impl Contents {
 
 /// What a checkpoint is, for a key: every file its weights may come from and when that was last
 /// written ([`hash_checkpoint`]), and a target's tokenizer (`target`; a drafter has none).
-// TODO(rusty-bends-overhaul): weights written after a prompt was saved never meet its rows: their
+// TODO(proof #1217): weights written after a prompt was saved never meet its rows: their
 // file time is in the key.
 pub(super) fn fingerprint(dir: &Path, target: bool) -> Result<String> {
     let digest = || {
@@ -211,7 +211,7 @@ impl<W> Stream<W> {
     }
 }
 
-// TODO(rusty-bends-overhaul): every byte of the parts passes once, in order, and a part is stored
+// TODO(proof #1217): every byte of the parts passes once, in order, and a part is stored
 // only when all of it has come.
 impl<W: Windows> Card for Stream<W> {
     fn read(&mut self, bytes: usize) -> std::result::Result<Vec<u8>, String> {
@@ -319,10 +319,10 @@ impl Windows for OnCard<'_> {
 }
 
 /// The row a prompt of `len` tokens is saved at, in tiles of `tile` rows (`None`: it has none).
-// TODO(rusty-bends-overhaul): the row is a whole number of tiles, above 0 and below the last
+// TODO(proof #1217): the row is a whole number of tiles, above 0 and below the last
 // token of the prompt.
 pub(super) fn save_row(at: SaveAt, len: u64, tile: u64) -> Option<u64> {
-    let last = crate::verified::pc_anchor_tiles(len, tile) * tile;
+    let last = crate::decisions::pc_anchor_tiles(len, tile) * tile;
     let row = match at {
         SaveAt::Last => last,
         // (a prompt that ends before the row is not saved)
@@ -368,7 +368,7 @@ struct Piped {
 }
 
 impl Card for Piped {
-    // TODO(rusty-bends-overhaul): every byte sent passes once and in order, and a file whose sender left
+    // TODO(proof #1217): every byte sent passes once and in order, and a file whose sender left
     // before its last byte is never finished.
     fn read(&mut self, bytes: usize) -> std::result::Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(bytes);
@@ -403,7 +403,7 @@ enum Passed {
 /// Passes the first `parts` parts of `from` to `to`, until `stop` says that a request waits, or no part has
 /// been taken for `most`. Without `most` the drive may take as long as it likes: this only ever waits between
 /// two tests of `stop`.
-// TODO(rusty-bends-overhaul): a part is copied only after `stop` said no, and at most one part after the
+// TODO(proof #1217): a part is copied only after `stop` said no, and at most one part after the
 // last such answer; with `most`, no wait for the writer is longer.
 fn pass_on(from: &mut impl Windows, parts: usize, to: &SyncSender<Vec<u8>>, most: Option<Duration>, stop: &mut dyn FnMut() -> bool,
     #[cfg(test)] time: Option<&crate::prompt_store::TestTime>,
@@ -457,7 +457,7 @@ struct Held {
 
 /// The prompt `table` holds, at the kept position that goes to disk; `group`: the rows of a group of the
 /// file, which another load's positions may be apart.
-// TODO(rusty-bends-overhaul): its state is one the table lets a request resume from, and its ids are
+// TODO(proof #1217): its state is one the table lets a request resume from, and its ids are
 // those of the rows below it and one more.
 fn held(table: &PrefixCache, stores: &[Store], group: u64) -> Option<Held> {
     let (tokens, images, slots) = table.asked();
@@ -472,7 +472,7 @@ fn held(table: &PrefixCache, stores: &[Store], group: u64) -> Option<Held> {
 
 /// Where the spans `parts` of a live state `live` lie in a copy of it, one span after another, as
 /// `(offset, bytes)`.
-// TODO(rusty-bends-overhaul): each part lies whole in one span of the state.
+// TODO(proof #1217): each part lies whole in one span of the state.
 fn places(live: &[Span], parts: &[Span]) -> Result<Vec<(u64, u64)>> {
     let of = |part: &Span| {
         let mut at = 0;
@@ -533,7 +533,7 @@ impl Saver {
     /// `stop` says that a request waits. It is not written when it is there already or has no room, which
     /// settles it. Only that thread asks the drive, which may hang: a program that ends behind its reply has
     /// no request to give way to, and gives the file up once the drive has taken nothing of it for `most`.
-    // TODO(rusty-bends-overhaul): the parts are read only before this returns, and a file that lacks one
+    // TODO(proof #1217): the parts are read only before this returns, and a file that lacks one
     // of them never gets its name.
     fn write(&mut self, held: Held, body: Body, from: &mut impl Windows, parts: usize, stop: &mut dyn FnMut() -> bool) -> Result<Passed> {
         let (tx, rx) = sync_channel(1);
@@ -693,7 +693,7 @@ impl Disk {
     }
 
     /// The prompt on the card that a request with `prompt` would write over before it is on disk.
-    // TODO(rusty-bends-overhaul): a prompt the new one goes on from is not lost: a file of the new one
+    // TODO(proof #1217): a prompt the new one goes on from is not lost: a file of the new one
     // serves every request the old one's would.
     pub(super) fn leaving(&self, table: &PrefixCache, prompt: &[i32], images: &[ImageId]) -> Option<Leaving> {
         let held = held(table, &self.saver.drive.stores, self.contents.group).filter(|_| self.saver.saves)?;
@@ -792,7 +792,7 @@ struct Order {
 
 impl Order {
     /// Calls `each(in the file, in the segment, bytes)` for the runs of every group of a tile.
-    // TODO(rusty-bends-overhaul): the ranges cover the bytes of a tile once on both sides.
+    // TODO(proof #1217): the ranges cover the bytes of a tile once on both sides.
     fn walk(&self, mut each: impl FnMut(usize, usize, usize)) {
         let (mut file, rows) = (0, self.group * self.groups);
         for g in 0..self.groups {
@@ -837,7 +837,7 @@ struct Shelf {
 }
 
 /// Which store holds rows of a prompt with these marks (`None`: they are not kept on disk).
-// TODO(rusty-bends-overhaul): a prompt with pictures is never saved: a file names tokens alone.
+// TODO(proof #1217): a prompt with pictures is never saved: a file names tokens alone.
 fn form(marks: &[ImageId], stores: usize) -> Option<usize> {
     let form = match marks {
         [] => 0,
@@ -849,7 +849,7 @@ fn form(marks: &[ImageId], stores: usize) -> Option<usize> {
 
 /// Of the kept positions `states` (whole tiles) of a prompt of `len` tokens, the one that goes to
 /// disk: the last, or one a little before it that every load of the model can go on from.
-// TODO(rusty-bends-overhaul): it is one of `states`, below the prompt's last token and no later than
+// TODO(proof #1217): it is one of `states`, below the prompt's last token and no later than
 // the row asked for.
 fn save_tiles(at: SaveAt, states: &[u64], len: u64, tile: u64, every: u64) -> Option<u64> {
     let most = match at {
@@ -901,7 +901,7 @@ impl Windows for InMemory<'_> {
         self.tile(i).map_or_else(|| self.shelf.places.iter().map(|p| p.1).sum(), |_| self.shelf.tile_bytes)
     }
 
-    // TODO(rusty-bends-overhaul): no byte goes to a file before the checksum of its block held.
+    // TODO(proof #1217): no byte goes to a file before the checksum of its block held.
     fn load(&mut self, i: usize, out: &mut [u8]) -> std::result::Result<(), String> {
         self.check()?;
         let (block, shelf) = (self.tile(i), self.shelf);
@@ -1009,13 +1009,13 @@ impl Shelf {
 
     /// Brings the longest file of a prompt that `prompt` starts like to host memory, when it holds
     /// more than `above` rows.
-    // TODO(rusty-bends-overhaul): an entry is one to resume from only behind the last block's
+    // TODO(proof #1217): an entry is one to resume from only behind the last block's
     // checksum.
     fn bring(&self, prompt: &[i32], marks: &[ImageId], above: u64, cancel: &AtomicBool) {
         let Some(form) = form(marks, self.drive.stores.len()) else { return };
         let gone = || cancel.load(Relaxed) || self.stop.load(Relaxed);
         // (only a request with a file waits for the one that comes in for another)
-        // TODO(rusty-bends-overhaul): a request no file serves never waits for the file of another.
+        // TODO(proof #1217): a request no file serves never waits for the file of another.
         let Some(file) = self.drive.look(form, prompt, above, self.tile, &gone).filter(|f| f.rows <= self.max_rows) else { return };
         let _one = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
         if gone() {
@@ -1080,7 +1080,7 @@ pub(super) struct Files {
 }
 
 /// Counts a request that waits for a file, however its thread ends.
-// TODO(rusty-bends-overhaul): the count is that of the threads that run, so saves go on again.
+// TODO(proof #1217): the count is that of the threads that run, so saves go on again.
 struct Fetching(Arc<Shelf>);
 
 impl Fetching {
@@ -1104,7 +1104,7 @@ pub(super) struct Fetch {
 
 impl Fetch {
     /// Whether nothing is to be waited for any more, waiting `most` for it.
-    // TODO(rusty-bends-overhaul): a thread that ends in any way ends the wait.
+    // TODO(proof #1217): a thread that ends in any way ends the wait.
     pub(super) fn done(&self, most: Duration) -> bool {
         !matches!(self.done.recv_timeout(most), Err(RecvTimeoutError::Timeout))
     }
@@ -1149,7 +1149,7 @@ impl Files {
     /// Looks for a file of a prompt that `prompt` starts like, longer than the `above` rows a request
     /// has without it (`None`: there can be none).
     pub(super) fn fetch(&self, prompt: Vec<i32>, marks: Vec<ImageId>, above: u64) -> Option<Fetch> {
-        // TODO(rusty-bends-overhaul): a request no file serves waits for no thread and no other request.
+        // TODO(proof #1217): a request no file serves waits for no thread and no other request.
         let (form, drive) = (form(&marks, self.shelf.drive.stores.len())?, &self.shelf.drive);
         if !drive.may_have(form, &prompt, above, self.shelf.tile) {
             return None;
@@ -1228,7 +1228,7 @@ impl Drop for Files {
 impl Shelf {
     /// `rows` and `state`: how a tile of rows and a state lie in host memory. `places`: where in that state
     /// the parts of a file's lie, of a load that brings no file here (`None`: one is the other).
-    // TODO(rusty-bends-overhaul): a file and a segment hold the same runs of rows, so one is the other
+    // TODO(proof #1217): a file and a segment hold the same runs of rows, so one is the other
     // in another order.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1239,7 +1239,7 @@ impl Shelf {
         contents.check_rows(rows, every)?;
         if places.is_none() {
             contents.check_state(state)?;
-            // TODO(rusty-bends-overhaul): no lane's file holds a drafter's bytes without that drafter's name.
+            // TODO(proof #1217): no lane's file holds a drafter's bytes without that drafter's name.
             if !contents.drafter.is_empty() && drive.stores.iter().any(|s| !s.has_drafter()) {
                 return Err(format!("{FLAG_DIR}: a drafter's state without the drafter's name").into());
             }
@@ -1273,7 +1273,7 @@ impl Shelf {
 }
 
 /// Refuses `--prompt-store` for a load of several lanes that its server gives no host memory.
-// TODO(rusty-bends-overhaul): asked before the card is opened.
+// TODO(proof #1217): asked before the card is opened.
 pub(super) fn check_lanes(cfg: &super::EngineConfig) -> std::result::Result<(), String> {
     let Some(store) = &cfg.prompt_store else { return Ok(()) };
     Store::check_dir(store)?;

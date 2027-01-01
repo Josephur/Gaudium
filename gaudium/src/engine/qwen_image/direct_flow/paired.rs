@@ -25,7 +25,7 @@ impl Stripe {
     }
 }
 
-// TODO(rusty-bends-overhaul): preceding rows comprise this lane's earlier tiles and exactly the partner rows already packed before this stripe.
+// TODO(proof #1217): preceding rows comprise this lane's earlier tiles and exactly the partner rows already packed before this stripe.
 pub(super) fn stripe(at: usize, side: Option<Stripe>) -> usize {
     side.map_or(at, |s| at + s.other.min(at + s.side * TILE))
 }
@@ -56,13 +56,13 @@ fn paired_tiles(n: [usize; 2]) -> impl Iterator<Item = Tile> {
     })
 }
 
-// TODO(rusty-bends-overhaul): two complete independent KV regions must fit before either prefix or target writes begin.
+// TODO(proof #1217): two complete independent KV regions must fit before either prefix or target writes begin.
 fn key_bases(n: [usize; 2], past: [usize; 2]) -> Option<[usize; 2]> {
     let split = n[0].checked_add(past[0])?;
     (split.checked_add(n[1])?.checked_add(past[1])? <= KEYS).then_some([0, split])
 }
 
-// TODO(rusty-bends-overhaul): the three expanded panels and the projected result fit disjointly in dead attention scratch.
+// TODO(proof #1217): the three expanded panels and the projected result fit disjointly in dead attention scratch.
 fn scratch(k: Span, n: usize) -> Result<([Span; 3], Span)> {
     if !(1..=PAIR_ROWS).contains(&n) {
         return Err("invalid paired image rows".into());

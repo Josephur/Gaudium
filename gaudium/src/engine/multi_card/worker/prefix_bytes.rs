@@ -1,3 +1,5 @@
+//! The bytes of one frame of a kept prompt on their way to a card worker.
+//!
 //! A prefetched prefix frame is shared by the pump and its pending command.
 //! The worker receives the same byte string as an ordinary write.
 use crate::hostmem::AnonMap;
@@ -12,7 +14,7 @@ struct Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        // TODO(rusty-bends-overhaul): the producer regains exclusive write access only after the last reader drops.
+        // TODO(proof #1217): the producer regains exclusive write access only after the last reader drops.
         if let Some(map) = self.map.take() {
             let _ = self.recycle.send(Some(map));
         }

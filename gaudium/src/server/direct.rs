@@ -9,7 +9,7 @@ mod aliases;
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{
-    admit, family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
+    family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
     scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]
@@ -19,8 +19,9 @@ pub(super) use aliases::{
     leave_out_images, measure_first, measure_first_unpreflighted, planned_routes, prepare, routes_of,
 };
 pub use aliases::{
-    complete_direct_selection, run_alias_server, run_managed_server_with_defaults,
-    run_routed_server, run_routed_server_with_defaults, DirectAliases, DirectDefaults,
+    complete_direct_selection, complete_direct_selection_for, run_alias_server,
+    run_managed_server_with_defaults, run_routed_server, run_routed_server_with_defaults,
+    DirectAliases, DirectDefaults,
 };
 
 #[cfg(test)]
@@ -41,7 +42,7 @@ pub(super) fn makes_probes(cfg: &ServerConfig, id: &str) -> Result<(), &'static 
     probes_of(taps)
 }
 
-// TODO(rusty-bends-overhaul): a load that gives no readouts never waits for a calibration.
+// TODO(proof #1217): a load that gives no readouts never waits for a calibration.
 fn probes_of(taps: bool) -> Result<(), &'static str> {
     if taps { Ok(()) } else { Err("it is served without readouts") }
 }
@@ -96,7 +97,7 @@ impl Comparison {
     // in order: the request's own picker applies its penalties, bias and grammar to each row
     // and records the row's log probabilities. So such a request keeps the drafter.
     // (a route whose lanes have no drafter is not asked)
-    // TODO(rusty-bends-overhaul): a route is listed only when a block stops at the first pick
+    // TODO(proof #1217): a route is listed only when a block stops at the first pick
     // that differs from its draft, so a host-picked stream equals its K=0 stream.
     pub(super) fn verifies_host_picks(&self, id: &str) -> bool {
         use aliases::Route;
@@ -120,6 +121,14 @@ impl Comparison {
             Self::Aliases(routes) => routes.get(id).and_then(aliases::Route::options_off),
             _ => None,
         }
+    }
+
+    pub(super) fn no_spare_nic(&self, id: &str) -> bool {
+        matches!(
+            self,
+            Self::Aliases(routes)
+                if matches!(routes.get(id), Some(aliases::Route::NemoChonk { cards, profile: None, .. }) if cards.len() > 1)
+        )
     }
 }
 
@@ -264,7 +273,7 @@ fn check_server(
 
 fn text_only(cfg: &mut ServerConfig) {
     cfg.vision = false;
-    cfg.vdec.mode = crate::verified::VdecMode::VdecModeCpu;
+    cfg.vdec.mode = crate::decisions::VdecMode::VdecModeCpu;
     cfg.vdec.hbm_bps = 0;
     cfg.cache_ram_bytes = Some(0);
     cfg.prefix_slots = 0;
@@ -295,7 +304,9 @@ pub fn run_direct_server(
     check_server(&cfg, flags, "--q4-direct", allowed)?;
     cfg.draft_step.check_direct_step_flags("Direct Qwen4")?;
     let model = &cfg.models[0];
-    let qcfg = super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0;
+    let qcfg = crate::nic::options::with_configured_for(&model.id, || {
+        super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0
+    });
     crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
     if !h6.is_file()
         || nic
@@ -333,12 +344,12 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         options,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        resident_bytes: {
+        resident_bytes: crate::nic::options::with_configured_for(&model.id, || {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
             crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
                 options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())
-            })?
-        },
+            })
+        })?,
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,
@@ -521,7 +532,7 @@ mod tests {
 }
 
 /// Single externally leased Direct model. The image tower runs in the SCAL owner's session, or
-/// on the host. The CPU decoder shares no Synapse runtime with that owner.
+/// on the host.
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -531,7 +542,7 @@ pub fn run_dspine_server(
         );
     }
     if let Some(flag)=flags.iter().find(|flag| !shared(flag) && !matches!(**flag,
-        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-fp8"
+        "--q3-direct" | "--q3-direct-nic" | "--prefix-cache" | "--draft-model" | "--draft-k" | "--draft-tokens" | "--draft-fp8"
         | "--fp8-act" | "--fp8-cache" | "--cache-dir" | "--vision-host" | "--vision-host-mb"
         | "--model-vision" | "--vision-max-patches" | "--vision-max-tokens"
         | "--embeddings" | "--embed-batch" | "--pooling" | "--turn-prefill"
@@ -557,14 +568,17 @@ pub fn run_dspine_server(
     if taps {
         aliases::choose_probes(&cfg, &model.id)?;
     }
-    let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
+    let qcfg=crate::nic::options::with_configured_for(&model.id, || {
+        super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0
+    });
     crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
     // (a model without taps opens no NIC profile)
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     let nic=nic.and_then(|p| aliases::nic_profile_of(&cfg, &model.id, Some(p)));
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
-        let resident_bytes = crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
+        let resident_bytes=crate::nic::options::with_configured_for(&model.id, || {
+            let _profile = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
             crate::engine::qwen3::direct::serving_bytes(&qcfg, nic.is_some())
         })?;
         super::run_server_with(cfg,Some(Comparison::DSpine{h6,nic,resident_bytes}))

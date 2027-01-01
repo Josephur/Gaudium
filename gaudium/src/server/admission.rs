@@ -5,12 +5,26 @@ use super::*;
 /// The host-RAM tier's store of a server with this configuration (`None`: off): its budget
 /// from `--cache-ram`, or the default share of the host memory available now, checked against
 /// what the host and its control groups can give beside what a loaded engine takes for its
-/// copies (the pinned transfer ring, the buffers it keeps between two copies, and the buffer of
-/// its first copies at each load), on every card of a model that is loaded on several. A budget
-/// that was asked for and cannot be honoured is an error with the numbers. This is the plan; the
-/// ring, the first copies and the store are asked for again when they are made (`hostmem::Admitted`).
+/// copies (the buffers it keeps between two copies, and the buffer of its first copies at each
+/// load), on every card of a model that is loaded on several. A budget that was asked for and
+/// cannot be honoured is an error with the numbers. This is the plan; the first copies and the
+/// store are asked for again when they are made (`hostmem::Admitted`).
+/// Effective `(prefix_slots, prefix_cache_asked)` for model `id`.
+pub(super) fn prefix_cache_of(cfg: &ServerConfig, id: &str) -> (u64, bool) {
+    cfg.per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, o)| o.prefix_cache)
+        .unwrap_or((cfg.prefix_slots, cfg.prefix_cache_asked))
+}
+
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
-    if cfg.prefix_slots == 0 {
+    let any_keeps = if cfg.models.is_empty() {
+        cfg.prefix_slots > 0
+    } else {
+        cfg.models.iter().any(|m| prefix_cache_of(cfg, &m.id).0 > 0)
+    };
+    if !any_keeps {
         if cfg.cache_ram_bytes.is_some_and(|b| b > 0) {
             eprintln!("[server] cache-ram: off (--prefix-cache 0: no engine keeps a position to resume a prefill from)");
         }
@@ -19,30 +33,28 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
     let copies = CopyMemory::of(cfg);
     let mem = crate::hostmem::HostMemory::read();
     let (budget, how) = crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, copies.bytes(), &mem)?;
-    let CopyMemory { ring, kept, first_copies, cards } = copies;
+    let CopyMemory { kept, first_copies, cards } = copies;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if budget == 0 {
         eprintln!("[server] cache-ram: {how}");
         return Ok(None);
     }
     eprintln!(
-        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers and {} MiB of ordinary ones while a model is loaded and {} MiB for the first copies at each load{}",
+        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of transfer buffers while a model is loaded and {} MiB for the first copies at each load{}",
         gib(budget),
-        ring >> 20,
         kept >> 20,
         first_copies >> 20,
         if cards > 1 { format!(", each on {cards} cards") } else { String::new() },
     );
     // a budget the operator named stays theirs when a limit stops being readable later
     Ok(Some(Arc::new(
-        crate::cache_ram::SharedCache::new(budget, ring, cfg.verbose, true)
+        crate::cache_ram::SharedCache::new(budget, 0, cfg.verbose, true)
             .budget_named(cfg.cache_ram_bytes.is_some()),
     )))
 }
 
 /// Host memory that a loaded engine takes for its copies, beside the budget: bytes on each card, and the cards.
 pub(super) struct CopyMemory {
-    ring: u64,
     kept: u64,
     first_copies: u64,
     cards: u64,
@@ -50,24 +62,22 @@ pub(super) struct CopyMemory {
 
 impl CopyMemory {
     pub(super) fn of(cfg: &ServerConfig) -> Self {
-        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
         Self {
-            ring: XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES),
             kept: crate::engine::direct_host::KEPT_BYTES,
             first_copies: crate::engine::qwen3::host_tier::first_copies_bytes(),
             cards: copying_cards(cfg),
         }
     }
 
-    // TODO(rusty-bends-overhaul): covers every buffer of the copies, on every card.
+    // TODO(proof #1217): covers every buffer of the copies, on every card.
     pub(super) fn bytes(&self) -> u64 {
-        (self.ring + self.kept + self.first_copies) * self.cards
+        (self.kept + self.first_copies) * self.cards
     }
 }
 
 /// The most cards that copy prompts at once: each card of a model on several has a worker with buffers of
 /// its own, and one model is loaded at a time. A list that is refused counts as one card, its load says why.
-// TODO(rusty-bends-overhaul): no model of the configuration is loaded on more cards than this.
+// TODO(proof #1217): no model of the configuration is loaded on more cards than this.
 pub(super) fn copying_cards(cfg: &ServerConfig) -> u64 {
     cfg.models.iter().filter_map(|m| cards_of(cfg, &m.id).ok()).max().unwrap_or(1).max(1) as u64
 }
@@ -102,7 +112,7 @@ pub(super) fn planned_drafter_of(
     let opts = own?;
     if opts.own_mtp {
         let dir = cfg.models.iter().find(|m| m.id == id).map(|m| m.dir.as_path());
-        let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
+        let form = opts.moe_form.unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto);
         return Some((None, "mtp", vec![own_mtp_width(dir, form)]));
     }
     let dir = opts.draft_model.as_ref().filter(|d| d.as_os_str() != "off")?;
@@ -139,12 +149,37 @@ pub(super) fn planned_drafter_of(
     Some((Some(dir.clone()), kind, draft_k))
 }
 
+/// The drafter of [`planned_drafter_of`] with the widths its load will have, and whether it drafts for
+/// sampled requests: a family has its own set, and a DSpine checkpoint none past its block unless an option
+/// lengthens the step.
+pub(super) fn planned_widths(
+    cfg: &ServerConfig,
+    id: &str,
+    family: ModelFamily,
+    lanes: usize,
+) -> Option<(Option<PathBuf>, &'static str, Vec<u64>, bool)> {
+    let (dir, kind, mut widths) = planned_drafter_of(cfg, id)?;
+    let beside = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_beside.as_deref());
+    let samples = crate::engine::direct_target::DirectTarget::planned_drafting(family, kind, lanes, beside, &mut widths);
+    let step = draft_step_of(cfg, id);
+    if let ("dspine", Some(dir), None | Some(0), None) = (kind, &dir, step.draft_lookup, step.draft_block) {
+        let block = std::fs::read_to_string(dir.join("config.json"))
+            .ok()
+            .and_then(|t| crate::engine::qwen3::spec::dspine::DSpineCfg::from_json(&t).ok())
+            .map(|c| c.block);
+        widths = widths_within_block(&widths, block);
+    }
+    widths.sort_unstable_by(|a, b| b.cmp(a));
+    Some((dir, kind, widths, samples))
+}
+
 /// Validates cross-model drafter settings (`--draft-k`, `--draft-fp8`, `--draft-beside`)
 /// shared by server startup (`run_server_with`, `run_routed_server_inner`, `measure_first`).
-// TODO(rusty-bends-overhaul): invalid drafter settings are rejected by one shared check
+// TODO(proof #1217): invalid drafter settings are rejected by one shared check
 // before any first-load calibration or card open.
 pub(super) fn check_startup_drafters(cfg: &ServerConfig) -> Result<(), String> {
     check_draft_k_target(cfg)?;
+    super::draft_tokens::check_start(cfg)?;
     check_draft_format(cfg)?;
     check_second_drafter(cfg)?;
     Ok(())
@@ -163,11 +198,11 @@ pub(super) fn check_draft_k_target(cfg: &ServerConfig) -> Result<(), String> {
     {
         return Ok(());
     }
-    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint.".into())
+    Err("--draft-k under --serve requires DSpine or a DFusion seed. Omit it for MTP, DFlash2 or an assistant checkpoint. --draft-tokens sets the default number of draft tokens of every drafter.".into())
 }
 
 /// `--draft-beside` reaches only a load that hands over between two drafters.
-// TODO(rusty-bends-overhaul): a configured second drafter is one the load of its model reads.
+// TODO(proof #1217): a configured second drafter is one the load of its model reads.
 pub(super) fn check_second_drafter(cfg: &ServerConfig) -> Result<(), String> {
     for (id, own) in cfg.per_model.iter().filter(|(_, o)| o.draft_beside.is_some()) {
         if own.direct_family != Some(ModelFamily::Gemma4) || own.draft_model.is_none() || own.parallel.unwrap_or(cfg.parallel) > 1 {
@@ -178,7 +213,7 @@ pub(super) fn check_second_drafter(cfg: &ServerConfig) -> Result<(), String> {
 }
 
 /// `--draft-fp8` reaches only a drafter whose layers load in either format.
-// TODO(rusty-bends-overhaul): an accepted drafter format is the format the load reads.
+// TODO(proof #1217): an accepted drafter format is the format the load reads.
 pub(super) fn check_draft_format(cfg: &ServerConfig) -> Result<(), String> {
     cfg.per_model.iter().try_for_each(|(id, _)| check_draft_format_of(cfg, id))
 }
@@ -194,21 +229,18 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
                 use ModelFamily::{MuseGlimmer, Qwen3, Qwen35Dense, Qwen35Moe};
                 matches!(f, MuseGlimmer | Qwen3 | Qwen35Dense | Qwen35Moe)
             }),
+            // (beside which weights: the check of the load)
+            Some((Some(_), "dspine", _)) => family.is_some_and(|f| matches!(f, ModelFamily::Qwen3 | ModelFamily::Qwen35Dense)),
             Some((Some(_), "mtp", _)) => family == Some(ModelFamily::Gemma4),
             Some((None, "mtp", _)) => dir
                 .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
-                .is_some_and(|s| s.family == ModelFamily::Inkling2),
+                .is_some_and(|s| matches!(s.family, ModelFamily::Inkling2 | ModelFamily::NemoChonk)),
             _ => false,
         };
         if !ok {
-            return Err(match (planned_drafter_of(cfg, id), family) {
-                (Some((_, "dspine", _)), _) => format!(
-                    "--draft-fp8 {id}: the DSpine drafter takes its format from the model, so it cannot be chosen. Leave the option out"
-                ),
-                _ => format!(
-                    "--draft-fp8 {id}: only the Inkling 2 MTP head, the DFlash2 drafter of a Muse Glimmer or Qwen3 model and the assistant of a Gemma 4 model have a choice of format"
-                ),
-            });
+            return Err(format!(
+                "--draft-fp8 {id}: only the MTP head of an Inkling 2 or NemoChonk model, the DFlash2 drafter of a Muse Glimmer or Qwen3 model, the DSpine drafter of a Qwen3 or Qwen3.8 model and the assistant of a Gemma 4 model have a choice of format"
+            ));
         }
     }
     Ok(())
@@ -245,7 +277,7 @@ pub(super) fn served_lanes(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> (u
 /// Validate `id`'s card count against its embedding and card-queue constraints.
 /// Shared across startup (`run_server_with`, `run_routed_server`) and speculative
 /// registration/load admission (`admit_added`, `plan_as_set_with`).
-// TODO(rusty-bends-overhaul): startup and registry preflight enforce identical card-count
+// TODO(proof #1217): startup and registry preflight enforce identical card-count
 // and embedding single-card rules before any calibration or card open.
 pub(super) fn check_model_cards(
     cfg: &ServerConfig,
@@ -270,7 +302,7 @@ pub(super) fn check_model_cards(
 /// The cards that each hold the whole of Direct model `id` and serve users of their own
 /// (`--cards`, or `GAUDIUM_CARDS` when `--cards` is omitted on a Direct non-NemoChonk model).
 /// A family split over its cards is one engine.
-// TODO(rusty-bends-overhaul): no model gets more than one card that its route does not load on each,
+// TODO(proof #1217): no model gets more than one card that its route does not load on each,
 // and an explicit `--cards` always overrides `GAUDIUM_CARDS`.
 pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
@@ -303,7 +335,7 @@ pub(super) fn cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
 
 /// The cards that hold the parts of NemoChonk model `id`, one engine: those of its `--cards`, else those the
 /// environment names. ([`cards_of`] counts engines and says 1.)
-// TODO(rusty-bends-overhaul): this is the number of cards a load of `id` opens.
+// TODO(proof #1217): this is the number of cards a load of `id` opens.
 pub(super) fn stage_cards_of(cfg: &ServerConfig, id: &str) -> Result<usize, String> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.cards.as_deref());
     let list = crate::engine::nemochonk::runtime::engine::resolve_cards_list(own)?;
@@ -348,7 +380,7 @@ pub(super) fn served_lanes_with_opts(
     spec: &ModelSpec,
     step_opts: &crate::engine::step_opts::StepOpts,
 ) -> (usize, Option<&'static str>) {
-    use crate::verified::{ln_lanes_ok, ln_served_lanes};
+    use crate::decisions::{ln_lanes_ok, ln_served_lanes};
     let defaults = ModelRunOptions::default();
     let own = cfg
         .per_model
@@ -357,10 +389,7 @@ pub(super) fn served_lanes_with_opts(
         .map_or(&defaults, |(_, o)| o);
     let parallel = own.parallel.unwrap_or(cfg.parallel);
     if embed_settings_of(cfg, id, spec).is_ok_and(|(is_emb, _, _)| is_emb) {
-        return (
-            parallel.clamp(1, crate::engine::MAX_EMBED_LANES) as usize,
-            None,
-        );
+        return (parallel.max(1) as usize, None);
     }
     let method = planned_drafter_of(cfg, id).and_then(|(dir, kind, _)| planned_method(kind, dir));
     // Inkling 2 MTP does not use DeltaNet verify forms, so bypass `step_opts.gdn_verify`;
@@ -372,7 +401,7 @@ pub(super) fn served_lanes_with_opts(
     };
     let draft_kind = method.as_ref().map(|m| m.lane_kind());
     let drafter = crate::engine::lane_drafter(draft_kind, verify);
-    let form = own.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
+    let form = own.moe_form.unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto);
     let moe = crate::engine::MoeLanes {
         asked: own.moe_lanes,
         routed: planned_moe_routed(spec, form),
@@ -390,10 +419,10 @@ pub(super) fn served_lanes_with_opts(
     if spec.family == ModelFamily::Gemma4 {
         use crate::engine::qwen3::spec::SpecMethod;
         let g4_drafter = match &method {
-            None => crate::verified::G4LaneDrafter::G4LdNone,
-            Some(SpecMethod::DFlash2 { .. }) => crate::verified::G4LaneDrafter::G4LdDFlash,
-            Some(SpecMethod::Assistant { .. }) => crate::verified::G4LaneDrafter::G4LdAssist,
-            Some(_) => crate::verified::G4LaneDrafter::G4LdOther,
+            None => crate::decisions::G4LaneDrafter::G4LdNone,
+            Some(SpecMethod::DFlash2 { .. }) => crate::decisions::G4LaneDrafter::G4LdDFlash,
+            Some(SpecMethod::Assistant { .. }) => crate::decisions::G4LaneDrafter::G4LdAssist,
+            Some(_) => crate::decisions::G4LaneDrafter::G4LdOther,
         };
         let drafter_kind = match &method {
             Some(SpecMethod::DFlash2 { .. }) => Some("dflash2"),
@@ -407,7 +436,7 @@ pub(super) fn served_lanes_with_opts(
         });
         engine_ok = engine_ok
             && (!has_vision || crate::core::vision::drafter_runs_with_vision(drafter_kind, spec.family))
-            && crate::verified::g4l_lanes_allowed(false, g4_drafter);
+            && crate::decisions::g4l_lanes_allowed(false, g4_drafter);
     }
     // (the server never calibrates; the route of a Direct alias refuses more lanes than its engine runs)
     let max_lanes = if own.direct_family.is_some()
@@ -465,7 +494,7 @@ pub(super) fn lanes_of(cfg: &ServerConfig, id: &str, spec: &ModelSpec) -> usize 
     n
 }
 
-pub(super) fn planned_moe_routed(spec: &ModelSpec, form: crate::verified::IkMoeForm) -> bool {
+pub(super) fn planned_moe_routed(spec: &ModelSpec, form: crate::decisions::IkMoeForm) -> bool {
     let default_routed = matches!(
         spec.family,
         ModelFamily::Inkling2 | ModelFamily::Qwen4Moe | ModelFamily::NemoChonk
@@ -475,14 +504,14 @@ pub(super) fn planned_moe_routed(spec: &ModelSpec, form: crate::verified::IkMoeF
         ModelFamily::Qwen4Moe => crate::engine::moe::supported_shape(spec),
         _ => spec.is_moe(),
     };
-    crate::verified::ikr_use_routed(default_routed, form, dims_ok)
+    crate::decisions::ikr_use_routed(default_routed, form, dims_ok)
 }
 
 /// Drafts per launch of a model's own MTP drafter (`--draft-model <id>=mtp`): delegates routed vs
-/// dense width selection for Inkling 2 to `verified::ikr_mtp_width`.
-pub(super) fn own_mtp_width(dir: Option<&Path>, moe_form: crate::verified::IkMoeForm) -> u64 {
+/// dense width selection for Inkling 2 to `decisions::ikr_mtp_width`.
+pub(super) fn own_mtp_width(dir: Option<&Path>, moe_form: crate::decisions::IkMoeForm) -> u64 {
     use crate::engine::inkling2::mtp::MtpConfig;
-    use crate::verified::{ikr_mtp_width, ikr_use_routed, IkMoeForm};
+    use crate::decisions::{ikr_mtp_width, ikr_use_routed, IkMoeForm};
     let (inkling, nemochonk, dims_ok, block) = dir
         .map(|d| {
             let spec = ModelText::open(d).and_then(|t| t.spec()).ok();
@@ -595,18 +624,17 @@ pub(super) fn template_family(family: ModelFamily) -> &'static str {
 
 /// The context each request of the served model `id` runs at: its slot's share of `--max-ctx`
 /// (or the model's own `--model-ctx`, the total of its `--parallel` slots, `ctx_budget`) in whole
-/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`). An
-/// embedding model's context is its input limit and is not split.
+/// KV chunks, clamped to the longest context the model offers (with its `--rope-scaling`).
 pub(super) fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
     served_max_ctx_over(cfg, id, dir, ctx_budget::CtxBudget::of(cfg, id))
 }
 
 /// The lanes model `id` is served with: the one resolution that admission, the memory plan, the
 /// worker start and the advertised context share. A Direct alias gets the lanes asked for (its
-/// route refuses a lane count it cannot run, it never falls back); a Synapse model the lanes
+/// route refuses a lane count it cannot run, it never falls back); any other model the lanes
 /// [`served_lanes`] grants, one when its engine or drafter has no batched steps.
-// TODO(rusty-bends-overhaul): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
-// a Synapse model whose checkpoint reads.
+// TODO(proof #1217): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
+// a model without a Direct alias whose checkpoint reads.
 pub(super) fn resolved_lanes(cfg: &ServerConfig, id: &str) -> u64 {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let asked = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1);
@@ -629,25 +657,24 @@ pub(super) fn served_max_ctx_over(
     dir: &Path,
     budget: ctx_budget::CtxBudget,
 ) -> u64 {
-    if let Ok(mt) = ModelText::open(dir) {
-        if let Ok(spec) = mt.spec() {
-            if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
-                let own_ctx = cfg
-                    .per_model
-                    .iter()
-                    .find(|(k, _)| k == id)
-                    .and_then(|(_, o)| o.max_ctx);
-                let asked = own_ctx.unwrap_or(cfg.max_ctx);
-                let cap_pos = mt.max_positions();
-                let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
-                return if clamped > embed_batch {
-                    let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
-                        clamped.min(mp / KV_CHUNK * KV_CHUNK)
-                    });
-                    crate::engine::align_served_ctx(limit)
-                } else {
-                    clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
-                };
+    if cfg.mock_engine.is_some() {
+        if let Ok(mt) = ModelText::open(dir) {
+            if let Ok(spec) = mt.spec() {
+                if let Ok((true, embed_batch, _)) = embed_settings_of(cfg, id, &spec) {
+                    if budget.per_slot().is_err() || budget.total <= embed_batch {
+                        let asked = budget.total;
+                        let cap_pos = mt.max_positions();
+                        let clamped = cap_pos.map_or(asked, |mp| asked.min(mp));
+                        return if clamped > embed_batch {
+                            let limit = cap_pos.filter(|&mp| mp >= KV_CHUNK).map_or(clamped, |mp| {
+                                clamped.min(mp / KV_CHUNK * KV_CHUNK)
+                            });
+                            crate::engine::align_served_ctx(limit)
+                        } else {
+                            clamped.max(crate::engine::embed::MIN_EMBED_BATCH)
+                        };
+                    }
+                }
             }
         }
     }
@@ -696,7 +723,7 @@ pub(super) fn vision_plan_of(
     id: &str,
     dir: &Path,
     max_ctx: u64,
-) -> Option<(u64, u64, crate::verified::VisDevice)> {
+) -> Option<(u64, u64, crate::decisions::VisDevice)> {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let own_patches = own.and_then(|o| o.vision_patches);
     let own_device = own.and_then(|o| o.vision_device);
@@ -723,13 +750,13 @@ pub(super) fn vision_plan_of(
     let device = match own_device {
         Some(d) => d,
         None if cfg.vision_host && engine_supports_host_vision(spec.family) => {
-            crate::verified::VisDevice::VisHost
+            crate::decisions::VisDevice::VisHost
         }
-        None => crate::verified::VisDevice::VisCard,
+        None => crate::decisions::VisDevice::VisCard,
     };
     let patches = match own_patches {
         Some(p) => p,
-        None if device == crate::verified::VisDevice::VisHost => {
+        None if device == crate::decisions::VisDevice::VisHost => {
             // In host-vision mode without an explicit `:N` cap, do not artificially cap images at
             // the card's 4096-patch HBM default: allow up to the checkpoint's native pixel cap
             // (bounded per request by the verified host-memory budget).
@@ -765,7 +792,7 @@ pub(super) fn vision_serve_of(
     let Some((patches, tokens, device)) = vision_plan_of(cfg, id, dir, max_ctx) else {
         return Ok(None);
     };
-    if device == crate::verified::VisDevice::VisHost {
+    if device == crate::decisions::VisDevice::VisHost {
         if let Some(ms) = crate::vision::model_with_tower(dir) {
             if !engine_supports_host_vision(ms.family) {
                 return Err(format!(
@@ -778,7 +805,7 @@ pub(super) fn vision_serve_of(
     let ppt = spec.patches_per_token();
     // a model whose tokens are 3 x 3 patches (Gemma 4) plans whole tokens of the patch count
     let patches = if matches!(spec.processor, crate::vision::ImageProcessor::Gemma4 { .. }) {
-        crate::verified::g4v_whole_token_patches(patches, ppt)
+        crate::decisions::g4v_whole_token_patches(patches, ppt)
     } else {
         patches
     };
@@ -788,7 +815,7 @@ pub(super) fn vision_serve_of(
         ));
     }
     let mut serve = VisionServe::new(spec, patches, tokens, MediaLimits::default())?;
-    if device == crate::verified::VisDevice::VisHost {
+    if device == crate::decisions::VisDevice::VisHost {
         serve = serve.with_host_budget(cfg.vision_host_mb.saturating_mul(1 << 20));
     }
     Ok(Some(serve))
@@ -803,7 +830,7 @@ pub(super) fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
         Some(b) => ks
             .iter()
             .copied()
-            .filter(|&k| crate::verified::ds_width_in_step(k.saturating_add(1), b, 0))
+            .filter(|&k| crate::decisions::ds_width_in_step(k.saturating_add(1), b, 0))
             .collect(),
         None => Vec::new(),
     };
@@ -819,14 +846,14 @@ pub(super) fn widths_within_block(ks: &[u64], block: Option<u64>) -> Vec<u64> {
 pub(super) fn widths_with_lookup(mut ks: Vec<u64>, rows: u64) -> Vec<u64> {
     if let (Some(&k), true) = (ks.iter().max(), rows > 0) {
         // (the step that verifies the root, the widest width's drafts and every lookup row)
-        ks.push(crate::verified::ds_step_ids(k.saturating_add(1), rows).saturating_sub(1));
+        ks.push(crate::decisions::ds_step_ids(k.saturating_add(1), rows).saturating_sub(1));
     }
     ks
 }
 
 /// The server's draft options as model `id` takes them: its own lookup rows
 /// (`--draft-lookup <id=L>`) win over the server-wide ones.
-// TODO(rusty-bends-overhaul): an own value, 0 included, is never replaced by the server-wide one.
+// TODO(proof #1217): an own value, 0 included, is never replaced by the server-wide one.
 pub(super) fn draft_step_of(cfg: &ServerConfig, id: &str) -> crate::engine::step_opts::StepOpts {
     let mut step = cfg.draft_step.clone();
     let own = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.draft_lookup);
@@ -844,7 +871,7 @@ pub(super) fn engine_config_of(
     let mut qcfg = Qwen3Config::new(dir.to_path_buf(), cfg.kernels_dir.clone());
     // The constructor inherits the unscoped CLI edit. Planning sees the same tensor shapes
     // as the edited view, and lifecycle::ensure_loaded_using selects the patches by alias.
-    // TODO(rusty-bends-overhaul): a default patch never reaches a Direct planner as a raw edit.
+    // TODO(proof #1217): a default patch never reaches a Direct planner as a raw edit.
     qcfg.weight_patch = None;
     let dir_of_model = dir;
     qcfg.max_ctx = max_ctx;
@@ -855,8 +882,7 @@ pub(super) fn engine_config_of(
     qcfg.no_cache = cfg.no_cache;
     qcfg.verbose = cfg.verbose;
     qcfg.step.profile = cfg.profile.clone();
-    qcfg.prefix_slots = cfg.prefix_slots;
-    qcfg.prefix_cache_asked = cfg.prefix_cache_asked;
+    (qcfg.prefix_slots, qcfg.prefix_cache_asked) = prefix_cache_of(cfg, id);
     qcfg.prefix_ram_reservation = cfg.cache_ram_bytes;
     qcfg.ple_tier = cfg
         .per_model
@@ -903,11 +929,14 @@ pub(super) fn engine_config_of(
         if opts.draft_fp8.is_some() {
             qcfg.step.draft_fp8 = opts.draft_fp8;
         }
-        let form = opts.moe_form.unwrap_or(crate::verified::IkMoeForm::IkMoeAuto);
+        if opts.draft_head.is_some() {
+            qcfg.step.draft_head = opts.draft_head;
+        }
+        let form = opts.moe_form.unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;
         qcfg.moe_routed = spec
             .as_ref()
-            .map_or(matches!(form, crate::verified::IkMoeForm::IkMoeRouted), |s| {
+            .map_or(matches!(form, crate::decisions::IkMoeForm::IkMoeRouted), |s| {
                 planned_moe_routed(s, form)
             });
         qcfg.moe_cache_mb = opts.moe_cache_mb;
@@ -928,8 +957,9 @@ pub(super) fn engine_config_of(
         if let Some(p) = opts.precision {
             qcfg.precision = p;
         }
+        qcfg.parts = opts.parts;
         if let Some(p) = opts.lm_head {
-            qcfg.lm_head = p;
+            (qcfg.lm_head, qcfg.lm_head_named) = (p, true);
         }
         qcfg.cards = crate::engine::multi_card::pci::named_cards(opts.cards.as_deref());
         if let Some(tr) = opts.nemochonk_transport {
@@ -1009,7 +1039,7 @@ pub(super) fn engine_config_of(
 /// a context the kernels do not reach is refused. The server starts without the refused
 /// models and says why; it does not start when no model is left. A model whose configuration
 /// cannot be planned here is left to its load, which reports it.
-// TODO(rusty-bends-overhaul): the start fails only when every model is refused.
+// TODO(proof #1217): the start fails only when every model is refused.
 #[cfg(test)]
 pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection: Option<&direct::Comparison>) -> Result<Refusals, String> {
     launch_checks_with(cfg, selection, &|_, _| Ok(card_hbm))
@@ -1017,7 +1047,7 @@ pub(super) fn launch_checks(cfg: &ServerConfig, card_hbm: Option<u64>, selection
 
 /// [`launch_checks`] resolving stated card HBM capacity per text alias (`cap_of`), so disjoint
 /// aliases on different cards are checked against their own placement.
-// TODO(rusty-bends-overhaul): every text alias is checked against its own resolved card capacity,
+// TODO(proof #1217): every text alias is checked against its own resolved card capacity,
 // and the start fails only when every model is refused (or a selected card cannot be resolved).
 pub(super) fn launch_checks_with(
     cfg: &ServerConfig,

@@ -219,7 +219,7 @@ impl Range {
     }
 
     /// Some completion of `f` (just stepped) is a multiple of the step inside the range.
-    // TODO(rusty-bends-overhaul): with a step, keep a digit iff some completion is a multiple in range.
+    // TODO(proof #1217): with a step, keep a digit iff some completion is a multiple in range.
     fn multiple_ahead(&self, f: Frame) -> bool {
         let (lo, hi) = self.limits(f);
         if hi < 0 {
@@ -358,7 +358,7 @@ impl Range {
                 return None;
             }
             let value = prefix * 10 + digit;
-            // TODO(rusty-bends-overhaul): keep a digit iff some suffix can reach the interval.
+            // TODO(proof #1217): keep a digit iff some suffix can reach the interval.
             // At most INT_DIGITS iterations. A leading zero admits no more whole digits.
             let mut first = value;
             let mut last = value;

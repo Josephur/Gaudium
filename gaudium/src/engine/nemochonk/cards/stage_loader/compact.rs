@@ -9,7 +9,7 @@ use crate::engine::nemochonk::spec::{NemoChonkSpec, StatePlanOpts};
 
 pub(crate) const ENV: &str = "GAUDIUM_NEMO_V2_COMPACT_HBM";
 
-// TODO(rusty-bends-overhaul): reject invalid settings before any hardware discovery or open.
+// TODO(proof #1217): reject invalid settings before any hardware discovery or open.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Mode {
     Off,
@@ -44,7 +44,7 @@ impl NemoChonkSpec {
     }
 }
 
-// TODO(rusty-bends-overhaul): a plan by the scan exists only for a load that asked for it, and none without.
+// TODO(proof #1217): a plan by the scan exists only for a load that asked for it, and none without.
 pub(super) fn require_scan(spec: &NemoChonkSpec, formats: &StageFormats) -> Result<(), String> {
     match (formats.v2_compact != Mode::Off, spec.v2_census().is_some()) {
         (true, false) => Err(format!("{ENV} requires a checkpoint-backed V2 scan")),
@@ -53,7 +53,7 @@ pub(super) fn require_scan(spec: &NemoChonkSpec, formats: &StageFormats) -> Resu
     }
 }
 
-// TODO(rusty-bends-overhaul): every block uses the arena's aligned layout, including net expansion.
+// TODO(proof #1217): every block uses the arena's aligned layout, including net expansion.
 // The shared solver still enforces command, lane, scratch and session budgets for every cut.
 pub(crate) fn charge(
     spec: &NemoChonkSpec,
@@ -65,11 +65,11 @@ pub(crate) fn charge(
     if spec.v2_census().is_none() {
         return Ok(());
     }
-    // TODO(rusty-bends-overhaul): the opener uses the stock command pool even for multiple lanes.
+    // TODO(proof #1217): the opener uses the stock command pool even for multiple lanes.
     for card in &mut req.cards {
         card.command_pool_bytes = card.command_pool_bytes.min(DEFAULT_COMMAND_POOL_BYTES);
     }
-    // TODO(rusty-bends-overhaul): the solver and arena count identical padded KV rows,
+    // TODO(proof #1217): the solver and arena count identical padded KV rows,
     // F32 convolution side slots and pending GDP grid storage for each lane.
     use crate::engine::nemochonk::state::{LaneStatePlan, StateLayoutConfig};
     let cfg = StateLayoutConfig {
@@ -159,7 +159,7 @@ pub(crate) fn decode_placement(
     // even if individual requests stop early or use fewer draft steps.
     let work = super::speed::Work::for_decode(spec, formats, req.drafter.weights != 0)?;
     let scan = spec.v2_census().ok_or("missing V2 census")?;
-    // TODO(rusty-bends-overhaul): the orders of a V2 step need experts on every rank. The invalid
+    // TODO(proof #1217): the orders of a V2 step need experts on every rank. The invalid
     // score exceeds every deviation and must never survive admission.
     let invalid = u64::MAX - 1;
     let plan = plan_placement_in(
@@ -198,7 +198,7 @@ pub(crate) fn place_compact(
     } else if policy == Mode::Speed {
         let work = super::speed::Work::new(spec, formats, req.drafter.weights != 0)?;
         // The smallest feasible peak may be higher than an even split at long context.
-        // TODO(rusty-bends-overhaul): the second pass admits at least the first partition,
+        // TODO(proof #1217): the second pass admits at least the first partition,
         // and no oversized stage can beat a legal share (at most one billion).
         let even = plan_placement_in(req, beside, Some(&|s| s.block_count() as u64))?;
         let limit = even
@@ -249,7 +249,7 @@ fn charge_open(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         {
             // (the tower as the request counts it, and the readers on the stage of their block)
-            // TODO(rusty-bends-overhaul): a stage is charged every allocation its session makes:
+            // TODO(proof #1217): a stage is charged every allocation its session makes:
             // the arena, the transport buffers, the routes, the tower and the readers' memory.
             let vision = if stage.has_vision { req.vision.weights } else { 0 };
             let readers = beside
@@ -274,7 +274,7 @@ fn charge_open(
     Ok(placement)
 }
 
-// TODO(rusty-bends-overhaul): each stage's refined demand bounds its open, including transport
+// TODO(proof #1217): each stage's refined demand bounds its open, including transport
 // banks, vision, readers and the SDK's private storage. A stock open needs less than Compact.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn session_bytes(
@@ -290,7 +290,7 @@ fn session_bytes(
     Ok((session_size::bytes(&session_size::routed_reservation(bytes, wide)?), banks))
 }
 
-// TODO(rusty-bends-overhaul): admission charges the greater of the placement and full open budgets, never their sum.
+// TODO(proof #1217): admission charges the greater of the placement and full open budgets, never their sum.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn charge_session(stage: &mut CardStagePlan, needed: u64, banks: u64) -> Result<u64, String> {
     use crate::engine::nemochonk::cards::direct_stage::ASYNC_BORDERS_ENV;

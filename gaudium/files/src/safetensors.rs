@@ -16,6 +16,14 @@ use std::sync::Arc;
 
 use crate::json::{parse_json_bytes, JsonError, JsonValue};
 
+/// Maximum elements decoded per temporary chunk when [`SafetensorsStore::tensor_data`]
+/// materializes a lazy tensor into an owned byte buffer (`<= 2 MiB` for BF16, `<= 4 MiB` for F32),
+/// avoiding a second full-size allocation alongside the output `Vec<u8>`.
+// TODO(proof #1217): lazy tensor materialization checks element/byte overflow, keeps its
+// temporary decode chunk <= 4 MiB (or one row when `cols > LAZY_DECODE_CHUNK_ELEMS`), and writes
+// every row once into `out`.
+pub const LAZY_DECODE_CHUNK_ELEMS: u64 = 1 << 20;
+
 /// Optional lazy row producer for quantised/transformed external containers (e.g. GGUF).
 pub trait LazyRows: Send + Sync {
     /// Materialises rows `[r0, r1)` of the `[shape[0], rest]` matrix as row-major BF16.
@@ -113,7 +121,7 @@ impl Pin {
     }
 
     /// An error once `path` names another file, or the same file with other bytes.
-    // TODO(rusty-bends-overhaul): a file that was replaced, cut, or written with a new time is never called the same.
+    // TODO(proof #1217): a file that was replaced, cut, or written with a new time is never called the same.
     pub fn check(&self) -> Result<(), SafetensorsError> {
         match Self::of(&self.path) {
             Ok(now) if now == *self => Ok(()),
@@ -383,7 +391,7 @@ impl SafetensorsStore {
     /// A pipeline component uses the same index and shard format with its own stem.
     #[cfg_attr(feature = "rattle", track_caller)]
     pub fn open_component(dir: &Path, stem: &str) -> Result<Self, SafetensorsError> {
-        // TODO(rusty-bends-overhaul): a component stem names a file in this directory only.
+        // TODO(proof #1217): a component stem names a file in this directory only.
         if stem.is_empty() || !stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
             return Err(SafetensorsError::Io("invalid component stem".into()));
         }
@@ -513,7 +521,7 @@ impl SafetensorsStore {
 
     /// An error once a file of this store is not what it was when its header was checked. A load asks before it
     /// copies the first tensor: it opens the store ahead of the card, and may have waited for that long.
-    // TODO(rusty-bends-overhaul): what a load copies comes from the files whose headers were checked.
+    // TODO(proof #1217): what a load copies comes from the files whose headers were checked.
     pub fn unchanged(&self) -> Result<(), SafetensorsError> {
         self.others.iter().chain(self.shards.iter().map(MappedShard::pin)).try_for_each(Pin::check)
     }
@@ -532,7 +540,7 @@ impl SafetensorsStore {
     }
 
     /// Sum of declared tensor bytes. File padding and index bytes are excluded.
-    // TODO(rusty-bends-overhaul): the sum is exact or rejected before usize overflow.
+    // TODO(proof #1217): the sum is exact or rejected before usize overflow.
     pub fn total_tensor_bytes(&self) -> Option<usize> {
         self.tensors.values().try_fold(0usize, |n, tensor| n.checked_add(tensor.nbytes))
     }
@@ -561,19 +569,65 @@ impl SafetensorsStore {
         if let Some(b) = lazy.mapped_bytes() {
             return Ok(Cow::Borrowed(b));
         }
-        let rows = meta.shape.first().copied().unwrap_or(1);
-        let n: u64 = meta.shape.iter().product();
         let fail = |e: String| SafetensorsError::Malformed(format!("{name}: {e}"));
+        let rows = meta.shape.first().copied().unwrap_or(1);
+        let n: u64 = meta
+            .shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| fail("tensor element count overflow".into()))?;
+        let cols = if rows > 0 { n / rows } else { 0 };
+        let chunk_rows = if cols == 0 {
+            1
+        } else {
+            (LAZY_DECODE_CHUNK_ELEMS / cols).clamp(1, rows.max(1))
+        };
+        let chunk_elems = usize::try_from(
+            chunk_rows
+                .checked_mul(cols)
+                .ok_or_else(|| fail("decode chunk overflow".into()))?,
+        )
+        .map_err(|_| fail("decode chunk overflow".into()))?;
         match meta.dtype.as_str() {
             "BF16" => {
-                let mut v = vec![0u16; n as usize];
-                lazy.try_rows_bf16(0, rows, &mut v).map_err(fail)?;
-                Ok(Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+                let byte_len = usize::try_from(
+                    n.checked_mul(2)
+                        .ok_or_else(|| fail("tensor size overflow".into()))?,
+                )
+                .map_err(|_| fail("tensor size overflow".into()))?;
+                let mut out = Vec::with_capacity(byte_len);
+                let mut chunk = vec![0u16; chunk_elems];
+                let mut r0 = 0u64;
+                while r0 < rows {
+                    let r1 = r0.saturating_add(chunk_rows).min(rows);
+                    let elems = ((r1 - r0) * cols) as usize;
+                    lazy.try_rows_bf16(r0, r1, &mut chunk[..elems]).map_err(fail)?;
+                    for &w in &chunk[..elems] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                    r0 = r1;
+                }
+                Ok(Cow::Owned(out))
             }
             "F32" => {
-                let mut v = vec![0f32; n as usize];
-                lazy.try_rows_f32(0, rows, &mut v).map_err(fail)?;
-                Ok(Cow::Owned(v.iter().flat_map(|x| x.to_le_bytes()).collect()))
+                let byte_len = usize::try_from(
+                    n.checked_mul(4)
+                        .ok_or_else(|| fail("tensor size overflow".into()))?,
+                )
+                .map_err(|_| fail("tensor size overflow".into()))?;
+                let mut out = Vec::with_capacity(byte_len);
+                let mut chunk = vec![0f32; chunk_elems];
+                let mut r0 = 0u64;
+                while r0 < rows {
+                    let r1 = r0.saturating_add(chunk_rows).min(rows);
+                    let elems = ((r1 - r0) * cols) as usize;
+                    lazy.try_rows_f32(r0, r1, &mut chunk[..elems]).map_err(fail)?;
+                    for &w in &chunk[..elems] {
+                        out.extend_from_slice(&w.to_le_bytes());
+                    }
+                    r0 = r1;
+                }
+                Ok(Cow::Owned(out))
             }
             other => Err(SafetensorsError::Malformed(format!(
                 "{name}: lazy tensor of dtype {other} cannot be produced"

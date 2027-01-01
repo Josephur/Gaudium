@@ -8,42 +8,33 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 
 **Good at. Use it first for these.**
 
-- Trying many versions of a prefill or decode program on one model load. On every model: the order of operations, by priority weights or by your own scheduler on captured graphs. On NemoChonk also chaining, issue order, tile width, tiles in flight and replaced TPC kernels.
-- Rejecting a wrong program in seconds. A timed screen compares every score of the tile or step bit for bit with the control's, on the same real tokens.
-- Finding candidates that compile to the same program, so that each is counted once.
-- Checking that a changed program still gives the control's tokens and scores deep in a long context (`--replay`), on one load. By default it compares the token and every score at 33 places in each block of 4,096 positions.
-- A first figure for new arithmetic over a long text (`--replay` with a replaced kernel): the share of equal tokens, a lower bound of the KL divergence from the control, and a perplexity ratio from one place a block.
+- Screening many versions of one prefill or decode program on one model load: operation order (`priority` weights or a custom Python scheduler via `order`) on every model, plus chaining, issue order, tile width, tiles in flight, and replaced `.c` and `.s` TPC kernels on NemoChonk.
+- Rejecting a wrong program in seconds (bit-exact final-logit check against the control on real tokens) and deduplicating candidates that compile to the same program.
+- Screening a changed program over a long real text (`--replay`, `1 + N` checked positions per 4,096-token block, 33 by default) and getting a first closeness screen for new arithmetic (equal-token share, KL lower bound, perplexity ratio).
 
 **Works, with limits. Read the limit before you use the number.**
 
-- **Speed of a stage.** One prompt tile or one decode step at one context depth, 2 to 20 samples, on one load. It ranks candidates against the control of that load and shows leads above about 3 %. It is not a serving speed.
-- **Speed in a replay.** One run per arm, so indicative only, and only for a whole fill: the control's, and a candidate's with `--full`. It shows where a program slows down with depth. Quick mode prints no candidate speed. Every block ends in a ragged tile and a readout. That is the program mix of a long conversation, not of one long prompt.
-- **What a replay compares.** Tokens and scores at the checked places. It compares no K/V row, and on the single-card models no state between blocks. A wrong row that no checked place reads passes.
-- **Context length of a replay.** Any multiple of 4,096 up to the model's rated context is accepted. The guide lists the longest replay that has run on a card for each model. Beyond that length a replay is untested, and the plan says so before a card is taken. Qwen4 at 1,048,576 does not load at all: the engine refuses the load on the card (issue 748). The context a model is loaded with can change the programs the engine builds: Qwen4 loaded for 1,048,576 reads prompts with other programs than Qwen4 loaded for 262,144. A replay qualifies a candidate for the programs of its own load only, so replay in a load of the context that is served.
-- **Quick mode of a replay** ({windows}). The control fills the context once. A candidate is checked only in windows at both ends and around 8K, 32K, 64K, 128K, 250K and 512K, from the rows the control wrote. A fault outside the windows, or one that needs the candidate's own rows over the whole context, is missed. `--full` checks every block and costs one fill per candidate.
-- **Gemma 4, Inkling 2, Muse, Qwen3 and Qwen4.** One card, BF16 weights and K/V, one lane, K=0, changes of order only. No kernel replacement, no tile, chain or pipeline choice, no baseline. Those of them without quick mode fill the whole context with every candidate of a replay.
-- **A load whose command memory is full.** Gemma 4 31B at 262,144 fills its command memory with spare programs, and the order of a candidate can change the pages a program takes. A candidate is built with the control's spare programs, so that both run the same programs, and the report says so. A served build of that order can make a few other spare programs. On Gemma 4, Inkling 2, Muse, Qwen3 and Qwen4 a candidate that runs other programs than the control is refused alone with that reason.
-- **Several cards.** NemoChonk only, 1 to 8 workers. One-card Nano and four-card Flash have card evidence.
-- **The command area of NemoChonk.** Rapid runs every NemoChonk load in the common command area, with prompt tiles of 1,024 rows. The engine by itself serves one lane on one card from its wide command area, with wider prompt tiles, in the formats it measured them with and up to 262,144 context. For such a load the control is the program of `GAUDIUM_NEMO_WIDE_COMMANDS=0`, not the one the engine serves by itself. The off-card check and the report say so in capitals. Four-card Flash and loads above 262,144 context are served from the common area and are not affected.
-- **Formats.** Rapid runs the formats the engine resolves for the load and cannot change them. The single-card models load BF16 weights and K/V. One-card Nano runs its experts in FP8 beside BF16 dense weights and K/V. The off-card check (`run --prepare-only`) and every report print them. Name them with every number.
-- **Time.** A session lasts 12 to 25 minutes, a replay up to 90. Book what the plan needs, never the maximum as a margin: the off-card check prints the need where the site has past sessions. A timed round that does not fit is not started and says so. In a replay the control's fill always runs first. Candidates that do not fit behind it are not started, and the report keeps the fill. A fill that outlasts the lease itself ends the session without a result.
+- **Stage timing.** One prompt tile or one decode step at one context depth, 2–20 samples on one load. Ranks leads above ~3% against that load's control; not a serving speed.
+- **Replay timing and checks.** Single-run read/generate figures are indicative only (control fill and `--full`; quick mode prints no candidate speed). Compares tokens and score digests at checked positions, not K/V rows or (on single-card families) state between blocks.
+- **Quick mode** ({windows}). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
+- **Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
+- **NemoChonk wide command area (#745, #1245).** Rapid omits the MTP block and runs every NemoChonk load trunk-only in the 128 MiB common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles even without MTP, so preflight and `report` print in capitals that Rapid's control is `GAUDIUM_NEMO_WIDE_COMMANDS=0` (one-card Nano above 262,144 is not affected). Served four-card Flash keeps the MTP block resident on the last rank (giving different last-rank memory and placement inputs from Rapid's trunk-only load) and chooses its command area at load time: MTP-disabled loads (`--draft-model <id>=off`) keep the 128 MiB common area (1,024-row tiles), while eligible one-lane loads with active built-in MTP and `--draft-head fp8` (up to 1,048,576 context) choose the 224 MiB wide command area with co-resident 1,024- and 4,096-row tiles (the 65,536-token unread cutoff selects the tile width within that area, and a K=0 request on that active-MTP load uses the very same plan as K=3). `plan` and `report` state all three configurations explicitly.
+- **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers in both batch and `live` modes; 1-card Nano and 4-card Flash batch card-qualified; multi-card `live` and non-NemoChonk `live` are host-tested pending on-card qualification). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken.
 
 **Not good at. It runs, but the answer is weak. Use the named tool.**
 
-- **Is new arithmetic good enough?** The replay figures come from one text and one greedy path. `tools/quality/quality.py` and the task suites decide.
-- **Small gains.** Below about 3 % a stage timing is noise. Use a matched end-to-end run with repeats.
-- **The gain of a whole request.** A stage saving shows smaller end to end, by the share of the request that the stage takes.
-- **Where the time goes.** Rapid compares programs. It does not find the bottleneck. Profile first (AGENTS.md §1a).
+- **New arithmetic quality:** use `tools/quality/quality.py` and the task suites (replay uses one text and one greedy path).
+- **Small gains (< ~3%):** use a matched, repeated end-to-end run.
+- **Whole-request speed:** a stage gain shrinks end to end by that stage's share of the request.
+- **Finding the bottleneck:** Rapid compares programs; profile first (AGENTS.md §1a).
 
 **Cannot do. Do not use Rapid for these, and do not read its output as evidence for them.**
 
-- **Generation from scratch.** A reply longer than the tokens generated per block (32 by default, 512 at most), sampling, penalties, constrained output and stop rules. A replay reads its text, and every generated token is fed the control's token. `REPLAY EXACT` is not a generation result.
-- **Drafting and speculation.** DFlash2, DSpine, MTP, prompt lookup, accepted tokens per step, any K above 0.
-- **Serving.** HTTP, streaming, time to first token, concurrent requests, more than one lane, batching, prefix reuse, the prompt store, media.
-- **Anything fixed at load.** Weight formats and their conversion, the K/V format, the memory and context plan, the checkpoint, the card count and placement, the engine build. One session has one load. Compare two loads with direct runs.
-- **Changes outside the prefill and decode programs.** Engine code in Rust, the loader, the sampler, tokenization, model math that needs new tensors or new weights, firmware, transfers between cards.
-- **A new kernel interface.** A replaced kernel keeps the original operands, shapes, scalars and launch contract.
-- **Proof for release.** A context, a reply or a speed counts only after the ladder runs of AGENTS.md §5: 8,192, 32,768, 65,536, 131,072 and 250,000 tokens and the model's maximum, generated from scratch, without drafts and with them.
+- **Generation from scratch.** Replies past per-block generated tokens (default 32, max 512), sampling, penalties, constrained output, or stop rules. Every generated replay token receives the control's token. `REPLAY EXACT` is not a generation result.
+- **Drafting and speculation.** DFlash2, DSpine, MTP, prompt lookup, accepted tokens per step, or any K > 0.
+- **Serving.** HTTP, streaming, TTFT, concurrent requests, multiple lanes, batching, prefix reuse, prompt store, or media.
+- **Load-time or Rust/interface changes.** Weight or K/V format comparisons, context/memory plans, card count/placement, engine builds, Rust code outside prefill/decode programs, firmware, cross-card transfers, or new kernel interfaces (a replaced kernel keeps its original operands, shapes, scalars, and launch contract).
+- **Release proof.** A context, reply, or speed counts only after AGENTS.md §5 ladder runs (8K, 32K, 64K, 128K, 250K, and model max) generated from scratch, without drafts and with them.
 """
 
 

@@ -17,11 +17,14 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// `false`: it does not fit, and then nothing fits any more.
-    // TODO(rusty-bends-overhaul): what was charged never passes the cap, and a refused charge refuses all that follow.
+    /// A refusal sets the ledger past the cap. This needs room for the sentinel,
+    /// so the caller reserves the last u64 value. Even a zero charge then fails.
     fn charge(&mut self, bytes: u64) -> bool
         ensures fits { result ≡ true → self.new.used ≤ self.new.cap }
         ensures same { self.new.cap ≡ self.old.cap }
+        ensures exact { result ≡ true → self.new.used ≡ self.old.used + bytes }
+        ensures refused { result ≡ false → self.old.cap < 18446744073709551615 → self.new.used ≡ self.old.cap + 1 }
+        ensures exhausted { self.old.cap < self.old.used → result ≡ false }
     {
         let ok = self.used <= self.cap && bytes <= self.cap - self.used;
         self.used = if ok { self.used + bytes } else { self.cap.saturating_add(1) };
@@ -240,7 +243,7 @@ pub struct Offer {
 
 /// Follows alternatives that lead to alternatives. 0: each offers at most `cap` at once; 1: one leads back to itself;
 /// 2: one offers more.
-// TODO(rusty-bends-overhaul): 0 means that no chain of alternatives comes back to where it began, so each ends.
+// TODO(proof #1217): 0 means that no chain of alternatives comes back to where it began, so each ends.
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_grammar_alternatives(offers: &[Offer], branches: &[u32], cap: u64) -> u8 {
     // of each node: not seen, on the path, or else one more than what it offers

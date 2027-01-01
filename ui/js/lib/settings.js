@@ -7,7 +7,16 @@ export const DEFAULTS = {
   effort: 'default',          // default | a level of the model's template (/props chat_template_caps.reasoning_effort_levels)
   showReasoning: 'stream',    // stream: open while it streams, then folds | always | never
   temperature: '', top_k: '', top_p: '', min_p: '', seed: '', max_tokens: '',
+  presence_penalty: '', frequency_penalty: '', repetition_penalty: '', thinking_budget: '',
+  format: 'text', schema: '', // text | json | schema (response_format), with the schema as typed
+  answers: '',                // answers to one message (`n`), each a branch ('': 1)
+  stop: '', bias: '',         // stop texts, one per line; token biases, "number value" per line
+  promptCache: 'on', coupled: 'on', draftTrunc: 'on', ignoreEos: 'off',
+  loopGuard: 'default', loopRepeats: '', loopTokens: '',   // default (the server's) | off | own
+  toolChoice: 'auto', parallelTools: 'on',
   method: 'default',          // gaudium_method: default (greedy -> engine greedy default, sampled -> sampled default) or a loaded run
+  byModel: {},                // the settings of a reply by model id (lib/options.js): values that differ from the ones above
+  draftTokens: {},            // gaudium_draft_tokens by model id: 'auto', 'off', '3' or 'max:3'; no entry = the server's default (lib/drafts.js)
   sendReasoning: true,        // send earlier turns' reasoning back (the template re-renders it; prefix reuse matches)
   pdfMode: 'text',            // text | images
   videoFps: 2,                // frames per second of video time drawn from an attached video file (the model's own rate is 2)
@@ -25,6 +34,7 @@ export const DEFAULTS = {
   insight: true,              // the panels of the NIC-core features, on a server that offers them (lib/insight.js)
   ghost: true,                // ghost drafts: the drafts of each speculative step in grey ahead of the reply, on a server that offers them (lib/ghost.js)
   xray: false,                // Brain Scan X-Ray mode: request top_logprobs, shade tokens by Shannon entropy, hover branches, click-to-fork, MoE routing overlay
+  xrayTop: '',                // the likeliest tokens X-Ray asks for at each place ('': 5)
   custom: '',                 // extra request JSON (merged last)
   mcpServers: [],             // [{id, name, url, headers, proxy, enabled, enabledTools, disabledTools}]
   allowedTools: [],           // tools that run without asking ("server/tool")
@@ -56,3 +66,9 @@ export function saveDockCollapsed(v) { try { localStorage.setItem(DOCK_KEY, v ? 
 const TAB_KEY = 'gaudium-ui.insight.tab';
 export function loadInsightTab() { try { return localStorage.getItem(TAB_KEY); } catch { return null; } }
 export function saveInsightTab(id) { try { localStorage.setItem(TAB_KEY, id); } catch { /* storage blocked: lasts for this tab */ } }
+
+// whether an Observatory in a hidden tab goes on asking the server, and with that recording (js/observatory/source.js)
+export const BACKGROUND_KEY = 'gaudium-ui.observatory.background';
+let ownBackground; // the choice of this tab where storage is blocked
+export function loadBackground() { try { return ownBackground ?? localStorage.getItem(BACKGROUND_KEY) !== '0'; } catch { return true; } }
+export function saveBackground(v) { try { localStorage.setItem(BACKGROUND_KEY, v ? '1' : '0'); ownBackground = undefined; } catch { ownBackground = v; } }

@@ -74,10 +74,10 @@ pub(crate) struct Features<'a> {
 
 /// Refuses what no K=0 text worker can be told: it opens a fresh configuration from paths, context,
 /// lanes and kept prompt positions. The caller has settled the formats.
-// TODO(rusty-bends-overhaul): options the batch worker wire does not carry (including
+// TODO(proof #1217): options the batch worker wire does not carry (including
 // `--profile-steps`) are refused before calibration or worker startup.
 pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
-    use crate::verified::IkMoeForm::{IkMoeAuto, IkMoeRouted};
+    use crate::decisions::IkMoeForm::{IkMoeAuto, IkMoeRouted};
     if !cfg.step.profile.is_empty() {
         return Err(format!("{what} does not support --profile-steps"));
     }
@@ -94,7 +94,7 @@ pub(crate) fn text_only(cfg: &EngineConfig, what: &str) -> Reply<()> {
 /// Refuses what the worker of several lanes cannot be told ([`text_only`]), for an owner that admits its
 /// drafter, images and formats itself. The lanes convert weights to FP8, beside a BF16 K/V and head.
 /// `ple`: the model has a per-layer table, which stays off the card; `steer`: its lanes steer.
-// TODO(rusty-bends-overhaul): an option the worker is not told is refused before the worker starts.
+// TODO(proof #1217): an option the worker is not told is refused before the worker starts.
 pub(crate) fn lanes_options(cfg: &EngineConfig, ple: bool, steer: bool) -> Reply<()> {
     super::super::fp8_graph::require_bf16_or_converted(cfg, "Direct batch")?;
     if ple && cfg.ple_tier.is_some_and(|t| t.requests_hbm()) {
@@ -222,7 +222,7 @@ where
     mem_report.log_plan();
     let h6_file = File::open(h6).map_err(|e| format!("open Direct H6: {e}"))?;
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
-    let link = Link::new(parent).map_err(|e| e.to_string())?;
+    let mut link = Link::new(parent).map_err(|e| e.to_string())?;
     let mut cmd = super::super::multi_card::seat::program(cfg)?;
     let mut copy = match profile.environment {
         Environment::Inherited => None,
@@ -252,7 +252,8 @@ where
         .stdout(Stdio::from(h6_file))
         .spawn()
         .map_err(|e| format!("spawn {} worker: {e}", profile.long_name))?;
-    let child = super::super::direct_left::started(child, std::os::fd::AsFd::as_fd(link.read.get_ref()));
+    let child = super::super::direct_left::started(child, std::os::fd::AsFd::as_fd(&**link.read.get_ref()));
+    link.watch_peer(&child);
     drop(cmd);
     let teardown: Teardown = cfg.teardown_err.clone().unwrap_or_default();
     let mut proxy = Proxy {
@@ -417,7 +418,7 @@ impl Proxy {
     }
 
     /// The images and clips of a lane's request, or why the load refuses them.
-    // TODO(rusty-bends-overhaul): an admitted request's media are inside the load's limits, and each
+    // TODO(proof #1217): an admitted request's media are inside the load's limits, and each
     // has its own placeholder rows in the prompt.
     pub(super) fn admit_media(&self, job: &mut LaneJob) -> Reply<(Vec<PreparedImage>, Vec<Clip>)> {
         let images = job.images.take().unwrap_or_default();
@@ -481,6 +482,11 @@ impl GenEngine for Proxy {
         if self.audio.is_none() || self.broken {
             return Err(format!("{} holds no audio input", self.profile.long_name));
         }
+        if let Err(e) = self.link.check_peer() {
+            let msg = format!("{} worker link: {e}", self.profile.long_name);
+            self.ended(&msg);
+            return Err(msg);
+        }
         let read = (|| -> io::Result<Vec<u8>> {
             self.link.tag(CLIP_ROWS)?;
             self.link.flush()?;
@@ -500,7 +506,7 @@ impl GenEngine for Proxy {
         }
     }
 
-    // TODO(rusty-bends-overhaul): only the lane that holds the chat reads ahead for it, so no other lane's
+    // TODO(proof #1217): only the lane that holds the chat reads ahead for it, so no other lane's
     // rows are written over.
     fn read_ahead(&mut self, last: &[i32], ids: &[i32], steer: Option<crate::steer::Request>, cancel: &AtomicBool) -> Reply<Option<GenReport>> {
         let home = if self.lanes == 1 { Some(0) } else { self.homes.holding(last, seen(&self.images.next, &self.clips)) };
@@ -526,6 +532,12 @@ impl GenEngine for Proxy {
         self.images.report = None;
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
+        }
+        if let Err(e) = self.link.check_peer() {
+            let msg = format!("{} worker link: {e}", self.profile.long_name);
+            self.ended(&msg);
+            unread(p);
+            return Err(msg);
         }
         if let Some(what) = untransmitted(p, self.tapped, self.drafter.is_some(), self.steer.is_some()) {
             return Err(format!("{} does not support {what}", self.profile.long_name));
@@ -602,7 +614,7 @@ impl GenEngine for Proxy {
             let mut stopped = false;
             let mut readouts = Readouts::default();
             // Rows picked of a step whose tokens are still to come: a drafting step has several.
-            // TODO(rusty-bends-overhaul): row i of a step is picked at output index generated + i.
+            // TODO(proof #1217): row i of a step is picked at output index generated + i.
             let mut picked = 0;
             // Decided once per request: capture-off runs the ordinary receive/answer loop without
             // checking ROW_LOGPROB on every row and rejects unsolicited ROW_LOGPROB frames.
@@ -785,6 +797,11 @@ impl GenEngine for Proxy {
         if self.broken {
             return Err(format!("closed {} worker", self.profile.long_name));
         }
+        if let Err(e) = self.link.check_peer() {
+            let msg = format!("{} worker link: {e}", self.profile.long_name);
+            self.ended(&msg);
+            return Err(msg);
+        }
         let short = self.profile.short_name;
         let b = self.lanes;
         let mut active: Vec<Option<LaneJob>> = (0..b).map(|_| None).collect();
@@ -860,7 +877,7 @@ impl GenEngine for Proxy {
                             let widths: &[u64] = self.drafter.as_ref().map_or(&[], |d| &d.draft_k);
                             // The server marks a request that wants to see its drafts before it knows whether
                             // this load drafts. Where it does not there is nothing to see, which is no error.
-                            // TODO(rusty-bends-overhaul): no request is refused for that wish.
+                            // TODO(proof #1217): no request is refused for that wish.
                             if widths.is_empty() {
                                 job.params.ghost = None;
                             }
@@ -975,6 +992,7 @@ impl GenEngine for Proxy {
                     }
                 }
                 let send_res = (|| -> io::Result<()> {
+                    self.link.check_peer()?;
                     for &(idx, resolved) in &admit_steers {
                         match resolved.start {
                             super::super::direct_steer::SteerStart::Fixed(dose) => {
@@ -1036,7 +1054,7 @@ impl GenEngine for Proxy {
                     return Err(format!("{short} batch worker send: {e}"));
                 }
                 // Rows picked of a lane whose tokens are still to come: a verify step has several.
-                // TODO(rusty-bends-overhaul): row i of a step is picked at output index generated + i,
+                // TODO(proof #1217): row i of a step is picked at output index generated + i,
                 // and a lane whose rows the parent picks emits no token it did not pick.
                 let mut picked = vec![0u64; b];
                 let most = self.drafter.as_ref().and_then(|d| d.draft_k.iter().max()).map_or(1, |k| k + 1);
@@ -1075,7 +1093,7 @@ impl GenEngine for Proxy {
                                 continue;
                             }
                             if tag == LANE_READ {
-                                // TODO(rusty-bends-overhaul): cached <= rows <= the prompt of the request in that lane.
+                                // TODO(proof #1217): cached <= rows <= the prompt of the request in that lane.
                                 let mut word = || self.link.recv_u64().map_err(|e| e.to_string());
                                 let (lane, rows, cached) = (word()? as usize, word()?, word()?);
                                 let job = active.get_mut(lane).and_then(Option::as_mut).filter(|_| cached <= rows && rows <= prompt_lens[lane]);

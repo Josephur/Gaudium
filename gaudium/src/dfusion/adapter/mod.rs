@@ -188,7 +188,7 @@ impl Adapter {
     // Read-only exports need only the two weight matrices. The internal
     // adapter can lazily start a fresh optimizer for a training caller.
     // The checkpoint controller never enrolls an export in learning.
-    // TODO(rusty-bends-overhaul): all trainable factors have one pair of
+    // TODO(proof #1217): all trainable factors have one pair of
     // moments and one sparse clock per element before any indexed update.
     fn ensure_optimizer(&mut self) {
         if !self.has_optimizer() {
@@ -225,7 +225,7 @@ impl Adapter {
         encoded_byte_len(self.rank, false).expect("validated adapter rank")
     }
 
-    // TODO(rusty-bends-overhaul): prove bytes_for(rank) upper-bounds total live Vec capacity for all rank in 1..=MAX_RANK
+    // TODO(proof #1217): prove bytes_for(rank) upper-bounds total live Vec capacity for all rank in 1..=MAX_RANK
     pub(crate) fn bytes_for(rank: usize) -> Result<usize, String> {
         validate_rank(rank)?;
 

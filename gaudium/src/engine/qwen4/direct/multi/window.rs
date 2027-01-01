@@ -3,7 +3,7 @@ use super::*;
 use crate::engine::direct_windows::{Order, Windows};
 
 /// The windows that the kernels of `ops` share.
-// TODO(rusty-bends-overhaul): a launch and the kernel that is staged for it name the same text.
+// TODO(proof #1217): a launch and the kernel that is staged for it name the same text.
 pub(super) fn pack<'w>(ops: impl IntoIterator<Item = &'w Work>, auth: &Auth<'_>) -> Result<Windows> {
     let (mut kernels, mut launches) = (BTreeMap::new(), vec![]);
     for op in ops {

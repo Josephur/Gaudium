@@ -42,7 +42,7 @@ pub struct StepReads {
 }
 
 impl StepReads {
-    // TODO(rusty-bends-overhaul): every byte counted lies in a weight slice of `arena`, each slice
+    // TODO(proof #1217): every byte counted lies in a weight slice of `arena`, each slice
     // is counted at most once at its active read size, and every FP8 scale slice is counted beside its matrix.
     pub(in crate::engine::nemochonk::cards) fn blocks(blocks: &[super::plan::StageBlockPlan]) -> Self {
         let mut r = Self::default();
@@ -55,7 +55,7 @@ impl StepReads {
     pub fn of(arena: &StageArenaPlan) -> Self {
         let mut r = Self::blocks(&arena.blocks);
         if let Some(p) = arena.packed.as_ref().filter(|_| arena.formats.lbf16_trunk) {
-            // TODO(rusty-bends-overhaul): replace each selected slab exactly once, retaining all raw FFN exceptions.
+            // TODO(proof #1217): replace each selected slab exactly once, retaining all raw FFN exceptions.
             let mut parts = [&mut r.recurrent, &mut r.attention, &mut r.dense_ffn, &mut r.shared_expert, &mut r.expert_frame];
             for e in arena.trunk.iter().filter(|e| !e.raw) { *parts[e.part] -= e.dst.bytes; }
             for (dst, bytes) in parts.iter_mut().zip(p.trunk) { **dst += bytes; }
@@ -71,7 +71,7 @@ impl StepReads {
 
     /// What the FP8 matrices of `arena` save a step against BF16 of the same matrices, by part:
     /// a byte a weight less, and one BF16 scale a row more. Parts in BF16 are zero.
-    // TODO(rusty-bends-overhaul): `of(bf16 arena).part - of(arena).part == saved(arena).part` for
+    // TODO(proof #1217): `of(bf16 arena).part - of(arena).part == saved(arena).part` for
     // every part, when the two arenas differ in formats only.
     pub fn saved(arena: &StageArenaPlan) -> Self {
         let mut r = Self::default();
@@ -158,7 +158,7 @@ impl DraftReads {
         self.input + self.attention + self.expert_frame + self.shared_expert
     }
 
-    // TODO(rusty-bends-overhaul): every byte counted lies in a weight slice of `arena`, each slice
+    // TODO(proof #1217): every byte counted lies in a weight slice of `arena`, each slice
     // is counted at most once, and every FP8 scale slice is counted beside its matrix.
     pub fn of(arena: &StageArenaPlan) -> Option<Self> {
         let (_, mtp) = arena.mtp.as_ref()?;
@@ -286,7 +286,7 @@ pub(super) mod tests {
         let (d, sh, h, v) = (spec.dim, spec.moe.shared_hidden_dim().unwrap(), spec.hidden_dim, spec.vocab_size);
         let bf16 = arenas(&spec, &StageFormats::BF16);
         let dense = arenas(&spec, &formats(&spec, None, Some("fp8"), None));
-        let mode = arenas(&spec, &formats(&spec, Some("1"), None, None));
+        let mode = arenas(&spec, &formats(&spec, Some("1"), None, Some("full-fp8")));
         let (mut dense_blocks, mut expert_blocks) = (0u64, 0u64);
         for ((b, f), m) in bf16.iter().zip(&dense).zip(&mode) {
             let (rb, rf) = (StepReads::of(b), StepReads::of(f));
@@ -308,7 +308,7 @@ pub(super) mod tests {
             assert_eq!((f.state_bytes, f.border_bytes, f.scratch_bytes), (b.state_bytes, b.border_bytes, b.scratch_bytes));
             assert_eq!((f.formats.dense, b.formats.dense), (DensePrecision::Fp8, DensePrecision::Bf16));
 
-            // The mode alone moves no trunk weight: its experts are packed at upload inside the planned slice.
+            // The mode and an FP8 draft head move no trunk weight: its experts are packed at upload inside the planned slice.
             assert_eq!(StepReads::of(m), rb);
             let (db, dm) = (DraftReads::of(b), DraftReads::of(m));
             assert_eq!(db.is_some(), b.mtp.is_some());
@@ -398,9 +398,9 @@ pub(super) mod tests {
         for lanes in [1u64, 3, 8] {
             for vars in [
                 FormatVars { stage_balance: Some("decode"), ..FormatVars::default() },
-                FormatVars { stage_balance: Some("decode"), fp8: Some("1"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() },
-                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), ..FormatVars::default() },
-                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), drafter_layers: Some("fp8"), target_head: Some("fp8"), mtp_moe_v2: Some("1"), ..FormatVars::default() },
+                FormatVars { stage_balance: Some("decode"), fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() },
+                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
+                FormatVars { stage_balance: Some("decode"), full_fp8: Some("1"), draft_head: Some("full-fp8"), drafter_layers: Some("fp8"), target_head: Some("fp8"), mtp_moe_v2: Some("1"), ..FormatVars::default() },
             ] {
                 let f = StageFormats::resolve(&spec, vars).unwrap();
                 let (placement, state) = placed(&spec, 4, lanes, &f);
@@ -461,19 +461,20 @@ pub(super) mod tests {
         let mut totals = Vec::new();
         for (name, f) in [
             ("bf16", StageFormats::BF16),
-            ("fp8 mode", formats(&spec, Some("1"), None, None)),
-            ("fp8 mode + dense", formats(&spec, Some("1"), Some("fp8"), None)),
+            ("fp8 mode", formats(&spec, Some("1"), None, Some("full-fp8"))),
+            ("fp8 mode + dense", formats(&spec, Some("1"), Some("fp8"), Some("full-fp8"))),
             (
                 "fp8 mode + dense + mixers",
-                StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() }).unwrap(),
+                StageFormats::resolve(&spec, FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), mixers: Some("fp8"), ..FormatVars::default() }).unwrap(),
             ),
-            ("full fp8", StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), ..FormatVars::default() }).unwrap()),
+            ("full fp8", StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() }).unwrap()),
             (
                 "full fp8 + drafter",
                 StageFormats::resolve(
                     &spec,
                     FormatVars {
                         full_fp8: Some("1"),
+                        draft_head: Some("full-fp8"),
                         drafter_layers: Some("fp8"),
                         ..FormatVars::default()
                     },
@@ -486,6 +487,7 @@ pub(super) mod tests {
                     &spec,
                     FormatVars {
                         full_fp8: Some("1"),
+                        draft_head: Some("full-fp8"),
                         drafter_layers: Some("fp8"),
                         target_head: Some("fp8"),
                         ..FormatVars::default()
@@ -589,7 +591,7 @@ pub(super) mod tests {
         assert_eq!(stage3.1.layers(), drafter.1.layers());
         assert_eq!((shared_head.0, shared_head.1.head), (stage3.0, Some(stage3.0.target_head)));
         // What the stage's log line calls saved is the difference to the BF16 arena, part by part.
-        let all = StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), target_head: Some("fp8"), ..FormatVars::default() }).unwrap();
+        let all = StageFormats::resolve(&spec, FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), target_head: Some("fp8"), ..FormatVars::default() }).unwrap();
         for (b, f) in arenas(&spec, &StageFormats::BF16).iter().zip(&arenas(&spec, &all)) {
             let (was, is, saved) = (StepReads::of(b), StepReads::of(f), StepReads::saved(f));
             assert_eq!(StepReads::saved(b), StepReads::default());
@@ -611,13 +613,14 @@ pub(super) mod tests {
         ] {
             let full_fmt = StageFormats::resolve(
                 &spec,
-                FormatVars { full_fp8: Some("1"), ..FormatVars::default() },
+                FormatVars { full_fp8: Some("1"), draft_head: Some("full-fp8"), ..FormatVars::default() },
             )
             .unwrap();
             let mixed_fmt = StageFormats::resolve(
                 &spec,
                 FormatVars {
                     full_fp8: Some("1"),
+                    draft_head: Some("full-fp8"),
                     mixers_bf16: Some("0,3,20,39"),
                     ..FormatVars::default()
                 },

@@ -110,7 +110,8 @@ const SHARED: usize = 21;
 /// The recurrent layer of a lane's one row in one launch, with a BF16 and with an FP8 output.
 const GDN_ROW: usize = 22;
 const GDN_ROW8: usize = 23;
-const SLOTS: usize = 24;
+const HEAD_SCALE: usize = 24;
+const SLOTS: usize = 25;
 /// The most calls the SDK takes in one program.
 const MAX_CALLS: usize = 4096;
 /// Command pages a load of several lanes keeps free beside the steps that take what is left ([`Lanes::fill`]).
@@ -137,7 +138,7 @@ struct Recurrence {
 
 impl Recurrence {
     /// The one of `m` (of a model whose every layer has attention: sizes no program reads).
-    // TODO(rusty-bends-overhaul): one that passes has 48 or 32 value heads, for which kernels are built.
+    // TODO(proof #1217): one that passes has 48 or 32 value heads, for which kernels are built.
     fn of(m: &ModelSpec) -> std::result::Result<Self, String> {
         let sizes = [m.gdn_k_heads, m.gdn_v_heads, m.gdn_k_dim, m.gdn_v_dim];
         let heads = match sizes {
@@ -183,6 +184,8 @@ struct Dims {
     eps: u32,
     /// The weights are FP8 but those the activation table keeps in BF16 ([`Quant`]).
     fp8: bool,
+    /// The output layer is FP8 too (`--lm-head fp8`).
+    fp8_head: bool,
     recurrence: Recurrence,
     /// Every layer routes experts beside its feed-forward block, which is then the shared one.
     experts: bool,
@@ -191,7 +194,7 @@ struct Dims {
 }
 
 impl Dims {
-    // TODO(rusty-bends-overhaul): a model that passes has a kernel for every launch below: its
+    // TODO(proof #1217): a model that passes has a kernel for every launch below: its
     // heads, gate and recurrence are those the kernels were built for.
     fn of(m: &ModelSpec) -> std::result::Result<Self, String> {
         let full: Vec<bool> = (0..m.n_layers).map(|l| m.is_full_attention_layer(l as usize)).collect();
@@ -220,6 +223,7 @@ impl Dims {
             plus1: m.norm_plus1,
             eps: (m.rms_eps as f32).to_bits(),
             fp8: m.fp8_weights,
+            fp8_head: m.lm_head.is_fp8(),
             recurrence: Recurrence::of(m)?,
             experts: m.is_moe(),
             whole: m.is_moe(),
@@ -257,7 +261,7 @@ fn bf(s: Span, pitch: u32) -> Bf16Matrix {
 }
 
 /// `g` of `m` rows with the columns of its result walked as one lane's row walks them.
-// TODO(rusty-bends-overhaul): this changes only the order of a result's columns, never a sum.
+// TODO(proof #1217): this changes only the order of a result's columns, never a sum.
 fn repeated(m: u32, g: Gemm) -> Gemm {
     if m <= 16 { g.with_repeated_nk(32768).unwrap_or(g) } else { g }
 }
@@ -274,11 +278,15 @@ fn bf16_gemm(m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operat
 /// The product that makes the logits of `m` rows. That of more than 16 has more tiles than one
 /// publication of a program tells apart, so its program is one of windows.
 fn readout(d: &Dims, m: u32, [rows, weight, logits]: [Span; 3]) -> Result<Operation> {
-    bf16_gemm(m, d.hidden, d.vocab, rows, weight, logits)
+    if d.fp8_head {
+        fp8_gemm(m, d.hidden, d.vocab, rows, weight, logits)
+    } else {
+        bf16_gemm(m, d.hidden, d.vocab, rows, weight, logits)
+    }
 }
 
 /// The FP8 product of `m` rows, before its scales: the walk one lane's row takes, at every width.
-// TODO(rusty-bends-overhaul): a row's result does not depend on the rows beside it.
+// TODO(proof #1217): a row's result does not depend on the rows beside it.
 fn fp8_gemm(m: u32, k: u32, n: u32, a: Span, b: Span, c: Span) -> Result<Operation> {
     let one_row = |rows| rows <= 16 || k < 4096 || n < 2048 || !n.is_multiple_of(512);
     let g = if one_row(m) {
@@ -295,7 +303,7 @@ fn page_counts(all: u32) -> Vec<u32> {
 }
 
 /// The first of the built page counts (ascending) that holds the position of every lane.
-// TODO(rusty-bends-overhaul): no lane's position lies past the pages its step attends to.
+// TODO(proof #1217): no lane's position lies past the pages its step attends to.
 fn view_of(built: impl IntoIterator<Item = u32>, cursors: &[i32]) -> Option<usize> {
     let last = u32::try_from(cursors.iter().copied().max()?.max(0)).ok()?;
     built.into_iter().position(|pages| last / KV_CHUNK < pages)
@@ -310,7 +318,7 @@ fn only(cursors: &[i32]) -> Option<usize> {
 /// The programs of a layer whose lanes each have `lane` calls between `front` of all of them and
 /// `back`: how many lanes each program takes, and whether the last one also has the calls behind
 /// them, which read the results of every lane together. The front goes with the first lanes.
-// TODO(rusty-bends-overhaul): the programs hold every lane once and in order, no more calls than
+// TODO(proof #1217): the programs hold every lane once and in order, no more calls than
 // `CALLS`, and none reads a buffer its own program writes in part.
 fn lengths(front: usize, [lanes, lane]: [usize; 2], back: usize) -> (Vec<usize>, bool) {
     if front + lanes * lane + back <= CALLS {
@@ -331,7 +339,7 @@ fn lengths(front: usize, [lanes, lane]: [usize; 2], back: usize) -> (Vec<usize>,
 /// How many of `lanes` lanes with `each` rows share a launch of a recurrence's gate and of its output norm:
 /// all, or each has its own. Their rows lie one after another and no row reads another, so the values are
 /// the same; but the next launch waits for the end of this one, and each loads its tables of functions.
-// TODO(rusty-bends-overhaul): the launches hold the rows of every lane once, and none more than `JOINT_ROWS`
+// TODO(proof #1217): the launches hold the rows of every lane once, and none more than `JOINT_ROWS`
 // of several lanes.
 fn at_once(lanes: u32, each: u32) -> u32 {
     if lanes * each <= JOINT_ROWS { lanes } else { 1 }
@@ -388,7 +396,7 @@ impl Kernels for Staged<'_> {
     }
 }
 /// The place of the program that runs the text of `p` over the same operands and steps.
-// TODO(rusty-bends-overhaul): two programs that compare equal here run the same launch.
+// TODO(proof #1217): two programs that compare equal here run the same launch.
 fn find(all: &[Program], p: &Program) -> Option<usize> {
     all.iter().position(|q| {
         q.spec.text_sha384 == p.spec.text_sha384 && q.sig.ops == p.sig.ops && q.sig.dims == p.sig.dims && q.sig.scalars == p.sig.scalars && q.sig.space == p.sig.space
@@ -415,14 +423,14 @@ fn layer_calls(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, l: usize, pari
 
 /// Whether the steps of `layout` make the scores of their rows in the program of their last layer: whole ones
 /// that verify drafts, whose scores are always read. (One of more than 16 rows is a program of windows.)
-// TODO(rusty-bends-overhaul): a step whose scores are read makes them once, behind its last layer.
+// TODO(proof #1217): a step whose scores are read makes them once, behind its last layer.
 fn scores_inside(layout: &Q3BatchLayout) -> bool {
     layout.dims.whole && layout.each > 1 && layout.rows() <= 16
 }
 
 /// The programs of a whole step, but for its readout if that is [a program of its own](scores_inside): one, or
 /// as few as take its calls with every layer in one of them.
-// TODO(rusty-bends-overhaul): no program has more calls than the SDK takes, and together they hold every
+// TODO(proof #1217): no program has more calls than the SDK takes, and together they hold every
 // call of the step once, in order.
 fn step_calls(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, parity: usize, slots: &Slots, pages: u32) -> Result<Vec<Section>> {
     let mut out = vec![embedding(layout, kernels, slots)?];
@@ -458,11 +466,29 @@ fn embedding(layout: &Q3BatchLayout, kernels: &dyn Kernels, slots: &Slots) -> Re
     Ok(Section::new(format!("lanes embed {pages}", pages = layout.rows()), calls, vec![], vec![]))
 }
 
+/// The same static cast for layer projections and the optional output layer.
+fn cast_rows(rows: u32, k: u32, x: Span, table: Span, y: Span) -> Result<Call> {
+    let shape = CastShape::of(rows, k)?;
+    let dims = shape.dims();
+    Ok(Call::Cast(shape.lanes, shape.space(), [
+        Tensor::dense(x, &dims)?, Tensor::dense(table, &dims[..1])?, Tensor::dense(y, &dims)?,
+    ]))
+}
+
 /// The scores of a step's rows and the best token of each.
+// TODO(proof #1217): every output row is scaled once before either argmax or host sampling.
 fn ending(layout: &Q3BatchLayout, kernels: &dyn Kernels, slots: &Slots) -> Result<Section> {
-    let head = readout(&layout.dims, layout.rows(), [layout.last(), layout.w_lm, layout.logits_out])?;
+    let head = Call::Project(layout.head_product()?);
     let pick = Call::Kernel(slots[5], kernels.at(slots[5]).args(&[layout.logits_out, layout.argmax_out])?);
-    Ok(Section::new("lanes readout".into(), vec![Call::Project(head), pick], vec![], vec![]))
+    let calls = if let Some([cast, scale]) = layout.head_tables {
+        let input = cast_rows(layout.rows(), layout.dims.hidden, layout.last(), cast, layout.head_codes)?;
+        let slot = slots[HEAD_SCALE];
+        let scale = Call::Kernel(slot, kernels.at(slot).args(&[layout.head_raw, scale, layout.logits_out])?);
+        vec![input, head, scale, pick]
+    } else {
+        vec![head, pick]
+    };
+    Ok(Section::new("lanes readout".into(), calls, vec![], vec![]))
 }
 
 /// [`layer_calls`] with the places of its passes of routed experts yet to fill.
@@ -492,9 +518,7 @@ fn layer_parts(layout: &Q3BatchLayout, kernels: &mut dyn Kernels, l: usize, pari
         Ok(())
     };
     let cast = |k: u32, x: Span, site: Site, y: Span| -> Result<Call> {
-        let shape = CastShape::of(b_u, k)?;
-        let dims = shape.dims();
-        Ok(Call::Cast(shape.lanes, shape.space(), [Tensor::dense(x, &dims)?, Tensor::dense(site.table.ok_or("a cast without its table")?, &dims[..1])?, Tensor::dense(y, &dims)?]))
+        cast_rows(b_u, k, x, site.table.ok_or("a cast without its table")?, y)
     };
     // The sum and its norm, which gives FP8 too where the next products read it; as on one lane, in
     // the kernel itself or by a cast of its own.
@@ -723,6 +747,9 @@ fn load_kernels(texts: &mut Texts, d: &Dims, lanes: u32, form: (u32, bool), stee
         )?;
         slots[STEER] = texts.load(p, dir)?;
     }
+    if d.fp8_head {
+        slots[HEAD_SCALE] = texts.load(scale_program(d.vocab, rows)?, dir)?;
+    }
     if form.0 == 1 && d.full.contains(&false) {
         slots[GDN_ROW] = texts.load(row_program(d, form.1, false)?, dir)?;
         if d.fp8 {
@@ -750,6 +777,10 @@ fn row_program(d: &Dims, drafts: bool, fp8: bool) -> Result<Program> {
     contract(if fp8 { GDN_ONE_FP8 } else { GDN_ONE }, &[], &ops)
 }
 
+fn scale_program(n: u32, t: u32) -> Result<Program> {
+    contract("scale", &[], &[(Input(Bf16), &[n, t]), (Input(Bf16), &[n]), (Output(Bf16), &[n, t])])
+}
+
 /// The kernels an FP8 load has beside those of [`q3_batch_programs`], in the order of their slots:
 /// the ones its one-lane programs launch, at the rows of a step of `each` rows a lane.
 fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>> {
@@ -759,7 +790,7 @@ fn fp8_programs(d: &Dims, lanes: u32, each: u32) -> Result<Vec<Option<Program>>>
     let t = lanes * each;
     let mut out = Vec::with_capacity(STEER - SCALES.start);
     for width in d.scaled() {
-        let of = |n: u32| contract("scale", &[], &[(Input(Bf16), &[n, t]), (Input(Bf16), &[n]), (Output(Bf16), &[n, t])]);
+        let of = |n: u32| scale_program(n, t);
         out.push(width.map(of).transpose()?);
     }
     let (n, table) = (d.inter, CastShape::of(t, d.inter)?.lanes);
@@ -847,7 +878,8 @@ fn q3_batch_programs(d: &Dims, lanes: u32, (each, drafts): (u32, bool)) -> Resul
            vec![Input(Bf16), Input(Bf16), Output(Bf16)],
            vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes])])),
         // 2: add_norm
-        Some(mk(add_norm, add_norm_pin, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
+        // (a box for every core, as a step of fewer rows than cores has it. The kernel leaves points past the rows alone)
+        Some(mk(add_norm, add_norm_pin, space([lanes.max(24),1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
            vec![Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
            vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes])])),
         // 3: silu
@@ -996,7 +1028,7 @@ struct Q3BatchSteer {
 impl Q3BatchSteer {
     /// The steering of a step of `lane` alone: by the lane's own dose, in its rows of the shared buffers, where
     /// the readers of the layer look for them.
-    // TODO(rusty-bends-overhaul): a step of one lane reads no other lane's dose, and writes none of its rows.
+    // TODO(proof #1217): a step of one lane reads no other lane's dose, and writes none of its rows.
     fn alone(self, lane: usize) -> Result<Self> {
         let all = u64::from(self.spans.lanes);
         let row = |s: Span| s.subspan(s.bytes() / all * lane as u64, s.bytes() / all);
@@ -1034,6 +1066,7 @@ struct Q3BatchLayout {
     embed_table: Span,
     w_final: Span,
     w_lm: Span,
+    head_tables: Option<[Span; 2]>,
     /// The cosine and sine tables each lane reads: the load's own, or, where requests of a load take
     /// either of two forms of positions, one of the lane's.
     ropes: Vec<[Span; 2]>,
@@ -1046,7 +1079,7 @@ struct Q3BatchLayout {
     work: Work,
     /// Those of each layer, and of what follows the last one, where a program holds a whole step
     /// (none: all layers take [`Self::work`]'s). Nothing in them outlives a step and its readout.
-    // TODO(rusty-bends-overhaul): a program writes no byte twice, so one of a whole step has buffers for
+    // TODO(proof #1217): a program writes no byte twice, so one of a whole step has buffers for
     // each layer.
     layered: Vec<Work>,
     /// Their memory.
@@ -1096,6 +1129,8 @@ struct Work {
     m8: Span,
     raw: [Span; 5],
     experts: Option<experts::Rows>,
+    head_codes: Span,
+    head_raw: Span,
     logits_out: Span,
     argmax_out: Span,
     /// The lists of the rows' best scores, where a request asks for them ([`Lister`]).
@@ -1179,10 +1214,15 @@ impl Q3BatchLayout {
         self.at(layers).h_buf[layers & 1]
     }
 
+    fn head_product(&self) -> Result<Operation> {
+        let (input, raw) = if self.dims.fp8_head { (self.head_codes, self.head_raw) } else { (self.last(), self.logits_out) };
+        readout(&self.dims, self.rows(), [input, self.w_lm, raw])
+    }
+
     /// The layout of a step of `lane` alone: over the lane's own caches, states and rows for readers, with
     /// its tokens and its picks in the first rows of theirs, and what its calls keep for each other in the
     /// memory of the shared steps, which never run beside it. It is one whole step, of a lane that drafts too.
-    // TODO(rusty-bends-overhaul): a step of one lane writes no byte another lane reads later.
+    // TODO(proof #1217): a step of one lane writes no byte another lane reads later.
     fn alone(&self, lane: usize) -> Result<Self> {
         let (d, all) = (&self.dims, u64::from(self.lanes));
         let row = |s: Span| s.subspan(s.bytes() / all * lane as u64, s.bytes() / all);
@@ -1202,6 +1242,10 @@ impl Q3BatchLayout {
         own.work.tok_ids = self.tok_ids.subspan(0, 4 * u64::from(self.each))?;
         own.work.argmax_out = self.argmax_out.subspan(0, 4 * u64::from(self.each))?;
         own.work.logits_out = row(self.logits_out)?;
+        if d.fp8_head {
+            own.work.head_codes = row(self.head_codes)?;
+            own.work.head_raw = row(self.head_raw)?;
+        }
         own.work.tap_q = self.tap_q.as_ref().map(|(l, blocks)| (*l, vec![blocks[lane]]));
         own.work.tap_x = self.tap_x.iter().map(|(l, rows)| Ok((*l, row(*rows)?))).collect::<Result<_>>()?;
         own.work.tap_r = vec![];
@@ -1211,7 +1255,7 @@ impl Q3BatchLayout {
     }
 
     /// The rows layer `l` reads, which the one before it left.
-    // TODO(rusty-bends-overhaul): no program of a step writes over the rows a reader takes behind it
+    // TODO(proof #1217): no program of a step writes over the rows a reader takes behind it
     // once their layer has written them.
     fn rows_into(&self, l: usize) -> Span {
         l.checked_sub(1).and_then(|before| self.left(before)).unwrap_or(self.at(l).x_buf[l & 1])
@@ -1234,7 +1278,7 @@ impl Q3BatchLayout {
 
     /// By layer, where a step of `rows` rows that a lane takes alone leaves its routes: the same place for
     /// every lane, and not that of a step of all lanes (none: the load routes no experts).
-    // TODO(rusty-bends-overhaul): the readers of a step take the routes from where that step left them, one
+    // TODO(proof #1217): the readers of a step take the routes from where that step left them, one
     // of a lane alone or of all lanes.
     fn routes_alone(&self, rows: u32) -> std::result::Result<Vec<Span>, String> {
         let own = self.of_rows(rows)?.alone(0).map_err(|e| e.to_string())?;
@@ -1289,7 +1333,7 @@ impl Q3BatchLayout {
 
     /// The lanes' own buffers at `base`, beside the load of `one` in `slab`: its weights are theirs.
     /// `tables`: every lane has rotary tables of its own. `kept`: positions a lane keeps a state of.
-    // TODO(rusty-bends-overhaul): every weight a step of the lanes reads is a whole weight of the
+    // TODO(proof #1217): every weight a step of the lanes reads is a whole weight of the
     // load, and every row of a rotary table inside its table.
     fn build(d: &Dims, base: u64, capacity: u64, lanes: u32, max_ctx: u32, tables: bool, keep: LaneKeep, tapped: Tapped, draft: Option<&Ends>, one: &Layout, slab: Span, places: Span) -> Result<Self> {
         if !(1..=64).contains(&lanes) || u64::from(max_ctx) != one.context() {
@@ -1322,7 +1366,17 @@ impl Q3BatchLayout {
 
         let embed_table = field("embed_table", v * h * 2)?;
         let w_final = field("w_final", h * 2)?;
-        let w_lm = field("W_lm", v * h * 2)?;
+        use crate::engine::lm_head;
+        // TODO(proof #1217): the lanes use the single owner's exact head, cast and channel table.
+        let (w_lm, head_tables) = if d.fp8_head {
+            let width = CastShape::of(1, d.hidden)?.lanes;
+            (field(lm_head::FP8_NAME, v * h)?, Some([
+                field(&direct_fp8::cast_name(lm_head::CAST_CS), 2 * u64::from(width))?,
+                field(&direct_fp8::table_name(lm_head::FP8_NAME), v * 2)?,
+            ]))
+        } else {
+            (field(lm_head::BF16_NAME, v * h * 2)?, None)
+        };
         let zero_slot = al.take(CACHE_LINE)?.subspan(0, 4)?;
         let empty = zero_slot;
 
@@ -1363,7 +1417,7 @@ impl Q3BatchLayout {
                 h2: site("h2", d.hidden)?,
                 m: site(if d.experts { "ms" } else { "m" }, d.inter)?,
             };
-            // TODO(rusty-bends-overhaul): a product reads codes exactly where its weight is FP8.
+            // TODO(proof #1217): a product reads codes exactly where its weight is FP8.
             let front = if full { [quant.qg, quant.k, quant.v].map(|t| t.is_some()) } else { [quant.qkvz.is_some(); 3] };
             if front != [quant.h.is_some(); 3]
                 || quant.o.is_some() != quant.core.is_some()
@@ -1533,7 +1587,7 @@ impl Q3BatchLayout {
         let layered = if d.whole { Work::layers(&mut al, d, [lanes, 1, nch], attend, lines, empty)? } else { vec![] };
         if d.whole && draft.is_some() {
             // (a lane's own drafted step has its rows in the same memory, which may have to be larger for it)
-            // TODO(rusty-bends-overhaul): the memory holds every kind of step that works in it.
+            // TODO(proof #1217): the memory holds every kind of step that works in it.
             let mut own = Alloc { ar: Arena::hbm(base + area, capacity.saturating_sub(area))?, base: base + area, used: 0 };
             Work::layers(&mut own, d, [1, EACH, nch], attend, lines, empty)?;
             if let more @ 1.. = own.used.saturating_sub(al.used - area) {
@@ -1574,6 +1628,7 @@ impl Q3BatchLayout {
             embed_table,
             w_final,
             w_lm,
+            head_tables,
             ropes,
             zero_slot,
             layers,
@@ -1626,6 +1681,13 @@ impl Work {
         let (o_in8, m8) = (eight(d.core().into())?, eight(inter)?);
         let raw = [eight(2 * u64::from(d.qg().max(if d.full.contains(&false) { d.recurrence.qkvz } else { 0 })))?, eight(2 * u64::from(d.kv()))?, eight(2 * u64::from(d.kv()))?, eight(2 * h)?, eight(2 * h)?];
         let experts = d.experts.then(|| experts::Rows::take(d, lanes * each, lines.ok_or("routed lanes without their lines")?, |bytes| al.take(bytes))).transpose()?;
+        // (one FP8 code an element of each row, and one raw BF16 score a token)
+        let mut scratch = |width: u64, element: u64| match crate::decisions::row_scratch(b, width, element, holds.ends && d.fp8_head) {
+            Some(0) => Ok(empty),
+            Some(bytes) => al.take(bytes),
+            None => Err(format!("no scratch for {b} rows of {width} elements of the output layer").into()),
+        };
+        let [head_codes, head_raw] = [scratch(h, 1)?, scratch(v, 2)?];
         let [logits_out, argmax_out] = if holds.ends { [al.take(b * v * 2)?, al.take(b * 4)?] } else { [empty; 2] };
 
         let mut rows = |channels: u32| if holds.recurs { al.take(b * u64::from(channels) * 4) } else { Ok(empty) };
@@ -1671,7 +1733,7 @@ impl Work {
         // Split/drafted routed steps reuse one `experts.ids` buffer across layers; keep per-layer
         // route IDs only when the observatory is on (`tapped.all`) and layers lack `layered`
         // (`!d.whole`). Whole steps already retain per-layer `layered[l].experts.ids`.
-        // TODO(rusty-bends-overhaul): `tap_r` allocates 0 bytes when `!tapped.all` or `d.whole`,
+        // TODO(proof #1217): `tap_r` allocates 0 bytes when `!tapped.all` or `d.whole`,
         // is accounted in `Q3BatchLayout::total_bytes` / `Drafting::bytes`, and never overlaps scratch.
         let mut tap_r = Vec::new();
         if d.experts && !d.whole && tapped.all {
@@ -1716,6 +1778,8 @@ impl Work {
             m8,
             raw,
             experts,
+            head_codes,
+            head_raw,
             logits_out,
             argmax_out,
             lists_out,
@@ -1844,7 +1908,7 @@ fn staged(layer: usize, suffix: &str) -> String {
 
 /// The form of the staging's state behind row `rows`: the bank of the convolution's rows, and the
 /// half that has the state of the chunk the next row lies in.
-// TODO(rusty-bends-overhaul): the half is the one the staging's last tile left the state in.
+// TODO(proof #1217): the half is the one the staging's last tile left the state in.
 fn parked(odd: bool, rows: usize) -> usize {
     usize::from(odd) + 2 * (rows / CHUNK % 2)
 }
@@ -1899,7 +1963,7 @@ impl Q3BatchLayout {
 
     /// What moves between the load's own caches in `slab` and lane `lane`'s in `own`: of a shelf, which
     /// the places behind the lanes are, the rows it has and no state.
-    // TODO(rusty-bends-overhaul): the chunks hold every row of the lane's caches once, and a state
+    // TODO(proof #1217): the chunks hold every row of the lane's caches once, and a state
     // moves between a bank of the staging and the lane's spare or the bank its next step reads.
     fn stage_pairs(&self, one: &Layout, slab: Span, own: Span, lane: usize) -> Result<StagePairs> {
         let field = |l: usize, suffix: &str| -> Result<Span> {
@@ -1977,9 +2041,9 @@ impl Q3BatchLayout {
     /// Where lane `lane`'s kept prompts lie: its own caches, but for the row 0 that the other lanes'
     /// steps write over, and the state of each of its `slots` positions. Both by layer number, as one
     /// lane names them (`reuse::saved_rows`).
-    // TODO(rusty-bends-overhaul): row 0 is named where `stage_pairs` keeps it, cache for cache.
+    // TODO(proof #1217): row 0 is named where `stage_pairs` keeps it, cache for cache.
     fn lane_rows(&self, lane: usize, slots: usize) -> Result<LaneRows> {
-        use crate::verified::{kv_vperm_rows, KvDtype};
+        use crate::decisions::{kv_vperm_rows, KvDtype};
         let full: Vec<&Q3LayerSpans> = self.layers.iter().filter(|l| l.is_full).collect();
         let mut stored: Vec<u64> = full.iter().map(|l| l.k_cache[lane].address()).collect();
         stored.sort_unstable();
@@ -2016,7 +2080,7 @@ impl Q3BatchLayout {
     }
 
     /// The staging's state in form 0, where a kept position has it, and the place of each.
-    // TODO(rusty-bends-overhaul): the places are disjoint, and each holds the state of every
+    // TODO(proof #1217): the places are disjoint, and each holds the state of every
     // recurrence once.
     fn kept_pairs(&self, one: &Layout, slab: Span) -> Result<Vec<Vec<(Span, Span)>>> {
         let mut order: Vec<usize> = (0..self.layers.len()).filter(|&l| !self.layers[l].kept[0].is_empty()).collect();
@@ -2094,6 +2158,8 @@ pub(super) struct Plan {
     /// Steering buffers inside the lane arena (0 when `--steer` is off).
     pub steer_bytes: u64,
     steer: bool,
+    /// Whether the steering kernel's text is among those `commands` has windows for.
+    steers: bool,
     pub commands: CommandFootprint,
     /// HBM the card sets aside for more commands than the common ones, for lanes that route experts.
     pub wide: u64,
@@ -2126,7 +2192,7 @@ impl Plan {
     /// the same plan with fewer shorter views of the attention, down to none (those of the steps
     /// without drafts go first). `tapped`: what their readers take. `gs`: the graphs of the load, for
     /// its drafter.
-    // TODO(rusty-bends-overhaul): a load with a drafter has lanes that draft, or is refused.
+    // TODO(proof #1217): a load with a drafter has lanes that draft, or is refused.
     pub(super) fn of(cfg: &EngineConfig, model: &ModelSpec, one: &Layout, gs: &[(u32, GraphBuilder)], tapped: Tapped) -> Result<Vec<Self>> {
         if cfg.lanes <= 1 {
             return Ok(vec![]);
@@ -2188,7 +2254,7 @@ impl Plan {
             let kernels = &mut Loads(&mut lib, Path::new(""), &mut taken);
             // the embedding, the readout and the lists of its rows
             let apart = |op: Operation| if scores_inside(layout) { 0 } else { 4 + tiles(&op) };
-            let ends = 2 * 4 + apart(readout(&dims, layout.rows(), [layout.last(), layout.w_lm, layout.logits_out])?);
+            let ends = 2 * 4 + apart(layout.head_product()?) + 2 * usize::from(dims.fp8_head && !scores_inside(layout));
             if layout.dims.whole {
                 let mut of = |parity: usize, pages: u32| Ok::<_, Error>(step_calls(layout, kernels, parity, &slots, pages)?.iter().map(command_pages).sum::<usize>());
                 return Ok((ends, counts.iter().map(|&pages| Ok(of(0, pages)? + of(1, pages)?)).collect::<Result<_>>()?));
@@ -2220,7 +2286,7 @@ impl Plan {
         }
         // Those of a load that drafts take what it leaves ([`Lanes::fill`]): here their kernels count.
         let mut later = if ends.is_some() && dims.experts { drafted_alone(&counts) } else { vec![] };
-        // TODO(rusty-bends-overhaul): lanes without a step for the drafts of all have each one of its own over
+        // TODO(proof #1217): lanes without a step for the drafts of all have each one of its own over
         // the whole context, in the bill of the load.
         let turns = if ends.is_some() && !layout.rounds() { vec![later.remove(0)[1]] } else { vec![] };
         if let Some(d) = layout.drafting.as_ref().filter(|_| !later.is_empty()) {
@@ -2246,6 +2312,7 @@ impl Plan {
         let texts: std::collections::BTreeSet<_> = lib.texts.programs.iter().map(|p| p.spec.text_sha384).collect();
         // (and the text that lists rows)
         let windows = 1 + texts.len() + taken.files() + if dims.fp8 { casts(&dims, &[lanes, if own.is_empty() { lanes } else { 1 }])?.len() } else { 0 };
+        let steers = texts.contains(&crate::engine::direct_steer::STEER_KERNEL.pin);
         let drawn = std::sync::Arc::new(layout);
         let few = |n: usize| -> Vec<u32> { counts[..n].iter().chain(counts.last()).copied().collect() };
         let some = |at: &[usize]| -> Vec<u32> { at.iter().map(|&i| counts[i]).chain(counts.last().copied()).collect() };
@@ -2259,7 +2326,7 @@ impl Plan {
             // (each lane's own drafted steps take many pages: the views that save the least time go first)
             None => {
                 let long: Vec<usize> = first(most).into_iter().filter(|&i| counts[i] >= ALONE_FROM).collect();
-                // TODO(rusty-bends-overhaul): in whole steps a lane reads at most MOST_OVER times the pages it
+                // TODO(proof #1217): in whole steps a lane reads at most MOST_OVER times the pages it
                 // fills; a load without room for those views shares split steps, which take fewer pages.
                 let close = |at: &Vec<usize>| some(at).windows(2).all(|w| w[1] <= MOST_OVER * w[0]) && some(at)[0] <= ALONE_FROM.max(counts[0]);
                 std::iter::once(first(most)).chain((0..=long.len()).rev().map(|n| long[..n].to_vec())).filter(close).map(|at| (at, 0)).collect()
@@ -2290,6 +2357,7 @@ impl Plan {
                 bytes,
                 steer_bytes,
                 steer: steered.is_some(),
+                steers,
                 commands: CommandFootprint {
                     command_pages: copies + fixed + whole + n.iter().map(|&i| shorter[i]).sum::<usize>() + verify.as_ref().map_or(0, |(fixed, views)| fixed + sum(m, views)) + if at.is_empty() { 0 } else { heads + at.iter().map(|&i| lone[i]).sum::<usize>() },
                     kernel_windows: windows,
@@ -2321,6 +2389,11 @@ impl Plan {
         }
         out.extend(gaps(own, alone, "a lane alone"));
         out
+    }
+
+    /// What the load that holds them bills for their programs.
+    pub(super) fn bill(&self) -> super::commands::LaneBill {
+        super::commands::LaneBill { commands: self.commands, steers: self.steers }
     }
 
     /// HBM of what the lanes have for the drafts of all of them (0: they have none).
@@ -2408,7 +2481,7 @@ fn alone_counts<'a>(d: &Dims, counts: &'a [u32]) -> &'a [u32] {
 
 /// The rows and page counts of those steps for lanes over `counts` pages, in the order to prepare them: first
 /// both over the whole context, which every position can take, then both over the counts that save the most.
-// TODO(rusty-bends-overhaul): the first two are over the whole context, and none is listed twice.
+// TODO(proof #1217): the first two are over the whole context, and none is listed twice.
 fn drafted_alone(counts: &[u32]) -> Vec<[u32; 2]> {
     let all = counts.last().copied().unwrap_or(1);
     let own: Vec<u32> = counts.iter().copied().filter(|&n| n >= ALONE_FROM && n < all).chain([all]).collect();
@@ -2436,14 +2509,18 @@ fn casts(d: &Dims, lanes: &[u32]) -> Result<std::collections::BTreeSet<u32>> {
 
 /// The command pages a program of the lanes is billed for: four, and one for every four of its calls.
 /// The SDK takes 0.6 to 1.0 of them (`the_programs_of_the_lanes_bind_and_fit_their_bill`). Those
-/// of a program with routed products follow those, their descriptors and the tiles of the others: the SDK takes 0.77 to 0.96
+/// of a program with routed products follow those, their descriptors and the tiles of the others: the SDK takes 0.7 to 1.0
 /// of them (`the_sdk_takes_the_steps_of_routed_lanes`). A load whose programs take more than
 /// is billed fails with the pages it lacked.
-// TODO(rusty-bends-overhaul): no program takes more pages than its bill.
+// TODO(proof #1217): no program takes more pages than its bill.
 fn command_pages(p: &Section) -> usize {
+    // A layer has one routed product. In steps of a few rows its launches have a box for every core, which takes
+    // more pages. With FP8 weights, whose layers all convert rows, the bill had room for them.
+    // TODO(proof #1217): no program of BF16 layers with routed products converts rows.
+    let a_layer = if p.converts() { 17 } else { 19 };
     match p.routed() as usize {
         0 => 4 + p.len().div_ceil(4),
-        routed => 4 + (17 * p.routed_products()).div_ceil(10) + (3 * p.tiles() as usize).div_ceil(8) + routed.div_ceil(11),
+        routed => 4 + (a_layer * p.routed_products()).div_ceil(10) + (3 * p.tiles() as usize).div_ceil(8) + routed.div_ceil(11),
     }
 }
 
@@ -2461,7 +2538,7 @@ struct Steps {
     parts: Vec<Compiled>,
     /// By the pages of every lane its attention has in view, ascending: the programs of a step, in order,
     /// for either bank of the recurrences.
-    // TODO(rusty-bends-overhaul): the programs of a step hold the embedding and every layer once, in order.
+    // TODO(proof #1217): the programs of a step hold the embedding and every layer once, in order.
     steps: Vec<(u32, [Vec<usize>; 2])>,
     /// The readout, unless [the steps hold it](scores_inside).
     readout: Option<Compiled>,
@@ -2600,7 +2677,7 @@ impl Lanes {
         let before = session.free_command_pages();
         let hbm = session.alloc_hbm_aligned(plan.total(), 4096)?;
         // A step reads the pages its longest lane fills, of the shorter ones too.
-        // TODO(rusty-bends-overhaul): no program reads a byte of the lanes that neither this nor a step wrote.
+        // TODO(proof #1217): no program reads a byte of the lanes that neither this nor a step wrote.
         clear.zero(session, [hbm.span()])?;
         // (the SRAM of the prompts' tiles, which never run beside a step, or some of the steps' own)
         let need = places_bytes(one.attend(), plan.widest());
@@ -2659,7 +2736,7 @@ impl Lanes {
 
     /// Gives every lane more steps of its own in the command pages a load leaves once all else is prepared.
     /// Returns the pages they take, and says which steps the lanes have and do without.
-    // TODO(rusty-bends-overhaul): a page count has its step on every lane or on none, and a load keeps
+    // TODO(proof #1217): a page count has its step on every lane or on none, and a load keeps
     // [`SPARE_PAGES`] beside them.
     pub(super) fn fill(&mut self, plan: &Plan, session: &mut DagSession, ready: &Ready<'_>, loaded: &Loaded) -> Result<usize> {
         let before = session.free_command_pages();
@@ -2704,7 +2781,7 @@ impl Lanes {
 
     /// The rows of the step of its own that lane `lane` can take at `pos`: [`EACH`] if it `drafts`, else
     /// one, and what there is if not both are (`None`: neither).
-    // TODO(rusty-bends-overhaul): every row of it is a position of the context.
+    // TODO(proof #1217): every row of it is a position of the context.
     fn turn(&self, lane: usize, pos: usize, drafts: bool) -> Option<u32> {
         let has = |rows: u32| pos + rows as usize <= self.layout.max_ctx as usize && self.has_alone(rows, lane, (pos + rows as usize - 1) as i32);
         (if drafts { [EACH, 1] } else { [1, EACH] }).into_iter().find(|&rows| has(rows))
@@ -2838,7 +2915,7 @@ impl OwnDrafts {
 
 /// A line for each lane: the row of its last step that its recurrences go on behind. Behind the next step of
 /// the lane, one of all lanes or of the `only` one, that is its first row.
-// TODO(rusty-bends-overhaul): the row a lane kept is told to the next step of that lane, whichever lanes
+// TODO(proof #1217): the row a lane kept is told to the next step of that lane, whichever lanes
 // step before it.
 fn kept_words(lanes: &mut [OwnDrafts], only: Option<usize>, words: &mut Vec<u8>) {
     for (lane, own) in lanes.iter_mut().enumerate() {
@@ -2869,7 +2946,7 @@ impl LaneDrafts {
 
     /// Lane `lane`'s drafter goes on from `last` at row `pos` (`behind`: its row of the last step, if that
     /// was a drafted one), if it has room there.
-    // TODO(rusty-bends-overhaul): every row of a block is a position of the load.
+    // TODO(proof #1217): every row of a block is a position of the load.
     fn goes(&self, lane: usize, last: u32, pos: usize, behind: Option<u32>, reach: usize, special: u32) -> Option<Go> {
         let own = &self.lanes[lane];
         (pos <= reach).then(|| Go {
@@ -3115,7 +3192,7 @@ impl Engine<'_, '_> {
     }
 
     /// Reads the next tile of the lane whose images the runner has.
-    // TODO(rusty-bends-overhaul): every row of the rotary tables the tile reads, its padding with it,
+    // TODO(proof #1217): every row of the rotary tables the tile reads, its padding with it,
     // is one the request has there.
     fn read_turn(&mut self, at: Reading, prompt: &[u32], base: usize, stride: Stride) -> Result<runtime::ReadTile> {
         let sections = self.sections();
@@ -3129,7 +3206,7 @@ impl Engine<'_, '_> {
 
     /// Makes the rows `rows` of the lane's own rotary tables those its request has there. Nothing runs
     /// that reads them.
-    // TODO(rusty-bends-overhaul): a lane's step reads a row of its own request alone: of its form, and
+    // TODO(proof #1217): a lane's step reads a row of its own request alone: of its form, and
     // of its images from the first of them on.
     fn own_rows(&mut self, lane: usize, rows: Range<usize>) -> Result<()> {
         let Some(mut held) = self.tables.get_mut(lane).map(std::mem::take) else { return Ok(()) };
@@ -3143,7 +3220,7 @@ impl Engine<'_, '_> {
     }
 
     /// The context rows the last prompt tiles left in the staging go to their lane.
-    // TODO(rusty-bends-overhaul): no lane's context rows are written over before they are its own.
+    // TODO(proof #1217): no lane's context rows are written over before they are its own.
     fn save_ring(&mut self) -> Result<()> {
         let Some(lane) = self.drafts.as_mut().and_then(|d| d.ring.take()) else { return Ok(()) };
         self.move_ring(lane, true)
@@ -3171,7 +3248,7 @@ impl Engine<'_, '_> {
     }
 
     /// Says to the passes of experts which rows have output.
-    // TODO(rusty-bends-overhaul): the lines on the card are those of the step that runs next, of its rows.
+    // TODO(proof #1217): the lines on the card are those of the step that runs next, of its rows.
     fn line(&mut self, live: Vec<bool>) -> Result<()> {
         if let Some(to) = self.lanes.layout.lines.filter(|_| self.lined.as_ref() != Some(&live)) {
             self.lined = None;
@@ -3185,7 +3262,7 @@ impl Engine<'_, '_> {
     /// The step of one lane over its own row; returns its milliseconds. The others have taken theirs, or are
     /// about to (`more`), or have no output and hold nothing a step carries on: a prompt that is being read has
     /// its rows and state in the staging or in the lane's spare bank.
-    // TODO(rusty-bends-overhaul): no lane with output, or with a prompt that is read, loses a row or a
+    // TODO(proof #1217): no lane with output, or with a prompt that is read, loses a row or a
     // state to a step of another lane alone.
     fn step_alone(&mut self, lane: usize, token: u32, cursor: i32, need_logits: bool, more: bool) -> Result<f64> {
         if cursor > 0 {
@@ -3216,7 +3293,7 @@ impl Engine<'_, '_> {
 
     /// A step ran. The next one reads the bank it wrote, unless `more` lanes have yet to step from the one it
     /// read.
-    // TODO(rusty-bends-overhaul): the bank changes once for every step of all lanes with output, so each
+    // TODO(proof #1217): the bank changes once for every step of all lanes with output, so each
     // reads the state its own last step left.
     fn stepped(&mut self, more: bool) {
         self.parity ^= usize::from(!more);
@@ -3243,7 +3320,7 @@ impl Engine<'_, '_> {
     }
 
     /// Whether a step that verifies the drafts of all lanes has room for lanes at `at`.
-    // TODO(rusty-bends-overhaul): every row of such a step, also of a lane that waits, is a position of
+    // TODO(proof #1217): every row of such a step, also of a lane that waits, is a position of
     // the context.
     fn fits_round(&self, mut at: impl Iterator<Item = usize>) -> bool {
         self.lanes.drafting.is_some() && at.all(|pos| pos + EACH as usize <= self.lanes.layout.max_ctx as usize)
@@ -3281,7 +3358,7 @@ impl Engine<'_, '_> {
     /// `parked` on. `more`: the one that asks takes a step of its own, and other lanes theirs behind it.
     fn verify_all(&mut self, asks: &[Ask<'_>], parked: &[u32], more: bool) -> Result<Vec<Verified>> {
         self.check_steer_fault()?;
-        // TODO(rusty-bends-overhaul): what was unreadable in an earlier step says nothing of the rows of this one.
+        // TODO(proof #1217): what was unreadable in an earlier step says nothing of the rows of this one.
         self.unread.clear();
         // (a row whose pick is token 0 is read before that token is used, in `pick_alone`)
         let (from, each) = (Instant::now(), EACH as usize);
@@ -3316,7 +3393,7 @@ impl Engine<'_, '_> {
             self.own_rows(ask.lane, ask.pos..ask.pos + each)?;
         }
         // The only lane with output takes its own step, with its tokens and picks in the first rows.
-        // TODO(rusty-bends-overhaul): the tokens and picks of a lane are those of the step that ran.
+        // TODO(proof #1217): the tokens and picks of a lane are those of the step that ran.
         let alone = match asks { [a] => Some(a.lane).filter(|&lane| self.lanes.has_alone(EACH, lane, ends[0])), _ => None };
         // (the rows of a lane that waits are read no more)
         self.line(if alone.is_some() { vec![true; each] } else { (0..at.len() * each).map(|row| asks.iter().any(|a| a.lane == row / each)).collect() })?;
@@ -3449,7 +3526,7 @@ impl LaneEngine for Engine<'_, '_> {
         self.lanes.lister.row(self.runner.s, self.runner.lease, usize::from(round), lane * each + row, each).map(Some)
     }
 
-    // TODO(rusty-bends-overhaul): a lane's recurrences and its drafter go on behind the row of the step that
+    // TODO(proof #1217): a lane's recurrences and its drafter go on behind the row of the step that
     // chose its last token.
     fn verify_done(&mut self, lane: usize, picked: &[i32], left: usize, _params: &GenParams) -> Result<()> {
         let (reach, special) = (self.draft_reach(), self.runner.first_special);
@@ -3509,7 +3586,7 @@ impl LaneEngine for Engine<'_, '_> {
     }
 
     /// A request runs in the positions, and up to the end of the context, that one lane gives it.
-    // TODO(rusty-bends-overhaul): pictures are validated before taking the steering dose so a
+    // TODO(proof #1217): pictures are validated before taking the steering dose so a
     // refused request leaves neither dose, mark nor queued next dose behind.
     fn lane_starts(&mut self, lane: usize, request: &mut Lane<u32>) -> Result<()> {
         self.check_steer_fault()?;
@@ -3551,7 +3628,7 @@ impl LaneEngine for Engine<'_, '_> {
             let has_media = self.pictures.as_ref().is_some_and(|p| p.placed[lane].is_some());
             match st.take_next_start(lane) {
                 crate::engine::direct_steer::SteerStart::Fixed(dose) => {
-                    // TODO(rusty-bends-overhaul): a failed H2D dose upload is a fatal device fault, never
+                    // TODO(proof #1217): a failed H2D dose upload is a fatal device fault, never
                     // a soft client Refused, so the worker session terminates before admitting more work.
                     let mark = rt.begin_request(self.runner.s, lane, dose, has_media).map_err(|e| {
                         st.record_fault(e.clone());
@@ -3581,7 +3658,7 @@ impl LaneEngine for Engine<'_, '_> {
     }
 
     /// Reads the tile one lane would read next.
-    // TODO(rusty-bends-overhaul): a state leaves the staging, and comes there, in its own half only.
+    // TODO(proof #1217): a state leaves the staging, and comes there, in its own half only.
     fn prompt_tile(&mut self, lane: usize, prompt: &[u32], base: usize, stride: Stride, _keep: Option<usize>) -> Result<usize> {
         self.check_steer_fault()?;
         self.runner.lease.before_program()?;
@@ -3721,7 +3798,7 @@ impl LaneEngine for Engine<'_, '_> {
 
     /// A lane without output writes row 0, which keeps the pages in view few: the staging puts that
     /// row back when it takes the lane's rows.
-    // TODO(rusty-bends-overhaul): the row a lane without output writes is read by nobody before it
+    // TODO(proof #1217): the row a lane without output writes is read by nobody before it
     // is put back.
     fn step_parked(&mut self, tok_ids: &[u32], cursors: &[i32], parked: &[u32], need_logits: bool) -> Result<()> {
         self.check_steer_fault()?;
@@ -3749,7 +3826,7 @@ impl LaneEngine for Engine<'_, '_> {
         let ids: Vec<u8> = tok_ids.iter().flat_map(|t| t.to_le_bytes()).collect();
         self.upload(self.lanes.layout.tok_ids, &ids)?;
         self.put_words(&at, None)?;
-        // TODO(rusty-bends-overhaul): a lane without output takes the routes of one with some, and every
+        // TODO(proof #1217): a lane without output takes the routes of one with some, and every
         // other lane its own.
         self.line(cursors.iter().map(|&row| row >= 0).collect())?;
         let s = &mut *self.runner.s;
@@ -3871,7 +3948,12 @@ impl Drop for Engine<'_, '_> {
 
 fn batch_config(args: &[String]) -> std::result::Result<(Batch, EngineConfig), String> {
     let mut kv = None;
+    let mut head = None;
     let batch = Batch::new("q3", 16, 128).parse(args, |b, flag, value| {
+        if flag == "--lm-head" {
+            head = Some(crate::engine::lm_head::LmHeadPrecision::parse(&value()?).ok_or("--lm-head takes bf16 or fp8")?);
+            return Ok(());
+        }
         if flag != "--kv-cache" {
             return Err(b.unknown(flag));
         }
@@ -3879,6 +3961,7 @@ fn batch_config(args: &[String]) -> std::result::Result<(Batch, EngineConfig), S
         Ok(())
     })?;
     let (mut cfg, _) = batch.config()?;
+    if let Some(head) = head { cfg.lm_head = head; }
     if let Some((dtype, values)) = kv {
         (cfg.kv_dtype, cfg.kv_fp8_values) = (dtype, values);
     }
@@ -4295,7 +4378,7 @@ mod tests {
     fn the_sdk_takes_the_programs_of_lanes_that_draft() -> Result<()> {
         std::thread::scope(|all| {
             let runs: Vec<_> = drafting_loads(8192).into_iter().map(|(name, spec, source)| {
-                all.spawn(move || exact_with(name, &spec, &source, 2, 8192, None).map_err(|e| format!("{name}: {e}")))
+                all.spawn(move || exact_with(name, &spec, &source, None, 2, 8192, None).map_err(|e| format!("{name}: {e}")))
             }).collect();
             runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
         })?;
@@ -4666,7 +4749,7 @@ mod tests {
                 let boxes: u32 = (0..5).map(|i| s.grid[i].div_ceil(s.box_size[i])).product();
                 assert!((1..=24).contains(&boxes), "{} at {lanes} lanes: {boxes} boxes", p.file);
             }
-            // TODO(rusty-bends-overhaul): a launch of the lane engine is one the catalog allows.
+            // TODO(proof #1217): a launch of the lane engine is one the catalog allows.
             for (at, guid, params) in [(0, "gather_fwd_bf16", vec![1]), (2, "gaudium_fused_add_norm", vec![lanes, 1]), (POST, "gaudium_attn128_post", vec![])] {
                 let p = programs[at].as_ref().unwrap();
                 let args: Vec<_> = p.sig.ops.iter().copied().zip(p.sig.dims.iter().copied()).collect();
@@ -5078,11 +5161,12 @@ mod tests {
     #[test]
     fn lanes_that_draft_share_the_steps_of_lanes_that_do_not() {
         // (what each load takes: turns or the split form, and its shared views)
-        let loads: [(bool, u32, u32, bool, &[u32]); 8] = [
+        let loads: [(bool, u32, u32, bool, &[u32]); 10] = [
             (true, 2, 262_144, true, &[1, 2, 4, 8, 16, 32, 64]), (true, 4, 262_144, true, &[4, 8, 16, 64]),
             (true, 8, 262_144, false, &[1, 2, 4, 8, 16, 64]), (true, 8, 131_072, true, &[4, 8, 16, 32]),
             (true, 8, 65_536, true, &[4, 8, 16]), (true, 4, 65_536, true, &[1, 2, 4, 8, 16]),
             (false, 2, 262_144, true, &[1, 2, 4, 8, 16, 32, 64]), (true, 8, 8192, true, &[1, 2]),
+            (false, 4, 65_536, true, &[1, 2, 4, 8, 16]), (false, 6, 16_384, true, &[1, 2, 4]),
         ];
         std::thread::scope(|s| for (fp8, lanes, ctx, turns, views) in loads { s.spawn(move || {
             let (spec, source) = (model_35b(fp8), drafting_35b(ctx));
@@ -5346,6 +5430,7 @@ mod tests {
                     let host = Host::new(&lib, &[slab, own, routes], arena(512, 1024 * g2cf_exec::tpc::KERNEL_BYTES), commands).unwrap();
                     // (the steps of a lane alone take what command pages the load leaves: no more than the formula says)
                     let mut told = [0; 3];
+                    let mut over = vec![];
                     let own_steps: Vec<[u32; 2]> = plan.turns.iter().map(|&n| [EACH, n]).chain(plan.more.iter().copied()).collect();
                     for (lane, &[rows, pages]) in (0..lanes as usize).flat_map(|lane| own_steps.iter().map(move |x| (lane, x))) {
                         let of = all.of_rows(rows).unwrap().alone(lane).unwrap();
@@ -5360,9 +5445,10 @@ mod tests {
                             }
                         }
                         if lane == 0 { eprintln!("fp8={fp8}, {lanes} lanes of {ctx}, steered {layer:?}, a lane alone, {rows} rows over {pages} pages: {sum:?} command pages, formula"); }
-                        assert!(sum[0] <= sum[1], "bf16 values {bf16}, {lanes} lanes of {ctx}, {rows} rows over {pages}: {sum:?}");
+                        if sum[0] > sum[1] { over.push(format!("lane {lane}, {rows} rows over {pages}: {sum:?}")); }
                         if plan.turns.contains(&pages) && rows > 1 { told[1] += sum[0]; }
                     }
+                    assert!(over.is_empty(), "fp8={fp8}, bf16 values {bf16}, {lanes} lanes of {ctx}: {over:#?}");
                     let mut take = |kind: usize, what: String, part: &Section| {
                         let nodes = host.check(part).unwrap_or_else(|e| panic!("{what}: edges: {e}"));
                         let most = nodes.iter().map(|n| n.after.len()).max().unwrap();
@@ -5448,6 +5534,40 @@ mod tests {
         });
     }
 
+    /// The lanes read the output layer, its cast and its scales where the owner of the load keeps them,
+    /// and every row of a step has codes and unscaled scores of its own.
+    #[test]
+    fn an_fp8_output_layer_binds_on_several_lanes() -> Result<()> {
+        for spec in [model(true).0, model_35b(true)] {
+            let spec = ModelSpec { lm_head: crate::engine::lm_head::LmHeadPrecision::Fp8, ..spec };
+            let (lanes, ctx) = (3, 8192);
+            let (one, slab) = shared(&spec, ctx);
+            let plan = &Plan::of(&config(lanes, ctx), &spec, &one, &[], Tapped::default())?[0];
+            let layout = &plan.drawn;
+            let own = Arena::hbm(layout.base, layout.total_bytes.next_multiple_of(4096))?.backing();
+            let mut lib = Library::unread();
+            let Loaded { plain, words, .. } = plan.kernels(&mut lib, Path::new(""), None, &one)?;
+            let check = |l: &Q3BatchLayout, slots: &Slots, lib: &Library| -> Result<()> {
+                assert_eq!(l.w_lm.bytes(), spec.hidden * spec.vocab);
+                assert_eq!(l.head_codes.bytes(), u64::from(l.rows()) * spec.hidden);
+                assert_eq!(l.head_raw.bytes(), l.logits_out.bytes());
+                let part = ending(l, &Staged(&lib.texts.programs, &words), slots)?;
+                let [nodes, pages] = super::super::step::host::exact(lib, &[part], &[slab, own, layout.places])?;
+                eprintln!("{} rows of {} channels: {pages} pages", l.rows(), spec.hidden);
+                assert_eq!(nodes, 4);
+                Ok(())
+            };
+            check(layout, &plain, &lib)?;
+            if spec.is_moe() {
+                let slots = load_kernels(&mut lib.texts, &layout.dims, 1, (1, false), false, Path::new(""))?;
+                for lane in 0..lanes {
+                    check(&layout.alone(lane as usize)?, &slots, &lib)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// The SDK takes every program of a few loads of lanes, lowered without kernel objects: it finds a
     /// writer before each read and no byte written twice, and it needs no more pages than the lanes
     /// are billed for.
@@ -5478,7 +5598,7 @@ mod tests {
     }
 
     fn kv8(m: ModelSpec) -> ModelSpec {
-        ModelSpec { kv_dtype: crate::verified::KvDtype::KvFp8, ..m }
+        ModelSpec { kv_dtype: crate::decisions::KvDtype::KvFp8, ..m }
     }
 
     fn every_load(dir: Option<&Path>, loads: Vec<(&str, ModelSpec, u32, u32)>) -> Result<()> {
@@ -5492,12 +5612,13 @@ mod tests {
     }
 
     fn exact(name: &str, spec: &ModelSpec, lanes: u32, ctx: u32, dir: Option<&Path>) -> Result<()> {
-        exact_with(name, spec, &Proposals::Plain, lanes, ctx, dir)
+        exact_with(name, spec, &Proposals::Plain, None, lanes, ctx, dir)
     }
 
-    fn exact_with(name: &str, spec: &ModelSpec, source: &Proposals, lanes: u32, ctx: u32, dir: Option<&Path>) -> Result<()> {
+    /// `steered`: the layer that is.
+    fn exact_with(name: &str, spec: &ModelSpec, source: &Proposals, steered: Option<usize>, lanes: u32, ctx: u32, dir: Option<&Path>) -> Result<()> {
         let cfg = config(lanes, ctx);
-        let (gs, one, slab) = shared_by(source, spec, ctx);
+        let (gs, one, slab) = steered.map_or_else(|| shared_by(source, spec, ctx), |l| steered_by(source, spec, ctx, l));
         // (with the rows for the readers, whose programs are the longest)
         let plans = Plan::of(&cfg, spec, &one, &gs, Tapped::of(Some(&readers(spec, lanes, ctx))))?;
         let (all, few) = (&plans[0], plans.last().ok_or("no plan")?);
@@ -5737,7 +5858,7 @@ mod tests {
     /// bills both, and the programs of the lanes fit beside it.
     #[test]
     fn lanes_that_read_images_are_planned_with_their_encoder() {
-        use crate::verified::VisDevice::VisHost;
+        use crate::decisions::VisDevice::VisHost;
         let spec = model(false).0;
         let vs = crate::vision::test_util::qwen38_vision_spec();
         for (lanes, ctx) in [(4, 16_384), (2, 131_072)] {
@@ -5827,7 +5948,7 @@ mod tests {
         // A worker, which is told the positions and the shelves alone, settles what its parent did.
         let shelved = |c: &EngineConfig| Ok(plan(c)? + (c.park_told.unwrap_or_default().0 << 30));
         for (card, shelves) in [(48, 3), (60, 8), (45, 0), (42, 0)] {
-            let park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 8192, copy: Default::default() });
+            let park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 8192 });
             let parent = lanes_config(&EngineConfig { park, ..asked.clone() }, card << 30, shelved).unwrap();
             assert_eq!(parent.park_told.unwrap_or_default().0, shelves, "{card}");
             let told = EngineConfig { prefix_slots: parent.prefix_slots, park_told: Some(parent.park_told.unwrap_or_default()), ..config(4, 40_960) };
@@ -5849,6 +5970,88 @@ mod tests {
         assert_eq!(of("--context-radar needs a profile"), "--context-radar needs a profile");
         let full = crate::engine::direct_hbm::no_room("no command pages");
         assert!(of(&full).starts_with("4 lanes of 40960 positions do not fit: no command pages"));
+    }
+
+    /// The long loads that the lanes' steering is billed for: measured and counted ones, over BF16 and
+    /// FP8 K/V, with and without a drafter.
+    fn steered_loads() -> Vec<(&'static str, ModelSpec, Proposals, u32)> {
+        let spine = |of: (ModelSpec, crate::engine::qwen3::spec::dspine::DSpineCfg), ctx: u32| {
+            let mut block = Drafter::DSpine(of.1);
+            block.plan(ctx.into()).unwrap();
+            Proposals::Drafter { draft: "d".into(), block }
+        };
+        let small = |fp8| ModelSpec { fp8_weights: fp8, ..model_8b().0 };
+        vec![
+            ("27B FP8, FP8 K/V", kv8(model(true).0), Proposals::Plain, 65_536),
+            ("27B FP8, FP8 K/V, DSpine", kv8(model(true).0), spine(model(true), 65_536), 65_536),
+            ("27B FP8, FP8 K/V, DSpine", kv8(model(true).0), spine(model(true), 131_072), 131_072),
+            ("27B BF16, FP8 K/V", kv8(model(false).0), Proposals::Plain, 65_536),
+            ("27B FP8, DSpine", model(true).0, spine(model(true), 65_536), 65_536),
+            ("27B BF16", model(false).0, Proposals::Plain, 65_536),
+            ("8B FP8, FP8 K/V", kv8(small(true)), Proposals::Plain, 65_536),
+            ("8B BF16", small(false), Proposals::Plain, 65_536),
+        ]
+    }
+
+    /// A steered load of two lanes, planned as a load plans it, has the pages of both its own steering
+    /// launches and the lanes', and one window for the kernel they share.
+    #[test]
+    fn two_steered_lanes_share_one_steering_window_with_their_load() {
+        std::thread::scope(|all| {
+            for (name, spec, source, ctx) in steered_loads() {
+                all.spawn(move || {
+                    let planned = |layer: Option<usize>| {
+                        let (gs, one, _) = layer.map_or_else(|| shared_by(&source, &spec, ctx), |l| steered_by(&source, &spec, ctx, l));
+                        let plans = Plan::of(&config(2, ctx), &spec, &one, &gs, Tapped::default()).unwrap();
+                        runtime::lanes_beside(&spec, &one, false, None, None, plans).unwrap()
+                    };
+                    let ((off, bare), (on, steered)) = (planned(None), planned(Some(20)));
+                    assert_eq!((bare.bill().steers, steered.bill().steers), (false, true), "{name}");
+                    let [off_w, on_w, bare_w, steered_w] = [off.plan.footprint(), on.plan.footprint(), bare.commands, steered.commands].map(|f| f.kernel_windows);
+                    eprintln!("{name}, 2 lanes of {ctx}: windows {off_w} ({bare_w} the lanes'), steered {on_w} ({steered_w}); pages {} ({}), steered {} ({})", off.billed, bare.commands.command_pages, on.billed, steered.commands.command_pages);
+                    // Either bill has the window of the kernel, and their sum has it once.
+                    assert_eq!((steered_w, on_w), (bare_w + 1, off_w + 1), "{name}");
+                    // (with the same optional programs; the pages of the lanes are rounded up from the calls of
+                    // each program, and may have had room for two more)
+                    assert_eq!((on.forms, on.coverage, &steered.views, &steered.turns), (off.forms, off.coverage, &bare.views, &bare.turns), "{name}");
+                    let lanes = steered.commands.command_pages - bare.commands.command_pages;
+                    let own = on.billed - off.billed - lanes;
+                    assert!(own > 0, "{name}: {lanes} pages of the lanes' steering, {own} of the load's");
+                    if super::super::commands::measured_load(&spec) {
+                        assert_eq!(own, super::super::commands::STEER_PAGES, "{name}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// With the kernels as built: the programs of such a load and of its lanes, in one library as a load
+    /// stages them, have one steering text and no more windows than are billed, and the SDK takes the lanes'
+    /// within their pages.
+    #[test]
+    #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+    fn two_steered_lanes_and_their_load_fit_the_windows_billed() {
+        let dir = std::env::var("GAUDIUM_KERNELS").unwrap();
+        let dir = Path::new(&dir);
+        std::thread::scope(|all| {
+            for (name, spec, source, ctx) in steered_loads() {
+                all.spawn(move || {
+                    let (gs, one, _) = steered_by(&source, &spec, ctx, 20);
+                    let plans = Plan::of(&config(2, ctx), &spec, &one, &gs, Tapped::default()).unwrap();
+                    let (choice, lanes) = runtime::lanes_beside(&spec, &one, false, None, None, plans).unwrap();
+                    let mut lib = super::super::tests::staged(&gs, &one, [false, true], choice, dir).unwrap();
+                    let alone = lib.window_kernels().unwrap().len();
+                    let draft = source.drafter().map(|_| drafting_step(&gs).unwrap());
+                    lanes.kernels(&mut lib, dir, draft, &one).unwrap();
+                    let (windows, billed) = (lib.window_kernels().unwrap(), choice.plan.footprint().kernel_windows);
+                    eprintln!("{name}, 2 steered lanes of {ctx}: {} of {billed} windows, {alone} without the lanes", windows.len());
+                    assert!(windows.len() <= billed, "{name}: {billed} billed for {windows:#?}");
+                    let steers = windows.iter().flatten().filter(|n| *n == crate::engine::direct_steer::STEER_KERNEL.file).count();
+                    assert_eq!(steers, 1, "{name}: {windows:#?}");
+                    exact_with(name, &spec, &source, Some(20), 2, ctx, Some(dir)).unwrap();
+                });
+            }
+        });
     }
 
     /// Multi-lane Qwen3 steering keeps strict SSA (single writer per span, disjoint outputs),

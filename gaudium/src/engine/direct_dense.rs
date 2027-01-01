@@ -14,14 +14,14 @@ use g2cf_exec::{
 use g2cf_mme_desc::{BLayout, Bf16Matrix, Fp32Gemm, Fp32Matrix, Fp8Matrix, Gemm, LayoutError, MAX_M};
 
 /// Bytes of A, B and C for one product, independent of the order of B's axes.
-// TODO(rusty-bends-overhaul): every returned extent is the exact element count times its byte width.
+// TODO(proof #1217): every returned extent is the exact element count times its byte width.
 pub(crate) fn operand_bytes(m: u32, k: u32, n: u32, input: u32, output: u32) -> Option<[u64; 3]> {
     let size = |x: u32, y: u32, width: u32| (u64::from(x) * u64::from(y)).checked_mul(u64::from(width));
     Some([size(m, k, input)?, size(k, n, input)?, size(m, n, output)?])
 }
 
 /// Return the first invalid operand index so each planner can report its shape and buffers.
-// TODO(rusty-bends-overhaul): the aligned, disjoint buffers hold exactly the requested batches.
+// TODO(proof #1217): the aligned, disjoint buffers hold exactly the requested batches.
 pub(crate) fn check_operands(buffers: &[Span; 3], bytes: [u64; 3], batches: u32) -> Result<(), usize> {
     for (i, &span) in buffers.iter().enumerate() {
         if !span.address().is_multiple_of(CACHE_LINE)
@@ -35,7 +35,7 @@ pub(crate) fn check_operands(buffers: &[Span; 3], bytes: [u64; 3], batches: u32)
 }
 
 /// A view can use fewer bytes than the distance between consecutive batches.
-// TODO(rusty-bends-overhaul): each view starts at batch * stride without wrap and fits its parent.
+// TODO(proof #1217): each view starts at batch * stride without wrap and fits its parent.
 pub(crate) fn operand_batch(
     buffers: &[Span; 3],
     batch: u32,
@@ -62,14 +62,14 @@ const PORT_LINES: u32 = 2176;
 
 /// Whether the packed walks take K and N: K in `128..=32768` and N in `128..=262144`, both by
 /// 128. A width outside that runs zero-padded or on another walk.
-// TODO(rusty-bends-overhaul): fits(k, n) implies bf16_nk(m, k, n, ..) is accepted for every
+// TODO(proof #1217): fits(k, n) implies bf16_nk(m, k, n, ..) is accepted for every
 // m in 1..=256 and every m in {256, 512, 768, 1024} on dense aligned views.
 pub(crate) const fn fits(k: u32, n: u32) -> bool {
     k >= 128 && k <= 32768 && k.is_multiple_of(128) && n >= 128 && n <= 262_144 && n.is_multiple_of(128)
 }
 
 /// Whether the long walk of `m` rows of `k` elements of `el` bytes repeats over its columns.
-// TODO(rusty-bends-overhaul): repeats(m, k, n, el) holds exactly when with_repeated_nk accepts the
+// TODO(proof #1217): repeats(m, k, n, el) holds exactly when with_repeated_nk accepts the
 // dense aligned product, for every k and n that fits() takes.
 const fn repeats(m: u32, k: u32, n: u32, el: u32) -> bool {
     m <= 16 && n >= REPEAT_FROM && m.div_ceil(2) * (k * el / 128) <= PORT_LINES
@@ -80,7 +80,7 @@ const PANEL_ROWS: u32 = 1024;
 
 /// `m` rows as blocks `(first, rows)` the packed walks take: whole panels of at most
 /// [`PANEL_ROWS`] rows, then the rows past the last one.
-// TODO(rusty-bends-overhaul): the blocks partition 0..m in order.
+// TODO(proof #1217): the blocks partition 0..m in order.
 pub(crate) fn row_blocks(m: u32) -> impl Iterator<Item = (u32, u32)> {
     let mut first = 0;
     std::iter::from_fn(move || {
@@ -93,7 +93,7 @@ pub(crate) fn row_blocks(m: u32) -> impl Iterator<Item = (u32, u32)> {
 
 /// `m` rows as the blocks `(first, rows)` of one weight product each: a single one where a packed walk
 /// takes all rows, else those of [`row_blocks`].
-// TODO(rusty-bends-overhaul): the blocks partition 0..m in order, and each is at most 256 rows or a panel.
+// TODO(proof #1217): the blocks partition 0..m in order, and each is at most 256 rows or a panel.
 pub(crate) fn product_blocks(m: u32) -> impl Iterator<Item = (u32, u32)> {
     let whole = m <= 256 || panel(m);
     (whole && m > 0).then_some((0, m)).into_iter().chain(row_blocks(if whole { 0 } else { m }))
@@ -172,7 +172,7 @@ pub(crate) fn f32_rows(m: u32, k: u32, n: u32, layout: BLayout, spans: [Span; 3]
 /// where the matrix engine's row loop takes all rows, else blocks of whole panels (at most
 /// [`PANEL_ROWS`] rows), the rows past the last one by themselves. Each score is one reduction and one
 /// rounding, whatever block it lies in.
-// TODO(rusty-bends-overhaul): the blocks cover the rows once, in order.
+// TODO(proof #1217): the blocks cover the rows once, in order.
 pub(crate) fn fp8_scores(m: u32, k: u32, n: u32, [a, b, c]: [Span; 3]) -> Result<Vec<Gemm>, LayoutError> {
     let (row_a, row_c) = (u64::from(k), u64::from(n) * 2);
     if m >= PANEL_ROWS {
@@ -195,11 +195,23 @@ pub(crate) fn fp8_f32_rows(m: u32, k: u32, n: u32, layout: BLayout, spans: [Span
     f32_product(true, m, k, n, layout, spans)
 }
 
+/// Keeps `Fp32Gemm::is_short_rows()` limited to the earlier qualified `(128, 4096, 1024 | 2048)`
+/// shapes on paths not yet card-qualified for generalized 128-row short walks.
+pub(crate) const fn preserve_qualified_short_rows(g: Fp32Gemm) -> Fp32Gemm {
+    let [m, k, n] = g.dimensions();
+    if g.is_short_rows() && !(m == 128 && k == 4096 && matches!(n, 1024 | 2048)) {
+        g.without_short_rows()
+    } else {
+        g
+    }
+}
+
 fn f32_product(fp8: bool, m: u32, k: u32, n: u32, layout: BLayout, [a, b, c]: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
     let pitch_b = if layout == BLayout::Nk { k } else { n };
     let one = |m: u32, a: Span, c: Span| -> Result<Fp32Gemm, LayoutError> {
         let to = Fp32Matrix::new(c.address(), c.bytes(), n);
         let g = if fp8 { Fp32Gemm::fp8_143(m, k, n, layout, codes(a, k), codes(b, pitch_b), to)? } else { Fp32Gemm::new(m, k, n, layout, view(a, k), view(b, pitch_b), to)? };
+        let g = preserve_qualified_short_rows(g);
         if fp8 && layout == BLayout::Kn {
             // (one activation for all rows from 1,024 on, which reads B once)
             return Ok(g.with_split_loop(true).or_else(|| g.with_split_rows()).unwrap_or(g));
@@ -226,7 +238,7 @@ fn f32_product(fp8: bool, m: u32, k: u32, n: u32, layout: BLayout, [a, b, c]: [S
 ///
 /// One-tile products share descriptor lists. A program outside a tiled window spends a list, a
 /// completion and at least one command page on every tile of a larger product.
-// TODO(rusty-bends-overhaul): the products cover every row and column once, no two write the same
+// TODO(proof #1217): the products cover every row and column once, no two write the same
 // bytes, each has one tile, and each reduces over the whole K.
 pub(crate) fn f32_tiles(m: u32, k: u32, n: u32, layout: BLayout, tile: [u32; 2], [a, b, c]: [Span; 3]) -> Result<Vec<Fp32Gemm>, LayoutError> {
     let [rows, columns] = tile;
@@ -261,7 +273,7 @@ pub(crate) fn f32_tiles(m: u32, k: u32, n: u32, layout: BLayout, tile: [u32; 2],
 
 /// The router's scores of `m` rows in f32, which stay so until the experts are picked: A `[m][k]`,
 /// the weight B `[k][n]`, C `[m][n]`, dense. A tile takes 512 rows, which read the weight once.
-// TODO(rusty-bends-overhaul): each row is one reduction over the whole K and one store, and does not
+// TODO(proof #1217): each row is one reduction over the whole K and one store, and does not
 // depend on the rows beside it: every lane, step and prompt tile picks the same experts.
 pub(crate) fn router_scores(m: u32, k: u32, n: u32, spans: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
     let bytes = |rows: u32, columns: u32, size: u64| u64::from(rows) * u64::from(columns) * size;
@@ -473,6 +485,24 @@ mod tests {
             if dh == 256 && m >= 1024 {
                 assert!(matches!(pv8[..], [Operation::Fp32(g)] if g.tile_count() == 1), "{m} rows of 256 values in one activation");
             }
+        }
+    }
+
+    #[test]
+    fn preserve_qualified_short_rows_isolates_unrelated_128_row_callers() {
+        for &(k, n, want_short, want_tiles) in &[
+            (4096u32, 1024u32, true, 1u32),
+            (4096, 2048, true, 1),
+            (4096, 4096, false, 8),
+            (2048, 2048, false, 4),
+            (2048, 1536, false, 4),
+        ] {
+            let [a, b, c] = f32_spans(128, k, n);
+            let raw = Fp32Gemm::new(128, k, n, BLayout::Kn, view(a, k), view(b, n), Fp32Matrix::new(c.address(), c.bytes(), n)).unwrap();
+            assert!(raw.is_short_rows(), "SDK 128-row short walk expected on 128x{k}x{n}");
+            let kept = preserve_qualified_short_rows(raw);
+            assert_eq!(kept.is_short_rows(), want_short, "128x{k}x{n} short_rows mismatch");
+            assert_eq!(kept.tile_count(), want_tiles, "128x{k}x{n} tile_count mismatch");
         }
     }
 }

@@ -39,7 +39,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub(crate) const PROFILE: WorkerProfile = WorkerProfile {
-    version: u64::from_le_bytes(*b"G4DRAW05"),
+    version: u64::from_le_bytes(*b"G4DRAW06"),
     worker_arg: "--g4-direct-worker",
     long_name: "Gemma 4 Direct",
     short_name: "Gemma 4",
@@ -85,6 +85,12 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
 /// Opens a Gemma 4 load on Direct-SCAL with the H6 tables at `h6`.
 pub fn load(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>) -> Reply<Box<dyn GenEngine>> {
     start_with_grant(cfg, h6, nic, None)
+}
+
+/// The load that a worker reads from what its parent sends for `cfg`.
+#[cfg(test)]
+pub(in crate::engine) fn told(cfg: &EngineConfig) -> Reply<EngineConfig> {
+    direct_batch_worker::told(PROFILE, cfg, &super::admitted_spec(cfg)?)
 }
 
 /// The child side of [`start_with_grant`] (`gaudium --g4-direct-worker`).
@@ -152,7 +158,7 @@ struct Audio {
 /// Starting row for `self.encode(...)`: under a Phase-1 `Mode::Auto` probe, cached-prefix
 /// media MUST still be encoded (or hit the `Kept<T>` LRU) so an armed replay from row 0 never
 /// hits `None` in `Placed.rows`.
-// TODO(rusty-bends-overhaul): a Mode::Auto probe encodes from row 0 so an armed replay from row 0
+// TODO(proof #1217): a Mode::Auto probe encodes from row 0 so an armed replay from row 0
 // always finds every image and clip present in `Placed.rows`.
 fn encode_resume_for(probing_auto: bool, resume: usize) -> usize {
     if probing_auto { 0 } else { resume }
@@ -161,7 +167,7 @@ fn encode_resume_for(probing_auto: bool, resume: usize) -> usize {
 /// The soft tokens of a request's images or clips, which take `runs` of its prompt (`None`: the
 /// caches hold all its rows, it ends at or before row `resume`), and how many of them `encode`,
 /// which gets the others at once, did not run for.
-// TODO(rusty-bends-overhaul): input i has rows unless its run ends at or before `resume`.
+// TODO(proof #1217): input i has rows unless its run ends at or before `resume`.
 fn soft_rows<T: PartialEq>(kept: &mut Kept<T>, inputs: Vec<T>, runs: &[(usize, usize)], resume: usize, encode: impl FnOnce(&[&T]) -> Reply<Vec<Vec<u16>>>) -> Reply<(Vec<Option<Arc<Vec<u16>>>>, usize)> {
     // (the runs are in prompt order, so the inputs to encode are the last ones)
     let held = runs.iter().take_while(|&&(first, n)| first + n <= resume).count();
@@ -391,7 +397,7 @@ fn startup_capture_notice<const CAPTURE: bool, W: std::io::Write>(
 /// writer is disabled (`capture_active == false`), decode stops reading logits rows or sending
 /// `ROW_LOGPROB` immediately. Rejected draft rows (`row >= committed`) are never downloaded or
 /// scored.
-// TODO(rusty-bends-overhaul): capture collects one unmasked log-probability per committed decode
+// TODO(proof #1217): capture collects one unmasked log-probability per committed decode
 // row only while `CAPTURE && capture_active`, never reads rejected draft rows (row >= committed),
 // and folds out all extra work when `CAPTURE` is false.
 fn take_step_rows<const CAPTURE: bool, T, A, R: StepRows>(
@@ -768,7 +774,9 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             r.verify_steer_step(verify_rows)?;
         }
         part(Phase::Readout);
-        let drafts: Vec<i32> = step.as_ref().map_or(vec![], |s: &Drafted| s.drafts.iter().map(|&d| d as i32).collect());
+        let rows = step.as_ref().map_or(1, |s: &Drafted| s.drafts.len() + 1);
+        // (the step may have more drafts than the request takes: those count as if they were not there)
+        let drafts: Vec<i32> = step.as_ref().map_or(vec![], |s| lane.params.draft_tokens.keep(&s.drafts).iter().map(|&d| d as i32).collect());
         self.drafted.extend(&drafts);
         let first = lane.first_tok_at.is_none();
         let block = Block { at, drafts: &drafts, vocab: self.vocab, limit: self.ctx, eos: &self.eos };
@@ -798,7 +806,7 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
                 )
                 .into());
             }
-            let width = drafts.len() as u32 + 1;
+            let width = rows as u32;
             let previous = lane.generated.len().checked_sub(committed + 1).and_then(|i| lane.generated.get(i)).ok_or("decode capture without its input token")?;
             let inputs = std::iter::once(*previous).chain(drafts.iter().copied()).take(committed).collect::<Vec<_>>();
             owner.lease.verify()?;
@@ -814,10 +822,9 @@ impl<const CAPTURE: bool> LaneServer for Server<CAPTURE> {
             let (k, accepted) = (drafts.len(), tokens.len() - 1);
             own.stats.verified_launch(k, accepted);
             if let Some(policy) = &mut own.policy {
-                policy.observe(own.last, k as u64, accepted, own.took_ms);
+                policy.observe(own.last, rows as u64 - 1, accepted, own.took_ms);
             }
-            let rows = tokens.len() as u32;
-            r.committed(at as u32, k as u32 + 1, rows).map_err(|e| format!("Direct taps: {e}"))?;
+            r.committed(at as u32, rows as u32, tokens.len() as u32).map_err(|e| format!("Direct taps: {e}"))?;
         }
         lane.pos = at + tokens.len().max(1);
         owner.drafted(drafts.len());
@@ -927,7 +934,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
     }
 }
 
-// TODO(rusty-bends-overhaul): an admitted prompt is nonempty, leaves the load room for its
+// TODO(proof #1217): an admitted prompt is nonempty, leaves the load room for its
 // first token and names only rows of the embedding table.
 /// The prompt as embedding rows, refused when it is empty, fills the load or leaves the vocabulary.
 pub(super) fn check_prompt(prompt: &[i32], ctx: usize, vocab: usize) -> Reply<Vec<u32>> {
@@ -1030,7 +1037,7 @@ mod tests {
 
     #[test]
     fn the_worker_profile_is_its_own() {
-        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW05"));
+        assert_eq!(PROFILE.version, u64::from_le_bytes(*b"G4DRAW06"));
         assert_eq!(PROFILE.worker_arg, "--g4-direct-worker");
         assert!(PROFILE.dense_conversion && !PROFILE.predicted_position);
     }

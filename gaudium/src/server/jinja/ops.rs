@@ -1,3 +1,5 @@
+//! The operators and tests of the template language on its values.
+
 use super::eval::Args;
 use super::value::{compare, values_equal, Value};
 use super::{rt, Error, Pairs, R};
@@ -81,7 +83,7 @@ pub(super) fn slice_value(o: &Value, p: [Option<i64>; 3]) -> R<Value> {
         };
         let mut out = Vec::new();
         if step > 0 {
-            // forward bounds come from the verified core (never past the end)
+            // forward bounds come from the decision crate (never past the end)
             let bound =
                 |v: i64| crate::core::tool_calls::forward_slice_bound(v, items.len()) as i64;
             let start = p[0].map_or(0, bound);
@@ -346,7 +348,7 @@ pub(super) fn now_utc() -> i64 {
 }
 
 /// The start of the day `YYYY-MM-DD` in seconds since 1970, `None` for anything else.
-// TODO(rusty-bends-overhaul): `strftime_utc("%Y-%m-%d", day_start(day))` is `day` for every day it takes.
+// TODO(proof #1217): `strftime_utc("%Y-%m-%d", day_start(day))` is `day` for every day it takes.
 pub fn day_start(day: &str) -> Option<i64> {
     let mut parts = day.split('-');
     let mut number = |digits: usize| {

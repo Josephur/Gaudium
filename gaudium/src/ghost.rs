@@ -3,7 +3,7 @@
 //!
 //! This is observation only. The engine uses the host's verify inputs when available, or
 //! reads the finished block on the copy stream beside the launch that reads it. The readout
-//! never feeds back into generation. The verified core (`verified/ghost.bend`, [`rows`])
+//! never feeds back into generation. The decision crate (`gaudium/decisions/src/ghost.rs`, [`rows`])
 //! bounds the rows shown.
 
 use std::sync::Arc;
@@ -67,11 +67,11 @@ impl GhostTap {
 }
 
 /// The drafts of a step that are read back and shown (rows 1 ..= the result of its block): the
-/// verified core's [`crate::verified::ghost_rows`]. `width` = the drafts the step verifies, `cap`
+/// decision crate's [`crate::decisions::ghost_rows`]. `width` = the drafts the step verifies, `cap`
 /// = the drafts it may accept, `room` = the tokens the request may still generate, `block` = the
 /// ids its block buffer holds (the anchor row included).
 pub fn rows(width: u64, cap: u64, room: u64, block: u64) -> u64 {
-    crate::verified::ghost_rows(width, cap, room, block)
+    crate::decisions::ghost_rows(width, cap, room, block)
 }
 
 #[cfg(test)]
@@ -79,7 +79,7 @@ mod tests {
     use super::*;
 
     /// Today's window: the narrowest of the width, the accept cap, the room left and the block's
-    /// draft rows (the laws only bound it; this pins the current choice).
+    /// draft rows.
     #[test]
     fn rows_is_the_narrowest_bound() {
         assert_eq!(rows(15, 15, 100, 16), 15);

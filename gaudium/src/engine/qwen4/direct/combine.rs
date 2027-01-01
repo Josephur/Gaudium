@@ -1,10 +1,12 @@
+//! The sum of the routed experts of a one-row step.
+//!
 //! Consume all eight down-projection rows in SRAM using the Wave reduction.
 //! The shared expert and router weights come from the parallel branches.
 use super::{
     experts::{tpc_page, Page, ONE},
     finite, EXPERTS, PAGE, POISON,
 };
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
     packets::PacketError,
@@ -14,17 +16,17 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) const SPACE: u64 = 16 << 10;
 const INPUTS: usize = 3;
 const FIELDS: usize = INPUTS + 1;
-pub(super) const DATA: [(&str, SynDataType, [u64; 2]); FIELDS] = [
-    ("L0_mw_pos", SynDataType::Int32, [8, 1]),
-    ("L0_rw", SynDataType::Float, [8, 1]),
-    ("L0_mo", SynDataType::Bf16, [2048, 1]),
-    ("L0_mlp_sr", SynDataType::Bf16, [2048, 1]),
+pub(super) const DATA: [(&str, DataType, [u64; 2]); FIELDS] = [
+    ("L0_mw_pos", DataType::Int32, [8, 1]),
+    ("L0_rw", DataType::Float, [8, 1]),
+    ("L0_mo", DataType::Bf16, [2048, 1]),
+    ("L0_mlp_sr", DataType::Bf16, [2048, 1]),
 ];
 
 pub(super) const fn bytes(i: usize) -> usize {
     let (_, ty, [x, y]) = DATA[i];
     (x * y) as usize
-        * if matches!(ty, SynDataType::Bf16) {
+        * if matches!(ty, DataType::Bf16) {
             2
         } else {
             4
@@ -40,7 +42,7 @@ pub(super) const SIZE: usize = {
     len
 };
 
-// TODO(rusty-bends-overhaul): The slot map is the exact K=0 permutation and every FP32 weight is finite.
+// TODO(proof #1217): The slot map is the exact K=0 permutation and every FP32 weight is finite.
 pub(super) fn validate(data: &[u8]) -> Result<()> {
     if data.len() != SIZE {
         return Err("incorrect expert reduction size".into());
@@ -95,7 +97,7 @@ pub(super) struct Reduction {
     pub(super) fields: Vec<Tensor>,
 }
 impl Reduction {
-    // TODO(rusty-bends-overhaul): Inputs are immutable, guards separate every tensor, and reference outputs are never uploaded.
+    // TODO(proof #1217): Inputs are immutable, guards separate every tensor, and reference outputs are never uploaded.
     pub fn new(span: Span, data: &[u8]) -> Result<Self> {
         let base = Arena::sram(SRAM_BYTES)
             .map_err(|e| e.to_string())?

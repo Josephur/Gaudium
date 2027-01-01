@@ -65,7 +65,7 @@ pub struct Lbf16SramPlan {
 
 impl Lbf16SramPlan {
     /// Carve two disjoint, 128-byte-aligned ping-pong banks of `bank_bytes` each from `sram`.
-    // TODO(rusty-bends-overhaul): banks[0] and banks[1] are disjoint, 128-byte aligned,
+    // TODO(proof #1217): banks[0] and banks[1] are disjoint, 128-byte aligned,
     // contained within `sram`, and each <= MAX_SRAM_BANK_BYTES.
     pub fn from_sram_span(sram: Span, bank_bytes: u64) -> std::result::Result<Self, String> {
         if bank_bytes == 0 || bank_bytes > MAX_SRAM_BANK_BYTES {
@@ -97,7 +97,7 @@ impl Lbf16SramPlan {
 
     /// Construct a ping-pong plan from two pre-allocated disjoint, 128-byte-aligned banks
     /// (device SRAM or HBM fallback).
-    // TODO(rusty-bends-overhaul): banks are non-empty, disjoint, 128-byte aligned, and if
+    // TODO(proof #1217): banks are non-empty, disjoint, 128-byte aligned, and if
     // SRAM-backed each bank is <= MAX_SRAM_BANK_BYTES.
     pub fn from_banks(banks: [Span; 2]) -> std::result::Result<Self, String> {
         for (i, b) in banks.iter().enumerate() {
@@ -240,7 +240,7 @@ impl Lbf16TileSpans {
     }
 
     /// Reserve all 4 compressed buffers persistently in `arena` at 128-byte alignment.
-    // TODO(rusty-bends-overhaul): allocated spans are disjoint, 128-byte aligned, and exact
+    // TODO(proof #1217): allocated spans are disjoint, 128-byte aligned, and exact
     // byte matches for every LBF16-4E kernel operand.
     pub fn reserve(arena: &mut Arena, tile: &Lbf16Tile) -> std::result::Result<Self, String> {
         tile.validate()?;
@@ -270,7 +270,7 @@ impl Lbf16TileSpans {
 
     /// Carve all 4 compressed buffers inside a pre-allocated HBM `base` span starting at
     /// `offset`, returning `(spans, next_aligned_offset)`.
-    // TODO(rusty-bends-overhaul): next_offset - offset.next_multiple_of(128) == aligned_hbm_bytes
+    // TODO(proof #1217): next_offset - offset.next_multiple_of(128) == aligned_hbm_bytes
     // and every carved subspan is disjoint and contained in `base`.
     pub fn subspan_from(
         base: Span,
@@ -434,7 +434,7 @@ pub const LBF16_MAX_ESC_PAIR_DIVISOR: u64 = 128;
 /// Maximum escape pairs reserved for a single tile of `tile_elems` BF16 elements:
 /// `max(8192, (tile_elems / 2).div_ceil(128))` pairs (`>= 1/128` of pairs = `0.78125%`,
 /// up to `1.5625%` of individual weights), occupying `pairs * 8` bytes in `t_esc_data`.
-// TODO(rusty-bends-overhaul): tile_max_esc_pairs(elems) * 8 <= aligned escape reserve in
+// TODO(proof #1217): tile_max_esc_pairs(elems) * 8 <= aligned escape reserve in
 // slab_bytes_for_nk for every valid tile element count.
 pub fn tile_max_esc_pairs(tile_elems: u64) -> u64 {
     let pairs = tile_elems / 2;
@@ -473,7 +473,7 @@ impl Lbf16MatrixSpans {
     /// ceil(pairs / 128) * 8)` per tile, covering up to `1/128` escape pairs = `0.78%` pairs /
     /// `1.56%` individual weight escapes). [`Self::check_tiled_fits_slab`] and [`Self::subspan_from`]
     /// enforce this bound fail-closed before upload.
-    // TODO(rusty-bends-overhaul): slab_bytes_for_nk is cache-line aligned and strictly >= the
+    // TODO(proof #1217): slab_bytes_for_nk is cache-line aligned and strictly >= the
     // exact aligned_hbm_bytes for every tile whose escape-pair count is <= tile_max_esc_pairs.
     pub fn slab_bytes_for_nk(n: u32, k: u32, tile_n: u32) -> std::result::Result<u64, String> {
         if n == 0 || k == 0 || tile_n == 0 {
@@ -512,7 +512,7 @@ impl Lbf16MatrixSpans {
     /// Verify that `tiled` matches `[n, k, tile_n]` `TileLayout::Nk`, every tile satisfies
     /// `n_esc <= tile_max_esc_pairs(elems)`, and total aligned HBM bytes fit inside
     /// [`Self::slab_bytes_for_nk`].
-    // TODO(rusty-bends-overhaul): a tiled matrix accepted by check_tiled_fits_slab always succeeds
+    // TODO(proof #1217): a tiled matrix accepted by check_tiled_fits_slab always succeeds
     // in Lbf16MatrixSpans::subspan_from on a slab of size slab_bytes_for_nk(n, k, tile_n).
     pub fn check_tiled_fits_slab(
         tiled: &Lbf16Tiled,
@@ -592,7 +592,7 @@ impl Lbf16MatrixSpans {
     }
 
     /// Revalidate `tiled` canonically and verify every reserved tile span matches it exactly.
-    // TODO(rusty-bends-overhaul): every scalar prefix, LUT entry, and tensor payload
+    // TODO(proof #1217): every scalar prefix, LUT entry, and tensor payload
     // matches the reserved device spans and satisfies Lbf16Tiled::validate before any TPC launch.
     pub fn verify_matches_encoded(&self, tiled: &Lbf16Tiled) -> std::result::Result<(), String> {
         tiled.validate()?;
@@ -616,7 +616,7 @@ impl Lbf16MatrixSpans {
     }
 
     /// Reserve HBM spans for every tile of `tiled` in `arena`.
-    // TODO(rusty-bends-overhaul): hbm_bytes equals the sum of aligned tile reservations and
+    // TODO(proof #1217): hbm_bytes equals the sum of aligned tile reservations and
     // arena consumption does not exceed required_hbm_bytes (modulo initial alignment).
     pub fn reserve(arena: &mut Arena, tiled: &Lbf16Tiled) -> std::result::Result<Self, String> {
         tiled.validate()?;
@@ -991,7 +991,7 @@ impl<'a, 'b> Lbf16Binder<'a, 'b> {
         }
     }
 
-    // TODO(rusty-bends-overhaul): resident launches reuse identical code on a covered worker prefix.
+    // TODO(proof #1217): resident launches reuse identical code on a covered worker prefix.
     fn tile_launcher(
         &self,
     ) -> impl FnMut(&Lbf16TileSpans, Span) -> Result<Operation> + use<'_, 'a, 'b> {
@@ -1072,7 +1072,7 @@ fn checked_bf16_bytes(rows: u32, cols: u32) -> Result<u64> {
         .ok_or_else(|| format!("LBF16 BF16 byte count overflow for [{rows}, {cols}]").into())
 }
 
-// TODO(rusty-bends-overhaul): P >= M, P is a multiple of 128 and all dimensions fit u32.
+// TODO(proof #1217): P >= M, P is a multiple of 128 and all dimensions fit u32.
 fn panel_pitch(m: u32) -> Result<u32> {
     m.checked_next_multiple_of(128)
         .filter(|&p| p != 0)
@@ -1125,7 +1125,7 @@ fn resolve_c_tile(
             if c.bytes() != checked_bf16_bytes(n_total, pitch)? {
                 return Err("LBF16 transposed output must cover exactly [N, P]".into());
             }
-            // TODO(rusty-bends-overhaul): disjoint N ranges select disjoint whole panel rows.
+            // TODO(proof #1217): disjoint N ranges select disjoint whole panel rows.
             Ok(c.subspan(
                 checked_bf16_bytes(tile_offset, pitch)?,
                 checked_bf16_bytes(tile_n, pitch)?,
@@ -1342,7 +1342,7 @@ pub fn append_streamed_group<const N: usize>(
     append_streamed_impl(nodes, sram, tracker, projections, launcher.tile_launcher())
 }
 
-// TODO(rusty-bends-overhaul): emit every tile exactly once, with non-shrinking writes after
+// TODO(proof #1217): emit every tile exactly once, with non-shrinking writes after
 // each bank's last reader, and leave the graph and bank tracker unchanged on failure.
 fn append_streamed_impl<const N: usize>(
     nodes: &mut Vec<Node>,
@@ -1674,7 +1674,7 @@ mod tests {
             &mut tracker,
             &[Lbf16Projection {
                 m: 1,
-                a: a,
+                a,
                 matrix: &matrix,
                 output: Lbf16Output::Contiguous(c),
                 after_a: &[],
@@ -1806,7 +1806,7 @@ mod tests {
                 &mut tracker,
                 &[Lbf16Projection {
                     m: 1,
-                    a: a,
+                    a,
                     matrix: mat,
                     output: Lbf16Output::Contiguous(c),
                     after_a: &[],
@@ -1896,7 +1896,7 @@ mod tests {
                 tracker,
                 &[Lbf16Projection {
                     m: 1,
-                    a: a,
+                    a,
                     matrix: mat,
                     output: Lbf16Output::Contiguous(c),
                     after_a: &[],

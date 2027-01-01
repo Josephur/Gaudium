@@ -1,3 +1,5 @@
+//! Tests of documents in requests and of their budgets.
+
 use super::*;
 use crate::json::parse_json;
 

@@ -33,13 +33,13 @@ use g2cf_exec::{
 
 /// Whether prompts of `spec` can be read in committed prompt-only tiles: every checkpoint with
 /// routed experts, in each weight format a Direct load runs.
-// TODO(rusty-bends-overhaul): a load asks for a wide tile only where its plan builder has one.
+// TODO(proof #1217): a load asks for a wide tile only where its plan builder has one.
 pub(super) fn reads_wide(spec: &crate::engine::ModelSpec) -> bool {
     spec.moe_routed
 }
 
 /// Whether `rows` is a committed prompt-only width: one of [`WIDE_ROWS`].
-// TODO(rusty-bends-overhaul): every geometry of a wide tile (expert slots, lists, scratch, grids)
+// TODO(proof #1217): every geometry of a wide tile (expert slots, lists, scratch, grids)
 // is computed from its rows, and no width outside WIDE_ROWS binds a kernel.
 pub(super) const fn is_wide_rows(rows: u64) -> bool {
     let mut i = 0;
@@ -101,7 +101,7 @@ const WIDE_BUILDS: &[Build] = &[
 ];
 
 /// `p` as a tile of `rows` rows launches it.
-// TODO(rusty-bends-overhaul): a wide build is launched only at a width of WIDE_ROWS.
+// TODO(proof #1217): a wide build is launched only at a width of WIDE_ROWS.
 fn wide_build(p: Program, rows: u64) -> Program {
     if is_wide_rows(rows) { p.rebuilt(WIDE_BUILDS) } else { p }
 }
@@ -351,7 +351,7 @@ wide_widths!(wide_contracts);
 
 /// Launch the pinned one-token embedding kernel once per row across `rows` (a wide prompt width)
 /// pairwise disjoint cache-line ID slots and residual rows.
-// TODO(rusty-bends-overhaul): Row launches write pairwise disjoint residual rows
+// TODO(proof #1217): Row launches write pairwise disjoint residual rows
 // and read pairwise disjoint token lines.
 pub(super) fn embed(
     rows: u64,

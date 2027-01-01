@@ -55,7 +55,7 @@ pub(super) fn append_linear_layer_replay(
     let qkvz_dim = spec.gdn_qkvz_dim();
     let hvp = spec.gdn_hvp();
     let ba_dim = spec.gdn_ba_dim();
-    let f32t = SynDataType::Float;
+    let f32t = DataType::Float;
 
     let h = match h_pre {
         Some(h_in) => h_in,
@@ -118,7 +118,7 @@ pub(super) fn append_linear_layer_replay(
         let pd = gb.add_persistent_tensor(format!("{lpfx}rpd_in"), f32t, &[64, 8, hv, ns]);
         let pg = gb.add_persistent_tensor(format!("{lpfx}rpg_in"), f32t, &[hvp, ns]);
         let dr = gb.add_persistent_tensor(format!("{lpfx}rpd_out"), f32t, &[64, 8, hv, t]);
-        let cur0 = gb.get_or_add_persistent_tensor("sp_rp_first", SynDataType::Int32, &[1]);
+        let cur0 = gb.get_or_add_persistent_tensor("sp_rp_first", DataType::Int32, &[1]);
         let o = gb.add_persistent_tensor(format!("{lpfx}o"), f32t, &[dl, hv, t]);
         gb.add_node(
             "gaudium_gdn_f32r",
@@ -131,7 +131,7 @@ pub(super) fn append_linear_layer_replay(
     };
 
     let norm_w = gb.get_or_add_persistent_tensor(format!("{lpfx}norm_w"), f32t, &[dl]);
-    let core = gb.add_persistent_tensor(format!("{lpfx}core"), SynDataType::Bf16, &[hv * dl, t]);
+    let core = gb.add_persistent_tensor(format!("{lpfx}core"), DataType::Bf16, &[hv * dl, t]);
     gb.add_node(
         "gaudium_gdn_post",
         format!("{lpfx}gdn_post"),

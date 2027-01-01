@@ -282,10 +282,10 @@ pub fn page_align(bytes: u64) -> Result<u64, String> {
 
 /// Evaluates the exact HBM and command footprint of assigning `block_start..block_end` to stage
 /// `rank` out of `world_size` cards.
-// TODO(rusty-bends-overhaul): every weight, KV cache, fixed state, prefix slot, route table,
+// TODO(proof #1217): every weight, KV cache, fixed state, prefix slot, route table,
 // activation ping-pong buffer, border staging buffer, shared peak scratch, and SCAL reserve of
 // `block_start..block_end` is counted in `total_hbm_bytes` without overflow.
-// TODO(rusty-bends-overhaul): a stage counts the largest `shared_resident` of its blocks once, however
+// TODO(proof #1217): a stage counts the largest `shared_resident` of its blocks once, however
 // many of them name it, and nothing when none does: never their sum, never less than any one of them.
 fn eval_stage(
     req: &PlacementRequest,
@@ -417,7 +417,7 @@ fn eval_stage(
 ///
 /// Refuses with exact byte/GiB numbers (tagged via `direct_hbm::no_room`) when no contiguous
 /// placement fits.
-// TODO(rusty-bends-overhaul): every returned PlacementPlan covers blocks 0..B contiguously and
+// TODO(proof #1217): every returned PlacementPlan covers blocks 0..B contiguously and
 // disjointly, and every stage satisfies total_hbm_bytes <= usable_hbm_bytes and command_bytes <= command_pool_bytes.
 pub fn plan_placement(req: &PlacementRequest) -> Result<PlacementPlan, String> {
     plan_placement_in(req, None, None)
@@ -433,7 +433,7 @@ pub(crate) struct BlockWorkspace {
 /// [`plan_placement`] with session memory beside one block, and with a wish of the caller's own: a
 /// supplied stage score minimizes its worst value across all fitting partitions. Ordinary requests
 /// keep the compute comfort threshold and capacity fallback.
-// TODO(rusty-bends-overhaul): every candidate and reconstructed range pays exactly its local workspace.
+// TODO(proof #1217): every candidate and reconstructed range pays exactly its local workspace.
 pub(crate) fn plan_placement_in(
     req: &PlacementRequest,
     workspace: Option<BlockWorkspace>,
@@ -499,7 +499,7 @@ pub(crate) fn plan_placement_in(
     let mut dp_comp = vec![vec![((u64::MAX, INF_PPM), 0usize); b + 1]; n];
     // Same as `dp_comp`, additionally keeping >= 1 routed block on every stage so per-stage routed
     // schedules (e.g. `GAUDIUM_NEMO_STAGE_ORDER=time`) never encounter a 0-expert stage.
-    // TODO(rusty-bends-overhaul): dp_comp_routed preserves contiguous 0..B coverage, fits(), and
+    // TODO(proof #1217): dp_comp_routed preserves contiguous 0..B coverage, fits(), and
     // routed_prefix[end] > routed_prefix[start] on every stage, falling back cleanly if infeasible.
     let mut dp_comp_routed = vec![vec![((u64::MAX, INF_PPM), 0usize); b + 1]; n];
 
@@ -674,6 +674,7 @@ pub(crate) fn plan_placement_in(
 
 /// Optional replacement of a resident weight tensor. Savings are supplied by
 /// the workload profile, in nanoseconds per step, never inferred from bytes.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WeightUpgrade {
     pub block: usize,
@@ -686,7 +687,8 @@ pub(crate) struct WeightUpgrade {
 /// Fix the ordinary placement first. A more expensive format cannot reclaim
 /// context, move a stage boundary or borrow memory from another device.
 /// Uploads within a stage are serial. Different cards may load concurrently.
-// TODO(rusty-bends-overhaul): accepted resident bytes plus the largest transient upload fit each card, and concurrent staging fits the host.
+// TODO(proof #1217): accepted resident bytes plus the largest transient upload fit each card, and concurrent staging fits the host.
+#[cfg(test)]
 pub(crate) fn plan_weight_upgrades(
     req: &PlacementRequest,
     mut candidates: Vec<WeightUpgrade>,

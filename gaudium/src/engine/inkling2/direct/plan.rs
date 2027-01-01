@@ -12,9 +12,9 @@ pub(crate) use super::lower::{STEER_DIR, STEER_DOSE, STEER_IN};
 use super::{draft, lower};
 use crate::engine::direct_steer::DOSE_CELL_BYTES;
 use crate::engine::inkling2::{
-    build_embed_graph_ir, build_final_graph_ir, build_head_graph_ir, is_hist_name, is_kv_name,
-    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph_ir,
-    try_build_lanes_step_graph, try_build_step_graph_ir, IkDims, CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
+    build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
+    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph,
+    try_build_lanes_step_graph, try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
 use crate::engine::direct_experts::pieces;
 use crate::engine::direct_lanes::LaneKeep;
@@ -24,7 +24,7 @@ use crate::engine::direct_row_list::LIST_BYTES;
 use crate::engine::mem_report::MemReport;
 use crate::engine::shared::session_size;
 use crate::graph::GraphBuilder;
-use crate::verified::HbmCat;
+use crate::decisions::HbmCat;
 use g2cf_exec::tpc::KERNEL_BYTES;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -52,7 +52,7 @@ pub(crate) struct TapRows {
 
 impl TapRows {
     /// Whether they read tensor `name` of a step: the queries lie by themselves for each lane of a shared one.
-    // TODO(rusty-bends-overhaul): every plane the readers of a step are given is one this names.
+    // TODO(proof #1217): every plane the readers of a step are given is one this names.
     fn reads(&self, name: &str) -> bool {
         let (place, own) = of(name);
         let Some(('A', Some(app), what)) = split_name(own) else { return false };
@@ -119,7 +119,7 @@ pub(crate) const CURSORS: u64 = bind::ALIGN + CURSOR_BYTES;
 const HALVED: u64 = 256;
 
 /// K/V chunks that hold `max_ctx` positions.
-// TODO(rusty-bends-overhaul): chunks(d, n) * d.chunk >= n and (chunks(d, n) - 1) * d.chunk < n.
+// TODO(proof #1217): chunks(d, n) * d.chunk >= n and (chunks(d, n) - 1) * d.chunk < n.
 pub(crate) fn chunks(d: &IkDims, max_ctx: u64) -> u64 {
     max_ctx.div_ceil(d.chunk)
 }
@@ -143,7 +143,7 @@ pub(crate) enum Class {
 
 /// The place `name` belongs to and what it is called there: of lane 3, `s3_A7_kring` is `A7_kring`.
 /// The buffers of a load of one lane, which read the prompts of all, have no place.
-// TODO(rusty-bends-overhaul): of(place_name(p, n)) == (Some(p), n), and no buffer of a graph of one
+// TODO(proof #1217): of(place_name(p, n)) == (Some(p), n), and no buffer of a graph of one
 // lane has a place.
 pub(crate) fn of(name: &str) -> (Option<Place>, &str) {
     fn split<'a>(name: &'a str, at: &str) -> Option<(usize, &'a str)> {
@@ -193,7 +193,7 @@ pub(crate) fn of_lane(d: &IkDims, name: &str) -> bool {
 }
 
 /// The class of buffer `name` of a load of `d`.
-// TODO(rusty-bends-overhaul): every buffer a step reads that an earlier step wrote is a Cache or a
+// TODO(proof #1217): every buffer a step reads that an earlier step wrote is a Cache or a
 // Ring.
 pub(crate) fn class(d: &IkDims, name: &str) -> Class {
     let name = match of(name) {
@@ -220,7 +220,7 @@ pub(crate) fn class(d: &IkDims, name: &str) -> Class {
 
 /// Whether a row of the append-only cache `name`, of any place, holds every K/V head of a position. The others
 /// keep the rows of a head one behind another.
-// TODO(rusty-bends-overhaul): exactly the caches whose tensors are `[heads x channels, rows, chunks]`.
+// TODO(proof #1217): exactly the caches whose tensors are `[heads x channels, rows, chunks]`.
 pub(crate) fn heads_in_a_row(name: &str) -> bool {
     let name = of(name).1;
     name.ends_with("_vcache") || name.starts_with("mts_L") && name.ends_with("_v")
@@ -276,7 +276,7 @@ impl Plan {
 
     /// The plan itemised by category, with the session's reserve and page padding, and the
     /// bytes it adds up to ([`Plan::serving_bytes`]).
-    // TODO(rusty-bends-overhaul): the report's items add up to serving_bytes(), category by
+    // TODO(proof #1217): the report's items add up to serving_bytes(), category by
     // category as total() counts them.
     pub(crate) fn mem_report(&self, d: &IkDims, kept: &Kept) -> Result<(MemReport, u64), String> {
         let mut r = MemReport::default();
@@ -328,7 +328,7 @@ impl Plan {
 /// The most K/V chunks a prompt tile of `rows` rows may read at `max_ctx` positions: a kernel
 /// addresses a tensor's elements with a signed 32-bit offset, and the scores of a global
 /// application hold one element per query row and head and position.
-// TODO(rusty-bends-overhaul): n = tile_chunks(..) => n * (gq * rows * nkv * chunk) <= i32::MAX
+// TODO(proof #1217): n = tile_chunks(..) => n * (gq * rows * nkv * chunk) <= i32::MAX
 // and n <= chunks(d, max_ctx).
 pub(crate) fn tile_chunks(d: &IkDims, rows: u64, max_ctx: u64) -> u64 {
     (i32::MAX as u64 / (d.gq * rows * d.nkv * d.chunk)).min(chunks(d, max_ctx))
@@ -347,7 +347,7 @@ pub(crate) fn tile_rows(d: &IkDims, tile: u64, max_ctx: u64, pos: u64, bucket: &
 /// The tile that reads the next of `left` prompt rows with `room` positions to go: the rows it
 /// takes and its width, one or an expert pass's from [`MIN_TILE`] on within `widest`. The last rows are
 /// padded up to the next width where the context has the room, else split.
-// TODO(rusty-bends-overhaul): 1 <= rows <= width <= min(widest, room) and rows <= left, for every
+// TODO(proof #1217): 1 <= rows <= width <= min(widest, room) and rows <= left, for every
 // left, widest and room of at least 1.
 pub(crate) fn tile_at(left: u64, widest: u64, room: u64) -> (u64, u64) {
     let fit = || pieces::WIDTHS.iter().copied().filter(|&w| (w == 1 || w >= MIN_TILE) && w <= widest.min(room));
@@ -364,7 +364,7 @@ fn lane_lengths(most: u64) -> std::collections::BTreeSet<u64> {
 /// every context length it reads, then the narrower tiles that read the rest of the context. The longest
 /// alone does not do: it may attend in halves where a shorter one attends whole, and its programs are cut
 /// elsewhere.
-// TODO(rusty-bends-overhaul): no application of a width up to `tile` over any context the load reads needs
+// TODO(proof #1217): no application of a width up to `tile` over any context the load reads needs
 // more scratch than the largest of these.
 fn prompt_shapes(d: &IkDims, tile: u64, max_ctx: u64) -> Vec<(u64, u64)> {
     let (mut of, mut t, lengths) = (vec![], tile, lane_lengths(chunks(d, max_ctx)));
@@ -382,10 +382,10 @@ fn prompt_shapes(d: &IkDims, tile: u64, max_ctx: u64) -> Vec<(u64, u64)> {
 /// The prompt graphs of a tile: embedding, the final mix, the head and every application kind of
 /// [`prompt_shapes`].
 fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
-    let mut g = vec![build_embed_graph_ir(d, tile, &[]), build_final_graph_ir(d, tile, &[]), build_head_graph_ir(d, &[])];
+    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
     for (t, nch) in prompt_shapes(d, tile, max_ctx) {
         for kind in d.kinds() {
-            g.push(try_build_app_graph_ir(d, kind, t, max_ctx, nch, &[])?);
+            g.push(try_build_app_graph(d, kind, t, max_ctx, nch, &[])?);
         }
     }
     Ok(g)
@@ -394,7 +394,7 @@ fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder
 /// A named tensor of a prompt graph that no other graph reads: the application's attention
 /// scores, dequantised experts and the like, recomputed by every application. Direct packs them
 /// with the graph's intermediates.
-// TODO(rusty-bends-overhaul): the readout ("tokens") and every tensor another graph reads stay
+// TODO(proof #1217): the readout ("tokens") and every tensor another graph reads stay
 // persistent.
 pub(crate) fn prompt_scratch(name: &str) -> bool {
     !(is_prefill_special(name) || is_weight_name(name) || is_kv_name(name) || is_hist_name(name) || name == READOUT)
@@ -430,7 +430,7 @@ pub(crate) const SHARED_ROWS: u64 = 16;
 
 /// The steps lanes of a load of `lanes` share: how many of them, and the rows of each. An expert pass
 /// has only the widths of [`pieces::WIDTHS`], and a lane reads at most `most` rows.
-// TODO(rusty-bends-overhaul): every shape has a pass of its rows, and lanes of the load to fill it.
+// TODO(proof #1217): every shape has a pass of its rows, and lanes of the load to fill it.
 pub(crate) fn shared_shapes(lanes: usize, most: u64) -> impl Iterator<Item = (usize, u64)> {
     let of = move || pieces::WIDTHS.into_iter();
     of().filter(move |&n| n >= 2 && n <= lanes as u64)
@@ -440,7 +440,7 @@ pub(crate) fn shared_shapes(lanes: usize, most: u64) -> impl Iterator<Item = (us
 /// The lanes of the step of `n` lanes that all of `asks` (rising) share in a load of `lanes`: any two of
 /// them, or the group of `n` they lie in, whose other lanes rest (`None`: they lie in two, or it would
 /// reach past the last lane).
-// TODO(rusty-bends-overhaul): the lanes rise, are n lanes of the load and hold every one of asks.
+// TODO(proof #1217): the lanes rise, are n lanes of the load and hold every one of asks.
 pub(crate) fn group(n: usize, lanes: usize, asks: &[usize]) -> Option<Vec<usize>> {
     if n == 2 && asks.len() == 2 {
         return Some(asks.to_vec());
@@ -464,7 +464,7 @@ pub(crate) fn sets(n: usize, lanes: usize) -> Vec<u64> {
 /// The context chunks a step of a load with several lanes reads where it needs `need`: the powers of two
 /// from two on. Its programs name the buffers of its lanes, so each length more is a program more for
 /// every lane and group, and a step of lanes reads what the longest of them needs.
-// TODO(rusty-bends-overhaul): min(need, most) <= lanes_chunks(need, most) <= most.
+// TODO(proof #1217): min(need, most) <= lanes_chunks(need, most) <= most.
 pub(crate) fn lanes_chunks(need: u64, most: u64) -> u64 {
     need.max(2).next_power_of_two().min(most)
 }
@@ -494,7 +494,7 @@ pub(crate) fn wanted_steps(lanes: usize, most: u64, chunks: u64) -> Vec<(u64, us
 /// The tensors of a step of load `p` that are scratch. What another graph, the host or a reader of the step
 /// taps reads of it has buffers: a lane's own, the picks, the logits, the rows the drafter's contexts read,
 /// those on both sides of the steering and [`TapRows::reads`].
-// TODO(rusty-bends-overhaul): a tensor in scratch is written by the step before it is read, and nothing but
+// TODO(proof #1217): a tensor in scratch is written by the step before it is read, and nothing but
 // the step reads it.
 fn step_private<'a>(d: &'a IkDims, p: &'a Plan) -> impl Fn(&str) -> bool + 'a {
     let taps = draft::step_taps(d);
@@ -516,7 +516,7 @@ fn step_private<'a>(d: &'a IkDims, p: &'a Plan) -> impl Fn(&str) -> bool + 'a {
 /// The step of `t` rows that a lane of load `p` takes alone over `nch` chunks of its context. A load that
 /// steers has its `gaudium_steer` projection behind the application.
 pub(crate) fn lane_lower(d: &IkDims, p: &Plan, nch: u64, t: u64) -> Result<lower::Lowered, String> {
-    let g = try_build_step_graph_ir(d, p.max_ctx, nch, t, &[])?;
+    let g = try_build_step_graph(d, p.max_ctx, nch, t, &[])?;
     if p.taps.every {
         return step_lower_steered(&g, p.steer_app, d.hid);
     }
@@ -537,7 +537,7 @@ pub(crate) fn lane_rows(d: &IkDims) -> impl Iterator<Item = u64> {
 
 /// The context lengths, in chunks, of the steps of a load of `lanes` lanes of `most` chunks: those a lane
 /// takes alone, and those several share.
-// TODO(rusty-bends-overhaul): every length the runtime asks a step for is one of them.
+// TODO(proof #1217): every length the runtime asks a step for is one of them.
 fn step_lengths(lanes: usize, most: u64) -> [std::collections::BTreeSet<u64>; 2] {
     let shared = if lanes > 1 { (1..=most).map(|n| lanes_chunks(n, most)).collect() } else { Default::default() };
     [&lane_lengths(most) | &shared, shared]
@@ -546,14 +546,19 @@ fn step_lengths(lanes: usize, most: u64) -> [std::collections::BTreeSet<u64>; 2]
 /// The scratch the decode steps of load `p` need: the most of any of them. A program is cut elsewhere in a
 /// step of fewer rows or over a shorter context, and one of its programs may then need more than any of the
 /// largest step's.
-// TODO(rusty-bends-overhaul): every step the runtime prepares needs at most this.
+// TODO(proof #1217): every step the runtime prepares needs at most this.
 pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
     let [own, shared] = step_lengths(p.lanes, chunks(d, p.max_ctx));
     let block = d.drafter.as_ref().map_or(1, |c| c.block);
     let mut steps: Vec<(u64, usize, u64)> = own.iter().flat_map(|&nch| lane_rows(d).map(move |t| (nch, 1, t))).collect();
     steps.extend(shared.iter().flat_map(|&nch| shared_shapes(p.lanes, block).map(move |(n, t)| (nch, n, t))));
+    let drafter = super::draft::geom(d, p.max_ctx, p.tile)?;
     let need = |&(nch, n, t): &(u64, usize, u64)| -> Result<u64, String> {
-        let l = if n == 1 { lane_lower(d, p, nch, t)? } else { lanes_lower(d, p, nch, t, n)? };
+        let l = match &drafter {
+            _ if n > 1 => lanes_lower(d, p, nch, t, n)?,
+            Some(g) => super::draft::step(g, d, p, nch, t)?,
+            None => lane_lower(d, p, nch, t)?,
+        };
         Ok(bind::scratch(&l)?.1)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -600,7 +605,7 @@ pub(crate) const HOST_WORDS: [&str; 6] = [READOUT, "ids", "cursor", "mt_anchor",
 /// The buffers of a load of `d` in the order they are placed: [`HOST_WORDS`] lie together, so that one
 /// transfer moves those of a step; the rings and histories of each place lie together in the order of
 /// their names, so that one copy moves them.
-// TODO(rusty-bends-overhaul): every buffer of the plan comes once.
+// TODO(proof #1217): every buffer of the plan comes once.
 pub(crate) fn placed<'a>(d: &IkDims, buffers: &'a BTreeMap<String, u64>) -> Vec<(&'a str, u64)> {
     let mut all: Vec<(&str, u64)> = buffers.iter().map(|(n, &b)| (n.as_str(), b)).collect();
     all.sort_by_cached_key(|&(name, _)| {
@@ -616,7 +621,7 @@ pub(crate) fn placed<'a>(d: &IkDims, buffers: &'a BTreeMap<String, u64>) -> Vec<
 
 /// The plan of `d` (routed experts as loaded) at `max_ctx` positions (a positive multiple of
 /// [`IK_CHUNK`]) with prompt tiles of `tile` rows.
-// TODO(rusty-bends-overhaul): every persistent buffer a graph of the load names is in `buffers`
+// TODO(proof #1217): every persistent buffer a graph of the load names is in `buffers`
 // with at least the bytes any graph's view of it has, and total() is the sum of the categories.
 #[cfg(test)]
 pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String> {
@@ -625,7 +630,7 @@ pub(crate) fn build(d: &IkDims, max_ctx: u64, tile: u64) -> Result<Plan, String>
 
 /// The same for `lanes` lanes that keep `keep` of their prompts. Beside the buffers of one lane, on
 /// which every prompt is read, each has its own of what a step leaves for the next.
-// TODO(rusty-bends-overhaul): a buffer of a lane has the bytes of the one it stands for.
+// TODO(proof #1217): a buffer of a lane has the bytes of the one it stands for.
 #[cfg(test)]
 pub(crate) fn build_lanes(d: &IkDims, max_ctx: u64, tile: u64, lanes: usize, keep: LaneKeep) -> Result<Plan, String> {
     build_lanes_steered(d, max_ctx, tile, lanes, keep, None)
@@ -709,7 +714,7 @@ pub(crate) fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
     }
     if lanes > 1 {
         let one = std::mem::take(&mut p.buffers);
-        // TODO(rusty-bends-overhaul): each kept position fits every separately aligned ring and history, each shelf all its cache chunks.
+        // TODO(proof #1217): each kept position fits every separately aligned ring and history, each shelf all its cache chunks.
         let state = one.iter().filter(|(name, _)| class(d, name) == Class::Ring).try_fold(0, |total, (_, &bytes)| add(total, up(bytes)?))?;
         // (a shelf holds chunks of every cache of a lane, in the order of their names)
         let shelved = |name: &str| keep.shelves > 0 && of_lane(d, name) && class(d, name) == Class::Cache;
@@ -766,7 +771,7 @@ pub(crate) fn build_load(d: &IkDims, mut p: Plan) -> Result<Plan, String> {
 
 /// The widest tile from [`MAX_TILE`] down to [`MIN_TILE`] whose plan at `max_ctx` fits `budget`
 /// bytes as a session reserves it; otherwise the refusal names the bytes the smallest tile needs.
-// TODO(rusty-bends-overhaul): Ok(p) => p.serving_bytes() <= budget and no wider tile fits; Err
+// TODO(proof #1217): Ok(p) => p.serving_bytes() <= budget and no wider tile fits; Err
 // iff even MIN_TILE does not fit.
 #[cfg(test)]
 pub(crate) fn fit(d: &IkDims, max_ctx: u64, budget: u64) -> Result<Plan, String> {
@@ -786,7 +791,7 @@ pub(crate) fn fit_lanes(d: &IkDims, max_ctx: u64, budget: u64, lanes: usize, kee
 /// A tile of [`HALVED`] rows or fewer that does not fit is tried with its largest attention in halves
 /// before a narrower one: that computes the same with half the scratch, where half a tile reads the experts
 /// twice.
-// TODO(rusty-bends-overhaul): the scratch holds the widest prompt program and the encoder's workspace.
+// TODO(proof #1217): the scratch holds the widest prompt program and the encoder's workspace.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fit_lanes_steered(
     d: &IkDims,
@@ -845,7 +850,7 @@ mod tests {
 
     /// The planned scratch holds every prompt program a load can run: tiles of every width, over every
     /// length they read, for every context up to the longest, whole and in halves.
-    // TODO(rusty-bends-overhaul): see [`prompt_shapes`].
+    // TODO(proof #1217): see [`prompt_shapes`].
     #[test]
     fn the_scratch_holds_every_tile_over_every_context() {
         let widths: Vec<u64> = pieces::WIDTHS.into_iter().filter(|&w| w == 1 || (MIN_TILE..=MAX_TILE).contains(&w)).collect();
@@ -854,7 +859,7 @@ mod tests {
         // What the applications of `t` rows over 1, 2, .. chunks need, whole or in halves.
         let needs = |fp8: bool, t: u64, halves: bool| -> Vec<u64> {
             let d = IkDims { attend: if halves { 0 } else { u64::MAX }, ..draft::tests::drafting(fp8) };
-            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph_ir(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
+            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
             (1..=tile_chunks(&d, t, longest)).map(need).collect()
         };
         let mut all = std::collections::BTreeMap::new();
@@ -998,7 +1003,7 @@ mod tests {
 
     /// The image encoder's bytes are part of what a load reserves and reports, and a load too large with
     /// them alone gets narrower tiles or says so.
-    // TODO(rusty-bends-overhaul): a plan with images and its serving bytes fit the budget together.
+    // TODO(proof #1217): a plan with images and its serving bytes fit the budget together.
     #[test]
     fn a_plan_counts_the_image_encoder() {
         let d = mini_routed(MAX_TILE);
@@ -1038,7 +1043,7 @@ mod tests {
             let lengths: std::collections::BTreeSet<u64> = (1..=most).flat_map(|n| [crate::engine::inkling2::step_bucket(n, most), if lanes > 1 { lanes_chunks(n, most) } else { 1 }]).collect();
             for &nch in &lengths {
                 for t in lane_rows(&d) {
-                    let need = fits(lane_lower(&d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
+                    let need = fits(draft::step(&g, &d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
                     (own, first) = (own.max(need), if (nch, t) == (most, 8) { need } else { first });
                     if t > 1 {
                         fits(draft::block(&g, nch, t, 1).unwrap(), &|| format!("a block for {t} rows over {nch} chunks"));
@@ -1063,7 +1068,7 @@ mod tests {
     #[test]
     fn the_prompt_head_writes_the_readout() {
         let d = mini_routed(MAX_TILE);
-        let l = lower::lower_with(&build_head_graph_ir(&d, &[]), &prompt_scratch).unwrap();
+        let l = lower::lower_with(&build_head_graph(&d, &[]), &prompt_scratch).unwrap();
         let b = l.buffers.iter().find(|b| b.name == READOUT).expect("the head names its readout");
         assert!(b.persistent);
         assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
@@ -1072,7 +1077,7 @@ mod tests {
     /// A tensor another graph of the load reads from its buffer is no scratch of the one that writes it.
     #[test]
     fn scratch_with_the_name_of_a_buffer_is_refused() {
-        let l = lower::lower_with(&build_head_graph_ir(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
+        let l = lower::lower_with(&build_head_graph(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
         let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 8 << 30).unwrap();
         let mut span = |bytes: u64| arena.persistent(up(bytes).unwrap(), bind::ALIGN).unwrap();
         let area = span(bind::scratch(&l).unwrap().1);

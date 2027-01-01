@@ -4,7 +4,7 @@ name: gaudium
 arch: amd64
 platform: linux
 version: "@VERSION@"
-release: "1"
+release: "@RELEASE@"
 section: science
 priority: optional
 maintainer: "Gaudium maintainers <noreply@github.com>"

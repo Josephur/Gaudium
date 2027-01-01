@@ -1,9 +1,12 @@
+//! Tests of the stop signals around a load that fails.
+//!
 //! Exercise the SDK callback on a failed loader attempt in its own process.
 //! No vendor installation, card or accelerator descriptors are required.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use gaudium::signals;
-use std::{fs, process::Command, sync::atomic::Ordering};
+use gaudium_base::process::Command;
+use std::{fs, sync::atomic::Ordering};
 
 #[test]
 fn batch_teachers_set_up_shutdown_before_parsing_dfusion() {

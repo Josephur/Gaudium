@@ -170,7 +170,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
             O::MoeCacheHost => Err(NO_HOST_EXPERTS),
             O::Q4SavePrefill | O::Q4ResumePrefill => Err(NO_Q4_PREFILL),
         },
-        // TODO(rusty-bends-overhaul): an option is honoured here only when the engine reads it.
+        // TODO(proof #1217): an option is honoured here only when the engine reads it.
         D::NemoChonk => match opt {
             O::PrefixCache | O::CacheRam | O::PromptStore => Ok(()),
             O::PrefixPark => Err(NO_NEMO_PARK),
@@ -240,7 +240,7 @@ pub fn direct_honours(engine: DirectEngine, opt: LoadOption) -> Result<(), &'sta
 
 /// Whether Direct engine `engine` consumes a staged NIC profile directory (`--direct-nic` /
 /// `--q3-direct-nic` / `--q4-direct-nic`). Exhaustive over [`DirectEngine`].
-// TODO(rusty-bends-overhaul): every DirectEngine answers whether it honours a staged NIC profile.
+// TODO(proof #1217): every DirectEngine answers whether it honours a staged NIC profile.
 pub fn direct_honours_nic(engine: DirectEngine) -> Result<(), &'static str> {
     match engine {
         DirectEngine::Gemma4Check => Err(NO_G4_CHECK_NIC),
@@ -255,7 +255,7 @@ pub fn direct_honours_nic(engine: DirectEngine) -> Result<(), &'static str> {
 }
 
 /// Refuses a staged NIC profile directory when `engine` disables NIC sizing and execution.
-// TODO(rusty-bends-overhaul): no Direct preflight accepts a NIC profile that its engine ignores.
+// TODO(proof #1217): no Direct preflight accepts a NIC profile that its engine ignores.
 pub fn check_direct_nic(engine: DirectEngine, has_nic: bool) -> Result<(), String> {
     if !has_nic {
         return Ok(());
@@ -309,7 +309,7 @@ pub fn check_direct(cfg: &EngineConfig, name: &str) -> Result<(), String> {
 /// What a Direct load of `engine` does with the options asked of it: `Ok(off)` lists the options
 /// the model is served without (beside other models, `several`), `Err` refuses the load (a process
 /// that serves this model alone).
-// TODO(rusty-bends-overhaul): every LoadOption asked of a Direct load is either honoured by
+// TODO(proof #1217): every LoadOption asked of a Direct load is either honoured by
 // `direct_honours` (or `--kv-scales auto` on Direct Qwen3) or refused before the card is opened.
 fn decide_direct(
     engine: DirectEngine,
@@ -342,7 +342,7 @@ fn decide_direct(
 /// Pre-card load-option check for a standalone Direct engine (`--*-direct` CLI / `DirectLoad`
 /// loads): always refuses unsupported Wave/graph-only options upfront before acquiring the card
 /// (multi-model server routes use [`check_direct_served`]).
-// TODO(rusty-bends-overhaul): standalone Direct loads never open the card with an unsupported
+// TODO(proof #1217): standalone Direct loads never open the card with an unsupported
 // LoadOption silently ignored, regardless of process-global multi-model server state.
 pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(), String> {
     let asked = asked(cfg)?;
@@ -355,7 +355,7 @@ pub fn check_direct_load(cfg: &EngineConfig, engine: DirectEngine) -> Result<(),
 /// engine cannot honour where the server serves this model alone, and otherwise returns what it is
 /// served without, for the start log and `/props`. `server`: options a server holds outside `cfg` (a
 /// `--cache-ram` budget, `--ghost-drafts`).
-// TODO(rusty-bends-overhaul): an option asked of a server's Direct model is honoured, refused or listed.
+// TODO(proof #1217): an option asked of a server's Direct model is honoured, refused or listed.
 pub fn check_direct_served(
     cfg: &EngineConfig,
     engine: DirectEngine,
@@ -402,10 +402,10 @@ pub fn props_member(off: Option<&[crate::nic::options::Unavailable]>) -> String 
 }
 
 /// The draft widths a speculative request of an engine loaded with widths `ks` lets its width
-/// policy choose from: `ks`, or the one width the request pins (`spec_k` / `force_draft_k`,
-/// measurement runs). A pinned width the engine was not loaded with is refused, never served by
-/// the policy under the pinned label.
-// TODO(rusty-bends-overhaul): Ok(w) => w == ks when unpinned, else w == [k] with k in ks.
+/// policy choose from: `ks`, those for the number of drafts it names (`DraftTokens::widths`), or the
+/// one width it pins (`spec_k` / `force_draft_k`, measurement runs). What the engine was not loaded
+/// with is refused, never served by the policy under the pinned label.
+// TODO(proof #1217): Ok(w) => w is a part of ks, all of it when nothing is named, and [k] for a pin k.
 pub fn pinned_widths(ks: &[u64], params: &GenParams) -> Result<Vec<u64>, String> {
     let pin = match (params.spec_k, params.force_draft_k) {
         (Some(a), Some(b)) if a != b => {
@@ -414,7 +414,8 @@ pub fn pinned_widths(ks: &[u64], params: &GenParams) -> Result<Vec<u64>, String>
         (a, b) => a.or(b),
     };
     match pin {
-        None => Ok(ks.to_vec()),
+        None => params.draft_tokens.widths(ks),
+        Some(_) if params.draft_tokens != Default::default() => Err("a pinned draft width beside a number of draft tokens".into()),
         Some(k) if ks.contains(&k) => Ok(vec![k]),
         Some(k) => Err(format!(
             "draft width {k} is not one this engine was loaded with ({ks:?})"
@@ -427,7 +428,7 @@ const PINNED: &str = "a pinned draft width (spec_k / force_draft_k) is only avai
 /// Why a request that pins its draft width cannot run in a lane (`None`: it pins none). Lanes choose
 /// the width of a step they share by the room and the time of all of them, so no pinned width is sure
 /// to run. K=0, which every lane can do, is no such width.
-// TODO(rusty-bends-overhaul): a request a lane takes has no pinned width but 0.
+// TODO(proof #1217): a request a lane takes has no pinned width but 0.
 pub fn lane_pin(params: &GenParams) -> Option<&'static str> {
     let pinned = [params.spec_k, params.force_draft_k].into_iter().flatten().any(|k| k > 0);
     (pinned && !params.non_speculative).then_some(PINNED)
@@ -448,6 +449,7 @@ pub fn lane_refusal(params: &GenParams) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::shared::spec::DraftTokens;
 
     #[test]
     fn options_are_complete_and_flags_distinct() {
@@ -519,6 +521,13 @@ mod tests {
         assert_eq!(pinned_widths(&[6, 2], &p(Some(6), Some(6))).unwrap(), vec![6]);
         assert!(pinned_widths(&[6, 2], &p(Some(4), None)).unwrap_err().contains("width 4"));
         assert!(pinned_widths(&[6, 2], &p(Some(6), Some(2))).unwrap_err().contains("conflicting"));
+        let named = |draft_tokens| GenParams { draft_tokens, ..GenParams::default() };
+        assert_eq!(pinned_widths(&[6, 2], &named(DraftTokens::Fixed(4))).unwrap(), vec![6]);
+        assert_eq!(pinned_widths(&[6, 2], &named(DraftTokens::UpTo(4))).unwrap(), vec![6, 2]);
+        assert!(pinned_widths(&[6, 2], &named(DraftTokens::Fixed(7))).unwrap_err().contains("1 to 6"));
+        assert!(pinned_widths(&[6, 2], &GenParams { draft_tokens: DraftTokens::Fixed(2), ..p(Some(2), None) }).is_err());
+        // (a lane takes a number of drafts: it is a limit, no width)
+        assert!(lane_refusal(&named(DraftTokens::Fixed(4))).is_none() && lane_pin(&named(DraftTokens::Fixed(4))).is_none());
         assert!(lane_refusal(&p(Some(2), None)).is_some());
         assert!(lane_refusal(&p(None, None)).is_none());
         // Direct lanes: every width but 0 is refused, unless the request drafts nothing at all
@@ -570,7 +579,7 @@ mod tests {
         let plain = || EngineConfig::new("/nonexistent".into(), "/nonexistent".into());
         let nc = DirectEngine::NemoChonk;
         let mut park = plain();
-        park.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        park.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096 });
         let mut store = plain();
         store.prompt_store = crate::prompt_store::from_frame(("/prompts".into(), u64::MAX, 1 << 30, 2));
         assert_eq!(check_direct_served(&plain(), nc, &[LoadOption::CacheRam], false), Ok(vec![]));
@@ -607,7 +616,6 @@ mod tests {
         cfg.park = Some(crate::prefix_park::Config {
             bytes: 1 << 30,
             rows: 4096,
-            copy: Default::default(),
         });
         let asked_opts = [
             LoadOption::PromptStore,

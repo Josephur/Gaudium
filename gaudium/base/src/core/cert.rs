@@ -1,11 +1,11 @@
-//! Rust Shell wrappers for the certificate-setup decisions of `verified/tls_cert.bend`
+//! Wrappers for the certificate-setup decisions of `gaudium/decisions/src/tls_cert.rs`
 //! (`gaudium --make-cert`).
 //!
 //! Which files a run writes and how long the server certificate is valid both delegate to the
-//! verified core; nothing here decides.
+//! decision crate; nothing here decides.
 
-pub use crate::verified::CgPlan as CertPlan;
-use crate::verified::{
+pub use crate::decisions::CgPlan as CertPlan;
+use crate::decisions::{
     cg_plan, cg_valid_days, cg_valid_refused, cg_validity, cg_writes_ca, cg_writes_server, CgValid,
 };
 
@@ -54,7 +54,7 @@ pub enum Validity {
 
 /// `asked`: the days the operator asked for; `ca_left`: whole days the authority that signs the
 /// certificate is still valid. Whether a certificate is made, and for how many days, is read
-/// through the accessors the laws are stated with; the refusal's kind only picks its message.
+/// through the decision's accessors. The refusal kind only selects the message.
 pub fn validity(asked: u64, ca_left: u64) -> Validity {
     let v = cg_validity(asked, ca_left);
     if !cg_valid_refused(v) {

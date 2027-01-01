@@ -35,10 +35,10 @@ use super::dspine::{append_fp8_linear, cat_slot_cols, fp8_matrix_of, fp8_site, p
 use crate::engine::shared::wave_graph::add_linear_bf16_interm;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::SafetensorsStore;
-use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
+use crate::graph::{ops::u32_params, DataType, GraphBuilder, TensorId};
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::checked_layers;
-use crate::verified::{ds_ctx_rows, ds_ring_pick};
+use crate::decisions::{ds_ctx_rows, ds_ring_pick};
 
 #[path = "packer_dflash2.rs"]
 pub(crate) mod packer_dflash2;
@@ -125,13 +125,13 @@ impl DFlash2Cfg {
     /// Ids a step hands to the next one: the block's, then the lookup rows.
     #[cfg(test)]
     pub fn step_ids(&self) -> u64 {
-        crate::verified::ds_step_ids(self.block, self.lookup.rows)
+        crate::decisions::ds_step_ids(self.block, self.lookup.rows)
     }
 
     /// Whether the checkpoint in `dir` is a drafter of this kind, readable or not. A DSpine
     /// checkpoint has a `dflash_config` too: the block convolutions and the candidate selector
     /// are this drafter's own.
-    // TODO(rusty-bends-overhaul): no checkpoint is taken for both a DSpine and a DFlash2 drafter.
+    // TODO(proof #1217): no checkpoint is taken for both a DSpine and a DFlash2 drafter.
     pub fn names_itself(dir: &Path) -> bool {
         crate::gguf::dflash2::is_dflash_gguf(dir)
             || std::fs::read_to_string(dir.join("config.json"))
@@ -392,16 +392,16 @@ pub fn is_drafter_weight(name: &str) -> bool {
 // ============================================================================
 
 fn d_rmsnorm(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     y_name: &str,
     hid: u64,
     t: u64,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
-    let y = gb.add_intermediate(y_name, SynDataType::Bf16, &[hid, t]);
-    let ir = gb.add_intermediate(format!("{y_name}_ir"), SynDataType::Float, &[1, t]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[hid]);
+    let y = gb.add_intermediate(y_name, DataType::Bf16, &[hid, t]);
+    let ir = gb.add_intermediate(format!("{y_name}_ir"), DataType::Float, &[1, t]);
     gb.op_rms_norm_bf16(format!("{y_name}_norm"), x, w, y, ir, 1e-6, false);
     y
 }
@@ -409,7 +409,7 @@ fn d_rmsnorm(
 /// A convolution's coefficients for `t` rows: the kernel projection of `h` as f32 `{kp, t}`
 /// (the projection's bf16 result converted, as the checkpoint's own arithmetic rounds it).
 fn conv_coef(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     dc: &DFlash2Cfg,
     h: TensorId,
     w_name: &str,
@@ -417,7 +417,7 @@ fn conv_coef(
     t: u64,
 ) -> TensorId {
     let cb = add_linear_bf16_interm(gb, h, w_name, dc.hidden, dc.kp, t, &format!("{y_name}_bf"));
-    let y = gb.add_intermediate(y_name, SynDataType::Float, &[dc.kp, t]);
+    let y = gb.add_intermediate(y_name, DataType::Float, &[dc.kp, t]);
     // ns_CastKernel::Params { round_mode = CAST_ROUND_HALF_NE (0) }
     gb.add_node(
         "cast_bf16_to_f32",
@@ -432,7 +432,7 @@ fn conv_coef(
 /// The rows of a draft block at which the convolution's block kernel restarts its second tap, or
 /// `None` when the `t` rows are one block (`t <= block`), the plain kernel's case. The kernel's
 /// block is never 0 (it would never start a block again) and fits its u32 scalar.
-// TODO(rusty-bends-overhaul): conv_blocks(t, b) = Some(k) iff t > b, and then 1 <= k and k = b when 1 <= b <= u32::MAX
+// TODO(proof #1217): conv_blocks(t, b) = Some(k) iff t > b, and then 1 <= k and k = b when 1 <= b <= u32::MAX
 pub(in crate::engine) fn conv_blocks(t: u64, block: u64) -> Option<u32> {
     (t > block).then(|| u32::try_from(block.max(1)).unwrap_or(u32::MAX))
 }
@@ -442,7 +442,7 @@ pub(in crate::engine) fn conv_blocks(t: u64, block: u64) -> Option<u32> {
 /// the second tap absent on a block's first row (`t` rows are blocks of [`DFlash2Cfg::block`]).
 #[allow(clippy::too_many_arguments)]
 fn conv(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     dc: &DFlash2Cfg,
     x: TensorId,
     coef: TensorId,
@@ -455,10 +455,10 @@ fn conv(
     let blocks = conv_blocks(t, dc.block);
     let base = gb.get_or_add_persistent_tensor(
         format!("{base_name}{side}"),
-        SynDataType::Float,
+        DataType::Float,
         &[dc.hidden, 2],
     );
-    let y = gb.add_intermediate(y_name, SynDataType::Bf16, &[dc.hidden, t]);
+    let y = gb.add_intermediate(y_name, DataType::Bf16, &[dc.hidden, t]);
     // scalars: coefficient offset of this side, offset of the second tap inside a side (and the
     // rows of a block)
     let mut params = vec![(side * dc.kp / 2) as u32, (dc.kp / 4) as u32];
@@ -482,7 +482,7 @@ fn conv(
 /// Context K/V of every drafter layer for `t` target rows (`hs[i]` = output residual of tap `i`).
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     dc: &DFlash2Cfg,
     hs: &[TensorId],
     t: u64,
@@ -508,7 +508,7 @@ pub fn append_ctx_pass(
 /// without a prefix this is the single-stream pass.
 #[allow(clippy::too_many_arguments)]
 pub fn append_ctx_pass_slots(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     dc: &DFlash2Cfg,
     hs: &[TensorId],
     slots: &[CtxSlot],
@@ -521,7 +521,7 @@ pub fn append_ctx_pass_slots(
     let fci = hid * hs.len() as u64;
     let widths: Vec<u64> = slots.iter().map(|s| s.t).collect();
     let t = packed_rows(&widths);
-    let cat = gb.add_intermediate("ctx_cat", SynDataType::Bf16, &[fci, t]);
+    let cat = gb.add_intermediate("ctx_cat", DataType::Bf16, &[fci, t]);
     gb.op_concat("ctx_concat", hs, cat, 0);
     let f = add_linear_bf16_interm(gb, cat, "df_W_fc", fci, hid, t, "ctx_f");
     let cn = d_rmsnorm(gb, f, "df_w_hn", "ctx_cn", hid, t);
@@ -530,7 +530,7 @@ pub fn append_ctx_pass_slots(
     let kvd = dc.kv_dim();
     for l in 0..dc.nl {
         let lp = format!("D{l}_");
-        let proj = |gb: &mut NeutralGraph, what: &str| {
+        let proj = |gb: &mut GraphBuilder, what: &str| {
             let x = add_linear_bf16_interm(
                 gb,
                 cn,
@@ -543,7 +543,7 @@ pub fn append_ctx_pass_slots(
             split_slot_cols(
                 gb,
                 x,
-                SynDataType::Bf16,
+                DataType::Bf16,
                 kvd,
                 &widths,
                 &format!("ctx_{lp}{what}_split"),
@@ -553,7 +553,7 @@ pub fn append_ctx_pass_slots(
         let kcs = proj(gb, "k");
         let vcs = proj(gb, "v");
         let kn_w =
-            gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
+            gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), DataType::Float, &[D_DH]);
         write_slots(
             gb, slots, &lp, &kcs, &vcs, kn_w, rope_c, rope_s, depth, rows,
             nkv, D_DH, dc.ring > 0,
@@ -578,7 +578,7 @@ pub struct BlkSlot {
 /// lane's context caches. With one slot without a prefix this is the single-stream layer.
 #[allow(clippy::too_many_arguments)]
 fn append_layer(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     dc: &DFlash2Cfg,
     slots: &[BlkSlot],
     x: TensorId,
@@ -600,7 +600,7 @@ fn append_layer(
     let lp = format!("D{l}_");
 
     // a product of one of the layer's large matrices, whose input is one of `FP8_SITES`
-    let linear = |gb: &mut NeutralGraph, x: TensorId, what: &str, [k, n]: [u64; 2], y: &str, site: &str| {
+    let linear = |gb: &mut GraphBuilder, x: TensorId, what: &str, [k, n]: [u64; 2], y: &str, site: &str| {
         let (w, y) = (format!("{lp}W_{what}"), format!("{lp}{y}"));
         if dc.fp8 {
             append_fp8_linear(gb, "", x, &w, k, n, t, &y, &fp8_site(l, site), false)
@@ -623,12 +623,12 @@ fn append_layer(
         t,
     );
     // a projection of the block rows, and its columns per slot
-    let proj = |gb: &mut NeutralGraph, what: &str, d: u64| {
+    let proj = |gb: &mut GraphBuilder, what: &str, d: u64| {
         let p = linear(gb, hc, what, [hid, d], what, "hc");
         split_slot_cols(
             gb,
             p,
-            SynDataType::Bf16,
+            DataType::Bf16,
             d,
             &widths,
             &format!("{lp}{what}_split"),
@@ -638,19 +638,19 @@ fn append_layer(
     let qs = proj(gb, "q", qd);
     let ks = proj(gb, "k", kvd);
     let vs = proj(gb, "v", kvd);
-    let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), SynDataType::Float, &[D_DH]);
-    let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), SynDataType::Float, &[D_DH]);
+    let qn_w = gb.get_or_add_persistent_tensor(format!("{lp}qn_w"), DataType::Float, &[D_DH]);
+    let kn_w = gb.get_or_add_persistent_tensor(format!("{lp}kn_w"), DataType::Float, &[D_DH]);
     // each slot's attention, stage by stage across the slots (one slot's matrix stage beside
     // another's vector stage)
     let sap = |sl: &BlkSlot| format!("{}{lp}", sl.pfx);
     let mut prep = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
         let ap = sap(sl);
-        let qb = gb.add_intermediate(format!("{ap}qb"), SynDataType::Bf16, &[D_DH, r4, nkv]);
+        let qb = gb.add_intermediate(format!("{ap}qb"), DataType::Bf16, &[D_DH, r4, nkv]);
         let kblk =
-            gb.add_persistent_tensor(format!("{ap}kblk"), SynDataType::Bf16, &[D_DH, 128, nkv]);
+            gb.add_persistent_tensor(format!("{ap}kblk"), DataType::Bf16, &[D_DH, 128, nkv]);
         let vblk =
-            gb.add_persistent_tensor(format!("{ap}vblk"), SynDataType::Bf16, &[D_DH, 128, nkv]);
+            gb.add_persistent_tensor(format!("{ap}vblk"), DataType::Bf16, &[D_DH, 128, nkv]);
         // the prep writes the block's rows of the 128 (`GraphBuilder::mark_kept`)
         gb.mark_kept(kblk);
         gb.mark_kept(vblk);
@@ -669,16 +669,16 @@ fn append_layer(
         // the context keys: one row per position, or the ring of the window (`dc.ring`)
         let kcache = gb.get_or_add_persistent_tensor(
             format!("{ap}kcache"),
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[D_DH, rows, nkv],
         );
         let vcache = gb.get_or_add_persistent_tensor(
             format!("{ap}vcache"),
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[D_DH, rows, nkv],
         );
-        let sc = gb.add_intermediate(format!("{ap}sc"), SynDataType::Float, &[rows, r4, nkv]);
-        let sb = gb.add_intermediate(format!("{ap}sb"), SynDataType::Float, &[128, r4, nkv]);
+        let sc = gb.add_intermediate(format!("{ap}sc"), DataType::Float, &[rows, r4, nkv]);
+        let sb = gb.add_intermediate(format!("{ap}sb"), DataType::Float, &[128, r4, nkv]);
         gb.op_batch_gemm(format!("{ap}qk_ctx"), qb, kcache, sc, false, true);
         gb.op_batch_gemm(format!("{ap}qk_blk"), qb, kblk, sb, false, true);
         scs.push((sc, sb, vcache));
@@ -697,8 +697,8 @@ fn append_layer(
     };
     for (sl, &(sc, sb, _)) in slots.iter().zip(&scs) {
         let ap = sap(sl);
-        let pc = gb.add_intermediate(format!("{ap}Pc"), SynDataType::Bf16, &[rows, r4, nkv]);
-        let pb = gb.add_intermediate(format!("{ap}Pb"), SynDataType::Bf16, &[128, r4, nkv]);
+        let pc = gb.add_intermediate(format!("{ap}Pc"), DataType::Bf16, &[rows, r4, nkv]);
+        let pb = gb.add_intermediate(format!("{ap}Pb"), DataType::Bf16, &[128, r4, nkv]);
         gb.add_node(
             soft_guid,
             format!("{ap}softmax"),
@@ -713,9 +713,9 @@ fn append_layer(
         slots.iter().zip(&ps).zip(&scs).zip(&prep)
     {
         let ap = sap(sl);
-        let aoc = gb.add_intermediate(format!("{ap}aoc"), SynDataType::Bf16, &[D_DH, r4, nkv]);
-        let aob = gb.add_intermediate(format!("{ap}aob"), SynDataType::Bf16, &[D_DH, r4, nkv]);
-        let ao = gb.add_intermediate(format!("{ap}ao"), SynDataType::Bf16, &[D_DH, r4, nkv]);
+        let aoc = gb.add_intermediate(format!("{ap}aoc"), DataType::Bf16, &[D_DH, r4, nkv]);
+        let aob = gb.add_intermediate(format!("{ap}aob"), DataType::Bf16, &[D_DH, r4, nkv]);
+        let ao = gb.add_intermediate(format!("{ap}ao"), DataType::Bf16, &[D_DH, r4, nkv]);
         gb.op_batch_gemm(format!("{ap}pv_ctx"), pc, vcache, aoc, false, false);
         gb.op_batch_gemm(format!("{ap}pv_blk"), pb, vblk, aob, false, false);
         gb.op_add_bf16(format!("{ap}ao_add"), aoc, aob, ao);
@@ -724,7 +724,7 @@ fn append_layer(
     let mut cores = Vec::with_capacity(slots.len());
     for (sl, &ao) in slots.iter().zip(&aos) {
         let ap = sap(sl);
-        let core = gb.add_intermediate(format!("{ap}core"), SynDataType::Bf16, &[qd, tb]);
+        let core = gb.add_intermediate(format!("{ap}core"), DataType::Bf16, &[qd, tb]);
         gb.add_node(
             "gaudium_df_post",
             format!("{ap}attn_post"),
@@ -737,7 +737,7 @@ fn append_layer(
     let core = cat_slot_cols(
         gb,
         &cores,
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[qd, t],
         1,
         &format!("{lp}core_all"),
@@ -753,7 +753,7 @@ fn append_layer(
         &format!("{lp}attn2"),
         t,
     );
-    let x2 = gb.add_intermediate(format!("{lp}x2"), SynDataType::Bf16, &[hid, t]);
+    let x2 = gb.add_intermediate(format!("{lp}x2"), DataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{lp}x2_add"), x, attn2, x2);
 
     // ---- SwiGLU MLP, between the two sides of its convolution ----
@@ -771,9 +771,9 @@ fn append_layer(
     );
     let gt = linear(gb, h2c, "gate", [hid, inter], "gate", "h2c");
     let up = linear(gb, h2c, "up", [hid, inter], "up", "h2c");
-    let act = gb.add_intermediate(format!("{lp}act"), SynDataType::Bf16, &[inter, t]);
+    let act = gb.add_intermediate(format!("{lp}act"), DataType::Bf16, &[inter, t]);
     gb.op_silu_bf16(format!("{lp}silu"), gt, act);
-    let m = gb.add_intermediate(format!("{lp}m"), SynDataType::Bf16, &[inter, t]);
+    let m = gb.add_intermediate(format!("{lp}m"), DataType::Bf16, &[inter, t]);
     gb.op_mult_bf16(format!("{lp}swiglu"), act, up, m);
     let mo = linear(gb, m, "down", [inter, hid], "mlp", "m");
     let mo2 = conv(
@@ -786,7 +786,7 @@ fn append_layer(
         &format!("{lp}mlp2"),
         t,
     );
-    let out = gb.add_intermediate(format!("{lp}out"), SynDataType::Bf16, &[hid, t]);
+    let out = gb.add_intermediate(format!("{lp}out"), DataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{lp}out_add"), x2, mo2, out);
     out
 }
@@ -801,7 +801,7 @@ pub struct BlockOut {
 /// the layers' matrices, the readout and the top-16 run once over every slot's rows; each slot
 /// scores and walks its own lattice. One block's drafts per slot.
 pub fn append_block_pass_slots(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     slots: &[BlkSlot],
@@ -815,10 +815,10 @@ pub fn append_block_pass_slots(
     let s = tb - 1;
     let hid = dc.hidden;
     let vocab = spec.vocab;
-    let table = gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, vocab]);
+    let table = gb.get_or_add_persistent_tensor("embed_table", DataType::Bf16, &[hid, vocab]);
     let ids: Vec<TensorId> = slots.iter().map(|sl| sl.ids_blk).collect();
-    let ids = cat_slot_cols(gb, &ids, SynDataType::Int32, &[t], 0, "blk_ids_all");
-    let mut x = gb.add_intermediate("blk_x0", SynDataType::Bf16, &[hid, t]);
+    let ids = cat_slot_cols(gb, &ids, DataType::Int32, &[t], 0, "blk_ids_all");
+    let mut x = gb.add_intermediate("blk_x0", DataType::Bf16, &[hid, t]);
     gb.op_gather_bf16("blk_embed", table, ids, x, 1);
     for l in 0..dc.nl {
         x = append_layer(gb, dc, slots, x, l, rope_c, rope_s, lmax);
@@ -835,12 +835,12 @@ pub fn append_block_pass_slots(
         // every row: the load's own readout matrix (its FP8 codes when the head runs FP8)
         crate::engine::lm_head::add_lm_head(gb, spec, hf, t, "blk_logits", false)
     };
-    let pv = gb.add_intermediate("blk_pv", SynDataType::Float, &[64, TOPK_CH, t]);
-    let pi = gb.add_intermediate("blk_pi", SynDataType::Int32, &[64, TOPK_CH, t]);
+    let pv = gb.add_intermediate("blk_pv", DataType::Float, &[64, TOPK_CH, t]);
+    let pi = gb.add_intermediate("blk_pi", DataType::Int32, &[64, TOPK_CH, t]);
     gb.add_node("gaudium_df_topk1", "blk_topk1", &[logits], &[pv, pi], &[]);
     let cand_name = if dv { "blk_cand_l" } else { "blk_cand" };
-    let mut cand = gb.add_intermediate(cand_name, SynDataType::Int32, &[TOPK, t]);
-    let unary = gb.add_intermediate("blk_unary", SynDataType::Float, &[TOPK, t]);
+    let mut cand = gb.add_intermediate(cand_name, DataType::Int32, &[TOPK, t]);
+    let unary = gb.add_intermediate("blk_unary", DataType::Float, &[TOPK, t]);
     gb.add_node(
         "gaudium_df_topk2",
         "blk_topk2",
@@ -853,18 +853,18 @@ pub fn append_block_pass_slots(
     }
 
     let hp = add_linear_bf16_interm(gb, hf, "df_W_hp", hid, RANK, t, "blk_hproj");
-    let pred = gb.get_or_add_persistent_tensor("df_pred", SynDataType::Bf16, &[RANK, vocab]);
-    let succ = gb.get_or_add_persistent_tensor("df_succ", SynDataType::Bf16, &[RANK, vocab]);
+    let pred = gb.get_or_add_persistent_tensor("df_pred", DataType::Bf16, &[RANK, vocab]);
+    let succ = gb.get_or_add_persistent_tensor("df_succ", DataType::Bf16, &[RANK, vocab]);
     // the candidates, their logits and the projection of each slot's own rows
     let name = |what: &'static str| move |j: usize| format!("{}{what}", slots[j].pfx);
-    let cands = split_slot_cols(gb, cand, SynDataType::Int32, TOPK, &widths, "blk_cand_split", name("blk_cand"));
-    let unaries = split_slot_cols(gb, unary, SynDataType::Float, TOPK, &widths, "blk_unary_split", name("blk_unary"));
-    let hps = split_slot_cols(gb, hp, SynDataType::Bf16, RANK, &widths, "blk_hproj_split", name("blk_hproj"));
+    let cands = split_slot_cols(gb, cand, DataType::Int32, TOPK, &widths, "blk_cand_split", name("blk_cand"));
+    let unaries = split_slot_cols(gb, unary, DataType::Float, TOPK, &widths, "blk_unary_split", name("blk_unary"));
+    let hps = split_slot_cols(gb, hp, DataType::Bf16, RANK, &widths, "blk_hproj_split", name("blk_hproj"));
     let mut out = Vec::with_capacity(slots.len());
     for (j, sl) in slots.iter().enumerate() {
         let p = &sl.pfx;
         let scores =
-            gb.add_intermediate(format!("{p}blk_scores"), SynDataType::Float, &[TOPK, TOPK, s]);
+            gb.add_intermediate(format!("{p}blk_scores"), DataType::Float, &[TOPK, TOPK, s]);
         gb.add_node(
             "gaudium_df_score",
             format!("{p}blk_score"),
@@ -872,9 +872,9 @@ pub fn append_block_pass_slots(
             &[scores],
             &[],
         );
-        let drafts = gb.add_persistent_tensor(format!("{p}blk_drafts"), SynDataType::Int32, &[s]);
-        let alts = gb.add_intermediate(format!("{p}blk_alts"), SynDataType::Int32, &[s]);
-        let alts2 = gb.add_intermediate(format!("{p}blk_alts2"), SynDataType::Int32, &[s]);
+        let drafts = gb.add_persistent_tensor(format!("{p}blk_drafts"), DataType::Int32, &[s]);
+        let alts = gb.add_intermediate(format!("{p}blk_alts"), DataType::Int32, &[s]);
+        let alts2 = gb.add_intermediate(format!("{p}blk_alts2"), DataType::Int32, &[s]);
         gb.add_node(
             "gaudium_df_walk",
             format!("{p}blk_walk"),
@@ -895,7 +895,7 @@ pub fn append_block_pass_slots(
 /// rows, the next block anchored on the bonus token at `cursor_out`, and the next step's ids.
 #[allow(clippy::too_many_arguments)]
 pub fn append_step_drafter(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     taps: &[TensorId],
@@ -924,7 +924,7 @@ pub fn append_step_drafter(
 /// (`taps[i]` = tap `i` over every slot's rows, slot by slot). With one slot without a prefix
 /// this is the single-stream drafter section.
 pub fn append_step_drafter_slots(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     dc: &DFlash2Cfg,
     taps: &[TensorId],
@@ -941,7 +941,7 @@ pub fn append_step_drafter_slots(
             cursor: sl.cursor,
             fix: gb.get_or_add_persistent_tensor(
                 format!("{}df_nofix", sl.pfx),
-                SynDataType::Int32,
+                DataType::Int32,
                 &[2],
             ),
         })
@@ -952,7 +952,7 @@ pub fn append_step_drafter_slots(
         let pfx = &sl.pfx;
         let ids_blk = gb.add_intermediate(
             format!("{pfx}df_ids_blk"),
-            SynDataType::Int32,
+            DataType::Int32,
             &[dc.block],
         );
         gb.add_node(
@@ -979,7 +979,7 @@ pub fn append_step_drafter_slots(
             "next_ids"
         };
         let next_ids =
-            gb.add_persistent_tensor(format!("{pfx}{next_name}"), SynDataType::Int32, &[dc.block]);
+            gb.add_persistent_tensor(format!("{pfx}{next_name}"), DataType::Int32, &[dc.block]);
         gb.add_node(
             "gaudium_df_next",
             format!("{pfx}next_ids"),
@@ -1198,7 +1198,7 @@ pub(crate) fn checked_bf16_bytes(name: &str, shape: &[u64]) -> Result<u64, Strin
 /// Lazy tensors without direct mapped BF16 bytes (for example quantised or F32-to-BF16 GGUF views
 /// where `LazyRows::mapped_bytes` returns `None`) preserve lazy decode while still verifying
 /// dtype, shape, and a non-overflowing BF16 byte count.
-// TODO(rusty-bends-overhaul): every mapped BF16 drafter tensor admitted by header validation has
+// TODO(proof #1217): every mapped BF16 drafter tensor admitted by header validation has
 // exact dtype, shape, and checked `2 * prod(shape)` mapped bytes without reading payload pages.
 pub(crate) fn check_bf16_meta(
     store: &SafetensorsStore,
@@ -1421,7 +1421,7 @@ impl DFlash2 {
 
     /// Validates every BF16 checkpoint tensor header and mapped byte count required by this
     /// drafter without touching payload bytes (preserving lazy GGUF views).
-    // TODO(rusty-bends-overhaul): every tensor `DFlash2::pack` reads from the checkpoint store
+    // TODO(proof #1217): every tensor `DFlash2::pack` reads from the checkpoint store
     // is validated against its header and mapped byte count before calibration or card acquisition.
     pub(crate) fn check_headers(&self) -> Result<(), String> {
         let weights = self.weights()?;

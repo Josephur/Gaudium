@@ -112,7 +112,7 @@ fn colours(table: &[u8]) -> Option<&[u8]> {
 gaudium_both::same_bits_by_eq!(Screen<'_>, Frame<'_>);
 
 /// The header of a file, read by the language that `GAUDIUM_RATTLE` names.
-// TODO(rusty-bends-overhaul): the global colour table and the first block lie inside the file (`gr_gif_screen` in
+// TODO(proof #1217): the global colour table and the first block lie inside the file (`gr_gif_screen` in
 // gaudium/rattle/rt/src/media/gif.rt proves it of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn read_screen(bytes: &[u8]) -> Result<Screen<'_>, String> {
@@ -278,7 +278,7 @@ fn next_frame(bytes: &[u8], mut pos: usize, first: bool) -> Option<Frame<'_>> {
 /// The next image of the file, found by the language that `GAUDIUM_RATTLE` names. `from` is the
 /// first block of the file, or with `behind` the pixel data of the image before, which is
 /// stepped over first.
-// TODO(rusty-bends-overhaul): a found frame's colour table and first data byte lie inside the file, and the walk
+// TODO(proof #1217): a found frame's colour table and first data byte lie inside the file, and the walk
 // ends on every input (`gr_gif_frame` in gaudium/rattle/rt/src/media/gif.rt proves both of the Rattle text).
 #[cfg_attr(feature = "rattle", track_caller)]
 fn frame_at(bytes: &[u8], from: usize, behind: bool) -> Option<Frame<'_>> {
@@ -904,22 +904,22 @@ mod tests {
 
     struct Fixture {
         name: &'static str,
-        bytes: &'static [u8],
         width: usize,
         height: usize,
         /// (delay_ms, FNV-1a 64 of the RGB bytes) of every frame the reference shows.
         frames: &'static [(u32, u64)],
     }
 
+    impl Fixture {
+        fn bytes(&self) -> Vec<u8> {
+            super::super::vision_fixture("gif", self.name)
+        }
+    }
+
     macro_rules! fixture {
         ($name:literal, $width:literal, $height:literal, [$($frame:expr),*]) => {
             Fixture {
                 name: $name,
-                bytes: include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../tests/data/vision/gif/",
-                    $name
-                )),
                 width: $width,
                 height: $height,
                 frames: &[$($frame),*],
@@ -1112,7 +1112,8 @@ mod tests {
     #[test]
     fn fixtures_match_the_reference() {
         for f in FIXTURES {
-            let still = decode(f.bytes, &LIMITS).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+            let bytes = f.bytes();
+            let still = decode(&bytes, &LIMITS).unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_eq!(
                 (still.width, still.height),
                 (f.width, f.height),
@@ -1123,9 +1124,9 @@ mod tests {
             assert_eq!(fnv(&still.rgb), f.frames[0].1, "{}", f.name);
             assert_eq!(still.exif, None);
 
-            let (seen, result) = frames(f.bytes, &LIMITS);
+            let (seen, result) = frames(&bytes, &LIMITS);
             assert_eq!(seen, f.frames, "{}", f.name);
-            let scanned = scan(f.bytes).unwrap_or_else(|e| panic!("{}: {e}", f.name));
+            let scanned = scan(&bytes).unwrap_or_else(|e| panic!("{}: {e}", f.name));
             assert_eq!(
                 (scanned.width, scanned.height),
                 (f.width, f.height),
@@ -1149,7 +1150,8 @@ mod tests {
         for name in ["anim_dispose.gif", FAILS_LATE] {
             let f = fixture(name);
             let mut calls = 0;
-            let result = decode_frames(f.bytes, &LIMITS, &mut |index, delay, rgb| {
+            let bytes = f.bytes();
+            let result = decode_frames(&bytes, &LIMITS, &mut |index, delay, rgb| {
                 assert_eq!((delay, fnv(rgb)), f.frames[index]);
                 calls += 1;
                 false
@@ -1160,7 +1162,8 @@ mod tests {
         }
         let f = fixture("anim_dispose.gif");
         let mut calls = 0;
-        let result = decode_frames(f.bytes, &LIMITS, &mut |index, _, _| {
+        let bytes = f.bytes();
+        let result = decode_frames(&bytes, &LIMITS, &mut |index, _, _| {
             calls += 1;
             index < 4
         });
@@ -1170,8 +1173,9 @@ mod tests {
     #[test]
     fn a_cut_file_gives_the_frames_before_the_cut_or_an_error() {
         for f in FIXTURES {
-            for len in 0..f.bytes.len() {
-                let cut = &f.bytes[..len];
+            let bytes = f.bytes();
+            for len in 0..bytes.len() {
+                let cut = &bytes[..len];
                 let (seen, result) = frames(cut, &LIMITS);
                 assert!(seen.len() <= f.frames.len(), "{} cut at {len}", f.name);
                 assert_eq!(seen, f.frames[..seen.len()], "{} cut at {len}", f.name);
@@ -1189,7 +1193,8 @@ mod tests {
         // cut inside the pixel data of the last frame: an error after the frames before it,
         // and the scan still counts the frame
         let f = fixture("anim_dispose.gif");
-        let cut = &f.bytes[..f.bytes.len() - 40];
+        let bytes = f.bytes();
+        let cut = &bytes[..bytes.len() - 40];
         let (seen, result) = frames(cut, &LIMITS);
         assert_eq!(seen, f.frames[..7]);
         assert!(result
@@ -1198,10 +1203,11 @@ mod tests {
         assert_eq!(scan(cut).unwrap().delays_ms.len(), 8);
         // cut inside the control extension of the last frame: the animation is one frame shorter
         let f = fixture("anim_first_previous.gif");
-        let last = f.bytes.len() - 1 - image(0, 0, 0, 0, 0, &[0; 13]).len() - 4;
-        let (seen, result) = frames(&f.bytes[..last], &LIMITS);
+        let bytes = f.bytes();
+        let last = bytes.len() - 1 - image(0, 0, 0, 0, 0, &[0; 13]).len() - 4;
+        let (seen, result) = frames(&bytes[..last], &LIMITS);
         assert_eq!((seen.len(), result), (2, Ok((14, 10))));
-        assert_eq!(scan(&f.bytes[..last]).unwrap().delays_ms, [10, 20]);
+        assert_eq!(scan(&bytes[..last]).unwrap().delays_ms, [10, 20]);
     }
 
     #[test]
@@ -1210,7 +1216,7 @@ mod tests {
             max_pixels: 1 << 18,
         };
         for f in FIXTURES {
-            let mut bytes = f.bytes.to_vec();
+            let mut bytes = f.bytes();
             for at in 0..bytes.len() {
                 // every bit near the front and in small files, one bit of every third byte
                 // elsewhere
@@ -1238,11 +1244,12 @@ mod tests {
     #[test]
     fn what_follows_the_trailer_is_ignored_and_the_trailer_may_be_missing() {
         let f = fixture("anim_dispose.gif");
-        let mut longer = f.bytes.to_vec();
+        let bytes = f.bytes();
+        let mut longer = bytes.clone();
         longer.extend(b",junk after the trailer \x21\xf9\x04");
         assert_eq!(frames(&longer, &LIMITS).0, f.frames);
         assert_eq!(scan(&longer).unwrap().delays_ms.len(), 8);
-        let shorter = &f.bytes[..f.bytes.len() - 1];
+        let shorter = &bytes[..bytes.len() - 1];
         assert_eq!(frames(shorter, &LIMITS), (f.frames.to_vec(), Ok((28, 20))));
     }
 
@@ -1300,16 +1307,17 @@ mod tests {
         let exact = DecodeLimits {
             max_pixels: 31 * 23,
         };
-        assert!(decode(f.bytes, &exact).is_ok());
+        let f_bytes = f.bytes();
+        assert!(decode(&f_bytes, &exact).is_ok());
         let tight = DecodeLimits {
             max_pixels: 31 * 23 - 1,
         };
-        assert!(decode(f.bytes, &tight).is_err());
-        assert!(decode_frames(f.bytes, &tight, &mut |_, _, _| panic!("no frame is due")).is_err());
+        assert!(decode(&f_bytes, &tight).is_err());
+        assert!(decode_frames(&f_bytes, &tight, &mut |_, _, _| panic!("no frame is due")).is_err());
         // the canvas counts, not the screen: this frame reaches outside an 8x8 screen
         let grown = fixture("still_outside_screen.gif");
         let screen_only = DecodeLimits { max_pixels: 64 };
-        assert!(decode(grown.bytes, &screen_only).is_err());
+        assert!(decode(&grown.bytes(), &screen_only).is_err());
         // a huge screen with a tiny frame is refused before anything is allocated
         let mut huge = head(65535, 65535);
         huge.extend(image(0, 0, 1, 1, 1, &ones(1)));

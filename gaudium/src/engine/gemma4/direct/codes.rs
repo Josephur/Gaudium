@@ -39,7 +39,7 @@ const MEASURED: [(u64, u64, f64, &str); 4] = [
 const CHAT_12B: &str = "On replies in the chat template it is 0.5 % above, and on 1,910 chat tasks FP8 scored 99.72 % of BF16's score (95 % range 99.01 to 100.44 %)";
 
 /// What a load with FP8 matrices says about their measured quality.
-// TODO(rusty-bends-overhaul): an FP8 load above LIMIT always warns and recommends BF16 for the text it is
+// TODO(proof #1217): an FP8 load above LIMIT always warns and recommends BF16 for the text it is
 // above it on, and one never measured recommends BF16 for everything.
 pub(super) fn quality_note(spec: &ModelSpec) -> Option<String> {
     spec.fp8_weights.then(|| match MEASURED.iter().find(|m| (m.0, m.1) == (spec.n_layers, spec.hidden)) {
@@ -53,7 +53,7 @@ pub(super) fn quality_note(spec: &ModelSpec) -> Option<String> {
 
 /// A prompt's merge programs serve every global layer, so the output matrices of all of them have
 /// one format: BF16 if the table keeps one of them in it.
-// TODO(rusty-bends-overhaul): the output matrices of the global layers are all FP8 or all BF16.
+// TODO(proof #1217): the output matrices of the global layers are all FP8 or all BF16.
 pub(super) fn keep_whole_merges(d: &mut G4Dims) {
     let global: Vec<usize> = (0..d.n_layers).filter(|&l| d.is_global(l)).collect();
     if global.iter().any(|&l| d.fp8 && !d.fp8_matrix(l, "W_o")) {
@@ -64,7 +64,7 @@ pub(super) fn keep_whole_merges(d: &mut G4Dims) {
 /// The cast exponents of layer `l` (attention input and output, MLP input and output), 0 for an
 /// input that is not cast. A prompt's merge programs serve every global layer, so those layers cast
 /// their attention output by the least of their exponents.
-// TODO(rusty-bends-overhaul): every global layer has one attention-output exponent, at most its own.
+// TODO(proof #1217): every global layer has one attention-output exponent, at most its own.
 fn exponents(act: &BTreeMap<String, ActScale>, d: &G4Dims, l: usize) -> std::result::Result<[i32; 4], String> {
     let mut ka = layer_act(act, l)?;
     if d.is_global(l) {
@@ -83,7 +83,7 @@ fn exponents(act: &BTreeMap<String, ActScale>, d: &G4Dims, l: usize) -> std::res
 /// The factors of a layer whose attention input has the exponent `ka`, before its matrices are known.
 /// The heads' values are normed without a weight: their factor ends there, also for the layers that
 /// read them from another one. Such a layer has no key matrix, and no factor on its keys.
-// TODO(rusty-bends-overhaul): the key and value factors of a layer without those matrices are one.
+// TODO(proof #1217): the key and value factors of a layer without those matrices are one.
 fn own(ka: i32) -> LayerKb {
     LayerKb { k: -ka, v: -ka, ..Default::default() }
 }

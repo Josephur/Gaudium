@@ -336,9 +336,7 @@ mod cases {
             let dir = idle_test_queue(&mut h, if prefill { "turn" } else { "save" });
             let cq = h.state.card.as_ref().unwrap();
             card_queue::tests::grant_test_turn(cq);
-            std::fs::write(dir.join("queue/external"), "owner=other/test
-    pid=999
-    ").unwrap();
+            card_queue::tests::queue_a_job(&dir, "other/test", 999, 1000);
             assert_eq!(cq.fusion_facts(), (true, true));
             if prefill {
                 h.state.turn.chats.lock().unwrap().push(turn_prefill::Ahead::new(0, vec![], vec![1], Default::default()));
@@ -380,7 +378,7 @@ mod cases {
                 let tick = scope.spawn(|| h.state.idle_fusion_tick(&|| stop.load(Ordering::SeqCst)));
                 saving.recv_timeout(Duration::from_secs(5)).unwrap();
                 if external {
-                    std::fs::write(dir.join("queue/external"), "owner=other/test\npid=999\n").unwrap();
+                    card_queue::tests::queue_a_job(&dir, "other/test", 999, 1000);
                 } else {
                     stop.store(true, Ordering::SeqCst);
                 }
@@ -392,7 +390,7 @@ mod cases {
             assert!(h.state.slot.lock().unwrap().engine.is_some());
             if external {
                 assert_eq!(cq.fusion_facts(), (true, true));
-                std::fs::remove_file(dir.join("queue/external")).unwrap();
+                std::fs::remove_file(dir.join("queue/1000.5.5")).unwrap();
                 card_queue::tests::lose_test_turn(cq);
                 assert!(!h.state.idle_fusion_tick(&|| false));
             } else {

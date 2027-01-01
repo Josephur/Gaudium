@@ -36,7 +36,7 @@ const WORTH: usize = 1024;
 
 /// The card of a new request: the one with the fewest users, or the one that already holds its chat if
 /// that has at most one user more. A request that must run `alone` waits for a card without users.
-// TODO(rusty-bends-overhaul): no card gets more users than it has lanes, and nobody waits while a card
+// TODO(proof #1217): no card gets more users than it has lanes, and nobody waits while a card
 // has a free lane that may take them.
 pub fn choose(cards: &[Room], alone: bool) -> Option<usize> {
     let free = || cards.iter().enumerate().filter(|(_, c)| !c.alone && c.users < c.lanes && (!alone || c.users == 0));
@@ -48,7 +48,7 @@ pub fn choose(cards: &[Room], alone: bool) -> Option<usize> {
 /// Whether the cards read a prompt of `len` tokens together although one of them knows `known` of it: where
 /// that takes less time than the rest does on that card alone. All read from the first token then.
 /// `least`: the shortest prompt they do that with.
-// TODO(rusty-bends-overhaul): never for one card.
+// TODO(proof #1217): never for one card.
 pub fn worth_together(len: usize, known: usize, cards: usize, least: usize) -> bool {
     // (n cards were measured to read 0.75 n times as fast as one)
     cards > 1 && len >= least && len.saturating_mul(4) < (len - known.min(len)).saturating_mul(3 * cards)
@@ -135,17 +135,10 @@ impl LaneFeed for CardFeed<'_> {
             if desk.closed {
                 return FeedHead::End;
             }
-            #[cfg(not(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64")))]
-            {
-                desk = self.hall.bell.wait(desk).unwrap_or_else(|e| e.into_inner());
-            }
-            #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
-            {
-                let Some(awake) = crate::threads::wait_for_signal(&self.hall.bell, desk) else {
-                    return FeedHead::End;
-                };
-                desk = awake;
-            }
+            let Some(awake) = crate::threads::wait_for_signal(&self.hall.bell, desk) else {
+                return FeedHead::End;
+            };
+            desk = awake;
         }
     }
 
@@ -178,8 +171,8 @@ type Way = Box<dyn Fn(u64) + Send + Sync>;
 
 impl UsersOverCards {
     /// `cards`: an engine of the same load on each card.
-    // TODO(rusty-bends-overhaul): all engines take the same requests: a request one card admits, all do.
-    // TODO(rusty-bends-overhaul): the formats the cards answer with as one are those every card loaded.
+    // TODO(proof #1217): all engines take the same requests: a request one card admits, all do.
+    // TODO(proof #1217): the formats the cards answer with as one are those every card loaded.
     pub fn new(cards: Vec<Box<dyn GenEngine>>) -> Result<Self, String> {
         let first = cards.first().ok_or("no card")?;
         let same = |e: &dyn GenEngine| (e.max_ctx(), e.lanes(), e.hbm_bytes(), e.spec().vocab, e.vision_spec().is_some(), e.weight_parts());
@@ -210,7 +203,7 @@ fn turn_away(mut job: LaneJob, why: &str) {
 }
 
 /// `job` as a user of a card: with the numbers its lanes have among those of all, and there until its end.
-// TODO(rusty-bends-overhaul): a card counts a request once, from here to its one `Done`.
+// TODO(proof #1217): a card counts a request once, from here to its one `Done`.
 fn seated(mut job: LaneJob, base: usize, there: &Arc<There>, alone: bool) -> LaneJob {
     there.users.fetch_add(1, Ordering::AcqRel);
     there.alone.store(alone, Ordering::Release);
@@ -231,7 +224,7 @@ fn seated(mut job: LaneJob, base: usize, there: &Arc<There>, alone: bool) -> Lan
 }
 
 /// Hands the requests of `feed` to the cards until it ends the session or a card fails.
-// TODO(rusty-bends-overhaul): every request taken from the feed goes to one card or is ended with an
+// TODO(proof #1217): every request taken from the feed goes to one card or is ended with an
 // error, and the session ends only when no card has a user.
 fn hand_out(hall: &Hall, feed: &mut dyn LaneFeed, together: Option<usize>, number: &mut u64, way: Option<&Way>) {
     let mut shown: Vec<LaneView> = Vec::new();
@@ -243,7 +236,7 @@ fn hand_out(hall: &Hall, feed: &mut dyn LaneFeed, together: Option<usize>, numbe
         let mut desk = hall.desk();
         let view: Vec<LaneView> = desk.cards.iter().flat_map(|c| c.view.iter().cloned()).collect();
         let failed = desk.cards.iter().any(|c| c.over.is_some());
-        #[cfg(all(feature = "openrattle-native", target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let failed = failed || crate::panic_guard::hit().is_some();
         let idle = desk.cards.iter().all(|c| c.there.users.load(Ordering::Acquire) == 0);
         if failed {
@@ -270,7 +263,7 @@ fn hand_out(hall: &Hall, feed: &mut dyn LaneFeed, together: Option<usize>, numbe
                     return;
                 }
                 FeedHead::Empty => None,
-                // TODO(rusty-bends-overhaul): nobody waits for a card that only reads along for another user
+                // TODO(proof #1217): nobody waits for a card that only reads along for another user
                 // longer than until that one's card comes to its next block.
                 FeedHead::Job { .. } if choose(&rooms, false).is_none() => {
                     if let (Some(number), Some(way)) = (reading.take(), way) {
@@ -288,7 +281,7 @@ fn hand_out(hall: &Hall, feed: &mut dyn LaneFeed, together: Option<usize>, numbe
                 Some(at) => {
                     let mut job = job;
                     let plain = !alone && !job.has_images() && !job.has_audio() && job.params.insight.is_none() && job.params.steer.is_none();
-                    // TODO(rusty-bends-overhaul): one decision for all cards: each gets the request or none
+                    // TODO(proof #1217): one decision for all cards: each gets the request or none
                     // but the one that replies, and no card has a user then.
                     let all = plain && rooms.iter().all(|r| r.users == 0 && r.lanes > 0) && together.is_some_and(|least| worth_together(job.prompt.len(), rooms[at].known, rooms.len(), least));
                     reading = None;

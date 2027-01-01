@@ -53,7 +53,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) type ServerLane = Lane<u32>;
 
 /// Why no model of `vocab` tokens reads `prompt`: a token that names no row of its embedding.
-// TODO(rusty-bends-overhaul): a prompt that reaches the card names only rows of the embedding.
+// TODO(proof #1217): a prompt that reaches the card names only rows of the embedding.
 pub(super) fn outside(prompt: &[i32], vocab: usize) -> Option<String> {
     let id = prompt.iter().find(|&&t| usize::try_from(t).map_or(true, |t| t >= vocab))?;
     Some(format!("token {id} is outside the vocabulary of {vocab} tokens"))
@@ -76,7 +76,7 @@ pub(super) fn pool_note(session: &DagSession) -> String {
 /// are `asked` for, then the widest prompt tiles (`may`: this model has them), then the other kept
 /// positions: without one a follow-up reads its whole chat again. A context the card has no room for
 /// is refused with the largest one that fits. `card`: the HBM a load may plan.
-// TODO(rusty-bends-overhaul): a context is refused only if its plan without optional programs and
+// TODO(proof #1217): a context is refused only if its plan without optional programs and
 // kept positions does not fit, and the one named instead fits. A plan that fails at every context for
 // one reason that is not the card's memory is refused with that reason alone.
 pub(super) fn lanes_config(
@@ -127,7 +127,7 @@ pub(super) fn lanes_config(
         if fits(mid * KV_CHUNK, false, 0) { low = mid } else { high = mid }
     }
     let least = if low == 0 {
-        // TODO(rusty-bends-overhaul): the smallest context is one that does not fit, and what is missing is
+        // TODO(proof #1217): the smallest context is one that does not fit, and what is missing is
         // what its plan takes beyond the card.
         let missing = match plan(&with(KV_CHUNK, false, 0)) {
             Ok(n) => format!("they need {:.2} GiB, {:.2} more than a load may take", gib(n), gib(n.saturating_sub(card))),
@@ -148,7 +148,7 @@ pub(crate) const STORES: &str = "GAUDIUM_LANE_STORES";
 
 /// Whether a load of `lanes` keeps prompts on shelves (`--prefix-park-gb`), in host memory
 /// (`--cache-ram`) and on disk (`--prompt-store`) too. [`STORES`] turns it off for several lanes.
-// TODO(rusty-bends-overhaul): several lanes told so hold no prompt outside their own rows.
+// TODO(proof #1217): several lanes told so hold no prompt outside their own rows.
 pub(crate) fn stores(lanes: u64) -> bool {
     lanes <= 1 || stores_told(std::env::var(STORES).ok().as_deref())
 }
@@ -163,7 +163,7 @@ const MAX_SHELVES: u64 = 64;
 /// `cfg`, which `plan` fits, with the shelves for parked prompts it asks for (`--prefix-park-gb`): as
 /// many as that size holds and `card` has left. It is told their count and rows as a worker is, which
 /// has settled the same tiles and positions as its parent without them and keeps what it was told.
-// TODO(rusty-bends-overhaul): the plan with the shelves takes no more than `card`, they take no more
+// TODO(proof #1217): the plan with the shelves takes no more than `card`, they take no more
 // than was asked, and a load that fits without them is never refused with them.
 fn with_shelves(cfg: EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> std::result::Result<u64, String>) -> EngineConfig {
     if cfg.park_told.is_some() {
@@ -220,7 +220,7 @@ pub(crate) struct LaneKeep {
 
 impl LaneKeep {
     /// What `cfg` is told to keep. A shelf has whole chunks of `chunk` rows, or the whole context.
-    // TODO(rusty-bends-overhaul): a chunk of a shelf is a whole chunk of a lane's cache.
+    // TODO(proof #1217): a chunk of a shelf is a whole chunk of a lane's cache.
     pub(crate) fn of(cfg: &EngineConfig, chunk: u64) -> Self {
         let (shelves, rows) = cfg.park_told.unwrap_or_default();
         let rows = rows.next_multiple_of(chunk).min(cfg.max_ctx);
@@ -250,14 +250,14 @@ impl Ask<'_> {
     /// Shows the request what its lane verifies, if it asked (`input`: the last token, then the drafts).
     /// An engine that has the drafts before it launches the step says so then. For one whose card drafts
     /// and verifies in one go the loop does, ahead of the tokens. Only the first word on a step counts.
-    // TODO(rusty-bends-overhaul): a request is shown the drafts of a step once, and none if it did not ask.
+    // TODO(proof #1217): a request is shown the drafts of a step once, and none if it did not ask.
     pub fn preview(&self, input: &[i32]) -> Result<()> {
         let (told, lane) = (self.previews.told.get(), 1u64 << self.lane);
         if self.params.ghost.is_none() || told & lane != 0 {
             return Ok(());
         }
         self.previews.told.set(told | lane);
-        match input.get(1..) {
+        match input.get(1..).map(|drafts| self.params.draft_tokens.keep(drafts)) {
             None | Some([]) => Ok(()),
             Some(drafts) => (self.previews.show.borrow_mut())(self.lane, drafts).map_err(|e| format!("lane {} previews: {e}", self.lane).into()),
         }
@@ -282,6 +282,17 @@ pub(super) struct Verified {
     pub input: Vec<i32>,
     /// The card's greedy token behind each row.
     pub greedy: Vec<i32>,
+}
+
+impl Verified {
+    /// Leaves out what is behind the drafts that a request takes. The rows lie on the card as they were
+    /// read, and the lane goes on behind the last one whose token it takes, as behind a wrong draft.
+    // TODO(proof #1217): one row more than drafts is left, and no more drafts than were named.
+    fn limit(&mut self, wish: super::shared::spec::DraftTokens) {
+        let rows = wish.most().saturating_add(1);
+        self.input.truncate(rows);
+        self.greedy.truncate(rows);
+    }
 }
 
 /// What the lane loop asks of a batched engine: a family's card engine, or a host model in tests.

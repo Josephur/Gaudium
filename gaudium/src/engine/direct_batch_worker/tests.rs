@@ -1,5 +1,23 @@
+//! Tests of the worker link of several lanes, with scripted lanes on both ends.
+
 use super::*;
 use std::sync::Mutex;
+
+/// The load that a worker of `profile` reads from what its parent sends for `cfg`, which loads as `spec`.
+pub(in crate::engine) fn told(profile: WorkerProfile, cfg: &EngineConfig, spec: &ModelSpec) -> Reply<EngineConfig> {
+    let (a, b) = UnixStream::pair().map_err(|e| e.to_string())?;
+    let (mut parent, mut child) = (Link::new(a).map_err(|e| e.to_string())?, Link::new(b).map_err(|e| e.to_string())?);
+    let drafter = cfg.spec.as_ref().and_then(|s| Some((s.draft_model()?, s.draft_k.clone())));
+    client::send_open_frame(&mut parent, profile, direct_owner::OPEN, cfg, cfg.lanes, false, false, None, drafter.as_ref(), spec)
+        .map_err(|e| e.to_string())?;
+    let version = child.code().and_then(|_| child.recv_u64()).map_err(|e| e.to_string())?;
+    let mut read = None;
+    let ended = serve_open_in(profile, &mut child, None, version, |o, _| {
+        read = Some(o.cfg.clone());
+        Err("read".into())
+    });
+    read.ok_or_else(|| format!("the worker read no load: {ended:?}"))
+}
 
 #[test]
 fn a_stop_during_the_last_look_at_the_programs_ends_a_worker_without_an_error() {
@@ -1729,7 +1747,7 @@ fn steer_auto_wire_round_trip_and_verdict_persists_across_runs() {
 
 #[test]
 fn batch_worker_process_receives_each_alias_load() {
-    use crate::{engine::fp8_graph::WeightPrecision, verified::KvDtype};
+    use crate::{engine::fp8_graph::WeightPrecision, decisions::KvDtype};
 
     const CASE: &str = "GAUDIUM_TEST_WORKER_ALIAS";
     const TEST: &str = "engine::direct_batch_worker::tests::batch_worker_process_receives_each_alias_load";
@@ -2386,22 +2404,22 @@ fn proxy_generate_and_serve_lanes_answer_row_logprob_for_unmasked_and_masked_req
     }
 }
 
-/// A mismatch between parent and worker wire versions (for example G4DRAW04 vs G4DRAW05) is
+/// A mismatch between parent and worker wire versions (for example G4DRAW05 vs G4DRAW06) is
 /// refused in both directions at the start, before any card is opened, with a clear message naming
 /// both versions.
 #[test]
 fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
     let old_profile = WorkerProfile {
-        version: u64::from_le_bytes(*b"G4DRAW04"),
+        version: u64::from_le_bytes(*b"G4DRAW05"),
         ..crate::engine::gemma4::direct::worker::PROFILE
     };
     let new_profile = crate::engine::gemma4::direct::worker::PROFILE;
-    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW05"));
+    assert_eq!(new_profile.version, u64::from_le_bytes(*b"G4DRAW06"));
 
     // Both open-frame directions: old parent -> new worker, and new parent -> old worker.
     for (label, parent_prof, worker_prof, want_got, want_exp) in [
-        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW04", "G4DRAW05"),
-        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW05", "G4DRAW04"),
+        ("old-parent-new-worker", old_profile, new_profile, "G4DRAW05", "G4DRAW06"),
+        ("new-parent-old-worker", new_profile, old_profile, "G4DRAW06", "G4DRAW05"),
     ] {
         let (a, b) = UnixStream::pair().unwrap();
         let opened = Arc::new(AtomicBool::new(false));
@@ -2434,7 +2452,7 @@ fn wire_version_mismatch_is_refused_in_both_directions_before_card_open() {
     // Also cover the parent's READY check if a mismatched peer ever replies READY with an old version.
     let err = check_wire_version(new_profile, old_profile.version).unwrap_err();
     assert!(
-        err.contains("incompatible") && err.contains("G4DRAW04") && err.contains("G4DRAW05"),
+        err.contains("incompatible") && err.contains("G4DRAW05") && err.contains("G4DRAW06"),
         "READY version check mismatch text unclear: {err}"
     );
     assert!(check_wire_version(new_profile, new_profile.version).is_ok());

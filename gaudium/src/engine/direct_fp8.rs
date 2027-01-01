@@ -29,7 +29,7 @@ pub(crate) fn fp8(b: Span, pitch: u32) -> Fp8Matrix {
     Fp8Matrix::new(b.address(), b.bytes(), pitch, FP8_BIAS)
 }
 
-// TODO(rusty-bends-overhaul): A {rows, k}, B {columns, k} Nk and C {rows, columns}
+// TODO(proof #1217): A {rows, k}, B {columns, k} Nk and C {rows, columns}
 // are dense and exactly cover the product.
 /// The unscaled FP8 product `C = A B^T` of the Direct engines, B in Nk storage. Wide
 /// reductions and the long outputs take the long-K walk; the rest take the plain one.
@@ -47,7 +47,7 @@ pub(crate) fn product(rows: u32, k: u32, columns: u32, a: Span, b: Span, c: Span
     .map_err(|e| format!("FP8 M{rows} K{k} N{columns}: {e:?}"))
 }
 
-// TODO(rusty-bends-overhaul): the cast's complete vectors exactly cover the input.
+// TODO(proof #1217): the cast's complete vectors exactly cover the input.
 /// How the site cast walks `{k, rows}`: as `vectors` dense rows of `lanes` elements, a box of
 /// `box_rows` of them per TPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,7 +115,7 @@ pub(crate) fn cast_kernel(lanes: u32) -> Result<(Plan, Vec<u8>)> {
     Ok((p, code))
 }
 
-// TODO(rusty-bends-overhaul): every table entry is a positive normal power of
+// TODO(proof #1217): every table entry is a positive normal power of
 // two, so BF16 holds it exactly and the scaled product rounds only once.
 /// BF16 bytes of positive, normal powers of two.
 pub(crate) fn encode(values: impl Iterator<Item = f32>) -> Result<Vec<u8>> {
@@ -142,6 +142,19 @@ pub(crate) fn cast_name(cs: &str) -> String {
 /// The Direct constant holding the per-channel table of FP8 weight `w`.
 pub(crate) fn table_name(w: &str) -> String {
     format!("{TABLE}{w}")
+}
+
+/// The table of a product of FP8 weight `w` whose input was cast with the inverse `sa`. The output matrix of a
+/// load can have two readers, the output layer itself and a drafter, each with a cast of its own: the drafter's
+/// table is named after its scale too.
+// TODO(proof #1217): two products share a table only if their input and channel scales are the same.
+pub(crate) fn product_table(w: &str, sa: &str) -> String {
+    use crate::engine::lm_head::{CAST_SA, FP8_NAME};
+    if w == FP8_NAME && sa != CAST_SA {
+        format!("{TABLE}{sa}.{w}")
+    } else {
+        table_name(w)
+    }
 }
 
 /// The scale tensor or weight a Direct constant derives from.
@@ -187,7 +200,7 @@ pub(crate) enum Derived {
 }
 
 impl Derived {
-    // TODO(rusty-bends-overhaul): a cast site has one scalar scale and a vector
+    // TODO(proof #1217): a cast site has one scalar scale and a vector
     // that divides its width; a scaled product has one scale per output column.
     /// The constant of an FP8 cast or scaled product node: its name, bytes and source.
     pub(crate) fn of_node(n: &NodeIoView<'_>) -> Result<Option<(String, u64, Self)>> {
@@ -214,7 +227,7 @@ impl Derived {
                     return Err(format!("misaligned per-channel table at {}", n.name));
                 }
                 let (input, columns) = (a.name.to_owned(), b.name.to_owned());
-                Some((table_name(w.name), 2 * channels, Self::Channel { input, columns }))
+                Some((product_table(w.name, a.name), 2 * channels, Self::Channel { input, columns }))
             }
             ("convert_to_fp8_bf16" | "fp8_gemm_bf16", ..) => {
                 return Err(format!("unexpected FP8 arity at {}", n.name))
@@ -253,7 +266,7 @@ impl Derived {
 /// The pinned per-channel scale after a full-K FP8 product: `y = x * s` for
 /// each column, one BF16 multiply per element (`direct_chscale_gaudi2.c`).
 pub(crate) const CHSCALE_FILE: &str = "direct_chscale_gaudi2.o";
-pub(crate) const CHSCALE_PIN: &str = "a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db";
+pub(crate) const CHSCALE_PIN: &str = "6df7a0fa3f98c4385a6362e36b6ad82c9601c293a6ae22ff65f0cf3ca2513e1f4f076918f841ebf9dcbba4acdae43303";
 
 /// One point per 128 columns, the box rounded up to a power of two so the
 /// whole product takes at most one round of 24 cores.
@@ -297,6 +310,16 @@ mod tests {
         assert!(scales(&[0; 3]).is_err());
         assert!(encode([0.0, f32::NAN].into_iter()).is_err());
         assert_eq!(encode([2.0].into_iter()).unwrap(), 0x4000u16.to_le_bytes());
+    }
+
+    #[test]
+    fn each_reader_of_the_output_matrix_has_a_table_of_its_own() {
+        assert_eq!(product_table("W_lm8", "lm_head_sa"), table_name("W_lm8"));
+        assert_eq!(product_table("L3_W_up", "L3_h2_sa"), table_name("L3_W_up"));
+        let own = product_table("W_lm8", "ds_D5_xin_sa");
+        assert_ne!(own, table_name("W_lm8"));
+        // (counted with the drafter's weights)
+        assert!(table_source(&own).unwrap().starts_with("ds_"));
     }
 
     #[test]

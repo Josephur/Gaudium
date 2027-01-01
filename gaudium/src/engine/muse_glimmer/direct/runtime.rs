@@ -24,7 +24,7 @@ use crate::engine::direct_list::merge_pair as mg_merge_pair;
 use super::rapid::merge_pair as mg_merge_pair;
 use crate::engine::direct_pages::{
     grid::PageGrid,
-    row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowUnit},
+    row_pipe::{self, RowMask, RowPageKernels, RowPageTexts, RowPipeline, RowRun, RowUnit},
 };
 use crate::engine::direct_close::release_and_close;
 use crate::engine::direct_prefix::{each, preparation_context, short_of_pages};
@@ -144,7 +144,7 @@ fn upload_padded_vocab<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: 
 
 /// What every layout stores beside its layers: the vocabulary matrices, the final norm and the
 /// RoPE tables, whose rows the threads compute.
-// TODO(rusty-bends-overhaul): a RoPE table holds one row per position its span has room for.
+// TODO(proof #1217): a RoPE table holds one row per position its span has room for.
 pub(super) fn upload_shared<'env>(
     pool: &Pool<'_, 'env>,
     store: &'env SafetensorsStore,
@@ -188,7 +188,7 @@ fn matrix<'a>(store: &'a SafetensorsStore, key: &str, shape: [u64; 2]) -> Result
 }
 
 /// Refuses a checkpoint with matrices this engine does not read, before the card is asked for.
-// TODO(rusty-bends-overhaul): every matrix that `upload_layer` reads is one of these.
+// TODO(proof #1217): every matrix that `upload_layer` reads is one of these.
 pub(super) fn check_matrices(model_dir: &Path, prefix: &str) -> std::result::Result<(), String> {
     let store = SafetensorsStore::open(model_dir).map_err(|e| format!("open safetensors: {e}"))?;
     let layers = (0..N_LAYERS).flat_map(|l| DENSE.map(|(name, n, k)| (format!("{prefix}layers.{l}.{name}.weight"), [n.into(), k.into()])));
@@ -208,7 +208,7 @@ const DRAFT_HEAD: &str = "draft_lm_head";
 /// copied from the checkpoint or the cache as it is lies in mapped files. `fp8`: the files of a load with FP8
 /// weights; `coded`: the checkpoint's matrices are FP8, so every one that is not in the cache is decoded;
 /// `threads`: [`load_threads`](crate::engine::direct_load::packing::load_threads).
-// TODO(rusty-bends-overhaul): every copy of a weight matrix that a load makes in memory is part of a step.
+// TODO(proof #1217): every copy of a weight matrix that a load makes in memory is part of a step.
 pub(super) fn host_steps(fp8: Option<&Fp8Files>, coded: bool, drafter: Drafter, threads: usize) -> Vec<crate::hostmem::Stage> {
     let step = |what, scratch| crate::hostmem::Stage { what, keeps: 0, scratch };
     // (every checkpoint has its readout in BF16)
@@ -237,7 +237,7 @@ pub(super) fn load_fp8_files(
 /// (`[N_KV_HEADS * 128, K]`) go into `[even 0..63, odd 64..127]` lane order, so
 /// the sums of `PV256` feed `v_convert_f32_to_bf16_all_b` of the kernels that gate them directly, with
 /// zero extra deinterleave kernel.
-// TODO(rusty-bends-overhaul): prove v_lane_row is a bijection on rows within each
+// TODO(proof #1217): prove v_lane_row is a bijection on rows within each
 // 128-row KV head that maps row i -> 2*i and row 64+i -> 2*i+1 for i in 0..64.
 fn v_lane_row(r: usize) -> usize {
     let head = HEAD_DIM as usize;
@@ -262,7 +262,7 @@ fn upload_v_lanes<'env>(pool: &Pool<'_, 'env>, name: &str, dst: Span, src: impl 
 
 // Single and batched attention use different KV layouts but store the same weights;
 // single-lane paired-V sets `permute_v_lanes = true` after quantization (preserving `--fp8-cache`).
-// TODO(rusty-bends-overhaul): K and V partition the projection span at the resolved element size.
+// TODO(proof #1217): K and V partition the projection span at the resolved element size.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn upload_layer<'env, S>(
     pool: &Pool<'_, 'env>,
@@ -445,7 +445,7 @@ struct Lbf16Spec<'a> {
 /// Returns barrier node IDs (all emitted `tile_join` nodes if any, else the last <=2
 /// `lbf16_4e` TPC nodes dominating both ping-pong bank chains) so the next non-`lbf16_4e`
 /// TPC node cannot interleave with `Cache::Resident` launches.
-// TODO(rusty-bends-overhaul): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
+// TODO(proof #1217): every prior TPC in prev_tpc precedes tpc_0 (Prefetch), tpc_0
 // precedes every subsequent lbf16_4e TPC (Resident), and the returned barrier dominates all
 // lbf16_4e TPC nodes of this group.
 #[allow(clippy::too_many_arguments)]
@@ -1308,7 +1308,7 @@ const fn alone(c: usize, quads: usize) -> bool {
 }
 
 /// The programs that read the keys up to `end`, of a layer with the first `quads` quads and the single chunks `single`.
-// TODO(rusty-bends-overhaul): every page of keys below `end` is read by one program, and the chunks ascend.
+// TODO(proof #1217): every page of keys below `end` is read by one program, and the chunks ascend.
 fn chunk_runs(end: u32, quads: usize, single: impl Fn(usize) -> bool, mut run: impl FnMut(ChunkRun)) {
     let mut c = 0;
     while c / DECODE_QUAD_CHUNKS < quads && MG_GRID.group_pages(end, c + DECODE_QUAD_CHUNKS - 1) > 0 {
@@ -1547,7 +1547,7 @@ impl<'a> StepViews<'a> {
 
     /// Of a drafted block of each of `lanes`, whose rows lie one lane behind the other in the buffers of
     /// `all`; `wide`: the kernels over so many rows.
-    // TODO(rusty-bends-overhaul): the rows of `all` are those of `lanes`, each once and in their order.
+    // TODO(proof #1217): the rows of `all` are those of `lanes`, each once and in their order.
     pub(super) fn joint([one, wide]: [Slots; 2], all: &'a ModelLayout, lanes: &'a [ModelLayout], outs: [Span; PF_SWA_FUSED]) -> Self {
         let mut whole = DecodeView::new(true, wide, all);
         whole.t = ROWS * lanes.len() as u32;
@@ -1555,7 +1555,7 @@ impl<'a> StepViews<'a> {
     }
 
     /// Where the attention's output goes at `window`'s place in a program: of all rows, and of each lane.
-    // TODO(rusty-bends-overhaul): the lanes' parts are disjoint and fill the whole.
+    // TODO(proof #1217): the lanes' parts are disjoint and fill the whole.
     fn attention_out(&self, window: Option<usize>) -> Result<(Span, Vec<Span>)> {
         let of = |v: &DecodeView| f8_in(v.f8, |a| a.ao, v.ao_flat);
         let Some(whole) = window.and_then(|idx| self.outs.map(|outs| outs[idx])) else {
@@ -1573,6 +1573,12 @@ impl<'a> StepViews<'a> {
 }
 
 impl DecodeView {
+    /// The query rows of each KV head.
+    fn head_queries(&self) -> Result<[Span; N_KV_HEADS as usize]> {
+        let bytes = u64::from(self.q_rows) * u64::from(HEAD_DIM) * 2;
+        Ok([self.q_grouped.subspan(0, bytes)?, self.q_grouped.subspan(bytes, bytes)?])
+    }
+
     fn new(block: bool, slots: Slots, layout: &ModelLayout) -> Self {
         if block {
             let sc = &layout.block;
@@ -1681,7 +1687,7 @@ impl DecodeView {
     }
 }
 
-// TODO(rusty-bends-overhaul): the last verified position is inside the allocated KV cache.
+// TODO(proof #1217): the last verified position is inside the allocated KV cache.
 fn verifier_end(base: u32, max_kv: u32) -> Result<u32> {
     let end = base.checked_add(ROWS).filter(|&e| e <= max_kv)
         .ok_or("verifier block exceeds target context")?;
@@ -2003,35 +2009,32 @@ fn append_decode_pre_nodes(
 #[allow(clippy::too_many_arguments)]
 fn append_decode_swa_nodes(
     nodes: &mut Vec<Node>,
-    b: &DagBinder<'_>,
+    b: &impl row_pipe::RowBinder,
     rk: &RowPageKernels<'_>,
     views: &StepViews<'_>,
     layer: usize,
     idx_in_group: usize,
 ) -> Result<()> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.swa_scores[idx_in_group..=idx_in_group])?;
     for (v, layout) in &views.lanes {
         let (ls, pg) = (&layout.layers[layer], &layout.pages);
-        for head in 0..N_KV_HEADS as usize {
-            pipe.unit(b, nodes, &RowUnit {
-                queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                keys: ls.k_swa_head(head)?,
-                key_rows: SWA_RING,
-                values_pair: ls.v_cache,
-                partial: pg.decode_swa_part_unit(idx_in_group, v.q_rows, head)?,
-                stats: pg.decode_swa_stats_unit(idx_in_group, v.q_rows, head)?,
-                mask: RowMask::Ring {
-                    cursor: v.cursor,
-                    block_t: v.t,
-                    t0: 0,
-                    window: SLIDING_WINDOW,
-                    ring: SWA_RING,
-                },
-                block: v.table,
-            }, None, None)?;
-        }
+        pipe.run(b, nodes, &RowRun {
+            queries: &v.head_queries()?,
+            keys: &[ls.k_swa_head(0)?, ls.k_swa_head(1)?],
+            values: &[ls.v_cache],
+            key_rows: SWA_RING,
+            partial: pg.decode_swa_part_view(idx_in_group, v.q_rows)?,
+            stats: pg.decode_swa_stats_view(idx_in_group, v.q_rows)?,
+            mask: RowMask::Ring {
+                cursor: v.cursor,
+                block_t: v.t,
+                t0: 0,
+                window: SLIDING_WINDOW,
+                ring: SWA_RING,
+            },
+            block: v.table,
+        }, |_| Ok(()))?;
     }
     pipe.finish(nodes);
     Ok(())
@@ -2204,7 +2207,7 @@ fn append_decode_post_nodes(
 /// from `layout.layers[layer]` (`src = Some((layer, chunk))`) or from the eDMA staging buffer
 /// (`src = None`), and folding online into `(decode_ao_acc, decode_stats_acc)`.
 fn decode_chunk_nodes(
-    b: &DagBinder<'_>,
+    b: &impl row_pipe::RowBinder,
     rk: &RowPageKernels<'_>,
     views: &StepViews<'_>,
     src: Option<(usize, usize)>,
@@ -2212,37 +2215,28 @@ fn decode_chunk_nodes(
     first: bool,
 ) -> Result<Vec<Node>> {
     let (v, pg) = (&views.all.0, &views.all.1.pages);
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
-    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores[..1])?;
     let mut nodes = Vec::with_capacity(views.lanes.len() * (pages * N_KV_HEADS as usize * 3 + 1));
-    for page in 0..pages {
-        for (v, layout) in &views.lanes {
-            let pg = &layout.pages;
-            let (cursor, values_pair) = match src {
-                Some((l, c)) => (pg.group_cursor(c)?, layout.layers[l].v_page(c, page)?),
-                None => (pg.stage_cursor_scalar()?, pg.stage_v_page(page)?),
-            };
-            for head in 0..N_KV_HEADS as usize {
-                pipe.unit(b, &mut nodes, &RowUnit {
-                    queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                    keys: match src {
-                        Some((l, c)) => layout.layers[l].k_page(c, head, page)?,
-                        None => pg.stage_k_page(head, page)?,
-                    },
-                    key_rows: PF_PAGE,
-                    values_pair,
-                    partial: pg.decode_part_unit(0, v.q_rows, page, head)?,
-                    stats: pg.decode_stats_unit(0, v.q_rows, page, head)?,
-                    mask: RowMask::Causal {
-                        cursor,
-                        block_t: v.t,
-                        coff: 0,
-                        pbase: page as u32 * PF_PAGE,
-                    },
-                    block: v.table,
-                }, None, None)?;
+    for (v, layout) in &views.lanes {
+        let pg = &layout.pages;
+        let units = (0..pages).flat_map(|page| [(page, 0), (page, 1)]);
+        let (cursor, keys, values) = match src {
+            Some((l, c)) => {
+                let ls = &layout.layers[l];
+                (pg.group_cursor(c)?, units.map(|(p, h)| ls.k_page(c, h, p)).collect::<Result<Vec<_>>>()?, (0..pages).map(|p| ls.v_page(c, p)).collect::<Result<Vec<_>>>()?)
             }
-        }
+            None => (pg.stage_cursor_scalar()?, units.map(|(p, h)| pg.stage_k_page(h, p)).collect::<Result<_>>()?, (0..pages).map(|p| pg.stage_v_page(p)).collect::<Result<_>>()?),
+        };
+        pipe.run(b, &mut nodes, &RowRun {
+            queries: &v.head_queries()?,
+            keys: &keys,
+            values: &values,
+            key_rows: PF_PAGE,
+            partial: pg.decode_part_view(0, v.q_rows, pages)?,
+            stats: pg.decode_stats_view(0, v.q_rows, pages)?,
+            mask: RowMask::Causal { cursor, block_t: v.t, coff: 0, pbase: 0 },
+            block: v.table,
+        }, |_| Ok(()))?;
     }
     pipe.finish(&mut nodes);
     for (v, layout) in &views.lanes {
@@ -2372,6 +2366,72 @@ fn adjoined(whole: Span, parts: &[Span]) -> Result<Span> {
     Ok(whole.subspan(first.address() - whole.address(), bytes)?)
 }
 
+/// What the program of four chunks writes more than once.
+fn decode_quad_reuse(v: &DecodeView, pg: &PagesScratch) -> Result<Vec<Span>> {
+    Ok([&pg.decode_scores[..], &pg.decode_probs, &[pg.decode_ao_acc_view(v.q_rows)?, pg.decode_stats_acc_view(v.q_rows)?]].concat())
+}
+
+/// The operations of [`prepare_decode_quad_dag`].
+fn decode_quad_nodes(
+    b: &impl row_pipe::RowBinder,
+    rk: &RowPageKernels<'_>,
+    v: &DecodeView,
+    layout: &ModelLayout,
+    layer: usize,
+    c0: usize,
+) -> Result<Vec<Node>> {
+    let (pg, ls) = (&layout.pages, &layout.layers[layer]);
+    let (ao_acc, st_acc) = (pg.decode_ao_acc_view(v.q_rows)?, pg.decode_stats_acc_view(v.q_rows)?);
+    let queries = v.head_queries()?;
+    let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?.with_places(&pg.row_scores)?;
+    let mut nodes = Vec::with_capacity(DECODE_QUAD_CHUNKS * (PF_PAGES * N_KV_HEADS as usize * 3 + 1));
+    let mut prev_combine: Option<usize> = None;
+    let emit_combine = |nodes: &mut Vec<Node>, prev: &mut Option<usize>, slot_i: usize| -> Result<()> {
+        let comb_id = nodes.len();
+        let first = c0 == 0 && slot_i == 0;
+        nodes.push(Node {
+            op: row_pipe::combine_vp_acc(
+                b,
+                rk,
+                v.q_rows,
+                N_KV_HEADS,
+                PF_PAGES as u32,
+                first,
+                pg.decode_part_view(slot_i, v.q_rows, PF_PAGES)?,
+                pg.decode_stats_view(slot_i, v.q_rows, PF_PAGES)?,
+                ao_acc,
+                st_acc,
+            )?,
+            after: (*prev).into_iter().collect(),
+        });
+        *prev = Some(comb_id);
+        Ok(())
+    };
+    for i in 0..DECODE_QUAD_CHUNKS {
+        let chunk = c0 + i;
+        let keys = (0..PF_PAGES).flat_map(|p| [(p, 0), (p, 1)]).map(|(p, h)| ls.k_page(chunk, h, p)).collect::<Result<Vec<_>>>()?;
+        let values = (0..PF_PAGES).map(|p| ls.v_page(chunk, p)).collect::<Result<Vec<_>>>()?;
+        pipe.run(b, &mut nodes, &RowRun {
+            queries: &queries,
+            keys: &keys,
+            values: &values,
+            key_rows: PF_PAGE,
+            partial: pg.decode_part_view(i, v.q_rows, PF_PAGES)?,
+            stats: pg.decode_stats_view(i, v.q_rows, PF_PAGES)?,
+            mask: RowMask::Causal { cursor: pg.group_cursor(chunk)?, block_t: v.t, coff: 0, pbase: 0 },
+            block: v.table,
+        }, |nodes| {
+            // Chunk `i`'s first launch releases chunk `i - 1`'s last products without an MME
+            // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
+            if i > 0 { emit_combine(nodes, &mut prev_combine, i - 1)?; }
+            Ok(())
+        })?;
+    }
+    pipe.finish(&mut nodes);
+    emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;
+    Ok(nodes)
+}
+
 /// One direct in-place 4-chunk decode DAG for full layer `layer`, chunks `c0..c0 + DECODE_QUAD_CHUNKS`:
 /// zero K/V staging, alternates two SRAM `(ao_part, stats)` chunk buffers so chunk `i`'s
 /// `combine_vp_acc` runs completely in parallel with chunk `i + 1`'s `Q K^T`, `softmax`, and `P V`.
@@ -2386,76 +2446,10 @@ fn prepare_decode_quad_dag(
     layer: usize,
     c0: usize,
 ) -> Result<PreparedDag> {
-    let pg = &layout.pages;
-    let ls = &layout.layers[layer];
-    let ao_acc = pg.decode_ao_acc_view(v.q_rows)?;
-    let st_acc = pg.decode_stats_acc_view(v.q_rows)?;
-    let reuse = vec![
-        pg.decode_scores[0],
-        pg.decode_scores[1],
-        pg.decode_probs[0],
-        pg.decode_probs[1],
-        ao_acc,
-        st_acc,
-    ];
-    let q_head_bytes = u64::from(v.q_rows) * u64::from(HEAD_DIM) * 2;
+    let reuse = decode_quad_reuse(v, &layout.pages)?;
     let what = format!("decode_quad(t={},l={},c0={})", v.t, layer, c0);
     Ok(session.prepare_tiled_windows_reusing(&reuse, |b| {
-        let mut pipe = RowPipeline::new(rk, v.q_rows, HEAD_DIM, pg.decode_scores, pg.decode_probs)?;
-        let mut nodes = Vec::with_capacity(DECODE_QUAD_CHUNKS * (PF_PAGES * N_KV_HEADS as usize * 3 + 1));
-        let mut prev_combine: Option<usize> = None;
-        let emit_combine = |nodes: &mut Vec<Node>, prev: &mut Option<usize>, slot_i: usize| -> Result<()> {
-            let comb_id = nodes.len();
-            let first = c0 == 0 && slot_i == 0;
-            nodes.push(Node {
-                op: row_pipe::combine_vp_acc(
-                    b,
-                    rk,
-                    v.q_rows,
-                    N_KV_HEADS,
-                    PF_PAGES as u32,
-                    first,
-                    pg.decode_part_view(slot_i, v.q_rows, PF_PAGES)?,
-                    pg.decode_stats_view(slot_i, v.q_rows, PF_PAGES)?,
-                    ao_acc,
-                    st_acc,
-                )?,
-                after: (*prev).into_iter().collect(),
-            });
-            *prev = Some(comb_id);
-            Ok(())
-        };
-        for i in 0..DECODE_QUAD_CHUNKS {
-            let chunk = c0 + i;
-            let cur_span = pg.group_cursor(chunk)?;
-            for page in 0..PF_PAGES {
-                let v_page = ls.v_page(chunk, page)?;
-                for head in 0..N_KV_HEADS as usize {
-                    pipe.unit(b, &mut nodes, &RowUnit {
-                        queries: v.q_grouped.subspan(head as u64 * q_head_bytes, q_head_bytes)?,
-                        keys: ls.k_page(chunk, head, page)?,
-                        key_rows: PF_PAGE,
-                        values_pair: v_page,
-                        partial: pg.decode_part_unit(i, v.q_rows, page, head)?,
-                        stats: pg.decode_stats_unit(i, v.q_rows, page, head)?,
-                        mask: RowMask::Causal {
-                            cursor: cur_span,
-                            block_t: v.t,
-                            coff: 0,
-                            pbase: page as u32 * PF_PAGE,
-                        },
-                        block: v.table,
-                    }, None, None)?;
-                    // Chunk `i`'s first unit releases chunk `i - 1`'s final P V without an MME
-                    // bubble; emit chunk `i - 1`'s combine immediately so it overlaps chunk `i`.
-                    if i > 0 && page == 0 && head == 0 {
-                        emit_combine(&mut nodes, &mut prev_combine, i - 1)?;
-                    }
-                }
-            }
-        }
-        pipe.finish(&mut nodes);
-        emit_combine(&mut nodes, &mut prev_combine, DECODE_QUAD_CHUNKS - 1)?;
+        let nodes = decode_quad_nodes(b, rk, v, layout, layer, c0)?;
         Ok(direct_trace::thin(direct_trace::edges(b, nodes, &reuse, &[], &what)?, direct_trace::skip()?))
     }).map_err(|e| preparation_context(e, |e| format!("{what} prep: {e}")))?)
 }
@@ -2758,7 +2752,7 @@ pub(super) enum Stream {
 
 impl Stream {
     /// The layers whose K/V rows it reads, and those whose it writes.
-    // TODO(rusty-bends-overhaul): no program of a prompt pair but the pages of a full-attention layer
+    // TODO(proof #1217): no program of a prompt pair but the pages of a full-attention layer
     // touches any other layer's rows.
     pub(super) fn rows(self) -> [Option<usize>; 2] {
         match self {
@@ -3875,7 +3869,7 @@ fn prepare_prefill_pair_dags(
     let skip = direct_trace::skip()?;
     // The pool: one tile's inputs of the dense products, behind them the other tile's (`s6`) or the window slots, and at the end
     // both tiles' gated attention outputs, which one program leaves for the next, behind the slots of the page programs between.
-    // TODO(rusty-bends-overhaul): no two of these overlap that are live at once.
+    // TODO(proof #1217): no two of these overlap that are live at once.
     let tiles = [
         (pf_a_hbm, fp8_a_hbm, pg.pf_swa_part[0], pg.pf_swa_stats[0]),
         (layout.prefill_b, layout.fp8.map(|f| f.prefill_b), pg.pf_swa_part_b, pg.pf_swa_stats_b),
@@ -3995,9 +3989,35 @@ fn prepare_prefill_pair_dags(
 ///   programs between the pairs;
 /// - prefill full attention (disjoint pf_pages DAGs): scores/weights, two slots of BF16 values in 32 MiB
 ///   [0..32M), three of FP8 values in 36 MiB [0..36M);
-/// - decode attention (all decode DAGs, disjoint from prefill): 22.25 MiB [0..22.25M) scores/probs/partials/stats.
+/// - decode attention (disjoint from prefill): 22.25 MiB for scores, probabilities and partials,
+///   plus the scores of four chunks and three window layers. LBF16 shares space with unpacked weights as below.
 /// Every class runs alone, so a batched layout's decode slots may alias the pool's start as well.
 pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> Result<ResidentBuffer> {
+    let sram = session.alloc_sram_aligned(sram_pool_bytes(layout), 128)?;
+    assign_sram(sram.span(), layout)?;
+    Ok(sram)
+}
+
+/// The bytes of the pool of [`place_sram`].
+// TODO(proof #1217): the pool holds every class of programs, and is at most the SRAM of the card.
+fn sram_pool_bytes(layout: &ModelLayout) -> u64 {
+    let dense = match &layout.fp8 {
+        Some(f) => 2 * f.prefill.nrm_a.bytes() + f.prefill.act.bytes() + 3 * f.prefill.ao.bytes() + PfSlots::total(SWA_RING, layout.values8),
+        None => 2 * layout.prefill.nrm_a.bytes() + layout.prefill.mlp_act.bytes() + 3 * layout.prefill.ao_flat.bytes(),
+    };
+    // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA scores/probs/part[0]/stats[0] and the
+    // place of one window layer's joined scores: 50,233,344 B <= 50,329,600 B stock SRAM.
+    let pg = &layout.pages;
+    let lbf16 = if layout.lbf16.is_some() {
+        2 * LBF16_BANK_BYTES + 4 * PagesScratch::DECODE_SLOT_BYTES + pg.decode_swa_part[0].bytes() + pg.decode_swa_stats[0].bytes() + PagesScratch::SWA_SCORES_BYTES
+    } else {
+        0
+    };
+    (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense).max(lbf16)
+}
+
+/// Points `layout` into `sram`, the pool of [`place_sram`].
+fn assign_sram(sram: Span, layout: &mut ModelLayout) -> Result<()> {
     let (sz_nrm, sz_act, sz_ao) = match &layout.fp8 {
         Some(f) => (f.prefill.nrm_a.bytes(), f.prefill.act.bytes(), f.prefill.ao.bytes()),
         None => (
@@ -4006,25 +4026,14 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
             layout.prefill.ao_flat.bytes(),
         ),
     };
-    let window = if layout.fp8.is_some() { PfSlots::total(SWA_RING, layout.values8) } else { 0 };
-    let dense_sram = sz_nrm * 2 + sz_act + sz_ao * 3 + window;
     let ds = PagesScratch::DECODE_SLOT_BYTES;
     let dp = layout.pages.decode_ao_part[0].bytes();
     let dst = layout.pages.decode_stats[0].bytes();
     let swp = layout.pages.decode_swa_part[0].bytes();
     let sws = layout.pages.decode_swa_stats[0].bytes();
-    // LBF16 decode needs 2 x 19.5 MiB ping-pong banks [0..39M) disjoint from decode SWA
-    // scores/probs/part[0]/stats[0] [39..47.75M) = 50,069,504 B <= 50,329,600 B stock SRAM.
-    let lbf16_sram = if layout.lbf16.is_some() {
-        2 * LBF16_BANK_BYTES + 4 * ds + swp + sws
-    } else {
-        0
-    };
-    let total_sram = (44 * (1u64 << 20) + 512 * (1u64 << 10)).max(dense_sram).max(lbf16_sram);
-    let sram = session.alloc_sram_aligned(total_sram, 128)?;
     let mut off = 0u64;
     let mut take = |len: u64| -> Result<Span> {
-        let sp = sram.span().subspan(off, len)?;
+        let sp = sram.subspan(off, len)?;
         off += len;
         Ok(sp)
     };
@@ -4048,20 +4057,21 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
     let mut pf_off = 0u64;
     layout.pages.pf_slots = PfSlots::new(PF_PAGE, layout.values8, |len| {
         pf_off += len;
-        Ok(sram.span().subspan(pf_off - len, len)?)
+        Ok(sram.subspan(pf_off - len, len)?)
     })?;
 
     if let Some(lb) = layout.lbf16.as_mut() {
-        // LBF16 decode SRAM map (47.75 MiB):
+        // LBF16 decode SRAM map (47.75 MiB plus 160 KiB):
         // - [0..39.0 MiB): 2 x 19.5 MiB LBF16 ping-pong banks (decode pre+swa & post DAGs)
-        // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0] (100% disjoint)
-        // - [0..12.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
-        // TODO(rusty-bends-overhaul): LBF16 decode banks [0..39 MiB) are strictly disjoint from
-        // decode_scores/probs/swa_part[0]/swa_stats[0] [39..47.75 MiB), and full-attention
-        // decode_ao_part/stats [0..12 MiB) are disjoint from decode_scores/probs [39..47 MiB).
+        // - [39.0..47.75 MiB): decode_scores/probs + decode_swa_part[0]/stats[0]
+        // - [47.75 MiB..47.75 MiB + 160 KiB): joined window scores
+        // - [0..16.0 MiB) aliased by full-attention chunk/quad DAGs (which never touch LBF16 banks)
+        // TODO(proof #1217): LBF16 decode banks [0..39 MiB) are strictly disjoint from
+        // the window scratch above 39 MiB, and full-attention
+        // decode_ao_part/stats/row_scores [0..16 MiB) are disjoint from decode_scores/probs [39..47 MiB).
         let mut lb_off = 0u64;
         let mut take_lb = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(lb_off, len)?;
+            let sp = sram.subspan(lb_off, len)?;
             lb_off += len;
             Ok(sp)
         };
@@ -4070,19 +4080,23 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_probs = [take_lb(ds)?, take_lb(ds)?];
         layout.pages.decode_swa_part[0] = take_lb(swp)?;
         layout.pages.decode_swa_stats[0] = take_lb(sws)?;
+        // (the unpacked weights leave one window layer to a program, so the other two places are never used)
+        layout.pages.swa_scores[0] = take_lb(PagesScratch::SWA_SCORES_BYTES)?;
         let mut full_off = 0u64;
         let mut take_full = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(full_off, len)?;
+            let sp = sram.subspan(full_off, len)?;
             full_off += len;
             Ok(sp)
         };
         layout.pages.decode_ao_part = [take_full(dp)?, take_full(dp)?, take_full(dp)?, take_full(dp)?];
         layout.pages.decode_stats = [take_full(dst)?, take_full(dst)?, take_full(dst)?, take_full(dst)?];
+        let rs = PagesScratch::ROW_SCORES_BYTES;
+        layout.pages.row_scores = [take_full(rs)?, take_full(rs)?, take_full(rs)?, take_full(rs)?];
     } else {
-        // Alias [0..22.25 MiB) for decode attention (scores, probs, 4-chunk partials/stats, 3-layer SWA partials/stats).
+        // The joined scores follow the 22.25 MiB of per-head scores, probabilities and partials.
         let mut dec_off = 0u64;
         let mut take_dec = |len: u64| -> Result<Span> {
-            let sp = sram.span().subspan(dec_off, len)?;
+            let sp = sram.subspan(dec_off, len)?;
             dec_off += len;
             Ok(sp)
         };
@@ -4092,8 +4106,11 @@ pub(super) fn place_sram(session: &mut DagSession, layout: &mut ModelLayout) -> 
         layout.pages.decode_stats = [take_dec(dst)?, take_dec(dst)?, take_dec(dst)?, take_dec(dst)?];
         layout.pages.decode_swa_part = [take_dec(swp)?, take_dec(swp)?, take_dec(swp)?];
         layout.pages.decode_swa_stats = [take_dec(sws)?, take_dec(sws)?, take_dec(sws)?];
+        let (rs, ss) = (PagesScratch::ROW_SCORES_BYTES, PagesScratch::SWA_SCORES_BYTES);
+        layout.pages.row_scores = [take_dec(rs)?, take_dec(rs)?, take_dec(rs)?, take_dec(rs)?];
+        layout.pages.swa_scores = [take_dec(ss)?, take_dec(ss)?, take_dec(ss)?];
     }
-    Ok(sram)
+    Ok(())
 }
 
 /// Zero all K/V cache spans once at startup using an 8 MiB zero tile in SRAM via stock eDMA
@@ -4183,7 +4200,7 @@ fn pf_pair_programs<'a>(
 
 /// Puts `embeds` in the place of rows of the tile at `at`, which has `most`: `(row, values)`, in order.
 /// Rows that follow each other go up in one piece.
-// TODO(rusty-bends-overhaul): every row lands at its own place in the tile, and none outside it.
+// TODO(proof #1217): every row lands at its own place in the tile, and none outside it.
 fn upload_rows(session: &mut DagSession, hbm: ResidentBuffer, at: u64, most: u32, embeds: &[(u32, &[u16])]) -> Result<()> {
     for (first, bytes) in row_pieces(most, embeds)? {
         session.upload_range(hbm, at + u64::from(first) * u64::from(HIDDEN) * 2, &bytes)?;
@@ -4354,7 +4371,7 @@ impl ResidentModel {
     /// every layout). `drafter`: the DFlash2 drafter to lay out and prepare, if any.
     /// `for_calibrate`: also prepare per-layer block DAGs for FP8 calibration.
     /// `beside`: HBM bytes the caller allocates from the session after the load.
-    // TODO(rusty-bends-overhaul): prove a drafter is never prepared without the block
+    // TODO(proof #1217): prove a drafter is never prepared without the block
     // verifier, and that the block programs touch no drafter span.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_and_load_mode(
@@ -4476,7 +4493,7 @@ impl ResidentModel {
             preflight_lbf16_weights(&files.model, model_dir, spec, no_cache)?;
         }
 
-        // TODO(rusty-bends-overhaul): the arena is the tapped layout plus the
+        // TODO(proof #1217): the arena is the tapped layout plus the
         // readers' workspace, and the layout is allocated first, in one piece.
         let retain = super::taps::retain_for(tapping.plan.as_ref(), tapping.capture)
             .or_else(|| retain_for_verify.then_some(super::layout::Retain::all(None)));
@@ -4766,7 +4783,7 @@ impl ResidentModel {
             let lease = tapping.lease.expect("Rapid supplied the active owner lease");
             use crate::engine::rapid_family;
             let pairs = model.prefill_pair_dags.is_some();
-            // TODO(rusty-bends-overhaul): a generation reset invalidates every program, so replace all handles before replay.
+            // TODO(proof #1217): a generation reset invalidates every program, so replace all handles before replay.
             if model.block_plan.is_some() || model.calib_dags.is_some() || model.draft_dags.is_some()
                 || model.steer.is_some() || model.taps.is_some() || model.pending_taps.is_some() {
                 c.closing("error");
@@ -4825,7 +4842,7 @@ impl ResidentModel {
     /// Prepares programs that read the chunks past [`INPLACE_CHUNKS`] in place for the decode steps, as many as the
     /// command pages everything else of the load has left hold: first the quads, from the shortest context up, since
     /// one saves every longer step its four copies; then the chunks that a step reads behind its last quad.
-    // TODO(rusty-bends-overhaul): called behind everything else a load prepares, so it takes no page anything needs,
+    // TODO(proof #1217): called behind everything else a load prepares, so it takes no page anything needs,
     // and a want of pages never fails a load.
     pub(super) fn fill_in_place(&mut self, before: impl Fn() -> std::result::Result<(), String>) -> Result<()> {
         let Some((texts, handles, slots)) = self.later.take() else { return Ok(()) };
@@ -5008,7 +5025,7 @@ impl ResidentModel {
 
     /// Upload what the programs of a block read from the host: its tokens, the position of its first row, and where its rows stand
     /// and what they see.
-    // TODO(rusty-bends-overhaul): the three spans lie one behind the other with nothing between them but the padding of their lines.
+    // TODO(proof #1217): the three spans lie one behind the other with nothing between them but the padding of their lines.
     fn put_block(&mut self, block: &BlockRows, base: u32) -> Result<()> {
         let sc = &self.layout.block;
         let (tokens, table) = (block.tokens.map(|t| (t as i32).to_le_bytes()), block.table());
@@ -5380,7 +5397,7 @@ impl ResidentModel {
 
     /// The token after row `row` of `rows`, whose input stands at `pos`: from the row's list, or from the row itself where
     /// the list does not decide it.
-    // TODO(rusty-bends-overhaul): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
+    // TODO(proof #1217): stride over whole padded rows, but only expose the vocabulary to the target sampler. A
     // list and the row read in its place are the same row of the same pass.
     fn pick_row(&mut self, rows: Span, row: usize, list: Option<&[u8]>, pick: &super::sample::Choice, pos: u32) -> Result<u32> {
         if let Some(id) = list.map(|l| pick.listed(l, pos)).transpose()?.flatten() {
@@ -5665,6 +5682,85 @@ mod exact_tests {
                 assert_eq!(all.iter().map(|s| s.bytes()).sum::<u64>(), PfSlots::total(keys, n == PF_SLOTS8));
                 assert!(all.iter().enumerate().all(|(i, s)| all[..i].iter().all(|o| !o.overlaps(*s))));
             }
+        }
+    }
+
+    /// The attention of a writing step passes the SDK's check of every program shape: the three window layers of a group, a chunk
+    /// beside a window layer, a chunk of one to four pages, and four chunks. One launch then does what a page and head each did,
+    /// in a step of one row; a drafted block keeps a launch for each.
+    #[test]
+    fn the_attention_of_a_writing_step_passes_the_check_of_a_load() {
+        use crate::engine::{direct_pages::row_pipe::HostBinder, muse_glimmer::direct::layout::{Formats, WeightMode}};
+        let launches = |nodes: &[Node]| nodes.iter().filter(|n| matches!(&n.op, Operation::Tpc(_))).count();
+        // A window layer reads what the layers before it made, so in a load all of it waits for their products.
+        let append = |nodes: &mut Vec<Node>, b: &HostBinder, rk: &RowPageKernels<'_>, views: &StepViews<'_>, idx: usize| {
+            let start = nodes.len();
+            append_decode_swa_nodes(nodes, b, rk, views, idx, idx).unwrap();
+            let before: Vec<usize> = (0..start).filter(|&i| matches!(&nodes[i].op, Operation::Fp32(_))).collect();
+            for n in nodes[start..].iter_mut().filter(|n| matches!(&n.op, Operation::Gemm(_))) {
+                n.after.extend(before.iter().filter(|p| !n.after.contains(p)).copied().collect::<Vec<_>>());
+            }
+        };
+        let check = |b: &HostBinder, nodes: Vec<Node>, reuse: &[Span], what: &str| {
+            direct_trace::edges_by(|n| b.edges(n, reuse).map_err(|e| e.to_string()), nodes, &[], what)
+        };
+        // (as laid out, and as a load moves its scratch into the SRAM of the card)
+        for (weights, values8, moved) in [(WeightMode::Bf16, false), (WeightMode::Fp8, false), (WeightMode::Fp8, true), (WeightMode::Lbf16, false)]
+            .into_iter().flat_map(|(w, v)| [(w, v, false), (w, v, true)])
+        {
+            let mut layout = ModelLayout::build_for_ctx(0x1001_6000_8000_0000, 512 << 30, Drafter::resolve(true, false), Formats { weights, values8 }, None, 131_072).unwrap();
+            let mut owned = vec![g2cf_exec::arena::Arena::hbm(layout.base, layout.total_bytes).unwrap().backing()];
+            if moved {
+                let pool = sram_pool_bytes(&layout);
+                assert!(pool <= g2cf_exec::arena::SRAM_BYTES - g2cf_exec::arena::SCAL_BARRIER_BYTES, "{weights:?} weights need {pool} bytes of SRAM");
+                let sram = g2cf_exec::arena::Arena::sram(g2cf_exec::arena::SRAM_BYTES - g2cf_exec::arena::SCAL_BARRIER_BYTES)
+                    .unwrap().backing().subspan(0, pool).unwrap();
+                assign_sram(sram, &mut layout).unwrap();
+                owned.push(sram);
+            }
+            // The unpacked weights of LBF16 share the SRAM: a program of theirs holds one window layer, whose scratch lies beside them.
+            let banks = layout.lbf16.as_ref().filter(|_| moved).map(|lb| lb.sram_banks);
+            let fused = if banks.is_some() { 1 } else { PF_SWA_FUSED };
+            let pg = &layout.pages;
+            let window: Vec<Span> = [&pg.decode_scores[..], &pg.decode_probs, &pg.decode_swa_part[..fused], &pg.decode_swa_stats[..fused], &pg.swa_scores[..fused]].concat();
+            assert!(window.iter().enumerate().all(|(i, s)| window[..i].iter().chain(banks.iter().flatten()).all(|o| !o.overlaps(*s))), "{weights:?} {moved}");
+            let rk = RowPageKernels::on_host(values8);
+            let b = HostBinder::new(&owned).unwrap();
+            for block in [false, true] {
+                let what = format!("{weights:?} weights, FP8 values {values8}, in SRAM {moved}, block {block}");
+                let views = StepViews::one(block, Slots::default(), &layout);
+                let reuse = views.reuse();
+                let each = if block { N_KV_HEADS as usize } else { 1 };
+                let mut group = Vec::new();
+                for idx in 0..fused {
+                    append(&mut group, &b, &rk, &views, idx);
+                }
+                assert_eq!(launches(&group), fused * each, "{what}");
+                check(&b, group, &reuse, "window layers").unwrap_or_else(|e| panic!("{what}: {e}"));
+                for pages in 1..=PF_PAGES {
+                    let chunk = decode_chunk_nodes(&b, &rk, &views, Some((PF_SWA_FUSED, 0)), pages, true).unwrap();
+                    assert_eq!(launches(&chunk), 1 + if block { 2 * pages } else { 1 }, "{what}, {pages} pages");
+                    let own = [&reuse[..], &[views.all.1.pages.decode_ao_acc, views.all.1.pages.decode_stats_acc]].concat();
+                    check(&b, chunk, &own, "chunk").unwrap_or_else(|e| panic!("{what}, {pages} pages: {e}"));
+                }
+                let (v, pg) = (&views.all.0, &layout.pages);
+                let quad = decode_quad_nodes(&b, &rk, v, &layout, PF_SWA_FUSED, 0).unwrap();
+                assert_eq!(launches(&quad), DECODE_QUAD_CHUNKS * (1 + if block { 2 * PF_PAGES } else { 1 }), "{what}");
+                check(&b, quad, &decode_quad_reuse(v, pg).unwrap(), "four chunks").unwrap_or_else(|e| panic!("{what}: {e}"));
+            }
+            // The place of an earlier launch cannot be written again: this is what a load refused.
+            if banks.is_some() {
+                continue;
+            }
+            let mut same = layout.clone();
+            same.pages.swa_scores = [same.pages.swa_scores[0]; PF_SWA_FUSED];
+            let views = StepViews::one(false, Slots::default(), &same);
+            let mut group = Vec::new();
+            for idx in 0..2 {
+                append(&mut group, &b, &rk, &views, idx);
+            }
+            let again = [&views.reuse()[..], &same.pages.swa_scores[..1]].concat();
+            assert!(b.edges(group, &again).is_err(), "{weights:?}");
         }
     }
 

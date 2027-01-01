@@ -50,7 +50,7 @@ pub(super) const INTERVAL: usize = 2 * stagger::ROWS;
 /// Rows between two kept positions: a full pair of 256-row tiles, or two 512-row tiles, whether
 /// they run one layer apart (`tall_pairs`) or one after the other: every kept position is then
 /// the end of a part that wrote the odd bank, and so is a resume position.
-// TODO(rusty-bends-overhaul): every multiple of this below the last full pair of a prompt is
+// TODO(proof #1217): every multiple of this below the last full pair of a prompt is
 // the end of a prompt part, in the odd bank, for a pass that starts at another multiple.
 pub(super) fn kept_rows(tall: bool) -> usize {
     if tall {
@@ -63,7 +63,7 @@ pub(super) fn kept_rows(tall: bool) -> usize {
 /// the ladder behind it, so that a next turn that rewrites a few rows below the last kept
 /// position still resumes one or three pairs back, not from row 0), one at 4,096, where a cold
 /// read is cheap.
-// TODO(rusty-bends-overhaul): the reservation, the table and the command bill all use this
+// TODO(proof #1217): the reservation, the table and the command bill all use this
 // count for a layout of the same context.
 pub(super) const fn slots(long: bool) -> u64 {
     if long {
@@ -113,7 +113,7 @@ fn chunk_state(l: &Layout, slab: Span, slot: usize) -> Result<Vec<Span>> {
 
 /// The state the exact end keeps, when the last tile wrote bank `odd` and the next position is in a
 /// chunk of `slot`, in copy order.
-// TODO(rusty-bends-overhaul): the end holds every byte the next step reads: the convolution rows of
+// TODO(proof #1217): the end holds every byte the next step reads: the convolution rows of
 // its bank, the chunk's own slot, the copied K/V and the hidden row, each once.
 fn end_state(l: &Layout, slab: Span, odd: bool, slot: usize) -> Result<Vec<Span>> {
     let layers = l.geom.recurrent().count();
@@ -152,7 +152,7 @@ const PLAN_BASE: u64 = 0x1001_6000_8000_0000;
 
 /// The K/V fields a kept position copies, `(kind, offset, bytes)` in copy order. At 262,144
 /// positions the target's caches stay in place (`pinned`); at 4,096 every one is copied.
-// TODO(rusty-bends-overhaul): every attention cache of the target and of the drafter (none of
+// TODO(proof #1217): every attention cache of the target and of the drafter (none of
 // a seed) is either pinned in place inside `pinned_kv` at the full context or copied, and each
 // copied field lies inside the state, whole 128-byte lines, at the height of its ring.
 pub(super) fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
@@ -189,7 +189,7 @@ pub(super) fn copied_kv(l: &Layout) -> Result<Vec<(usize, u64, u64)>> {
         let kind = KINDS.iter().position(|k| name.ends_with(k)).ok_or("unknown K/V field")?;
         out.push((kind, f.offset, f.bytes));
     }
-    // TODO(rusty-bends-overhaul): a seed prefix holds every target cache and
+    // TODO(proof #1217): a seed prefix holds every target cache and
     // no drafter cache, so a seed and a K=0 request share one saved prefix.
     let drafter = if l.seed { 0 } else { l.geom.draft_layers };
     if l.seed == (l.geom.draft_layers > 0) || caches != 2 * (l.geom.attention.len() + drafter) {
@@ -211,7 +211,7 @@ pub(super) fn state_bytes(l: &Layout) -> Result<u64> {
 }
 
 /// Bytes of the prefix reservation: [`slots`] kept positions, then the exact end.
-// TODO(rusty-bends-overhaul): the reservation holds every slot and the end, whole lines.
+// TODO(proof #1217): the reservation holds every slot and the end, whole lines.
 pub(super) fn size(l: &Layout) -> Result<u64> {
     state_bytes(l)?
         .checked_mul(slots(l.long()))
@@ -245,7 +245,7 @@ pub(super) fn frame(l: &Layout, slab: Span, odd: bool, by_address: bool) -> Resu
 }
 
 /// The live state of a kept position whose last tile wrote bank `odd`, in copy order.
-// TODO(rusty-bends-overhaul): the spans are disjoint, inside the state, and none is a pinned
+// TODO(proof #1217): the spans are disjoint, inside the state, and none is a pinned
 // cache: a restore never writes a row the table says the card holds.
 pub(super) fn live(l: &Layout, slab: Span, odd: bool) -> Result<Vec<Span>> {
     let mut spans = frame(l, slab, odd, true)?;
@@ -275,7 +275,7 @@ fn h_final(l: &Layout, slab: Span) -> Result<Span> {
 
 /// The pinned caches of a long layout, as the rows prefix parking moves (`None` at 4,096
 /// positions: there every kept position holds all K/V).
-// TODO(rusty-bends-overhaul): the rows are every pinned cache, each whole 16,384-row chunks,
+// TODO(proof #1217): the rows are every pinned cache, each whole 16,384-row chunks,
 // and none of them is part of the live state a kept position copies.
 pub(super) fn rows(l: &Layout, slab: Span) -> Result<Option<Rows>> {
     if !l.long() {
@@ -306,12 +306,12 @@ fn pinned(l: &Layout, slab: Span, kind: &str) -> Result<Vec<Span>> {
 
 /// The same rows for host memory: a row of either cache holds every head of a position, and the
 /// values of FP8 lie permuted within 256 rows, those of BF16 within 128.
-// TODO(rusty-bends-overhaul): the lanes of a load name the same rows in the same order; `block` is a multiple of the rows the prep kernel permutes.
+// TODO(proof #1217): the lanes of a load name the same rows in the same order; `block` is a multiple of the rows the prep kernel permutes.
 pub(super) fn saved_rows(l: &Layout, slab: Span) -> Result<Option<Vec<SavedRows>>> {
     if !l.long() {
         return Ok(None);
     }
-    use crate::{engine::direct_pages::joint::Numbers, verified::{kv_vperm_rows, KvDtype}};
+    use crate::{engine::direct_pages::joint::Numbers, decisions::{kv_vperm_rows, KvDtype}};
     let [key, value] = l.kv_row();
     let values = if l.numbers() == Numbers::Bf16 { KvDtype::KvBf16 } else { KvDtype::KvFp8 };
     let saved = |kind: &str, row_bytes: u64, format: KvDtype| -> Result<SavedRows> {
@@ -503,12 +503,12 @@ impl Book {
         self.restored = restored;
     }
 
-    // TODO(rusty-bends-overhaul): the end covers only a verified common prefix with the
+    // TODO(proof #1217): the end covers only a verified common prefix with the
     // required context; at 262,144 positions the rows it does not copy are still the ones its
     // run wrote (no request has written a row below its end since). A longer prompt goes on from
     // the end where a cold read reaches the same K/V: from a full pair, or at 4,096 positions from
     // any row. The recurrence itself is the same however its rows are cut into tiles.
-    // TODO(rusty-bends-overhaul): rows written with one form of positions never resume a request
+    // TODO(proof #1217): rows written with one form of positions never resume a request
     // of the other.
     fn end_rows(&self, table: &PrefixCache, prompt: &[u32], need_full: bool, marks: &Marks) -> Option<(usize, usize, bool)> {
         let end = self.end.as_ref()?;
@@ -526,7 +526,7 @@ impl Book {
         let compatible = common == prompt.len()
             || (common.is_multiple_of(self.tile) && end.odd)
             || !(self.long || end.marks.pictures() || marks.pictures());
-        // TODO(rusty-bends-overhaul): no tile of the rest, with its padding, passes the context.
+        // TODO(proof #1217): no tile of the rest, with its padding, passes the context.
         let (mut pos, mut last) = (common, common);
         while pos < prompt.len() {
             let (w, rows) = super::runtime::one_tile(self.recurs, pos, prompt.len() - pos);
@@ -539,7 +539,7 @@ impl Book {
     /// Plan a request (after any parking, before its state is restored). `wanted`: it may reuse
     /// (`cache_prompt`); `spine`: it runs the drafter's context; `seed`: the load
     /// has no drafter.
-    // TODO(rusty-bends-overhaul): a request starts from at most one restored state, at a row
+    // TODO(proof #1217): a request starts from at most one restored state, at a row
     // before its last; a request that runs the drafter's context starts only from a state that
     // holds it; a request that may not reuse leaves no kept position behind.
     pub(super) fn begin(
@@ -566,7 +566,7 @@ impl Book {
             self.end_asked();
         }
         let ids: Vec<i32> = prompt.iter().map(|&t| t as i32).collect();
-        // TODO(rusty-bends-overhaul): a request that goes on from nothing does not from an end either.
+        // TODO(proof #1217): a request that goes on from nothing does not from an end either.
         let end = self.end_rows(table, prompt, spine, marks).map(|(rows, common, odd)| (if kind.wanted() { rows } else { 0 }, common, odd));
         if spine && !self.held_full {
             // kept without the drafter's context: start over, and keep this request's
@@ -612,7 +612,7 @@ impl Book {
     /// reports the copy with [`Self::captured`]. A planned position the part ended past, or
     /// ended at in a state a cold read does not reach there, is dropped alone (prompt parts of
     /// 1,024 rows end on every other boundary): the plan's other positions are still kept.
-    // TODO(rusty-bends-overhaul): a kept position is written only at its own boundary, from the
+    // TODO(proof #1217): a kept position is written only at its own boundary, from the
     // odd bank, behind a drained tile; a planned position the pass goes by unwritten is never
     // readable, and the others are still written in order.
     pub(super) fn part_done(&mut self, table: &mut PrefixCache, end: usize, odd: bool, eligible: bool) -> Option<usize> {
@@ -655,7 +655,7 @@ impl Book {
 
     /// An end that was only read ahead goes. (The end says so itself: at 4,096 positions it outlives the
     /// table, which then speaks of another prompt.)
-    // TODO(rusty-bends-overhaul): no request that may not go on from rows read ahead starts at such an end.
+    // TODO(proof #1217): no request that may not go on from rows read ahead starts at such an end.
     fn end_asked(&mut self) {
         self.end.take_if(|e| e.ahead);
     }
@@ -669,7 +669,7 @@ impl Book {
 
     /// The request ended (`ok`: without an error; its prompt rows up to the last drained tile
     /// are on the card). A failed request leaves nothing kept.
-    // TODO(rusty-bends-overhaul): after a failure no kept state is readable; after success the
+    // TODO(proof #1217): after a failure no kept state is readable; after success the
     // table holds the rows the pass drained, and never a position at the prompt's end that
     // another run wrote.
     pub(super) fn close(&mut self, table: &mut PrefixCache, ok: bool) {
@@ -722,7 +722,7 @@ pub(super) struct Reuse {
 
 /// The prompts on disk of this load (`--prompt-store`), keyed by all that decides the bytes of its
 /// K/V rows and state but the tokens.
-// TODO(rusty-bends-overhaul): two loads of one build with equal keys write the same bytes for the
+// TODO(proof #1217): two loads of one build with equal keys write the same bytes for the
 // same prompt.
 pub(super) fn disk(load: &super::engine::Load, l: &Layout, slab: ResidentBuffer) -> Result<Option<Disk>> {
     use crate::prompt_store::FLAG_DIR;
@@ -755,7 +755,7 @@ pub(super) const EVERY: u64 = 2 * INTERVAL as u64;
 
 /// The stores of a load's prompts, of one lane or of several, one for each form of positions.
 pub(super) fn stores(load: &super::engine::Load, l: &Layout, cfg: &crate::prompt_store::Config, of: &Contents) -> Result<Vec<crate::prompt_store::Store>> {
-    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, synapse::recipe_cache::Sha256};
+    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, sha256::Sha256};
     let weights = direct_files::weights(&load.cfg, load.model.fp8_weights);
     let kv = match l.numbers() {
         Numbers::Fp8 => format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)),
@@ -976,7 +976,7 @@ impl Reuse {
 
     /// Forget the current request's kept state after a mid-request steering dose change so
     /// mixed-dose rows are never stored on the card, in host memory or on disk.
-    // TODO(rusty-bends-overhaul): after `taint`, no subsequent `part_done`, `save_end` or `close`
+    // TODO(proof #1217): after `taint`, no subsequent `part_done`, `save_end` or `close`
     // publishes mixed-dose rows into `table`, `end`, host RAM or disk.
     pub(super) fn taint(&mut self) {
         self.book.close(self.kept.table_mut(), false);
@@ -1221,7 +1221,7 @@ mod tests {
         let rows = rows(&l, plan_slab(&l)?)?.unwrap();
         let sb = state_bytes(&l)?;
         assert_eq!(sb, 374_472_704);
-        let ask = |bytes: f64, rows: u64| crate::prefix_park::Config { bytes: gib(bytes), rows, copy: Default::default() };
+        let ask = |bytes: f64, rows: u64| crate::prefix_park::Config { bytes: gib(bytes), rows };
         // the live BF16 plan with the vision tower: 77.2 GiB with the earlier copies' 856 MiB,
         // 77.76 GiB with three kept positions and the end
         let (base, usable) = (gib(77.2) - (856 << 20) + size(&l)?, Some(gib(95.06)));
@@ -1532,7 +1532,7 @@ mod tests {
             let tier = (park_slots > 0).then(|| {
                 let l = layouts().into_iter().find(|x| x.1 == LONG && !x.2).unwrap().3;
                 let rows = rows(&l, plan_slab(&l).unwrap()).unwrap().unwrap();
-                let one = crate::prefix_park::Config { bytes: u64::MAX, rows: park_rows, copy: Default::default() };
+                let one = crate::prefix_park::Config { bytes: u64::MAX, rows: park_rows };
                 let p = direct_prefix::park_plan(&one, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();
                 let ask = crate::prefix_park::Config { bytes: park_slots * p.slot_bytes, ..one };
                 let plan = direct_prefix::park_plan(&ask, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();

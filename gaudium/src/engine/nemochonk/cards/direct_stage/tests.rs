@@ -1,3 +1,5 @@
+//! Tests of a card stage: which programs it prepares, and what its tiles leave behind.
+
 use super::*;
 use crate::engine::direct_abi::{host_kernel, host_table};
 use crate::engine::nemochonk::cards::pci::PciAddr;
@@ -49,7 +51,7 @@ fn expert_tile(
     }
     let dags = steps.into_iter().map(|step| PlannedPrefillDag::of(PrefillDagKind::WideMoe(step), vec![], vec![]));
     let plan = PlannedStagePrefill {
-        ctrl, dags: dags.collect(), zero_edma_tiers: Default::default(), can_splice_ctx_scans: false, next_conv_slot: 0,
+        ctrl, dags: dags.collect(), next_conv_slot: 0,
         all_hidden: None, last_head: None, block_work: work_base, total_nodes: 0,
     };
     let program = CachedPrefillProgram::alone(plan, tile, Vec::new());
@@ -1840,7 +1842,7 @@ fn the_borders_are_double_buffered_only_where_that_is_asked_for() {
 #[test]
 fn the_border_setting_holds_on_every_flash_stage_in_bf16_and_in_fp8() {
     let flash = flash_spec_for_tests();
-    let all_fp8 = FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() };
+    let all_fp8 = FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() };
     for vars in [FormatVars::default(), all_fp8] {
         let formats = StageFormats::resolve(&flash, vars).unwrap();
         let mut state = flash.default_state_opts(131_072, 4);

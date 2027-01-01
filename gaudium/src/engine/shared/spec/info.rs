@@ -1,6 +1,6 @@
 //! The speculative runtime of a loaded engine as a readout names it.
 
-use crate::synapse::ffi::SynDataType;
+use crate::graph::DataType;
 
 /// The speculative runtime of a loaded engine, as configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,7 +15,7 @@ pub struct SpecInfo {
     pub tree: Option<String>,
     /// Device data type of a block drafter's own projection matrices (`None`: the method has
     /// no drafter checkpoint of its own).
-    pub drafter_matrix: Option<SynDataType>,
+    pub drafter_matrix: Option<DataType>,
 }
 
 /// Family-owned drafting facts shared by a Direct load's announced [`SpecInfo`]
@@ -31,6 +31,9 @@ pub struct DirectDrafting {
     /// Additional draft widths contributed by a second drafter (`--draft-beside`), joined the
     /// same way the loaded engine joins its drafters' widths.
     pub beside_widths: Option<fn(&std::path::Path) -> Vec<u64>>,
+    /// The most drafts a prompt lookup puts in a step beside a drafter kind, where that may be more than the
+    /// drafter's own (0: it is off).
+    pub lookup: Option<fn(&str) -> u64>,
 }
 
 impl DirectDrafting {

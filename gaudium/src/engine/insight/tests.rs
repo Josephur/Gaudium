@@ -1,3 +1,5 @@
+//! Tests of the tap descriptions of a model.
+
 use super::*;
 
 fn model() -> TapModel {

@@ -1,3 +1,5 @@
+//! Tests of the neutral graph: its validation, its dependencies and the reordering of its nodes.
+
 use super::*;
 
 #[test]
@@ -161,4 +163,80 @@ fn mme_wave_sections_and_fp8_policy_preserve_layout_and_sentinels() {
     assert!(!g.fp8_matrix("L3_W_o"));
     assert!(g.fp8_matrix("L3_W_gate"));
     assert!(g.validate().is_ok());
+}
+
+#[test]
+fn graph_fingerprint_captures_every_knob_and_intermediate_bytes() {
+    let mut g1 = GraphBuilder::new("add_bf16");
+    let a = g1.add_persistent_tensor("a", DataType::Bf16, &[128]);
+    let b = g1.add_persistent_tensor("b", DataType::Bf16, &[128]);
+    let tmp = g1.add_intermediate("tmp", DataType::Bf16, &[128]);
+    let out = g1.add_persistent_tensor("out", DataType::Bf16, &[128]);
+    g1.add_node("add_fwd_bf16", "n0", &[a, b], &[tmp], &[]);
+    g1.add_node("add_fwd_bf16", "n1", &[tmp, b], &[out], &[]);
+    assert_eq!(g1.declared_intermediate_bytes(), 256);
+
+    let fp1 = g1.fingerprint("1.24.2");
+    let fp1_same = g1.fingerprint("1.24.2");
+    assert_eq!(fp1, fp1_same);
+
+    // Changing set_noreuse MUST change the fingerprint!
+    let mut g2 = g1.clone();
+    g2.set_noreuse(true);
+    assert_ne!(fp1, g2.fingerprint("1.24.2"));
+
+    // Changing a kernel ELF hash MUST change the fingerprint!
+    let mut g3 = g1.clone();
+    g3.record_kernel_elf_hash("gdn_f32", "deadbeef");
+    assert_ne!(fp1, g3.fingerprint("1.24.2"));
+}
+
+#[test]
+fn an_exposed_intermediate_is_another_recipe_and_nothing_exposed_is_the_same() {
+    let graph = || {
+        let mut g = GraphBuilder::new("expose");
+        let a = g.add_persistent_tensor("a", DataType::Bf16, &[128]);
+        let tmp = g.add_intermediate("tmp", DataType::Bf16, &[128]);
+        let out = g.add_persistent_tensor("out", DataType::Bf16, &[128]);
+        g.add_node("relu_fwd_bf16", "n0", &[a], &[tmp], &[]);
+        g.add_node("relu_fwd_bf16", "n1", &[tmp], &[out], &[]);
+        g
+    };
+    let fp = graph().fingerprint("d");
+    // a name it does not have, or one already persistent: the same recipe
+    let mut same = graph();
+    assert!(same.expose(&["nope".to_string(), "out".to_string()]).is_empty());
+    assert_eq!(same.fingerprint("d"), fp);
+    let mut g = graph();
+    assert_eq!(g.expose(&["tmp".to_string()]), vec!["tmp".to_string()]);
+    assert_ne!(g.fingerprint("d"), fp);
+    assert!(g.persistent_tensor_specs().iter().any(|s| s.0 == "tmp"));
+    assert_eq!(g.declared_intermediate_bytes(), 0);
+    // exposing again changes nothing
+    let fp2 = g.fingerprint("d");
+    assert!(g.expose(&["tmp".to_string()]).is_empty());
+    assert_eq!(g.fingerprint("d"), fp2);
+}
+
+#[test]
+fn compiler_settings_are_part_of_the_fingerprint() {
+    let build = || {
+        let mut g = GraphBuilder::new("add_bf16");
+        let a = g.add_persistent_tensor("a", DataType::Bf16, &[128]);
+        let b = g.add_persistent_tensor("b", DataType::Bf16, &[128]);
+        let out = g.add_persistent_tensor("out", DataType::Bf16, &[128]);
+        g.add_node("add_fwd_bf16", "n0", &[a, b], &[out], &[]);
+        g
+    };
+    let plain = build().fingerprint("1.24.2");
+    let mut g = build();
+    g.set_gc_setting("DEFAULT_PIPELINE_DEPTH", "1");
+    let one = g.fingerprint("1.24.2");
+    assert_ne!(plain, one, "a compiler setting changes what is compiled");
+    let mut g = build();
+    g.set_gc_setting("DEFAULT_PIPELINE_DEPTH", "2");
+    assert_ne!(one, g.fingerprint("1.24.2"), "so does its value");
+    let mut g = build();
+    g.set_gc_setting("DEFAULT_PIPELINE_DEPTH", "1");
+    assert_eq!(one, g.fingerprint("1.24.2"));
 }

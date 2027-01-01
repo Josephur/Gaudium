@@ -40,10 +40,7 @@ pub(super) fn handle_events_sse(state: &AppState, stream: &mut Conn) {
     }
     let mut quiet_since = Instant::now();
     loop {
-        // while a source fills the launch waterfall, its new frames go out within a second
-        state.publish_waterfall();
-        let wait = if crate::synapse::waterfall::active() { Duration::from_secs(1) } else { Duration::from_secs(10) };
-        let (evs, closed) = state.hub.since(seq, wait);
+        let (evs, closed) = state.hub.since(seq, Duration::from_secs(10));
         if closed {
             break;
         }
@@ -87,7 +84,7 @@ pub(super) fn api_of(req: &HttpRequest) -> Api {
 }
 
 /// One page of the model list, as the query of `GET /v1/models` asks for it (positions in
-/// `AppState::models`; `verified/model_list.bend` decides which positions are on the page).
+/// `AppState::models`; `gaudium/decisions/src/model_list.rs` decides which positions are on the page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ModelsPage {
     /// The position after the `after_id` model (0: no `after_id`).
@@ -160,10 +157,10 @@ pub(super) fn models_page_json(state: &AppState, page: &ModelsPage) -> String {
     let n = ids.len() as u64;
     let on_page: Vec<usize> = (0..ids.len())
         .filter(|&i| {
-            crate::verified::ml_on_page(i as u64, n, page.lo, page.hi, page.limit, page.back)
+            crate::decisions::ml_on_page(i as u64, n, page.lo, page.hi, page.limit, page.back)
         })
         .collect();
-    let more = crate::verified::ml_more(n, page.lo, page.hi, page.limit);
+    let more = crate::decisions::ml_more(n, page.lo, page.hi, page.limit);
     let id_of = |i: Option<&usize>| i.map_or("null".to_string(), |&i| jq(ids[i]));
     let entries: Vec<String> = on_page.iter().map(|&i| {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -264,10 +261,16 @@ pub(super) fn resolve_static_rel(url_path: &str) -> &str {
 }
 
 pub(super) fn handle_static_ui(state: &AppState, url_path: &str, stream: &mut Conn, send_body: bool) {
-    serve_asset(&state.cfg, url_path, stream, send_body)
+    serve_asset(&state.cfg, Some(&state.ui_page), url_path, stream, send_body)
 }
 
-pub(super) fn serve_asset(cfg: &ServerConfig, url_path: &str, stream: &mut Conn, send_body: bool) {
+pub(super) fn serve_asset(
+    cfg: &ServerConfig,
+    page: Option<&ui_page::Page>,
+    url_path: &str,
+    stream: &mut Conn,
+    send_body: bool,
+) {
     let Some(ui_root) = cfg.ui_dir.as_deref() else {
         write_error(
             stream,
@@ -290,7 +293,10 @@ pub(super) fn serve_asset(cfg: &ServerConfig, url_path: &str, stream: &mut Conn,
         safe_path
     };
     match fs::read(&target) {
-        Ok(bytes) => {
+        Ok(mut bytes) => {
+            if let Some(page) = page.filter(|_| target == ui_root.join("index.html")) {
+                bytes = page.stamped(ui_root, bytes);
+            }
             let mime = mime_type_for(&target);
             write_response_with_body(stream, 200, "OK", mime, &bytes, send_body);
         }

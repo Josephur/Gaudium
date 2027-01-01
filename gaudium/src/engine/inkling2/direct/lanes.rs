@@ -12,7 +12,6 @@
 //! [`pace::Pace`] takes the way that makes the most tokens a millisecond, by what the steps took.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
-use super::draft::policy;
 use super::image::Pictures;
 use super::pace;
 use super::plan::{self, kept_name, Place, Plan, CARRY};
@@ -36,7 +35,7 @@ use crate::engine::insight::direct::lanes::{LaneEvent, StepPlanes};
 use crate::engine::lane_media::{Fault, LaneImages};
 use crate::engine::lane_reuse::{Kept, Shelves};
 use crate::engine::shared::prefix_cache::{ImageId, PrefixStats};
-use crate::engine::shared::spec::WidthPolicy;
+use crate::engine::shared::spec::{DraftBudget, StepTook};
 use crate::engine::{EngineConfig, GenParams};
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use g2cf_exec::arena::Span;
@@ -51,11 +50,13 @@ struct Seat {
     /// Tokens of the request's prompt.
     prompt: usize,
     /// What chooses the drafts of its steps (`None`: it makes none).
-    drafts: Option<WidthPolicy>,
+    drafts: Option<DraftBudget>,
     /// The row of its last pass whose context the next block starts from.
     markov: u64,
     /// The drafts of its last step.
     last: u64,
+    /// What that step took of its request's time (`None`: others paid for its drafts).
+    took: Option<StepTook>,
     /// Its first row in that step.
     row: usize,
     /// The programs its prompt's tiles prepared and released, and those of the steps it waited for.
@@ -68,6 +69,14 @@ impl Seat {
     fn tokens(&self, drafts: u64, left: usize) -> f64 {
         pace::tokens(self.drafts.as_ref(), drafts, left)
     }
+}
+
+/// A step that lanes share: the part of each, the rows of all, and what each lane that asked pays for the
+/// drafts in it, in plain steps ([`DraftBudget::share`]).
+struct Shared {
+    turns: Vec<Turn>,
+    rows: u64,
+    parts: Vec<Option<f64>>,
 }
 
 /// The lanes of an open load.
@@ -151,17 +160,17 @@ impl Engine {
     }
 
     /// The drafts of lane `ask`'s own step ([`Pace::drafts`]).
-    // TODO(rusty-bends-overhaul): own_drafts(ask) <= room(ask).
+    // TODO(proof #1217): own_drafts(ask) <= room(ask).
     fn own_drafts(&self, ask: &Ask<'_>) -> u64 {
         self.card.choose(Some(Place::Lane(ask.lane)), self.seats[ask.lane].drafts.as_ref(), ask.pos as u64, self.room(ask) as usize, ask.left)
     }
 
-    /// The step the lanes that ask share, if it makes more tokens a millisecond than steps of their own:
-    /// the part of each lane and the rows of all. Its programs name the buffers of its lanes, so there is
+    /// The step the lanes that ask share, if it makes more tokens a millisecond than steps of their own.
+    /// One with drafts is a choice only where the lanes that draft can pay for it. Its programs name the buffers of its lanes, so there is
     /// a step for every two lanes and for each group of four, and so on ([`plan::group`]): resting lanes
     /// fill it, which write behind the rows they keep.
-    // TODO(rusty-bends-overhaul): every lane that asks has one part, and every part lies inside the context.
-    fn shared(&self, asks: &[Ask<'_>], parked: &[u32]) -> Option<(Vec<Turn>, u64)> {
+    // TODO(proof #1217): every lane that asks has one part, and every part lies inside the context.
+    fn shared(&self, asks: &[Ask<'_>], parked: &[u32]) -> Option<Shared> {
         let ctx = self.max_ctx() as u64;
         let block = self.card.model.drafter.as_ref().map_or(1, |g| g.c.block);
         let (mut own, mut tokens) = (0.0, 0.0);
@@ -176,9 +185,13 @@ impl Engine {
         let (mut best, mut most) = (None, tokens / own);
         for (n, rows) in plan::shared_shapes(self.seats.len(), block) {
             let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
+            // (a count the user named is taken, not the fastest)
+            if !asks.iter().all(|a| self.seats[a.lane].drafts.as_ref().is_none_or(|p| p.allows(rows - 1, self.room(a)))) {
+                continue;
+            }
             let turn = |a: &Ask<'_>| {
                 let seat = &self.seats[a.lane];
-                let drafts = rows > 1 && self.room(a) >= rows - 1 && seat.drafts.as_ref().is_some_and(|p| p.expected_tokens(rows - 1) > 0.0);
+                let drafts = rows > 1 && self.room(a) >= rows - 1 && seat.drafts.as_ref().is_some_and(|p| p.has(rows - 1));
                 Turn { lane: a.lane, tok: a.last, pos: a.pos as u64, drafts, follow: seat.drafts.is_some(), markov: seat.markov }
             };
             let resting = |lane: usize| Turn { lane, tok: 0, pos: parked[lane].into(), drafts: false, follow: false, markov: 0 };
@@ -187,9 +200,19 @@ impl Engine {
             if turns.iter().any(|t| t.pos + rows > ctx) {
                 continue;
             }
-            let rate = made / self.card.pace.ms(n, rows, self.card.shared_ready(&turns, rows), steps);
-            if rate > most {
-                (best, most) = (Some((turns, rows)), rate);
+            let ready = self.card.shared_ready(&turns, rows);
+            let rate = made / self.card.pace.ms(n, rows, ready, steps);
+            if rate <= most {
+                continue;
+            }
+            let parts = if rows == 1 {
+                Some(vec![Some(0.0); asks.len()])
+            } else {
+                let seen = |a: &Ask<'_>| self.seats[a.lane].drafts.as_ref().filter(|_| turns.iter().any(|t| t.lane == a.lane && t.drafts));
+                self.card.pace.share(n, [ready.1, self.card.shared_ready(&turns, 1).1], rows, &asks.iter().map(seen).collect::<Vec<_>>())
+            };
+            if let Some(parts) = parts {
+                (best, most) = (Some(Shared { turns, rows, parts }), rate);
             }
         }
         best
@@ -213,7 +236,8 @@ impl Engine {
     }
 
     /// A step the lanes `asks` share.
-    fn step_shared(&mut self, asks: &[Ask<'_>], turns: &[Turn], rows: u64) -> Result<Vec<Verified>> {
+    fn step_shared(&mut self, asks: &[Ask<'_>], Shared { turns, rows, parts }: &Shared) -> Result<Vec<Verified>> {
+        let rows = *rows;
         let doses: Option<Vec<f32>> = self.steer.as_ref().map(|st| {
             turns
                 .iter()
@@ -233,10 +257,12 @@ impl Engine {
         }
         let mut out = vec![];
         for (i, (turn, (drafts, mut greedy))) in turns.iter().zip(read).enumerate() {
-            let Some(ask) = asks.iter().find(|a| a.lane == turn.lane) else { continue };
+            let Some((ask, part)) = asks.iter().zip(parts).find(|(a, _)| a.lane == turn.lane) else { continue };
             greedy.truncate(drafts.len() + 1);
             let seat = &mut self.seats[turn.lane];
             (seat.markov, seat.last, seat.row) = (0, drafts.len() as u64, i * rows as usize);
+            // (in plain steps of this group: its programs are the load's, not the request's)
+            seat.took = part.map(|part| StepTook { ms: 1.0 + part, plain: 1.0 });
             out.push(Verified { input: std::iter::once(ask.last).chain(drafts).collect(), greedy });
         }
         Ok(out)
@@ -247,8 +273,8 @@ impl Engine {
         self.check_steer_fault()?;
         let ask = asks.first().ok_or("a step of no lane")?;
         if self.apart == 0 && asks.len() > 1 {
-            if let Some((turns, rows)) = self.shared(asks, parked) {
-                return self.step_shared(asks, &turns, rows);
+            if let Some(step) = self.shared(asks, parked) {
+                return self.step_shared(asks, &step);
             }
         }
         self.apart = asks.len() - 1;
@@ -275,8 +301,9 @@ impl Engine {
                 st.bump_verified();
             }
         }
+        let took = self.card.spent();
         let seat = &mut self.seats[ask.lane];
-        (seat.markov, seat.last, seat.row) = (self.card.markov, n, 0);
+        (seat.markov, seat.last, seat.row, seat.took) = (self.card.markov, n, 0, Some(took));
         Ok(vec![Verified { input: std::iter::once(ask.last).chain(drafts).collect(), greedy }])
     }
 
@@ -352,7 +379,7 @@ impl LaneEngine for Engine {
                 return Err(Refused(why).into());
             }
         };
-        let drafts = policy(&widths);
+        let drafts = DraftBudget::new(&widths);
         if let Some(st) = &mut self.steer {
             match st.take_next_start(lane) {
                 SteerStart::Fixed(dose) => {
@@ -494,7 +521,7 @@ impl LaneEngine for Engine {
         let kept = picked.len().checked_sub(1).ok_or("a step without a token")?;
         seat.markov = kept as u64;
         if let Some(p) = &mut seat.drafts {
-            p.observe_acceptance(seat.last, kept);
+            p.saw(seat.last, kept, seat.took);
         }
         Ok(())
     }

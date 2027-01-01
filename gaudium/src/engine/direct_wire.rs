@@ -17,7 +17,7 @@ pub(super) fn bad(why: impl Into<String>) -> io::Error {
 type Drafter = (super::qwen3::spec::SpecConfig, Option<bool>, Option<PathBuf>);
 
 pub(super) struct Link {
-    pub(super) read: BufReader<UnixStream>,
+    pub(super) read: BufReader<super::direct_left::PeerSocket>,
     pub(super) write: BufWriter<UnixStream>,
     pub(super) wait: Wait,
 }
@@ -25,23 +25,35 @@ pub(super) struct Link {
 impl Link {
     pub(super) fn new(socket: UnixStream) -> io::Result<Self> {
         Ok(Self {
-            read: BufReader::new(socket.try_clone()?),
+            read: BufReader::new(super::direct_left::PeerSocket::new(socket.try_clone()?)),
             write: BufWriter::new(socket),
             wait: Wait::default(),
         })
+    }
+    /// Associates this parent-side link with its worker child so blocking reads fail immediately if
+    /// the worker stops behind a fault signal or exits without closing the socket.
+    pub(super) fn watch_peer(&mut self, child: &super::direct_left::Launched) {
+        self.read.get_mut().watch(child.peer());
+    }
+    /// Fails immediately if the watched worker has already faulted or exited.
+    pub(super) fn check_peer(&self) -> io::Result<()> {
+        match self.read.get_ref().peer() {
+            Some(peer) => peer.check(),
+            None => Ok(()),
+        }
     }
     /// Whether this side looks for the peer's next message before it sleeps for it ([`Wait`]).
     pub(super) fn stay_awake(&mut self, on: bool) {
         self.wait = Wait::new(on);
     }
     /// Whether the peer has sent something that is not read yet, or has gone.
-    // TODO(rusty-bends-overhaul): no byte is lost, and the socket blocks again afterwards.
+    // TODO(proof #1217): no byte is lost, and the socket blocks again afterwards.
     pub(super) fn waiting(&mut self) -> bool {
-        if !self.read.buffer().is_empty() || self.read.get_ref().set_nonblocking(true).is_err() {
+        if !self.read.buffer().is_empty() || self.read.get_mut().set_nonblocking(true).is_err() {
             return true;
         }
         let quiet = matches!(self.read.fill_buf(), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
-        self.read.get_ref().set_nonblocking(false).is_err() || !quiet
+        self.read.get_mut().set_nonblocking(false).is_err() || !quiet
     }
     pub(super) fn tag(&mut self, code: u8) -> io::Result<()> {
         self.write.write_all(&[code])
@@ -263,8 +275,16 @@ impl Link {
 /// Longest per-position acceptance list a report may carry.
 const MAX_ACCEPT_ROWS: usize = 64;
 
-/// Drafting: the width a request pins, and what became of its drafts.
+/// Drafting: the number of drafts a request names, the width it pins, and what became of its drafts.
 impl Link {
+    pub(super) fn send_draft_tokens(&mut self, p: &GenParams) -> io::Result<()> {
+        self.send_u64(p.draft_tokens.word())
+    }
+
+    pub(super) fn recv_draft_tokens(&mut self) -> io::Result<super::shared::spec::DraftTokens> {
+        super::shared::spec::DraftTokens::of_word(self.recv_u64()?).ok_or_else(|| bad("an unknown number of draft tokens"))
+    }
+
     pub(super) fn send_width(&mut self, k: Option<u64>) -> io::Result<()> {
         self.send_u64(k.unwrap_or(u64::MAX))
     }
@@ -286,7 +306,7 @@ impl Link {
     }
 
     /// (a drafter of the model's own kind, whichever the family has, comes as an assistant)
-    // TODO(rusty-bends-overhaul): a block drafter arrives as the kind that was sent, with its format and its table.
+    // TODO(proof #1217): a block drafter arrives as the kind that was sent, with its format and its table.
     pub(super) fn recv_drafter(&mut self) -> io::Result<Option<Drafter>> {
         use super::qwen3::spec::{SpecConfig, SpecMethod};
         let n = self.recv_u64()? as usize;
@@ -335,7 +355,7 @@ impl Link {
         report.accept_per_pos[..rows].iter().try_for_each(|&rate| self.send_f64(rate))
     }
 
-    // TODO(rusty-bends-overhaul): a report never accepts more drafts than were made.
+    // TODO(proof #1217): a report never accepts more drafts than were made.
     pub(super) fn recv_acceptance(&mut self, report: &mut GenReport) -> io::Result<()> {
         report.drafted = self.recv_u64()?;
         report.draft_accepted = self.recv_u64()?;
@@ -451,7 +471,7 @@ mod tests {
         tags.iter().enumerate().find_map(|(i, a)| tags[..i].iter().find(|b| b.1 == a.1).map(|b| (b.0.as_str(), a.0.as_str())))
     }
 
-    // TODO(rusty-bends-overhaul): a tag of a worker's protocol says one thing.
+    // TODO(proof #1217): a tag of a worker's protocol says one thing.
     #[test]
     fn every_tag_of_a_workers_protocol_has_a_number_of_its_own() {
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine");

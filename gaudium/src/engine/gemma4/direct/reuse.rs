@@ -55,7 +55,7 @@ impl Kept {
 }
 
 /// The global caches, which a prompt pass only appends to.
-// TODO(rusty-bends-overhaul): the rings and the append-only rows are every cache of the layout,
+// TODO(proof #1217): the rings and the append-only rows are every cache of the layout,
 // each in exactly one of the two.
 pub(super) fn rows(l: &Decoder) -> Rows {
     let caches = l.kv.iter().enumerate().filter(|&(i, _)| l.d.is_global(i)).filter_map(|(_, kv)| *kv).flat_map(|kv| [kv.k, kv.v]).collect();
@@ -66,7 +66,7 @@ pub(super) fn rows(l: &Decoder) -> Rows {
 /// bytes of them: those are the rings of a block drafter, which every pass of the target writes too
 /// (`block.rs`). (The size's own drafter reads the target's caches and leaves nothing in them.) The bytes of
 /// a row follow the cache's format, and 256 rows are whole blocks of either format's row order.
-// TODO(rusty-bends-overhaul): a chunk is its heads' rows and nothing else, in either format; the target's
+// TODO(proof #1217): a chunk is its heads' rows and nothing else, in either format; the target's
 // rings and the drafter's are the whole of `rings`, each byte in one of them.
 fn state(l: &Decoder, rings: Span, drafter: u64) -> Result<PromptState, String> {
     let (heads, rows) = (l.d.heads(true).0, rows(l));
@@ -91,7 +91,7 @@ pub(super) fn plan_kept(cfg: &EngineConfig, l: &Layout, base: u64, card: Option<
 }
 
 /// The states of the lanes, each with the places of its `slots` kept positions.
-// TODO(rusty-bends-overhaul): the rows and the places are the lane's own, and no step of another lane
+// TODO(proof #1217): the rows and the places are the lane's own, and no step of another lane
 // writes them.
 pub(super) fn lanes(of: &LaneLayout, slots: usize) -> super::runtime::Result<Vec<(PromptState, Vec<Span>)>> {
     let lane = |(i, seat): (usize, &Seat)| {
@@ -102,7 +102,7 @@ pub(super) fn lanes(of: &LaneLayout, slots: usize) -> super::runtime::Result<Vec
 }
 
 /// The key of the files of a load: all that decides the bytes behind a prompt tile but the tokens.
-// TODO(rusty-bends-overhaul): rows made by one block drafter are never read by another, nor by a load whose
+// TODO(proof #1217): rows made by one block drafter are never read by another, nor by a load whose
 // drafter finds none.
 pub(super) fn key<'a>(cfg: &'a EngineConfig, fp8: bool, l: &'a Layout) -> FileKey<'a> {
     FileKey {
@@ -281,7 +281,7 @@ mod tests {
     fn a_worker_plans_the_parking_its_parent_did() {
         let l = Layout::plan(&dims(&b12()).unwrap(), 12_288, &Extra::default()).unwrap();
         let mut c = cfg(2);
-        c.park = Some(crate::prefix_park::Config { bytes: 4 * GIB, rows: 5000, copy: Default::default() });
+        c.park = Some(crate::prefix_park::Config { bytes: 4 * GIB, rows: 5000 });
         let parent = plan_kept(&c, &l, 30 * GIB, Some(90 * GIB)).unwrap();
         let p = parent.park.unwrap();
         // whole chunks of the global caches

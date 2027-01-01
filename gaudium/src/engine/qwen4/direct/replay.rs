@@ -59,7 +59,7 @@ macro_rules! one_row {
 
 /// The same of a lane in a step of one row a lane, which takes no row back: its state has one slot, and
 /// the row that ends a chunk writes the next state over the last.
-// TODO(rusty-bends-overhaul): one row a launch, and all three parts of the state have one slot.
+// TODO(proof #1217): one row a launch, and all three parts of the state have one slot.
 pub(super) fn lane_one(guid: &str) -> Option<Program> {
     match guid {
         GDN_ONE => Some(one_row!(0, 1, 1, Output(Bf16))),
@@ -88,7 +88,7 @@ pub(super) const RP_COMMIT_SHIFT: u32 = 24;
 pub(super) const RP_COMMIT_MAX: usize = 64;
 
 /// Parse `GAUDIUM_Q4_DIRECT_PREFILL_COMMIT` (`None` or `"1"` = on, `"0"` = off, else error).
-// TODO(rusty-bends-overhaul): Reject unknown flag values instead of silently falling back.
+// TODO(proof #1217): Reject unknown flag values instead of silently falling back.
 pub(super) fn parse_prefill_commit(raw: Option<&str>) -> Result<bool, String> {
     match raw.map(str::trim) {
         Some("0") => Ok(false),
@@ -115,7 +115,7 @@ pub fn prefill_commit_env() -> Result<bool, String> {
 }
 
 /// Whether somebody set the variable to 1. Only then may a start that cannot use it refuse it.
-// TODO(rusty-bends-overhaul): an unset variable never refuses a start, a wrong value always does.
+// TODO(proof #1217): an unset variable never refuses a start, a wrong value always does.
 pub fn prefill_commit_asked() -> Result<bool, String> {
     let value = prefill_commit_value()?;
     Ok(value.is_some() && parse_prefill_commit(value.as_deref())?)
@@ -142,7 +142,7 @@ pub(super) fn prompt_width(left: usize) -> usize {
 
 /// The `sp_rp_first` word of a step: the rows of a prompt step that are the prompt's, 0 in a
 /// verify step, whose accepted rows are known only behind it.
-// TODO(rusty-bends-overhaul): `commit_rows <= step_rows <= 64`, and every bit but 24 to 30 is 0.
+// TODO(proof #1217): `commit_rows <= step_rows <= 64`, and every bit but 24 to 30 is 0.
 pub(super) fn encode_rp_control(commit_rows: usize, step_rows: usize) -> Result<i32, String> {
     if commit_rows > step_rows || commit_rows > RP_COMMIT_MAX {
         return Err(format!("prompt rows {commit_rows} of a step of {step_rows} rows"));
@@ -153,7 +153,7 @@ pub(super) fn encode_rp_control(commit_rows: usize, step_rows: usize) -> Result<
 /// Whether a step of `rows` rows at `cursor`, `valid` of them the prompt's (0: a verify step), is one
 /// that the recurrence takes. The kernel goes through the chunks that a step touches by itself; a
 /// tile wider than a chunk starts on an even one, whose state lies in slot 0, and holds whole ones.
-// TODO(rusty-bends-overhaul): a tile above 64 rows starts on an even chunk, holds an even number of
+// TODO(proof #1217): a tile above 64 rows starts on an even chunk, holds an even number of
 // whole ones and no padding.
 pub(super) fn chunk_step(cursor: usize, rows: usize, valid: usize) -> Result<(), String> {
     let fits = match rows {
@@ -182,12 +182,10 @@ pub(super) const fn gather_space(rows: u32) -> IndexSpace {
 pub(super) const fn slices(rows: u32) -> u32 {
     if rows < 2 {
         24
+    } else if rows > 48 {
+        1
     } else {
-        if rows > 48 {
-            1
-        } else {
-            48 / rows
-        }
+        48 / rows
     }
 }
 
@@ -260,7 +258,7 @@ macro_rules! width {
                 ),
                 GDN_ONE if $rows == 1 => one_row!(0, $ring, 2, Output(Bf16)),
                 GDN_ONE_FP8 if $rows == 1 => one_row!(1, $ring, 2, Output(Fp8_143), Input(F32)),
-                // TODO(rusty-bends-overhaul): the inverse RMS scratch has 32 entries.
+                // TODO(proof #1217): the inverse RMS scratch has 32 entries.
                 // Only the prompt build splits a full head into two such panels.
                 "gaudium_gdn_post" if $rows >= 64 => program!(
                     "gdn_postdp_k16r2s_gaudi2.o",
@@ -294,7 +292,7 @@ macro_rules! width {
                     Output(Bf16) => [4096, $rows],
                 ),
                 // One stream of one row per point.
-                // TODO(rusty-bends-overhaul): box width keeps (4 / w) * (rows / h) <= 24 cores across all admitted widths.
+                // TODO(proof #1217): box width keeps (4 / w) * (rows / h) <= 24 cores across all admitted widths.
                 "gaudium_ple_gate" => program!(
                     "ple_gate_gaudi2.o",
                     "eff13bcb965110e7ebd0db86b5760dff9e6f047466e8baac1a5a26f2f952043011c1bf4cef5854624a1d68520b0130f6",
@@ -448,7 +446,7 @@ macro_rules! width {
 /// K/V heads whose gathered values lie side by side, so that one product takes them: both of a row in
 /// a wide prompt tile, whose one-row products of 256 columns would each leave half of the matrix
 /// engine idle, and one in every other step. The builds of [`super::wide_prompt`] write and read this order.
-// TODO(rusty-bends-overhaul): both orders hold every value of the two heads once, in as many bytes.
+// TODO(proof #1217): both orders hold every value of the two heads once, in as many bytes.
 pub(super) const fn beside(rows: u32) -> u32 {
     if rows > 64 { 2 } else { 1 }
 }
@@ -456,7 +454,7 @@ pub(super) const fn beside(rows: u32) -> u32 {
 macro_rules! wide_kernels {
     ($($rows:literal),+) => {
         /// These programs have no dependency on the 64-entry replay ring.
-        /// TODO(rusty-bends-overhaul): never admit acceptance or per-row state writes here.
+        /// TODO(proof #1217): never admit acceptance or per-row state writes here.
         pub(super) fn wide_prompt_kernel(guid: &str, rows: u64) -> Option<Program> {
             match guid {
                 "gaudium_gdn_gate"
@@ -484,7 +482,7 @@ super::wide_prompt::wide_widths!(wide_kernels);
 
 /// The pinned program of a sequence node in a step of `rows` packed rows
 /// (64-row single-lane replay ring).
-// TODO(rusty-bends-overhaul): Only the planned widths have a contract, and each
+// TODO(proof #1217): Only the planned widths have a contract, and each
 // one names the row count in its scalars and in every row-shaped view.
 pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
     contract_ring(guid, rows, 64)
@@ -493,7 +491,7 @@ pub(super) fn contract(guid: &str, rows: u64) -> Option<Program> {
 /// The pinned program of a replay-form sequence node with `rows` step rows and
 /// a `ring`-row checkpoint/replay ring (`ring = 64` for single-lane replay,
 /// `ring = 4` for two-slot B=2 K=3 / 1-row verification).
-// TODO(rusty-bends-overhaul): Ring extent is checked on `cs_in` and `ps_in`; every unsupported
+// TODO(proof #1217): Ring extent is checked on `cs_in` and `ps_in`; every unsupported
 // `(ring, rows)` pair fails closed.
 pub(super) fn contract_ring(guid: &str, rows: u64, ring: u64) -> Option<Program> {
     match (ring, rows) {
@@ -519,7 +517,7 @@ const MAX_CHUNKS: u32 = 256;
 
 /// The score grid of `rows` packed rows over `chunks` KV chunks. A point
 /// scores the 1024 blocks of one chunk for one row.
-// TODO(rusty-bends-overhaul): The boxes cover every (chunk, row) point once
+// TODO(proof #1217): The boxes cover every (chunk, row) point once
 // in a single round of at most 24. Only the last box of the chunk axis is short.
 pub(super) fn score_space(chunks: u32, rows: u32) -> IndexSpace {
     let height = row_box(rows);
@@ -540,7 +538,7 @@ pub(super) fn score_planes(p: Program) -> Program {
     Program { file: SCORE_PLANES, spec: KernelSpec { text_sha384: SCORE_PLANES_TEXT, validate: planes_fit, ..p.spec }, ..p }
 }
 
-// TODO(rusty-bends-overhaul): the planes hold four head rows for every row of the sums, each plane
+// TODO(proof #1217): the planes hold four head rows for every row of the sums, each plane
 // whole, and the sums start each row of a tensor that is never narrower than the planes together.
 fn planes_fit(args: &[Tensor], scalars: &[u32], space: &IndexSpace) -> Result<(), PacketError> {
     let [products, _, _, sums] = args else { return Err(PacketError::Job) };
@@ -604,7 +602,7 @@ impl Chunked {
 
 /// The operand `name` of a kernel that takes its rotary rows from where the cursor says: a table with
 /// the rows of pictures behind it, or both words of a cursor. `None`: as the graph has it.
-// TODO(rusty-bends-overhaul): no other kernel sees the second word or the rows behind a table.
+// TODO(proof #1217): no other kernel sees the second word or the rows behind a table.
 pub(super) fn placed(guid: &str, name: &str, b: &super::planner::RowsBindings<'_>, parity: bool) -> super::resident::Result<Option<Tensor>> {
     use super::planner::{is_cursor, CURSOR_WORDS, ROPE_ROW};
     if !matches!(guid, "gaudium_attn_prep" | "gaudium_qsa_prep") {
@@ -622,7 +620,7 @@ pub(super) fn placed(guid: &str, name: &str, b: &super::planner::RowsBindings<'_
 
 /// Whether the arguments of a replay kernel span exactly `max_ctx` positions.
 /// A kernel without cache-shaped views spans any context.
-// TODO(rusty-bends-overhaul): a validator can only see its arguments. The
+// TODO(proof #1217): a validator can only see its arguments. The
 // lowering also holds them to the context of its plan.
 pub(super) fn spans(guid: &str, args: &[Tensor], max_ctx: u64) -> bool {
     Chunked::of(guid).is_none_or(|op| {
@@ -631,7 +629,7 @@ pub(super) fn spans(guid: &str, args: &[Tensor], max_ctx: u64) -> bool {
     })
 }
 
-// TODO(rusty-bends-overhaul): Each view is exactly dense, aligned and of its
+// TODO(proof #1217): Each view is exactly dense, aligned and of its
 // operand's element size. Score and select bind one cursor to both words.
 fn views(args: &[Tensor], operands: &[Operand], dims: &[&[u32]]) -> Result<(), PacketError> {
     if args.len() != operands.len() || args.len() != dims.len() {
@@ -662,7 +660,7 @@ fn views(args: &[Tensor], operands: &[Operand], dims: &[&[u32]]) -> Result<(), P
 // block stays compact (attn_prep scalar word 2 is one chunk): the kernels
 // find the cache chunk from the cursor. Only the caches, the rotary tables,
 // the block scores and the selection masks grow.
-// TODO(rusty-bends-overhaul): The pinned scalars and grids are those of the
+// TODO(proof #1217): The pinned scalars and grids are those of the
 // one-chunk contract, except the score grid, which covers every chunk once.
 fn chunked<const R: u32>(
     op: Chunked,
@@ -715,7 +713,7 @@ fn chunked<const R: u32>(
             &[128, blocks],
         ]),
         // (a front of the context has its sums where the selection reads those of the whole)
-        // TODO(rusty-bends-overhaul): the sums start each row of a tensor that is never narrower
+        // TODO(proof #1217): the sums start each row of a tensor that is never narrower
         // than the products.
         Score => {
             let whole = args.get(3).map_or(0, |sums| sums.size[0]);
@@ -765,7 +763,7 @@ fn extend<const R: u32>(guid: &str, chunks: u32, mut p: Program) -> Program {
 /// The pinned program of a sequence node in a step of `rows` packed rows
 /// over `max_ctx` positions. One chunk is exactly [`contract`]. More chunks
 /// keep every object, pin and scalar word and widen the cache-shaped views.
-// TODO(rusty-bends-overhaul): Only whole chunks within the selection
+// TODO(proof #1217): Only whole chunks within the selection
 // kernel's block range have a contract.
 pub(super) fn contract_ctx(guid: &str, rows: u64, max_ctx: u64) -> Option<Program> {
     let chunks = u32::try_from(max_ctx / u64::from(CHUNK)).ok()?;

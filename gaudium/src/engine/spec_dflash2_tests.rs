@@ -4,7 +4,7 @@ use crate::engine::shared::drafts::dspine::tests::target_27b;
 use crate::engine::shared::drafts::dflash2::tests::*;
 use crate::engine::shared::drafts::dflash2::*;
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 use super::dflash2_step::{build_step_graph, build_step_graph_as};
 
 #[test]
@@ -292,7 +292,7 @@ fn lookup_rows_follow_the_block() {
     let plain = step(&dc, 8, false);
     dc.lookup = crate::engine::shared::spec::lookup::LookupOpts { rows: 8, cap: 16 };
     assert_eq!(dc.step_ids(), dc.block + 8);
-    // (a one-row step runs the drafter and the tail as well: `ds_chain_left`)
+    // (a one-row step runs the drafter and the tail as well)
     for (t, s) in [(1, false), (8, false), (16, false), (16, true)] {
         let gb = step(&dc, t, s);
         let specs = gb.persistent_tensor_specs();

@@ -14,7 +14,7 @@ use super::sram_guard::SramFlightGuard;
 ///
 /// Fails closed when [`SramFlightGuard::is_idle`] is `false` so asynchronous or overlapping
 /// submissions can never have their backing command pages freed while hardware reads them.
-// TODO(rusty-bends-overhaul): `ensure_idle_for_eviction(guard).is_ok()` iff `guard.is_idle()`.
+// TODO(proof #1217): `ensure_idle_for_eviction(guard).is_ok()` iff `guard.is_idle()`.
 pub fn ensure_idle_for_eviction(guard: &SramFlightGuard) -> Result<(), String> {
     if guard.is_idle() {
         Ok(())
@@ -51,7 +51,7 @@ pub const CTX_BUCKETS: [u32; 9] = [
 
 /// Maps `active_tokens = cur_pos + sub_rows` to the smallest valid power-of-2 bucket
 /// `<= capacity_len` (always a multiple of 128).
-// TODO(rusty-bends-overhaul): `active_tokens <= bucket <= capacity_len` and `bucket % 128 == 0`.
+// TODO(proof #1217): `active_tokens <= bucket <= capacity_len` and `bucket % 128 == 0`.
 pub fn ctx_bucket_for(active_tokens: u64, capacity_len: u32) -> Result<u32, String> {
     if active_tokens == 0 || active_tokens > u64::from(capacity_len) {
         return Err(format!(
@@ -86,7 +86,7 @@ static USES: AtomicU64 = AtomicU64::new(0);
 /// Safety invariant: every evicted or replaced entry is passed to `release_one`, no pinned or
 /// spared entry is evicted while protected, and [`PreparedProgramCache::release_all`] releases
 /// every remaining entry before `DagSession::close`.
-// TODO(rusty-bends-overhaul): `entries.len() <= capacity`, `order.len() == entries.len()`,
+// TODO(proof #1217): `entries.len() <= capacity`, `order.len() == entries.len()`,
 // no key with `pins[k] > 0` or in `spare` is evicted by LRU/room/unpinned release or replaced by
 // `try_insert_miss`, and every inserted `V` is released exactly once via `release_one` on
 // eviction, replacement, or close.
@@ -182,6 +182,17 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
         self.entries.is_empty()
     }
 
+    /// Removes and returns `key` if resident and currently unpinned (`!self.is_pinned(key)`),
+    /// preserving `order.len() == entries.len()` without incrementing `evictions` (used to roll
+    /// back an incomplete optional secondary-width prewarm batch).
+    pub fn remove_if_unpinned(&mut self, key: &K) -> Option<V> {
+        if self.is_pinned(key) || !self.entries.contains_key(key) {
+            return None;
+        }
+        self.order.retain(|(k, _)| k != key);
+        self.entries.remove(key)
+    }
+
     /// Evicts the least-recently-used entry via `release_one`, returning `true` if one was evicted.
     pub fn evict_lru(&mut self, release_one: impl FnMut(V)) -> bool {
         self.evict_lru_sparing(&[], release_one)
@@ -189,7 +200,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
 
     /// The same, but never evicts any pinned entry or any entry of `spare`: the programs a launch
     /// or re-entrant scope runs together.
-    // TODO(rusty-bends-overhaul): no entry in `spare` or `self.pins` is evicted; `false` iff no
+    // TODO(proof #1217): no entry in `spare` or `self.pins` is evicted; `false` iff no
     // unprotected entry is left.
     pub fn evict_lru_sparing(&mut self, spare: &[K], release_one: impl FnMut(V)) -> bool {
         self.evict_matching(spare, |_| true, release_one)
@@ -210,6 +221,50 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
         self.evictions += 1;
         release_one(evict_v);
         true
+    }
+
+    fn evict_matching_entry(
+        &mut self,
+        spare: &[K],
+        matches: impl Fn(&K, &V) -> bool,
+        mut release_one: impl FnMut(V),
+    ) -> bool {
+        let Some(at) = self.order.iter().position(|(k, _)| {
+            !self.is_protected(k, spare) && self.entries.get(k).is_some_and(|v| matches(k, v))
+        }) else {
+            return false;
+        };
+        let Some(evict_v) = self.order.remove(at).and_then(|(k, _)| self.entries.remove(&k)) else {
+            return false;
+        };
+        self.evictions += 1;
+        release_one(evict_v);
+        true
+    }
+
+    /// Like [`Self::make_room_if_idle`], evicting only unprotected entries satisfying `matches`
+    /// in LRU order until `room(on)` holds. Entries where `matches` is `false` remain untouched.
+    // TODO(proof #1217): only idle, unpinned, unspared entries with `matches(k, v)` are evicted,
+    // each released exactly once via `release_one`.
+    pub fn make_room_matching_if_idle<S>(
+        &mut self,
+        flight: &SramFlightGuard,
+        spare: &[K],
+        matches: impl Fn(&K, &V) -> bool,
+        on: &mut S,
+        room: impl Fn(&S) -> bool,
+        mut release_one: impl FnMut(&mut S, V),
+    ) -> Result<bool, String> {
+        if room(on) {
+            return Ok(true);
+        }
+        ensure_idle_for_eviction(flight)?;
+        while !room(on) {
+            if !self.evict_matching_entry(spare, &matches, |v| release_one(on, v)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Evicts the least recently used unprotected programs, never a pinned key or one of `spare`,
@@ -254,7 +309,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
 
     /// Reclaim pages from the older of two caches' eligible entries. A tile can cycle through
     /// every expert block without ever reusing one if only the expert cache makes room.
-    // TODO(rusty-bends-overhaul): only idle, unpinned, unspared entries leave, exactly once each.
+    // TODO(proof #1217): only idle, unpinned, unspared entries leave, exactly once each.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn make_room_by_age_if_idle<S, L: Ord + Copy, W>(
         &mut self,
@@ -333,7 +388,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
 
     /// On count pressure prefer the oldest eligible matching victim, falling back to normal LRU.
     /// An existing key follows the usual replacement rules even at capacity.
-    // TODO(rusty-bends-overhaul): every release is idle and unprotected, and failure returns the
+    // TODO(proof #1217): every release is idle and unprotected, and failure returns the
     // incoming value without changing any resident program, age or counter.
     pub(crate) fn try_insert_preferring_if_idle(
         &mut self,
@@ -362,7 +417,7 @@ impl<K: Ord + Copy, V> PreparedProgramCache<K, V> {
     /// when:
     /// 1. `key` is already resident and currently pinned or in `spare`, OR
     /// 2. the cache is at capacity and every resident entry is pinned or in `spare`.
-    // TODO(rusty-bends-overhaul): `try_insert_miss` never evicts or overwrites a protected entry
+    // TODO(proof #1217): `try_insert_miss` never evicts or overwrites a protected entry
     // and never exceeds `self.capacity`; on `Err((v, _))` ownership of `v` is returned intact.
     pub fn try_insert_miss(
         &mut self,

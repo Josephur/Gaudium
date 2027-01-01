@@ -1,6 +1,7 @@
 """Identify which control, placement and workload produced a saved graph or kernel list."""
 import hashlib
 import json
+from pathlib import Path
 import re
 
 HEADER = "#rapid-capture-v1\t"
@@ -8,6 +9,7 @@ KEYS = ("engine", "model", "cards", "context", "kv", "phase", "prefix", "rows")
 
 
 def unpack(path):
+    path = Path(path)
     if path.stat().st_size > 16 << 20:
         raise ValueError("capture exceeds 16 MiB")
     raw = path.read_text()
@@ -24,6 +26,7 @@ def unpack(path):
 def tag(path, identity, kind, batch=None):
     """Called by the queue adapter on a verified, local control capture. `batch` is its round from
     `results.parse`, which knows the control."""
+    path = Path(path)
     if kind not in ("graphs", "kernels"):
         raise ValueError("unknown capture type")
     previous, body = unpack(path)
@@ -68,7 +71,7 @@ def facts(settings):
     return {k: v for k, v in (item.split("=", 1) for item in settings.split("\t")) if k != "prewarm"}
 
 
-# TODO(rusty-bends-overhaul): every order of a round comes from one control, under engine settings the runner can compare.
+# TODO(proof #1217): every order of a round comes from one control, under engine settings the runner can compare.
 def same_settings(info, others, session=None):
     """The engine settings the captures of one round share. `session` names a loaded engine's, if known."""
     own = info.get("settings")

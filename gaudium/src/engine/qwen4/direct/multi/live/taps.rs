@@ -1,3 +1,5 @@
+//! Where the radar, mind reader and observatory find the rows of a verified step.
+//!
 //! Readouts are selected on the drained target. The drafter cannot
 //! invalidate retained activations or publish its speculative suffix here.
 use super::*;
@@ -21,7 +23,7 @@ const WIDTHS: [u64; 4] = [1, 2, 4, 8];
 const FORMS: u64 = 4;
 pub(super) const BYTES: u64 = PLANES + WIDTHS.len() as u64 * FORMS * OFFSETS;
 
-// TODO(rusty-bends-overhaul): the table is the whole route table of its width, and `offset_table`
+// TODO(proof #1217): the table is the whole route table of its width, and `offset_table`
 // keeps every offset inside it. The kernel reads no entry from 32,768 on.
 fn check(a: &[Tensor], v: &[u32], g: &g2cf_exec::tpc::IndexSpace, slots: u32) -> std::result::Result<(), PacketError> {
     let entries = a.first().map_or(0, |table| table.size[0]);
@@ -58,7 +60,7 @@ pub(super) fn check_object(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-// TODO(rusty-bends-overhaul): physical offsets advance by two disjoint
+// TODO(proof #1217): physical offsets advance by two disjoint
 // expert trains or more. Both remain inside this width's Compact arena.
 fn offset_table(t: u64, offsets: &[u32], routes: u64) -> Result<[u8; OFFSETS as usize]> {
     if !WIDTHS.contains(&t) || offsets.len() != LAYERS {
@@ -95,7 +97,7 @@ impl Observation {
 
     /// The launch for program `form` of the width of `t` rows (0: the one of [`Pair::programs`], then its
     /// fronts), which publishes at the offsets `published` of `words`.
-    // TODO(rusty-bends-overhaul): no two programs of a load share an offset table.
+    // TODO(proof #1217): no two programs of a load share an offset table.
     pub(super) fn program(&self, s: &mut DagSession, t: u64, form: usize, words: ResidentBuffer, published: &[u32]) -> Result<PreparedDag> {
         let off = table_at(t, form)?;
         let table = offset_table(t, published, words.bytes())?;
@@ -139,7 +141,7 @@ fn table_at(t: u64, form: usize) -> Result<u64> {
     Ok(PLANES + OFFSETS * (width as u64 * FORMS + form as u64))
 }
 
-// TODO(rusty-bends-overhaul): the target keeps every activation until
+// TODO(proof #1217): the target keeps every activation until
 // the next step. Readouts name whole planes, never a parity-swapped state.
 pub(super) fn stable(b: &RowsBindings<'_>, name: &str) -> Result<Span> {
     let a = b.tensor(name, false)?;
@@ -274,7 +276,7 @@ impl Taps {
         Ok(())
     }
 
-    // TODO(rusty-bends-overhaul): each target block commits exactly one
+    // TODO(proof #1217): each target block commits exactly one
     // nonempty prefix. Only these rows can update the NIC prefix or frames.
     pub(super) fn step(
         &mut self,

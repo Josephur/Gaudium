@@ -29,7 +29,7 @@ pub(in super::super) struct Bill {
 
 impl Section {
     /// The command pages of the program if no two of its calls shared one.
-    // TODO(rusty-bends-overhaul): never below the pages the SDK takes for the section: a product
+    // TODO(proof #1217): never below the pages the SDK takes for the section: a product
     // has a page per tile, a kernel two and one for its waits, and each call one signal at most.
     pub(in super::super) fn pages(&self) -> usize {
         self.calls
@@ -45,7 +45,7 @@ impl Section {
 }
 
 /// The bill of the programs `gs` of a layout. `verifies`: the verify widths the load runs.
-// TODO(rusty-bends-overhaul): every program `runtime::run` prepares from these graphs is in
+// TODO(proof #1217): every program `runtime::run` prepares from these graphs is in
 // `required` or in its own group.
 pub(in super::super) fn bill(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool) -> Result<Bill> {
     count(gs, l, verifies, &mut Library::unread(), Path::new(""))
@@ -148,7 +148,7 @@ fn count(gs: &[(u32, GraphBuilder)], l: &Layout, verifies: impl Fn(u32) -> bool,
             before = all;
         }
     }
-    // TODO(rusty-bends-overhaul): no set is billed below what the card took for the same calls.
+    // TODO(proof #1217): no set is billed below what the card took for the same calls.
     for n in std::iter::once(&mut out.required).chain(&mut out.groups) {
         *n = n.div_ceil(SHARE);
     }
@@ -280,7 +280,7 @@ mod tests {
 
     /// The 27B takes a DFlash2 drafter through the same programs. Its loads bill the pages and code
     /// windows measured with the DSpine, so those of this drafter must not take more.
-    // TODO(rusty-bends-overhaul): a load never bills less command memory than its programs take.
+    // TODO(proof #1217): a load never bills less command memory than its programs take.
     fn dflash2_27b(fp8: bool, ctx: u64, lib: &mut Library, dir: &Path) -> Result<()> {
         let (s, mut spine) = tests::model(fp8);
         let program = program_context(ctx);
@@ -351,6 +351,115 @@ mod tests {
     /// The verify widths of a load of the 35B.
     fn verifies_35b(drafts: bool) -> impl Fn(u32) -> bool {
         move |t| drafts && t == 8
+    }
+
+    /// The cast, the product and the scale of an FP8 output layer in the programs of one lane: a prompt's
+    /// last row, a decode row and the rows a drafter's step verifies, without a drafter and with each one.
+    #[test]
+    fn an_fp8_output_layer_binds_in_every_step_of_one_lane() -> Result<()> {
+        binds_heads(None)
+    }
+
+    /// The output matrix of the 27B is on the card once when both it and DSpine run FP8, at one page and at the longest
+    /// context: the load is smaller than the one with a BF16 output layer by that layer and the drafter's own codes.
+    #[test]
+    fn an_fp8_dspine_keeps_no_copy_of_an_fp8_output_layer() -> Result<()> {
+        use crate::engine::{lm_head::LmHeadPrecision, qwen3::direct::{engine::Proposals, plan_context, Drafter}};
+        let (mut m, dc) = tests::model(true);
+        let matrix = m.hidden * m.vocab;
+        for ctx in [KV_CHUNK, 262_144] {
+            let mut dc = dc.clone();
+            plan_context(&mut dc, ctx)?;
+            let source = Proposals::Drafter { draft: "d".into(), block: Drafter::DSpine(dc) };
+            let mut plan = |head| {
+                m.lm_head = head;
+                source.layout_observed(&m, ctx, true, false, false, None).map(|p| p.1)
+            };
+            let (bf16, fp8) = (plan(LmHeadPrecision::Bf16)?, plan(LmHeadPrecision::Fp8)?);
+            eprintln!("27B, DSpine, {ctx}: {} bytes with a BF16 output layer, {} with an FP8 one", bf16.bytes, fp8.bytes);
+            let copies: u64 = fp8.fields.iter().filter(|(_, f)| f.bytes >= matrix && f.offset < fp8.weight_bytes).map(|(_, f)| f.bytes).sum();
+            // (the embedding table and the output matrix)
+            assert_eq!(copies, 3 * matrix);
+            assert!(bf16.bytes - fp8.bytes > 2 * matrix - (24 << 20), "{} and {}", bf16.bytes, fp8.bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
+    fn an_fp8_output_layer_binds_with_built_kernels() -> Result<()> {
+        binds_heads(Some(Path::new(&std::env::var("GAUDIUM_KERNELS")?)))
+    }
+
+    fn binds_heads(built: Option<&Path>) -> Result<()> {
+        use crate::engine::{lm_head::{LmHeadPrecision, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE}, qwen3::direct::{engine::Proposals, Drafter}};
+        let dir = built.unwrap_or(Path::new(""));
+        let (small, mut dspine) = tests::model_8b_in(true);
+        let mut dspine16 = tests::model_8b_in(false).1;
+        let ctx = 8192;
+        crate::engine::qwen3::direct::plan_context(&mut dspine, ctx)?;
+        crate::engine::qwen3::direct::plan_context(&mut dspine16, ctx)?;
+        for (mut m, block) in [
+            (small.clone(), Some(Drafter::DSpine(dspine))),
+            (small, Some(Drafter::DSpine(dspine16))),
+            (tests::model(true).0, Some(tests::dflash2_27b(ctx))),
+            (tests::model_35b(true), Some(tests::dflash2_35b(ctx))),
+        ] {
+            for source in std::iter::once(Proposals::Plain).chain(block.map(|block| Proposals::Drafter { draft: "d".into(), block })) {
+                let drafts = matches!(source, Proposals::Drafter { .. });
+                // (an FP8 DSpine reads the output layer, a BF16 one scores its candidates from BF16 rows of its own)
+                let spine = match &source { Proposals::Drafter { block: Drafter::DSpine(dc), .. } => Some(dc.fp8), _ => None };
+                m.lm_head = LmHeadPrecision::Bf16;
+                let before = source.layout_observed(&m, ctx, true, false, false, None)?.1;
+                m.lm_head = LmHeadPrecision::Fp8;
+                let (gs, l) = source.layout_observed(&m, ctx, true, false, false, None)?;
+                assert!(!l.fields.contains_key("W_lm"));
+                assert_eq!(l.fields[FP8_NAME].bytes, m.hidden * m.vocab);
+                assert_eq!(l.fields[FP8_SCALE].bytes, 4 * m.vocab);
+                assert_eq!(l.fields[&crate::engine::direct_fp8::table_name(FP8_NAME)].bytes, 2 * m.vocab);
+                assert_eq!((l.fields[CAST_CS].bytes, l.fields[CAST_SA].bytes), (4, 4));
+                let own = l.fields.get("ds_W_lm").map_or(0, |f| f.bytes);
+                assert_eq!(own, if spine == Some(false) { 2 * m.hidden * m.vocab } else { 0 });
+                assert_eq!(before.fields.contains_key("ds_W_lmd_f8"), spine == Some(true));
+                assert!(!l.fields.keys().any(|k| k.starts_with("ds_W_lmd")));
+                if spine == Some(true) {
+                    // (the matrix once, and a channel table for the drafter's own cast: neither copy)
+                    assert_eq!(l.fields["#table.ds_D5_xin_sa.W_lm8"].bytes, 2 * m.vocab);
+                    assert!(l.bytes < before.bytes - 2 * m.hidden * m.vocab + (24 << 20), "{} of {}", l.bytes, before.bytes);
+                }
+                // (half the matrix goes; the scales, the cast rows and the f32 scores of the widest step come)
+                assert!(l.bytes - own < before.bytes - m.hidden * m.vocab + (24 << 20), "{} of {}", l.bytes, before.bytes);
+                let mut lib = if built.is_some() { Library::new() } else { Library::unread() };
+                let routes = Arena::hbm(0x1001_60f0_0000_0000, super::super::ROUTE_ARENA)?.backing();
+                lib.route_into(experts::Routes::new(routes));
+                let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+                let (mut seen, mut short) = (vec![], 0);
+                for (t, g) in gs.iter().filter(|(t, _)| [1, 8, 16, 64].contains(t)) {
+                    let parts = lower(g, l.bind(slab, *t, false)?, &mut lib, dir, false)?;
+                    if *t == 1 {
+                        let head = parts.last().ok_or("no output layer")?;
+                        assert_eq!(head.name, "h_final_lmcast");
+                        assert!(matches!(head.calls[..], [Call::Cast(..), Call::Project(..), ..]));
+                    }
+                    // (programs that route experts have a test of their own: their command pages are counted otherwise)
+                    let parts: Vec<_> = parts.into_iter().filter(|p| p.routed() == 0).collect();
+                    host::exact(&lib, &parts, &[slab, routes])?;
+                    // (the proposals of a block over the short list, from the head the drafter reads)
+                    if drafts && !l.seed && matches!(*t, 8 | 16) {
+                        let views = Views { shortlist: true, ..l.bind(slab, *t, false)? };
+                        let parts = lower(g, views, &mut lib, dir, false)?;
+                        assert!(parts.last().is_some_and(|p| p.is_readout()));
+                        host::exact(&lib, &parts.into_iter().filter(|p| p.routed() == 0).collect::<Vec<_>>(), &[slab, routes])?;
+                        short += 1;
+                    }
+                    seen.push(*t);
+                }
+                eprintln!("{} channels, drafts={drafts}, {seen:?} rows: {} -> {} bytes", m.hidden, before.bytes, l.bytes);
+                assert!(seen.contains(&1) && seen.contains(&64) && (!drafts || seen.contains(&8)));
+                assert!(!drafts || l.seed || short > 0);
+            }
+        }
+        Ok(())
     }
 
     fn bind_35b(fp8: bool, ctx: u64, drafts: bool, dir: Option<&Path>) -> Result<()> {
@@ -449,7 +558,7 @@ mod tests {
 
     /// Every whole step over `reaches(all)` pages, with the kernels of `dir` or none.
     fn whole_steps(dir: Option<&Path>, reaches: fn(u32) -> Vec<u32>) -> Result<()> {
-        use crate::verified::KvDtype;
+        use crate::decisions::KvDtype;
         let of = |kv8: bool, (mut s, d): (crate::model_spec::ModelSpec, crate::engine::qwen3::spec::dspine::DSpineCfg)| {
             s.kv_dtype = if kv8 { KvDtype::KvFp8 } else { KvDtype::KvBf16 };
             (s, d)
@@ -483,7 +592,7 @@ mod tests {
         let gs = graphs_at(s, &d, program_context(ctx));
         let l = Layout::plan_ctx(&gs, true, ctx, s)?;
         assert_eq!(l.numbers() == Numbers::Values8, crate::engine::qwen3::direct::fp8_values(s));
-        assert_eq!(l.kv8(), s.kv_dtype == crate::verified::KvDtype::KvFp8);
+        assert_eq!(l.kv8(), s.kv_dtype == crate::decisions::KvDtype::KvFp8);
         let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
         let sram = Arena::sram(48 << 20)?.backing();
         let all = u32::try_from(l.kv_rows() / KV_CHUNK)?;
@@ -516,7 +625,7 @@ mod tests {
     #[test]
     #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
     fn the_pages_a_second_side_takes() -> Result<()> {
-        use crate::verified::KvDtype;
+        use crate::decisions::KvDtype;
         let dir = std::env::var("GAUDIUM_KERNELS")?;
         let of_27b = |kv8: bool, values: bool, drafts: bool| -> Result<(Vec<(u32, GraphBuilder)>, Layout)> {
             let (mut s, mut d) = tests::model(true);
@@ -781,7 +890,7 @@ mod tests {
             eprintln!("35B fp8={fp8} {ctx} drafts={drafts} verifies={verifies}: {b:?}, {:?}", sets.as_ref().map(|s| s.last().map(|c| (c.coverage.mask(), c.forms, c.plan.footprint()))));
             assert!(!sets?.is_empty());
             let [runs, own] = tables_35b(&gs, &l, widths)?;
-            // TODO(rusty-bends-overhaul): the run tables of the programs a load prepares fit the
+            // TODO(proof #1217): the run tables of the programs a load prepares fit the
             // SDK's pool, and past the first page leave room for whole steps.
             assert!(runs <= tables::POOL && (!l.long() || runs - own <= tables::POOL / 2), "{runs} runs in tables, {own} of steps");
         }
