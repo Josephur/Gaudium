@@ -1062,6 +1062,15 @@ impl Engine {
         self.hbm
     }
 
+    /// Stamps the live record with the session's prepared SRAM peak; see
+    /// [`crate::engine::mem_report::note_sram_peak`]. No-op before any
+    /// program is prepared, so call sites need no session-state checks.
+    pub(super) fn note_sram_peak(&self) {
+        if let Some(session) = self.session.as_ref() {
+            crate::engine::mem_report::note_sram_peak(&self.owner.live, session);
+        }
+    }
+
     /// The session and the grant to ask before each use of it, for [`Prompts`].
     pub(super) fn card(&mut self) -> (&mut DagSession, &Lease) {
         (self.session.as_mut().expect("an open engine has a session"), &self.owner.lease)

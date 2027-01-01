@@ -1104,6 +1104,7 @@ impl Resident {
                 }
                 None => (None, None),
             };
+            crate::engine::mem_report::note_sram_peak(&live, &session);
             let pk = Gemma4Packer::new(store, spec, d);
             let t0 = Instant::now();
             if drafters.len() != files.drafters.len() {

@@ -403,6 +403,19 @@ impl LiveReporter {
         }
     }
 
+    /// Sets the planned SRAM footprint in MiB: what the session's prepared
+    /// programs peak at (`used_mib`) of the on-card pool (`capacity_mib`).
+    /// A non-positive `used_mib` clears it, so an empty session reads as
+    /// "not reported" rather than a zero that looks measured.
+    pub fn set_sram_mib(&self, used_mib: f64, capacity_mib: f64) {
+        if let Some(s) = &self.shared {
+            let mut st = s.state.lock().unwrap();
+            st.sram_mib = (used_mib > 0.0).then_some([used_mib, capacity_mib]);
+            drop(st);
+            request_write(s, true);
+        }
+    }
+
     /// Sets an optional JSON object for `"profile"` (level-0 HBM flow & step split).
     pub fn set_profile(&self, json_obj: impl Into<String>) {
         if let Some(s) = &self.shared {

@@ -1979,6 +1979,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `captures.py`: Identify which control, placement and workload produced a saved graph or kernel list
 - `example_order.py`: Example local planner for tools/rapid order
 - `facts.py`: Living Gaudi 2 hardware facts reader and concurrent-safe appender (#1378)
+- `formats.py`: Per-part weight and cache format options for Rapid sessions (#1379)
 - `kernels.py`: Build a single edited kernel with the engine's own make recipe
 - `live.py`: Client helpers for open-ended Rapid live card sessions (#1312)
 - `orders.py`: Compile a locally authored scheduling function into data, with no executable on the card host

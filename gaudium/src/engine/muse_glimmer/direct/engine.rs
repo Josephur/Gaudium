@@ -1510,6 +1510,7 @@ fn owner_loop(
     }
     mem_report.log_plan();
     mem_report.publish_live(&live);
+    crate::engine::mem_report::note_sram_peak(&live, &resident.session);
     live.set_phase("idle", "ready");
 
     let publish = |kept: &Snapshots| {

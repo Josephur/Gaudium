@@ -2136,7 +2136,8 @@ Generate options:
                         independent SRAM weight fills ahead of their products.
                         Use bf16-burst with joined pure BF16 or all three LBF16
                         groups to issue ready matrix siblings together while
-                        preserving SRAM fill order, also in the MTP programs,
+                        preserving SRAM fill order, also in the MTP programs, or with
+                        the FP8 parts beside which GAUDIUM_NEMO_BF16_JOIN is automatic,
                         GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority
                                                |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover
                                                |polish-v2-gentle|chain-polish-v2|feed-polish-v2
@@ -2205,7 +2206,10 @@ Generate options:
                         the same BF16 arithmetic. Automatic on compatible pure BF16
                         loads with reports firmware, one lane on one card, with or
                         without a drafter, cached decode, no order override and tiles
-                        up to 1024 rows. Set 0 for separate programs. V2 excludes
+                        up to 1024 rows. Of Nano, also beside FP8 drafter layers or
+                        experts and one FP8 part of the target (output layer, dense,
+                        recurrent, attention or latent), with its drafter loaded, BF16
+                        K/V and FP8 index keys. Set 0 for separate programs. V2 excludes
                         join=1, and with a drafter it needs one card and one lane.
                         GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the
                         V2 experts of prompt pieces of more than 64 rows next to their

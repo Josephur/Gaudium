@@ -847,6 +847,7 @@ impl<const CAPTURE: bool> BatchLaneServer for Server<CAPTURE> {
             Err(e) => return Err(engine.ends(e)),
         };
         let steer_readout = engine.steer_plan().map(|p| direct_steer::SteerReadout::new(p, 1));
+        engine.note_sram_peak();
         engine.owner.live.set_phase("idle", "ready");
         let pictures = options.images.map(|i| Pictures::new(cfg, 1, i.spec));
         Ok(Self {

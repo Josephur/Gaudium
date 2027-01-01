@@ -2616,6 +2616,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             runner.relay = Some(rotate::join(&layout, slab.span(), group, blocks)?);
         }
         lease.before_program()?;
+        crate::engine::mem_report::note_sram_peak(live, &*runner.s);
         let (started, requests) = match (purpose, lanes) {
             (Work::Lanes { serve, .. }, Some(lanes)) => {
                 let inputs = qwen_vl::lane_inputs(&mut encoder, cfg.lanes as usize)?;

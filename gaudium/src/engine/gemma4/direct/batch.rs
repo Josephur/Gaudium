@@ -1082,6 +1082,7 @@ impl BatchLaneServer for Server {
                 return Err(why);
             }
         };
+        crate::engine::mem_report::note_sram_peak(&engine.owner.live, &engine.resident.session);
         engine.owner.live.set_phase("idle", "ready");
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
         Ok(Self { engine, lanes })

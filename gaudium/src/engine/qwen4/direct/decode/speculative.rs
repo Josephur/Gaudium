@@ -400,6 +400,7 @@ pub(super) fn run(
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels, &load.model))
             .transpose()?;
+        owner.note_sram_peak();
         let mut host_rows = owner.bind_host_rows(load.capture.as_ref())?;
         let mut capture = load
             .capture

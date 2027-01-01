@@ -660,6 +660,7 @@ impl Server {
             Ok(both) => both,
             Err(e) => return Err(engine.ends(format!("Inkling 2 Direct lanes: {e}"))),
         };
+        engine.card.note_sram_peak();
         engine.card.owner.live.set_phase("idle", "ready");
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
         Ok(Self { engine, lanes })
