@@ -606,16 +606,14 @@ impl<'a, S: Sample> Canvas<'a, S> {
             return Ok(());
         }
         let luma = if cu.intra || depth > 0 || chroma != [false; 2] { cabac.coded_luma(depth as usize) } else { true };
-        if luma || chroma != [false; 2] {
-            if self.p.cu_qp_delta.is_some() && self.delta.is_none() {
-                let d = cabac.qp_delta()?;
-                let half = 3 * (s.depth[0] as i32 - 8);
-                if !(-26 - half..=25 + half).contains(&d) {
-                    return Err("a quantisation parameter is out of range");
-                }
-                self.delta = Some(d);
-                self.set_qp();
+        if (luma || chroma != [false; 2]) && self.p.cu_qp_delta.is_some() && self.delta.is_none() {
+            let d = cabac.qp_delta()?;
+            let half = 3 * (s.depth[0] as i32 - 8);
+            if !(-26 - half..=25 + half).contains(&d) {
+                return Err("a quantisation parameter is out of range");
             }
+            self.delta = Some(d);
+            self.set_qp();
         }
         // The luma block of four that this is in.
         let part = if cu.split == Split::Quarters { let h = 1 << (cu.log - 1); usize::from(x >= cu.x + h) + 2 * usize::from(y >= cu.y + h) } else { 0 };

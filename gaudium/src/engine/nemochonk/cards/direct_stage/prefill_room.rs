@@ -2,8 +2,8 @@
 //! another.
 use super::*;
 use crate::engine::nemochonk::cards::prefill_cache::{
-    direct_offsets, scan_site_pages, stage_pages, MixerSplit, PrefillDonor, PrefillFixedKey, StagePages, TileOptions,
-    ZeroEdma, POOL_PAGES, SHORT_TILE_ROWS,
+    stage_pages, PrefillDonor, PrefillFixedKey, StagePages, TileOptions,
+    POOL_PAGES, SHORT_TILE_ROWS,
 };
 use crate::engine::nemochonk::runtime::engine::{NEMOCHONK_TILE_ROWS, SUPPORTED_PREFILL_TILE_ROWS};
 use std::sync::Arc;
@@ -112,7 +112,7 @@ fn both_widths_fit(full: StagePages, narrow: StagePages, both_prompts: bool, [he
 pub(super) fn session_wide(wanted: u64, compact_reports: bool, reader_images: bool) -> Result<u64, String> {
     match (wanted, compact_reports, reader_images) {
         (0, ..) => Ok(0),
-        (_, false, _) => Err("a profile with config-wide.json needs the Reports MME image, which is not staged".into()),
+        (_, false, _) => Err("a profile with config-wide.json needs a staged G2R1 Reports or SramB MME image".into()),
         (_, _, true) => Err("a profile with config-wide.json cannot be used beside the routed NIC images of a reader".into()),
         (wide, true, false) => Ok(wide),
     }
@@ -273,35 +273,16 @@ impl DirectStageBackend {
     // `others` of `SameUser`, and `own` holds programs of the same user, tile and state slots alone.
     pub(super) fn prefill_donor(&self, key: PrefillProgramKey) -> Result<Option<(PrefillDonor, Option<usize>)>, String> {
         let tiles = self.prefill_options.tiles;
-        let hoisted = tiles.split.pieces(key.sub_rows).and(match tiles.split {
-            MixerSplit::Hoisted(direct) => Some(direct),
-            _ => None,
-        });
         if self.arena.formats.checked_tiles(self.arena.border_rows) {
             return Ok(None);
         }
-        let direct = match hoisted {
-            Some(mode) if mode != ZeroEdma::Off => {
-                direct_offsets(&self.spec, self.block_range(), key.sub_rows, u64::from(key.ctx_bucket), self.prefill_options)?
-            }
-            _ => Default::default(),
-        };
-        let wanted = PrefillFixedKey::from_program_key(key, direct);
+        let wanted = PrefillFixedKey::from_program_key(key);
         let resident = || self.prefill_cache.iter().map(|(_, program)| &program.fixed);
-        if hoisted.is_some() {
-            if let Some(same) = resident().find(|f| f.can_splice && f.key == wanted) {
-                let pages = same.scan_sites.len() * scan_site_pages(u64::from(key.ctx_bucket))? as usize;
-                return Ok(Some((PrefillDonor::Exact(Arc::clone(same)), Some(pages))));
-            }
-            if let Some(near) = resident().find(|f| f.key.base() == wanted.base()) {
-                return Ok(Some((PrefillDonor::CrossTier(Arc::clone(near)), None)));
-            }
-        }
-        // Without hoisting, two context lengths differ in the programs of the sparse mixers alone.
+        // Two context lengths differ in the programs of the sparse mixers alone.
         let (own, others): (Vec<_>, Vec<_>) = resident()
             .filter(|f| f.key.cross_lane() == wanted.cross_lane())
             .map(Arc::clone)
-            .partition(|f| hoisted.is_none() && f.key.base() == wanted.base());
+            .partition(|f| f.key == wanted);
         let others = if tiles.share_lanes { others } else { Vec::new() };
         Ok(match (own.is_empty(), others.is_empty()) {
             (true, true) => None,
@@ -377,7 +358,7 @@ mod tests {
         assert_eq!(session_wide(96 << 20, true, false), Ok(96 << 20));
         assert!(session_wide(96 << 20, false, false).is_err() && session_wide(96 << 20, true, true).is_err());
         for spec in [flash_spec_for_tests(), nano_spec_for_tests()] {
-            for split in [MixerSplit::Off, MixerSplit::Loop, MixerSplit::Hoisted(ZeroEdma::Auto), MixerSplit::Hoisted(ZeroEdma::All)] {
+            for split in [crate::engine::nemochonk::cards::prefill_cache::MixerSplit::Off, crate::engine::nemochonk::cards::prefill_cache::MixerSplit::Loop] {
                 let tiles = TileOptions { split, slot_h: 64, pool_pin: true, ..Default::default() };
                 let options = PrefillOptions { tiles, ..Default::default() };
                 let most = largest_pages(&spec, 0..10, 4_096, 1_048_576, options).unwrap();

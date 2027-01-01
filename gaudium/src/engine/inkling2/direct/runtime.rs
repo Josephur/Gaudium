@@ -779,7 +779,7 @@ fn finish_preparation<T>(built: Result<()>, step: T, undo: impl FnOnce(T) -> Res
 }
 
 /// The program of a group of [`pages`], whose scores and probabilities take turns in `sram`.
-fn prepare_pages(session: &mut DagSession, kernels: &Kernels, pieces: Vec<pages::Piece>, edges: Vec<(usize, usize)>, sram: Span) -> Result<Ready> {
+fn prepare_pages(session: &mut DagSession, kernels: &Kernels, pieces: Vec<pages::Piece>, edges: Vec<(usize, usize)>, sram: Span) -> std::result::Result<Ready, Box<dyn std::error::Error>> {
     let tiles = |p: &pages::Piece| if let pages::Piece::Scores(o) | pages::Piece::Values(o) = p { lower::tiles(o) } else { 0 };
     let census = program::Census { plain: pieces.iter().map(tiles).sum(), passes: None };
     let dag = session.prepare_tiled_windows_reusing(&[sram], |b| {
@@ -796,7 +796,7 @@ fn prepare_pages(session: &mut DagSession, kernels: &Kernels, pieces: Vec<pages:
         }
         Ok(b.with_tiled_reuse(nodes, &[sram])?)
     });
-    Ok(Ready { dag: dag.map_err(s)?, census })
+    Ok(Ready { dag: dag?, census })
 }
 
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
@@ -927,10 +927,8 @@ pub(crate) struct Engine {
     pub follow: bool,
     /// What the last step took, without preparing its programs.
     pub step_ms: f64,
-    /// The context chunks it read, and those a step of one row reads there.
-    step_chunks: [u64; 2],
-    /// Whether the drafter guessed beside the last step.
-    guessed: bool,
+    /// What its request is charged for it, of a step of one lane alone ([`Pace::charge`]).
+    price: StepTook,
     /// The same of every step by its shape, for the choice of the next ones.
     pub(super) pace: Pace,
     /// Rows of the last step, of each lane that had a part in it.
@@ -984,9 +982,6 @@ fn picture_runs(pictures: &[(u32, &[u16])], rows: u64) -> Vec<(u32, Vec<u16>)> {
 
 /// A logit no pick can choose: the most negative finite BF16.
 const MASKED: u16 = 0xff7f;
-
-/// Command pages kept free for a trace: one plain program and its marked image.
-const PROFILE_PAGES: usize = 4096;
 
 /// Bytes of one transfer while zeroing (the SDK's SRAM zero tile).
 const ZERO_BYTES: u64 = ZERO_TILE;
@@ -1080,8 +1075,7 @@ impl Engine {
             markov: 0,
             follow: false,
             step_ms: 0.0,
-            step_chunks: [1; 2],
-            guessed: false,
+            price: StepTook { ms: 1.0, plain: 1.0 },
             pace: Pace::default(),
             width: 0,
             readers: OneLane::default(),
@@ -1130,7 +1124,7 @@ impl Engine {
 
     /// The median time of nine steps at position `pos`, whatever the caches hold there (their
     /// contents do not change what the step launches or reads), in milliseconds.
-    pub(crate) fn time_step(&mut self, pos: u64) -> Result<f64> {
+    pub(crate) fn time_step(&mut self, pos: u64) -> std::result::Result<f64, Failed> {
         self.step(0, pos)?;
         let mut ms = Vec::new();
         for _ in 0..9 {
@@ -1145,7 +1139,7 @@ impl Engine {
     /// The median time of three widest prompt tiles at position `pos`, whatever the caches hold there (their
     /// contents do not change what a tile launches or reads), then what the graphs of that tile take one by
     /// one, summed by kind, and the steps of one row and of every draft count.
-    pub(crate) fn time_at(&mut self, pos: u64) -> Result<Vec<String>> {
+    pub(crate) fn time_at(&mut self, pos: u64) -> std::result::Result<Vec<String>, Failed> {
         let median = |ms: &mut Vec<f64>| {
             ms.sort_by(f64::total_cmp);
             ms[ms.len() / 2]
@@ -1206,199 +1200,6 @@ impl Engine {
             out.push(format!("step at {pos} with {n} drafts: {:.2} ms", median(&mut ms)));
         }
         Ok(out)
-    }
-
-    /// Runs the programs of the step at position `pos`, of a drafting step there and of the last prompt
-    /// tile once each with queue markers and writes every dispatch (program, engine, start and end in
-    /// microseconds, nodes, operations) to `dir/step.tsv`, `dir/draft.tsv` and `dir/prompt.tsv`, and [`Self::chain`] to `dir/chain.tsv`. All of them
-    /// launch as listed, whatever the load's [`StepOrder`]. The caches keep what the runs write: for the end of a measurement.
-    pub(crate) fn profile(&mut self, pos: u64, dir: &Path) -> Result<()> {
-        std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-        let bucket = self.bucket(pos);
-        // A trace needs the command pages; what the caches of programs hold is prepared again.
-        while !self.prompt.is_empty() && self.session().free_command_pages() < PROFILE_PAGES {
-            self.evict(&[], 0, 0)?;
-        }
-        let max_ctx = self.model.plan.max_ctx;
-        let mut parts = Vec::new();
-        let drafting = self.model.drafter.as_ref().map(|g| Self::drafting(bucket, g.c.block));
-        for key in drafting.into_iter().flatten().chain([StepKey::One(bucket)]) {
-            let (l, what) = self.step_graph(key)?;
-            let names = self.step_names((None, key), &l)?;
-            parts.push((if key == StepKey::One(bucket) { "step" } else { "draft" }, what, None, l, names, true));
-        }
-        let typical = [Some(self.model.d.n_apps / 2), self.model.d.apps.iter().rposition(|a| !a.sliding)];
-        for key in self.last_keys.clone() {
-            let (d, g) = (&self.model.d, self.model.drafter.as_ref());
-            let (l, what) = prompt_graph(d, g, max_ctx, key)?;
-            let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
-            let timed = match key {
-                PromptKey::App(a, ..) => typical.contains(&Some(a)),
-                PromptKey::Part(..) => false,
-                _ => true,
-            };
-            let part = if let PromptKey::Part(_, _, part) = key { Some(part) } else { None };
-            parts.push(("prompt", what, part, l, names, timed));
-        }
-        let mut out: BTreeMap<&str, String> = BTreeMap::new();
-        for (file, what, part, l, names, timed) in parts {
-            let spans = bind::spans(&l, &names, self.scratch)?;
-            let edges = bind::edges(&l, &spans)?;
-            if timed {
-                *out.entry("chain").or_default() += &self.chain(&what, &l, &spans, &edges)?;
-            }
-            if part == Some(Part::Front) {
-                *out.entry("chain").or_default() += &format!("# {what}: attends page by page, its operations are in prompt.tsv\n");
-            }
-            let of = part.map(|part| part.ops(&l)).transpose()?.unwrap_or(0..l.ops.len());
-            let programs = program::plain(&l, &spans)?;
-            program::own_bytes(&l, &spans, &programs)?;
-            for (i, p) in programs.iter().enumerate().filter(|(_, p)| of.contains(&p.ops.start)) {
-                let op = &l.ops[p.ops.start];
-                let group = match (part, &op.work) {
-                    (Some(Part::Pages(first)), lower::Work::Pages(pages)) => {
-                        let sram = self.pages_sram.ok_or_else(|| format!("{what}: no SRAM for its pages"))?;
-                        Some((pages, first, sram))
-                    }
-                    _ => None,
-                };
-                let (labels, words) = match group {
-                    Some((pages, first, sram)) => {
-                        let pieces = pages.group(op, &spans, first, sram)?.0;
-                        (pieces.iter().map(|piece| format!("{} {}", op.node, piece.name())).collect(), None)
-                    }
-                    None => (program::labels(&l, &spans, p)?, program::place(&l, &spans, p, &mut self.routes)?.1),
-                };
-                let session = self.session.as_mut().expect("an open engine has a session");
-                // The program as a trace takes it, or `served` as a tile runs it. Those of pages have one form.
-                let make = |session: &mut DagSession, served: bool| -> Result<PreparedDag> {
-                    if let Some((pages, first, sram)) = group {
-                        let (pieces, order) = pages.group(op, &spans, first, sram)?;
-                        return Ok(prepare_pages(session, &self.kernels, pieces, order, sram)?.dag);
-                    }
-                    let nodes = |b: &DagBinder<'_>| Ok(program::nodes(&l, &spans, &edges, p, words, &mut launcher(&self.kernels, b))?);
-                    if served { session.prepare_tiled_mixed_pipeline(nodes) } else { session.prepare(nodes) }.map_err(s)
-                };
-                let traced = make(session, false)
-                    .and_then(|prog| {
-                        let shot = direct_trace::capture(session, &prog).map_err(s);
-                        session.release(prog).map_err(s)?;
-                        shot
-                    });
-                let text = out.entry(file).or_default();
-                let (split, steps) = match traced {
-                    Ok(v) => v,
-                    Err(why) => {
-                        // Too many dispatches for a trace: the program's own time, launch and
-                        // drain included.
-                        let prog = match make(session, true) {
-                            Ok(prog) => prog,
-                            Err(e) => {
-                                *text += &format!("# {what} program {i}: neither traced ({why}) nor timed ({e})\n");
-                                continue;
-                            }
-                        };
-                        let mut us = Vec::new();
-                        for _ in 0..5 {
-                            let t = Instant::now();
-                            direct_trace::run_marked(session, &[&prog], false, "ik2 profile").map_err(s)?;
-                            us.push(t.elapsed().as_secs_f64() * 1e6);
-                        }
-                        session.release(prog).map_err(s)?;
-                        us.sort_by(f64::total_cmp);
-                        let (count, mut names) = (labels.len(), labels);
-                        names.dedup();
-                        *text += &format!("{what}/{i}\trun\t0.00\t{:.2}\t{}\t{}\n", us[2], count, names.join(","));
-                        continue;
-                    }
-                };
-                *text += &format!("# {what} program {i}: {split}\n");
-                for d in steps {
-                    let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
-                    names.dedup();
-                    *text += &format!(
-                        "{what}/{i}\t{}\t{:.2}\t{:.2}\t{}\t{}\n",
-                        d.engine, d.start as f64 / 50.0, d.end as f64 / 50.0, d.nodes.len(), names.join(",")
-                    );
-                }
-            }
-        }
-        for (file, text) in out {
-            let path = dir.join(format!("{file}.tsv"));
-            std::fs::write(&path, text).map_err(|e| format!("write {}: {e}", path.display()))?;
-        }
-        Ok(())
-    }
-
-    /// The median time in microseconds of `runs` runs of one program of the first `keep` nodes of
-    /// operations `ops`, launch and drain included, or none if they do not fit one.
-    fn median(&mut self, l: &lower::Lowered, spans: &[Span], edges: &[Vec<usize>], ops: std::ops::Range<usize>, keep: usize) -> Result<Option<f64>> {
-        const RUNS: usize = 21;
-        let nodes = l.ops[ops.clone()].iter().map(|o| program::Size::of(o, spans).map(|z| z.nodes)).sum::<Result<usize>>()?;
-        let p = program::Program { ops, nodes };
-        let (_, words) = program::place(l, spans, &p, &mut self.routes)?;
-        let (kernels, session) = (&self.kernels, self.session.as_mut().expect("an open engine has a session"));
-        let prog = session.prepare_tiled_mixed_pipeline(|b| {
-            let mut nodes = program::nodes(l, spans, edges, &p, words, &mut launcher(kernels, b))?;
-            nodes.truncate(keep);
-            Ok(nodes)
-        });
-        let Ok(prog) = prog else { return Ok(None) };
-        let mut us = Vec::new();
-        for _ in 0..RUNS {
-            let t = Instant::now();
-            direct_trace::run_marked(session, &[&prog], false, "ik2 chain").map_err(s)?;
-            us.push(t.elapsed().as_secs_f64() * 1e6);
-        }
-        session.release(prog).map_err(s)?;
-        us.sort_by(f64::total_cmp);
-        Ok(Some(us[RUNS / 2]))
-    }
-
-    /// Times one application of each kind as the step runs it (windowed programs, grouped lists;
-    /// a trace has neither): for every operation, the median time of the program that ends with
-    /// it and what it adds to the one before, in microseconds, launch and drain included.
-    fn chain(&mut self, what: &str, l: &lower::Lowered, spans: &[Span], edges: &[Vec<usize>]) -> Result<String> {
-        let app = |op: &lower::Op| op.node.strip_prefix('A').and_then(|n| n.split('_').next()?.parse::<usize>().ok());
-        let mut text = String::new();
-        // One sliding and one global application, or the graph's only one.
-        let global = self.model.d.apps.iter().rposition(|a| !a.sliding);
-        let mut picks: Vec<Option<usize>> = vec![Some(self.model.d.n_apps / 2), global];
-        if l.ops.iter().filter_map(&app).max().is_none() {
-            picks = vec![None];
-        }
-        for pick in picks {
-            let Some(first) = l.ops.iter().position(|o| app(o) == pick) else { continue };
-            let end = l.ops.iter().rposition(|o| app(o) == pick).unwrap_or(first);
-            let mut before = 0.0;
-            let mut unfit = vec![];
-            for last in first..=end {
-                match self.median(l, spans, edges, first..last + 1, usize::MAX)? {
-                    Some(us) => {
-                        text += &format!("{what}\t{}\t{us:.1}\t{:+.1}\n", l.ops[last].node, us - before);
-                        before = us;
-                    }
-                    None => unfit.push(last),
-                }
-            }
-            // What does not fit one window without the experts behind it is timed with them.
-            let Some(experts) = l.ops[first..=end].iter().position(|o| matches!(o.work, lower::Work::Experts(_))) else { continue };
-            let at = first + experts;
-            let (mut before, mut n) = (0.0, 0);
-            while let Some(us) = self.median(l, spans, edges, at..at + 1, n + 1)?.filter(|_| n < program::Size::of(&l.ops[at], spans).map_or(0, |z| z.nodes)) {
-                n += 1;
-                text += &format!("{what} experts\t{n}\t{us:.1}\t{:+.1}\n", us - before);
-                before = us;
-            }
-            let mut after = 0.0;
-            for from in unfit.into_iter().chain([at]).rev() {
-                if let Some(us) = self.median(l, spans, edges, from..at + 1, usize::MAX)? {
-                    text += &format!("{what} to the experts\t{}\t{us:.1}\t{:+.1}\n", l.ops[from].node, us - after);
-                    after = us;
-                }
-            }
-        }
-        Ok(text)
     }
 
     fn session(&mut self) -> &mut DagSession {
@@ -2156,8 +1957,8 @@ impl Engine {
         if n == 0 {
             self.took(1, [nch; 2], 1, t);
         } else {
-            (self.width, self.guessed) = (1, true);
-            (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, [nch; 2]);
+            (self.width, self.step_ms) = (1, t.elapsed().as_secs_f64() * 1e3);
+            self.price = StepTook::beside(self.step_ms, self.pace.spent(1, [nch; 2]).plain);
         }
         let tok = picks.first().copied().ok_or("a step without its token")?;
         Ok((tok, ids.into_iter().skip(1).collect()))
@@ -2202,9 +2003,12 @@ impl Engine {
     /// A step of `rows` rows of each of `n` lanes ran since `t` over `chunks` context chunks, the second
     /// what one row reads there.
     fn took(&mut self, n: usize, chunks: [u64; 2], rows: u64, t: Instant) {
-        (self.width, self.guessed) = (rows as u32, false);
-        (self.step_ms, self.step_chunks) = (t.elapsed().as_secs_f64() * 1e3, chunks);
-        self.pace.took(n, chunks[0], rows, self.step_ms);
+        (self.width, self.step_ms) = (rows as u32, t.elapsed().as_secs_f64() * 1e3);
+        if n == 1 {
+            self.price = self.pace.charge(rows, chunks, self.step_ms);
+        } else {
+            self.pace.took(n, chunks[0], rows, self.step_ms);
+        }
     }
 
     /// The drafts of a step at `pos` that the lane (`at`; `None`: the only one) takes alone, `room` at
@@ -2219,11 +2023,10 @@ impl Engine {
         seen.map_or(0, |b| b.look(room as u64, left, ready()))
     }
 
-    /// What the last step, of one lane alone, took of its request's time ([`Pace::spent`]); one with guesses
-    /// beside it what it was measured to take, half as long again as a plain one at most.
+    /// What the last step, of one lane alone, is charged of its request's time: the price it was chosen at
+    /// ([`Pace::charge`]), or with guesses beside it what it was measured to take ([`StepTook::beside`]).
     pub(super) fn spent(&self) -> StepTook {
-        let took = self.pace.spent(self.width.into(), self.step_chunks);
-        if self.guessed { StepTook { ms: self.step_ms.clamp(took.plain, 1.5 * took.plain), ..took } } else { took }
+        self.price
     }
 
     /// Of the step at position `pos` that ran last `rows` rows are part of the reply: the readers take
@@ -3021,5 +2824,6 @@ mod tests {
     }
 }
 
+pub(super) mod profile;
 #[cfg(feature = "rapid-family")]
 pub(crate) mod rapid;

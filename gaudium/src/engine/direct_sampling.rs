@@ -444,7 +444,7 @@ mod tests {
             .strip_prefix("gaudium::")
             .unwrap();
         let start = std::time::Instant::now();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, "1")
             .env(DIR, &dir)

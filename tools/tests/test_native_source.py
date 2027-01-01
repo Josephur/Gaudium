@@ -28,6 +28,14 @@ use std::os::unix::process::*;
 fn launch() { cmd.pre_exec(setup); }
 """)), [(3, "pre_exec")])
 
+    def test_a_string_continued_on_the_next_line_hides_nothing_after_it(self):
+        self.assertEqual(list(native_source.violations(r"""
+fn a() { eprintln!("one \
+  two"); }
+use std::os::unix::process::CommandExt;
+fn b() { println!("x"); }
+""")), [(4, "CommandExt")])
+
     def test_skips_only_the_test_item(self):
         self.assertEqual(list(native_source.violations("""
 #[cfg ( test )]

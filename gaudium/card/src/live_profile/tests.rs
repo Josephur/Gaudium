@@ -2,23 +2,23 @@
 
 use super::*;
 use crate::json;
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 
 fn tiny_graph(t: u64, positions: u64) -> GraphBuilder {
     let mut gb = GraphBuilder::new("g_test");
-    let table = gb.add_persistent_tensor("embed_table", SynDataType::Bf16, &[8, 100]);
-    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
-    let x0 = gb.add_persistent_tensor("x0", SynDataType::Bf16, &[8, t]);
+    let table = gb.add_persistent_tensor("embed_table", DataType::Bf16, &[8, 100]);
+    let ids = gb.add_persistent_tensor("ids", DataType::Int32, &[t]);
+    let x0 = gb.add_persistent_tensor("x0", DataType::Bf16, &[8, t]);
     gb.op_gather_bf16("embed", table, ids, x0, 1);
-    let w = gb.add_persistent_tensor("L0_W_k", SynDataType::Bf16, &[8, 16]);
-    let k = gb.add_persistent_tensor("L0_k", SynDataType::Bf16, &[16, t]);
+    let w = gb.add_persistent_tensor("L0_W_k", DataType::Bf16, &[8, 16]);
+    let k = gb.add_persistent_tensor("L0_k", DataType::Bf16, &[16, t]);
     gb.op_gemm("L0_k_gemm", x0, w, k, false, true);
-    let cache = gb.add_persistent_tensor("L0_kcache", SynDataType::Bf16, &[16, positions, 1]);
+    let cache = gb.add_persistent_tensor("L0_kcache", DataType::Bf16, &[16, positions, 1]);
     gb.add_node("gaudium_attn_prep", "L0_attn_prep", &[k], &[cache], &[]);
-    let scratch = gb.add_intermediate("L0_tmp", SynDataType::Bf16, &[16, t]);
+    let scratch = gb.add_intermediate("L0_tmp", DataType::Bf16, &[16, t]);
     gb.op_reshape("L0_rs", k, scratch);
-    let lm = gb.add_persistent_tensor("W_lm", SynDataType::Bf16, &[16, 100]);
-    let logits = gb.add_persistent_tensor("logits", SynDataType::Bf16, &[100, t]);
+    let lm = gb.add_persistent_tensor("W_lm", DataType::Bf16, &[16, 100]);
+    let logits = gb.add_persistent_tensor("logits", DataType::Bf16, &[100, t]);
     gb.op_gemm("logits_gemm", k, lm, logits, false, true);
     gb
 }
@@ -208,9 +208,9 @@ fn unmarked_launches_report_step_time_and_flow_but_no_device_timing() {
 #[test]
 fn checkpoint_rings_are_charged_one_slot_per_row() {
     let mut gb = GraphBuilder::new("g_ckpt");
-    let x = gb.add_persistent_tensor("L0_x", SynDataType::Bf16, &[8, 4]);
-    let s_in = gb.add_persistent_tensor("L0_S_in", SynDataType::Float, &[8, 8, 16]);
-    let ck = gb.add_persistent_tensor("L0_S_ckpt", SynDataType::Float, &[8, 8, 16]);
+    let x = gb.add_persistent_tensor("L0_x", DataType::Bf16, &[8, 4]);
+    let s_in = gb.add_persistent_tensor("L0_S_in", DataType::Float, &[8, 8, 16]);
+    let ck = gb.add_persistent_tensor("L0_S_ckpt", DataType::Float, &[8, 8, 16]);
     gb.add_node("gaudium_gdn_f32", "L0_gdn", &[x, s_in], &[ck], &[]);
     let tr = Traffic::from_graph(
         &gb,
@@ -229,8 +229,8 @@ fn checkpoint_rings_are_charged_one_slot_per_row() {
 #[test]
 fn routed_expert_stacks_are_charged_for_the_selected_experts() {
     let mut gb = GraphBuilder::new("g_moe");
-    let st = gb.add_persistent_tensor("L0_EW3", SynDataType::Bf16, &[4, 8, 16]);
-    let part = gb.add_intermediate("L0_EW3_p0", SynDataType::Bf16, &[4, 8, 16]);
+    let st = gb.add_persistent_tensor("L0_EW3", DataType::Bf16, &[4, 8, 16]);
+    let part = gb.add_intermediate("L0_EW3_p0", DataType::Bf16, &[4, 8, 16]);
     gb.add_node("split", "L0_EW3_split", &[st], &[part], &[]);
     let rules = |rows, experts_per_row| TrafficRules {
         rows,
@@ -261,11 +261,11 @@ fn routed_expert_stacks_are_charged_for_the_selected_experts() {
 fn a_custom_gather_reads_only_the_cache_rows_it_copies() {
     let mut gb = GraphBuilder::new("g_gather");
     // a 64-chunk cache, of which the kernel gathers 2 x 128 positions per row for 4 rows
-    let k = gb.add_persistent_tensor("L_kcache", SynDataType::Bf16, &[256, 4096, 64]);
-    let v = gb.add_persistent_tensor("L_vcache", SynDataType::Bf16, &[256, 4096, 64]);
-    let sel = gb.add_persistent_tensor("L_qbm", SynDataType::Int32, &[64, 4]);
-    let kg = gb.add_intermediate("L_kg", SynDataType::Bf16, &[256, 256, 4]);
-    let vg = gb.add_intermediate("L_vg", SynDataType::Bf16, &[256, 256, 4]);
+    let k = gb.add_persistent_tensor("L_kcache", DataType::Bf16, &[256, 4096, 64]);
+    let v = gb.add_persistent_tensor("L_vcache", DataType::Bf16, &[256, 4096, 64]);
+    let sel = gb.add_persistent_tensor("L_qbm", DataType::Int32, &[64, 4]);
+    let kg = gb.add_intermediate("L_kg", DataType::Bf16, &[256, 256, 4]);
+    let vg = gb.add_intermediate("L_vg", DataType::Bf16, &[256, 256, 4]);
     gb.add_node("gaudium_qsa_gather", "L_qsa_gather", &[k, v, sel], &[kg, vg], &[]);
     let r = TrafficRules {
         rows: 4,
@@ -276,8 +276,8 @@ fn a_custom_gather_reads_only_the_cache_rows_it_copies() {
     assert_eq!(tr.by_kind(Kind::Kv as usize), 2.0 * (256 * 256 * 4 * 2) as f64);
     // a cache smaller than the gather's output is charged at its own size
     let mut small = GraphBuilder::new("g_gather_small");
-    let k = small.add_persistent_tensor("L_kcache", SynDataType::Bf16, &[256, 64, 1]);
-    let kg = small.add_intermediate("L_kg", SynDataType::Bf16, &[256, 256, 4]);
+    let k = small.add_persistent_tensor("L_kcache", DataType::Bf16, &[256, 64, 1]);
+    let kg = small.add_intermediate("L_kg", DataType::Bf16, &[256, 256, 4]);
     small.add_node("gaudium_qsa_gather", "L_qsa_gather", &[k], &[kg], &[]);
     let tr = Traffic::from_graph(&small, r, &|_| false);
     assert_eq!(tr.by_kind(Kind::Kv as usize), (256 * 64 * 2) as f64);
@@ -336,9 +336,9 @@ fn prefill_entry_reports_a_one_second_window_and_the_running_average_by_kind() {
 fn a_table_indexed_by_a_custom_kernel_is_capped_and_a_gemm_streams_it() {
     let mut gb = GraphBuilder::new("g_tab");
     // 5120 x 16384 BF16 = 160 MiB
-    let w = gb.add_persistent_tensor("W_lm", SynDataType::Bf16, &[5120, 16384]);
-    let x = gb.add_persistent_tensor("blk_x", SynDataType::Bf16, &[5120, 1]);
-    let cand = gb.add_persistent_tensor("blk_cand", SynDataType::Int32, &[16, 1]);
+    let w = gb.add_persistent_tensor("W_lm", DataType::Bf16, &[5120, 16384]);
+    let x = gb.add_persistent_tensor("blk_x", DataType::Bf16, &[5120, 1]);
+    let cand = gb.add_persistent_tensor("blk_cand", DataType::Int32, &[16, 1]);
     gb.add_node("gaudium_ds_base", "blk_base_k", &[x, w], &[cand], &[]);
     let r = TrafficRules {
         rows: 1,
@@ -347,7 +347,7 @@ fn a_table_indexed_by_a_custom_kernel_is_capped_and_a_gemm_streams_it() {
     };
     let tr = Traffic::from_graph(&gb, r, &|n| n == "W_lm");
     assert_eq!(tr.by_kind(Kind::Weight as usize), 16.0 * 1024.0 * 1024.0);
-    let y = gb.add_persistent_tensor("blk_logits", SynDataType::Bf16, &[16384, 1]);
+    let y = gb.add_persistent_tensor("blk_logits", DataType::Bf16, &[16384, 1]);
     gb.op_gemm("blk_logits_gemm", x, w, y, false, true);
     let tr2 = Traffic::from_graph(&gb, r, &|n| n == "W_lm");
     let full = (5120u64 * 16384 * 2) as f64;

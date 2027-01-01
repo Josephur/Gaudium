@@ -61,7 +61,7 @@ fn stage_pair(
                 ready[lane] = Step::Paired(sample);
             }
         }
-        Err(e) if cancelled(&e) => {}
+        Err(e) if e == CANCELLED => {}
         Err(e) => return Err(e),
     }
     Ok(())
@@ -71,6 +71,7 @@ pub(crate) struct ImageJob {
     pub request: Request,
     pub prepared: Prepared,
     pub cancel: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Fails with `CANCELLED` when only this request has to end. Any other error fails the group.
     pub progress: Box<dyn FnMut(usize, Option<Observation>) -> Result<()> + Send>,
     pub done: Box<dyn FnOnce(Result<Vec<u8>>) + Send>,
 }
@@ -166,11 +167,17 @@ impl<'a> Rounds<'a> {
     }
 }
 
-fn cancelled(e: &str) -> bool {
-    matches!(
-        e,
-        "image request cancelled" | "cancelled during reference encoding"
-    )
+/// Without a device error, every request of a group ends as a picture or cancelled.
+fn group_summary(requests: usize, pictures: usize, sound: bool) -> String {
+    let cancelled = if sound { requests - pictures } else { 0 };
+    format!("image group requests={requests} pictures={pictures} cancelled={cancelled} failed={}", !sound)
+}
+
+#[test]
+fn a_group_accounts_for_every_request() {
+    // tools/bench/image_replay_check.py reads this line.
+    assert_eq!(group_summary(3, 1, true), "image group requests=3 pictures=1 cancelled=2 failed=false");
+    assert_eq!(group_summary(2, 1, false), "image group requests=2 pictures=1 cancelled=0 failed=true");
 }
 
 fn pair_cancel<'a>(left: &'a ImageJob, right: &'a ImageJob) -> impl Fn() -> bool + Sync + 'a {
@@ -324,6 +331,7 @@ impl Model {
         if self.lanes <= 1 || batch.len() > self.lanes || batch.is_empty() {
             return Err("invalid image resident batch".into());
         }
+        let requests = batch.len();
         let mut rounds = Rounds::new(self.lanes, live);
         let mut jobs: Vec<_> = batch.into_iter().map(Some).collect();
         let mut completed = 0;
@@ -334,7 +342,7 @@ impl Model {
                 rounds.admit(i, j.prepared.prompt.ids.len())?;
                 match device.start_lane(i, j) {
                     Ok(()) => rounds.table.prefilled(i).map_err(err)?,
-                    Err(e) if cancelled(&e) => {
+                    Err(e) if e == CANCELLED => {
                         (slot.take().unwrap().done)(Err(e));
                         rounds.retire(i, false)?;
                     }
@@ -344,7 +352,7 @@ impl Model {
             while rounds.table.busy() > 0 {
                 for i in rounds.table.batch() {
                     if (jobs[i].as_ref().unwrap().cancel)() {
-                        (jobs[i].take().unwrap().done)(Err("image request cancelled".into()));
+                        (jobs[i].take().unwrap().done)(Err(CANCELLED.into()));
                         rounds.retire(i, false)?;
                     }
                 }
@@ -378,12 +386,11 @@ impl Model {
                         let paired = std::mem::take(&mut ready[i]);
                         let run = || -> Result<Option<Vec<u8>>> {
                             if (job.cancel)() {
-                                return Err("image request cancelled".into());
+                                return Err(CANCELLED.into());
                             }
                             let sample = device.denoise_lane(i, row, step, job, paired)?;
                             live.step(1, 0, 0);
-                            (job.progress)(step + 1, sample)
-                                .map_err(|_| "image request cancelled")?;
+                            (job.progress)(step + 1, sample)?;
                             if step + 1 < job.prepared.steps() {
                                 return Ok(None);
                             }
@@ -396,7 +403,7 @@ impl Model {
                                 completed += 1;
                                 Ok(png)
                             }
-                            Err(e) if cancelled(&e) => Err(e),
+                            Err(e) if e == CANCELLED => Err(e),
                             Err(e) => return Err(e),
                         };
                         let success = output.is_ok();
@@ -414,6 +421,8 @@ impl Model {
             let _ = rounds.table.fail_all();
             live.lane_view(&lane_views(&rounds.table, self.lanes, |_| None));
         }
+        // The only sign outside of which requests shared a group and how it ended.
+        crate::log_behind!("{}", group_summary(requests, completed, result.is_ok()));
         live.end_request_with(if result.is_err() {
             "error"
         } else if completed == 0 {
@@ -553,7 +562,7 @@ fn cancelled_pair_replays_only_the_survivor_and_never_masks_a_failure() {
     rounds
         .advance(|_, action| match action {
             Action::Project(_) => {
-                stage_pair(&mut ready, pair, Err("image request cancelled".into()))?;
+                stage_pair(&mut ready, pair, Err(CANCELLED.into()))?;
                 Ok(None)
             }
             Action::Step { lane: 1, .. } => Ok(Some(false)),

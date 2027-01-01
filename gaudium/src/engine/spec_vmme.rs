@@ -73,7 +73,7 @@ pub(super) fn append_linear_layer_vmme(
     let qkvz_dim = spec.gdn_qkvz_dim();
     let hvp = spec.gdn_hvp();
     let ba_dim = spec.gdn_ba_dim();
-    let f32t = SynDataType::Float;
+    let f32t = DataType::Float;
 
     let h = match h_pre {
         Some(h_in) => h_in,
@@ -146,7 +146,7 @@ pub(super) fn append_linear_layer_vmme(
 
     let norm_w = gb.get_or_add_persistent_tensor(format!("{lpfx}norm_w"), f32t, &[dl_dim]);
     let core =
-        gb.add_persistent_tensor(format!("{lpfx}core"), SynDataType::Bf16, &[hv * dl_dim, t]);
+        gb.add_persistent_tensor(format!("{lpfx}core"), DataType::Bf16, &[hv * dl_dim, t]);
     gb.add_node(
         "gaudium_gdn_post",
         format!("{lpfx}gdn_post"),
@@ -184,7 +184,7 @@ pub(super) fn append_commits(
     t: u64,
 ) {
     let (hv, dl_dim) = (spec.gdn_v_heads, spec.gdn_v_dim);
-    let f32t = SynDataType::Float;
+    let f32t = DataType::Float;
     for vl in vls {
         let l = &vl.lpfx;
         let dlc = gb.add_persistent_tensor(format!("{l}dlc"), f32t, &[dl_dim, 2 * t, hv, 1]);

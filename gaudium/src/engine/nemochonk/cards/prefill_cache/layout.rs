@@ -1,7 +1,6 @@
 //! What names a prompt program, and the control memory and parts of one.
 
 use super::mask::Mask;
-use super::page_budget::DirectOffsets;
 use crate::engine::{direct_close::both, direct_prefix::release};
 use crate::engine::nemochonk::cards::decode_cache::{ExpertClass, MixerFormats};
 use crate::engine::nemochonk::cards::direct_stage::ScratchBump;
@@ -262,27 +261,8 @@ pub(crate) struct PrefillCrossLaneKey {
     pub expert_class: ExpertClass,
 }
 
-/// Base key (without `zero_edma_tiers`) for cross-tier fixed-DAG reuse (e.g. `8K -> 32K` under
-/// `GAUDIUM_NEMO_PREFILL_ZERO_EDMA=auto` where GDP/Dense/Shared/Embed/Head DAGs remain identical
-/// across a tier transition).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct PrefillBaseKey {
-    pub full_only: bool,
-    pub lane: usize,
-    pub sub_rows: u32,
-    pub border_row_offset: u32,
-    pub state_parity: u8,
-    pub conv_slot_in: u32,
-    pub want_all_hidden: bool,
-    pub want_last_row_head: bool,
-    pub expert_class: ExpertClass,
-}
-
 /// Cache key for the `ctx_bucket`-independent portion of a [`CachedPrefillProgram`]
 /// (Embed, GDP, Dense FFN, Shared Sparse, Full Sparse Pre/Attn/Post/eDMA, and Final Norm/Head).
-/// Shared across context buckets (`8K -> 32K -> 131K -> 262K -> 1M`) via `Arc<CachedPrefillFixed>`
-/// so cold context-bucket transitions compile ONLY the `ctx_bucket`-dependent Full Sparse
-/// indexer-scan DAGs (zero byte change, zero extra command pages).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PrefillFixedKey {
     pub full_only: bool,
@@ -294,14 +274,10 @@ pub(crate) struct PrefillFixedKey {
     pub want_all_hidden: bool,
     pub want_last_row_head: bool,
     pub expert_class: ExpertClass,
-    pub zero_edma_tiers: DirectOffsets,
 }
 
 impl PrefillFixedKey {
-    pub(crate) const fn from_program_key(
-        key: PrefillProgramKey,
-        zero_edma_tiers: DirectOffsets,
-    ) -> Self {
+    pub(crate) const fn from_program_key(key: PrefillProgramKey) -> Self {
         Self {
             full_only: key.full_only,
             lane: key.lane,
@@ -312,21 +288,6 @@ impl PrefillFixedKey {
             want_all_hidden: key.want_all_hidden,
             want_last_row_head: key.want_last_row_head,
             expert_class: key.expert_class,
-            zero_edma_tiers,
-        }
-    }
-
-    pub(crate) const fn base(self) -> PrefillBaseKey {
-        PrefillBaseKey {
-            full_only: self.full_only,
-            lane: self.lane,
-            sub_rows: self.sub_rows,
-            border_row_offset: self.border_row_offset,
-            state_parity: self.state_parity,
-            conv_slot_in: self.conv_slot_in,
-            want_all_hidden: self.want_all_hidden,
-            want_last_row_head: self.want_last_row_head,
-            expert_class: self.expert_class,
         }
     }
 
@@ -342,12 +303,7 @@ impl PrefillFixedKey {
     }
 }
 
-/// Self-contained span descriptor for ONE `ctx_bucket`-dependent Full Sparse indexer-scan site
-/// inside a hoisted wide-prefill stage program (`plan_dsa.rs` Phase 2a).
-///
-/// Re-emitting ONLY these sites on a cold `ctx_bucket` miss (8 sites on Nano, 1–2 on Flash)
-/// produces the exact bit-for-bit identical indexer-scan DAGs without re-planning or recompiling
-/// any GDP, Dense FFN, Shared Sparse, Full Sparse Pre/Attn/Post/eDMA, Embed, or Head DAGs.
+/// Self-contained span descriptor for one Full Sparse indexer-scan site (`plan_dsa.rs` Phase 2a).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FullSparseScanSite {
     pub chunk_rows: u32,
@@ -355,7 +311,6 @@ pub(crate) struct FullSparseScanSite {
     pub in_iq: Span,
     pub in_weff: Span,
     pub opos_sp: Span,
-    pub work_span: Span,
     pub cache: DsaLayerCache,
     pub ctrl_s_cur_4: Span,
 }
@@ -368,35 +323,13 @@ pub(crate) enum PrefillDagRef {
     Ctx(usize),
 }
 
-/// Template entry inside a `SplitLoop` body for splicing `ctx_bucket`-dependent indexer scans.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SplitBodyTemplate {
-    Fixed(usize),
-    ScanSite(usize),
-}
-
-/// Step-level template stored in [`CachedPrefillFixed`] so cold context buckets materialize a
-/// complete [`CachedPrefillProgram`] by compiling only `scan_sites`.
-#[derive(Clone, Debug)]
-pub(crate) enum FixedStepTemplate {
-    Fixed(usize),
-    ScanSite(usize),
-    SplitLoop {
-        edma_in: Vec<usize>,
-        body: Vec<SplitBodyTemplate>,
-        edma_out: Vec<usize>,
-    },
-    WideMoe(WideMoeStepSpec),
-}
-
-/// `ctx_bucket`-independent compiled DAGs and splicing template shared across context buckets
-/// (`8K -> 32K -> 131K -> 262K -> 1M`) via `Arc<CachedPrefillFixed>` (and per-DAG `Arc<PreparedDag>`
-/// across cross-tier transitions such as `8K -> 32K` under `GAUDIUM_NEMO_PREFILL_ZERO_EDMA=auto`).
+/// `ctx_bucket`-independent compiled DAGs shared across context buckets
+/// (`8K -> 32K -> 131K -> 262K -> 1M`) via per-DAG `Arc<PreparedDag>`.
 pub(crate) struct CachedPrefillFixed {
     pub key: PrefillFixedKey,
     pub ctrl: PrefillCtrlLayout,
     pub dags: Vec<Arc<PreparedDag>>,
-    /// Deterministic 128-bit structural content digest for each `dags[i]` enabling cross-tier reuse.
+    /// Deterministic 128-bit structural content digest for each `dags[i]` enabling cross-bucket reuse.
     pub dag_keys: Vec<u128>,
     /// `true` iff `dags[i]` is explicitly proven to reference ZERO bytes overlapping `arena.state`
     /// or `bound_lane.lane_span` (eligible for cross-lane sharing under
@@ -404,14 +337,10 @@ pub(crate) struct CachedPrefillFixed {
     // TODO(proof #1217): lane_invariant[i] == true implies no tensor, matrix, eDMA, or
     // reuse span of dags[i] overlaps any lane's KV, indexer, GDP state/conv, or MTP cache.
     pub lane_invariant: Vec<bool>,
-    pub template: Vec<FixedStepTemplate>,
-    pub scan_sites: Vec<FullSparseScanSite>,
     pub next_conv_slot: u32,
     pub all_hidden: Option<Span>,
     pub last_head: Option<(Span, Span)>,
     pub block_work: Span,
-    pub fixed_nodes: usize,
-    pub can_splice: bool,
 }
 
 /// Releases all `PreparedDag`s owned by `fixed` on `session` if this `Arc` (and each inner
@@ -460,6 +389,12 @@ pub(crate) struct CachedPrefillProgram {
 }
 
 impl CachedPrefillProgram {
+    /// Whether any prepared DAG owned by this prompt entry holds a Compact MME run table.
+    pub(crate) fn holds_compact_tables(&self) -> bool {
+        self.fixed.dags.iter().any(|d| d.compact_records().is_some())
+            || self.ctx_dags.iter().any(|d| d.compact_records().is_some())
+    }
+
     /// Whether program `dag` runs for a tile after which the lane holds `keys` keys.
     pub(crate) fn runs(&self, dag: PrefillDagRef, keys: u64) -> bool {
         self.reach.get(&dag).is_none_or(|r| r.holds(keys))
@@ -483,19 +418,15 @@ impl CachedPrefillProgram {
         debug_assert_eq!(at, n);
         Self {
             fixed: Arc::new(CachedPrefillFixed {
-                key: PrefillFixedKey::from_program_key(key, plan.zero_edma_tiers),
+                key: PrefillFixedKey::from_program_key(key),
                 ctrl: plan.ctrl.clone(),
                 dags: dags.into_iter().map(Arc::new).collect(),
                 dag_keys: vec![0; n],
                 lane_invariant: vec![false; n],
-                template: Vec::new(),
-                scan_sites: Vec::new(),
                 next_conv_slot: plan.next_conv_slot,
                 all_hidden: plan.all_hidden,
                 last_head: plan.last_head,
                 block_work: plan.block_work,
-                fixed_nodes: plan.total_nodes,
-                can_splice: false,
             }),
             ctrl: plan.ctrl,
             ctx_dags: Vec::new(),
@@ -583,13 +514,11 @@ pub(crate) struct PlannedPrefillDag {
     pub reach: Option<KeyReach>,
     /// True iff this DAG depends on `key.ctx_bucket` (Full Sparse indexer scan).
     pub ctx_dependent: bool,
-    /// Present on the first DAG of a hoisted Full Sparse indexer-scan site for template splicing.
-    pub scan_site: Option<FullSparseScanSite>,
 }
 
 impl PlannedPrefillDag {
     pub(in crate::engine::nemochonk::cards) fn of(kind: PrefillDagKind, nodes: Vec<Node>, reuse: Vec<Span>) -> Self {
-        Self { kind, first_sram_panel: false, nodes, reuse, reach: None, ctx_dependent: false, scan_site: None }
+        Self { kind, first_sram_panel: false, nodes, reuse, reach: None, ctx_dependent: false }
     }
 
     pub(super) fn compute(nodes: Vec<Node>, reuse: Vec<Span>) -> Self {
@@ -612,8 +541,6 @@ impl PlannedPrefillDag {
 pub(crate) struct PlannedStagePrefill {
     pub ctrl: PrefillCtrlLayout,
     pub dags: Vec<PlannedPrefillDag>,
-    pub zero_edma_tiers: DirectOffsets,
-    pub can_splice_ctx_scans: bool,
     pub next_conv_slot: u32,
     pub all_hidden: Option<Span>,
     pub last_head: Option<(Span, Span)>,
@@ -840,20 +767,5 @@ pub(super) fn block_ffn_read_spans(
 pub(super) fn push_compute(dags: &mut Vec<PlannedPrefillDag>, nodes: Vec<Node>, reuse: Vec<Span>) {
     if !nodes.is_empty() {
         dags.push(PlannedPrefillDag::compute(nodes, reuse));
-    }
-}
-
-/// Like [`push_compute`] for a program of one context length that only some tiles may run. `site`
-/// marks the first program of an index scan that another context length can rebuild alone.
-pub(super) fn push_ctx_compute(
-    dags: &mut Vec<PlannedPrefillDag>,
-    nodes: Vec<Node>,
-    reuse: Vec<Span>,
-    site: Option<FullSparseScanSite>,
-    reach: Option<KeyReach>,
-) {
-    if !nodes.is_empty() {
-        let dag = PlannedPrefillDag::compute(nodes, reuse);
-        dags.push(PlannedPrefillDag { reach, ctx_dependent: true, scan_site: site, ..dag });
     }
 }

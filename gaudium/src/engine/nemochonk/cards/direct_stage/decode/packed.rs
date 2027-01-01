@@ -196,6 +196,7 @@ impl DirectStageBackend {
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
                 let sram = live.sram_base;
+                let pair_caps = self.mme_pair_caps;
                 prepare_stage_program(
                     live,
                     self.arena.rank,
@@ -214,6 +215,7 @@ impl DirectStageBackend {
                             admission,
                             &mut self.bank,
                             self.routes.as_mut(),
+                            pair_caps,
                             Some(sram),
                             &self.moe_scales_normal,
                             &self.moe_v2_plans,
@@ -235,6 +237,7 @@ impl DirectStageBackend {
                 )?
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
+            let v2_counts = compiled.v2_moe_counts;
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
             let live = guard
                 .as_mut()
@@ -251,6 +254,7 @@ impl DirectStageBackend {
                 &gone,
             );
             inserted("decode_packed_cache", kept, &gone, |p| p.release(&mut live.session))?;
+            self.v2_moe_selection.of_mut(ExpertClass::Writing).note_compiled_counts(v2_counts);
             if self.profile_enabled {
                 write_stage_stderr_line(&format!(
                     "[PROFILE packed-cache stage {}] MISS lanes={} rows={total_rows} | dags={dags_n} nodes={nodes} pages={prog_pages} prep={:.2}ms | cache_entries={} cache_pages={} free_pages={}\n",
@@ -297,7 +301,7 @@ impl DirectStageBackend {
             }
         }
 
-        let (ctrl_slab, ctrl_bytes, head_spans, head_layout, head_pick, dag_count) = {
+        let (ctrl_slab, ctrl_bytes, head_spans, head_layout, head_pick, v2_moe_counts, dag_count) = {
             let slot_refs: Vec<&[u32]> = packed_slices
                 .iter()
                 .map(|sl| self.lane_states[sl.lane].conv_slot.as_slice())
@@ -321,6 +325,7 @@ impl DirectStageBackend {
                 prog.head_hfinal.zip(prog.head_logits),
                 prog.head_layout,
                 prog.head_pick,
+                prog.v2_moe_counts,
                 prog.dags.len() as u32,
             )
         };
@@ -349,6 +354,7 @@ impl DirectStageBackend {
                 &refs,
             )?;
         }
+        self.v2_moe_selection.of_mut(ExpertClass::Writing).note_executed_counts(v2_moe_counts);
         self.step_profile.run_us += t_run.elapsed().as_secs_f64() * 1e6;
         self.step_profile.dag_count += dag_count;
 

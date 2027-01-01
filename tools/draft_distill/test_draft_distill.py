@@ -41,11 +41,18 @@ from fp8_export import (
 )
 from prompts import EVAL_PROMPTS, TRAIN_PROMPTS, write_prompts
 
+# Only these two may be missing. An import that fails in the tool itself is a fault, never a reason to skip.
 try:
     import torch
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    MISSING = ""
+except ModuleNotFoundError as e:
+    if (e.name or "").split(".")[0] not in ("torch", "safetensors"):
+        raise
+    MISSING = e.name
+else:
     import distill
     from models import (
         ActSiteTracker,
@@ -53,10 +60,6 @@ try:
         MtpDraftHead,
         TargetModelSpec,
     )
-
-    HAS_TORCH = True
-except ImportError:
-    HAS_TORCH = False
 
 
 def _make_synthetic_taps_bin(
@@ -377,7 +380,7 @@ class TestPrompts(unittest.TestCase):
             self.assertEqual(len(ps), len(EVAL_PROMPTS))
 
 
-@unittest.skipUnless(HAS_TORCH, "torch + safetensors required")
+@unittest.skipIf(MISSING, f"no module {MISSING}: install tools/draft_distill/requirements-test.txt")
 class TestModelsAndDistillCPU(unittest.TestCase):
     def _create_tiny_target_model(self, td: str, hidden: int = 128, vocab: int = 256, n_layers: int = 6) -> str:
         mdir = os.path.join(td, "tiny-qwen3")

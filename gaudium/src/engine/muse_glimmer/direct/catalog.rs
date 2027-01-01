@@ -1186,6 +1186,7 @@ pub(super) enum Rows {
 
 /// The kernels that end a half layer, in each form of [`Rows`].
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Ends {
     /// Of a full layer, and of a window layer.
     attn_out: [[Slot; 2]; 3],
@@ -1401,6 +1402,7 @@ impl Fp8Slots {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
 pub(super) struct Slots {
     pub(super) embed: Slot,
     pub(super) rmsnorm_layer: Slot,

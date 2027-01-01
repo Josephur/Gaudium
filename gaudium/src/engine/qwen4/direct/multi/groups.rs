@@ -456,9 +456,11 @@ impl Bound<'_> {
             (0..count).map(|i| {
                 let [a, b, c] = [plane(a, i)?, plane(b, i)?, plane(c, i)?];
                 let stride = if matches!(layout, BLayout::Nk) { k } else { columns };
-                let g = Fp32Gemm::new(m, k, columns, layout,
-                    Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(b.address(), b.bytes(), stride),
-                    Fp32Matrix::new(c.address(), c.bytes(), columns)).map_err(|e| format!("{}: {e}", n.name))?;
+                let g = crate::engine::direct_dense::preserve_qualified_short_rows(
+                    Fp32Gemm::new(m, k, columns, layout,
+                        Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(b.address(), b.bytes(), stride),
+                        Fp32Matrix::new(c.address(), c.bytes(), columns)).map_err(|e| format!("{}: {e}", n.name))?,
+                );
                 Ok(Work::Matrix(Operation::Fp32(g)))
             }).collect()
         };

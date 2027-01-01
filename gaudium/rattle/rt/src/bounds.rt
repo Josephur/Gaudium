@@ -16,6 +16,9 @@ pub fn checked_hbm(addr: u64, offset: u64, bytes: u64) -> bool
         result ≡ true → (0 < bytes) × (offset + bytes < 2 ^ 64) ×
         (types.bounds-LOW ≤ addr) × (addr + bytes ≤ types.bounds-HIGH) × (addr + bytes < 2 ^ 64)
     }
+    ensures each {
+        0 < bytes → offset + bytes < 2 ^ 64 → types.bounds-LOW ≤ addr → addr + bytes ≤ types.bounds-HIGH → result ≡ true
+    }
 {
     if bytes == 0 {
         return false;
@@ -49,6 +52,12 @@ pub fn tile_tx_bytes(
         (offset + n ≤ arena) × (offset + n < 2 ^ 64) ×
         (types.bounds-LOW ≤ base + offset) × (base + offset + n ≤ types.bounds-HIGH) ×
         (base + offset + n < 2 ^ 64)
+    }
+    ensures none_without_a_reason {
+        result ≡ None →
+        (arena < offset + capacity) ⊎ (2 ^ 64 ≤ base + arena) ⊎ (row_bytes ≡ 0) ⊎ (capacity < row_bytes) ⊎ (capacity < row_bytes * rows) ⊎
+        (base + offset < types.bounds-LOW) ⊎ (types.bounds-HIGH < base + offset + row_bytes) ⊎
+        (types.bounds-HIGH < base + offset + row_bytes * rows)
     }
 {
     if offset > arena {
@@ -86,6 +95,9 @@ pub fn checked_aligned_window(offset: u64, bytes: u64, align: u64, limit: u64) -
         (offset % align ≡ 0) × (bytes % align ≡ 0) ×
         (offset + bytes ≡ end) × (end ≤ limit) × (end < 2 ^ 64)
     }
+    ensures each {
+        0 < bytes → 0 < align → offset % align ≡ 0 → bytes % align ≡ 0 → offset + bytes ≤ limit → result ≡ Some (offset + bytes)
+    }
 {
     if bytes == 0 || align == 0 {
         return None;
@@ -105,6 +117,7 @@ pub fn checked_step_bounds(cur_pos: u64, rows: u64, ctx_bucket: u64, max_ctx: u6
         result ≡ true → (0 < rows) × (ctx_bucket ≤ max_ctx) ×
         (cur_pos + rows ≤ ctx_bucket) × (cur_pos + rows ≤ max_ctx) × (cur_pos + rows < 2 ^ 64)
     }
+    ensures each { 0 < rows → ctx_bucket ≤ max_ctx → cur_pos + rows ≤ ctx_bucket → result ≡ true }
 {
     if rows == 0 || ctx_bucket > max_ctx || cur_pos > ctx_bucket || rows > ctx_bucket - cur_pos {
         return false;

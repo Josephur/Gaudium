@@ -9,6 +9,7 @@
 //! - **Routed `routes`**: gathers `L{l}_rid` (`top_k` little-endian `i32` expert IDs
 //!   per layer) for the active row of one or several lanes into the same planned
 //!   staging buffer and decodes/validates distinct IDs in `0..experts`.
+use super::super::{own_rows, View};
 use crate::engine::{direct_prefix::{one_way, release}, direct_refusal::{left_something, preparation_failed}};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
@@ -174,6 +175,38 @@ pub(crate) fn staging_bytes(layers: u64, hidden: u64) -> Option<u64> {
     layers.checked_mul(row)?.checked_next_multiple_of(4096)
 }
 
+/// The planes of a step, one for each layer, whose handles the open session took for its own. The copies and the
+/// gathers are prepared from nothing else: a program names addresses alone, and a handle of a session that is gone
+/// may name the same ones as a live handle.
+pub(crate) struct Owned(Vec<View>);
+
+impl Owned {
+    /// Asks `session` for each distinct handle, before anything is prepared from `planes` and before planes of the
+    /// same addresses are taken for the same.
+    pub(crate) fn of(session: &mut DagSession, planes: Vec<View>) -> Result<Self, String> {
+        own_rows(session, planes.iter().copied())?;
+        Ok(Self(planes))
+    }
+
+    /// The part `part` of each plane, inside the same handle.
+    pub(crate) fn cut(&self, part: impl Fn(View) -> Result<Span, String>) -> Result<Self, String> {
+        let of = |&(handle, span): &View| {
+            let cut = part((handle, span))?;
+            handle.span().contains(cut).then_some((handle, cut)).ok_or_else(|| "a part of a tapped plane outside its handle".to_string())
+        };
+        self.0.iter().map(of).collect::<Result<_, _>>().map(Self)
+    }
+
+    pub(crate) fn planes(&self) -> &[View] {
+        &self.0
+    }
+
+    /// Where each of them begins.
+    pub(crate) fn begins(&self) -> Vec<u64> {
+        self.0.iter().map(|(_, span)| span.address()).collect()
+    }
+}
+
 /// Maps a 128-byte-aligned `span` inside `buf` to a `copy_bytes`-wide span (a `CACHE_LINE`
 /// multiple) for Gaudi 2 eDMA. `copy_bytes` may be smaller than `span.bytes()` (reading leading
 /// rows of a wider tensor) or padded up to the next `CACHE_LINE` inside `buf`.
@@ -238,11 +271,12 @@ pub(crate) fn run_dags_chained(
 /// On error, any programs already prepared in earlier buffer groups are released.
 pub(crate) fn prepare_gather(
     session: &mut DagSession,
-    sources: &[(ResidentBuffer, Span)],
+    sources: &Owned,
     staging: ResidentBuffer,
     dst_offset: u64,
     width: u64,
 ) -> Result<Vec<PreparedDag>, String> {
+    let sources = sources.planes();
     if sources.is_empty()
         || width == 0
         || !width.is_multiple_of(CACHE_LINE)
@@ -293,13 +327,13 @@ pub(crate) fn prepare_gather(
 /// Every transfer is 128-byte aligned and 128-byte wide (1 linear eDMA transfer per layer).
 pub(crate) fn prepare_shared_routes(
     session: &mut DagSession,
-    layer_spans: &[(ResidentBuffer, Span)],
+    layer_spans: &Owned,
     lanes: usize,
     each: u32,
     row_bytes: u64,
     staging: ResidentBuffer,
 ) -> Result<(Vec<PreparedDag>, usize), String> {
-    if layer_spans.is_empty() || lanes == 0 || each == 0 || row_bytes == 0 || !row_bytes.is_multiple_of(4) {
+    if layer_spans.planes().is_empty() || lanes == 0 || each == 0 || row_bytes == 0 || !row_bytes.is_multiple_of(4) {
         return Err("invalid Direct shared route gather geometry".into());
     }
     let logical = (lanes as u64)
@@ -309,14 +343,10 @@ pub(crate) fn prepare_shared_routes(
     let layer_copy = logical
         .checked_next_multiple_of(CACHE_LINE)
         .ok_or("Direct shared route alignment overflow")?;
-    let mut sources = Vec::with_capacity(layer_spans.len());
-    for (layer, &(buf, span)) in layer_spans.iter().enumerate() {
-        if span.bytes() < logical {
-            return Err(format!("invalid Direct shared route tensor at layer {layer}"));
-        }
-        let aligned = align_copy_span(buf, span, layer_copy)?;
-        sources.push((buf, aligned));
+    if let Some(layer) = layer_spans.planes().iter().position(|(_, span)| span.bytes() < logical) {
+        return Err(format!("invalid Direct shared route tensor at layer {layer}"));
     }
+    let sources = layer_spans.cut(|(buf, span)| align_copy_span(buf, span, layer_copy))?;
     let programs = prepare_gather(session, &sources, staging, 0, layer_copy)?;
     Ok((programs, layer_copy as usize))
 }

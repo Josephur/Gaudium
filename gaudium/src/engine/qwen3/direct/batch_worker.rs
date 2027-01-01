@@ -26,12 +26,12 @@ fn profile(moe: bool) -> WorkerProfile {
     WorkerProfile { environment: if moe { Environment::Routed } else { Environment::Stock }, ..PROFILE }
 }
 
-/// The options several lanes of the Qwen3 family take. They also keep an FP8 K/V. An FP8 checkpoint takes
-/// its scales without `--precision`, as it does on one lane. They draft with the block drafters of one lane
+/// The options several lanes of the Qwen3 family take. They also keep an FP8 K/V and an FP8
+/// output layer. An FP8 checkpoint takes its scales without `--precision`, as it does on one lane. They draft with the block drafters of one lane
 /// and read images.
 // TODO(proof #1217): every format and drafter that passes reaches the worker.
 pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
-    use crate::{engine::{fp8_graph::WeightPrecision, qwen3::spec::SpecMethod}, decisions::KvDtype};
+    use crate::{engine::{fp8_graph::WeightPrecision, lm_head::LmHeadPrecision, qwen3::spec::SpecMethod}, decisions::KvDtype};
     if !cfg.spec.as_ref().is_none_or(|s| matches!(s.method, SpecMethod::DSpine { .. } | SpecMethod::DFlash2 { .. })) {
         return Err("the Direct Qwen3 batch drafts with DSpine or DFlash2 only".into());
     }
@@ -39,8 +39,9 @@ pub(crate) fn options(cfg: &EngineConfig) -> Reply<()> {
     let scales = cfg.fp8_act.is_some() || cfg.fp8_cache.is_some();
     let native = cfg.precision == WeightPrecision::Auto && scales && crate::engine::model_spec(&cfg.model_dir)?.fp8_quantized;
     let precision = if native { WeightPrecision::Fp8 } else { cfg.precision };
-    // (the owner of the lanes refuses FP8 values that its model does not take)
-    direct_batch_worker::lanes_options(&EngineConfig { kv_dtype, kv_fp8_values: None, precision, spec: None, vision_max_patches: 0, ..cfg.clone() }, false, true)
+    let lm_head = if cfg.lm_head == LmHeadPrecision::Fp8 { LmHeadPrecision::Bf16 } else { cfg.lm_head };
+    // (the owner of the lanes refuses FP8 values and an output layer that its model does not take)
+    direct_batch_worker::lanes_options(&EngineConfig { kv_dtype, kv_fp8_values: None, lm_head, precision, spec: None, vision_max_patches: 0, ..cfg.clone() }, false, true)
 }
 
 /// What a start of several lanes is refused for before its worker is started: the options its worker is

@@ -612,8 +612,8 @@ pub mod test_util {
     //! A throwaway certificate for tests, made with the `openssl` command at run time (no key or
     //! certificate is kept in the repository).
 
+    use crate::process::Command;
     use std::path::PathBuf;
-    use std::process::Command;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     /// A self-signed certificate and its key in a directory that is removed with this value.

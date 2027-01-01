@@ -14,7 +14,7 @@ use g2cf_exec::{
     },
 };
 
-use crate::engine::direct_abi::{pin, TableKernel, CORES};
+use crate::engine::direct_abi::{admit, pin, TableKernel, CORES};
 
 use super::{GRID_ELEMS, LBF16_MAX_ROWS, LBF16_WORKERS, ROWS_PER_GRID, ROW_ELEMS};
 
@@ -176,9 +176,7 @@ pub fn authenticate_lbf16_tile_join(
     if kernel.text().len() >= 64 * 1024 {
         return Err("LBF16 tile-join kernel exceeds the instruction window".into());
     }
-    let auth = LBF16_TILE_JOIN_SPEC
-        .authenticate(kernel)
-        .map_err(|e| format!("authenticate {LBF16_TILE_JOIN_KERNEL_FILE}: {e}"))?;
+    let auth = admit(LBF16_TILE_JOIN_KERNEL_FILE, LBF16_TILE_JOIN_SPEC, kernel, None)?;
     if auth.needs_h6() || auth.small_vlm() {
         return Err(
             format!("{LBF16_TILE_JOIN_KERNEL_FILE} unexpectedly requires H6 or small VLM").into(),
@@ -301,9 +299,7 @@ pub fn authenticate_lbf16_4e(elf: &[u8]) -> Result<Authenticated<'_>, Box<dyn st
     if kernel.text().len() >= 64 * 1024 {
         return Err("LBF16 kernel exceeds the instruction window".into());
     }
-    let auth = LBF16_4E_SPEC
-        .authenticate(kernel)
-        .map_err(|e| format!("authenticate {LBF16_4E_KERNEL_FILE}: {e}"))?;
+    let auth = admit(LBF16_4E_KERNEL_FILE, LBF16_4E_SPEC, kernel, None)?;
     if auth.needs_h6() || auth.small_vlm() {
         return Err(format!("{LBF16_4E_KERNEL_FILE} unexpectedly requires H6 or small VLM").into());
     }
@@ -513,6 +509,16 @@ mod tests {
             let overlap = [args[0], Tensor::dense(src, &[n, m]).unwrap()];
             assert!(validate_lbf16_tile_join(&overlap, &[main_w], &sp).is_err());
         }
+    }
+
+    #[test]
+    fn a_decoder_kernel_of_another_build_is_named_with_its_pin() {
+        use crate::engine::direct_abi::fixtures::{is_pin_mismatch, object_of};
+        let object = object_of(&[0; 32]);
+        let why = authenticate_lbf16_4e(&object).err().unwrap().to_string();
+        assert!(is_pin_mismatch(&why, LBF16_4E_KERNEL_FILE), "{why}");
+        let why = authenticate_lbf16_tile_join(&object).err().unwrap().to_string();
+        assert!(is_pin_mismatch(&why, LBF16_TILE_JOIN_KERNEL_FILE), "{why}");
     }
 
     /// Authenticates the freshly built LBF16 ELFs from `GAUDIUM_KERNELS`.

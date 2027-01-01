@@ -33,6 +33,17 @@ pub fn rd_cap(ready: u64, cap: u64) -> u64 {
     (ready).min(cap)
 }
 
+/// Bytes of a key plane the open session is asked for, to say that the plane's handle is its own.
+pub const RD_KEY_WORD: u64 = 4;
+
+/// How far into its handle, `held_bytes` bytes from `held` on, a key plane of `bytes` bytes at `at` begins.
+/// `None`: it does not lie inside the handle, or it is shorter than the word that is read of it.
+#[inline]
+pub fn rd_key_word(held: u64, held_bytes: u64, at: u64, bytes: u64) -> Option<u64> {
+    let offset = at.checked_sub(held)?;
+    (bytes >= RD_KEY_WORD && offset <= held_bytes && bytes <= held_bytes - offset).then_some(offset)
+}
+
 /// Radar chunks in one cache chunk of `kv_chunk` positions.
 #[inline]
 pub fn rd_per(kv_chunk: u64, tokens: u64) -> u64 {

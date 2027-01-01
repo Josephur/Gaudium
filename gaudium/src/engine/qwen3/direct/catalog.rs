@@ -8,9 +8,9 @@ use g2cf_exec::tpc::{
 };
 
 const ACCEPT_T_PIN:[u8;48]=pin("06ebc17400d91cea310c2e786a5f63d0ff05345e49ded01c59d1d79b8697ff026c67ba2a180293447b07e386dd231829");
-const ADD_NORM_FP8_PIN:[u8;48]=pin("e3017ee882dadcc6c067c33119f506fbcdec2f42c7aacf364064b50559f8e83608349e432f6754071d3b2f7aedc74c22");
-const ADD_NORM_FP8Y_PIN:[u8;48]=pin("a4b193b16bce4a9ee1e990b19830fd7775c701844ebb4db6535543367ec25013f3b1c534feb4526bd881c8b46d171e87");
-pub(super) const ADD_NORM_PIN:[u8;48]=pin("c508da04c7d185fc4c47bb24611af3826c7f3472639d8deec2d1b1cc1ddfe131137ff54908d2884c63c4e71726b6c4e3");
+const ADD_NORM_FP8_PIN:[u8;48]=pin("26adedea9dbce58e1b76ff6787c3180fafa3ba00b0b75f7ff74bd47165f03a888ca59f20c84f904ab42d1a011d26f56c");
+const ADD_NORM_FP8Y_PIN:[u8;48]=pin("0829029020ac28065b06b0cb1e9650993a5cc12c90500e21c8996e25b6942076206ce872cda1698ee0068b58a375212d");
+pub(super) const ADD_NORM_PIN:[u8;48]=pin("1eb2e3e8fb7d904220eac892917f7cbb311be9eebf6be30d3399ef3972717030756f0868b119c4f6aee2e36e6cdb561b");
 pub(super) const ATTN_COMBINEX_PIN:[u8;48]=pin("5064c6b4ad906792520bb75a06dbf96591be8e5e7695e8a8438da4b2d1f85740ca85305fe845a9c88ef7845d3facd6f0");
 const ATTN_COMBINE_PAIR_PIN:[u8;48]=pin("3ea6ef4ed1eb083fcdeabe5b23f10c4d642814af7524f00d51e38a171354d8b9ab6cdf0c0d7de15d70bb68e6ebe6e046");
 const ATTN_POST_F32_FP8_PIN:[u8;48]=pin("03d583defd28277747dd4aae1d49c0b24802a225a06d21424e687ec20439cfbbed64a549856bde04b808263f76542fb8");
@@ -551,55 +551,55 @@ pub(super) static CATALOG: &[Entry] = &[
     Entry {
         guid: "gaudium_fused_add_norm",
         params: &[1],
-        program: signature!("add_norm_gaudi2.o",ADD_NORM_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[1],
+        program: signature!("add_norm_gaudi2.o",ADD_NORM_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[1],
             Input(Bf16)=>[5120,1],Input(Bf16)=>[5120,1],Input(Bf16)=>[5120],Output(Bf16)=>[5120,1],Output(Bf16)=>[5120,1]),
     },
     Entry {
         guid: "gaudium_fused_add_norm",
         params: &[8],
-        program: signature!("add_norm_gaudi2.o",ADD_NORM_PIN,space([8,1,1,1,1],[1,1,1,1,1]),[8],
+        program: signature!("add_norm_gaudi2.o",ADD_NORM_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[8],
             Input(Bf16)=>[5120,8],Input(Bf16)=>[5120,8],Input(Bf16)=>[5120],Output(Bf16)=>[5120,8],Output(Bf16)=>[5120,8]),
     },
     Entry {
         guid: "gaudium_fused_add_norm",
         params: &[16],
-        program: signature!("add_norm_gaudi2.o",ADD_NORM_PIN,space([16,1,1,1,1],[1,1,1,1,1]),[16],
+        program: signature!("add_norm_gaudi2.o",ADD_NORM_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[16],
             Input(Bf16)=>[5120,16],Input(Bf16)=>[5120,16],Input(Bf16)=>[5120],Output(Bf16)=>[5120,16],Output(Bf16)=>[5120,16]),
     },
     Entry {
         guid: "gaudium_fused_add_norm_fp8",
         params: &[1],
-        program: signature!("add_norm_fp8y_gaudi2.o",ADD_NORM_FP8Y_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[1],
+        program: signature!("add_norm_fp8y_gaudi2.o",ADD_NORM_FP8Y_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[1],
             Input(Bf16)=>[5120,1],Input(Bf16)=>[5120,1],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,1],Output(Bf16)=>[5120,1],Output(Fp8_143)=>[5120,1]),
     },
     Entry {
         guid: "gaudium_fused_add_norm_fp8",
         params: &[1],
-        program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[1],
+        program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[1],
             Input(Bf16)=>[5120,1],Input(Bf16)=>[5120,1],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,1],Output(Fp8_143)=>[5120,1]),
     },
     Entry {
         guid: "gaudium_fused_add_norm_fp8",
         params: &[8],
-        program: signature!("add_norm_fp8y_gaudi2.o",ADD_NORM_FP8Y_PIN,space([8,1,1,1,1],[1,1,1,1,1]),[8],
+        program: signature!("add_norm_fp8y_gaudi2.o",ADD_NORM_FP8Y_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[8],
             Input(Bf16)=>[5120,8],Input(Bf16)=>[5120,8],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,8],Output(Bf16)=>[5120,8],Output(Fp8_143)=>[5120,8]),
     },
     Entry {
         guid: "gaudium_fused_add_norm_fp8",
         params: &[8],
-        program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([8,1,1,1,1],[1,1,1,1,1]),[8],
+        program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[8],
             Input(Bf16)=>[5120,8],Input(Bf16)=>[5120,8],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,8],Output(Fp8_143)=>[5120,8]),
     },
     Entry {
         guid: "gaudium_fused_add_norm_fp8",
         params: &[16],
-        program: signature!("add_norm_fp8y_gaudi2.o",ADD_NORM_FP8Y_PIN,space([16,1,1,1,1],[1,1,1,1,1]),[16],
+        program: signature!("add_norm_fp8y_gaudi2.o",ADD_NORM_FP8Y_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[16],
             Input(Bf16)=>[5120,16],Input(Bf16)=>[5120,16],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,16],Output(Bf16)=>[5120,16],Output(Fp8_143)=>[5120,16]),
     },
     Entry {
         guid: "gaudium_fused_add_norm_fp8",
         params: &[16],
-        program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([16,1,1,1,1],[1,1,1,1,1]),[16],
+        program: signature!("add_norm_fp8_gaudi2.o",ADD_NORM_FP8_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[16],
             Input(Bf16)=>[5120,16],Input(Bf16)=>[5120,16],Input(Bf16)=>[5120],Input(F32)=>[1],Output(Bf16)=>[5120,16],Output(Fp8_143)=>[5120,16]),
     },
     Entry {
@@ -611,13 +611,13 @@ pub(super) static CATALOG: &[Entry] = &[
     Entry {
         guid: "gaudium_gdn_gate",
         params: &[],
-        program: signature!("gdn_gate_gaudi2.o",GDN_GATE_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[8],
+        program: signature!("gdn_gate_rows_gaudi2.o",GDN_GATE_ROWS_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[8,1],
             Input(Bf16)=>[128,8],Input(F32)=>[64],Input(F32)=>[64],Output(F32)=>[64,8],Output(F32)=>[64,8]),
     },
     Entry {
         guid: "gaudium_gdn_gate",
         params: &[],
-        program: signature!("gdn_gate_gaudi2.o",GDN_GATE_PIN,space([1,1,1,1,1],[1,1,1,1,1]),[16],
+        program: signature!("gdn_gate_rows_gaudi2.o",GDN_GATE_ROWS_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[16,1],
             Input(Bf16)=>[128,16],Input(F32)=>[64],Input(F32)=>[64],Output(F32)=>[64,16],Output(F32)=>[64,16]),
     },
     Entry {
@@ -725,43 +725,43 @@ pub(super) static CATALOG: &[Entry] = &[
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([8,1,1,1,1],[1,1,1,1,1]),[1],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[1],
             Input(Bf16)=>[1024,1],Input(Bf16)=>[1024],Output(Bf16)=>[1024,1]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([8,1,1,1,1],[1,1,1,1,1]),[8],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[8],
             Input(Bf16)=>[1024,8],Input(Bf16)=>[1024],Output(Bf16)=>[1024,8]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([8,1,1,1,1],[1,1,1,1,1]),[16],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([24,1,1,1,1],[1,1,1,1,1]),[16],
             Input(Bf16)=>[1024,16],Input(Bf16)=>[1024],Output(Bf16)=>[1024,16]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([32,1,1,1,1],[2,1,1,1,1]),[16],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[16],
             Input(Bf16)=>[4096,16],Input(Bf16)=>[4096],Output(Bf16)=>[4096,16]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([40,1,1,1,1],[2,1,1,1,1]),[1],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[1],
             Input(Bf16)=>[5120,1],Input(Bf16)=>[5120],Output(Bf16)=>[5120,1]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([40,1,1,1,1],[2,1,1,1,1]),[8],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[8],
             Input(Bf16)=>[5120,8],Input(Bf16)=>[5120],Output(Bf16)=>[5120,8]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([40,1,1,1,1],[2,1,1,1,1]),[16],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([48,1,1,1,1],[2,1,1,1,1]),[16],
             Input(Bf16)=>[5120,16],Input(Bf16)=>[5120],Output(Bf16)=>[5120,16]),
     },
     Entry {
@@ -785,43 +785,43 @@ pub(super) static CATALOG: &[Entry] = &[
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([128,1,1,1,1],[8,1,1,1,1]),[1],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([144,1,1,1,1],[6,1,1,1,1]),[1],
             Input(Bf16)=>[16384,1],Input(Bf16)=>[16384],Output(Bf16)=>[16384,1]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([128,1,1,1,1],[8,1,1,1,1]),[8],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([144,1,1,1,1],[6,1,1,1,1]),[8],
             Input(Bf16)=>[16384,8],Input(Bf16)=>[16384],Output(Bf16)=>[16384,8]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([128,1,1,1,1],[8,1,1,1,1]),[16],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([144,1,1,1,1],[6,1,1,1,1]),[16],
             Input(Bf16)=>[16384,16],Input(Bf16)=>[16384],Output(Bf16)=>[16384,16]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([136,1,1,1,1],[8,1,1,1,1]),[1],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([144,1,1,1,1],[6,1,1,1,1]),[1],
             Input(Bf16)=>[17408,1],Input(Bf16)=>[17408],Output(Bf16)=>[17408,1]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([136,1,1,1,1],[8,1,1,1,1]),[8],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([144,1,1,1,1],[6,1,1,1,1]),[8],
             Input(Bf16)=>[17408,8],Input(Bf16)=>[17408],Output(Bf16)=>[17408,8]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([136,1,1,1,1],[8,1,1,1,1]),[16],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([144,1,1,1,1],[6,1,1,1,1]),[16],
             Input(Bf16)=>[17408,16],Input(Bf16)=>[17408],Output(Bf16)=>[17408,16]),
     },
     Entry {
         guid: "scale",
         params: &[],
-        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([1940,1,1,1,1],[97,1,1,1,1]),[16],
+        program: signature!("direct_chscale_gaudi2.o",DIRECT_CHSCALE_PIN,space([1944,1,1,1,1],[81,1,1,1,1]),[16],
             Input(Bf16)=>[248320,16],Input(Bf16)=>[248320],Output(Bf16)=>[248320,16]),
     },
     Entry {

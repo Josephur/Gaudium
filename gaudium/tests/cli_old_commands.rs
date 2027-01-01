@@ -4,6 +4,9 @@
 //! Hardware-free: names a nonexistent card control node and never opens a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::fp8_pack;
 use gaudium::engine::load_formats::{self, Cache, Kind, Shape, Support, Weights};
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
@@ -11,7 +14,7 @@ use gaudium::engine::{DirectLoad, EngineConfig};
 use gaudium::model_spec::ModelFamily;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use gaudium_base::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const QWEN3: &str = r#"{
@@ -76,7 +79,7 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
@@ -111,7 +114,7 @@ fn s(p: &Path) -> &str {
 ///   for both 1 model and 2 models.
 /// - `--busy-wait` is accepted with a one-line notice on `--serve`, `serve`, `--generate`, `run`
 ///   for both 1 model and 2 models.
-/// - `--prefix-park-gb` / `--prefix-park-rows` / `--prefix-park-copy` are accepted on `--serve` / `serve`
+/// - `--prefix-park-gb` / `--prefix-park-rows` are accepted on `--serve` / `serve`
 ///   for both 1 model and 2 models, and refused by name on `--generate` / `run`.
 /// - `--nic-firmware` and `--mme-firmware` are refused by name with `--direct-nic` / `--q4-direct-nic`
 ///   (and `--steer` needs no firmware) on both 1 model and 2 models (`--serve` and `--generate`).
@@ -384,6 +387,29 @@ fn old_checks_of_the_card_name_their_replacement() {
     }
 }
 
+/// #1074: three replays of files that no build records are gone, from the help too. The replays beside them stay.
+#[test]
+fn removed_qwen4_replays_are_refused_and_not_in_the_help() {
+    let f = Scratch::new("removed-replays");
+    let help = f.run(&["--help-all"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout).into_owned() + &String::from_utf8_lossy(&help.stderr);
+    for args in [
+        &["--q4-direct-w12", "capture"][..],
+        &["--q4-direct-hot", "capture", "model"],
+        &["--q4-direct-hc", "capture", "model", "kernels", "h6"],
+    ] {
+        let said = f.stderr(args);
+        assert!(said.contains(&format!("unknown or incomplete command '{}'", args[0])), "{args:?}: {said}");
+        assert!(!help.contains(args[0]), "{} is in the help", args[0]);
+    }
+    for kept in ["--q4-direct-experts", "--q4-direct-dag", "--q4-v5-experts", "--q4-v5-readout"] {
+        let said = f.stderr(&[kept]);
+        assert!(said.contains("direct replay requires the capture and arguments"), "{kept}: {said}");
+        assert!(help.contains(kept), "{kept} is not in the help");
+    }
+}
+
 #[test]
 fn qwen3_owner_refusals_name_setting_and_family() {
     let f = Scratch::new("qwen3-row5");
@@ -409,14 +435,14 @@ fn qwen3_owner_refusals_name_setting_and_family() {
         );
     }
 
-    // `--lm-head fp8` on Qwen3-8B and Qwen3.8-27B
+    // `--lm-head fp8` beside BF16 weights on Qwen3-8B and Qwen3.8-27B
     for (label, model) in [("q3-8b", &q3), ("q38-27b", &q38)] {
         let said = f.stderr(&[
             "--generate", "--model", s(model), "--lm-head", "fp8",
             "--prompt-ids", "1,2", "--max-new", "1",
         ]);
         assert!(
-            said.contains("Direct Qwen3") && said.contains("--lm-head fp8"),
+            said.contains("--lm-head fp8: the trunk runs BF16 weights") && said.contains("--precision fp8"),
             "{label} lm-head fp8: {said}"
         );
         assert!(!said.contains("Qwen3.8"), "must not hardcode Qwen3.8 for {label}: {said}");
@@ -617,7 +643,8 @@ fn format_support_reasons_never_mention_old_engine() {
     let q3 = Shape { family: ModelFamily::Qwen3, experts: false, lanes: 1, embeds: false };
     assert!(matches!(load_formats::weights(&q3, Weights::LowBit), Support::NotYet(_, m) if m.contains("not supported yet")));
     assert!(matches!(load_formats::cache(&q3, Cache::Fp8Int4, Weights::Bf16), Support::NotYet(447, m) if m.contains("not supported yet")));
-    assert!(matches!(load_formats::fp8_head(&q3), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
+    let q4 = Shape { family: ModelFamily::Qwen4Moe, experts: true, lanes: 1, embeds: false };
+    assert!(matches!(load_formats::fp8_head(&q4), Support::NotYet(_, m) if m.contains("does not run in FP8 yet")));
     let q38 = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
     assert!(matches!(load_formats::drafter(&q38, Kind::Mtp, true), Support::NotYet(_, m) if m.contains("not supported yet")));
     let q3m = Shape { family: ModelFamily::Qwen3Moe, experts: true, lanes: 1, embeds: false };
@@ -671,7 +698,7 @@ fn server_setup_prints_notices_and_configures_prefix_parking() {
             "2048",
         ];
         args.extend_from_slice(&mode);
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &f.0)

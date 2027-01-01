@@ -5,7 +5,7 @@ use super::*;
 use crate::dfusion::stream::{CANDIDATES, SCALES, SCORES};
 use crate::{
     engine::{direct_owner, listed_pick, mem_report::MemReport, rope::RopeScaling, qwen3::{self, direct as ds}},
-    graph::DataType as SynDataType,
+    graph::DataType,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
 use crate::engine::shared::spec::{DraftTokens, SpecInfo, SpecConfig, SpecMethod};
@@ -296,8 +296,8 @@ impl Client {
             tree: None,
             drafter_matrix: match self.source {
                 Source::Seed => None,
-                Source::Block { fp8: true, .. } => Some(SynDataType::Fp8_143),
-                Source::Block { .. } => Some(SynDataType::Bf16),
+                Source::Block { fp8: true, .. } => Some(DataType::Fp8_143),
+                Source::Block { .. } => Some(DataType::Bf16),
             },
         })
     }
@@ -1909,6 +1909,26 @@ pub(super) mod tests {
             last: None,
             prefix: None,
             park: (0, 0),
+        }
+    }
+
+    #[test]
+    fn a_worker_of_one_lane_receives_the_requested_readout() {
+        use crate::engine::lm_head::LmHeadPrecision;
+        let mut plain = seed_client();
+        (plain.seed, plain.widths) = (false, vec![]);
+        plain.fp8 = true;
+        for family in [crate::model_spec::ModelFamily::Qwen35Dense, crate::model_spec::ModelFamily::Qwen35Moe] {
+            plain.family = family;
+            let (a, b) = UnixStream::pair().unwrap();
+            let mut w = Link::new(a).unwrap();
+            let mut cfg = EngineConfig::new("model".into(), "kernels".into());
+            cfg.lm_head = LmHeadPrecision::Fp8;
+            plain.open(&mut w, &cfg).unwrap();
+            w.flush().unwrap();
+            let mut child = EngineConfig::new("model".into(), "kernels".into());
+            configure(&mut Link::new(b).unwrap(), &mut child).unwrap();
+            assert_eq!((child.lm_head, child.precision), (cfg.lm_head, crate::engine::fp8_graph::WeightPrecision::Fp8));
         }
     }
 

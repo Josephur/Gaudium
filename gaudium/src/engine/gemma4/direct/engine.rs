@@ -133,7 +133,7 @@ pub(crate) fn admit(cfg: &EngineConfig, card: Option<u64>, profile: bool) -> Rep
     if cfg.fp8_calibrate || cfg.kv_calibrate || cfg.kv_scales.is_some() || cfg.weight_patch.is_some() || !cfg.live_patches.is_empty() {
         return Err("Gemma 4 Direct has no K/V calibration or scales or weight patches yet, and measures activation scales with --fp8-calibrate alone".into());
     }
-    if cfg.step.draft_head_fp8.is_some()
+    if cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -330,6 +330,10 @@ pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(admit(cfg, card_bytes(cfg)?, profile)?.total)
 }
 
+pub(crate) fn kept_slots(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    Ok(admit(cfg, card_bytes(cfg)?, profile)?.kept.slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::draft::tests::assist;
@@ -410,7 +414,7 @@ mod tests {
         let of = |cfg: &EngineConfig, card: u64| lanes_of(cfg, &d, 262_144, &Extra::default(), 0, EncoderBytes::default(), Some(card)).unwrap().unwrap();
         let bare = of(&cfg, 97_536 * MIB);
         assert_eq!((bare.parked(), bare.slots), ((0, 0), 4));
-        cfg.park = Some(crate::prefix_park::Config { bytes: 16 << 30, rows: 5000, copy: Default::default() });
+        cfg.park = Some(crate::prefix_park::Config { bytes: 16 << 30, rows: 5000 });
         let all = of(&cfg, 97_536 * MIB);
         let (shelves, rows) = all.parked();
         assert!(shelves > 1 && rows == 8192, "{shelves} of {rows}");

@@ -4,6 +4,18 @@
 //! the narrowest of those steps that covers it, and the host keeps no more drafts than it named: the token
 //! behind the last one is the target's own choice, so the reply is the one without drafts. No number needs
 //! a program that the load has not prepared.
+//!
+//! Whether a number is possible, which widths it runs and how many drafts count exist in Rattle too
+//! (`gaudium/rattle/rt/src/safety/draft_tokens.rt`, where they have contracts with proofs). With the feature `rattle`
+//! the first two are asked there, and `GAUDIUM_RATTLE=both` compares them with the `_in_rust` functions here. Without
+//! the feature, and in a process that holds a card, those answer alone.
+
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+mod rattle;
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+use asked::{allowed, chosen};
+#[cfg(not(all(feature = "rattle", target_os = "linux", target_arch = "x86_64")))]
+use {allowed_in_rust as allowed, chosen_in_rust as chosen};
 
 /// The number of draft tokens a request or a served model asks for.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -22,13 +34,63 @@ pub enum DraftTokens {
 /// The largest number that can be asked for, whatever the drafter.
 const LARGEST: u32 = 255;
 
-/// The widths a request that asks for `n` drafts runs, of the `loaded` ones: the narrowest that covers `n`,
-/// and with `below` those narrower than `n` too. `None`: `n` is 0 or more than the widest.
-// TODO(proof #1217): every width returned is a loaded one, one of them covers n, and no other one
-// is wider than n.
-fn covering(loaded: &[u64], n: u64, below: bool) -> Option<Vec<u64>> {
-    let cover = loaded.iter().copied().filter(|&k| n > 0 && k >= n).min()?;
-    Some(loaded.iter().copied().filter(|&k| k == cover || (below && k < n)).collect())
+/// Why a number of drafts is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    /// There is no drafter.
+    NoDrafter,
+    /// It is 0 or more than the drafter's maximum.
+    OutOfRange,
+}
+
+/// Whether a drafter that verifies at most `most` drafts can do it (0: there is no drafter).
+// Its twin `check` in `draft_tokens.rt` is proved: a number is taken only from 1 to the maximum, and refused otherwise,
+// never lowered.
+fn allowed_in_rust(wish: DraftTokens, most: u64) -> Result<(), Refused> {
+    match wish {
+        DraftTokens::Auto | DraftTokens::Off => Ok(()),
+        DraftTokens::Fixed(_) | DraftTokens::UpTo(_) if most == 0 => Err(Refused::NoDrafter),
+        DraftTokens::Fixed(n) | DraftTokens::UpTo(n) if n == 0 || u64::from(n) > most => Err(Refused::OutOfRange),
+        DraftTokens::Fixed(_) | DraftTokens::UpTo(_) => Ok(()),
+    }
+}
+
+/// The widest of the `loaded` widths: the most drafts a step verifies. 0 without one.
+fn widest(loaded: &[u64]) -> u64 {
+    loaded.iter().copied().max().unwrap_or(0)
+}
+
+/// The widths of the `loaded` ones that the request's steps may have, in their order: for a number `n` the narrowest
+/// that covers it, and for "at most `n`" those narrower than `n` too.
+// Its twin `choose` in `draft_tokens.rt` is proved: the cover is a loaded width with room for n, no loaded one with
+// room is narrower, and no other width that is not below n is chosen.
+fn chosen_in_rust(wish: DraftTokens, loaded: &[u64]) -> Result<Vec<u64>, Refused> {
+    let (n, below) = match wish {
+        DraftTokens::Auto => return Ok(loaded.to_vec()),
+        DraftTokens::Off => return Ok(Vec::new()),
+        DraftTokens::Fixed(n) => (u64::from(n), false),
+        DraftTokens::UpTo(n) => (u64::from(n), true),
+    };
+    allowed_in_rust(wish, widest(loaded))?;
+    let cover = loaded.iter().copied().filter(|&k| k >= n).min().ok_or(Refused::OutOfRange)?;
+    Ok(loaded.iter().copied().filter(|&k| k == cover || (below && k < n)).collect())
+}
+
+/// The decisions as `GAUDIUM_RATTLE` says: by Rattle, by Rust, or by both and compared.
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+mod asked {
+    use super::{allowed_in_rust, chosen_in_rust, rattle, DraftTokens, Refused};
+    use gaudium_base::both::{self, Part, Same};
+
+    #[track_caller]
+    pub(super) fn allowed(wish: DraftTokens, most: u64) -> Result<(), Refused> {
+        both::run(Part::SafetyCore, 16, || Same(allowed_in_rust(wish, most)), || Same(rattle::allowed_in_rattle(wish, most))).0
+    }
+
+    #[track_caller]
+    pub(super) fn chosen(wish: DraftTokens, loaded: &[u64]) -> Result<Vec<u64>, Refused> {
+        both::run(Part::SafetyCore, 8 * (1 + loaded.len()), || Same(chosen_in_rust(wish, loaded)), || Same(rattle::chosen_in_rattle(wish, loaded))).0
+    }
 }
 
 impl DraftTokens {
@@ -47,14 +109,16 @@ impl DraftTokens {
     }
 
     /// Why a drafter that verifies at most `most` drafts cannot do this (0: there is no drafter).
+    #[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
     pub fn check(self, most: u64) -> Result<(), String> {
-        match self {
-            Self::Auto | Self::Off => Ok(()),
-            Self::Fixed(_) | Self::UpTo(_) if most == 0 => Err("this model is loaded without a drafter, so it has no draft tokens to choose: only \"auto\" and \"off\" are possible".into()),
-            Self::Fixed(n) | Self::UpTo(n) if n == 0 || u64::from(n) > most => {
-                Err(format!("{n} draft tokens are not possible: the drafter of this model takes 1 to {most} (or \"auto\", \"off\")"))
-            }
-            Self::Fixed(_) | Self::UpTo(_) => Ok(()),
+        allowed(self, most).map_err(|why| self.refusal(why, most))
+    }
+
+    /// What the user reads of a refusal.
+    fn refusal(self, why: Refused, most: u64) -> String {
+        match why {
+            Refused::NoDrafter => "this model is loaded without a drafter, so it has no draft tokens to choose: only \"auto\" and \"off\" are possible".into(),
+            Refused::OutOfRange => format!("{} draft tokens are not possible: the drafter of this model takes 1 to {most} (or \"auto\", \"off\")", self.most()),
         }
     }
 
@@ -73,20 +137,16 @@ impl DraftTokens {
     }
 
     /// The drafts of a step that count.
+    // Its twin `kept` in `draft_tokens.rt` is proved: no more than were named, no more than are at hand, and so no more
+    // than the step is wide. "Off" keeps none, "auto" all.
     pub fn keep<T>(self, drafts: &[T]) -> &[T] {
         &drafts[..drafts.len().min(self.most())]
     }
 
     /// The widths of the `loaded` ones that the request's steps may have, in their order.
+    #[cfg_attr(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"), track_caller)]
     pub fn widths(self, loaded: &[u64]) -> Result<Vec<u64>, String> {
-        let (n, below) = match self {
-            Self::Auto => return Ok(loaded.to_vec()),
-            Self::Off => return Ok(Vec::new()),
-            Self::Fixed(n) => (n, false),
-            Self::UpTo(n) => (n, true),
-        };
-        self.check(loaded.iter().copied().max().unwrap_or(0))?;
-        covering(loaded, n.into(), below).ok_or_else(|| format!("no step of this model verifies {n} drafts"))
+        chosen(self, loaded).map_err(|why| self.refusal(why, widest(loaded)))
     }
 
     /// One word for a worker's link.
@@ -172,5 +232,115 @@ mod tests {
         assert_eq!(DraftTokens::Fixed(5).keep(&drafts), drafts);
         assert!(DraftTokens::Off.keep(&drafts).is_empty());
         assert!(DraftTokens::Fixed(2).cuts(3) && !DraftTokens::Fixed(3).cuts(3) && !DraftTokens::Auto.cuts(3));
+    }
+
+    /// Widths at the limits, in no order, some of them twice, with every kind of wish: the promises of
+    /// `draft_tokens.rt`, asked of the functions that the engine calls.
+    #[test]
+    fn every_choice_is_loaded_narrowest_and_never_lowered() {
+        let few = [0, 1, 2, 3, 7, 15, 254, 255, 256, u64::from(u32::MAX), u64::MAX];
+        let mut sets = vec![vec![], vec![3, 3], vec![15, 1, 7, 1, 15]];
+        for a in few {
+            sets.push(vec![a]);
+            for b in few {
+                sets.extend([vec![a, b], vec![b, 7, a], vec![7, b, a, b]]);
+            }
+        }
+        let (mut taken, mut refused) = (0, 0);
+        for loaded in &sets {
+            let most = loaded.iter().copied().max().unwrap_or(0);
+            assert_eq!(DraftTokens::Auto.widths(loaded).as_ref(), Ok(loaded));
+            assert_eq!(DraftTokens::Off.widths(loaded), Ok(vec![]));
+            for n in [0, 1, 2, 3, 4, 7, 8, 15, 16, 254, 255, 256, u32::MAX - 1, u32::MAX] {
+                let wide = u64::from(n);
+                for (wish, below) in [(DraftTokens::Fixed(n), false), (DraftTokens::UpTo(n), true)] {
+                    let got = wish.widths(loaded);
+                    assert_eq!(got.as_ref().err(), wish.check(most).as_ref().err(), "{loaded:?} {wish}");
+                    if n == 0 || wide > most {
+                        let why = got.unwrap_err();
+                        assert!(why.contains(&if most == 0 { "without a drafter".into() } else { format!("{n} draft tokens are not possible: the drafter of this model takes 1 to {most} ") }), "{why}");
+                        refused += 1;
+                        continue;
+                    }
+                    let got = got.unwrap();
+                    let cover = *got.iter().filter(|&&k| k >= wide).min().expect("a width with room");
+                    assert!(loaded.iter().all(|&k| k < wide || k >= cover), "{loaded:?} {wish}: {got:?}");
+                    let want: Vec<u64> = loaded.iter().copied().filter(|&k| k == cover || (below && k < wide)).collect();
+                    assert_eq!(got, want, "{loaded:?} {wish}");
+                    taken += 1;
+                }
+            }
+        }
+        assert!(taken > 1000 && refused > 1000, "{taken} taken, {refused} refused");
+    }
+
+    #[test]
+    fn kept_drafts_fit_the_number_the_step_and_what_is_at_hand() {
+        let drafts = [0u8; 300];
+        for at_hand in [0, 1, 2, 3, 7, 15, 254, 255, 256, 300] {
+            let given = &drafts[..at_hand];
+            assert_eq!(DraftTokens::Auto.keep(given).len(), at_hand);
+            assert_eq!(DraftTokens::Off.keep(given).len(), 0);
+            for n in [0, 1, 2, 3, 7, 14, 15, 16, 255, u32::MAX] {
+                for wish in [DraftTokens::Fixed(n), DraftTokens::UpTo(n)] {
+                    assert_eq!(wish.keep(given).len(), at_hand.min(n as usize));
+                    assert_eq!(wish.cuts(at_hand), at_hand > n as usize);
+                }
+            }
+        }
+    }
+
+    /// Every decision asked of both languages, whatever `GAUDIUM_RATTLE` says: sets of widths in any order with numbers
+    /// at them, beside them and at the limits.
+    #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn rust_and_rattle_choose_alike() {
+        use gaudium_base::both::{self, Dice, Part, Same};
+        // (a slice as long as any, of nothing)
+        const NO_BYTES: &[()] = &[(); usize::MAX];
+        let mut dice = Dice(1259);
+        let mut seen = [0u32; 6];
+        for _ in 0..200_000 {
+            let mut loaded: Vec<u64> = (0..dice.below(7))
+                .map(|_| match dice.below(8) {
+                    0 => [0, 254, 255, 256, u64::from(u32::MAX), 1 << 32, u64::MAX - 1, u64::MAX][dice.below(8)],
+                    1 => dice.next() >> dice.below(64),
+                    _ => dice.below(18) as u64,
+                })
+                .collect();
+            if !loaded.is_empty() && dice.below(4) == 0 {
+                loaded.push(loaded[dice.below(loaded.len())]);
+            }
+            let near = if loaded.is_empty() { 1 } else { loaded[dice.below(loaded.len())] };
+            let n = match dice.below(6) {
+                0 => near as u32,
+                1 => (near as u32).wrapping_add(1),
+                2 => (near as u32).wrapping_sub(1),
+                3 => [0, 1, LARGEST, LARGEST + 1, u32::MAX - 1, u32::MAX][dice.below(6)],
+                _ => dice.below(18) as u32,
+            };
+            let kind = dice.below(4);
+            let wish = [DraftTokens::Auto, DraftTokens::Off, DraftTokens::Fixed(n), DraftTokens::UpTo(n)][kind];
+            let most = if dice.below(2) == 0 { widest(&loaded) } else { near };
+            let same = |same: bool| assert!(same, "{wish:?} of {loaded:?}, at most {most}");
+            same(both::compare(Part::SafetyCore, 16, || Same(allowed_in_rust(wish, most)), || Same(rattle::allowed_in_rattle(wish, most))).1);
+            let (got, alike) = both::compare(Part::SafetyCore, 8 * (1 + loaded.len()), || Same(chosen_in_rust(wish, &loaded)), || Same(rattle::chosen_in_rattle(wish, &loaded)));
+            same(alike);
+            let at_hand = if dice.below(4) == 0 { usize::MAX - dice.below(3) } else { dice.below(20) };
+            same(both::compare(Part::SafetyCore, 16, || Same((wish.most(), wish.keep(&NO_BYTES[..at_hand]).len())), || Same(rattle::kept_in_rattle(wish, at_hand))).1);
+            // the cover that Rattle names is a loaded width at its place, and what Rust runs
+            let cover = rattle::cover_in_rattle(wish, &loaded);
+            assert_eq!(cover.is_some(), kind >= 2 && got.0.is_ok());
+            if let (Some((at, width)), Ok(runs)) = (cover, &got.0) {
+                assert!(loaded[at] == width && width >= u64::from(n) && runs.contains(&width), "{wish:?} of {loaded:?}");
+                assert_eq!(runs.iter().copied().filter(|&k| k >= u64::from(n)).min(), Some(width));
+            }
+            seen[match got.0 {
+                Ok(_) => kind,
+                Err(Refused::NoDrafter) => 4,
+                Err(Refused::OutOfRange) => 5,
+            }] += 1;
+        }
+        assert!(seen.iter().all(|&n| n > 5_000), "auto, off, fixed, up to, no drafter, out of range: {seen:?}");
     }
 }

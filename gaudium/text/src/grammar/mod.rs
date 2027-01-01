@@ -13,7 +13,7 @@
 //! - [`constraint`]: one request's run: the reply phase, the token mask of each state (cached),
 //!   and the commit of every emitted token.
 //!
-//! The decisions around the automaton are verified (`gaudium/decisions/src/grammar.rs`): how deep a stack
+//! `gaudium/decisions/src/grammar.rs` decides how deep a stack
 //! may grow (`gram_push_ok`), how many alternatives it may follow (`gram_alive_ok`), how much
 //! work one call into it may do and how much memory a compiled grammar may take
 //! (`gram_budget_ok`), which
@@ -277,9 +277,8 @@ impl Frame {
 }
 
 /// The work one call into the automaton has done, against its cap. Whether a charge fits is the
-/// verified `gram_budget_ok`, and the ledger after it is the verified `gram_budget_charge`: a
-/// refused charge leaves the ledger past its cap, where every further charge is refused (laws
-/// `gram_budget_refused_latches`, `gram_budget_over_stays_over`): the call stays cut short.
+/// `gram_budget_ok` decision. After `gram_budget_charge` refuses a charge the ledger must
+/// stay over its cap, so every later charge in the same call is refused.
 #[derive(Debug, Clone)]
 pub struct Work {
     used: u64,

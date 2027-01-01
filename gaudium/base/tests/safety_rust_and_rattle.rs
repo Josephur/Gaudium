@@ -7,7 +7,7 @@ use gaudium_base::both::{self, Dice, Part, Same};
 use gaudium_base::prefix_park::plan::{self, SlotAsk};
 use gaudium_base::decisions as v;
 use gaudium_rattle::safety::{circuit_breaker as cb, prefix_park as park, snapshot_mem as mem, snapshot_slots as slots};
-use std::panic::{catch_unwind, UnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, UnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// The answers that the cases must reach, each many times: a test of refusals alone would show little.
@@ -46,26 +46,67 @@ fn near(d: &mut Dice, x: u64) -> u64 {
 }
 
 /// What Rust answers, or none where it ends the process over a number that does not fit 64 bits. That panic alone
-/// is not written: any other is.
+/// counts as none and is not written. Any other goes on and fails the test.
 fn or_none<T>(f: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
+    fn no_number(why: &(dyn std::any::Any + Send)) -> bool {
+        let text = why.downcast_ref::<String>().map(String::as_str).or_else(|| why.downcast_ref::<&str>().copied());
+        text == Some("a number past 64 bits")
+    }
     static QUIET: std::sync::Once = std::sync::Once::new();
     QUIET.call_once(|| {
         let written = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let text = info.payload().downcast_ref::<String>().map(String::as_str).or_else(|| info.payload().downcast_ref::<&str>().copied());
-            if !text.is_some_and(|t| t.contains("a number past 64 bits")) {
+            if !no_number(info.payload()) {
                 written(info)
             }
         }));
     });
-    let answer = catch_unwind(f).ok();
+    let answer = match catch_unwind(f) {
+        Ok(answer) => Some(answer),
+        Err(why) if no_number(&*why) => None,
+        Err(why) => resume_unwind(why),
+    };
     reached(9, answer.is_none());
     answer
 }
 
 /// Both answers to one question: a difference fails the test in `both::compare`.
 fn alike<T: PartialEq>(rust: impl Fn() -> T, rattle: impl Fn() -> T) {
-    both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle()));
+    let (_, same) = both::compare(Part::SafetyCore, 8, || Same(rust()), || Same(rattle()));
+    assert!(same);
+}
+
+#[test]
+fn refusal_depends_on_the_rounded_address_and_both_row_products() {
+    let last = u64::MAX - 3;
+    for x in [last - 1, last, last + 1] {
+        assert_eq!(mem::align_up(x, 4), or_none(|| v::align_up(x, 4)));
+    }
+    // No cache format has zero-byte elements, but the numeric border accepts that input.
+    assert_eq!(mem::kv_row_bytes(1, 1, 0), Some(0));
+    assert_eq!(mem::kv_row_bytes(u64::MAX, 2, 0), None);
+    assert_eq!(mem::kv_row_bytes(u64::MAX, 1, 2), None);
+}
+
+#[test]
+fn overflow_is_distinct_from_a_plan_that_does_not_fit() {
+    let max = u64::MAX;
+    for (n, bytes, planned, usable, expected) in [
+        (1, 1, max, max, None),
+        (max, 2, 0, max, None),
+        (1, 1, max - 1, max - 1, Some(0)),
+        (1, 1, max - 1, max, Some(1)),
+    ] {
+        assert_eq!(or_none(|| v::pc_grant_checked_in_rust(n, bytes, planned, usable)), expected);
+        assert_eq!(slots::grant_checked(n, bytes, planned, usable), expected);
+        let fits = expected.map(|grant| grant == n);
+        assert_eq!(or_none(|| v::ln_plan_fits_in_rust(n, bytes, planned, usable)), fits);
+        assert_eq!(mem::plan_fits(n, bytes, planned, usable), fits);
+    }
+    assert_eq!(v::kv_piece_len(2, 1, 8), 0);
+    assert_eq!(mem::piece_len(2, 1, 8), 0);
+    assert_eq!(v::cb_ring_slot(7, 0), 7);
+    assert_eq!(cb::ring_slot(7, 0), 7);
 }
 
 /// The memory of a plan: what is usable, what fits, and how much of it.

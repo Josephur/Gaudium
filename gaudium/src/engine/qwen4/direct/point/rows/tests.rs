@@ -7,7 +7,7 @@ use crate::{
         graphs,
         tests::spec_35b,
     },
-    graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, TensorId},
+    graph::{ops::u32_params, DataType, GraphBuilder, TensorId},
 };
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
@@ -65,9 +65,9 @@ fn cases(rows: Rows) -> BTreeMap<String, (Program, Vec<Tensor>)> {
         let mut ops = vec![];
         for (index, t) in n.inputs.iter().chain(&n.outputs).enumerate() {
             let element = match graph.tensor_dtype(TensorId(t.id)) {
-                SynDataType::Bf16 => Bf16,
-                SynDataType::Float => F32,
-                SynDataType::Int32 => I32,
+                DataType::Bf16 => Bf16,
+                DataType::Float => F32,
+                DataType::Int32 => I32,
                 _ => panic!("unexpected type for {}", t.name),
             };
             ops.push(if index < n.inputs.len() {

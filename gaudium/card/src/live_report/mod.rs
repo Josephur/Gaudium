@@ -63,6 +63,11 @@
 //!   engine reports prefill progress. While such an engine prefills, `context_pos` is the prefill
 //!   cursor instead of `prompt_tokens + gen_tokens`.
 //! - `outcome`: how the last request ended, while the phase is `idle`.
+//! - `published`: the phases this process has already published, each with the `ts`, `request_seq`
+//!   and `gen_tokens` of its newest record: `{"decode":{"ts":...,"request_seq":4,"gen_tokens":256}}`.
+//!   `phase` is only the state of this moment, so a reader that looks every few seconds never sees
+//!   a decode that starts and ends between two looks. It finds that decode here. An entry is made
+//!   after the record's file was replaced, never for a write that failed.
 //! - `progress_at`: wall-clock seconds of the process's last unit of real work: a status change
 //!   an engine reported (phase, request, prefill tile, launch, HBM figures) or the end of an
 //!   operation marked with [`busy`]. The 1-second heartbeat refreshes `ts` but never this field,
@@ -119,9 +124,7 @@ impl LaneView {
 }
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-#[cfg(test)]
 use std::env;
-#[cfg(test)]
 use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
@@ -146,6 +149,7 @@ mod lifecycle;
 mod lock;
 mod request;
 mod state;
+mod timing;
 mod writer;
 
 #[cfg(test)]
@@ -529,4 +533,20 @@ impl WeightUpload<'_> {
             self.live.set_phase("loading", format!("uploaded {gib} GiB of weights"));
         }
     }
+}
+
+/// The name this process's job gave its live records (`GAUDI_LIVE_TAG`), or `fallback` when there is
+/// none. A process that starts card workers builds their record names from it, so whoever watches
+/// the job finds every record of it.
+// TODO(proof #1217): a nonempty job tag is never replaced by a tool's own name.
+pub fn job_tag(fallback: &str) -> String {
+    job_tag_in(&|k| env::var_os(k), fallback)
+}
+
+/// [`job_tag`] in the environment `get` reads.
+pub fn job_tag_in(get: &dyn Fn(&str) -> Option<OsString>, fallback: &str) -> String {
+    get("GAUDI_LIVE_TAG")
+        .and_then(|t| t.into_string().ok())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }

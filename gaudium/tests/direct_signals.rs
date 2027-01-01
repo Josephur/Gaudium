@@ -5,7 +5,8 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use gaudium::signals;
-use std::{fs, process::Command, sync::atomic::Ordering};
+use gaudium_base::process::Command;
+use std::{fs, sync::atomic::Ordering};
 
 #[test]
 fn batch_teachers_set_up_shutdown_before_parsing_dfusion() {

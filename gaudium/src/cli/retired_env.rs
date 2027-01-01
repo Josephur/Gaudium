@@ -9,10 +9,10 @@ const GRAPH: &str = "it steered the old graph engine, and nothing replaces it";
 
 /// Each retired variable and what to use now. A line of `--help` names it too.
 const RETIRED: &[(&str, &str)] = &[
-    ("GAUDIUM_Q4_CAPTURE_HOT", "no build records these files any more (issue #1074), --q4-direct-hot and --q4-direct-hc still replay an existing one"),
+    ("GAUDIUM_Q4_CAPTURE_HOT", "no build records or replays these files any more (issue #1074)"),
     (
         "GAUDIUM_Q4_CAPTURE_W12",
-        "no build records these files any more (issue #1074), --q4-direct-w12, -experts and -dag and --q4-v5-experts still replay an existing one",
+        "no build records these files any more (issue #1074), --q4-direct-experts, --q4-direct-dag and --q4-v5-experts still replay an existing one",
     ),
     (
         "GAUDIUM_PREFILL_LOGITS_DUMP",
@@ -45,6 +45,14 @@ const RETIRED: &[(&str, &str)] = &[
     ("GAUDIUM_GC_ONLY", RUNTIME),
     ("GAUDIUM_GC_TRACE", RUNTIME),
     ("GAUDIUM_VDEC_LIB", "the vendor decoder library is removed; --vdec auto/gaudi2 drives the card's decoder cores directly"),
+    (
+        "GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
+    (
+        "GAUDIUM_NEMO_PREFILL_ZERO_EDMA",
+        "the hoisted prefill mixer split was removed after losing on speed and startup (#1333, #1389); unset it to use GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1",
+    ),
 ];
 
 /// The notice of every retired variable that `set` finds.

@@ -91,5 +91,14 @@ With FP8 weights in the model (`--precision fp8`), pass `--draft-fp8 1` to use t
 ## Unit Tests (CPU, no HPU required)
 
 ```bash
-python3 -m unittest discover -s tools/draft_distill -p 'test_*.py' -v
+python3 -m venv /tmp/draft-distill-tests
+/tmp/draft-distill-tests/bin/pip install -r tools/draft_distill/requirements-test.txt
+/tmp/draft-distill-tests/bin/python -B -m unittest discover -s tools/draft_distill -p 'test_*.py' -v
 ```
+
+The environment holds the CPU build of PyTorch and takes about 1.1 GB. The last lines must say `OK` without `skipped`.
+Without PyTorch or safetensors the two tests in `TestModelsAndDistillCPU`, which train, export and read back a small
+DSpine and a small MTP drafter, are skipped, and `-v` names the missing module. Any other failed import is an error.
+
+The short check of a pull request runs these commands when a file in this folder changes. All other workflow runs have no
+PyTorch and skip the two tests.

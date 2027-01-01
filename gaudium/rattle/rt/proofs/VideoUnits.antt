@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod VideoUnits ⦃this_target : ThisTarget⦄ where
+-- The goals of `video::units` that the default tactic leaves: a loop that saw every place says of any one of them
+-- what stands behind a start code there.
+from RattleGenerated.Prelude use ◌+◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.gaudium_rt.crate.needs use
+    video-units-first_marked-returns-clause-none_left_out-goal
+
+-- The byte behind a start code is inside the packet, so the start code is before the place where the loop ends.
+pub video-units-first_marked-returns-clause-none_left_out {𝓁} : video-units-first_marked-returns-clause-none_left_out-goal {𝓁}
+video-units-first_marked-returns-clause-none_left_out known = λ missing at head a b c d.
+  grind (known.loop-i.invariant at head, at_bound known.args.packet.now (at + 3) d, a, b, c, d)

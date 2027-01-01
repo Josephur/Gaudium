@@ -747,26 +747,10 @@ mod tests {
         max_pixels: 1 << 20,
     };
 
-    macro_rules! fixtures {
-        ($(($name:literal, $width:literal, $height:literal, $hash:literal),)*) => {
-            &[$((
-                $name,
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../tests/data/vision/bmp/",
-                    $name
-                )) as &[u8],
-                $width,
-                $height,
-                $hash,
-            ),)*]
-        };
-    }
-
-    /// Name, file, width, height, and the FNV-1a 64 hash of the RGB bytes the reference image
+    /// Name, width, height, and the FNV-1a 64 hash of the RGB bytes the reference image
     /// library returns for the file. `tests/data/vision/bmp/make_fixtures.py` writes the files
     /// and prints these lines.
-    const FIXTURES: &[(&str, &[u8], usize, usize, u64)] = fixtures![
+    const FIXTURES: &[(&str, usize, usize, u64)] = &[
         ("pal1.bmp", 13, 7, 0x498f6bd21c25e63d),
         ("pal1_black_white.bmp", 13, 7, 0x3b957d8f96ca0a4f),
         ("pal1_white_black.bmp", 13, 7, 0x82a099790245b200),
@@ -818,12 +802,12 @@ mod tests {
         })
     }
 
-    fn fixture(name: &str) -> &'static [u8] {
-        FIXTURES
-            .iter()
-            .find(|f| f.0 == name)
-            .unwrap_or_else(|| panic!("no fixture {name}"))
-            .1
+    fn fixture(name: &str) -> Vec<u8> {
+        assert!(
+            FIXTURES.iter().any(|f| f.0 == name),
+            "no fixture {name}"
+        );
+        super::super::vision_fixture("bmp", name)
     }
 
     /// A file with a 40-byte header: `extra` (masks, palette) follows the header, then `data`.
@@ -854,20 +838,21 @@ mod tests {
 
     /// A fixture with one header field (at `at`, `value.len()` bytes) replaced.
     fn patched(name: &str, at: usize, value: &[u8]) -> Vec<u8> {
-        let mut file = fixture(name).to_vec();
+        let mut file = fixture(name);
         file[at..at + value.len()].copy_from_slice(value);
         file
     }
 
     #[test]
     fn fixtures_match_the_reference() {
-        for &(name, bytes, width, height, hash) in FIXTURES {
-            let still = decode(bytes, &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for &(name, width, height, hash) in FIXTURES {
+            let bytes = super::super::vision_fixture("bmp", name);
+            let still = decode(&bytes, &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!((still.width, still.height), (width, height), "{name}");
             assert_eq!(still.rgb.len(), width * height * 3, "{name}");
             assert_eq!(fnv1a64(&still.rgb), hash, "{name}");
             assert_eq!(still.exif, None, "{name}");
-            assert_eq!(probe(bytes), Ok((width, height)), "{name}");
+            assert_eq!(probe(&bytes), Ok((width, height)), "{name}");
         }
     }
 
@@ -1009,9 +994,9 @@ mod tests {
         let tight = DecodeLimits {
             max_pixels: 13 * 7 - 1,
         };
-        assert!(decode(bytes, &tight).unwrap_err().contains("limit"));
+        assert!(decode(&bytes, &tight).unwrap_err().contains("limit"));
         let exact = DecodeLimits { max_pixels: 13 * 7 };
-        assert!(decode(bytes, &exact).is_ok());
+        assert!(decode(&bytes, &exact).is_ok());
         // Sizes far beyond the file: refused by the limit, and within the limit by the
         // missing rows, before any buffer of the announced size exists.
         let unlimited = DecodeLimits {
@@ -1040,7 +1025,8 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for &(_, bytes, _, _, _) in FIXTURES {
+        for &(name, _, _, _) in FIXTURES {
+            let bytes = super::super::vision_fixture("bmp", name);
             for len in 0..bytes.len() {
                 let _ = decode(&bytes[..len], &LIMITS);
                 let _ = probe(&bytes[..len]);

@@ -443,11 +443,11 @@ pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Progr
 mod tests {
     use super::*;
     use crate::engine::inkling2::direct::lower::{Buffer, Matrix, Operand};
-    use crate::graph::DataType as SynDataType;
+    use crate::graph::DataType;
     use g2cf_exec::arena::Arena;
 
     fn operand(buffer: usize, bytes: u64) -> Operand {
-        Operand { buffer, offset: 0, dims: vec![bytes / 2], bytes, dtype: SynDataType::Bf16 }
+        Operand { buffer, offset: 0, dims: vec![bytes / 2], bytes, dtype: DataType::Bf16 }
     }
 
     fn product(x: usize, w: usize, y: usize, m: u32) -> Op {

@@ -135,28 +135,72 @@ struct Mark {
     state: Vec<(u64, Vec<u8>)>,
 }
 
-/// The state of a request outside its K/V caches, as `(offset, bytes)` of the slab in address
-/// order: the recurrent layers' states, keys, pending rows and convolution rows of both banks.
-/// Attention keeps nothing else: a row at position p writes K/V row p alone and reads rows up to
-/// its own, so the rows below a mark stay as they are and those from it on are written again before
-/// any row reads them.
+/// `(offset, bytes)` of the state outside the K/V caches that a mark at `at` copies, in address
+/// order. Attention keeps nothing else: a row at position p writes K/V row p alone and reads rows
+/// up to its own, so the rows below a mark stay as they are and those from it on are written again
+/// before any row reads them. Of a recurrence, a mark on a chunk boundary keeps what a kept
+/// position copies: the state in front of the next chunk and the convolution rows of the bank `odd`
+/// that the next tile or step reads; inside a chunk it adds that chunk's keys and pending rows.
 // TODO(proof #1217): the ranges are disjoint, inside the state, hold no K/V byte and
-// every byte of every other state field.
-fn kept_state(l: &Layout) -> Result<Vec<(u64, u64)>> {
-    let mut fields: Vec<_> = l
+// every byte outside the K/V caches that a tile or step from `(at, odd, second)` reads before
+// writing it.
+fn kept_state(l: &Layout, at: usize, odd: bool, second: bool) -> Result<Vec<(u64, u64)>> {
+    if !l.seed || l.geom.draft_layers > 0 {
+        return Err("Rapid replay mark requires a target-only Direct layout".into());
+    }
+    let chunk = crate::engine::direct_gdn::CHUNK as usize;
+    let wide = crate::engine::direct_gdn::WIDE as usize;
+    if second && (!l.geom.recurs() || !at.is_multiple_of(wide)) {
+        return Err("recurrent state in the second half off an even chunk".into());
+    }
+    let non_kv = l
         .fields
         .iter()
         .filter(|(name, f)| f.offset >= l.weight_bytes && f.offset < l.state_end && !super::super::layout::kv(name))
-        .map(|(_, f)| (f.offset, f.bytes))
-        .collect();
+        .count();
+    let layers: Vec<usize> = l.geom.recurrent().collect();
+    if non_kv != 5 * layers.len() {
+        return Err("unexpected non-K/V state fields in Direct layout".into());
+    }
+    if layers.is_empty() {
+        return Ok(vec![]);
+    }
+    let [_, values] = l.geom.recurrence;
+    let [qkv, _] = l.geom.recurrent_widths();
+    let (gs_bytes, cs_bytes) = (values * 128 * 128 * 4, qkv * 3 * 4);
+    let slot = if second { 1 } else { (at / chunk) % 2 };
+    let pending = !at.is_multiple_of(chunk);
+    let bank = u8::from(odd);
+    let mut fields = Vec::with_capacity((2 + 2 * usize::from(pending)) * layers.len());
+    for &layer in &layers {
+        let gs = l.fields.get(&format!("L{layer}_gs")).ok_or("missing recurrent state")?;
+        if gs.offset < l.weight_bytes || gs.bytes != 2 * gs_bytes {
+            return Err("unexpected recurrent state size".into());
+        }
+        fields.push((gs.offset + slot as u64 * gs_bytes, gs_bytes));
+        if pending {
+            for name in ["gk", "gd"] {
+                let f = l.fields.get(&format!("L{layer}_{name}")).ok_or("missing chunk state")?;
+                if f.offset < l.weight_bytes || f.bytes == 0 || !f.bytes.is_multiple_of(256) {
+                    return Err("unexpected chunk state size".into());
+                }
+                let half = f.bytes / 2;
+                fields.push((f.offset + slot as u64 * half, half));
+            }
+        }
+        let cs = l.fields.get(&format!("#L{layer}.cs.{bank}")).ok_or("missing convolution state")?;
+        if cs.offset < l.weight_bytes || cs.bytes == 0 || !cs.bytes.is_multiple_of(cs_bytes) {
+            return Err("unexpected convolution state size".into());
+        }
+        fields.push((cs.offset, cs_bytes));
+    }
     fields.sort_unstable();
     let mut out: Vec<(u64, u64)> = vec![];
     for (offset, bytes) in fields {
         let end = offset.checked_add(bytes).filter(|&end| end <= l.state_end).ok_or("state field past the state")?;
         match out.last_mut() {
             Some(last) if last.0 + last.1 > offset => return Err("overlapping state fields".into()),
-            // (fields end at whole cache lines: what lies between two of them is padding)
-            Some(last) if (last.0 + last.1).next_multiple_of(g2cf_exec::arena::CACHE_LINE) == offset => last.1 = end - last.0,
+            Some(last) if last.0 + last.1 == offset => last.1 = end - last.0,
             _ => out.push((offset, bytes)),
         }
     }
@@ -266,8 +310,9 @@ impl Adapter<'_, '_> {
     }
 
     /// Keeps the request's position in `slot`, in place of what that slot held.
-    // TODO(proof #1217): a mark holds every state byte outside the K/V caches and all the adapter
-    // knows of the rows in front of it; no mark is taken of a request a failed read left.
+    // TODO(proof #1217): a mark holds every state byte outside the K/V caches that a tile or step
+    // behind it reads before writing it, and all the adapter knows of the rows in front of it; no
+    // mark is taken of a request a failed read left.
     fn keep(&mut self, slot: usize) -> Result<bool> {
         let slot = rapid_family::mark_slot(slot)?;
         if self.replay.at == usize::MAX {
@@ -275,11 +320,11 @@ impl Adapter<'_, '_> {
         }
         self.r.lease.before_program()?;
         self.r.s.audit_sobs()?;
+        let second = self.r.halves.as_ref().map(Halves::second);
         let mut state = vec![];
-        for (at, bytes) in kept_state(self.r.layout)? {
+        for (at, bytes) in kept_state(self.r.layout, self.replay.at, self.odd, second.unwrap_or(false))? {
             state.push((at, self.r.s.download_range(self.r.slab, at, bytes)?));
         }
-        let second = self.r.halves.as_ref().map(Halves::second);
         self.replay.marks.insert(slot, Mark { at: self.replay.at, odd: self.odd, second, state });
         Ok(true)
     }
@@ -287,8 +332,9 @@ impl Adapter<'_, '_> {
     /// Returns to the mark in `slot`, shallower or deeper than the last row read. The K/V rows stay as
     /// they are: those below the mark are the ones it was taken behind, and a row from it on is written
     /// again before any row reads it.
-    // TODO(proof #1217): behind a rewind the state outside the K/V caches, the bank, the half
-    // of the recurrent state and the position are those of the mark, and the mark stays.
+    // TODO(proof #1217): behind a rewind the state outside the K/V caches that the next tile or
+    // step reads, the bank, the half of the recurrent state and the position are those of the mark,
+    // and the mark stays.
     fn back(&mut self, slot: usize) -> Result<()> {
         let Self { r, replay, odd, .. } = self;
         let m = replay.marks.get(&rapid_family::mark_slot(slot)?).ok_or_else(|| format!("Rapid replay has no mark in slot {slot}"))?;
@@ -336,6 +382,7 @@ impl Resident for Adapter<'_, '_> {
             self.r.reset()?;
             if !prefix.is_empty() {
                 let end = rows_end(0, prefix.len(), 0, self.r.layout.context() as usize)?;
+                self.replay.at = usize::MAX;
                 self.prompt(prefix, 0)?;
                 self.arrived(end, None);
             }
@@ -348,12 +395,16 @@ impl Resident for Adapter<'_, '_> {
             let end = rows_end(pos, ids.len(), self.replay.at, self.r.layout.context() as usize)?;
             match (decode, ids, pos) {
                 (true, [id], _) => {
+                    self.replay.read = false;
+                    self.replay.at = usize::MAX;
                     let picks = self.r.launch(&[*id as u32], pos as u32, self.odd, 0)?;
                     // (every step reads the bank the one before wrote, as a reply's steps do)
                     self.odd = !self.odd;
                     self.arrived(end, Some(picks[0]));
                 }
                 (false, [_, ..], 0) => {
+                    self.replay.read = false;
+                    self.replay.at = usize::MAX;
                     self.prompt(ids, 0)?;
                     self.arrived(end, None);
                 }
@@ -656,27 +707,121 @@ mod replay_tests {
     }
 
     #[test]
-    fn a_mark_keeps_every_state_byte_outside_the_kv_caches() -> Result<()> {
-        use super::super::super::{engine::Proposals, layout::kv, tests};
-        let models = [("8B", tests::model_8b().0), ("27B", tests::model(false).0), ("35B-A3B", tests::model_35b(false))];
-        for (name, spec) in models {
+    fn a_mark_keeps_what_a_kept_position_copies_outside_the_kv_caches() -> Result<()> {
+        use super::super::super::{engine::Proposals, layout::kv, reuse, tests};
+        let base = 0x1001_6000_8000_0000;
+        let models = [("8B", tests::model_8b().0, 0u64), ("27B", tests::model(false).0, 156_893_184), ("35B-A3B", tests::model_35b(false), 65_863_680)];
+        for (name, spec, want_bytes) in models {
             for (ctx, tall) in [(4096, false), (8192, true), (8192, false)] {
                 let (_, l) = Proposals::Plain.layout_observed_steered(&spec, ctx, true, tall, false, None, None)?;
-                let kept = kept_state(&l)?;
-                let inside = |at: u64| kept.iter().any(|&(from, bytes)| (from..from + bytes).contains(&at));
-                let mut end = l.weight_bytes + l.pinned_kv;
-                for &(from, bytes) in &kept {
-                    assert!(bytes > 0 && from >= end && from + bytes <= l.state_end, "{name} {ctx}");
-                    end = from + bytes;
-                }
-                for (field, f) in l.fields.iter().filter(|(_, f)| f.offset >= l.weight_bytes && f.offset < l.state_end) {
-                    let (first, last) = (f.offset, f.offset + f.bytes - 1);
-                    assert_eq!((inside(first), inside(last)), (!kv(field), !kv(field)), "{name} {ctx} {field}");
-                }
-                let bytes: u64 = kept.iter().map(|k| k.1).sum();
-                // a model of attention layers alone keeps nothing but its K/V rows
+                let slab = g2cf_exec::arena::Arena::hbm(base, l.bytes)?.backing();
+                let kv_ranges: Vec<(u64, u64)> = l
+                    .fields
+                    .iter()
+                    .filter(|(n, f)| f.offset >= l.weight_bytes && f.offset < l.state_end && kv(n))
+                    .map(|(_, f)| (f.offset, f.offset + f.bytes))
+                    .collect();
+                let check = |kept: &[(u64, u64)]| {
+                    let mut end = l.weight_bytes + l.pinned_kv;
+                    for &(from, bytes) in kept {
+                        assert!(bytes > 0 && from >= end && from + bytes <= l.state_end, "{name} {ctx}");
+                        assert!(kv_ranges.iter().all(|&(lo, hi)| from + bytes <= lo || from >= hi), "{name} {ctx}");
+                        end = from + bytes;
+                    }
+                };
+                // On an even chunk in bank 0, a mark holds the exact recurrent frame a kept position copies.
+                let even = kept_state(&l, 4096, false, false)?;
+                check(&even);
+                let frame: Vec<(u64, u64)> = reuse::frame(&l, slab, true, true)?
+                    .into_iter()
+                    .map(|s| (s.address() - base, s.bytes()))
+                    .collect();
+                assert_eq!(even, frame, "{name} {ctx}");
+                let bytes: u64 = even.iter().map(|k| k.1).sum();
+                assert_eq!(bytes, want_bytes, "{name} {ctx}");
                 assert_eq!(bytes == 0, !l.geom.recurs(), "{name} {ctx}");
-                eprintln!("{name} at {ctx} positions, 512-row tiles {tall}: a mark keeps {bytes} bytes of state in {} ranges", kept.len());
+                if l.long() && l.geom.recurs() {
+                    assert_eq!(bytes, reuse::state_bytes(&l)?, "{name} {ctx}");
+                }
+                let layers = l.geom.recurrent().count();
+                let half_one: Vec<(u64, u64)> = reuse::frame(&l, slab, false, true)?
+                    .into_iter()
+                    .map(|s| (s.address() - base, s.bytes()))
+                    .collect();
+                for (at, odd, second) in [
+                    (0, false, false),
+                    (4096, true, false),
+                    (64, false, false),
+                    (64, true, false),
+                    (17, false, false),
+                    (81, true, false),
+                ] {
+                    let kept = kept_state(&l, at, odd, second)?;
+                    check(&kept);
+                    let sum: u64 = kept.iter().map(|k| k.1).sum();
+                    if at.is_multiple_of(64) {
+                        assert_eq!(sum, want_bytes, "{name} {ctx} {at} {odd}");
+                        let gs = if (at / 64) % 2 == 0 { &frame[..layers] } else { &half_one[..layers] };
+                        let cs = if odd { &half_one[layers..] } else { &frame[layers..] };
+                        let mut want = [gs, cs].concat();
+                        want.sort_unstable();
+                        assert_eq!(kept, want, "{name} {ctx} {at} {odd}");
+                    } else if l.geom.recurs() {
+                        let all_non_kv: u64 = l.state_end - l.weight_bytes - l.kv_bytes;
+                        assert!(sum > want_bytes && sum < all_non_kv, "{name} {ctx} {at}: {sum} vs {all_non_kv}");
+                        assert_eq!(kept.len(), 4 * layers, "{name} {ctx} {at}");
+                    }
+                }
+                if l.geom.recurs() {
+                    let second_half = kept_state(&l, 512, false, true)?;
+                    check(&second_half);
+                    let mut want = [&half_one[..layers], &frame[layers..]].concat();
+                    want.sort_unstable();
+                    assert_eq!(second_half, want, "{name} {ctx} second half");
+                    assert!(kept_state(&l, 64, false, true).is_err());
+                    assert!(kept_state(&l, 17, false, true).is_err());
+                } else {
+                    assert!(kept_state(&l, 0, false, true).is_err());
+                }
+                eprintln!("{name} at {ctx} positions, 512-row tiles {tall}: a mark keeps {bytes} bytes of state in {} ranges", even.len());
+            }
+        }
+        // A layout with drafter state is outside Rapid's K=0 contract and is refused rather than under-copied.
+        let (spec, dc) = tests::model_8b();
+        let (_, drafted) = Proposals::Drafter {
+            draft: "d".into(),
+            block: super::super::super::Drafter::DSpine(dc),
+        }
+        .layout_observed_steered(&spec, 4096, true, false, false, None, None)?;
+        assert!(kept_state(&drafted, 0, false, false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn a_rewind_restores_every_live_recurrent_byte_over_poisoned_state() -> Result<()> {
+        use super::super::super::{engine::Proposals, tests};
+        let (_, l) = Proposals::Plain.layout_observed_steered(&tests::model_35b(false), 8192, false, false, false, None, None)?;
+        let start = l.weight_bytes + l.pinned_kv;
+        let len = (l.state_end - start) as usize;
+        let original: Vec<u8> = (0..len).map(|i| ((i.wrapping_mul(131) >> 2) as u8) | 1).collect();
+        for (at, odd, second) in [(0, false, false), (4096, true, false), (512, false, true), (64, true, false), (77, false, false)] {
+            let ranges = kept_state(&l, at, odd, second)?;
+            let saved: Vec<(u64, Vec<u8>)> = ranges
+                .iter()
+                .map(|&(off, n)| {
+                    let i = (off - start) as usize;
+                    (off, original[i..i + n as usize].to_vec())
+                })
+                .collect();
+            // Poison the entire non-K/V state region with all-ones (quiet NaN bit patterns in FP32), then restore.
+            let mut card = vec![0xffu8; len];
+            for (off, bytes) in &saved {
+                let i = (*off - start) as usize;
+                card[i..i + bytes.len()].copy_from_slice(bytes);
+            }
+            for &(off, n) in &ranges {
+                let i = (off - start) as usize;
+                assert_eq!(&card[i..i + n as usize], &original[i..i + n as usize], "at={at} odd={odd} second={second}");
             }
         }
         Ok(())
