@@ -75,8 +75,13 @@ The field rounds up to a multiple of 4,096 tokens within the entry's limit. Appl
 the same access as **Add model**, restarts the supervised server and saves the size for later starts.
 **Parallel slots** is how many replies run at once. The slots share the context evenly, and the screen shows
 the tokens each one gets and the largest number that fits. **Images** chooses whether the model reads images, and
-whether the card or the server's processor does it. A choice that does not fit is grey, and a tap on it gives the reason.
-**As started** goes back to the options of the server's command line. None of these changes a format, and nothing
+whether the card or the server's processor does it. **Kept prompt positions** chooses `--prefix-cache` for that model
+(**Automatic** up to the default 8, **Off**, or an explicit **Number**, with the plan showing how many fit beside the context,
+slots and images and refusing an explicit count above what fits). For a model with Qwen4's per-layer lookup table,
+**Qwen4 lookup table** offers **As started**, **Automatic**, **Host memory**, **Disk** and **Card memory** (greyed out on Direct
+with its refusal reason). **Host memory cache** shows the server-wide `--cache-ram` budget and how much of it is in use across
+all models, without changing it. A choice that does not fit is grey, and a tap on it gives the reason.
+**As started** (or matching the server's start) goes back to the options of the server's command line. None of these changes a format, and nothing
 loads before you press the button.
 
 If changing the context, slots, images or formats of an existing entry passes startup checks but the device load

@@ -42,18 +42,25 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   const hold = (attempt, busy = false) => persist(attempt, { waiting, stopped: () => stop, busy, pause });
   const setup = () => hold(() => api.read('setup'));
 
+  const sameRoom = (row, room) => row.slotsSet === room.slots && row.imagesSet === room.images
+    && (room.kept === undefined || row.keptSet === room.kept)
+    && (room.ple === undefined || (row.pleSet ?? null) === room.ple);
+
   // Does the server run with what the plan asked for?
   async function applied(plan, now) {
     const row = now.profiles.find((r) => r.id === plan.target);
     if (plan.undo) {
       const back = row && row.context === plan.context && (!plan.formats || sameFormats(row.formats, plan.formats))
-        && (!plan.room || row.slotsSet === plan.room.slots && row.imagesSet === plan.room.images)
+        && (!plan.room || sameRoom(row, plan.room))
         && (plan.head === undefined || ((await hold(() => api.read('heads', { id: plan.target }))).heads.find((h) => h.current)?.name || '') === plan.head);
       return back ? '' : 'the server did not take them.';
     }
     if (!row) return 'The server refused this model and kept its earlier configuration.';
     if (plan.context && row.context !== plan.context) return 'The server could not start with this context. It kept its earlier configuration.';
-    if (plan.room && (row.slotsSet !== plan.room.slots || row.imagesSet !== plan.room.images)) return 'The server could not start with these slots and images. It kept its earlier configuration.';
+    if (plan.room && !sameRoom(row, plan.room)) {
+      const tiers = plan.room.kept !== undefined && row.keptSet !== plan.room.kept || plan.room.ple !== undefined && (row.pleSet ?? null) !== plan.room.ple;
+      return `The server could not start with these ${tiers ? 'load settings' : 'slots and images'}. It kept its earlier configuration.`;
+    }
     if (plan.formats && !sameFormats(row.formats, plan.formats)) return `The server could not start with these formats. It kept its earlier configuration.${row.formatsLost ? ' ' + row.formatsLost : ''}`;
     if (plan.head && !(await hold(() => api.read('heads', { id: plan.target }))).heads.some((h) => h.current && isDraft(h.name, plan))) {
       return 'The server could not use this DFusion draft. It kept its earlier configuration.';
