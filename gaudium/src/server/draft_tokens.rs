@@ -49,6 +49,83 @@ fn most(drafter: Option<&DrafterFacts>, lookup: u64) -> u64 {
     drafter.and_then(|d| d.draft_k.iter().copied().max()).map_or(0, |own| own.max(lookup))
 }
 
+/// What a model's planned load drafts with before any worker is opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PlannedDrafts {
+    pub kind: &'static str,
+    pub widths: Vec<u64>,
+    pub sampled: bool,
+    pub lookup: u64,
+    pub max: u64,
+}
+
+/// The planned drafter range of model `id` under `cfg` (`None`: the load runs without a drafter).
+/// When `read_disk` is false and the family is not already known in memory, no checkpoint is opened.
+pub(super) fn planned_for(cfg: &ServerConfig, id: &str, read_disk: bool) -> Option<PlannedDrafts> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let family = own
+        .and_then(|o| o.direct_family)
+        .or_else(|| super::direct::family_of(id))
+        .or_else(|| {
+            if !read_disk {
+                return None;
+            }
+            let dir = &cfg.models.iter().find(|m| m.id == id)?.dir;
+            Some(ModelText::open(dir).ok()?.spec().ok()?.family)
+        });
+    let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1) as usize;
+    let copies = super::admission::cards_of(cfg, id).unwrap_or(1).max(1);
+    let card_lanes = (lanes / copies).max(1);
+    if let Some(family) = family {
+        let mut with_family;
+        let cfg = if own.and_then(|o| o.direct_family).is_some() {
+            cfg
+        } else {
+            with_family = cfg.clone();
+            if let Some((_, o)) = with_family.per_model.iter_mut().find(|(k, _)| k == id) {
+                o.direct_family = Some(family);
+            } else {
+                with_family.per_model.push((
+                    id.to_string(),
+                    super::ModelRunOptions { direct_family: Some(family), ..Default::default() },
+                ));
+            }
+            &with_family
+        };
+        let (_, kind, mut widths, sampled) = planned_widths(cfg, id, family, card_lanes)?;
+        let max_own = widths.iter().copied().max()?;
+        widths.sort_unstable();
+        let lookup = DirectTarget::lookup_drafts(family, kind);
+        let max = max_own.max(lookup);
+        return (max > 0).then_some(PlannedDrafts { kind, widths, sampled, lookup, max });
+    }
+    let (_, kind, mut widths) = planned_drafter_of(cfg, id)?;
+    let max = widths.iter().copied().max()?;
+    widths.sort_unstable();
+    (max > 0).then_some(PlannedDrafts { kind, widths, sampled: true, lookup: 0, max })
+}
+
+fn check_entry(cfg: &ServerConfig, id: &str, waits: bool) -> Result<bool, String> {
+    let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
+    let wish = named(cfg, id);
+    // (without a default to check, no checkpoint is read)
+    let widest = planned_for(cfg, id, wish.is_some()).map(|p| p.max);
+    match (wish, widest) {
+        (Some(wish), Some(widest)) => wish.check(widest).map_err(|e| format!("{FLAG} for {id}: {e}"))?,
+        (Some(wish), None) if !waits && own.is_some_and(|o| o.draft_tokens.is_some()) => {
+            wish.check(0).map_err(|e| format!("{FLAG} for {id}: {e}"))?
+        }
+        _ => {}
+    }
+    Ok(widest.is_some())
+}
+
+/// Refuses a default that model `id` cannot do with its planned load options.
+pub(super) fn check_model(cfg: &ServerConfig, id: &str) -> Result<(), String> {
+    let waits = cfg.dfusion.as_ref().is_some_and(|o| o.off.is_some());
+    check_entry(cfg, id, waits).map(drop)
+}
+
 /// Refuses a default that a served model cannot do: a start that takes it would refuse every request.
 // TODO(proof #1217): an accepted default is one that every model it applies to can run.
 pub(super) fn check_start(cfg: &ServerConfig) -> Result<(), String> {
@@ -56,26 +133,7 @@ pub(super) fn check_start(cfg: &ServerConfig) -> Result<(), String> {
     let waits = cfg.dfusion.as_ref().is_some_and(|o| o.off.is_some());
     let mut used = waits || cfg.models.is_empty();
     for m in &cfg.models {
-        let own = cfg.per_model.iter().find(|(k, _)| *k == m.id).map(|(_, o)| o);
-        let widest = planned_drafter_of(cfg, &m.id).map(|(_, kind, ks)| {
-            // (without a default to check, no checkpoint is read)
-            let family = || own.and_then(|o| o.direct_family).or_else(|| Some(ModelText::open(&m.dir).ok()?.spec().ok()?.family));
-            let lanes = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1) as usize;
-            let planned = named(cfg, &m.id).and_then(|_| {
-                let family = family()?;
-                let own = planned_widths(cfg, &m.id, family, lanes)?.2.into_iter().max()?;
-                Some(own.max(DirectTarget::lookup_drafts(family, kind)))
-            });
-            planned.or_else(|| ks.into_iter().max()).unwrap_or(0)
-        });
-        used |= widest.is_some();
-        match (named(cfg, &m.id), widest) {
-            (Some(wish), Some(widest)) => wish.check(widest).map_err(|e| format!("{FLAG} for {}: {e}", m.id))?,
-            (Some(wish), None) if !waits && own.is_some_and(|o| o.draft_tokens.is_some()) => {
-                wish.check(0).map_err(|e| format!("{FLAG} for {}: {e}", m.id))?
-            }
-            _ => {}
-        }
+        used |= check_entry(cfg, &m.id, waits)?;
     }
     match cfg.draft_tokens {
         Some(wish) if !used => wish.check(0).map_err(|_| format!("{FLAG} {wish}: no served model has a drafter")),

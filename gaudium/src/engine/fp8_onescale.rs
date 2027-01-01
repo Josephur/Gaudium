@@ -22,7 +22,7 @@ use crate::engine::{fp8_pack, EngineConfig};
 use crate::fp8::ActScale;
 use crate::model_spec::ModelSpec;
 use crate::safetensors::MappedShard;
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write as _;

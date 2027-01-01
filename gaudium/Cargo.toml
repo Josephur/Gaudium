@@ -4,9 +4,9 @@ members = [".", "both", "decisions", "files", "text", "base", "pictures", "video
 default-members = [".", "both", "decisions", "files", "text", "base", "pictures", "video", "card"]
 
 [workspace.dependencies]
-g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "0b5d0ef47e6d874b604bff136b9f01815bbc16f9" }
-g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "0b5d0ef47e6d874b604bff136b9f01815bbc16f9" }
-g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "0b5d0ef47e6d874b604bff136b9f01815bbc16f9" }
+g2cf-proto = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc" }
+g2cf-mme-desc = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc" }
+g2cf-exec = { git = "https://github.com/Josephur/G2CFirm-SDK", rev = "61c11cdd161bb11da4f1c74d009bbfd5dde7e3cc" }
 
 [package]
 name = "gaudium"
@@ -79,8 +79,3 @@ required-features = ["rapid-family"]
 name = "rapid-stage"
 path = "src/bin/rapid-stage.rs"
 required-features = ["rapid-stage"]
-
-# Exercise the real startup settings before any test harness threads.
-[[test]]
-name = "vendor_environment"
-harness = false

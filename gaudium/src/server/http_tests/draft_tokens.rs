@@ -122,4 +122,70 @@ fn a_default_that_a_served_model_cannot_do_ends_the_start() {
     assert!(check_start(&cfg).unwrap_err().contains("no served model has a drafter"));
     cfg.draft_tokens = Some(DraftTokens::Off);
     assert_eq!(check_start(&cfg), Ok(()));
+
+    // Direct Qwen3 DSpine narrows from [7, 15] on 1 slot to [7] on 2 slots, and a DFusion seed drops to 0 on 2 slots.
+    cfg.draft_tokens = None;
+    cfg.models = vec![entry("q3"), entry("glim")];
+    let mut df_args = crate::dfusion::Arguments::default();
+    df_args.set("--dfusion-file", "/tmp/glim.dfusion".into()).unwrap();
+    df_args.set("--dfusion-model", "glim".into()).unwrap();
+    cfg.dfusion = Some(df_args.finish().unwrap().unwrap());
+    cfg.per_model = vec![
+        (
+            "q3".into(),
+            ModelRunOptions {
+                direct_family: Some(ModelFamily::Qwen35Dense),
+                parallel: Some(1),
+                draft_model: Some(PathBuf::from("/models/q3-dspine")),
+                draft_tokens: Some(DraftTokens::Fixed(12)),
+                ..Default::default()
+            },
+        ),
+        (
+            "glim".into(),
+            ModelRunOptions {
+                direct_family: Some(ModelFamily::MuseGlimmer),
+                parallel: Some(1),
+                draft_tokens: Some(DraftTokens::Fixed(7)),
+                ..Default::default()
+            },
+        ),
+    ];
+    assert_eq!(
+        crate::server::draft_tokens::planned_for(&cfg, "q3", false),
+        Some(crate::server::draft_tokens::PlannedDrafts {
+            kind: "dspine",
+            widths: vec![7, 15],
+            sampled: true,
+            lookup: 0,
+            max: 15,
+        })
+    );
+    assert_eq!(
+        crate::server::draft_tokens::planned_for(&cfg, "glim", false),
+        Some(crate::server::draft_tokens::PlannedDrafts {
+            kind: "dfusion",
+            widths: vec![15],
+            sampled: true,
+            lookup: 0,
+            max: 15,
+        })
+    );
+    assert_eq!(check_start(&cfg), Ok(()));
+    cfg.per_model[0].1.parallel = Some(2);
+    assert_eq!(
+        crate::server::draft_tokens::planned_for(&cfg, "q3", false).map(|p| p.max),
+        Some(7)
+    );
+    assert!(crate::server::draft_tokens::check_model(&cfg, "q3").unwrap_err().contains("1 to 7"));
+    cfg.per_model[0].1.draft_tokens = Some(DraftTokens::Fixed(7));
+    cfg.per_model[1].1.parallel = Some(2);
+    assert_eq!(crate::server::draft_tokens::planned_for(&cfg, "glim", false), None);
+    assert!(crate::server::draft_tokens::check_model(&cfg, "glim").unwrap_err().contains("without a drafter"));
+    assert!(check_start(&cfg).unwrap_err().contains("without a drafter"));
+    for allowed in [DraftTokens::Auto, DraftTokens::Off] {
+        cfg.per_model[1].1.draft_tokens = Some(allowed);
+        assert_eq!(crate::server::draft_tokens::check_model(&cfg, "glim"), Ok(()));
+        assert_eq!(check_start(&cfg), Ok(()));
+    }
 }

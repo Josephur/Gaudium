@@ -4,7 +4,10 @@ use std::path::{Path, PathBuf};
 
 #[path = "ownership_tokens.rs"]
 mod ownership_tokens;
-pub(super) use ownership_tokens::{tokens, Tok};
+use ownership_tokens::{tokens, Tok};
+#[path = "function_body.rs"]
+mod function_body;
+use function_body::function_body;
 
 pub(super) type Module = Vec<String>;
 type Scope = Vec<usize>;
@@ -272,29 +275,6 @@ struct InlineModule {
     depth: usize,
     features: Features,
     directories: Vec<(PathBuf, Features)>,
-}
-
-pub(super) fn function_body(signature: &[(Tok, usize)]) -> Option<usize> {
-    let mut groups = 0;
-    let mut generics = 0;
-    for (i, (token, _)) in signature.iter().enumerate() {
-        match token {
-            Tok::Punct('{') if groups == 0 && generics == 0 => return Some(i),
-            Tok::Punct(';') if groups == 0 && generics == 0 => return None,
-            Tok::Punct('(' | '[' | '{') => groups += 1,
-            Tok::Punct(')' | ']' | '}') => groups -= 1,
-            Tok::Punct('<') if groups == 0 => generics += 1,
-            Tok::Punct('>')
-                if groups == 0
-                    && generics > 0
-                    && !(i > 0 && signature[i - 1].0 == Tok::Punct('-')) =>
-            {
-                generics -= 1;
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 #[derive(Default)]

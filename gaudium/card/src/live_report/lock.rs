@@ -63,7 +63,7 @@ pub(super) fn given_owner() -> Option<String> {
     owner_in(&|k| env::var_os(k))
 }
 
-fn owner_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {
+pub(super) fn owner_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {
     get("GAUDI_CARD_OWNER").and_then(|v| v.into_string().ok()).filter(|s| !s.is_empty())
 }
 
@@ -157,19 +157,8 @@ pub(super) fn note_holder(dir: &Path, holder: &Path, tmp: &Path, owner: Option<&
     let _ = meta.unlock();
 }
 
-/// Why this engine must not open the card now, or `None` (the verified `live_lock_may_open`):
-/// the card lock's holder record is not its own (another owner, no owner given, or a record
-/// that cannot be read), or it is STUCK. A card-queue member (the server waits for its own
-/// grant) and a process with no lock directory are never refused here.
-pub fn card_lock_refusal() -> Option<String> {
-    card_lock_refusal_in(&|k| env::var_os(k))
-}
-
-pub(super) fn card_lock_refusal_in(get: &dyn Fn(&str) -> Option<OsString>) -> Option<String> {
-    let dir = card_lock_dir_in(get)?;
-    lock_refusal_in(&dir, owner_in(get).as_deref())
-}
-
+/// Why this engine must not open the card now, or `None` (the decision `live_lock_may_open`): the holder record in the
+/// lock's folder is not its own (another owner, no owner given, or a record that cannot be read), or it is STUCK.
 pub fn lock_refusal_in(dir: &Path, owner: Option<&str>) -> Option<String> {
     let rec = read_holder(&dir.join("holder"));
     let (exists, mine, stuck) = holder_facts(&rec, owner);

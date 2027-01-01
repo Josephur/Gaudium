@@ -190,6 +190,9 @@ pub fn vdec_route(mode: VdecMode, decoder_mask: u64, hw_available: bool, codec: 
     vdec_route_if(((vdec_mode_codec_allowed(mode, codec)) && (((((decoder_mask) > (0_u64))) && (((hw_available) && (vdec_dims_ok(width, height, min_w, min_h, max_w, max_h, dim_align))))))))
 }
 
+/// The decoder slots that are taken, and the free ones. Each function of the pool has a proved twin, `pool_*` in
+/// `gaudium/rattle/rt/src/safety/snapshot_slots.rt`. The proof covers that one, and `tests/rattle/snapshot_slots.rs`
+/// compares the two. The decoder asks for every frame, so no build sends it to Rattle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VdecSlotPool {
     VdecSlotPool(u64, u64),
@@ -258,5 +261,34 @@ pub(crate) fn vdec_slot_release_if(a: u64, f: u64, rel: u64, ok: bool) -> VdecSl
 pub fn vdec_slot_release(p: VdecSlotPool, rel: u64) -> VdecSlotPool {
     match p {
         VdecSlotPool::VdecSlotPool(a, f) => vdec_slot_release_if(a, f, rel, ((rel) <= (a))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pool_lends_what_is_free_and_takes_back_what_is_lent() {
+        for cap in [0, 1, 2, 17, u64::MAX - 1, u64::MAX] {
+            let new = vdec_slot_init(cap);
+            assert_eq!((vdec_slot_allocated(new), vdec_slot_free(new), vdec_slot_total(new)), (0, cap, cap));
+            assert!(vdec_slot_can_acquire(new, cap) && vdec_slot_can_release(new, 0));
+            assert!(!vdec_slot_can_release(new, 1) && vdec_slot_release(new, 1) == new);
+            if let Some(more) = cap.checked_add(1) {
+                assert!(!vdec_slot_can_acquire(new, more) && vdec_slot_acquire(new, more) == new);
+            }
+            let full = vdec_slot_acquire(new, cap);
+            assert_eq!((vdec_slot_allocated(full), vdec_slot_free(full), vdec_slot_total(full)), (cap, 0, cap));
+            assert!(!vdec_slot_can_acquire(full, 1) && vdec_slot_acquire(full, 1) == full);
+            assert!(vdec_slot_can_release(full, cap) && vdec_slot_release(full, cap) == new);
+        }
+    }
+
+    /// No pool gets there from `vdec_slot_init`.
+    #[test]
+    #[should_panic]
+    fn counts_past_64_bits_have_no_total() {
+        vdec_slot_total(VdecSlotPool::VdecSlotPool(u64::MAX, 1));
     }
 }

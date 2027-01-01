@@ -40,10 +40,9 @@ use crate::engine::direct_pages::joint::{Attend, Heads, Numbers, PAGE};
 use crate::engine::EngineConfig;
 use crate::json::{parse_json, JsonValue};
 use crate::model_spec::ModelSpec;
-use crate::graph::GraphBuilder as NeutralGraph;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::DataType;
+use crate::graph::{GraphBuilder, TensorId};
+use crate::graph::ops::u32_params;
 
 pub use crate::engine::graph_shared::step_bucket;
 use crate::decisions::{
@@ -489,7 +488,7 @@ fn f32_bits(v: f32) -> u32 {
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -511,7 +510,7 @@ fn ik_attn_linear_as(
 
 /// Attention projection `y {n, t} = W {k, n}^T . x {k, t}`: uses FP8 when enabled on the graph.
 fn ik_attn_linear(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -524,7 +523,7 @@ fn ik_attn_linear(
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -533,11 +532,11 @@ fn ik_linear_as(
     y_name: &str,
     persistent: bool,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[k, n]);
     let y = if persistent {
-        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[n, t])
+        gb.add_persistent_tensor(y_name, DataType::Bf16, &[n, t])
     } else {
-        gb.add_intermediate(y_name, SynDataType::Bf16, &[n, t])
+        gb.add_intermediate(y_name, DataType::Bf16, &[n, t])
     };
     gb.op_gemm(format!("{y_name}_gemm"), x, w, y, false, true);
     y
@@ -545,7 +544,7 @@ fn ik_linear_as(
 
 /// BF16 linear projection `y {n, t} = W {k, n}^T . x {k, t}`.
 fn ik_linear(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -558,10 +557,10 @@ fn ik_linear(
 
 /// A second view of `x` with other dims (no data moves: a workspace tensor behind a reshape).
 fn ik_view(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     name: &str,
-    dtype: SynDataType,
+    dtype: DataType,
     dims: &[u64],
 ) -> TensorId {
     let v = gb.add_intermediate(name, dtype, dims);
@@ -572,7 +571,7 @@ fn ik_view(
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -581,21 +580,21 @@ fn ik_linear_f32_as(
     y_name: &str,
     persistent: bool,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[k, n, 1]);
-    let x3 = ik_view(gb, x, &format!("{y_name}_x3"), SynDataType::Bf16, &[k, t, 1]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[k, n, 1]);
+    let x3 = ik_view(gb, x, &format!("{y_name}_x3"), DataType::Bf16, &[k, t, 1]);
     let y3 = if persistent {
-        gb.add_persistent_tensor(format!("{y_name}3"), SynDataType::Float, &[n, t, 1])
+        gb.add_persistent_tensor(format!("{y_name}3"), DataType::Float, &[n, t, 1])
     } else {
-        gb.add_intermediate(format!("{y_name}3"), SynDataType::Float, &[n, t, 1])
+        gb.add_intermediate(format!("{y_name}3"), DataType::Float, &[n, t, 1])
     };
     gb.op_batch_gemm(format!("{y_name}_gemm"), x3, w, y3, false, true);
-    ik_view(gb, y3, y_name, SynDataType::Float, &[n, t])
+    ik_view(gb, y3, y_name, DataType::Float, &[n, t])
 }
 
 /// Linear projection of BF16 rows with an f32 result `y {n, t}` (a batch of one on the matrix
 /// engine, whose batched product accumulates into f32). The weight tensor is `{k, n, 1}`.
 fn ik_linear_f32(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w_name: &str,
     k: u64,
@@ -606,20 +605,20 @@ fn ik_linear_f32(
     ik_linear_f32_as(gb, x, w_name, k, n, t, y_name, true)
 }
 
-fn record_elfs(gb: &mut NeutralGraph, elf_hashes: &[(String, String)]) {
+fn record_elfs(gb: &mut GraphBuilder, elf_hashes: &[(String, String)]) {
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
 }
 
-fn ik_graph_ir(name: String, elf_hashes: &[(String, String)]) -> NeutralGraph {
-    let mut gb = NeutralGraph::new(name);
+fn ik_graph(name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(name);
     record_elfs(&mut gb, elf_hashes);
     gb
 }
 
-fn ik_graph_for_ir(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> NeutralGraph {
-    let mut gb = ik_graph_ir(name, elf_hashes);
+fn ik_graph_for(d: &IkDims, name: String, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    let mut gb = ik_graph(name, elf_hashes);
     gb.set_fp8_weights(d.fp8);
     gb.set_noreuse(d.fp8);
     gb
@@ -650,7 +649,7 @@ struct IkIo<'a> {
 /// projected from the normalised pair `[h | m]` through the rank-`rank` bottleneck.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_gate(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     io: &IkIo<'_>,
     which: &str,
@@ -661,7 +660,7 @@ fn append_ik_gate(
     t: u64,
 ) -> TensorId {
     let (l, a, hid) = (io.lpfx, io.apfx, d.hid);
-    let gin = gb.add_persistent_tensor(format!("{a}gi_{which}"), SynDataType::Bf16, &[2 * hid, t]);
+    let gin = gb.add_persistent_tensor(format!("{a}gi_{which}"), DataType::Bf16, &[2 * hid, t]);
     gb.add_node(
         "gaudium_ik_gin",
         format!("{a}gin_{which}"),
@@ -674,9 +673,9 @@ fn append_ik_gate(
     let fg = if d.pieced {
         // one product per block of channels
         let (cols, blocks) = d.gate_blocks();
-        let x3 = ik_view(gb, gd, &format!("{fg}_x3"), SynDataType::Bf16, &[d.rank_w, t, 1]);
-        let w = gb.get_or_add_persistent_tensor(w_gf, SynDataType::Bf16, &[d.rank_w, cols, blocks]);
-        let y = gb.add_persistent_tensor(fg.clone(), SynDataType::Float, &[cols, t, blocks]);
+        let x3 = ik_view(gb, gd, &format!("{fg}_x3"), DataType::Bf16, &[d.rank_w, t, 1]);
+        let w = gb.get_or_add_persistent_tensor(w_gf, DataType::Bf16, &[d.rank_w, cols, blocks]);
+        let y = gb.add_persistent_tensor(fg.clone(), DataType::Float, &[cols, t, blocks]);
         gb.op_batch_gemm(format!("{fg}_gemm"), x3, w, y, false, true);
         y
     } else if d.fg_f32 {
@@ -684,7 +683,7 @@ fn append_ik_gate(
     } else {
         ik_linear(gb, gd, &w_gf, d.rank_w, 2 * hid, t, &fg)
     };
-    let out = gb.add_persistent_tensor(format!("{a}go_{which}"), SynDataType::Float, &[hid, t, 1]);
+    let out = gb.add_persistent_tensor(format!("{a}go_{which}"), DataType::Float, &[hid, t, 1]);
     gb.add_node(
         "gaudium_ik_mgate",
         format!("{a}mgate_{which}"),
@@ -701,7 +700,7 @@ fn ik_lane_pfx(lanes: usize, j: usize, apfx: &str) -> String {
 }
 
 /// The `own` rows of every lane of `x`, `width` values each.
-fn ik_lane_rows(gb: &mut NeutralGraph, x: TensorId, dt: SynDataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
+fn ik_lane_rows(gb: &mut GraphBuilder, x: TensorId, dt: DataType, width: u64, own: u64, lanes: usize, name: &str) -> Vec<TensorId> {
     if lanes == 1 {
         return vec![x];
     }
@@ -711,12 +710,12 @@ fn ik_lane_rows(gb: &mut NeutralGraph, x: TensorId, dt: SynDataType, width: u64,
 }
 
 /// What a lane makes of rows that [`ik_lanes_joined`] puts together.
-fn ik_lane_part(gb: &mut NeutralGraph, lanes: usize, name: &str, dt: SynDataType, dims: &[u64]) -> TensorId {
+fn ik_lane_part(gb: &mut GraphBuilder, lanes: usize, name: &str, dt: DataType, dims: &[u64]) -> TensorId {
     if lanes == 1 { gb.add_persistent_tensor(name, dt, dims) } else { gb.add_intermediate(name, dt, dims) }
 }
 
 /// The lanes' rows behind one another as `name`, `rows` in all.
-fn ik_lanes_joined(gb: &mut NeutralGraph, parts: &[TensorId], dt: SynDataType, width: u64, rows: u64, name: &str) -> TensorId {
+fn ik_lanes_joined(gb: &mut GraphBuilder, parts: &[TensorId], dt: DataType, width: u64, rows: u64, name: &str) -> TensorId {
     if let [one] = parts {
         return *one;
     }
@@ -730,7 +729,7 @@ fn ik_lanes_joined(gb: &mut NeutralGraph, parts: &[TensorId], dt: SynDataType, w
 /// layer's weights.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     l: &str,
     a: &str,
@@ -743,7 +742,7 @@ fn append_ik_attention(
     lanes: usize,
 ) -> Result<TensorId, String> {
     let seen = append_ik_scores(gb, d, l, [a, a], qx, Some([kx, vx]), cursor, tau, sliding, t, nch)?;
-    let core = ik_lane_part(gb, lanes, &format!("{a}core"), SynDataType::Bf16, &[ik_heads_width(d.nh), t]);
+    let core = ik_lane_part(gb, lanes, &format!("{a}core"), DataType::Bf16, &[ik_heads_width(d.nh), t]);
     append_ik_combine(gb, d, a, seen, [qx, sink], core, if sliding { 1 } else { nch });
     Ok(core)
 }
@@ -756,7 +755,7 @@ fn append_ik_attention(
 // reads a score or probability of the other.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_attention_halved(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     l: &str,
     a: &str,
@@ -766,7 +765,7 @@ fn append_ik_attention_halved(
     t: u64,
     nch: u64,
 ) -> Result<TensorId, String> {
-    let (bf, own, width) = (SynDataType::Bf16, t / 2, ik_heads_width(d.nh));
+    let (bf, own, width) = (DataType::Bf16, t / 2, ik_heads_width(d.nh));
     let qs = ik_lane_rows(gb, qx, bf, d.qw, own, 2, &format!("{a}qx"));
     let sinks = match d.sink_off {
         Some(_) => qs.clone(),
@@ -793,7 +792,7 @@ fn append_ik_attention_halved(
 /// tile needs is named by the second prefix, what the parts have in turn and the caches by the first.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_scores(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     l: &str,
     [a, own]: [&str; 2],
@@ -805,7 +804,7 @@ fn append_ik_scores(
     t: u64,
     nch: u64,
 ) -> Result<[TensorId; 2], String> {
-    let (f32t, bf) = (SynDataType::Float, SynDataType::Bf16);
+    let (f32t, bf) = (DataType::Float, DataType::Bf16);
     // the projected rows by position, for the short convolutions
     let kvw = 128 * d.nkv;
     let raw = store.map(|[kx, vx]| {
@@ -817,7 +816,7 @@ fn append_ik_scores(
     });
 
     // queries and relative states
-    let kv_dt = if d.kv_fp8 { SynDataType::Fp8_143 } else { bf };
+    let kv_dt = if d.kv_fp8 { DataType::Fp8_143 } else { bf };
     let (c, nchx) = if sliding { (d.ring, 1) } else { (d.chunk, nch) };
     let b = d.nkv * nchx;
     let r = d.gq * t;
@@ -941,7 +940,7 @@ fn append_ik_scores(
 }
 
 /// The heads of the rows [`append_ik_scores`] left the sums and statistics of, over `nchx` pages.
-fn append_ik_combine(gb: &mut NeutralGraph, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
+fn append_ik_combine(gb: &mut GraphBuilder, d: &IkDims, a: &str, [ao_part, stats]: [TensorId; 2], [qx, sink]: [TensorId; 2], core: TensorId, nchx: u64) {
     let mut comb_params = vec![nchx as u32, ik_gate_off(d.nh) as u32];
     comb_params.extend(d.sink_off.map(|o| o as u32));
     if d.kv_fp8 {
@@ -966,9 +965,9 @@ pub(crate) fn value_rows(kv: u64, queries: u64) -> Attend {
 /// The products `names[0]` of the probabilities `p` of `t` tokens, of `b` heads and pages, with such values
 /// `v`, into `names[1]`: a row of a shared product is as wide as its heads, and holds something in its own
 /// head's place alone.
-fn append_ik_values(gb: &mut NeutralGraph, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
+fn append_ik_values(gb: &mut GraphBuilder, of: Attend, names: [&str; 2], [p, v]: [TensorId; 2], t: u64, b: u64) -> Result<TensorId, String> {
     let rows = u32::try_from(t).map_err(|_| format!("{}: {t} rows", names[0]))?;
-    let y = gb.add_persistent_tensor(names[1], SynDataType::Float, &[128 * of.joint(rows), of.heads.queries * t, b]);
+    let y = gb.add_persistent_tensor(names[1], DataType::Float, &[128 * of.joint(rows), of.heads.queries * t, b]);
     gb.add_node(IK_VALUES, names[0], &[p, v], &[y], &u32_params(&[rows]));
     Ok(y)
 }
@@ -986,7 +985,7 @@ fn append_ik_values(gb: &mut NeutralGraph, of: Attend, names: [&str; 2], [p, v]:
 /// out = bf16(r + conv(experts(norm(h))))
 /// ```
 fn append_ik_app(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     io: &IkIo<'_>,
     kind: IkKind,
@@ -994,10 +993,10 @@ fn append_ik_app(
     nch: u64,
 ) -> Result<TensorId, String> {
     let (l, a, hid) = (io.lpfx, io.apfx, d.hid);
-    let f32t = SynDataType::Float;
-    let bf = SynDataType::Bf16;
+    let f32t = DataType::Float;
+    let bf = DataType::Bf16;
     let sliding = kind.sliding;
-    let ctl = gb.get_or_add_persistent_tensor(format!("{a}ctl"), SynDataType::Int32, &[8]);
+    let ctl = gb.get_or_add_persistent_tensor(format!("{a}ctl"), DataType::Int32, &[8]);
     let mix_params = u32_params(&[f32_bits(d.eps_mix()), f32_bits((hid as f32).powf(-0.5))]);
 
     // messages of the previous pass: one mix per query (query, key, value, MLP)
@@ -1156,10 +1155,10 @@ fn append_ik_app(
     } else if let (Some(fmt), true) = (kind.expert_fmt, io.dense_experts) {
         append_ik_dense_experts(gb, d, io, fmt, h2, rl, rb, t)?
     } else if let Some(fmt) = kind.expert_fmt {
-        let i32t = SynDataType::Int32;
-        let i8t = SynDataType::Int8;
-        let u8t = SynDataType::Uint8;
-        let f16t = SynDataType::Fp16;
+        let i32t = DataType::Int32;
+        let i8t = DataType::Int8;
+        let u8t = DataType::Uint8;
+        let f16t = DataType::Fp16;
         let is_w8 = matches!(fmt, packer::IkExpertFmt::W8);
         let gu_tiles = crate::decisions::ikr_gu_tiles(d.ef);
         let dn_tiles = crate::decisions::ikr_dn_tiles(hid);
@@ -1316,7 +1315,7 @@ fn append_ik_app(
 /// The experts as one node: the pass of `direct_experts::pieces` over the layer's expanded banks.
 /// A step and a prompt tile of any width build the same one, so they compute the same bits.
 fn append_ik_pieced_experts(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     io: &IkIo<'_>,
     h2: TensorId,
@@ -1326,7 +1325,7 @@ fn append_ik_pieced_experts(
 ) -> Result<TensorId, String> {
     use super::direct_experts::pieces::PIECES;
     let (l, a) = (io.lpfx, io.apfx);
-    let (bf, f32t, i32t) = (SynDataType::Bf16, SynDataType::Float, SynDataType::Int32);
+    let (bf, f32t, i32t) = (DataType::Bf16, DataType::Float, DataType::Int32);
     let scratch = d.pieces()?.pass(t).map_err(|e| e.to_string())?.scratch();
     let rids = gb.add_persistent_tensor(format!("{a}rids"), i32t, &[d.ek, t]);
     let rw = gb.add_persistent_tensor(format!("{a}rw"), f32t, &[d.ek, t]);
@@ -1338,7 +1337,7 @@ fn append_ik_pieced_experts(
         &u32_params(&[d.ek as u32, f32_bits(d.route_scale)]),
     );
     let p = u64::from(PIECES);
-    let kind = if d.fp8_banks { SynDataType::Fp8_143 } else { bf };
+    let kind = if d.fp8_banks { DataType::Fp8_143 } else { bf };
     let w12 = gb.get_or_add_persistent_tensor(format!("{l}{IK_BANK_GU}"), kind, &[2 * d.ef / p, d.hid, d.ne, p]);
     let w3 = gb.get_or_add_persistent_tensor(format!("{l}{IK_BANK_DN}"), kind, &[d.hid / p, d.ef, d.ne, p]);
     let mut inputs = vec![h2, rids, rw, w12, w3];
@@ -1348,7 +1347,7 @@ fn append_ik_pieced_experts(
         }
     }
     let mo = gb.add_persistent_tensor(format!("{a}mo"), bf, &[d.hid, t]);
-    let own = gb.add_persistent_tensor(format!("{a}exs"), SynDataType::Int8, &[scratch]);
+    let own = gb.add_persistent_tensor(format!("{a}exs"), DataType::Int8, &[scratch]);
     gb.add_node(
         IK_EXPERTS,
         format!("{a}experts"),
@@ -1375,7 +1374,7 @@ const IK_BANK_SCALE: &str = "s";
 /// routing (zero for an unselected expert). The weights read are the ones the routed kernels read.
 #[allow(clippy::too_many_arguments)]
 fn append_ik_dense_experts(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     io: &IkIo<'_>,
     fmt: packer::IkExpertFmt,
@@ -1385,9 +1384,9 @@ fn append_ik_dense_experts(
     t: u64,
 ) -> Result<TensorId, String> {
     let (l, a, hid) = (io.lpfx, io.apfx, d.hid);
-    let (bf, f32t) = (SynDataType::Bf16, SynDataType::Float);
+    let (bf, f32t) = (DataType::Bf16, DataType::Float);
     let is_w8 = matches!(fmt, packer::IkExpertFmt::W8);
-    let codes_t = if is_w8 { SynDataType::Int8 } else { SynDataType::Uint8 };
+    let codes_t = if is_w8 { DataType::Int8 } else { DataType::Uint8 };
     let gu_ext = packer::routed_layer_extents(fmt, hid, crate::decisions::ikr_gu_tiles(d.ef), d.ne)?;
     let dn_ext = packer::routed_layer_extents(fmt, d.ef, crate::decisions::ikr_dn_tiles(hid), d.ne)?;
     let wide = crate::decisions::ikh_stack(d.ef, d.ne)
@@ -1401,12 +1400,12 @@ fn append_ik_dense_experts(
         &u32_params(&[d.ek as u32, f32_bits(d.route_scale)]),
     );
     let w13_c = gb.get_or_add_persistent_tensor(format!("{l}W13_c"), codes_t, &gu_ext.code_dims);
-    let w13_s = gb.get_or_add_persistent_tensor(format!("{l}W13_s"), SynDataType::Fp16, &gu_ext.scale_dims);
+    let w13_s = gb.get_or_add_persistent_tensor(format!("{l}W13_s"), DataType::Fp16, &gu_ext.scale_dims);
     let w2_c = gb.get_or_add_persistent_tensor(format!("{l}W2_c"), codes_t, &dn_ext.code_dims);
-    let w2_s = gb.get_or_add_persistent_tensor(format!("{l}W2_s"), SynDataType::Fp16, &dn_ext.scale_dims);
+    let w2_s = gb.get_or_add_persistent_tensor(format!("{l}W2_s"), DataType::Fp16, &dn_ext.scale_dims);
     let (mut gu_in, mut dn_in) = (vec![w13_c, w13_s], vec![w2_c, w2_s]);
     if !is_w8 {
-        let lut = gb.get_or_add_persistent_tensor("ik_nvfp4_lut", SynDataType::Int8, &[256]);
+        let lut = gb.get_or_add_persistent_tensor("ik_nvfp4_lut", DataType::Int8, &[256]);
         gu_in.push(lut);
         dn_in.push(lut);
     }
@@ -1449,8 +1448,8 @@ impl IkDims {
 }
 
 /// Appends the normed embedding gather: `x0 = norm(table[id])`.
-fn append_ik_embed(gb: &mut NeutralGraph, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
-    let bf = SynDataType::Bf16;
+fn append_ik_embed(gb: &mut GraphBuilder, d: &IkDims, ids: &[TensorId], t: u64) -> TensorId {
+    let bf = DataType::Bf16;
     let table = gb.get_or_add_persistent_tensor("embed", bf, &[d.hid, d.vocab_in]);
     let w = gb.get_or_add_persistent_tensor("w_embed", bf, &[d.hid]);
     let lanes = ids.len();
@@ -1472,15 +1471,15 @@ fn append_ik_embed(gb: &mut NeutralGraph, d: &IkDims, ids: &[TensorId], t: u64) 
 
 /// Appends the final mix of the block states and the last layer's output, and the final norm.
 fn append_ik_final(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     d: &IkDims,
     states: [TensorId; 4],
     x: TensorId,
     t: u64,
 ) -> TensorId {
-    let f32t = SynDataType::Float;
-    let bf = SynDataType::Bf16;
-    let ctl = gb.get_or_add_persistent_tensor("ctl_fin", SynDataType::Int32, &[8]);
+    let f32t = DataType::Float;
+    let bf = DataType::Bf16;
+    let ctl = gb.get_or_add_persistent_tensor("ctl_fin", DataType::Int32, &[8]);
     let q = gb.get_or_add_persistent_tensor("q_fin", f32t, &[d.hid, 1]);
     let hf = gb.add_persistent_tensor("hf", f32t, &[d.hid, t, 1]);
     gb.add_node(
@@ -1504,9 +1503,9 @@ fn append_ik_final(
 
 /// Appends the readout: logits over the padded unembedding and the arg-max over the rows the
 /// model can emit. (The logit soft cap is monotonic: the greedy token needs no cap.)
-fn append_ik_head(gb: &mut NeutralGraph, d: &IkDims, h_final: TensorId, t: u64) -> (TensorId, TensorId) {
+fn append_ik_head(gb: &mut GraphBuilder, d: &IkDims, h_final: TensorId, t: u64) -> (TensorId, TensorId) {
     let logits = ik_linear(gb, h_final, "W_head", d.hid, d.vocab_pad, t, "logits");
-    let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, t]);
+    let tokens = gb.add_persistent_tensor("tokens", DataType::Int32, &[1, t]);
     gb.add_node(
         "gaudium_ik_argmax",
         "argmax",
@@ -1526,17 +1525,6 @@ fn four(states: &[TensorId], fill: TensorId) -> [TensorId; 4] {
     out
 }
 
-/// Neutral fallible monolithic decode step builder (`crate::graph::GraphBuilder`).
-pub(crate) fn try_build_step_graph_ir(
-    d: &IkDims,
-    lmax: u64,
-    nch: u64,
-    t: u64,
-    elf_hashes: &[(String, String)],
-) -> Result<NeutralGraph, String> {
-    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, 1)
-}
-
 /// Fallible monolithic decode step builder (`try_*` avoids panicking on unvalidated dims).
 pub fn try_build_step_graph(
     d: &IkDims,
@@ -1545,13 +1533,13 @@ pub fn try_build_step_graph(
     t: u64,
     elf_hashes: &[(String, String)],
 ) -> Result<GraphBuilder, String> {
-    try_build_step_graph_ir(d, lmax, nch, t, elf_hashes).map(Into::into)
+    try_build_step_graph_inner(d, lmax, nch, t, elf_hashes, 1)
 }
 
 /// The step of `lanes` streams with `t` rows each. What a stream alone has is named with its place
 /// (`s0_A7_kring`, `s0_ids`, `s0_cursor`); the rows of the other tensors are the streams' behind one
 /// another. The nodes over them are those of one stream's step, so its rows get the same bits.
-pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<NeutralGraph, String> {
+pub(crate) fn try_build_lanes_step_graph(d: &IkDims, lmax: u64, nch: u64, t: u64, lanes: usize) -> Result<GraphBuilder, String> {
     try_build_step_graph_inner(d, lmax, nch, t, &[], lanes)
 }
 
@@ -1562,11 +1550,11 @@ fn try_build_step_graph_inner(
     t: u64,
     elf_hashes: &[(String, String)],
     lanes: usize,
-) -> Result<NeutralGraph, String> {
+) -> Result<GraphBuilder, String> {
     if lanes == 0 {
         return Err("a step of no lanes".into());
     }
-    let mut gb = ik_graph_for_ir(
+    let mut gb = ik_graph_for(
         d,
         format!(
             "g_ik_step{}{}_T{t}_C{nch}_A{}",
@@ -1579,19 +1567,19 @@ fn try_build_step_graph_inner(
     let mut ids = Vec::with_capacity(lanes);
     let mut cursors = Vec::with_capacity(lanes);
     for j in 0..lanes {
-        ids.push(gb.add_persistent_tensor(ik_lane_pfx(lanes, j, "ids"), SynDataType::Int32, &[t]));
-        cursors.push(gb.add_persistent_tensor(ik_lane_pfx(lanes, j, "cursor"), SynDataType::Int32, &[1]));
+        ids.push(gb.add_persistent_tensor(ik_lane_pfx(lanes, j, "ids"), DataType::Int32, &[t]));
+        cursors.push(gb.add_persistent_tensor(ik_lane_pfx(lanes, j, "cursor"), DataType::Int32, &[1]));
     }
     // (from here on the rows of all lanes)
     let t = t * lanes as u64;
-    let tau = gb.get_or_add_persistent_tensor("tau", SynDataType::Float, &[lmax]);
+    let tau = gb.get_or_add_persistent_tensor("tau", DataType::Float, &[lmax]);
     let x0 = append_ik_embed(&mut gb, d, &ids, t);
     let mut src = vec![x0];
     let ctl_msg = d
         .run_apps()
         .iter()
         .any(|a| a.msgs)
-        .then(|| gb.get_or_add_persistent_tensor("ctl_msg", SynDataType::Int32, &[8]));
+        .then(|| gb.get_or_add_persistent_tensor("ctl_msg", DataType::Int32, &[8]));
     for app in d.run_apps() {
         let w = &d.wires[app.index];
         let x_in = src[w.x_in];
@@ -1636,31 +1624,26 @@ fn try_build_step_graph_inner(
     Ok(gb)
 }
 
-/// Neutral prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
-pub(crate) fn build_embed_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
-    let mut gb = ik_graph_ir(format!("g_ik_embed_T{t}"), elf_hashes);
-    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
-    let _ = append_ik_embed(&mut gb, d, &[ids], t);
-    gb
-}
-
 /// Prefill tile front end `g_ik_embed_T{t}`: `ids {t}` -> `x0 {hid, t}`.
 pub fn build_embed_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    build_embed_graph_ir(d, t, elf_hashes).into()
+    let mut gb = ik_graph(format!("g_ik_embed_T{t}"), elf_hashes);
+    let ids = gb.add_persistent_tensor("ids", DataType::Int32, &[t]);
+    let _ = append_ik_embed(&mut gb, d, &[ids], t);
+    gb
 }
 
 /// The first position of the second half of a prompt tile whose attention runs in halves.
 pub(crate) const SECOND_HALF: &str = "cursor_half";
 
-/// Neutral fallible generic single-application prefill graph builder.
-pub(crate) fn try_build_app_graph_ir(
+/// Fallible generic single-application prefill recipe builder (`try_*`).
+pub fn try_build_app_graph(
     d: &IkDims,
     kind: IkKind,
     t: u64,
     lmax: u64,
     nch: u64,
     elf_hashes: &[(String, String)],
-) -> Result<NeutralGraph, String> {
+) -> Result<GraphBuilder, String> {
     let mut name = if kind.sliding {
         format!("g_ik_{}_T{t}", kind.tag())
     } else {
@@ -1676,12 +1659,12 @@ pub(crate) fn try_build_app_graph_ir(
     if d.kv_fp8 {
         name.push_str("_KV8");
     }
-    let mut gb = ik_graph_for_ir(d, name, elf_hashes);
-    let bf = SynDataType::Bf16;
+    let mut gb = ik_graph_for(d, name, elf_hashes);
+    let bf = DataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
-    let second_half = (!kind.sliding && d.halved(t, nch)).then(|| gb.add_persistent_tensor(SECOND_HALF, SynDataType::Int32, &[1]));
-    let tau = gb.get_or_add_persistent_tensor("tau", SynDataType::Float, &[lmax]);
+    let cursor = gb.add_persistent_tensor("cursor", DataType::Int32, &[1]);
+    let second_half = (!kind.sliding && d.halved(t, nch)).then(|| gb.add_persistent_tensor(SECOND_HALF, DataType::Int32, &[1]));
+    let tau = gb.get_or_add_persistent_tensor("tau", DataType::Float, &[lmax]);
     let mut states = [x_in; 4];
     for (i, s) in states.iter_mut().enumerate() {
         *s = gb.add_persistent_tensor(format!("S{i}"), bf, &[d.hid, t]);
@@ -1692,7 +1675,7 @@ pub(crate) fn try_build_app_graph_ir(
             *s = gb.add_persistent_tensor(format!("P{i}"), bf, &[d.hid, t]);
         }
         let ph = gb.add_persistent_tensor("ph", bf, &[d.hid, t]);
-        let ctlp = gb.get_or_add_persistent_tensor("ctl_msg", SynDataType::Int32, &[8]);
+        let ctlp = gb.get_or_add_persistent_tensor("ctl_msg", DataType::Int32, &[8]);
         (p, ph, ctlp)
     });
     let io = IkIo {
@@ -1710,22 +1693,11 @@ pub(crate) fn try_build_app_graph_ir(
     Ok(gb)
 }
 
-/// Fallible generic single-application prefill recipe builder (`try_*`).
-pub fn try_build_app_graph(
-    d: &IkDims,
-    kind: IkKind,
-    t: u64,
-    lmax: u64,
-    nch: u64,
-    elf_hashes: &[(String, String)],
-) -> Result<GraphBuilder, String> {
-    try_build_app_graph_ir(d, kind, t, lmax, nch, elf_hashes).map(Into::into)
-}
-
-/// Neutral final mix and norm over a prefill tile `g_ik_final_T{t}`.
-pub(crate) fn build_final_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
-    let mut gb = ik_graph_ir(format!("g_ik_final_T{t}"), elf_hashes);
-    let bf = SynDataType::Bf16;
+/// Final mix and norm over a prefill tile `g_ik_final_T{t}`: the block states `S0..S3` and the
+/// last layer's output `x_in` -> `h_final {hid, t}`.
+pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
+    let mut gb = ik_graph(format!("g_ik_final_T{t}"), elf_hashes);
+    let bf = DataType::Bf16;
     let x_in = gb.add_persistent_tensor("x_in", bf, &[d.hid, t]);
     let mut states = [x_in; 4];
     for (i, s) in states.iter_mut().enumerate() {
@@ -1735,23 +1707,12 @@ pub(crate) fn build_final_graph_ir(d: &IkDims, t: u64, elf_hashes: &[(String, St
     gb
 }
 
-/// Final mix and norm over a prefill tile `g_ik_final_T{t}`: the block states `S0..S3` and the
-/// last layer's output `x_in` -> `h_final {hid, t}`.
-pub fn build_final_graph(d: &IkDims, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    build_final_graph_ir(d, t, elf_hashes).into()
-}
-
-/// Neutral one-row readout `g_ik_head_T1`: `h_in {hid, 1}` -> `logits`, `tokens`.
-pub(crate) fn build_head_graph_ir(d: &IkDims, elf_hashes: &[(String, String)]) -> NeutralGraph {
-    let mut gb = ik_graph_ir("g_ik_head_T1".into(), elf_hashes);
-    let h_in = gb.add_persistent_tensor("h_in", SynDataType::Bf16, &[d.hid, 1]);
-    let _ = append_ik_head(&mut gb, d, h_in, 1);
-    gb
-}
-
 /// One-row readout `g_ik_head_T1`: `h_in {hid, 1}` (a final-norm row) -> `logits`, `tokens`.
 pub fn build_head_graph(d: &IkDims, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    build_head_graph_ir(d, elf_hashes).into()
+    let mut gb = ik_graph("g_ik_head_T1".into(), elf_hashes);
+    let h_in = gb.add_persistent_tensor("h_in", DataType::Bf16, &[d.hid, 1]);
+    let _ = append_ik_head(&mut gb, d, h_in, 1);
+    gb
 }
 
 // ----------------------------------------------------------------------------
@@ -2112,7 +2073,7 @@ pub(super) mod tests {
     #[test]
     fn plan_sizing_goes_through_the_verified_core() {
         use crate::decisions::{ikh_buf_bytes, ikh_buf_unit, ikh_bytes_add, ikh_plan_add, ikh_stack};
-        // today's arena unit and rounding (the laws only bound them)
+        // today's arena unit and rounding
         assert_eq!(ikh_buf_unit(), 256);
         assert_eq!(ikh_buf_bytes(0), Some(256));
         assert_eq!(ikh_buf_bytes(1), Some(256));
@@ -2182,20 +2143,20 @@ pub(super) mod tests {
                 step.set_noreuse(false);
                 assert!(step.persistent_reuse_off());
                 assert!(crate::engine::shared::drafts::dspine::tests::assert_partial_caches_kept(&step) > 0);
-                let specs: BTreeMap<String, SynDataType> = step
+                let specs: BTreeMap<String, DataType> = step
                     .persistent_tensor_specs()
                     .into_iter()
                     .map(|(n, dt, _, _)| (n, dt))
                     .collect();
                 let expect_w = if fp8 {
-                    SynDataType::Fp8_143
+                    DataType::Fp8_143
                 } else {
-                    SynDataType::Bf16
+                    DataType::Bf16
                 };
                 let expect_kv = if kv_fp8 {
-                    SynDataType::Fp8_143
+                    DataType::Fp8_143
                 } else {
-                    SynDataType::Bf16
+                    DataType::Bf16
                 };
                 assert_eq!(specs["L0_W_qx"], expect_w);
                 assert_eq!(specs["L0_W_o"], expect_w);

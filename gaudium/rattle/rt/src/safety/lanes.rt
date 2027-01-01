@@ -1,0 +1,282 @@
+//! Several requests in one engine, as `gaudium_decisions::lanes` runs them: the life of a slot, the rows of a step, and
+//! the memory of all slots together. The number of slots is any number.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::slabs::buffer_bytes;
+use super::{num, product, sum, Num};
+
+// The state of a slot, in the order of `LaneState`.
+pub(crate) const FREE: u8 = 0;
+pub(crate) const PREFILL: u8 = 1;
+pub(crate) const DECODE: u8 = 2;
+pub(crate) const DRAIN: u8 = 3;
+/// What is no state.
+pub(crate) const NO_STATE: u8 = 255;
+
+// What happens to it, in the order of `LaneEvent`.
+pub(crate) const ADMIT: u8 = 0;
+pub(crate) const PREFILLED: u8 = 1;
+pub(crate) const FINISH: u8 = 2;
+pub(crate) const FAIL: u8 = 3;
+pub(crate) const RELEASE: u8 = 4;
+
+/// `ln_step`: a slot goes round: free, prefill, decode, drain, free.
+pub(crate) fn step(state: u8, event: u8) -> u8
+    ensures states { state ≤ 3 → event ≤ 4 → result ≤ 3 }
+    ensures one_request_at_a_time { state ≢ 1 → result ≡ 1 → (state ≡ 0) × (event ≡ 0) }
+    ensures decodes_behind_its_prompt { state ≢ 2 → result ≡ 2 → (state ≡ 1) × (event ≡ 1) }
+    ensures free_behind_its_report { state ≢ 0 → result ≡ 0 → (state ≡ 3) × (event ≡ 4) }
+    ensures ended_only_so { state ≢ 3 → result ≡ 3 → ((state ≡ 1) ⊎ (state ≡ 2)) × (2 ≤ event) × (event ≤ 3) }
+    ensures admitted { state ≡ 0 → event ≡ 0 → result ≡ 1 }
+    ensures prefilled { state ≡ 1 → event ≡ 1 → result ≡ 2 }
+    ensures ended { ((state ≡ 1) ⊎ (state ≡ 2)) → 2 ≤ event → event ≤ 3 → result ≡ 3 }
+    ensures released { state ≡ 3 → event ≡ 4 → result ≡ 0 }
+    ensures none { ((3 < state) ⊎ (4 < event)) → result ≡ 255 }
+{
+    if state > DRAIN || event > RELEASE {
+        return NO_STATE;
+    }
+    if state == FREE {
+        return if event == ADMIT { PREFILL } else { FREE };
+    }
+    if state == DRAIN {
+        return if event == RELEASE { FREE } else { DRAIN };
+    }
+    if event == FINISH || event == FAIL {
+        return DRAIN;
+    }
+    if state == PREFILL && event == PREFILLED { DECODE } else { state }
+}
+
+/// `ln_allows`: whether a slot in this state takes this event. It then moves on, and it stays where it is otherwise.
+pub(crate) fn allows(state: u8, event: u8) -> bool
+    ensures admitted_when_free { result ≡ true → event ≡ 0 → state ≡ 0 }
+    ensures valid_event { result ≡ true → event ≤ 4 }
+    ensures released_when_drained { result ≡ true → event ≡ 4 → state ≡ 3 }
+    ensures prefilled_once { result ≡ true → event ≡ 1 → state ≡ 1 }
+    ensures ends_once { result ≡ true → 2 ≤ event → event ≤ 3 → (state ≡ 1) ⊎ (state ≡ 2) }
+    ensures each {
+        ((state ≡ 0) × (event ≡ 0)) ⊎ ((state ≡ 1) × (event ≡ 1)) ⊎ ((state ≡ 3) × (event ≡ 4)) ⊎
+        (((state ≡ 1) ⊎ (state ≡ 2)) × (2 ≤ event) × (event ≤ 3)) → result ≡ true
+    }
+{
+    let next = step(state, event);
+    state <= DRAIN && event <= RELEASE && next != state
+}
+
+/// `ln_fork_takes`: whether a prompt goes on from the slot `state`, which has `offered` of its rows, where it has `have`.
+/// Never from a slot whose prompt is still being read.
+pub(crate) fn takes_from(state: u8, have: u64, offered: u64) -> bool
+    ensures not_from_one_that_is_written { result ≡ true → state ≢ 1 }
+    ensures for_more_rows { result ≡ true → have < offered }
+    ensures each { state ≢ 1 → have < offered → result ≡ true }
+{
+    state != PREFILL && offered > have
+}
+
+/// `ln_lane_cursor_next`: a slot's next row after a step that wrote `rows` rows at `cursor` and made `emitted` tokens.
+pub(crate) fn next_row(cursor: u64, emitted: u64, rows: u64) -> Option<u64>
+    ensures only_over_what_was_written { (r : ℕ) → result ≡ Some r → (cursor ≤ r) × (r ≤ cursor + rows) }
+    ensures a_row_for_a_token { (r : ℕ) → result ≡ Some r → emitted ≤ rows → r ≡ cursor + emitted }
+    ensures all_rows_used { (r : ℕ) → result ≡ Some r → rows ≤ emitted → r ≡ cursor + rows }
+    ensures none { result ≡ None → (18446744073709551615 < cursor + emitted) × (18446744073709551615 < cursor + rows) }
+{
+    sum(cursor, if emitted < rows { emitted } else { rows })
+}
+
+/// `ln_stage_cursor`: where slot `slot` has its block of 64 bytes in the staging buffer of a step of `slots` slots,
+/// behind the token of each.
+pub(crate) fn stage_off(slots: u64, slot: u64) -> Option<u64>
+    ensures behind_the_tokens { (r : ℕ) → result ≡ Some r → slots * 4 ≤ r }
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ (slots + slot) * 64 }
+    ensures inside { (r : ℕ) → result ≡ Some r → slot < slots → r + 64 ≤ slots * 128 }
+    ensures none { result ≡ None → 18446744073709551615 < (slots + slot) * 64 }
+{
+    let Some(before) = product(slots, 64) else { return None };
+    let Some(at) = product(slot, 64) else { return None };
+    sum(before, at)
+}
+
+/// `ln_pack_end`: where the rows of the next slot begin in a tensor that has them all.
+pub(crate) fn pack_end(start: u64, rows: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ start + rows }
+    ensures none { result ≡ None → 18446744073709551615 < start + rows }
+{
+    sum(start, rows)
+}
+
+/// `ln_served_lanes`: the slots that a model is served with.
+pub(crate) fn served(asked: u64, most: u64, batched: bool) -> u64
+    ensures one_at_least { 0 < result }
+    ensures no_more_than_it_can { 0 < most → result ≤ most }
+    ensures as_many_as_asked { batched ≡ true → 0 < asked → asked ≤ most → result ≡ asked }
+    ensures as_many_as_fit { batched ≡ true → 0 < most → most ≤ asked → result ≡ most }
+    ensures at_least_one_slot { ((asked ≡ 0) ⊎ (most ≡ 0)) → result ≡ 1 }
+    ensures no_more_than_asked { 0 < asked → result ≤ asked }
+    ensures alone_without_batches { batched ≡ false → result ≡ 1 }
+{
+    if !batched {
+        return 1;
+    }
+    let most = if most < 1 { 1 } else { most };
+    let asked = if asked < 1 { 1 } else { asked };
+    if most < asked { most } else { asked }
+}
+
+/// `ln_lane_arena_bytes`: the caches of `n` slots, and the drafting buffers of all but the first.
+pub(crate) fn arena_bytes(kv: u64, spec: u64, n: u64) -> Option<u64>
+    ensures caches_of_all { (r : ℕ) → result ≡ Some r → n * kv ≤ r }
+    ensures every_slot { (r : ℕ) → result ≡ Some r → 0 < n → r + spec ≡ n * (kv + spec) }
+    ensures none_without_slots { (r : ℕ) → result ≡ Some r → n ≡ 0 → r ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 + spec < n * (kv + spec) }
+{
+    let Some(caches) = product(n, kv) else { return None };
+    let Some(drafts) = product(if n > 0 { n - 1 } else { 0 }, spec) else { return None };
+    sum(caches, drafts)
+}
+
+/// `ln_lane_pfx_bytes`: the kept states of `n` slots, `each` of them a slot of `state` bytes.
+pub(crate) fn kept_bytes(each: u64, state: u64, n: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ n * (each * state) }
+    ensures slot_fits { (r : ℕ) → result ≡ Some r → each * state ≤ 18446744073709551615 }
+    ensures none { result ≡ None → (18446744073709551615 < each * state) ⊎ (18446744073709551615 < n * (each * state)) }
+{
+    let Some(slot) = product(each, state) else { return None };
+    product(n, slot)
+}
+
+/// `ln_lane_pfx_ask`, `ln_kv_arena_total` with `n` 1: `n` parts of `each` beside `rest`.
+pub(crate) fn beside(n: u64, each: u64, rest: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ n * each + rest }
+    ensures none { result ≡ None → 18446744073709551615 < n * each + rest }
+{
+    let Some(all) = product(n, each) else { return None };
+    sum(all, rest)
+}
+
+/// `ln_lane_bufs_add`, and with `n` buffers and nothing before them `ln_lane_io_bytes`.
+pub(crate) fn buffers_with(before: u64, n: u64, bytes: u64) -> Option<u64>
+    ensures enough { (r : ℕ) → result ≡ Some r → before + n * bytes ≤ r }
+    ensures minimum_stride { (r : ℕ) → result ≡ Some r → bytes ≡ 0 → r ≡ before + n * 256 }
+    ensures per_buffer { (r : ℕ) → result ≡ Some r → 0 < bytes → r ≡ before + n * (((bytes + 255) / 256) * 256) }
+    ensures stride_fits { (r : ℕ) → result ≡ Some r → bytes ≤ 18446744073709551360 }
+    ensures exact_refusal {
+        result ≡ None → bytes ≤ 18446744073709551360 →
+        ((bytes ≡ 0) × (18446744073709551615 < before + n * 256)) ⊎
+        ((0 < bytes) × (18446744073709551615 < before + n * (((bytes + 255) / 256) * 256)))
+    }
+    ensures whole_units { (r : ℕ) → result ≡ Some r → before % 256 ≡ 0 → r % 256 ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < before + (n + 1) * (bytes + 256) }
+{
+    let Some(each) = buffer_bytes(bytes) else { return None };
+    prove! { (n * bytes ≤ n * each) × (n * each ≤ n * (bytes + 256)) };
+    let Some(all) = product(n, each) else { return None };
+    prove! { each % 256 ≡ 0 → (n * each) % 256 ≡ 0 };
+    sum(before, all)
+}
+
+/// `ln_plan_shared`: what a plan of `total` bytes has beside `n` slots of `each`.
+pub(crate) fn shared(total: u64, n: u64, each: u64) -> Option<u64>
+    ensures all_together { (r : ℕ) → result ≡ Some r → n * each ≤ total → r + n * each ≡ total }
+    ensures nothing { (r : ℕ) → result ≡ Some r → total ≤ n * each → r ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < n * each }
+{
+    let Some(slots) = product(n, each) else { return None };
+    Some(if slots <= total { total - slots } else { 0 })
+}
+
+/// `ln_route_better`: whether a request goes to slot `a` and not to `b`: with the rows that it takes over (`gain`),
+/// those that it destroys (`loss`), those that both share, and when a request was last admitted there.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Offer {
+    pub(crate) gain: u64,
+    pub(crate) loss: u64,
+    pub(crate) shared: u64,
+    pub(crate) used: u64,
+}
+
+pub(crate) const NO: u8 = 0;
+pub(crate) const YES: u8 = 1;
+/// A sum on the way does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+/// `ln_route_better`: whether offer `a` is the better one.
+pub(crate) fn better(a: Offer, b: Offer) -> u8
+    ensures more_kept { result ≡ 1 → b.gain + a.loss ≤ a.gain + b.loss }
+    ensures most_kept_first { b.gain + a.loss < a.gain + b.loss → result ≢ 0 }
+    ensures then_the_same_conversation { b.gain + a.loss ≡ a.gain + b.loss → b.shared < a.shared → result ≢ 0 }
+    ensures then_the_oldest { b.gain + a.loss ≡ a.gain + b.loss → b.shared ≡ a.shared → (result ≡ 1 → a.used < b.used) × (a.used < b.used → result ≢ 0) }
+    ensures no_number { result ≡ 2 → (18446744073709551615 < b.gain + a.loss) ⊎ (18446744073709551615 < a.gain + b.loss) }
+    ensures flag { result ≤ 2 }
+{
+    let Some(with_a) = sum(b.loss, a.gain) else { return NO_NUMBER };
+    let Some(with_b) = sum(a.loss, b.gain) else { return NO_NUMBER };
+    if with_a > with_b || (with_a == with_b && (a.shared > b.shared || (a.shared == b.shared && a.used < b.used))) { YES } else { NO }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_step(state: u8, event: u8) -> u8 {
+    step(state, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_allows(state: u8, event: u8) -> bool {
+    allows(state, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_takes_from(state: u8, have: u64, offered: u64) -> bool {
+    takes_from(state, have, offered)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_next_row(cursor: u64, emitted: u64, rows: u64) -> Num {
+    num(next_row(cursor, emitted, rows))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_stage_off(slots: u64, slot: u64) -> Num {
+    num(stage_off(slots, slot))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_pack_end(start: u64, rows: u64) -> Num {
+    num(pack_end(start, rows))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_served(asked: u64, most: u64, batched: bool) -> u64 {
+    served(asked, most, batched)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_arena_bytes(kv: u64, spec: u64, n: u64) -> Num {
+    num(arena_bytes(kv, spec, n))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_kept_bytes(each: u64, state: u64, n: u64) -> Num {
+    num(kept_bytes(each, state, n))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_beside(n: u64, each: u64, rest: u64) -> Num {
+    num(beside(n, each, rest))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_buffers_with(before: u64, n: u64, bytes: u64) -> Num {
+    num(buffers_with(before, n, bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_shared(total: u64, n: u64, each: u64) -> Num {
+    num(shared(total, n, each))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lanes_better(a: &Offer, b: &Offer) -> u8 {
+    better(*a, *b)
+}

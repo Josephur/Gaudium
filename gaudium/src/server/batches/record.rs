@@ -207,7 +207,7 @@ pub(super) fn new_id(shape: Shape) -> String {
     static N: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
     let seed = format!("{nanos}:{}:{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-    let h = crate::synapse::recipe_cache::sha256_hex(seed.as_bytes());
+    let h = crate::sha256::sha256_hex(seed.as_bytes());
     match shape {
         Shape::Messages => format!("msgbatch_{}", &h[..24]),
         Shape::OpenAi => format!("batch_{}", &h[..24]),

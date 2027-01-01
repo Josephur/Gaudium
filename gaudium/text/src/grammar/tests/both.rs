@@ -242,6 +242,19 @@ fn word(dice: &mut Dice) -> String {
 
 #[test]
 fn tries_are_the_same_in_both_languages() {
+    // The trie root alone exceeds the remaining room. Retry with the refused ledger.
+    for cap in [0, u64::MAX - 1] {
+        let mut budget = tries::Budget { used: cap, cap };
+        for _ in 0..2 {
+            let (nodes, after) = same(
+                || tries::literals_in_rust(&[], 0, budget),
+                || tries::rattle::literals(&[], 0, budget),
+            );
+            assert!(nodes.is_none());
+            assert_eq!(after, tries::Budget { used: cap + 1, cap });
+            budget = after;
+        }
+    }
     let mut dice = Dice(3);
     let (mut fits, mut over) = (0, 0);
     for round in 0..4_000 {

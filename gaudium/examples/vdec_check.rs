@@ -11,6 +11,8 @@
 //! says for an MP4 file whether the card or the processor would decode it.
 //! `vdec_check fuzz <file> <rounds> <dir>` does so with damaged copies, and writes those that pass to
 //! the folder. `vdec_check flips <file> <dir>` changes every bit once instead. None needs a card.
+//! `VDEC_DAMAGE=cut|flip|length|swap` picks one kind of damage for `fuzz`, in the slices only.
+//! `VDEC_SAMPLE=n` also writes one of n refused copies, as `.refused`.
 //! `vdec_check soft <stream> <pictures.yuv>` decodes a file on the processor and compares every picture
 //! with those of the file (planar, two bytes a sample above 8 bits). Needs no card.
 //! `vdec_check soft-write <stream> <out.yuv>` writes them instead, with `VDEC_ORDER=stream` in the order
@@ -29,7 +31,7 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, Read, Write};
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -456,27 +458,124 @@ fn flips(file: &str, dir: &str) {
     println!("{file}: {n} damaged copies, {passed} passed, every bit once");
 }
 
+/// Where the units of a picture begin and end, without their start codes.
+fn units(packet: &[u8]) -> Vec<std::ops::Range<usize>> {
+    let starts: Vec<usize> = (0..packet.len().saturating_sub(2)).filter(|&i| packet[i..i + 3] == [0, 0, 1]).collect();
+    let end = |i: usize| match starts.get(i + 1) {
+        // (a start code of four bytes begins with the zero before it)
+        Some(&next) => next - usize::from(packet[next - 1] == 0),
+        None => packet.len(),
+    };
+    starts.iter().enumerate().map(|(i, &at)| at + 3..end(i)).collect()
+}
+
+/// A copy of an H.264 file with one kind of damage in its slices, and what it is: `cut` ends a slice
+/// early, `flip` changes one to eight bits of a slice, `length` puts the border between two units at a wrong place, as a
+/// wrong length in the file does, and `swap` exchanges, repeats or drops slices.
+fn damaged_slices(packets: &[Vec<u8>], kind: &str, next: &mut impl FnMut(usize) -> usize) -> (Vec<Vec<u8>>, String) {
+    // every unit with the number of its picture
+    let mut all: Vec<(usize, Vec<u8>)> =
+        packets.iter().enumerate().flat_map(|(k, p)| units(p).into_iter().map(move |r| (k, p[r].to_vec()))).collect();
+    let slices: Vec<usize> = (0..all.len()).filter(|&i| matches!(all[i].1.first().map(|b| b & 31), Some(1 | 5))).collect();
+    let i = slices[next(slices.len())];
+    let len = all[i].1.len();
+    let what = match kind {
+        "cut" => {
+            let to = 1 + next(len - 1);
+            all[i].1.truncate(to);
+            format!("unit {i} of {len} bytes, cut at {to}")
+        }
+        "flip" => {
+            let bits: Vec<usize> = (0..1 + next(8)).map(|_| 8 + next(8 * (len - 1))).collect();
+            bits.iter().for_each(|b| all[i].1[b / 8] ^= 0x80 >> (b % 8));
+            format!("unit {i} of {len} bytes, bits {bits:?}")
+        }
+        "length" => {
+            let by = 1 + next(16);
+            if next(2) == 0 && i + 1 < all.len() && all[i + 1].1.len() > by + 1 {
+                let more: Vec<u8> = all[i + 1].1.drain(..by).collect();
+                all[i].1.extend(more);
+                format!("unit {i} of {len} bytes, {by} bytes of the next one with it")
+            } else {
+                let by = by.min(len - 1);
+                let rest = all[i].1.split_off(len - by);
+                if let Some(after) = all.get_mut(i + 1) {
+                    after.1.splice(..0, rest);
+                }
+                format!("unit {i} of {len} bytes, its last {by} bytes with the next one")
+            }
+        }
+        "swap" => {
+            let j = slices[next(slices.len())];
+            match next(3) {
+                0 if i != j => {
+                    let (a, b) = (all[i].1.clone(), all[j].1.clone());
+                    (all[i].1, all[j].1) = (b, a);
+                    format!("units {i} and {j} exchanged")
+                }
+                1 => {
+                    let (at, unit) = (all[j].0, all[i].1.clone());
+                    all.insert(j + 1, (at, unit));
+                    format!("unit {i} once more behind {j}")
+                }
+                _ => {
+                    all.remove(i);
+                    format!("unit {i} left out")
+                }
+            }
+        }
+        _ => panic!("VDEC_DAMAGE is cut, flip, length or swap"),
+    };
+    let mut bad = vec![Vec::new(); packets.len()];
+    for (k, unit) in all {
+        bad[k].extend([0, 0, 0, 1]);
+        bad[k].extend(unit);
+    }
+    bad.retain(|p: &Vec<u8>| !p.is_empty());
+    (bad, format!(" {what}"))
+}
+
+/// Gives damaged copies to the check of the CABAC slices. Those that pass are written to the folder, and with
+/// `VDEC_SAMPLE=n` one of n of the refused ones as well.
 fn fuzz(file: &str, rounds: u64, dir: &str) {
     let (_, packets) = packets(file);
     check_h264(&packets).expect("the good file");
+    let kind = std::env::var("VDEC_DAMAGE").ok();
+    let sample = std::env::var("VDEC_SAMPLE").map_or(0, |v| v.parse::<u64>().expect("VDEC_SAMPLE is a number"));
     let mut next = random();
-    let (mut passed, mut longest) = (0, 0.0f64);
+    let (mut passed, mut same, mut longest) = (0, 0, 0.0f64);
     let mut seen = std::collections::BTreeMap::<String, usize>::new();
     for round in 0..rounds {
-        let (bad, what) = damaged(&packets, false, &mut next);
+        let (bad, what) = match &kind {
+            Some(kind) => damaged_slices(&packets, kind, &mut next),
+            None => damaged(&packets, false, &mut next),
+        };
+        // (damage that takes itself back)
+        if bad == packets {
+            same += 1;
+            continue;
+        }
         let t = Instant::now();
         let r = check_h264(&bad);
         longest = longest.max(t.elapsed().as_secs_f64());
+        if rounds <= 100 {
+            println!("copy {round}:{what} -> {}", r.as_ref().map_or_else(|e| format!("REFUSED: {e}"), |n| format!("PASSED, {n} pictures")));
+        }
         match r {
             Ok(_) => {
                 passed += 1;
                 std::fs::write(format!("{dir}/{round}.264"), bad.concat()).expect("write");
                 println!("passed {round}:{what}");
             }
-            Err(e) => *seen.entry(e.split(['(', ':']).last().unwrap().trim().chars().filter(|c| !c.is_ascii_digit()).collect()).or_default() += 1,
+            Err(e) => {
+                if sample > 0 && round % sample == 0 {
+                    std::fs::write(format!("{dir}/{round}.refused"), bad.concat()).expect("write");
+                }
+                *seen.entry(e.split(['(', ':']).last().unwrap().trim().chars().filter(|c| !c.is_ascii_digit()).collect()).or_default() += 1;
+            }
         }
     }
-    println!("{file}: {rounds} damaged copies, {passed} passed, longest check {:.1} ms, refused: {seen:?}", longest * 1e3);
+    println!("{file}: {rounds} damaged copies, {passed} passed, {same} as before the damage, longest check {:.1} ms, refused: {seen:?}", longest * 1e3);
 }
 
 fn damage(file: &str, rounds: u64) {

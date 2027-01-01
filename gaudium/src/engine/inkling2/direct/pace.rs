@@ -118,9 +118,18 @@ impl Pace {
         seen.map_or(0, |b| b.choose(room, left, &|n, tokens| self.cost(1, n + 1, ready(n), left as f64 / tokens)))
     }
 
+    /// A step of `rows` rows of one lane over `nch` chunks took `ms`: what its request is charged for it, the
+    /// price it was chosen at ([`Self::drafts`]). Its own time counts from the next choice on: a dearer price
+    /// than the one the balance paid for could overdraw it (#1351). A step that the host stalled is charged as
+    /// the others of its shape: the delay is not the drafts'.
+    pub(super) fn charge(&mut self, rows: u64, chunks: [u64; 2], ms: f64) -> StepTook {
+        let price = self.spent(rows, chunks);
+        self.took(1, chunks[0], rows, ms);
+        price
+    }
+
     /// What a step of `rows` rows of one lane over `nch` chunks takes, and a plain one in its stead, over
-    /// `plain` chunks. A step that the host stalled counts as the others of its shape: the delay is not the
-    /// drafts'.
+    /// `plain` chunks.
     pub(super) fn spent(&self, rows: u64, [nch, plain]: [u64; 2]) -> StepTook {
         let ms = |rows, nch| self.cost(1, rows, (true, nch), 1.0).ms;
         StepTook { ms: ms(rows, nch), plain: ms(1, plain) }
@@ -161,6 +170,56 @@ mod tests {
         for ms in [8.0, 60.0, 8.2, 8.1] {
             p.took(1, 1, 1, ms);
             assert!(p.ms(1, 1, (true, 1), 1.0) < 8.3);
+        }
+    }
+
+    /// However the times of steps jump between a choice and its charge, a request whose drafts all fail is
+    /// charged no more than its budget (#1351).
+    #[test]
+    fn a_step_is_charged_what_it_was_chosen_at() {
+        let mut p = Pace::default();
+        let price = p.spent(8, [1; 2]);
+        assert_eq!(p.charge(8, [1; 2], 1.2 * OWN_MS[3]), price);
+        assert!(p.spent(8, [1; 2]).ms > price.ms);
+        let mut seed = 5u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let mut drafted = 0;
+        for _ in 0..500 {
+            let (mut p, mut b) = (Pace::default(), DraftBudget::new(&[7, 3, 1]).unwrap());
+            let (mut charged, mut steps) = (0.0, 0.0);
+            for i in 0..120usize {
+                let nch = 1 + i as u64 / 40;
+                let n = p.drafts(Some(&b), 7, 500 - i, &|n| (true, nch + u64::from(n > 0 && i % 40 > 32)));
+                let chunks = [nch + u64::from(n > 0 && i % 40 > 32), nch];
+                let ms = by_rows(&OWN_MS, n + 1) * (0.9 + random(20) as f64 / 100.0) * if random(6) == 0 { 2.0 } else { 1.0 };
+                let took = p.charge(n + 1, chunks, ms);
+                b.saw(n, 0, Some(took));
+                drafted += u64::from(n > 0);
+                (charged, steps) = (charged + took.ms / took.plain, steps + 1.0);
+                assert!(charged - steps <= DraftBudget::limit(charged), "{charged} for {steps}");
+            }
+        }
+        assert!(drafted > 1000, "{drafted}");
+    }
+
+    /// From a nanosecond to all that a clock counts, for steps and for the ones that others are guessed by, a plain step's
+    /// price is far inside 2^-1000 to 2^1000 ms, for which `draft_budget.rt` proves that no look overdraws a balance.
+    #[test]
+    fn prices_stay_where_the_budget_is_proved() {
+        let clock = [std::time::Duration::from_nanos(1), std::time::Duration::from_millis(9), std::time::Duration::MAX].map(|d| d.as_secs_f64() * 1e3);
+        for ms in clock {
+            for (rows, chunks) in [(1, 1), (8, 1), (8, 1 << 40)] {
+                let mut p = Pace::default();
+                for _ in 0..4 {
+                    p.took(1, chunks, rows, ms);
+                    for plain in [1, 64, 1 << 40].map(|nch| p.spent(8, [nch; 2]).plain) {
+                        assert!((2f64.powi(-1000)..=2f64.powi(1000)).contains(&plain), "{plain}");
+                    }
+                }
+            }
         }
     }
 

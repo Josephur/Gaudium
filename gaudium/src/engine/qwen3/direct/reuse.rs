@@ -755,7 +755,7 @@ pub(super) const EVERY: u64 = 2 * INTERVAL as u64;
 
 /// The stores of a load's prompts, of one lane or of several, one for each form of positions.
 pub(super) fn stores(load: &super::engine::Load, l: &Layout, cfg: &crate::prompt_store::Config, of: &Contents) -> Result<Vec<crate::prompt_store::Store>> {
-    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, synapse::recipe_cache::Sha256};
+    use crate::{engine::direct_pages::joint::Numbers, prompt_store::{Key, Store}, sha256::Sha256};
     let weights = direct_files::weights(&load.cfg, load.model.fp8_weights);
     let kv = match l.numbers() {
         Numbers::Fp8 => format!("FP8, position gain {}", load.rope.gain(load.cfg.max_ctx)),
@@ -1221,7 +1221,7 @@ mod tests {
         let rows = rows(&l, plan_slab(&l)?)?.unwrap();
         let sb = state_bytes(&l)?;
         assert_eq!(sb, 374_472_704);
-        let ask = |bytes: f64, rows: u64| crate::prefix_park::Config { bytes: gib(bytes), rows, copy: Default::default() };
+        let ask = |bytes: f64, rows: u64| crate::prefix_park::Config { bytes: gib(bytes), rows };
         // the live BF16 plan with the vision tower: 77.2 GiB with the earlier copies' 856 MiB,
         // 77.76 GiB with three kept positions and the end
         let (base, usable) = (gib(77.2) - (856 << 20) + size(&l)?, Some(gib(95.06)));
@@ -1532,7 +1532,7 @@ mod tests {
             let tier = (park_slots > 0).then(|| {
                 let l = layouts().into_iter().find(|x| x.1 == LONG && !x.2).unwrap().3;
                 let rows = rows(&l, plan_slab(&l).unwrap()).unwrap().unwrap();
-                let one = crate::prefix_park::Config { bytes: u64::MAX, rows: park_rows, copy: Default::default() };
+                let one = crate::prefix_park::Config { bytes: u64::MAX, rows: park_rows };
                 let p = direct_prefix::park_plan(&one, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();
                 let ask = crate::prefix_park::Config { bytes: park_slots * p.slot_bytes, ..one };
                 let plan = direct_prefix::park_plan(&ask, &rows, kept_rows(true) as u64, 4096, slots(true), 0, None).unwrap();

@@ -443,47 +443,6 @@ mod cases {
     }
 
     #[test]
-    fn the_launch_waterfall_is_served() {
-        use crate::synapse::waterfall::{add_for_test, Frame, MARKS};
-        let h = harness();
-        let mut marks_ns = [0u64; MARKS];
-        marks_ns[0] = 950_000;
-        add_for_test(Frame {
-            seq: 0,
-            src_seq: 9,
-            set: 2,
-            t_start_ns: 1000,
-            t_last_ns: 17_848_000,
-            t_reset_ns: 17_850_000,
-            t_done_ns: 18_158_000,
-            mme: 1183,
-            tpc: 1536,
-            edma: 258,
-            samples: 5000,
-            race: true,
-            marks_ns,
-            nic: true,
-        });
-        let (status, _, text) = plain_exchange(&h.state, "GET /gaudium/waterfall HTTP/1.1\r\nHost: localhost", "");
-        assert_eq!(status, 200, "{text}");
-        let v = json::parse_json(&text).unwrap();
-        assert_eq!(at(&v, &["source"]).as_str(), Some("nic"));
-        assert_eq!(at(&v, &["active"]).as_bool(), Some(true));
-        let frames = at(&v, &["frames"]).as_array().unwrap();
-        let f = frames.iter().find(|f| at(f, &["src_seq"]).as_u64() == Some(9)).unwrap();
-        assert_eq!(at(f, &["mme"]).as_u64(), Some(1183));
-        assert_eq!(at(f, &["race"]).as_bool(), Some(true));
-        assert_eq!(at(f, &["marks_ns"]).as_array().unwrap().len(), MARKS);
-        // a reader past the newest frame gets none
-        let w = at(&v, &["write_seq"]).as_u64().unwrap();
-        let (_, _, text) = plain_exchange(&h.state, &format!("GET /gaudium/waterfall?since={w} HTTP/1.1\r\nHost: localhost"), "");
-        assert!(json::parse_json(&text).unwrap().get("frames").and_then(|f| f.as_array()).unwrap().is_empty());
-        // the hello names the route
-        let (_, _, text) = plain_exchange(&h.state, "GET /gaudium/live HTTP/1.1\r\nHost: localhost", "");
-        assert_eq!(at(&json::parse_json(&text).unwrap(), &["hello", "api", "waterfall"]).as_str(), Some("/gaudium/waterfall"));
-    }
-
-    #[test]
     fn xray_hello_reports_logprobs_and_fork_continuation_streams_logprobs() {
         let h = harness();
         let (status_live, _, live_text) =

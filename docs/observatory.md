@@ -347,6 +347,11 @@ drain has been read. A scratch plane that a later layer reuses is not a
 tap: the engine keeps such rows in planes of their own when a load asks
 for a feature, and only then.
 
+Every view must come from the session the readers bind with. The key
+caches and the rows and routes that the observatory copies are asked for by
+their handle before anything is prepared from them. A handle of a closed
+session ends the load, though its bytes may be the new session's.
+
 **The step hook** (`Taps`): the engine binds once after discovery,
 calls `begin` per request, `prefilled` once the prompt's keys are in the
 cache, `step` after each drained target program with the lane, the

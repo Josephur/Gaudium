@@ -3,6 +3,7 @@
 use super::*;
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::qwen3::spec::{SpecConfig, SpecMethod};
+use crate::engine::step_opts::DraftHead;
 use crate::engine::shared::ple_tier::PleTier;
 use crate::engine::{load_engine, EngineConfig, GenEngine, GenParams, GenReport};
 use crate::model_spec::{ModelFamily, ModelSpec, PoolingType};
@@ -1155,6 +1156,9 @@ fn a_load_its_owner_refuses_measures_no_scales() {
         ]
     };
     let mut q3 = both();
+    // (Qwen3 has an FP8 output layer, with scales that are powers of two)
+    q3.pop();
+    q3.push(refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8Amax, "powers of two"));
     q3.push(refused("context", |c, _| c.max_ctx = 5000, "4096"));
     q3.push(refused("batch context", |c, _| (c.lanes, c.max_ctx) = (2, 5000), "4096"));
     q3.push(refused("expert form", |c, _| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8"));
@@ -1245,7 +1249,7 @@ fn scales_are_measured_on_the_images_of_the_worker() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
             .env_remove("GAUDIUM_FP8_ACT")
@@ -1376,7 +1380,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
     use std::os::unix::fs::PermissionsExt;
     const ALONE: &str = "TEST_CALIBRATION_STRIPS_DRAFTER_ENV";
     if std::env::var_os(ALONE).is_none() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("GAUDIUM_DRAFT_FP8", "0")
@@ -1431,7 +1435,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
         std::env::remove_var("GAUDIUM_MTP_GATE");
         let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -1487,7 +1491,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
 fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic_hbm() {
     const ALONE: &str = "TEST_PREPARE_GATES_SYNTHETIC_HBM";
     if std::env::var_os(ALONE).is_none() {
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("HABANA_VISIBLE_DEVICES", "");
@@ -1580,7 +1584,7 @@ fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic
     for lanes in [1u64, 2] {
         let mut cfg = EngineConfig::new(q4.clone(), root.path().join("missing-kernels"));
         assert_eq!(cfg.step.draft_fp8, Some(false));
-        assert_eq!(cfg.step.draft_head_fp8, Some(false));
+        assert_eq!(cfg.step.draft_head, Some(DraftHead::Bf16));
         cfg.lanes = lanes;
         cfg.precision = WeightPrecision::Fp8All;
         cfg.spec = Some(SpecConfig {
@@ -1613,7 +1617,7 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1");
         for name in NAMES.into_iter().chain(["GAUDIUM_FP8_ACT", "GAUDIUM_CARDS", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT"]) {
             run.env_remove(name);
@@ -2311,7 +2315,7 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         // Explicit FP8 / calibration drafter settings are refused on both 1-lane and 2-lane loads.
         for (label, mutate) in [
             ("draft_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-            ("draft_head_fp8=true", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
+            ("draft_head=fp8", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
             ("draft_fp8_act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("act.txt")))),
             ("draft_fp8_calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("out.txt")))),
         ] {
@@ -2345,15 +2349,21 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         let mut base = EngineConfig::new(nc_dir.clone(), root.path().join("kernels"));
         base.cards = Some("01:00.0".into());
         base.spec = spec;
+        // (the options that name a part of the drafter are taken where there is one)
+        let takes = |flag: &str| matches!(flag, "--draft-head" | "--draft-fp8") && base.spec.is_some();
         for (flag, mutate) in [
             ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
-            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true))),
-            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(false))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
+            ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Bf16))),
             ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(root.path().join("draft_act.txt")))),
             ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(root.path().join("draft_cal.txt")))),
         ] {
             let mut bad = base.clone();
             mutate(&mut bad);
+            if takes(flag) {
+                load.preflight(&bad).unwrap_or_else(|e| panic!("nc {flag}: {e}"));
+                continue;
+            }
             let err = load.preflight(&bad).unwrap_err();
             assert!(err.contains(flag), "nc {flag}: {err}");
             let lf_err = crate::engine::load_formats::loaded(&bad).unwrap_err();
@@ -2570,7 +2580,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
                 "dspine --draft-head fp8",
                 {
                     let mut c = base_ds(WeightPrecision::Fp8);
-                    c.step.draft_head_fp8 = Some(true);
+                    c.step.draft_head = Some(DraftHead::Fp8);
                     c
                 },
                 &["--draft-head"],
@@ -2675,7 +2685,7 @@ fn qwen3_dspine_draft_fp8_act_and_calibrate_admission_and_preservation() {
             Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_out.clone()))
                 as Box<dyn Fn(&mut EngineConfig)>,
             Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(valid_draft_act.clone())),
-            Box::new(|c: &mut EngineConfig| c.step.draft_head_fp8 = Some(true)),
+            Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8)),
         ] {
             let mut c = EngineConfig::new(q38.clone(), root.path().join("kernels"));
             c.spec = spec.clone();
@@ -2884,7 +2894,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
 #[test]
 fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
     use crate::engine::qwen4::direct;
-    use crate::synapse::profiler::ProfileWindow;
+    use crate::profiler::ProfileWindow;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
     let root = TempDir::new("q4-batch-profile");

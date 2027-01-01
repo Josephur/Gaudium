@@ -447,6 +447,11 @@ pub(super) struct PagesScratch {
     pub(super) stage_v: Span,
     /// Decode ping-pong BF16 scores `[256 x 4096]` each (SRAM `[0..4 MiB)`).
     pub(super) decode_scores: [Span; PF_SLOTS],
+    /// The scores of the joined launches of a one-row step over a chunk, one place for each chunk of a program: no place can be
+    /// written again head by head once a launch has read it as a whole. A program of one chunk takes the first.
+    pub(super) row_scores: [Span; DECODE_QUAD_SLOTS],
+    /// The same for the window layers of a program, each at its number in it.
+    pub(super) swa_scores: [Span; PF_SWA_FUSED],
     /// Decode ping-pong BF16 probabilities `[256 x 4096]` each (SRAM `[4..8 MiB)`).
     pub(super) decode_probs: [Span; PF_SLOTS],
     /// Decode single-assignment chunk PV256 partials `[256, 256, 8]` F32 x 4 (SRAM `[8..16 MiB)`).
@@ -484,6 +489,9 @@ pub(super) struct PagesScratch {
 
 impl PagesScratch {
     pub(super) const DECODE_SLOT_BYTES: u64 = BLOCK_Q_ROWS as u64 * PF_PAGE as u64 * 2;
+    /// The BF16 scores of one row over a chunk, and over the ring of a window layer: both K/V heads.
+    pub(super) const ROW_SCORES_BYTES: u64 = N_KV_HEADS as u64 * T1_Q_ROWS as u64 * KV_CHUNK as u64 * 2;
+    pub(super) const SWA_SCORES_BYTES: u64 = N_KV_HEADS as u64 * T1_Q_ROWS as u64 * SWA_RING as u64 * 2;
 
     /// View of the leading `kv_chunks` cursor cache lines (`[32, kv_chunks]` I32).
     pub(super) fn group_cursors_view(&self, kv_chunks: u32) -> Result<Span> {
@@ -518,24 +526,10 @@ impl PagesScratch {
         Ok(self.stage_v.subspan(page as u64 * page_bytes, page_bytes)?)
     }
 
-    /// Decode PV256 partial `[256, rows]` F32 for `(slot, page, head)`.
-    pub(super) fn decode_part_unit(&self, slot: usize, rows: u32, page: usize, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 256 * 4;
-        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
-        Ok(self.decode_ao_part[slot].subspan(idx * unit_bytes, unit_bytes)?)
-    }
-
     /// Decode PV256 partials `[256, rows, pages * 2]` F32 for `combine_vp_acc`.
     pub(super) fn decode_part_view(&self, slot: usize, rows: u32, pages: usize) -> Result<Span> {
         let bytes = pages as u64 * u64::from(N_KV_HEADS) * u64::from(rows) * 256 * 4;
         Ok(self.decode_ao_part[slot].subspan(0, bytes)?)
-    }
-
-    /// Decode softmax stats `[64, 2, rows]` F32 for `(slot, page, head)`.
-    pub(super) fn decode_stats_unit(&self, slot: usize, rows: u32, page: usize, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 128 * 4;
-        let idx = page as u64 * u64::from(N_KV_HEADS) + head as u64;
-        Ok(self.decode_stats[slot].subspan(idx * unit_bytes, unit_bytes)?)
     }
 
     /// Decode softmax stats `[64, 2, rows, pages * 2]` F32 for `combine_vp_acc`.
@@ -544,21 +538,9 @@ impl PagesScratch {
         Ok(self.decode_stats[slot].subspan(0, bytes)?)
     }
 
-    /// Decode SWA PV256 partial `[256, rows]` F32 for fused layer `idx`, KV head `head`.
-    pub(super) fn decode_swa_part_unit(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 256 * 4;
-        Ok(self.decode_swa_part[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
-    }
-
     /// Decode SWA PV256 partials `[256, rows, 2]` F32 for fused layer `idx`.
     pub(super) fn decode_swa_part_view(&self, idx: usize, rows: u32) -> Result<Span> {
         Ok(self.decode_swa_part[idx].subspan(0, u64::from(N_KV_HEADS) * u64::from(rows) * 256 * 4)?)
-    }
-
-    /// Decode SWA softmax stats `[64, 2, rows]` F32 for fused layer `idx`, KV head `head`.
-    pub(super) fn decode_swa_stats_unit(&self, idx: usize, rows: u32, head: usize) -> Result<Span> {
-        let unit_bytes = u64::from(rows) * 128 * 4;
-        Ok(self.decode_swa_stats[idx].subspan(head as u64 * unit_bytes, unit_bytes)?)
     }
 
     /// Decode SWA softmax stats `[64, 2, rows, 2]` F32 for fused layer `idx`.
@@ -1277,7 +1259,7 @@ impl ModelLayout {
             let dec_stats_bytes = PF_PAGES as u64 * nkv * b_rows * 128 * 4;
             let dec_acc_bytes = nkv * b_rows * dh * 4;
             let pf_acc_bytes = units * pm * dh * 4;
-            PagesScratch {
+            let mut pages = PagesScratch {
                 group_cursors: a.alloc(u64::from(MAX_CHUNKS) * CACHE_LINE)?,
                 stage_cursor: a.alloc(CACHE_LINE)?,
                 stage_k: a.alloc(bf16_bytes(nkv * u64::from(KV_CHUNK) * dh))?,
@@ -1286,6 +1268,9 @@ impl ModelLayout {
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                 ],
+                // (set below)
+                row_scores: [pf_ao_flat; DECODE_QUAD_SLOTS],
+                swa_scores: [pf_ao_flat; PF_SWA_FUSED],
                 decode_probs: [
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
                     a.alloc(PagesScratch::DECODE_SLOT_BYTES)?,
@@ -1332,7 +1317,21 @@ impl ModelLayout {
                 ],
                 pf_swa_part_b: a.alloc(units * pm * 256 * 4)?,
                 pf_swa_stats_b: a.alloc(units * pm * 128 * 4)?,
+            };
+            // (a writing step runs beside no prompt program, so its scores may lie where those have theirs)
+            let place = pages.pf_slots.first::<1>()[0][0];
+            let mut at = 0;
+            let mut take = |bytes: u64| {
+                at += bytes;
+                place.subspan(at - bytes, bytes)
+            };
+            for scores in &mut pages.row_scores {
+                *scores = take(PagesScratch::ROW_SCORES_BYTES)?;
             }
+            for scores in &mut pages.swa_scores {
+                *scores = take(PagesScratch::SWA_SCORES_BYTES)?;
+            }
+            pages
         };
         let pf_o_buf = a.alloc(bf16_bytes(h * pr))?;
         let pf_mlp_gate = a.alloc(bf16_bytes(inter * pr))?;
@@ -1907,10 +1906,9 @@ mod tests {
                 assert_eq!(p_all.address() % 128, 0);
                 assert_eq!(s_all.address() % 128, 0);
                 assert!(!p_all.overlaps(s_all));
-                let last_p = pg.decode_part_unit(slot, rows, PF_PAGES - 1, N_KV_HEADS as usize - 1).unwrap();
-                assert_eq!(last_p.address() + last_p.bytes(), p_all.address() + p_all.bytes());
-                let last_s = pg.decode_stats_unit(slot, rows, PF_PAGES - 1, N_KV_HEADS as usize - 1).unwrap();
-                assert_eq!(last_s.address() + last_s.bytes(), s_all.address() + s_all.bytes());
+                // (every page and head of a chunk: 256 value columns and a pair of 64-lane statistics for each row, F32)
+                let units = PF_PAGES as u64 * u64::from(N_KV_HEADS) * u64::from(rows);
+                assert_eq!((p_all.bytes(), s_all.bytes()), (units * 256 * 4, units * 128 * 4));
             }
             assert!(!pg.decode_ao_part[0].overlaps(pg.decode_ao_part[1]));
             assert!(!pg.decode_stats[0].overlaps(pg.decode_stats[1]));

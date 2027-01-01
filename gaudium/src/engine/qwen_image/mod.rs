@@ -30,6 +30,17 @@ const REFERENCE_PIXELS: u64 = 1024 * 1024;
 fn threads() -> usize {
     crate::vision::host_vit::host_vision_threads()
 }
+/// The one error of a render that was asked to stop, wherever it noticed. Any other is a failure.
+pub(crate) const CANCELLED: &str = "image request cancelled";
+/// How a render ended, for the dashboard and for the log of the server.
+// TODO(proof #1217): the outcome depends on the result alone, so a stop that comes after a failure cannot hide it.
+pub(crate) fn outcome<T>(result: &Result<T>) -> &'static str {
+    match result {
+        Ok(_) => "complete",
+        Err(e) if e == CANCELLED => "cancelled",
+        Err(_) => "error",
+    }
+}
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -96,6 +107,10 @@ struct Reference {
 impl Request {
     fn tokens(&self) -> usize {
         self.width / SCALE * (self.height / SCALE)
+    }
+    /// What a log line may say about a request: never the prompt.
+    pub(crate) fn label(&self) -> String {
+        format!("size={}x{} seed={}", self.width, self.height, self.seed)
     }
     pub fn new(
         prompt: String,

@@ -155,7 +155,7 @@ pub fn schedule(spec: &ModelSpec, ik: &Inkling2Spec) -> Vec<IkApp> {
 /// Block states a message is mixed from (beside the previous pass's last output).
 pub fn msg_states(ik: &Inkling2Spec) -> u64 {
     let (ls, le) = span_of(ik);
-    // a model of one pass has an empty span and no messages (law `ik_one_pass_no_messages`)
+    // a model of one pass has an empty span and no messages
     ik_msg_states(ls, le, ik.block)
 }
 
@@ -457,8 +457,7 @@ mod tests {
     }
 }
 
-/// Today's constants and formulas of `gaudium/decisions/src/inkling2.rs` that its laws leave open on purpose
-/// (they bound these values but do not fix them).
+/// Pin the current constants and formulas in `gaudium/decisions/src/inkling2.rs`.
 #[cfg(test)]
 mod pinned_values {
     use super::*;

@@ -73,8 +73,24 @@ The screen also warns if the chosen size leaves too little room for image input.
 
 The field rounds up to a multiple of 4,096 tokens within the entry's limit. Applying a new size needs
 the same access as **Add model**, restarts the supervised server and saves the size for later starts.
-If changing the context or formats of an existing entry passes startup checks but the device load
-fails, the screen reports the error and tries to restore the previous settings.
+**Parallel slots** is how many replies run at once. The slots share the context evenly, and the screen shows
+the tokens each one gets and the largest number that fits. **Default draft tokens** chooses the model's `--draft-tokens`
+default right below the slots (**As started**, `auto`, `off`, an exact count or `at most <n>` within the planned drafter's
+range, or disabled with the reason when the selected drafter or slot count runs without speculation; per-request
+`gaudium_draft_tokens` still overrides it). **Images** chooses whether the model reads images, and
+whether the card or the server's processor does it. **Kept prompt positions** chooses `--prefix-cache` for that model
+(**Automatic** up to the default 8, **Off**, or an explicit **Number**, with the plan showing how many fit beside the context,
+slots and images and refusing an explicit count above what fits). For a model with Qwen4's per-layer lookup table,
+**Qwen4 lookup table** offers **As started**, **Automatic**, **Host memory**, **Disk** and **Card memory** (greyed out on Direct
+with its refusal reason). **Host memory cache** shows the server-wide `--cache-ram` budget and how much of it is in use across
+all models, without changing it. A choice that does not fit is grey, and a tap on it gives the reason.
+**As started** (or matching the server's start) goes back to the options of the server's command line. None of these changes a format, and nothing
+loads before you press the button.
+
+If changing the context, slots, images or formats of an existing entry passes startup checks but the device load
+fails, the screen reports the error and tries to restore the previous settings. It can undo the change
+only once, and only if nobody has saved settings for any model since. If the restart interrupted the reply
+that identifies the change, the screen asks you to check the current settings instead.
 
 **Add model** registers a text model. Pick a supported checkpoint folder or enter its absolute path
 on the server, inside a configured model store. For Direct text serving the folder needs a model
@@ -107,9 +123,11 @@ model, drafter and precision against the checkpoint binding. **Create new** star
 Switching checkpoints saves the previous one and restarts the server. Only one checkpoint is active
 across the server. Learning starts paused on restart. The advanced live controls apply immediately.
 
-The NIC tab can turn off startup features per model until the server restarts. Load again to
-apply changes, even on the same model. The optional `disabled_taps` load mask uses 1 for context
-radar, 2 for observatory and 4 for mind reader. Unavailable choices stay disabled.
+The **Features** tab on the model page can turn startup NIC features on or off per model (including
+enabling a model that was started with `--mind-reader <model id>=off`). Load again to apply changes,
+even on the same model; `/props` and `/props?model=<id>` report each model's current state. The
+optional `disabled_taps` load mask uses 1 for context radar, 2 for observatory and 4 for mind
+reader. Unavailable choices stay disabled.
 
 #### Optional supervised model management
 
@@ -140,9 +158,36 @@ over: it reaches only the connection that asked for it.
 
 Enter sends, Shift+Enter starts a new line, Esc stops a streaming reply, Ctrl+/ lists the shortcuts.
 
-### 3.1 Draft tokens and the speculative method
+### 3.1 Settings of a reply
 
-**Draft tokens** ("drafts:" beside the message box, and Settings, Sampling) sets how many tokens the
+The message box has the controls for every day: thinking, effort, drafts and the way to draft. Settings,
+Replies has these and all others in groups, each with one line of help:
+
+| Group | Settings |
+|---|---|
+| Sampling | temperature, top-p, top-k, min-p, seed, presence, frequency and repetition penalty |
+| Output | text, JSON or JSON by a schema (`response_format`), stop texts, longest reply, answers (`n`, 3.5) |
+| Thinking | on or off, effort, longest thinking (`thinking_budget_tokens`) |
+| Speed | draft tokens, drafting method, reuse of what was read (`cache_prompt`) |
+| Tools | whether the model calls tools (`tool_choice`), several calls at once |
+| Rarely needed | loop guard, token bias, `coupled`, `draft_trunc`, `ignore_eos`, with X-Ray on the number of `top_logprobs` |
+
+Values are kept in this browser for each model. A value from before that applies to every model until it is
+changed for one.
+
+- An empty field uses the model's own default, which the field shows.
+- A value that is not at its default is marked "changed". The message box then shows how many of the
+  settings it does not show itself are changed, and opens the panel. **Reset to defaults** puts all of them
+  back for the loaded model.
+- A number out of range is marked with the range. If it is sent anyway, the server refuses it.
+- A setting that the loaded model cannot use, or that does not go together with another one, stays in
+  place, switched off, with the reason. It is not sent then.
+- "At least one" tool holds for your message. After a tool's answer the model may write its own.
+- A summary of the chat (compaction) is not shaped by the output settings.
+
+### 3.2 Draft tokens and the speculative method
+
+**Draft tokens** ("drafts:" beside the message box, and Settings, Replies) sets how many tokens the
 drafter guesses ahead in each step. It is there for every model that is loaded with a drafter, and its
 numbers are the range the server reports (`draft_tokens`, see `server.md` 7.4):
 
@@ -172,7 +217,7 @@ At temperature 0 the sampled-only method is not offered. Picking a greedy-only m
 A saved choice the loaded model does not run is treated as `default` while that model is loaded and comes
 back when a model that runs it is loaded.
 
-### 3.2 Thinking, effort, and steering
+### 3.3 Thinking, effort, and steering
 
 **Thinking** turns the model's reasoning on or off (`chat_template_kwargs`); with it on, the effort picker
 lists the template's reasoning-effort levels (`/props` `chat_template_caps`). For a model whose chat format
@@ -197,7 +242,7 @@ running take effect from the next message. For a model without a patch or on a r
 switch is shown disabled with the server's reason and `gaudium_steer` is never sent (including after
 switching models mid-chat); on a server started without `--steer` the switch is not shown.
 
-### 3.3 Attachments
+### 3.4 Attachments
 
 The clip button, drag and drop, and paste attach files:
 
@@ -209,6 +254,29 @@ The clip button, drag and drop, and paste attach files:
 - pasted text longer than `pasteToFile` characters becomes a text attachment.
 
 The composer's limits follow `/props` (image size, image tokens per request).
+
+### 3.5 Several answers
+
+**Answers** (Settings, Replies, Output) asks for several answers to one message (`n`). The default is one. The
+highest number is the server's `--max-choices`, which `/props` names as `max_choices`. An older server does not
+say it, and refuses a number that is too high with its limit.
+
+- Each answer is a branch of the chat, beside the ones a regenerated reply makes. They are written together, and
+  the arrows switch between them already while they are. The next message goes on from the answer on the screen.
+- Each keeps its own text, reasoning, end, seed and numbers. The live model insights, the prefix details and the
+  record of each step belong to the first answer, and so does the card's record (HBM flow, step split): the others
+  say that it is measured there. Ghost drafts are not shown.
+- **Tools** do not run by themselves for one answer among several. An answer that asks for one says so and has a
+  button, **Continue with this answer**. Only then its tools run, with the same question before each as always.
+  If you write a message there instead, the model is told that the tool was not run.
+- Only the first request of a reply asks for several. A tool loop, a branch from an X-Ray token, a summary and a
+  count of the context always go on with one, also when the extra request JSON names `n`.
+- Together with **Longest thinking** the setting is switched off and says why: the server refuses the two together.
+  With a server that gives one answer only it is switched off as well. At temperature 0 all answers are the
+  same, and the setting says that.
+- **Stop** ends all of them, because they are one request. Each keeps what it has. A request that is refused, or
+  stopped before any text came, leaves one reply and no empty branches. The server marks an answer as finished
+  only when all are done, so one that was already complete is shown as stopped too.
 
 ## 4. Replies
 
@@ -322,6 +390,7 @@ ring's panel. A reply that failed because the conversation no longer fits offers
 | `thinking`, `effort` | `on`, `default` | reasoning, and its effort level (3.2) |
 | `showReasoning` | `stream` | open while it streams then fold, `always` or `never` |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `max_tokens` | empty | sampling; empty = the model's defaults |
+| `answers` | empty | answers to one message (3.5); empty = 1 |
 | `method` | `default` | `gaudium_method` (3.1) |
 | `draftTokens` | empty | `gaudium_draft_tokens` of each model (3.1); no entry = the server's default |
 | `sendReasoning` | on | send earlier turns' reasoning back |

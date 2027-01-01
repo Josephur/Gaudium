@@ -111,6 +111,7 @@ mod proxy;
 mod fusion;
 mod direct;
 mod context;
+mod room;
 mod setup;
 mod formats;
 mod registry;
@@ -160,7 +161,7 @@ use stream_out::{ChunkForm, LpEntry, SseSink, StreamOut};
 
 pub use state::{DEFAULT_HSTS_MAX_AGE, hsts_max_age_for, DEFAULT_VISION_MAX_PATCHES, DEFAULT_VISION_MAX_TOKENS, DEFAULT_AUDIO_MAX_TOKENS, ModelSpecEntry, ServerConfig, MAX_SWITCH_HOLD_SECS, ModelRunOptions};
 use state::{MAX_REQUEST_BODY_BYTES, CANCEL_REPLY_WAIT, OWN_MTP_DRAFT_VOCAB, RegisteredModel, sampler_defaults_for_model, Lifecycle, EngineSlot, EventHub, AppState};
-use admission::{host_cache_of, planned_drafter_of, planned_widths, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models};
+use admission::{prefix_cache_of, host_cache_of, planned_drafter_of, planned_widths, check_draft_k_target, check_startup_drafters, check_draft_format_of, cards_of, stage_cards_of, check_model_cards, switch_hold_of, embed_settings_of, lanes_of, planned_moe_routed, effort_override, jq_list, input_modalities_json, template_family, served_max_ctx, resolved_lanes, engine_runs_tower, vision_plan_of, vision_serve_of, engine_config_of, launch_checks_with, Refusals, serves_several_models};
 #[cfg(test)]
 use admission::{check_draft_format, copying_cards, CopyMemory, check_second_drafter, launch_checks};
 pub use shutdown::run_server;
@@ -350,11 +351,6 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
         ("POST", "/gaudium/dfusion") => fusion::handle(&state, &req, loopback, &mut stream),
         ("POST", "/gaudium/patch") => handle_patch_control(&state, &req, &mut stream),
         ("GET", "/gaudium/observatory") => observation_page(Some(&state), &req, &mut stream),
-        ("GET", "/gaudium/waterfall") => {
-            let since = req.query.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-            let w = crate::synapse::waterfall::snapshot(since);
-            write_json(&mut stream, 200, &readout::waterfall_json(&w, None));
-        }
         ("GET", "/gaudium/live") => {
             write_json(&mut stream, 200, &state.live_snapshot_json());
         }
@@ -457,7 +453,7 @@ fn _keep_btree(_: BTreeMap<String, String>) {}
 mod http_tests;
 
 /// Runs the process of a test of the panic guard, if `arg` names one.
-#[cfg(all(test, any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn panic_peer(arg: &str) {
     http_tests::panics::peer(arg);
 }

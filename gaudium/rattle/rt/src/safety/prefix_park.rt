@@ -152,7 +152,10 @@ pub(crate) const NOWHERE: usize = usize::MAX;
 /// that are not kept, the first of equals. Slot `i` has `first[i]`, is free if `free[i]` is not 0, and was last used
 /// at `used[i]`.
 pub(crate) fn victim(first: &[u64], free: &[u8], used: &[u64], keep: usize) -> usize
-    ensures one { (result ≡ 18446744073709551615) ⊎ ((result < length first.now) × (result ≢ keep)) }
+    ensures one { (result ≡ 18446744073709551615) ⊎ ((result < length first.now) × (result < length free.now) × (result < length used.now) × (result ≢ keep)) }
+    ensures one_if_there_is_any {
+        (at : ℕ) → result ≡ 18446744073709551615 → at < length first.now → at < length free.now → at < length used.now → at ≡ keep
+    }
 {
     let mut best = NOWHERE;
     let (mut best_first, mut best_free, mut best_used) = (0u64, false, 0u64);

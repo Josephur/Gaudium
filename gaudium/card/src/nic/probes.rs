@@ -64,6 +64,8 @@ pub struct ProbeSet {
     pub hidden: u64,
     /// BF16 exponent base of the hidden states' fixed-point form.
     pub x_base: i32,
+    /// Checkpoint/precision fingerprint recorded by calibration (`None` for older/hand-built files).
+    pub fingerprint: Option<String>,
     pub probes: Vec<Probe>,
 }
 
@@ -127,7 +129,14 @@ impl ProbeSet {
                 held_out: HeldOut { rows: rows as u64, accuracy, baseline, auc },
             });
         }
-        Ok(Self { model: text(&val, "model").unwrap_or_default(), layer: layer as u64, hidden: hidden as u64, x_base: x_base as i32, probes })
+        let fingerprint = val
+            .get("calibration")
+            .and_then(|c| c.get("fingerprint"))
+            .or_else(|| val.get("fingerprint"))
+            .and_then(JsonValue::as_str)
+            .filter(|f| !f.is_empty())
+            .map(str::to_string);
+        Ok(Self { model: text(&val, "model").unwrap_or_default(), layer: layer as u64, hidden: hidden as u64, x_base: x_base as i32, fingerprint, probes })
     }
 
     /// The weight rows as the core's buffer holds them: probe after probe.
@@ -215,10 +224,21 @@ pub fn of_configured(id: Option<&str>) -> Option<Arc<ProbeSet>> {
     of_options(super::options::configured(), id)
 }
 
-fn of_options(o: &super::options::Options, id: Option<&str>) -> Option<Arc<ProbeSet>> {
+/// [`of_model`] when model `id`'s mind-reader switch on the model screen is on.
+pub fn of_when_enabled(id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    let path = super::options::configured().probes_when_enabled(id)?;
+    of_path(&path, id)
+}
+
+/// [`of_model`] evaluated against explicit options `o` (for per-model `/props`).
+pub fn of_options(o: &super::options::Options, id: Option<&str>) -> Option<Arc<ProbeSet>> {
     let path = o.probes_for(id)?;
-    if !super::options::probes_auto(&path) {
-        return loaded(&path);
+    of_path(&path, id)
+}
+
+fn of_path(path: &Path, id: Option<&str>) -> Option<Arc<ProbeSet>> {
+    if !super::options::probes_auto(path) {
+        return loaded(path);
     }
     let made = CALIBRATED.get()?.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id.map(str::to_string)).cloned()?;
     loaded(&made)

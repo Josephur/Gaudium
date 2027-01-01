@@ -9,7 +9,7 @@ mod h264_intra;
 mod h264_motion;
 pub(crate) mod h264_reader;
 mod h264_residual;
-mod h264_vectors;
+pub(crate) mod h264_vectors;
 mod hevc;
 mod hevc_cabac;
 mod hevc_filter;

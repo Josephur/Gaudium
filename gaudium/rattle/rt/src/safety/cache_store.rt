@@ -1,0 +1,425 @@
+//! The prompt cache in host memory, as `gaudium_decisions::host_cache` keeps its books: what an entry holds while it is
+//! written and read, which rows of the card are still an entry's, and how much memory a save may take.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+// What an entry is, in the order of `HcEntry`.
+pub(crate) const VACANT: u8 = 0;
+pub(crate) const HELD: u8 = 1;
+pub(crate) const WRITING: u8 = 2;
+pub(crate) const READING: u8 = 3;
+
+/// An entry with `tiles` whole tiles, and the tiles that a write is to reach (0 without one). A vacant one has none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Entry {
+    pub(crate) state: u8,
+    pub(crate) tiles: u64,
+    pub(crate) upto: u64,
+}
+
+fn entry(state: u8, tiles: u64, upto: u64) -> Entry
+    ensures { (result.state ≡ state) × (result.tiles ≡ tiles) × (result.upto ≡ upto) }
+{
+    Entry { state, tiles, upto }
+}
+
+/// `hc_of_tiles`: an entry with no rows is none.
+fn of_tiles(tiles: u64) -> Entry
+    ensures rows { result.tiles ≡ tiles }
+    ensures held { 0 < tiles → result.state ≡ 1 }
+    ensures none { tiles ≡ 0 → result.state ≡ 0 }
+    ensures no_write { result.upto ≡ 0 }
+{
+    if tiles == 0 { entry(VACANT, 0, 0) } else { entry(HELD, tiles, 0) }
+}
+
+/// `hc_begin_write`.
+pub(crate) fn begin_write(e: Entry, upto: u64) -> Entry
+    ensures nobody_else_uses_it { e.state ≢ 2 → result.state ≡ 2 → (e.state ≡ 0) ⊎ (e.state ≡ 1) }
+    ensures nothing_gained { result.tiles ≤ e.tiles }
+    ensures a_held_one_keeps_its_rows { e.state ≡ 1 → (result.state ≡ 2) × (result.tiles ≡ e.tiles) × (result.upto ≡ upto) }
+    ensures a_vacant_one_has_none { e.state ≡ 0 → (result.state ≡ 2) × (result.tiles ≡ 0) × (result.upto ≡ upto) }
+    ensures in_use_stays { ((e.state ≡ 2) ⊎ (e.state ≡ 3)) → (result.state ≡ e.state) × (result.tiles ≡ e.tiles) × (result.upto ≡ e.upto) }
+{
+    if e.state == VACANT {
+        return entry(WRITING, 0, upto);
+    }
+    if e.state == HELD { entry(WRITING, e.tiles, upto) } else { e }
+}
+
+/// `hc_end_write`: with the rows of `done` whole tiles in host memory.
+pub(crate) fn end_write(e: Entry, done: u64) -> Entry
+    ensures only_what_is_there { e.state ≡ 2 → (result.tiles ≤ e.tiles) ⊎ ((result.tiles ≤ done) × (result.tiles ≤ e.upto)) }
+    ensures nothing_lost { e.state ≡ 2 → e.tiles ≤ result.tiles }
+    ensures all_that_was_asked { e.state ≡ 2 → e.upto ≤ done → e.upto ≤ result.tiles }
+    ensures ended { e.state ≡ 2 → (result.state ≡ 0 → result.tiles ≡ 0) × (0 < result.tiles → result.state ≡ 1) × (result.state ≤ 1) }
+    ensures others_stay { e.state ≢ 2 → (result.state ≡ e.state) × (result.tiles ≡ e.tiles) × (result.upto ≡ e.upto) }
+{
+    if e.state != WRITING {
+        return e;
+    }
+    let new = if done < e.upto { done } else { e.upto };
+    of_tiles(if e.tiles < new { new } else { e.tiles })
+}
+
+/// `hc_begin_read`.
+pub(crate) fn begin_read(e: Entry) -> Entry
+    ensures only_a_whole_one { e.state ≢ 3 → result.state ≡ 3 → e.state ≡ 1 }
+    ensures reads { e.state ≡ 1 → (result.state ≡ 3) × (result.upto ≡ 0) }
+    ensures same_rows { result.tiles ≡ e.tiles }
+    ensures others_stay { e.state ≢ 1 → (result.state ≡ e.state) × (result.upto ≡ e.upto) }
+{
+    if e.state == HELD { entry(READING, e.tiles, 0) } else { e }
+}
+
+/// `hc_abort`: a copy failed.
+pub(crate) fn abort(e: Entry) -> Entry
+    ensures nothing_of_it_is_read { ((e.state ≡ 2) ⊎ (e.state ≡ 3)) → (result.state ≡ 0) × (result.tiles ≡ 0) }
+    ensures others_stay { e.state ≢ 2 → e.state ≢ 3 → (result.state ≡ e.state) × (result.tiles ≡ e.tiles) × (result.upto ≡ e.upto) }
+{
+    if e.state == WRITING || e.state == READING { entry(VACANT, 0, 0) } else { e }
+}
+
+/// `hc_read_done`: a restore ended, with every byte on the card (`ok`) or not.
+pub(crate) fn read_done(e: Entry, ok: bool) -> Entry
+    ensures whole { e.state ≡ 3 → ok ≡ true → (result.state ≡ 1) × (result.tiles ≡ e.tiles) }
+    ensures failed { ((e.state ≡ 2) ⊎ (e.state ≡ 3)) → ok ≡ false → (result.state ≡ 0) × (result.tiles ≡ 0) }
+    ensures nobody_else { e.state ≢ 3 → result.state ≡ 1 → e.state ≡ 1 }
+    ensures others_stay { e.state ≤ 1 → (result.state ≡ e.state) × (result.tiles ≡ e.tiles) × (result.upto ≡ e.upto) }
+    ensures a_write_goes_on { e.state ≡ 2 → ok ≡ true → (result.state ≡ 2) × (result.tiles ≡ e.tiles) × (result.upto ≡ e.upto) }
+{
+    if !ok {
+        return abort(e);
+    }
+    if e.state == READING { entry(HELD, e.tiles, 0) } else { e }
+}
+
+/// `hc_truncate`: the entry cut to `keep` tiles.
+pub(crate) fn truncate(e: Entry, keep: u64) -> Entry
+    ensures no_more { e.state ≡ 1 → (result.tiles ≤ keep) × (result.tiles ≤ e.tiles) }
+    ensures no_less { e.state ≡ 1 → (result.tiles ≡ keep) ⊎ (result.tiles ≡ e.tiles) }
+    ensures held_or_none { e.state ≡ 1 → (0 < result.tiles → result.state ≡ 1) × (result.tiles ≡ 0 → result.state ≡ 0) }
+    ensures others_stay { e.state ≢ 1 → (result.state ≡ e.state) × (result.tiles ≡ e.tiles) × (result.upto ≡ e.upto) }
+{
+    if e.state != HELD {
+        return e;
+    }
+    of_tiles(if e.tiles < keep { e.tiles } else { keep })
+}
+
+/// `hc_may_read`: whether a restore may read `tiles` tiles of it.
+pub(crate) fn may_read(e: Entry, tiles: u64) -> bool
+    ensures whole { result ≡ true → (e.state ≡ 1) × (tiles ≤ e.tiles) }
+    ensures each { e.state ≡ 1 → tiles ≤ e.tiles → result ≡ true }
+{
+    e.state == HELD && tiles <= e.tiles
+}
+
+/// `hc_pins` and `hc_busy`: whether the entry has to stay where it is, because somebody reads or writes it.
+pub(crate) fn in_use(e: Entry) -> bool
+    ensures those { result ≡ true → (e.state ≡ 2) ⊎ (e.state ≡ 3) }
+    ensures all_of_them { ((e.state ≡ 2) ⊎ (e.state ≡ 3)) → result ≡ true }
+{
+    e.state == WRITING || e.state == READING
+}
+
+/// Tiles from `lo` up to `hi`. None where `hi` is not past `lo`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Tiles {
+    pub(crate) lo: u64,
+    pub(crate) hi: u64,
+}
+
+/// `hc_clean_lo` and `hc_clean_hi`: the tiles of the card that are still an entry's, once a request wrote those from
+/// `from` up to `to`.
+pub(crate) fn clean_after(was: Tiles, from: u64, to: u64) -> Tiles
+    ensures none_that_was_written { (t : ℕ) → result.lo ≤ t → t < result.hi → (t < from) ⊎ (to ≤ t) }
+    ensures none_that_was_not { (t : ℕ) → result.lo ≤ t → t < result.hi → (was.lo ≤ t) × (t < was.hi) }
+    ensures untouched_stay { was.lo ≤ was.hi → was.hi ≤ from → from ≤ to → result.hi - result.lo ≡ was.hi - was.lo }
+    ensures untouched_stay_behind { was.lo ≤ was.hi → to ≤ was.lo → from ≤ to → result.hi - result.lo ≡ was.hi - was.lo }
+{
+    let below = if was.hi < from { was.hi } else { from };
+    let above = if was.lo < to { to } else { was.lo };
+    let lower = if was.lo <= below { below - was.lo } else { 0 };
+    let upper = if above <= was.hi { was.hi - above } else { 0 };
+    if lower < upper { Tiles { lo: above, hi: was.hi } } else { Tiles { lo: was.lo, hi: below } }
+}
+
+/// `hc_clean_join_lo` and `hc_clean_join_hi`: the same once a copy made those from `from` up to `to` the entry's.
+pub(crate) fn clean_with(was: Tiles, from: u64, to: u64) -> Tiles
+    ensures only_an_entrys {
+        (t : ℕ) → from ≤ to → was.lo ≤ was.hi → result.lo ≤ t → t < result.hi →
+        ((was.lo ≤ t) × (t < was.hi)) ⊎ ((from ≤ t) × (t < to))
+    }
+    ensures the_new_ones { (result.lo ≤ from) × (to ≤ result.hi) }
+{
+    if from <= was.hi && was.lo <= to {
+        Tiles { lo: if was.lo < from { was.lo } else { from }, hi: if was.hi < to { to } else { was.hi } }
+    } else {
+        Tiles { lo: from, hi: to }
+    }
+}
+
+/// `hc_written_lo` and `hc_written_hi`: the tiles that the rows from `resumed` up to `end` touch.
+pub(crate) fn written_tiles(resumed: u64, end: u64, tile: u64) -> Option<Tiles>
+    ensures every_row { (r : _) → result ≡ Some r → 0 < tile → (r.lo * tile ≤ resumed) × (end ≤ r.hi * tile) }
+    ensures no_more { (r : _) → result ≡ Some r → 0 < tile → (resumed < (r.lo + 1) * tile) × (r.hi * tile < end + tile) }
+    ensures none { result ≡ None → 18446744073709551615 < end + tile }
+{
+    if tile == 0 {
+        return Some(Tiles { lo: 0, hi: 0 });
+    }
+    let Some(up) = sum(end, tile - 1) else { return None };
+    Some(Tiles { lo: resumed / tile, hi: up / tile })
+}
+
+/// `hc_save_ok`: whether the rows of `upto` tiles may be copied off the card, with `held` rows written there.
+pub(crate) fn may_save(upto: u64, tile: u64, held: u64, cache: u64) -> u8
+    ensures only_rows_that_are_there { result ≡ 1 → (upto * tile ≤ held) × (upto ≤ cache) }
+    ensures each { upto * tile ≤ held → upto ≤ cache → result ≡ 1 }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < upto * tile }
+    ensures flag { result ≤ 2 }
+{
+    let Some(rows) = product(upto, tile) else { return 2 };
+    if rows <= held && upto <= cache { 1 } else { 0 }
+}
+
+pub(crate) const FITS: u8 = 0;
+pub(crate) const EVICT: u8 = 1;
+pub(crate) const REFUSE: u8 = 2;
+
+/// `hc_room`: what a save of `need` bytes does with `free` bytes free and `evictable` in entries that may leave.
+pub(crate) fn room(need: u64, free: u64, evictable: u64) -> u8
+    ensures fits { result ≡ 0 → need ≤ free }
+    ensures enough_leaves { result ≡ 1 → (free < need) × (need ≤ free + evictable) }
+    ensures too_much { result ≡ 2 → free + evictable < need }
+    ensures one { result ≤ 2 }
+{
+    if need <= free {
+        return FITS;
+    }
+    if need - free <= evictable { EVICT } else { REFUSE }
+}
+
+/// `hc_chain_step`: what is available under one more limit.
+pub(crate) fn under_limit(available: u64, limited: bool, limit: u64, used: u64) -> u64
+    ensures no_more { result ≤ available }
+    ensures inside_the_limit { limited ≡ true → used ≤ limit → used + result ≤ limit }
+    ensures past_the_limit { limited ≡ true → limit ≤ used → result ≡ 0 }
+    ensures no_less { (result ≡ available) ⊎ ((limited ≡ true) × ((used + result ≡ limit) ⊎ (limit < used))) }
+{
+    if !limited {
+        return available;
+    }
+    let left = if used <= limit { limit - used } else { 0 };
+    if available < left { available } else { left }
+}
+
+/// `hc_beside_pinned`, `hm_fresh` and `hm_left`: `all` without `part`, or nothing.
+pub(crate) fn without(all: u64, part: u64) -> u64
+    ensures rest { part ≤ all → result + part ≡ all }
+    ensures nothing { all ≤ part → result ≡ 0 }
+{
+    if part <= all { all - part } else { 0 }
+}
+
+/// `hc_take_now`: what a save may take without an eviction: of the budget's `free` bytes, as many as the host has
+/// `available` beside the `again` bytes that the save gave back.
+pub(crate) fn take_now(free: u64, available: u64, again: u64) -> u64
+    ensures inside_the_budget { result ≤ free }
+    ensures on_the_host { result ≤ available + again }
+    ensures all_of_it { (result ≡ free) ⊎ (result ≡ available + again) }
+{
+    if free <= again {
+        return free;
+    }
+    let more = free - again;
+    if more < available { free } else { again + available }
+}
+
+/// `hc_spares_return`: whether spare segments that this allocation cannot take go back to the system first.
+pub(crate) fn spares_return(need: u64, available: u64, again: u64, spare: u64) -> bool
+    ensures only_then { result ≡ true → (0 < spare) × (available + again < need) }
+    ensures each { 0 < spare → available + again < need → result ≡ true }
+{
+    spare > 0 && again < need && available < need - again
+}
+
+/// `hc_spare_credit`: the bytes of the spare segments that an allocation takes again.
+pub(crate) fn spare_credit(spare: u64, wanted: u64, each: u64) -> Option<u64>
+    ensures no_more_than_there_are { (r : ℕ) → result ≡ Some r → (r ≤ spare * each) × (r ≤ wanted * each) }
+    ensures all_of_them { (r : ℕ) → result ≡ Some r → (r ≡ spare * each) ⊎ (r ≡ wanted * each) }
+    ensures none { result ≡ None → (18446744073709551615 < spare * each) × (18446744073709551615 < wanted * each) }
+{
+    product(if spare < wanted { spare } else { wanted }, each)
+}
+
+/// `hc_save_need`: the bytes that a save adds to its entry.
+pub(crate) fn save_need(upto: u64, have: u64, tile_bytes: u64, kept: u64, saved: u64, state_bytes: u64, ring: bool, ring_bytes: u64) -> Option<u64>
+    ensures every_tile_and_state {
+        (r : ℕ) → result ≡ Some r → have ≤ upto → saved ≤ kept →
+        r + have * tile_bytes + saved * state_bytes ≥ upto * tile_bytes + kept * state_bytes
+    }
+    ensures ring_too { (r : ℕ) → result ≡ Some r → ring ≡ true → ring_bytes ≤ r }
+    ensures no_more {
+        (r : ℕ) → result ≡ Some r → have ≤ upto → saved ≤ kept →
+        r + have * tile_bytes + saved * state_bytes ≤ upto * tile_bytes + kept * state_bytes + ring_bytes
+    }
+    ensures none { result ≡ None → 18446744073709551615 < upto * tile_bytes + kept * state_bytes + ring_bytes }
+{
+    let Some(rows) = product(without(upto, have), tile_bytes) else { return None };
+    let Some(states) = product(without(kept, saved), state_bytes) else { return None };
+    let Some(both) = sum(rows, states) else { return None };
+    sum(both, if ring { ring_bytes } else { 0 })
+}
+
+/// `hc_restore_bytes`: the bytes that a restore copies to the card.
+pub(crate) fn restore_bytes(tiles: u64, tile_bytes: u64, state_bytes: u64, ring: bool, ring_bytes: u64) -> Option<u64>
+    ensures with_the_ring { (r : ℕ) → result ≡ Some r → ring ≡ true → r ≡ tiles * tile_bytes + state_bytes + ring_bytes }
+    ensures without_it { (r : ℕ) → result ≡ Some r → ring ≡ false → r ≡ tiles * tile_bytes + state_bytes }
+    ensures none { result ≡ None → 18446744073709551615 < tiles * tile_bytes + state_bytes + ring_bytes }
+{
+    let Some(rows) = product(tiles, tile_bytes) else { return None };
+    let Some(both) = sum(rows, state_bytes) else { return None };
+    sum(both, if ring { ring_bytes } else { 0 })
+}
+
+/// `hc_state_due`: whether a save copies the state at a kept position, with `above` positions further on and room for
+/// `cap` of them.
+pub(crate) fn state_due(saved: bool, at: u64, tiles: u64, above: u64, cap: u64) -> bool
+    ensures inside_the_rows { result ≡ true → at ≤ tiles }
+    ensures not_twice { result ≡ true → saved ≡ false }
+    ensures it_will_stay { result ≡ true → above < cap }
+    ensures each { saved ≡ false → at ≤ tiles → above < cap → result ≡ true }
+{
+    !saved && at <= tiles && above < cap
+}
+
+/// `hc_state_kept`: whether a state that a save copied is the entry's.
+pub(crate) fn state_kept(done: u64, all: u64, at: u64, tiles: u64) -> bool
+    ensures whole { result ≡ true → all ≤ done }
+    ensures inside_the_rows { result ≡ true → at ≤ tiles }
+    ensures each { all ≤ done → at ≤ tiles → result ≡ true }
+{
+    all <= done && at <= tiles
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_begin_write(e: &Entry, upto: u64, out: &mut Entry) {
+    *out = begin_write(*e, upto);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_end_write(e: &Entry, done: u64, out: &mut Entry) {
+    *out = end_write(*e, done);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_begin_read(e: &Entry, out: &mut Entry) {
+    *out = begin_read(*e);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_abort(e: &Entry, out: &mut Entry) {
+    *out = abort(*e);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_read_done(e: &Entry, ok: bool, out: &mut Entry) {
+    *out = read_done(*e, ok);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_truncate(e: &Entry, keep: u64, out: &mut Entry) {
+    *out = truncate(*e, keep);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_may_read(e: &Entry, tiles: u64) -> bool {
+    may_read(*e, tiles)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_in_use(e: &Entry) -> bool {
+    in_use(*e)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_clean_after(was: &Tiles, from: u64, to: u64, out: &mut Tiles) {
+    *out = clean_after(*was, from, to);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_clean_with(was: &Tiles, from: u64, to: u64, out: &mut Tiles) {
+    *out = clean_with(*was, from, to);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_written_tiles(resumed: u64, end: u64, tile: u64, out: &mut Tiles) -> bool {
+    match written_tiles(resumed, end, tile) {
+        Some(it) => {
+            *out = it;
+            true
+        }
+        None => false,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_may_save(upto: u64, tile: u64, held: u64, cache: u64) -> u8 {
+    may_save(upto, tile, held, cache)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_room(need: u64, free: u64, evictable: u64) -> u8 {
+    room(need, free, evictable)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_under_limit(available: u64, limited: bool, limit: u64, used: u64) -> u64 {
+    under_limit(available, limited, limit, used)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_without(all: u64, part: u64) -> u64 {
+    without(all, part)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_take_now(free: u64, available: u64, again: u64) -> u64 {
+    take_now(free, available, again)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_spares_return(need: u64, available: u64, again: u64, spare: u64) -> bool {
+    spares_return(need, available, again, spare)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_spare_credit(spare: u64, wanted: u64, each: u64) -> Num {
+    num(spare_credit(spare, wanted, each))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_save_need(upto: u64, have: u64, tile_bytes: u64, kept: u64, saved: u64, state_bytes: u64, ring: bool, ring_bytes: u64) -> Num {
+    num(save_need(upto, have, tile_bytes, kept, saved, state_bytes, ring, ring_bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_restore_bytes(tiles: u64, tile_bytes: u64, state_bytes: u64, ring: bool, ring_bytes: u64) -> Num {
+    num(restore_bytes(tiles, tile_bytes, state_bytes, ring, ring_bytes))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_state_due(saved: bool, at: u64, tiles: u64, above: u64, cap: u64) -> bool {
+    state_due(saved, at, tiles, above, cap)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_store_state_kept(done: u64, all: u64, at: u64, tiles: u64) -> bool {
+    state_kept(done, all, at, tiles)
+}

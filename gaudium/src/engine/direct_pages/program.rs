@@ -196,16 +196,18 @@ impl<'a, 'k> Pipeline<'a, 'k> {
         nodes.push(Node { op: Operation::Tpc(exp), after: vec![qk_id] });
 
         // V^T P^T with the channels as the rows, reading dense `[u.key_rows x live]` weights.
-        let pv = Fp32Gemm::new(
-            g.dim,
-            u.key_rows,
-            live,
-            BLayout::Kn,
-            bf(values_t, u.key_rows),
-            bf(weights, live),
-            Fp32Matrix::new(product.address(), product.bytes(), live),
-        )
-        .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, live))?;
+        let pv = crate::engine::direct_dense::preserve_qualified_short_rows(
+            Fp32Gemm::new(
+                g.dim,
+                u.key_rows,
+                live,
+                BLayout::Kn,
+                bf(values_t, u.key_rows),
+                bf(weights, live),
+                Fp32Matrix::new(product.address(), product.bytes(), live),
+            )
+            .map_err(|e| format!("value product {} x {} x {}: {e}", g.dim, u.key_rows, live))?,
+        );
         let pv = pv.with_tall_rows().unwrap_or(pv);
         self.held = Some((Operation::Fp32(pv), exp_id, slot));
         Ok(())

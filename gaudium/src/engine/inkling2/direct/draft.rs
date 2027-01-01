@@ -15,11 +15,11 @@ use super::lower::{self, Lowered};
 use super::plan::Plan;
 use super::prompt::Slot;
 use crate::engine::inkling2::{
-    ik_graph_ir, ik_linear,
+    ik_graph, ik_linear,
     mtp::{self, MtpConfig, MtpGeom, MtpPacker, MtpTap, StMtp, MTP_FILE},
     IkDims,
 };
-use crate::graph::{DataType as SynDataType, GraphBuilder};
+use crate::graph::{DataType, GraphBuilder};
 use crate::safetensors::SafetensorsStore;
 use g2cf_exec::arena::Span;
 use std::collections::BTreeMap;
@@ -82,7 +82,7 @@ pub(super) fn block(g: &MtpGeom, nch: u64, rows: u64, lanes: usize) -> Result<Lo
 
 /// The context of `rows` rows.
 pub(super) fn context(g: &MtpGeom, rows: u64) -> Result<Lowered> {
-    lowered(&mtp::build_ctx_graph_ir(g, rows, &[]))
+    lowered(&mtp::build_ctx_graph(g, rows, &[]))
 }
 
 /// The step of `rows` rows that a lane of load `p` takes alone over `nch` chunks, and the context of its rows
@@ -93,8 +93,8 @@ pub(super) fn step(g: &MtpGeom, d: &IkDims, p: &Plan, nch: u64, rows: u64) -> Re
 
 /// The fold of `rows` rows of the unembedding with the recurrent head's output map.
 pub(super) fn fold(g: &MtpGeom, rows: u64) -> Result<Lowered> {
-    let mut gb = ik_graph_ir(format!("g_ikd_fold_T{rows}"), &[]);
-    let u = gb.add_persistent_tensor("W_head", SynDataType::Bf16, &[g.c.hid, rows]);
+    let mut gb = ik_graph(format!("g_ikd_fold_T{rows}"), &[]);
+    let u = gb.add_persistent_tensor("W_head", DataType::Bf16, &[g.c.hid, rows]);
     let _ = ik_linear(&mut gb, u, "mtw_howT", g.c.hid, g.c.rank, rows, "mtw_fold");
     lowered(&gb)
 }
@@ -232,8 +232,8 @@ pub(super) mod tests {
                 for _ in 0..40 {
                     let k = pace.drafts(Some(&b), 7, 1000, &|_| (true, nch));
                     assert!(k == 0 || counts.contains(&k));
-                    pace.took(1, nch, k + 1, took(k));
-                    b.saw(k, kept.min(k as usize), Some(pace.spent(k + 1, [nch; 2])));
+                    let price = pace.charge(k + 1, [nch; 2], took(k));
+                    b.saw(k, kept.min(k as usize), Some(price));
                 }
                 // (a trial may fall on this very step)
                 b.saw(want, kept.min(want as usize), None);

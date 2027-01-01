@@ -5,6 +5,9 @@ import { gpu } from './gpu.js';
 import { fallback } from './fallback.js';
 import { clamp, sampledRows } from './trace.js';
 
+// How long a tab in view waits for the browser to give a lost WebGL context back.
+export const RESTORE_WAIT_MS = 2000;
+
 const $ = id => document.getElementById(id);
 const defaults = chip => ({yaw: chip ? .43 : .18, pitch: chip ? .69 : .22, zoom: 1});
 const move = (el, x, y, transform = '') => {
@@ -80,6 +83,7 @@ export function stage(pick, notify) {
   let backend, scene, frame, updateLabels, cam, layout, key;
   let pose = defaults(false), goal = {...pose};
   let paused = false, orbit = false, lost = false, visible = true;
+  let listeners, restoreTimer, renewed = false;
   let dirty = true, pending = 0, prevTime = 0, time = 1.5, orbitAngle = 0;
   let lastRatio = 0, missedAt = -Infinity, pressureUntil = 0;
   let waiting = false, pace = 1;
@@ -269,6 +273,8 @@ export function stage(pick, notify) {
   }
   function attach() {
     let start, dragged = false;
+    listeners = new AbortController();
+    const {signal} = listeners;
     const span = () => {
       const [a,b] = pointers.values();
       return Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);
@@ -280,7 +286,7 @@ export function stage(pick, notify) {
       setOrbit(false);
       dragged = pointers.size > 1;
       start = e;
-    });
+    },{ signal });
     canvas.addEventListener('pointermove',e => {
       const prev = pointers.get(e.pointerId);
       if (!prev) return;
@@ -292,40 +298,70 @@ export function stage(pick, notify) {
       goal.yaw = clamp(goal.yaw + (e.clientX-prev.clientX)*.004,-1.28,1.28);
       goal.pitch = clamp(goal.pitch + (e.clientY-prev.clientY)*.004,scene?.chip ? .16 : -.75,1.39);
       schedule();
-    });
+    },{ signal });
     canvas.addEventListener('pointerup',e => {
-      pointers.delete(e.pointerId);
+      if (!pointers.delete(e.pointerId)) return;
       if (dragged || !cam || !scene || pointers.size) return;
       const r = canvas.getBoundingClientRect();
       const id = hit(scene.blocks,cam,e.clientX-r.left,e.clientY-r.top);
       if (id != null) pick(id);
-    });
+    },{ signal });
     for (const event of ['pointercancel','lostpointercapture']) {
-      canvas.addEventListener(event,e => pointers.delete(e.pointerId));
+      canvas.addEventListener(event,e => pointers.delete(e.pointerId),{ signal });
     }
     canvas.addEventListener('wheel',e => {
       if (e.ctrlKey) return;
       e.preventDefault();
       zoom(Math.exp(clamp(-e.deltaY*.0015,-.25,.25)));
-    },{ passive:false });
-    canvas.addEventListener('dblclick',reset);
+    },{ passive:false, signal });
+    canvas.addEventListener('dblclick',reset,{ signal });
     canvas.addEventListener('webglcontextlost',e => {
       e.preventDefault();
       lost = true;
       status();
-    });
+      awaitRestore();
+    },{ signal });
     canvas.addEventListener('webglcontextrestored',() => {
       lost = false;
+      awaitRestore();
       init();
       invalidate();
-    });
+    },{ signal });
+  }
+  // The browser may never give a lost context back. The wait counts only while
+  // the tab is in view, since a hidden one shows nothing and may be throttled.
+  function awaitRestore() {
+    clearTimeout(restoreTimer);
+    if (lost && !document.hidden) restoreTimer = setTimeout(renew,RESTORE_WAIT_MS);
+  }
+  // One fresh WebGL canvas for each time the tab is in view. If that one is
+  // lost for good too, the flat canvas needs no context from the GPU.
+  function renew() {
+    if (renewed) { switchToCanvas(new Error('WebGL context lost again')); return; }
+    renewed = true;
+    replaceCanvas();
+    init();
+    invalidate();
+  }
+  // A canvas keeps its first kind of context, so a new one takes its place.
+  function replaceCanvas() {
+    const old = canvas;
+    listeners.abort();
+    pointers.clear();
+    lost = false;
+    clearTimeout(restoreTimer);
+    canvas = old.cloneNode(false);
+    old.replaceWith(canvas);
+    attach();
+    // Nothing draws on the old canvas any more: free its context now if it
+    // still works, or when it comes back late.
+    const release = () => old.getContext('webgl2')?.getExtension('WEBGL_lose_context')?.loseContext();
+    old.addEventListener('webglcontextrestored',release);
+    release();
   }
   function switchToCanvas(e) {
     if (e.message !== 'WebGL 2 unavailable') console.warn('Scene fallback',e);
-    const copy = canvas.cloneNode(false);
-    canvas.replaceWith(copy);
-    canvas = copy;
-    attach();
+    replaceCanvas();
     backend = fallback(canvas);
     status();
     invalidate();
@@ -346,7 +382,12 @@ export function stage(pick, notify) {
     visible = entry.isIntersecting;
     if (visible) { clock = 0; invalidate(); }
   }).observe($('stage'));
-  document.addEventListener('visibilitychange',() => { clock = 0; schedule(); });
+  document.addEventListener('visibilitychange',() => {
+    clock = 0;
+    if (document.hidden) renewed = false;
+    awaitRestore();
+    schedule();
+  });
   motion.addEventListener('change',schedule);
   $('plus').onclick = () => zoom(1.15);
   $('minus').onclick = () => zoom(1/1.15);

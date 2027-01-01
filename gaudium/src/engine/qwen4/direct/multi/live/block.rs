@@ -28,7 +28,7 @@ pub(super) fn readout_enabled(spec: &ModelSpec, flag: std::result::Result<String
 
 // TODO(proof #1217): only a route arena capacity error permits narrow tiles.
 // Session health and private reservation checks must still fail the load.
-fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
+pub(super) fn optional_routes<T>(allocation: Result<T>) -> Result<Option<T>> {
     match allocation {
         Ok(words) => Ok(Some(words)),
         Err(e) if e.downcast_ref() == Some(&g2cf_exec::arena::Error::Capacity) => Ok(None),
@@ -149,9 +149,10 @@ impl Block {
     }
 
     /// Prepares the block of the tile `plan` on the session's buffers. `drafted`: a drafter on the
-    /// card reads the prompts too.
+    /// card reads the prompts too. `None`: no room for its route words, and nothing was made. An error behind
+    /// them has released every program. The words and the windows of the kernels staged so far stay the session's.
     // TODO(proof #1217): a block is loaded whole or leaves no program behind.
-    pub(super) fn prepare(s: &mut Session<'_, '_>, plan: &RowsPlan, own: &Objects, drafted: bool) -> Result<Self> {
+    pub(super) fn prepare(s: &mut Session<'_, '_>, plan: &RowsPlan, own: &Objects, drafted: bool) -> Result<Option<Self>> {
         let block = Plan::with_readout(plan, own.parts, own.readout)?;
         let scratch = s.buf.scratch.span();
         if block.bytes > scratch.bytes() || s.settle.is_none() {
@@ -159,7 +160,7 @@ impl Block {
         }
         let model = s.buf.model.span();
         let words = s.pairs.iter().find(|p| p.plan.rows == plan.rows).ok_or("a prompt block without its tile")?.storage.span();
-        let routes = s.s.alloc_compact_routes(own.routes)?;
+        let Some(routes) = optional_routes(s.s.alloc_compact_routes(own.routes))? else { return Ok(None) };
         // TODO(proof #1217): the words of the other descriptors are zero before any
         // program reads them, and no publisher writes one.
         let clear = vec![0; usize::try_from(routes.bytes())?];
@@ -225,8 +226,10 @@ impl Block {
         match (uses, inputs) {
             (Ok(uses), Ok(inputs)) => {
                 let this = this(inputs, uses);
-                this.verify(s.s)?;
-                Ok(this)
+                match this.verify(s.s) {
+                    Ok(()) => Ok(Some(this)),
+                    Err(e) => super::super::cleanup::finish(Err(e), "release a prompt block", this.release(s.s)),
+                }
             }
             (Err(e), _) | (_, Err(e)) => {
                 super::super::cleanup::finish(Err(e), "release a prompt block", this(vec![], vec![]).release(s.s))
@@ -440,11 +443,7 @@ impl Session<'_, '_> {
             self.lease.before_program()?;
             prepare(self.s, &set, &section)
         };
-        let program = match make() {
-            Ok(program) => program,
-            Err(e) if short_of_pages(&e.to_string()) => return Ok(()),
-            Err(e) => return Err(e),
-        };
+        let Some(program) = if_room(make())? else { return Ok(()) };
         if let Err(e) = check_plan(&program, true).and_then(|_| Ok(self.s.verify_program(&program)?)) {
             return super::super::cleanup::finish(Err(e), "release block readout", self.s.release(program).map_err(Into::into));
         }

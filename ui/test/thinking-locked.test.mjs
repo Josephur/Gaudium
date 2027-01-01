@@ -13,19 +13,21 @@ const range = { min: 1, max: 3, default: 'auto', drafter: 'mtp', widths: [1, 2, 
 const drafts = { ...draftPlan(range, undefined, true), range };
 const none = () => {};
 
-test('Settings, Reasoning: thinking is locked with the reason, and open for every other model', async () => {
+test('Settings, Replies: thinking is locked with the reason, and open for every other model', async () => {
   const { SettingsDialog } = await import('../js/ui/dialogs.js');
-  const reasoning = async (can) => {
-    const root = await draw(SettingsDialog, { settings, set: none, onClose: none, props: props(can), methods: [], efforts: [], mcp: { servers: [] }, tab0: 'reasoning', drafts, onDrafts: none });
+  const replies = async (can) => {
+    const root = await draw(SettingsDialog, { settings, set: none, onClose: none, props: props(can), mcp: { servers: [] }, tab0: 'replies',
+      reply: { model: 'm', changed: [], onReset: none, methods: [], efforts: [], drafts, onDrafts: none } });
+    assert.equal(all(root, (e) => e.localName === 'select' && e.id === 's-drafts' || e.attrs.id === 's-drafts').length, 1, 'the draft tokens are there too');
     const [group] = all(root, (e) => e.attrs['aria-label'] === 'Thinking');
     return { buttons: all(group, (e) => e.localName === 'button'), says: group.parentNode.textContent };
   };
-  const locked = await reasoning(false);
+  const locked = await replies(false);
   assert.deepEqual(locked.buttons.map(off), [true, true]);
-  assert.ok(locked.says.includes(thinkingFixed(props(false))) && !locked.says.includes('enable_thinking'), locked.says);
-  const open = await reasoning(true);
+  assert.ok(locked.says.includes(thinkingFixed(props(false))) && !locked.says.includes('reasons before'), locked.says);
+  const open = await replies(true);
   assert.deepEqual(open.buttons.map(off), [false, false]);
-  assert.match(open.says, /enable_thinking: false/);
+  assert.match(open.says, /reasons before/);
 });
 
 test('Message box: the thinking chip is locked with the same reason', async () => {

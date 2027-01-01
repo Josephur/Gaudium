@@ -7,7 +7,15 @@ export const DEFAULTS = {
   effort: 'default',          // default | a level of the model's template (/props chat_template_caps.reasoning_effort_levels)
   showReasoning: 'stream',    // stream: open while it streams, then folds | always | never
   temperature: '', top_k: '', top_p: '', min_p: '', seed: '', max_tokens: '',
+  presence_penalty: '', frequency_penalty: '', repetition_penalty: '', thinking_budget: '',
+  format: 'text', schema: '', // text | json | schema (response_format), with the schema as typed
+  answers: '',                // answers to one message (`n`), each a branch ('': 1)
+  stop: '', bias: '',         // stop texts, one per line; token biases, "number value" per line
+  promptCache: 'on', coupled: 'on', draftTrunc: 'on', ignoreEos: 'off',
+  loopGuard: 'default', loopRepeats: '', loopTokens: '',   // default (the server's) | off | own
+  toolChoice: 'auto', parallelTools: 'on',
   method: 'default',          // gaudium_method: default (greedy -> engine greedy default, sampled -> sampled default) or a loaded run
+  byModel: {},                // the settings of a reply by model id (lib/options.js): values that differ from the ones above
   draftTokens: {},            // gaudium_draft_tokens by model id: 'auto', 'off', '3' or 'max:3'; no entry = the server's default (lib/drafts.js)
   sendReasoning: true,        // send earlier turns' reasoning back (the template re-renders it; prefix reuse matches)
   pdfMode: 'text',            // text | images
@@ -26,6 +34,7 @@ export const DEFAULTS = {
   insight: true,              // the panels of the NIC-core features, on a server that offers them (lib/insight.js)
   ghost: true,                // ghost drafts: the drafts of each speculative step in grey ahead of the reply, on a server that offers them (lib/ghost.js)
   xray: false,                // Brain Scan X-Ray mode: request top_logprobs, shade tokens by Shannon entropy, hover branches, click-to-fork, MoE routing overlay
+  xrayTop: '',                // the likeliest tokens X-Ray asks for at each place ('': 5)
   custom: '',                 // extra request JSON (merged last)
   mcpServers: [],             // [{id, name, url, headers, proxy, enabled, enabledTools, disabledTools}]
   allowedTools: [],           // tools that run without asking ("server/tool")

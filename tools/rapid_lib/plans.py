@@ -44,10 +44,10 @@ DIRECT = {"muse": (8192,1024), "gemma4": (4096,4096),
 # Keep checkpoint identity in captures even when two models use one adapter.
 ADAPTER = {name:name for name in DIRECT}
 ADAPTER.update({"gemma4-e4b":"gemma4", "gemma4-12b":"gemma4", "gemma4-31b":"gemma4",
-                "qwen3.6":"qwen3", "qwen3.8":"qwen3"})
+                "qwen3.6":"qwen3", "qwen3.8":"qwen3", "holo4-27b":"qwen3", "holo4-35b":"qwen3"})
 # The longest context each checkpoint is rated for. The engine's check of the actual load still decides.
 RATED = {"nano": 1 << 20, "flash": 1 << 20, "muse": 1 << 20, "inkling2": 1 << 20, "qwen4": 1 << 20,
-         "qwen3": 40960, "qwen3.6": 262144, "qwen3.8": 262144,
+         "qwen3": 40960, "qwen3.6": 262144, "qwen3.8": 262144, "holo4-27b": 262144, "holo4-35b": 262144,
          "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144}
 # Default context, maximum context, alignment.
 DIRECT = {name:(DIRECT[family][0], RATED[name], DIRECT[family][1]) for name,family in ADAPTER.items()}
@@ -61,12 +61,11 @@ GENERATE = 32
 WINDOW = 2
 LADDER = (8192, 32768, 65536, 131072, 249856, 524288)
 # Models whose runner can continue from a position the control kept. With the others every candidate fills the whole context.
-WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "qwen4")
-# The longest replay of each checkpoint that ran to its end on a card, and a longer one that was tried and did not.
+WINDOWS = ("nano", "flash", "qwen3", "qwen3.6", "qwen3.8", "holo4-27b", "holo4-35b", "qwen4")
+# The longest replay of each checkpoint that ran to its end on a card.
 # Evidence, not a limit: the plan says when a replay goes beyond it. The guide lists the sessions. Update both together.
 REPLAYED = {"nano": 1 << 20, "flash": 8192, "gemma4": 131072, "gemma4-e4b": 131072, "gemma4-12b": 262144, "gemma4-31b": 262144,
-            "muse": 262144, "inkling2": 262144, "qwen3": 40960, "qwen3.6": 8192, "qwen3.8": 262144, "qwen4": 262144}
-STOPPED = {"qwen4": (1 << 20, "the engine refused the load on the card for want of command pages (issue 748)")}
+            "muse": 262144, "inkling2": 262144, "qwen3": 40960, "qwen3.6": 8192, "qwen3.8": 262144, "qwen4": 1 << 20}
 # Prefill replays are long and steady. Decode replays are short and noisy, and cost little to repeat.
 SAMPLES = {"prefill": 5, "decode": 7}
 # Recorded single-card screens: these separated from the control most often, per phase.
@@ -77,6 +76,26 @@ FIRST = {"prefill": ("vector-first", "late", "alternate", "group", "unlock", "la
 
 # What a baseline may name. Everything it leaves out stays as the engine resolved it for the session.
 BASELINE = {"prefill": ("tile", "pipeline", "chain", "time"), "decode": ("time",)}
+
+
+def default_cards(model):
+    return 4 if model == "flash" else 1
+
+
+def default_model(cards):
+    return "flash" if (cards or 1) >= 4 else "nano"
+
+
+def default_rows(phase, model):
+    if phase == "decode":
+        return 1
+    return 32 if model == "qwen4" else 1024
+
+
+def default_prefix(phase, model):
+    if phase == "prefill":
+        return 0
+    return 32 if model == "qwen4" else 1024
 
 
 def baseline_option(text):
@@ -291,8 +310,12 @@ def validate_work(phase, rows, prefix, context, generate=None):
         raise ValueError(f"need at least {prefix+rows} tokens. Increase --context to a multiple of 1024")
 
 
-def machine_text(blob):
-    """Identify actual TPC instructions. Metadata and paths do not make distinct kernels."""
+def elf_text_section(blob):
+    return elf_section(blob, ".text")
+
+
+def elf_section(blob, wanted):
+    """Return raw bytes of the unique SHT_PROGBITS section with this name from a bounded little-endian ELF."""
     if (not 64 <= len(blob) <= 2 << 20 or blob[:4] != b"\x7fELF" or blob[4] not in (1, 2)
             or blob[5:7] != b"\x01\x01"):
         raise ValueError("expected a bounded little-endian ELF kernel object")
@@ -310,14 +333,41 @@ def machine_text(blob):
             raise ValueError("kernel section outside file")
         return name, kind, blob[start:start+length]
     strings = section(names)[2]
+    label = wanted.encode() + b"\0"
     found = []
     for i in range(count):
         name, kind = struct.unpack_from("<II", blob, off + i * size)
-        if strings[name:name+6] == b".text\0" and kind == 1:
+        if strings[name:name+len(label)] == label and kind == 1:
             found.append(section(i)[2])
     if len(found) != 1:
-        raise ValueError(f"expected exactly one .text section, found {len(found)}")
-    text = found[0]
+        raise ValueError(f"expected exactly one {wanted} section, found {len(found)}")
+    return found[0]
+
+
+def stale_s0(text):
+    """Where a load or store takes S0 right behind a load-unit move into it, or None.
+
+    The card then sees S0 as it was before the move and the simulator does not show it. This is
+    the rule of stale_s0 in gaudium/tests/direct_kernel_sources.rs.
+    """
+    moved = False
+    for at in range(0, len(text) - 31, 32):
+        lo, hi = (int.from_bytes(text[i:i+16], "little") for i in (at, at + 16))
+        # One instruction of an arithmetic and a memory half, or two of a half each.
+        if lo & 1 == 0:
+            halves = [0] if lo >> 2 & 63 == 0x22 else [hi]
+        else:
+            halves = [half if half & 3 == 3 else 0 for half in (lo, hi)]
+        for half in halves:
+            if moved and 0x40 in (half >> 2 & 255, half >> 45 & 255):
+                return at
+            moved = half >> 18 & 31 == 5 and half >> 10 & 255 == 0x40
+    return None
+
+
+def machine_text(blob):
+    """Identify actual TPC instructions. Metadata and paths do not make distinct kernels."""
+    text = elf_text_section(blob)
     size = len(text)
     if size == 0:
         raise ValueError(".text section is empty")
@@ -327,6 +377,10 @@ def machine_text(blob):
         raise ValueError(".text is 65,536 bytes (at the 64 KiB / 65,536 B cap; must be strictly < 65,536 B, trim at least 32 B)")
     if size % 32:
         raise ValueError(f".text size {size:,} bytes is not a multiple of 32-byte TPC instruction bundles")
+    at = stale_s0(text)
+    if at is not None:
+        raise ValueError(f".text reads S0 at {at:#x} right behind a load-unit move into it, where the card still has "
+                         "the old value. Use another register or put an instruction between them")
     return text
 
 
@@ -341,9 +395,9 @@ def kernel_files(obj, base):
     # Validate here so plan, prepare-only and live batches reject the same bad record.
     fields = obj["build"].split(maxsplit=3)
     if (len(fields) != 4 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", fields[0])
-            or not re.fullmatch(r"kernels/tpc/[\w.]+\.c", fields[1])
+            or not re.fullmatch(r"kernels/tpc/[\w.]+\.[cs]", fields[1])
             or fields[2] != "tpc-clang"):
-        raise ValueError(f"{target} needs a build record with the full engine commit, kernels/tpc/FILE.c "
+        raise ValueError(f"{target} needs a build record with the full engine commit, kernels/tpc/FILE.c or .s "
                          f"and tpc-clang command. Regenerate with tools/rapid kernel {target} SOURCE.c --out DIR")
     path = base / obj["object"]
     if path.stat().st_size > 2 << 20:
@@ -613,7 +667,4 @@ def replay_reach(model, rows):
         return None
     text = (f"NOT RUN ON A CARD AT THIS LENGTH. The longest replay of {model} that ran to its end filled {done:,} positions."
             if done else f"NO REPLAY OF {model} HAS RUN ON A CARD.")
-    tried = STOPPED.get(model)
-    if tried and rows >= tried[0]:
-        text += f" At {tried[0]:,} positions {tried[1]}."
     return text + " Take the first session at this length as a test of the tool, and file what fails as an issue."

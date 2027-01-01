@@ -12,9 +12,8 @@
 //! the rows inside the SwiGLU and in `gaudium_moe_wave_comb_fp8`, which also adds the residual.
 
 use crate::engine::direct_experts::Pass;
-use crate::mme::layout as fw;
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::{ops::u32_params, DataType as SynDataType, GraphBuilder, NodeId, TensorId};
+use crate::graph::{ops::u32_params, DataType, GraphBuilder, NodeId, TensorId};
 use crate::decisions as v;
 
 /// Maximum batch width `T` lowered through BF16 Wave MME (`T <= 64`).
@@ -87,7 +86,17 @@ pub fn mme_wave_sentinel_base(name: &str) -> Option<&str> {
     }
 }
 
-pub use crate::mme::layout::MME_WAVE_GC_SETTINGS;
+/// The settings a shared-wave graph carries, as part of its description and fingerprint: each `W12`/`W3` slot reads its
+/// own matrix from HBM, and no slice of it is shared with a slot that takes another expert.
+pub const MME_WAVE_GC_SETTINGS: &[(&str, &str)] = &[
+    ("SRAM_SLICER_SHARED_MME_INPUT_EXPANSION_ENABLED", "false"),
+    ("ENABLE_LB_CACHE_REUSED_SLICES", "false"),
+];
+
+/// Entries of one layer table at most.
+const MAX_TABLE_ENTRIES: u64 = 65536;
+/// The router entry of a slot without an expert.
+const ROUTER_SKIP_SENTINEL: u16 = 0xFFFF;
 
 /// Verified Wave MME geometry `(c, req_slots, wave_slots, n_waves, total_slots)` for one batch width `t`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,8 +219,8 @@ fn table_fits_checked(n_layers: u64, ne: u64) -> bool {
     v::mw_table_fits(
         n_layers,
         ne,
-        fw::MAX_TABLE_ENTRIES,
-        u64::from(fw::ROUTER_SKIP_SENTINEL),
+        MAX_TABLE_ENTRIES,
+        u64::from(ROUTER_SKIP_SENTINEL),
     )
 }
 
@@ -428,7 +437,7 @@ fn append_wave_moe_bf16_geom(
     let (_, meta_sec) = gb.mme_wave_sections();
     let meta = gb.add_tensor_in_section(
         format!("{lpfx}mme_meta"),
-        SynDataType::Int32,
+        DataType::Int32,
         &[8],
         meta_sec,
         meta_layer_idx * WAVE_META_STRIDE_BYTES,
@@ -443,17 +452,17 @@ fn append_wave_moe_bf16_geom(
     // multiplied with `transpose_b = true`.
     let w12_s0 = gb.get_or_add_persistent_tensor(
         format!("{wpfx}EW12_s0"),
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[hid, 2 * ef],
     );
     let w3_s0 = gb.get_or_add_persistent_tensor(
         format!("{wpfx}EW3_s0"),
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[ef, hid],
     );
 
-    let pos = gb.add_intermediate(format!("{lpfx}mw_pos"), SynDataType::Int32, &[ek, t]);
-    let scnt = gb.add_intermediate(format!("{lpfx}mw_scnt"), SynDataType::Int32, &[s]);
+    let pos = gb.add_intermediate(format!("{lpfx}mw_pos"), DataType::Int32, &[ek, t]);
+    let scnt = gb.add_intermediate(format!("{lpfx}mw_scnt"), DataType::Int32, &[s]);
     gb.add_node(
         "gaudium_moe_wave_plan",
         format!("{lpfx}mw_plan"),
@@ -462,7 +471,7 @@ fn append_wave_moe_bf16_geom(
         &u32_params(&[ne as u32, c as u32]),
     );
 
-    let xg2 = gb.add_intermediate(format!("{lpfx}mw_xg2"), SynDataType::Bf16, &[hid, s * c]);
+    let xg2 = gb.add_intermediate(format!("{lpfx}mw_xg2"), DataType::Bf16, &[hid, s * c]);
     gb.add_node(
         "gaudium_moe_mgather",
         format!("{lpfx}mw_gather"),
@@ -476,7 +485,7 @@ fn append_wave_moe_bf16_geom(
     // on TPC while guaranteeing zero dense MME ops interleave with Wave 0..W-1.
     let wave0_deps = (!dense_mme_before.is_empty()).then_some(dense_mme_before);
     let yb2 = if w == 1 {
-        let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), SynDataType::Bf16, &[hid, c, b]);
+        let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), DataType::Bf16, &[hid, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxg"), xg2, xg3);
         let (yb3, _) = append_single_wave_bf16(
             gb,
@@ -491,18 +500,18 @@ fn append_wave_moe_bf16_geom(
             b,
             wave0_deps,
         );
-        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), DataType::Bf16, &[hid, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ryb"), yb3, yb2);
         yb2
     } else {
-        let xg4 = gb.add_intermediate(format!("{lpfx}mw_xg4"), SynDataType::Bf16, &[hid, c, b, w]);
+        let xg4 = gb.add_intermediate(format!("{lpfx}mw_xg4"), DataType::Bf16, &[hid, c, b, w]);
         gb.op_reshape(format!("{lpfx}mw_rxg4"), xg2, xg4);
         let xg_w4: Vec<TensorId> = (0..w)
-            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_x4"), SynDataType::Bf16, &[hid, c, b, 1]))
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_x4"), DataType::Bf16, &[hid, c, b, 1]))
             .collect();
         gb.op_split(format!("{lpfx}mw_spx4"), xg4, &xg_w4, 3);
         let sc_parts: Vec<TensorId> = (0..w)
-            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_sc"), SynDataType::Int32, &[b]))
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_sc"), DataType::Int32, &[b]))
             .collect();
         gb.op_split(format!("{lpfx}mw_spsc"), scnt, &sc_parts, 0);
 
@@ -510,7 +519,7 @@ fn append_wave_moe_bf16_geom(
         let mut prev_w3: Vec<NodeId> = Vec::new();
         for wi in 0..w as usize {
             let wp = format!("{lpfx}mw_w{wi}_");
-            let xg3 = gb.add_intermediate(format!("{wp}xg3"), SynDataType::Bf16, &[hid, c, b]);
+            let xg3 = gb.add_intermediate(format!("{wp}xg3"), DataType::Bf16, &[hid, c, b]);
             gb.op_reshape(format!("{wp}rxg3"), xg_w4[wi], xg3);
             let wait_deps = if wi == 0 {
                 wave0_deps
@@ -531,13 +540,13 @@ fn append_wave_moe_bf16_geom(
                 wait_deps,
             );
             prev_w3 = w3_nodes;
-            let y4 = gb.add_intermediate(format!("{wp}y4"), SynDataType::Bf16, &[hid, c, b, 1]);
+            let y4 = gb.add_intermediate(format!("{wp}y4"), DataType::Bf16, &[hid, c, b, 1]);
             gb.op_reshape(format!("{wp}ry4"), yb3, y4);
             y_w4.push(y4);
         }
-        let yb4 = gb.add_intermediate(format!("{lpfx}mw_yb4"), SynDataType::Bf16, &[hid, c, b, w]);
+        let yb4 = gb.add_intermediate(format!("{lpfx}mw_yb4"), DataType::Bf16, &[hid, c, b, w]);
         gb.op_concat(format!("{lpfx}mw_cy4"), &y_w4, yb4, 3);
-        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), DataType::Bf16, &[hid, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ryb"), yb4, yb2);
         yb2
     };
@@ -568,29 +577,29 @@ fn append_single_wave_bf16(
     wait_prev_w3: Option<&[NodeId]>,
 ) -> (TensorId, Vec<NodeId>) {
     let x3: Vec<TensorId> = (0..b)
-        .map(|s| gb.add_intermediate(format!("{pfx}x3_{s}"), SynDataType::Bf16, &[hid, c, 1]))
+        .map(|s| gb.add_intermediate(format!("{pfx}x3_{s}"), DataType::Bf16, &[hid, c, 1]))
         .collect();
     gb.op_split(format!("{pfx}spx"), xg3, &x3, 2);
 
     let mut gu3: Vec<TensorId> = Vec::with_capacity(b as usize);
     let mut w12_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
     for (s, &x3s) in x3.iter().enumerate() {
-        let x2s = gb.add_intermediate(format!("{pfx}x2_{s}"), SynDataType::Bf16, &[hid, c]);
+        let x2s = gb.add_intermediate(format!("{pfx}x2_{s}"), DataType::Bf16, &[hid, c]);
         gb.op_reshape(format!("{pfx}rx_{s}"), x3s, x2s);
-        let gus = gb.add_intermediate(format!("{pfx}gu_{s}"), SynDataType::Bf16, &[2 * ef, c]);
+        let gus = gb.add_intermediate(format!("{pfx}gu_{s}"), DataType::Bf16, &[2 * ef, c]);
         let g_node = gb.op_gemm(format!("{pfx}w12_{s}"), x2s, w12_s0, gus, false, true);
         w12_nodes.push(g_node);
-        let gu3s = gb.add_intermediate(format!("{pfx}gu3_{s}"), SynDataType::Bf16, &[2 * ef, c, 1]);
+        let gu3s = gb.add_intermediate(format!("{pfx}gu3_{s}"), DataType::Bf16, &[2 * ef, c, 1]);
         gb.op_reshape(format!("{pfx}rgu_{s}"), gus, gu3s);
         gu3.push(gu3s);
     }
     if let Some(prev) = wait_prev_w3 {
         gb.add_dependencies(prev, &w12_nodes);
     }
-    let gu_cat = gb.add_intermediate(format!("{pfx}GU"), SynDataType::Bf16, &[2 * ef, c, b]);
+    let gu_cat = gb.add_intermediate(format!("{pfx}GU"), DataType::Bf16, &[2 * ef, c, b]);
     gb.op_concat(format!("{pfx}cgu"), &gu3, gu_cat, 2);
 
-    let act = gb.add_intermediate(format!("{pfx}ACT"), SynDataType::Bf16, &[ef, c, b]);
+    let act = gb.add_intermediate(format!("{pfx}ACT"), DataType::Bf16, &[ef, c, b]);
     gb.add_node(
         "gaudium_moe_wave_swiglu",
         format!("{pfx}sw"),
@@ -600,23 +609,23 @@ fn append_single_wave_bf16(
     );
 
     let a3: Vec<TensorId> = (0..b)
-        .map(|s| gb.add_intermediate(format!("{pfx}a3_{s}"), SynDataType::Bf16, &[ef, c, 1]))
+        .map(|s| gb.add_intermediate(format!("{pfx}a3_{s}"), DataType::Bf16, &[ef, c, 1]))
         .collect();
     gb.op_split(format!("{pfx}spa"), act, &a3, 2);
 
     let mut y3: Vec<TensorId> = Vec::with_capacity(b as usize);
     let mut w3_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
     for (s, &a3s) in a3.iter().enumerate() {
-        let a2s = gb.add_intermediate(format!("{pfx}a2_{s}"), SynDataType::Bf16, &[ef, c]);
+        let a2s = gb.add_intermediate(format!("{pfx}a2_{s}"), DataType::Bf16, &[ef, c]);
         gb.op_reshape(format!("{pfx}ra_{s}"), a3s, a2s);
-        let y2s = gb.add_intermediate(format!("{pfx}y2_{s}"), SynDataType::Bf16, &[hid, c]);
+        let y2s = gb.add_intermediate(format!("{pfx}y2_{s}"), DataType::Bf16, &[hid, c]);
         let w3_n = gb.op_gemm(format!("{pfx}w3_{s}"), a2s, w3_s0, y2s, false, true);
         w3_nodes.push(w3_n);
-        let y3s = gb.add_intermediate(format!("{pfx}y3_{s}"), SynDataType::Bf16, &[hid, c, 1]);
+        let y3s = gb.add_intermediate(format!("{pfx}y3_{s}"), DataType::Bf16, &[hid, c, 1]);
         gb.op_reshape(format!("{pfx}ry_{s}"), y2s, y3s);
         y3.push(y3s);
     }
-    let yb3 = gb.add_intermediate(format!("{pfx}Yb3"), SynDataType::Bf16, &[hid, c, b]);
+    let yb3 = gb.add_intermediate(format!("{pfx}Yb3"), DataType::Bf16, &[hid, c, b]);
     gb.op_concat(format!("{pfx}cy"), &y3, yb3, 2);
     (yb3, w3_nodes)
 }
@@ -732,7 +741,7 @@ fn append_wave_moe_fp8_with_mo(
     let (_, meta_sec) = gb.mme_wave_sections();
     let meta = gb.add_tensor_in_section(
         format!("{lpfx}mme_meta"),
-        SynDataType::Int32,
+        DataType::Int32,
         &[8],
         meta_sec,
         meta_layer_idx * WAVE_META_STRIDE_BYTES,
@@ -743,28 +752,28 @@ fn append_wave_moe_fp8_with_mo(
     // zero extra HBM) plus the full stacked per-channel F32 weight scale tables.
     let w12_s0 = gb.get_or_add_persistent_tensor(
         format!("{wpfx}EW12_s0"),
-        SynDataType::Fp8_143,
+        DataType::Fp8_143,
         &[hid, 2 * ef],
     );
     let w3_s0 = gb.get_or_add_persistent_tensor(
         format!("{wpfx}EW3_s0"),
-        SynDataType::Fp8_143,
+        DataType::Fp8_143,
         &[ef, hid],
     );
     let s12 = gb.get_or_add_persistent_tensor(
         format!("{wpfx}EW12_scale"),
-        SynDataType::Float,
+        DataType::Float,
         &[2 * ef, ne],
     );
     let s3 = gb.get_or_add_persistent_tensor(
         format!("{wpfx}EW3_scale"),
-        SynDataType::Float,
+        DataType::Float,
         &[hid, ne],
     );
 
-    let pos = gb.add_intermediate(format!("{lpfx}mw_pos"), SynDataType::Int32, &[ek, t]);
-    let scnt = gb.add_intermediate(format!("{lpfx}mw_scnt"), SynDataType::Int32, &[s]);
-    let sexp = gb.add_intermediate(format!("{lpfx}mw_sexp"), SynDataType::Int32, &[s]);
+    let pos = gb.add_intermediate(format!("{lpfx}mw_pos"), DataType::Int32, &[ek, t]);
+    let scnt = gb.add_intermediate(format!("{lpfx}mw_scnt"), DataType::Int32, &[s]);
+    let sexp = gb.add_intermediate(format!("{lpfx}mw_sexp"), DataType::Int32, &[s]);
     gb.add_node(
         "gaudium_moe_wave_plan_fp8",
         format!("{lpfx}mw_plan"),
@@ -773,8 +782,8 @@ fn append_wave_moe_fp8_with_mo(
         &u32_params(&[ne as u32, c as u32]),
     );
 
-    let xg8 = gb.add_intermediate(format!("{lpfx}mw_xg8"), SynDataType::Fp8_143, &[hid, s * c]);
-    let xs2 = gb.add_intermediate(format!("{lpfx}mw_xs2"), SynDataType::Float, &[1, s * c]);
+    let xg8 = gb.add_intermediate(format!("{lpfx}mw_xg8"), DataType::Fp8_143, &[hid, s * c]);
+    let xs2 = gb.add_intermediate(format!("{lpfx}mw_xs2"), DataType::Float, &[1, s * c]);
     gb.add_node(
         "gaudium_moe_wave_gather_fp8",
         format!("{lpfx}mw_gather"),
@@ -785,9 +794,9 @@ fn append_wave_moe_fp8_with_mo(
 
     let wave0_deps = (!dense_mme_before.is_empty()).then_some(dense_mme_before);
     let (yb2, as2, last_w3) = if w == 1 {
-        let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), SynDataType::Fp8_143, &[hid, c, b]);
+        let xg3 = gb.add_intermediate(format!("{lpfx}mw_xg3"), DataType::Fp8_143, &[hid, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxg"), xg8, xg3);
-        let xs3 = gb.add_intermediate(format!("{lpfx}mw_xs3"), SynDataType::Float, &[1, c, b]);
+        let xs3 = gb.add_intermediate(format!("{lpfx}mw_xs3"), DataType::Float, &[1, c, b]);
         gb.op_reshape(format!("{lpfx}mw_rxs"), xs2, xs3);
         let (yb3, as3, w3_nodes) = append_single_wave_fp8(
             gb,
@@ -805,20 +814,20 @@ fn append_wave_moe_fp8_with_mo(
             b,
             wave0_deps,
         );
-        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), DataType::Bf16, &[hid, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ryb"), yb3, yb2);
-        let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
+        let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), DataType::Float, &[1, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ras"), as3, as2);
         (yb2, as2, w3_nodes)
     } else {
         let xg4 =
-            gb.add_intermediate(format!("{lpfx}mw_xg4"), SynDataType::Fp8_143, &[hid, c, b, w]);
+            gb.add_intermediate(format!("{lpfx}mw_xg4"), DataType::Fp8_143, &[hid, c, b, w]);
         gb.op_reshape(format!("{lpfx}mw_rxg4"), xg8, xg4);
         let xg_w4: Vec<TensorId> = (0..w)
             .map(|wi| {
                 gb.add_intermediate(
                     format!("{lpfx}mw_w{wi}_x4"),
-                    SynDataType::Fp8_143,
+                    DataType::Fp8_143,
                     &[hid, c, b, 1],
                 )
             })
@@ -826,13 +835,13 @@ fn append_wave_moe_fp8_with_mo(
         gb.op_split(format!("{lpfx}mw_spx4"), xg4, &xg_w4, 3);
 
         let xs4 =
-            gb.add_intermediate(format!("{lpfx}mw_xs4"), SynDataType::Float, &[1, c, b, w]);
+            gb.add_intermediate(format!("{lpfx}mw_xs4"), DataType::Float, &[1, c, b, w]);
         gb.op_reshape(format!("{lpfx}mw_rxs4"), xs2, xs4);
         let xs_w4: Vec<TensorId> = (0..w)
             .map(|wi| {
                 gb.add_intermediate(
                     format!("{lpfx}mw_w{wi}_xs4"),
-                    SynDataType::Float,
+                    DataType::Float,
                     &[1, c, b, 1],
                 )
             })
@@ -840,12 +849,12 @@ fn append_wave_moe_fp8_with_mo(
         gb.op_split(format!("{lpfx}mw_spxs4"), xs4, &xs_w4, 3);
 
         let sc_parts: Vec<TensorId> = (0..w)
-            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_sc"), SynDataType::Int32, &[b]))
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_sc"), DataType::Int32, &[b]))
             .collect();
         gb.op_split(format!("{lpfx}mw_spsc"), scnt, &sc_parts, 0);
 
         let se_parts: Vec<TensorId> = (0..w)
-            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_se"), SynDataType::Int32, &[b]))
+            .map(|wi| gb.add_intermediate(format!("{lpfx}mw_w{wi}_se"), DataType::Int32, &[b]))
             .collect();
         gb.op_split(format!("{lpfx}mw_spse"), sexp, &se_parts, 0);
 
@@ -854,9 +863,9 @@ fn append_wave_moe_fp8_with_mo(
         let mut prev_w3: Vec<NodeId> = Vec::new();
         for wi in 0..w as usize {
             let wp = format!("{lpfx}mw_w{wi}_");
-            let xg3 = gb.add_intermediate(format!("{wp}xg3"), SynDataType::Fp8_143, &[hid, c, b]);
+            let xg3 = gb.add_intermediate(format!("{wp}xg3"), DataType::Fp8_143, &[hid, c, b]);
             gb.op_reshape(format!("{wp}rxg3"), xg_w4[wi], xg3);
-            let xs3 = gb.add_intermediate(format!("{wp}xs3"), SynDataType::Float, &[1, c, b]);
+            let xs3 = gb.add_intermediate(format!("{wp}xs3"), DataType::Float, &[1, c, b]);
             gb.op_reshape(format!("{wp}rxs3"), xs_w4[wi], xs3);
             let wait_deps = if wi == 0 {
                 wave0_deps
@@ -880,22 +889,22 @@ fn append_wave_moe_fp8_with_mo(
                 wait_deps,
             );
             prev_w3 = w3_nodes;
-            let y4 = gb.add_intermediate(format!("{wp}y4"), SynDataType::Bf16, &[hid, c, b, 1]);
+            let y4 = gb.add_intermediate(format!("{wp}y4"), DataType::Bf16, &[hid, c, b, 1]);
             gb.op_reshape(format!("{wp}ry4"), yb3, y4);
             y_w4.push(y4);
-            let a4 = gb.add_intermediate(format!("{wp}as4"), SynDataType::Float, &[1, c, b, 1]);
+            let a4 = gb.add_intermediate(format!("{wp}as4"), DataType::Float, &[1, c, b, 1]);
             gb.op_reshape(format!("{wp}ras4"), as3, a4);
             as_w4.push(a4);
         }
-        let yb4 = gb.add_intermediate(format!("{lpfx}mw_yb4"), SynDataType::Bf16, &[hid, c, b, w]);
+        let yb4 = gb.add_intermediate(format!("{lpfx}mw_yb4"), DataType::Bf16, &[hid, c, b, w]);
         gb.op_concat(format!("{lpfx}mw_cy4"), &y_w4, yb4, 3);
-        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), SynDataType::Bf16, &[hid, s * c]);
+        let yb2 = gb.add_intermediate(format!("{lpfx}mw_yb2"), DataType::Bf16, &[hid, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ryb"), yb4, yb2);
 
         let as_all4 =
-            gb.add_intermediate(format!("{lpfx}mw_as4"), SynDataType::Float, &[1, c, b, w]);
+            gb.add_intermediate(format!("{lpfx}mw_as4"), DataType::Float, &[1, c, b, w]);
         gb.op_concat(format!("{lpfx}mw_cas4"), &as_w4, as_all4, 3);
-        let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), SynDataType::Float, &[1, s * c]);
+        let as2 = gb.add_intermediate(format!("{lpfx}mw_as2"), DataType::Float, &[1, s * c]);
         gb.op_reshape(format!("{lpfx}mw_ras"), as_all4, as2);
         (yb2, as2, prev_w3)
     };
@@ -932,30 +941,30 @@ fn append_single_wave_fp8(
     wait_prev_w3: Option<&[NodeId]>,
 ) -> (TensorId, TensorId, Vec<NodeId>) {
     let x3: Vec<TensorId> = (0..b)
-        .map(|s| gb.add_intermediate(format!("{pfx}x3_{s}"), SynDataType::Fp8_143, &[hid, c, 1]))
+        .map(|s| gb.add_intermediate(format!("{pfx}x3_{s}"), DataType::Fp8_143, &[hid, c, 1]))
         .collect();
     gb.op_split(format!("{pfx}spx"), xg3, &x3, 2);
 
     let mut gu3: Vec<TensorId> = Vec::with_capacity(b as usize);
     let mut w12_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
     for (s, &x3s) in x3.iter().enumerate() {
-        let x2s = gb.add_intermediate(format!("{pfx}x2_{s}"), SynDataType::Fp8_143, &[hid, c]);
+        let x2s = gb.add_intermediate(format!("{pfx}x2_{s}"), DataType::Fp8_143, &[hid, c]);
         gb.op_reshape(format!("{pfx}rx_{s}"), x3s, x2s);
-        let gus = gb.add_intermediate(format!("{pfx}gu_{s}"), SynDataType::Bf16, &[2 * ef, c]);
+        let gus = gb.add_intermediate(format!("{pfx}gu_{s}"), DataType::Bf16, &[2 * ef, c]);
         let g_node = gb.op_gemm(format!("{pfx}w12_{s}"), x2s, w12_s0, gus, false, true);
         w12_nodes.push(g_node);
-        let gu3s = gb.add_intermediate(format!("{pfx}gu3_{s}"), SynDataType::Bf16, &[2 * ef, c, 1]);
+        let gu3s = gb.add_intermediate(format!("{pfx}gu3_{s}"), DataType::Bf16, &[2 * ef, c, 1]);
         gb.op_reshape(format!("{pfx}rgu_{s}"), gus, gu3s);
         gu3.push(gu3s);
     }
     if let Some(prev) = wait_prev_w3 {
         gb.add_dependencies(prev, &w12_nodes);
     }
-    let gu_cat = gb.add_intermediate(format!("{pfx}GU"), SynDataType::Bf16, &[2 * ef, c, b]);
+    let gu_cat = gb.add_intermediate(format!("{pfx}GU"), DataType::Bf16, &[2 * ef, c, b]);
     gb.op_concat(format!("{pfx}cgu"), &gu3, gu_cat, 2);
 
-    let act8 = gb.add_intermediate(format!("{pfx}ACT8"), SynDataType::Fp8_143, &[ef, c, b]);
-    let as3 = gb.add_intermediate(format!("{pfx}AS3"), SynDataType::Float, &[1, c, b]);
+    let act8 = gb.add_intermediate(format!("{pfx}ACT8"), DataType::Fp8_143, &[ef, c, b]);
+    let as3 = gb.add_intermediate(format!("{pfx}AS3"), DataType::Float, &[1, c, b]);
     gb.add_node(
         "gaudium_moe_wave_swiglu_fp8",
         format!("{pfx}sw"),
@@ -965,23 +974,23 @@ fn append_single_wave_fp8(
     );
 
     let a3: Vec<TensorId> = (0..b)
-        .map(|s| gb.add_intermediate(format!("{pfx}a3_{s}"), SynDataType::Fp8_143, &[ef, c, 1]))
+        .map(|s| gb.add_intermediate(format!("{pfx}a3_{s}"), DataType::Fp8_143, &[ef, c, 1]))
         .collect();
     gb.op_split(format!("{pfx}spa"), act8, &a3, 2);
 
     let mut y3: Vec<TensorId> = Vec::with_capacity(b as usize);
     let mut w3_nodes: Vec<NodeId> = Vec::with_capacity(b as usize);
     for (s, &a3s) in a3.iter().enumerate() {
-        let a2s = gb.add_intermediate(format!("{pfx}a2_{s}"), SynDataType::Fp8_143, &[ef, c]);
+        let a2s = gb.add_intermediate(format!("{pfx}a2_{s}"), DataType::Fp8_143, &[ef, c]);
         gb.op_reshape(format!("{pfx}ra_{s}"), a3s, a2s);
-        let y2s = gb.add_intermediate(format!("{pfx}y2_{s}"), SynDataType::Bf16, &[hid, c]);
+        let y2s = gb.add_intermediate(format!("{pfx}y2_{s}"), DataType::Bf16, &[hid, c]);
         let w3_n = gb.op_gemm(format!("{pfx}w3_{s}"), a2s, w3_s0, y2s, false, true);
         w3_nodes.push(w3_n);
-        let y3s = gb.add_intermediate(format!("{pfx}y3_{s}"), SynDataType::Bf16, &[hid, c, 1]);
+        let y3s = gb.add_intermediate(format!("{pfx}y3_{s}"), DataType::Bf16, &[hid, c, 1]);
         gb.op_reshape(format!("{pfx}ry_{s}"), y2s, y3s);
         y3.push(y3s);
     }
-    let yb3 = gb.add_intermediate(format!("{pfx}Yb3"), SynDataType::Bf16, &[hid, c, b]);
+    let yb3 = gb.add_intermediate(format!("{pfx}Yb3"), DataType::Bf16, &[hid, c, b]);
     gb.op_concat(format!("{pfx}cy"), &y3, yb3, 2);
     (yb3, as3, w3_nodes)
 }

@@ -173,7 +173,7 @@ def dspine_fp8_cache_key(name: str, src_bytes: bytes, n: int, k: int) -> str:
     """Compute the exact cache key of `DSpine::fp8_quantise` in `dspine.rs`.
 
     Matches `Sha256::update_str` (u64 LE len + UTF-8 bytes) and `update_u64` (u64 LE)
-    from `gaudium/card/src/synapse/recipe_cache.rs`.
+    from `gaudium/base/src/sha256.rs`.
     """
     h = hashlib.sha256()
     tag = b"gaudium-dspine-fp8-v1"

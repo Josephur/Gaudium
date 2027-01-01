@@ -91,8 +91,7 @@ fails when its stream differs from its reference or its answer lacks the case's 
 ## Running with Direct taps
 
 Direct vision rows run on the verified Direct-SCAL deployment selected from each checkpoint's
-metadata (`--h6` or `GAUDIUM_H6`) and never stage global Synapse firmware overrides
-(`--mme-firmware`, `--mme-buckets-v2`, `--nic-firmware`).
+metadata (`--h6` or `GAUDIUM_H6`).
 
 For a Qwen4 DFlash2 row, run the following command under an exclusive
 card lease without NIC tap flags. Use a new output directory for each run.

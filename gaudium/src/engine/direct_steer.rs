@@ -22,7 +22,7 @@ use crate::steer::Ask;
 #[cfg(test)]
 use crate::steer::Control;
 use crate::steer::{self, Mode, Source as SteerSource, Steering};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     packets::{dag::Operation, PacketError},

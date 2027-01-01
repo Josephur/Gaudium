@@ -863,13 +863,15 @@ pub(super) fn run_prompt(
     // The readouts of the features on the NIC cores (`server/insight.rs`): for a streamed
     // request that asks, on a server that offers them. They follow the reply's first generation.
     let insight_off = state.insight_off(idx);
-    let insight_tap = (stream_mode && insight::asked(val, insight_off.as_deref(), &m.id, m.spec.family))
-        .then(crate::nic::insight::InsightTap::new);
+    let disabled_taps = setup::disabled(state, idx);
+    let insight_tap = (stream_mode
+        && insight::asked_for(val, insight_off.as_deref(), &m.id, m.spec.family, disabled_taps))
+    .then(crate::nic::insight::InsightTap::new);
     // Steering: every generation runs with the request's own control, and the runs of one
     // generation (a reply resumed after its thinking budget) share its prompt's verdict.
     let turn_steer = turn_prefill::Steer::new(insight::steering_of(insight_off.as_deref(), &state.models[idx].id), steer_ask);
     let steer: Vec<crate::steer::Request> = (0..runs).map(|_| crate::steer::Request::new(steer_ask)).collect();
-    let insight_tokens = insight::wants_tokens(insight_off.as_deref(), &state.models[idx].id);
+    let insight_tokens = insight::wants_tokens_for(insight_off.as_deref(), &state.models[idx].id, disabled_taps);
     if insight_tap.is_some() {
         state.insight_ctx.lock().unwrap().begin(insight::Context { job: req_num, model: idx, ids: prompt_ids.clone() });
     }

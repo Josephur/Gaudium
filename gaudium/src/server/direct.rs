@@ -9,7 +9,7 @@ mod aliases;
 pub(super) use aliases::Route;
 pub(super) use aliases::ONE_QUEUE;
 pub(super) use aliases::{
-    admit, family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
+    family_of, install_selection, load_as_run, plan, run_managed_server, scales_to_come,
     scope_selection, scoped_selection_snapshot, selection_snapshot, settings, Refusal, Selection,
 };
 #[cfg(test)]
@@ -121,6 +121,14 @@ impl Comparison {
             Self::Aliases(routes) => routes.get(id).and_then(aliases::Route::options_off),
             _ => None,
         }
+    }
+
+    pub(super) fn no_spare_nic(&self, id: &str) -> bool {
+        matches!(
+            self,
+            Self::Aliases(routes)
+                if matches!(routes.get(id), Some(aliases::Route::NemoChonk { cards, profile: None, .. }) if cards.len() > 1)
+        )
     }
 }
 
@@ -296,7 +304,9 @@ pub fn run_direct_server(
     check_server(&cfg, flags, "--q4-direct", allowed)?;
     cfg.draft_step.check_direct_step_flags("Direct Qwen4")?;
     let model = &cfg.models[0];
-    let qcfg = super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0;
+    let qcfg = crate::nic::options::with_configured_for(&model.id, || {
+        super::engine_config_of(&cfg, &model.id, &model.dir, cfg.max_ctx).0
+    });
     crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
     if !h6.is_file()
         || nic
@@ -334,10 +344,10 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         options,
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        resident_bytes: {
+        resident_bytes: crate::nic::options::with_configured_for(&model.id, || {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
-            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())?
-        },
+            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())
+        })?,
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         resident_bytes: 0,
@@ -520,7 +530,7 @@ mod tests {
 }
 
 /// Single externally leased Direct model. The image tower runs in the SCAL owner's session, or
-/// on the host. The CPU decoder shares no Synapse runtime with that owner.
+/// on the host.
 pub fn run_dspine_server(
     mut cfg: ServerConfig, flags: &[&str], h6: PathBuf, nic: Option<PathBuf>,
 ) -> Result<(), String> {
@@ -556,14 +566,18 @@ pub fn run_dspine_server(
     if taps {
         aliases::choose_probes(&cfg, &model.id)?;
     }
-    let qcfg=super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0;
+    let qcfg=crate::nic::options::with_configured_for(&model.id, || {
+        super::engine_config_of(&cfg,&model.id,&model.dir,cfg.max_ctx).0
+    });
     crate::engine::direct_hbm::check_in_process_placement(&qcfg)?;
     // (a model without taps opens no NIC profile)
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     let nic=nic.and_then(|p| aliases::nic_profile_of(&cfg, &model.id, Some(p)));
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
-        let resident_bytes=crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())?;
+        let resident_bytes=crate::nic::options::with_configured_for(&model.id, || {
+            crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())
+        })?;
         super::run_server_with(cfg,Some(Comparison::DSpine{h6,nic,resident_bytes}))
     }
     #[cfg(not(all(target_os="linux",target_arch="x86_64")))]
