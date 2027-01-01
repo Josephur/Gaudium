@@ -33,6 +33,8 @@ pub struct Yarn {
 pub struct Trunk {
     pub family: u8,
     pub has_text_config: bool,
+    /// A MiniCPM-o file: the text decoder's fields are at its root, and `Spec::minicpm_o` is set.
+    pub minicpm_o: bool,
     pub tied: bool,
     pub norm_topk_prob: bool,
     pub has_vision: bool,
@@ -182,6 +184,19 @@ pub struct Gemma4 {
     pub audio_token_id: i32,
 }
 
+/// What a MiniCPM-o file says of the parts around its text decoder.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MiniCpmO {
+    pub(crate) version: Node,
+    pub canvas_positions: bool,
+    pub has_audio: bool,
+    pub has_speech: bool,
+    pub duplex_slots: bool,
+    pub audio_pool_step: u64,
+    pub audio_chunk_seconds: f64,
+}
+
 #[repr(C)]
 struct Answer {
     parsed: Parsed,
@@ -194,6 +209,7 @@ struct Answer {
     qwen4: Qwen4,
     muse_glimmer: MuseGlimmer,
     gemma4: Gemma4,
+    minicpm_o: MiniCpmO,
 }
 
 extern "C" {
@@ -212,6 +228,8 @@ pub enum Wrong {
     RopeType { older: bool, name: String },
     /// Nothing is wrong with it, but it is a `params.json` of NemoChonk, whose only reader is in Rust.
     NemoChonk,
+    /// A MiniCPM-o file around a text decoder nobody reads: the decoder's name.
+    MiniCpmOText(String),
 }
 
 /// What a file says. Of the parts for one family only that of its own means anything.
@@ -221,6 +239,7 @@ pub struct Spec<'a> {
     pub qwen4: Qwen4,
     pub muse_glimmer: MuseGlimmer,
     pub gemma4: Gemma4,
+    pub minicpm_o: MiniCpmO,
     input: Text<'a>,
     text: Vec<u8>,
     list: Vec<Node>,
@@ -258,6 +277,7 @@ impl<'a> Spec<'a> {
                 3 => return Err(Wrong::YarnFactor { older: a.older }),
                 4 => return Err(Wrong::YarnOriginal { older: a.older }),
                 6 => return Err(Wrong::NemoChonk),
+                7 => return Err(Wrong::MiniCpmOText(string(a.rope_type))),
                 _ => return Err(Wrong::RopeType { older: a.older, name: string(a.rope_type) }),
             }
             if a.n_list > list.capacity() {
@@ -267,7 +287,7 @@ impl<'a> Spec<'a> {
             }
             // SAFETY: as above.
             unsafe { list.set_len(a.n_list) };
-            return Ok(Self { trunk: a.trunk, inkling2: a.inkling2, qwen4: a.qwen4, muse_glimmer: a.muse_glimmer, gemma4: a.gemma4, input, text, list });
+            return Ok(Self { trunk: a.trunk, inkling2: a.inkling2, qwen4: a.qwen4, muse_glimmer: a.muse_glimmer, gemma4: a.gemma4, minicpm_o: a.minicpm_o, input, text, list });
         }
     }
 
@@ -298,6 +318,10 @@ impl<'a> Spec<'a> {
 
     pub fn model_type(&self) -> String {
         self.string(self.trunk.model_type)
+    }
+
+    pub fn minicpm_o_version(&self) -> String {
+        self.string(self.minicpm_o.version)
     }
 
     pub fn pooling(&self) -> String {

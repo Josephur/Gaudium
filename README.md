@@ -77,6 +77,7 @@ see [Features that are still missing](docs/outstanding-features.md) and [Upgradi
 | Qwen3 (dense) | Qwen3-8B, Qwen3-VL-Embedding-8B (text embeddings, Safetensors or GGUF) | BF16, FP8 (explicit `--precision` required for quantised GGUF; GGUF vision projector and other GGUF targets **incomplete**, #783) | DSpine (chat) | Safetensors embeddings only (GGUF vision projector **incomplete**, #783) | yes (chat lanes; embedding `--parallel N` splits context across slots) |
 | Gemma 4 | E2B, E4B, 12B (can miss facts in prompts above 131,072 tokens, [details](docs/quality.md#gemma-4-12b-facts-in-long-prompts)), 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
 | Inkling 2 | Inkling-2-Mini | BF16, or FP8 experts (`--precision hybrid-moe-fp8`) | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, without a drafter or with its own, with prefix reuse in every lane |
+| MiniCPM-o (**incomplete**, [state and issues](docs/minicpm-o.md)) | MiniCPM-o-5_5: its text decoder only, host-tested, not yet run on a card | BF16, FP8 | none yet (#1559) | not yet (#1560; video #1562, audio #1561, speech #1563, duplex #1564) | no: one slot (#1559) |
 
 Notes:
 
@@ -86,6 +87,11 @@ Notes:
   Both omit the MTP weights. Use `--chat` for the checkpoint's prompt. A client supplies screenshots
   and tool definitions and handles the returned actions. Host tests cover both models. Card checks
   are pending.
+- **MiniCPM-o 5.5.** Support is **incomplete**: the text decoder of
+  [MiniCPM-o-5_5](https://huggingface.co/openbmb/MiniCPM-o-5_5) loads on the Qwen3.6 path and is
+  served as text on one slot. Pictures (#1560), audio (#1561), video (#1562), speech (#1563), the
+  duplex mode (#1564), several slots and drafters (#1559) are missing and refused with their
+  issue. Host tests cover it. Card checks are pending. [What works and what does not](docs/minicpm-o.md).
 - **Context.** Up to 256K positions on the Qwen3-family models that support it. A Qwen4 MoE
   model serves any context up to its native 1,048,576 tokens that the card's memory holds, with
   or without a drafter (`--model-ctx <id>=<N>`): the block selection ranks up to 2,490,368

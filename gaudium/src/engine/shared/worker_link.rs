@@ -54,6 +54,8 @@ pub(in crate::engine) struct Link {
     pub(in crate::engine) write: BufWriter<UnixStream>,
     /// Token ids of the served model, and values of a full row.
     pub(in crate::engine) vocab: usize,
+    /// The card holds rows behind those tokens ([`Link::set_vocab`]).
+    tail: bool,
     wait: Wait,
 }
 
@@ -79,6 +81,7 @@ impl Link {
             read: BufReader::new(crate::engine::direct_left::PeerSocket::new(socket.try_clone()?)),
             write: BufWriter::new(socket),
             vocab: VOCAB,
+            tail: false,
             wait: Wait::default(),
         })
     }
@@ -98,15 +101,23 @@ impl Link {
     pub(in crate::engine) fn stay_awake(&mut self, on: bool) {
         self.wait = Wait::new(on);
     }
-    /// Both ends of the link serve a model of `vocab` token ids.
+    /// Both ends of the link serve a model of `tokens` token ids, whose vocabulary matrices have
+    /// `rows` rows on the card: an id or a row that crosses the link is of the tokens alone.
     // TODO(proof #1217): both ends take the vocabulary from one checkpoint, before a token
     // or a row crosses the link.
-    pub(in crate::engine) fn set_vocab(&mut self, vocab: u64) -> io::Result<()> {
-        self.vocab = usize::try_from(vocab).ok().filter(|v| (1..=1 << 20).contains(v)).ok_or_else(|| bad("invalid worker vocabulary"))?;
+    pub(in crate::engine) fn set_vocab(&mut self, tokens: u64, rows: u64) -> io::Result<()> {
+        let tokens = usize::try_from(tokens).ok().filter(|v| (1..=1 << 20).contains(v) && *v as u64 <= rows);
+        self.vocab = tokens.ok_or_else(|| bad("invalid worker vocabulary"))?;
+        self.tail = (self.vocab as u64) < rows;
         Ok(())
     }
     pub(in crate::engine) fn vocab(&self) -> usize {
         self.vocab
+    }
+    /// Whether the card holds rows behind the tokens: its sampler weighs them too, so the parent
+    /// draws every sampled request of such a model from the tokens' scores.
+    pub(in crate::engine) fn tail(&self) -> bool {
+        self.tail
     }
     pub(in crate::engine) fn socket(&self) -> &UnixStream {
         self.read.get_ref()

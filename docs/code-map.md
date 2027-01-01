@@ -725,6 +725,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `sides.rs`: Both sides of the convolution rows of the recurrent layers
 - `step.rs`: Lower the actual target/verify graph
 - `stream.rs`: The bytes of a Qwen3 load on their way to the card: weights, scales and tables
+- `tail_card.rs`: On the card: the pick of the best score among the tokens of a vocabulary of no whole blocks, whatever the rows behind them hold
 
 ### `gaudium/src/engine/qwen3/direct/batch/`
 
@@ -2358,6 +2359,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `lm-head-fp8.md`: Opt-in FP8 readout matrix (`--lm-head`)
 - `mcp-proxy-https.md`: The MCP proxy and HTTPS
 - `mind-reader.md`: Mind reader (`--mind-reader`)
+- `minicpm-o.md`: MiniCPM-o 5.5
 - `module-ownership.md`: Module ownership checks
 - `nic-cores.md`: Work on the idle NIC cores
 - `observatory.md`: Direct inference observatory

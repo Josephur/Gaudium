@@ -89,6 +89,36 @@ impl<'a> WeightPacker<'a> {
             .map_err(|e| format!("read '{name}': {e}"))
     }
 
+    /// The vocabulary matrix `name` as the card holds it: the checkpoint's rows, one per token, and
+    /// zeros in the rows that fill the last block of 128 of a model whose tokens are no whole blocks
+    /// ([`ModelSpec::tokens`]). A model whose tokens are whole blocks gets the checkpoint's bytes as
+    /// they are.
+    // TODO(proof #1217): the matrix has `vocab * hidden * 2` bytes, of which the first
+    // `tokens * hidden * 2` are the checkpoint's and the others zero.
+    fn vocab_rows(&self, name: &str) -> Result<Cow<'a, [u8]>, String> {
+        let m = self.spec;
+        let raw = self.raw_bytes(name)?;
+        let row = usize::try_from(m.hidden).ok().and_then(|h| h.checked_mul(2));
+        let size = |rows: u64| usize::try_from(rows).ok().and_then(|r| r.checked_mul(row?));
+        let (Some(have), Some(want)) = (size(m.tokens), size(m.vocab)) else {
+            return Err(format!("'{name}': {} rows of {} do not fit an address", m.vocab, m.hidden));
+        };
+        if raw.len() != have || want < have {
+            return Err(format!(
+                "'{name}' has {} bytes, {} tokens of {} need {have}",
+                raw.len(),
+                m.tokens,
+                m.hidden
+            ));
+        }
+        if want == have {
+            return Ok(raw);
+        }
+        let mut all = raw.into_owned();
+        all.resize(want, 0);
+        Ok(Cow::Owned(all))
+    }
+
     /// [`Self::raw_bytes`] when they sit in the mapping as they are; `None` when they would have
     /// to be produced.
     fn mapped_bytes(&self, name: &str) -> Result<Option<&'a [u8]>, String> {
@@ -187,7 +217,6 @@ impl<'a> WeightPacker<'a> {
         let m = self.spec;
         let hid = m.hidden;
         let inter = m.intermediate;
-        let vocab = m.vocab;
         let nh = m.n_heads;
         let nkv = m.n_kv_heads;
         let dh = m.head_dim;
@@ -197,17 +226,17 @@ impl<'a> WeightPacker<'a> {
         match name {
             "embed_table" => {
                 let (full, t) = self.tensor_ref("embed_tokens.weight")?;
-                self.need_bf16(&full, t, vocab, Some(hid))?;
-                return Ok(self.raw_bytes(&full)?);
+                self.need_bf16(&full, t, m.tokens, Some(hid))?;
+                return self.vocab_rows(&full);
             }
             "W_lm" => {
-                let full = "lm_head.weight";
+                let full = m.head_tensor.as_str();
                 let t = self
                     .store
                     .get(full)
                     .map_err(|e| format!("missing safetensors weight '{full}': {e}"))?;
-                self.need_bf16(full, t, vocab, Some(hid))?;
-                return Ok(self.raw_bytes(full)?);
+                self.need_bf16(full, t, m.tokens, Some(hid))?;
+                return self.vocab_rows(full);
             }
             "w_final" => {
                 let (full, t) = self.tensor_ref("norm.weight")?;
@@ -587,6 +616,51 @@ mod tests {
             .unwrap()
             .is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The vocabulary matrices of a MiniCPM-o file whose tokens fill no whole blocks of 128: read
+    /// under the names the file saves them with, with rows of zeros behind the tokens.
+    #[test]
+    fn a_wrapped_file_of_no_whole_blocks_packs_zero_rows() {
+        let full = ModelSpec::from_config_json(include_str!("../../tests/data/minicpm-o-5_5.json")).unwrap();
+        assert_eq!((full.text_prefix.as_str(), full.head_tensor.as_str()), ("llm.model.", "llm.lm_head.weight"));
+        let (hid, tokens, vocab) = (64u64, 300u64, 384u64);
+        let spec = ModelSpec { hidden: hid, tokens, vocab, ..full };
+        let bytes = |rows: u64, seed: u8| -> Vec<u8> {
+            (0..rows * hid * 2).map(|i| (i as u8).wrapping_mul(29).wrapping_add(seed) | 1).collect()
+        };
+        let store_of = |tag: &str, rows: u64| {
+            let dir = std::env::temp_dir().join(format!("gaudium-vocab-{tag}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let image = st_image(&[
+                ("llm.model.embed_tokens.weight", "BF16", vec![rows, hid], bytes(rows, 1)),
+                ("llm.lm_head.weight", "BF16", vec![rows, hid], bytes(rows, 2)),
+                ("llm.model.norm.weight", "BF16", vec![hid], bytes(1, 3)),
+            ]);
+            std::fs::write(dir.join("model.safetensors"), image).unwrap();
+            (SafetensorsStore::open(&dir).unwrap(), dir)
+        };
+        let (store, dir) = store_of("tokens", tokens);
+        let packer = WeightPacker::new(&store, &spec);
+        let (have, want) = ((tokens * hid * 2) as usize, (vocab * hid * 2) as usize);
+        for (name, seed) in [("embed_table", 1), ("W_lm", 2)] {
+            let m = packer.pack_weight(name).unwrap();
+            assert_eq!(m.len(), want, "{name}");
+            assert!(m[..have] == bytes(tokens, seed)[..], "{name}: the checkpoint's rows");
+            assert!(m[have..].iter().all(|&b| b == 0), "{name}: zeros behind them");
+        }
+        assert!(packer.pack_weight("w_final").unwrap().as_ref() == &bytes(1, 3)[..]);
+        // a file with a row for every row of the card is not this model's
+        let (other, other_dir) = store_of("rows", vocab);
+        let e = WeightPacker::new(&other, &spec).pack_weight("embed_table").unwrap_err();
+        assert!(e.contains("expected [300, 64]"), "{e}");
+        // whole blocks: the file's bytes as they are
+        let whole = ModelSpec { tokens: vocab, ..spec.clone() };
+        let m = WeightPacker::new(&other, &whole).pack_weight("W_lm").unwrap();
+        assert!(matches!(m, Cow::Borrowed(_)) && m.as_ref() == &bytes(vocab, 2)[..]);
+        for d in [dir, other_dir] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]

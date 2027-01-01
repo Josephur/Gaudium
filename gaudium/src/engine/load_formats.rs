@@ -25,6 +25,8 @@ use Support::{Built, Never, NotYet};
 const ALL_FORMATS: u32 = 447;
 const INKLING: u32 = 425;
 const GEMMA: u32 = 424;
+/// The issue of the readout that keeps the rows behind a vocabulary out of a reply.
+const TAIL: u32 = 1559;
 /// The most lanes of a Qwen3.6 that routes experts.
 // TODO(proof #1217): the limit of its engine's admission.
 pub(crate) const ROUTED_LANES: u64 = 8;
@@ -38,11 +40,14 @@ pub struct Shape {
     pub lanes: u64,
     /// The load embeds texts and writes none.
     pub embeds: bool,
+    /// The model's tokens fill no whole blocks of 128, so the card holds rows behind its vocabulary
+    /// (`ModelSpec::tokens`).
+    pub tail: bool,
 }
 
 impl Shape {
     pub fn of(spec: &ModelSpec, lanes: u64, embeds: bool) -> Self {
-        Self { family: spec.family, experts: spec.is_moe(), lanes, embeds: embeds || spec.is_embedding }
+        Self { family: spec.family, experts: spec.is_moe(), lanes, embeds: embeds || spec.is_embedding, tail: spec.tokens < spec.vocab }
     }
 }
 
@@ -213,6 +218,9 @@ pub fn weights(shape: &Shape, format: Weights) -> Support {
         (Weights::LowBit, Inkling2 | NemoChonk) => Never("This model's file is read as it is: its experts are low-bit already."),
         (Weights::LowBit, _) => NotYet(0, "Files in 2 to 8 bits (GGUF, AutoRound) are not supported yet."),
         (Weights::Bf16 | Weights::Fp8, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model runs on 1 to 8 slots only so far."),
+        (Weights::Bf16 | Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe) if shape.tail && (shape.lanes > 1 || shape.embeds) => {
+            NotYet(TAIL, "A model whose tokens fill no whole blocks of 128 writes text on one slot only so far.")
+        }
         (Weights::Bf16, _) => Built,
         (Weights::Fp8, Inkling2) => NotYet(INKLING, "Only the experts can be FP8 so far, not the other matrices."),
         (Weights::Fp8, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer | Gemma4 | NemoChonk) => Built,
@@ -264,6 +272,9 @@ pub fn drafter(shape: &Shape, kind: Kind, own: bool) -> Support {
         return Never("An embedding model writes no text, so there is nothing to draft.");
     }
     match (kind, shape.family) {
+        (Kind::DFlash2 | Kind::DSpine, Qwen3 | Qwen35Dense | Qwen35Moe) if shape.tail => {
+            NotYet(TAIL, "A model whose tokens fill no whole blocks of 128 runs without a drafter so far.")
+        }
         (Kind::DFlash2, Qwen35Moe) if shape.lanes > ROUTED_LANES => NotYet(ALL_FORMATS, "This model drafts on 1 to 8 slots only so far."),
         (Kind::DFlash2 | Kind::DSpine, NemoChonk) => NotYet(ALL_FORMATS, "Direct NemoChonk drafts with its own MTP head only."),
         (Kind::DFlash2, Qwen3 | Qwen35Dense | Qwen35Moe | Qwen4Moe | MuseGlimmer) => Built,
@@ -502,7 +513,7 @@ mod tests {
 
     #[test]
     fn qwen38_card_evidence_depends_on_the_drafter_output_layer_and_slots() {
-        let mut shape = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false };
+        let mut shape = Shape { family: ModelFamily::Qwen35Dense, experts: false, lanes: 1, embeds: false, tail: false };
         let spine = Loaded { head_fp8: true, weights: Weights::Fp8, cache: Cache::Bf16Fp8, drafter: Some(Kind::DSpine), draft_fp8: Some(true) };
         assert!(ran_on_card(&shape, &spine));
         shape.lanes = 4;
@@ -520,7 +531,7 @@ mod tests {
             (ModelFamily::Qwen3, Cache::Bf16Fp8, Kind::DSpine, true),
             (ModelFamily::Qwen3, Cache::Bf16Fp8, Kind::DSpine, false),
         ] {
-            let shape = Shape { family, experts: family == ModelFamily::Qwen35Moe, lanes: 1, embeds: false };
+            let shape = Shape { family, experts: family == ModelFamily::Qwen35Moe, lanes: 1, embeds: false, tail: false };
             for head_fp8 in [false, true] {
                 let load = Loaded { head_fp8, weights: Weights::Fp8, cache, drafter: Some(kind), draft_fp8: Some(draft) };
                 assert!(ran_on_card(&shape, &load), "{family:?}, output layer in FP8: {head_fp8}, drafter in FP8: {draft}");
@@ -533,7 +544,7 @@ mod tests {
         let all = RECORDED.into_iter().map(|r| (false, r)).chain(RECORDED_FP8_HEAD.into_iter().map(|r| (true, r)));
         for (i, (head_fp8, (family, experts, w, c, kind, fp8, seen))) in all.enumerate() {
             for lanes in [1, 4].into_iter().filter(|n| seen & if *n > 1 { 2 } else { 1 } != 0) {
-                let shape = Shape { family, experts, lanes, embeds: false };
+                let shape = Shape { family, experts, lanes, embeds: false, tail: false };
                 let mut all = vec![weights(&shape, w), cache(&shape, c, w)];
                 all.extend(kind.map(|k| drafter(&shape, k, true)));
                 all.extend(kind.zip(fp8).and_then(|(k, fp8)| draft_format(&shape, k, fp8, w)));
@@ -542,7 +553,7 @@ mod tests {
             }
         }
         // a run with one output layer says nothing of the other
-        let shape = Shape { family: ModelFamily::MuseGlimmer, experts: false, lanes: 1, embeds: false };
+        let shape = Shape { family: ModelFamily::MuseGlimmer, experts: false, lanes: 1, embeds: false, tail: false };
         let muse = |head_fp8| Loaded { head_fp8, weights: Weights::Fp8, cache: Cache::Bf16Fp8, drafter: Some(Kind::DFlash2), draft_fp8: Some(true) };
         assert!(ran_on_card(&shape, &muse(false)) && !ran_on_card(&shape, &muse(true)));
     }
@@ -556,7 +567,7 @@ mod tests {
         use crate::engine::nemochonk::spec::tests::flash_spec_for_tests;
         use WeightPrecision as P;
         let spec = flash_spec_for_tests();
-        let shape = Shape { family: ModelFamily::NemoChonk, experts: true, lanes: 1, embeds: false };
+        let shape = Shape { family: ModelFamily::NemoChonk, experts: true, lanes: 1, embeds: false, tail: false };
         for (word, called) in [(P::Auto, Weights::Bf16), (P::Bf16, Weights::Bf16), (P::HybridMoeFp8, Weights::Fp8Experts), (P::Fp8, Weights::Fp8), (P::Fp8All, Weights::Fp8)] {
             let (formats, _) = StageFormats::of_load(&spec, word, FormatSettings::default()).unwrap();
             assert_eq!(nemochonk_weights(&formats), called, "{word:?}");
@@ -639,9 +650,10 @@ mod tests {
     /// A reason is a sentence of its own for the owner: short, and without a flag or a word of the code.
     #[test]
     fn every_refusal_says_why_in_plain_words() {
-        let of = |f: ModelFamily, experts, lanes, embeds| Shape { family: f, experts, lanes, embeds };
+        let of = |f: ModelFamily, experts, lanes, embeds| Shape { family: f, experts, lanes, embeds, tail: false };
         for family in FAMILIES {
-            for shape in [of(family, false, 1, false), of(family, true, 1, false), of(family, false, 4, false), of(family, false, 1, true)] {
+            let tail = |lanes| Shape { tail: true, ..of(family, family == ModelFamily::Qwen35Moe, lanes, false) };
+            for shape in [of(family, false, 1, false), of(family, true, 1, false), of(family, false, 4, false), of(family, false, 1, true), tail(1), tail(4)] {
                 let mut all: Vec<Support> = Weights::ALL.iter().map(|&w| weights(&shape, w)).collect();
                 all.extend(Cache::ALL.iter().flat_map(|&c| Weights::ALL.map(|w| cache(&shape, c, w))));
                 all.extend(Kind::ALL.iter().flat_map(|&k| [drafter(&shape, k, false), drafter(&shape, k, true)]));
@@ -656,6 +668,29 @@ mod tests {
         }
     }
 
+    /// A model whose tokens fill no whole blocks of 128 (`Shape::tail`) writes text on one slot
+    /// without a drafter, in every format its family has there; the rest names its issue.
+    #[test]
+    fn rows_behind_a_vocabulary_run_on_one_slot_without_a_drafter() {
+        let spec = ModelSpec::from_config_json(include_str!("../../tests/data/minicpm-o-5_5.json")).unwrap();
+        for lanes in [1, 2, 8] {
+            let shape = Shape::of(&spec, lanes, false);
+            assert_eq!((shape.family, shape.experts, shape.tail), (ModelFamily::Qwen35Moe, true, true));
+            let whole = Shape { tail: false, ..shape };
+            for w in [Weights::Bf16, Weights::Fp8] {
+                assert_eq!(weights(&whole, w), Built);
+                assert_eq!(weights(&shape, w) == Built, lanes == 1, "{w:?} on {lanes}");
+                if lanes > 1 {
+                    assert!(matches!(weights(&shape, w), NotYet(TAIL, _)), "{w:?} on {lanes}");
+                }
+            }
+            assert_eq!(drafter(&whole, Kind::DFlash2, false), Built);
+            assert!(matches!(drafter(&shape, Kind::DFlash2, false), NotYet(TAIL, _)));
+            assert_eq!(fp8_head(&shape), Built);
+            assert_eq!(cache(&shape, Cache::Bf16, Weights::Bf16), Built);
+        }
+    }
+
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn nemochonk_cache_formats_support_bf16_and_fp8_and_refuse_mixed_or_int4() {
@@ -664,6 +699,7 @@ mod tests {
             experts: true,
             lanes: 4,
             embeds: false,
+            tail: false,
         };
         assert_eq!(weights(&shape, Weights::Fp8Experts), Built);
         assert_eq!(drafter(&shape, Kind::Mtp, true), Built);

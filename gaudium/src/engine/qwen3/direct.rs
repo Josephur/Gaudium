@@ -227,4 +227,6 @@ pub use nic::nic_profile;
 pub(crate) use nic::{plan as plan_taps, preflight};
 pub(crate) use readout::Readout;
 #[cfg(test)]
+mod tail_card;
+#[cfg(test)]
 mod tests;

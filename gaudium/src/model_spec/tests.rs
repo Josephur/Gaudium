@@ -573,3 +573,96 @@ fn parses_embedding_architecture_and_sentence_transformers_pooling() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `config.json` of openbmb/MiniCPM-o-5_5 at revision 18ef3e5c94ad, as published.
+const MINICPM_O_5_5: &str = include_str!("../../tests/data/minicpm-o-5_5.json");
+
+#[test]
+fn a_minicpm_o_file_is_its_text_decoder_under_the_name_it_is_saved_with() {
+    let s = ModelSpec::from_config_json(MINICPM_O_5_5).unwrap();
+    // the file names its decoder itself: the routed Qwen3.5 one, whose fields are at the root
+    assert_eq!(s.family, ModelFamily::Qwen35Moe);
+    assert_eq!((s.architecture.as_str(), s.model_type.as_str()), ("MiniCPMO", "minicpmo"));
+    assert_eq!(s.text_prefix, "llm.model.");
+    assert_eq!(s.head_tensor, "llm.lm_head.weight");
+    assert!(!s.tie_word_embeddings);
+    assert_eq!((s.hidden, s.n_layers), (2048, 40));
+    // 248,168 tokens are no whole blocks of 128: the card holds 24 rows of zeros behind them
+    assert_eq!((s.tokens, s.vocab), (248_168, 248_192));
+    assert_eq!((s.n_heads, s.n_kv_heads, s.head_dim, s.rotary_dim), (16, 2, 256, 64));
+    assert_eq!((s.n_experts, s.experts_per_tok, s.moe_intermediate), (256, 8, 512));
+    assert_eq!(s.shared_expert_intermediate, 512);
+    assert_eq!((s.gdn_k_heads, s.gdn_v_heads, s.gdn_conv_k), (16, 32, 4));
+    assert_eq!((s.n_full_attention_layers(), s.n_linear_layers()), (10, 30));
+    assert!(s.attn_gate && s.norm_plus1);
+    assert_eq!(s.rope_theta, 10_000_000.0);
+    assert_eq!(s.eos_token_ids, vec![248_046]);
+    assert_eq!(s.stated_ctx, Some(262_144));
+    assert!(s.has_vision && !s.fp8_quantized && !s.is_embedding);
+    s.validate().unwrap();
+    assert!(crate::engine::moe::supported_shape(&s));
+
+    let m = s.minicpm_o.as_ref().unwrap();
+    assert_eq!(m.version, "5.5");
+    assert!(m.canvas_positions && m.has_audio && m.has_speech && m.duplex_slots);
+    assert_eq!((m.audio_pool_step, m.audio_chunk_seconds), (5, 1.0));
+
+    // the context is the one the file states: the longer one of the decoder's own model card
+    // belongs to that checkpoint, not to this one
+    let rope = s.rope_facts();
+    assert!(rope.card.is_none() && rope.own_yarn.is_none());
+    assert_eq!(rope.stated, Some(262_144));
+
+    // every other checkpoint keeps its names
+    let plain = ModelSpec::from_config_json(QWEN4_35B_A3B).unwrap();
+    assert_eq!(plain.head_tensor, "lm_head.weight");
+    assert!(plain.minicpm_o.is_none());
+    assert_eq!((plain.tokens, plain.vocab), (248_320, 248_320));
+}
+
+#[test]
+fn only_the_families_of_the_qwen3_engine_get_rows_in_whole_blocks() {
+    use super::families::vocab_rows;
+    for family in [ModelFamily::Qwen3, ModelFamily::Qwen3Moe, ModelFamily::Qwen35Dense, ModelFamily::Qwen35Moe] {
+        for (tokens, rows) in [(0, 0), (1, 128), (127, 128), (128, 128), (129, 256), (151_936, 151_936), (248_168, 248_192), (248_320, 248_320)] {
+            assert_eq!(vocab_rows(family, tokens), rows, "{family:?} {tokens}");
+        }
+    }
+    // the others keep the count of their checkpoint, and the rule of their own engine for it
+    for family in [ModelFamily::Qwen4Moe, ModelFamily::Gemma4, ModelFamily::Gemma4Assistant, ModelFamily::Inkling2, ModelFamily::MuseGlimmer] {
+        assert_eq!(vocab_rows(family, 248_168), 248_168, "{family:?}");
+    }
+    // a Qwen4 checkpoint with such a count is still refused: its engine fills up no rows
+    let odd = QWEN4_35B_A3B.replacen("248320", "248168", 1);
+    assert_ne!(odd, QWEN4_35B_A3B);
+    assert!(ModelSpec::from_config_json(&odd).unwrap().validate().is_err());
+}
+
+#[test]
+fn a_minicpm_o_file_says_which_of_its_parts_were_saved() {
+    let with = |from: &str, to: &str| {
+        assert!(MINICPM_O_5_5.contains(from), "{from}");
+        ModelSpec::from_config_json(&MINICPM_O_5_5.replacen(from, to, 1))
+    };
+    // a part switched off is not in the checkpoint, whatever its description says
+    let s = with(r#""init_vision": true"#, r#""init_vision": false"#).unwrap();
+    assert!(!s.has_vision);
+    let s = with(r#""init_audio": true"#, r#""init_audio": false"#).unwrap();
+    assert!(!s.minicpm_o.as_ref().unwrap().has_audio && s.has_vision);
+    let s = with(r#""init_tts": true"#, r#""init_tts": false"#).unwrap();
+    assert!(!s.minicpm_o.as_ref().unwrap().has_speech);
+    // a part without its description is absent too
+    let s = with(r#""audio_config""#, r#""no_audio_config""#).unwrap();
+    assert!(!s.minicpm_o.as_ref().unwrap().has_audio);
+    let s = with(r#""mrope_mode": "canvas""#, r#""mrope_mode": "plain""#).unwrap();
+    assert!(!s.minicpm_o.as_ref().unwrap().canvas_positions);
+    let s = with(r#""duplex_slot_protocol": true"#, r#""duplex_slot_protocol": false"#).unwrap();
+    assert!(!s.minicpm_o.as_ref().unwrap().duplex_slots);
+
+    // the dense decoder of the same line is read as well; any other is refused by name
+    let dense = with(r#""text_model_type": "qwen3_5_moe_text""#, r#""text_model_type": "qwen3_5_text""#);
+    assert_eq!(dense.unwrap().family, ModelFamily::Qwen35Dense);
+    let other = with(r#""text_model_type": "qwen3_5_moe_text""#, r#""text_model_type": "llama""#);
+    let Err(SpecError::Unsupported(why)) = other else { panic!("an unknown decoder was read") };
+    assert!(why.contains("MiniCPM-o") && why.contains("'llama'") && why.contains("qwen3_5_moe_text"), "{why}");
+}

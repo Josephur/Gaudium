@@ -40,7 +40,7 @@ fn load(c: &Config) -> Result<Load> {
 pub(crate) fn check(c: &Config) -> Reply<Budget> {
     (|| -> Result<_> {
         let l = load(c)?;
-        rapid_family::check_tokens(&c.tokens, l.model.vocab)?;
+        rapid_family::check_tokens(&c.tokens, l.model.tokens)?;
         let cfg = &l.cfg;
         eprintln!(
             "Rapid Qwen3 serving tiles, {} logical positions in {} allocated",

@@ -298,6 +298,37 @@ impl MuseGlimmerSpec {
     }
 }
 
+/// What a MiniCPM-o checkpoint (`model_type: minicpmo`) puts around its text decoder. The decoder
+/// itself is the family of the configuration's `text_model_type`: its fields stand at the root of
+/// `config.json`, and its tensors under `llm.` ([`MINICPM_O_ROOT`]).
+///
+/// The towers have their own readers, which take their sizes from the same file: the picture
+/// encoder (`vpm.`, `resampler.`), the audio encoder (`apm.`, `audio_projection_layer.`) and the
+/// speech decoder (`tts.`). Here is only what the text decoder's load asks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MiniCpmOSpec {
+    /// `version` as the file writes it (`5.5`).
+    pub version: String,
+    /// Pictures take their positions on a canvas (`mrope_mode: canvas`): every slice of a picture
+    /// lies where it was cut from, so the positions of a prompt come from the pictures' sizes.
+    pub canvas_positions: bool,
+    /// The checkpoint was saved with its audio encoder and with its speech decoder (`init_audio`,
+    /// `init_tts`, and the part's own description). Its picture encoder is `ModelSpec::has_vision`.
+    pub has_audio: bool,
+    pub has_speech: bool,
+    /// Frames of the audio encoder (50 for each second of sound) that become one token
+    /// (`audio_pool_step`), and the seconds of sound the encoder attends in one chunk
+    /// (`audio_chunk_length`).
+    pub audio_pool_step: u64,
+    pub audio_chunk_seconds: f64,
+    /// The duplex turns use slots (`duplex_slot_protocol`).
+    pub duplex_slots: bool,
+}
+
+/// What the names of a MiniCPM-o checkpoint's text tensors start with: `llm.model.` for the
+/// decoder, `llm.lm_head.weight` for its output matrix.
+pub const MINICPM_O_ROOT: &str = "llm.";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelSpec {
     pub family: ModelFamily,
@@ -305,7 +336,14 @@ pub struct ModelSpec {
     pub model_type: String,
     pub hidden: u64,
     pub intermediate: u64,
+    /// Rows of the vocabulary matrices as the card holds them. The engines of some families take
+    /// them in blocks of 128 ([`ModelSpec::tokens`] says how many are the model's).
     pub vocab: u64,
+    /// Tokens the model has: the rows of its vocabulary matrices in the checkpoint. The rows of
+    /// `vocab` behind them are zeros. No request may name one, and none is a token of a reply: the
+    /// readout gives each a score below the tokens', the host picks from the tokens' scores alone,
+    /// and every id the card returns is checked against this count (`engine/lm_head.rs`).
+    pub tokens: u64,
     pub n_layers: u64,
     pub n_heads: u64,
     pub n_kv_heads: u64,
@@ -319,6 +357,9 @@ pub struct ModelSpec {
     pub stated_ctx: Option<u64>,
     pub tie_word_embeddings: bool,
     pub text_prefix: String,
+    /// The name of the output matrix in the checkpoint (`lm_head.weight`; a model inside a
+    /// wrapper has its wrapper's name in front, as `text_prefix` has).
+    pub head_tensor: String,
     pub attn_gate: bool,
     pub norm_plus1: bool,
     pub eos_token_ids: Vec<i32>,
@@ -396,6 +437,8 @@ pub struct ModelSpec {
     pub inkling2: Option<Inkling2Spec>,
     pub qwen4: Option<Qwen4Spec>,
     pub muse_glimmer: Option<MuseGlimmerSpec>,
+    /// The checkpoint is a MiniCPM-o model around this text decoder.
+    pub minicpm_o: Option<MiniCpmOSpec>,
     pub nemochonk: Option<Box<super::nemochonk::NemoChonkSpec>>,
     /// Model produces fixed-size sequence embeddings instead of next-token logits.
     pub is_embedding: bool,

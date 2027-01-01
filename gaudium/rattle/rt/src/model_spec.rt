@@ -51,6 +51,8 @@ pub struct Yarn {
 pub struct Trunk {
     family: u8,
     has_text_config: bool,
+    /// A MiniCPM-o file: the text decoder's fields are at its root, and `Spec::minicpm_o` is set.
+    minicpm_o: bool,
     tied: bool,
     norm_topk_prob: bool,
     has_vision: bool,
@@ -200,6 +202,19 @@ pub struct Gemma4 {
     audio_token_id: i32,
 }
 
+/// What a MiniCPM-o file says of the parts around its text decoder.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MiniCpmO {
+    version: Node,
+    canvas_positions: bool,
+    has_audio: bool,
+    has_speech: bool,
+    duplex_slots: bool,
+    audio_pool_step: u64,
+    audio_chunk_seconds: f64,
+}
+
 const UNKNOWN_FAMILY: u8 = 1;
 const LAYERS: u8 = 2;
 const YARN_FACTOR: u8 = 3;
@@ -207,6 +222,8 @@ const YARN_ORIGINAL: u8 = 4;
 const ROPE_TYPE: u8 = 5;
 /// A `params.json` with the blocks of NemoChonk. The engine reads all of it in Rust.
 const NEMOCHONK: u8 = 6;
+/// A MiniCPM-o file around a text decoder nobody reads. Its name is in `rope_type`.
+const MINICPM_O_TEXT: u8 = 7;
 
 /// `parsed` first: with an error there, or more nodes or text than there was room for, the rest says nothing. Then
 /// `code`, and with more than there was room for in the list again nothing. Of the families only its own part is set.
@@ -223,6 +240,7 @@ pub struct Spec {
     qwen4: Qwen4,
     muse_glimmer: MuseGlimmer,
     gemma4: Gemma4,
+    minicpm_o: MiniCpmO,
 }
 
 fn contains(text: &[u8], part: &[u8]) -> bool {
@@ -645,18 +663,54 @@ fn gemma4(t: &Tree, tc: usize, trunk: &Trunk) -> Gemma4 {
     }
 }
 
+/// The family of the text decoder a MiniCPM-o file names, 0 for one that nobody reads. A file that names none has
+/// the dense one.
+fn minicpm_o_text(name: &[u8]) -> u8 {
+    if name == b"qwen3_5_moe_text" {
+        QWEN35_MOE
+    } else if name.is_empty() || name == b"qwen3_5_text" {
+        QWEN35_DENSE
+    } else {
+        0
+    }
+}
+
+fn minicpm_o(t: &Tree) -> MiniCpmO {
+    MiniCpmO {
+        version: t.str(0, b"version"),
+        canvas_positions: t.bytes(t.str(0, b"mrope_mode")) == b"canvas",
+        has_audio: t.bool(0, b"init_audio", true) && t.object(0, b"audio_config") != NOWHERE,
+        has_speech: t.bool(0, b"init_tts", false) && t.object(0, b"tts_config") != NOWHERE,
+        duplex_slots: t.bool(0, b"duplex_slot_protocol", false),
+        audio_pool_step: t.u64_or(0, b"audio_pool_step", 5),
+        audio_chunk_seconds: t.f64(0, b"audio_chunk_length", 1.0),
+    }
+}
+
 fn read(t: &Tree, max_layers: u64, lists: &mut Lists, spec: &mut Spec) {
     if t.get(0, b"hybrid_layer_pattern") != NOWHERE && t.get(0, b"gdp") != NOWHERE {
         spec.code = NEMOCHONK;
         return;
     }
-    let text_config = t.get(0, b"text_config");
-    let tc = if text_config == NOWHERE { 0 } else { text_config };
     let architectures = t.get(0, b"architectures");
     let architecture = t.string(if t.kind(architectures) == ARRAY { architectures.saturating_add(1) } else { NOWHERE });
     let model_type = t.str(0, b"model_type");
-    let family = family(t, tc, architecture, model_type);
+    // a MiniCPM-o file states its text decoder's fields at its root, whatever else it holds
+    let wrapped = t.bytes(model_type) == b"minicpmo";
+    let text_config = t.get(0, b"text_config");
+    let tc = if wrapped || text_config == NOWHERE { 0 } else { text_config };
     (spec.trunk.architecture, spec.trunk.model_type) = (architecture, model_type);
+    let family = if wrapped {
+        let named = t.str(0, b"text_model_type");
+        let family = minicpm_o_text(t.bytes(named));
+        if family == 0 {
+            (spec.code, spec.rope_type) = (MINICPM_O_TEXT, named);
+            return;
+        }
+        family
+    } else {
+        family(t, tc, architecture, model_type)
+    };
     if family == 0 {
         spec.code = UNKNOWN_FAMILY;
         return;
@@ -687,9 +741,11 @@ fn read(t: &Tree, max_layers: u64, lists: &mut Lists, spec: &mut Spec) {
     let trunk = Trunk {
         family,
         has_text_config: text_config != NOWHERE,
+        minicpm_o: wrapped,
         tied: t.bool(0, b"tie_word_embeddings", t.bool(tc, b"tie_word_embeddings", false)),
         norm_topk_prob: t.bool(tc, b"norm_topk_prob", true),
-        has_vision: t.object(0, b"vision_config") != NOWHERE,
+        // (a MiniCPM-o file may be saved without the encoder its `vision_config` describes)
+        has_vision: t.object(0, b"vision_config") != NOWHERE && (!wrapped || t.bool(0, b"init_vision", true)),
         has_quantization: t.object(0, b"quantization_config") != NOWHERE,
         is_embedding: t.bool(0, b"gaudium_embedding", contains(t.bytes(architecture), b"Embedding")),
         architecture,
@@ -725,6 +781,9 @@ fn read(t: &Tree, max_layers: u64, lists: &mut Lists, spec: &mut Spec) {
         MUSE_GLIMMER => spec.muse_glimmer = muse_glimmer(t, tc, trunk.layers, rope_theta, lists),
         GEMMA4 | GEMMA4_ASSISTANT => spec.gemma4 = gemma4(t, tc, &trunk),
         _ => {}
+    }
+    if wrapped {
+        spec.minicpm_o = minicpm_o(t);
     }
     spec.trunk = trunk;
 }

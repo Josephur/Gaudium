@@ -215,7 +215,7 @@ pub(super) fn run_server_with_selection(
         spec.validate()
             .map_err(|e| format!("invalid ModelSpec for '{}': {e}", entry.id))?;
         let tok = tokenizers
-            .of(&text, spec.vocab)
+            .of(&text, spec.tokens)
             .map_err(|e| format!("load tokenizer for '{}': {e}", entry.id))?;
         let mut extra_eos_ids = Vec::new();
         // `<|tool_response>`: where a Gemma 4 reply hands over to the tool results of its calls

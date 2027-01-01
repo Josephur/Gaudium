@@ -1195,7 +1195,7 @@ fn qwen35_metadata_gives_the_model_description() {
     let s = crate::model_spec::ModelSpec::from_config_json(&text).unwrap();
     assert_eq!(s.family, crate::model_spec::ModelFamily::Qwen35Dense);
     assert_eq!(s.text_prefix, "model.language_model.");
-    assert_eq!((s.hidden, s.intermediate, s.vocab, s.n_layers), (4, 8, 16, 2));
+    assert_eq!((s.hidden, s.intermediate, s.tokens, s.vocab, s.n_layers), (4, 8, 16, 128, 2));
     assert_eq!((s.n_heads, s.n_kv_heads, s.head_dim), (2, 1, 4));
     assert_eq!(s.layer_types, vec!["linear_attention", "full_attention"]);
     assert_eq!((s.gdn_k_heads, s.gdn_v_heads, s.gdn_k_dim, s.gdn_v_dim), (2, 4, 1, 1));

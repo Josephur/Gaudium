@@ -148,11 +148,23 @@ pub(crate) fn resolve(dims: &[u32], el: Element, bytes: u64) -> Option<Vec<u32>>
 /// are all of those outputs, but its elements are those of the blocks alone.
 pub(crate) const HALVES: u32 = 1 << 30 | 2;
 
-/// The tensor of an operand of signature dimensions `dims` in `span`: dense, or the blocks of
-/// products with diagonal halves (see [`HALVES`]).
-// TODO(proof #1217): a tensor addresses no element outside its span, and the blocks of
-// halves are exactly the elements that `Fp32Gemm::with_diagonal_halves` stores.
+/// The signature dimension of an operand that is the first elements of wider rows: the dimensions
+/// `[elements, rows, FIRST, elements of a whole row]` over a view of the whole rows. A kernel that
+/// goes by the operand's size then reads the first elements of each row and none behind them.
+pub(crate) const FIRST: u32 = 1 << 30 | 3;
+
+/// The tensor of an operand of signature dimensions `dims` in `span`: dense, the first elements
+/// of wider rows (see [`FIRST`]), or the blocks of products with diagonal halves (see [`HALVES`]).
+// TODO(proof #1217): a tensor addresses no element outside its span, the blocks of halves are
+// exactly the elements that `Fp32Gemm::with_diagonal_halves` stores, and the first elements of
+// rows are inside their rows: positive, and no more than a row holds.
 pub(crate) fn tensor(dims: &[u32], el: Element, span: Span) -> Option<Tensor> {
+    if let &[first, rows, FIRST, row] = dims {
+        let bytes = u64::from(row).checked_mul(u64::from(rows))?.checked_mul(el.bytes())?;
+        let inside = first > 0 && first <= row && rows > 0 && bytes == span.bytes();
+        // (as a dense view has it, one row has no step to a next one)
+        return inside.then_some(Tensor { buffer: span, size: [first, rows, 1, 1, 1], stride: [1, if rows > 1 { row } else { 0 }, 0, 0, 0] });
+    }
     let &[half, rows, heads, HALVES, products] = dims else {
         let dims = resolve(dims, el, span.bytes())?;
         let bytes = dims.iter().try_fold(el.bytes(), |p, &s| p.checked_mul(u64::from(s)))?;
@@ -1033,6 +1045,47 @@ mod tests {
         assert!(!dims_match(prog.sig.dims[0], &[8, 2]) && !dims_match(prog.sig.dims[0], &[16]));
         assert_eq!(resolve(&[16, extent(4)], F32, 64 * 3), Some(vec![16, 3]));
         assert_eq!(resolve(&[extent(4), extent(4)], F32, 64), None, "one extent per operand");
+    }
+
+    /// The first elements of wider rows are a view of those elements and of no other: it steps by
+    /// whole rows, ends inside the last of them, and is no view at all of counts a row cannot hold.
+    #[test]
+    fn the_first_elements_of_wider_rows_are_a_view_inside_the_rows() {
+        let slab = Arena::hbm(0x1001_6000_8000_0000, 1 << 20).unwrap().backing();
+        const ROW: u32 = 256;
+        for rows in [1u32, 2, 8, 16] {
+            let span = slab.subspan(0, 2 * u64::from(ROW * rows)).unwrap();
+            for first in [1, 104, 128, 232, ROW] {
+                let t = tensor(&[first, rows, FIRST, ROW], Bf16, span).unwrap();
+                assert_eq!((t.buffer, t.size), (span, [first, rows, 1, 1, 1]), "{first} of {rows}");
+                assert_eq!(t.stride, [1, if rows > 1 { ROW } else { 0 }, 0, 0, 0], "{first} of {rows}");
+                // (the last element it reaches is in the last row, before the row's end)
+                let last = u64::from(t.stride[1]) * u64::from(rows - 1) + u64::from(first) - 1;
+                assert!(2 * (last + 1) <= span.bytes() && last / u64::from(ROW) == u64::from(rows - 1), "{first} of {rows}");
+            }
+            // no element, more than a row holds, other rows than the view's, a row of another size
+            for bad in [[0, rows, FIRST, ROW], [ROW + 1, rows, FIRST, ROW], [104, rows + 1, FIRST, ROW], [104, rows, FIRST, ROW - 1]] {
+                assert_eq!(tensor(&bad, Bf16, span), None, "{bad:?}");
+            }
+            assert_eq!(tensor(&[104, 0, FIRST, ROW], Bf16, slab.subspan(0, 0).unwrap_or(span)), None);
+            // whole rows of the same span are another view
+            assert_ne!(tensor(&[ROW, rows], Bf16, span), tensor(&[104, rows, FIRST, ROW], Bf16, span));
+        }
+        let prog = signature!(
+            "test_first.o",
+            ZERO_PIN,
+            space([2, 1, 1, 1, 1], [1, 1, 1, 1, 1]),
+            [],
+            Input(Bf16) => [104, 2, FIRST, ROW],
+            Output(F32) => [1, 2]
+        );
+        let (rows, out) = (slab.subspan(0, 1024).unwrap(), slab.subspan(4096, 8).unwrap());
+        let args = prog.args(&[rows, out]).unwrap();
+        assert_eq!((args[0].size, args[0].stride), ([104, 2, 1, 1, 1], [1, ROW, 0, 0, 0]));
+        // a launch over the whole rows, or over fewer bytes than the rows, is not this contract's
+        let whole = [Tensor::dense(rows, &[ROW, 2]).unwrap(), args[1]];
+        assert_eq!(prog.sig.validate(&whole, &[], &prog.sig.space), Err(PacketError::Job));
+        assert!(prog.args(&[slab.subspan(0, 416).unwrap(), out]).is_err());
     }
 
     #[test]

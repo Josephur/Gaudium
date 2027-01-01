@@ -5,9 +5,14 @@ use crate::json::parse_json;
 use crate::json::JsonValue;
 
 use super::declared::{declared_weights, DeclaredWeights};
-use super::families::{detect_family, parse_gemma4, parse_inkling2, parse_muse_glimmer, parse_qwen4};
+use super::families::{
+    detect_family, is_minicpm_o, minicpm_o_text_family, parse_gemma4, parse_inkling2, parse_minicpm_o,
+    parse_muse_glimmer, parse_qwen4, vocab_rows,
+};
 use super::helpers::{bool_field, checked_layers, f64_field, own_yarn, str_field, u64_field};
-use super::types::{ModelFamily, ModelSpec, MoeSlots, PoolingType, SpecError, INKLING2_PREFIX};
+use super::types::{
+    ModelFamily, ModelSpec, MoeSlots, PoolingType, SpecError, INKLING2_PREFIX, MINICPM_O_ROOT,
+};
 
 impl ModelSpec {
     #[doc(hidden)]
@@ -19,8 +24,6 @@ impl ModelSpec {
         if root.get("hybrid_layer_pattern").is_some() && root.get("gdp").is_some() {
             return Self::of_params_json(text);
         }
-        let tc = root.get("text_config").unwrap_or(&root);
-
         let architecture = root
             .get("architectures")
             .and_then(JsonValue::as_array)
@@ -29,12 +32,21 @@ impl ModelSpec {
             .unwrap_or("")
             .to_owned();
         let model_type = str_field(&root, "model_type").to_owned();
-        let text_model_type = str_field(tc, "model_type");
-        let family = detect_family(&architecture, &model_type, text_model_type, tc)?;
+        // a MiniCPM-o file states its text decoder's fields at its root, whatever else it holds
+        let wrapped = is_minicpm_o(&model_type);
+        let tc = match wrapped {
+            true => &root,
+            false => root.get("text_config").unwrap_or(&root),
+        };
+        let family = match wrapped {
+            true => minicpm_o_text_family(str_field(&root, "text_model_type"))?,
+            false => detect_family(&architecture, &model_type, str_field(tc, "model_type"), tc)?,
+        };
 
         let hidden = u64_field(tc, "hidden_size");
         let intermediate = u64_field(tc, "intermediate_size");
-        let vocab = u64_field(tc, "vocab_size");
+        let tokens = u64_field(tc, "vocab_size");
+        let vocab = vocab_rows(family, tokens);
         let n_layers = checked_layers("num_hidden_layers", u64_field(tc, "num_hidden_layers"))
             .map_err(SpecError::InvalidDims)?;
         let n_heads = u64_field(tc, "num_attention_heads");
@@ -72,7 +84,9 @@ impl ModelSpec {
             "tie_word_embeddings",
             bool_field(tc, "tie_word_embeddings", false),
         );
-        let text_prefix = if family == ModelFamily::Inkling2 {
+        let text_prefix = if wrapped {
+            format!("{MINICPM_O_ROOT}model.")
+        } else if family == ModelFamily::Inkling2 {
             INKLING2_PREFIX.to_owned()
         } else if root.get("text_config").is_some() {
             "model.language_model.".to_owned()
@@ -192,10 +206,13 @@ impl ModelSpec {
             None
         };
 
+        let minicpm_o = wrapped.then(|| parse_minicpm_o(&root));
+        // (a MiniCPM-o file may be saved without the encoder its `vision_config` describes)
         let has_vision = root
             .get("vision_config")
             .and_then(JsonValue::as_object)
-            .is_some();
+            .is_some()
+            && (!wrapped || bool_field(&root, "init_vision", true));
         let autoround = crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&root)
             .map_err(SpecError::Unsupported)?;
         let declared = match autoround {
@@ -224,6 +241,7 @@ impl ModelSpec {
             hidden,
             intermediate,
             vocab,
+            tokens,
             n_layers,
             n_heads,
             n_kv_heads,
@@ -235,6 +253,10 @@ impl ModelSpec {
             stated_ctx,
             tie_word_embeddings,
             text_prefix,
+            head_tensor: match wrapped {
+                true => format!("{MINICPM_O_ROOT}lm_head.weight"),
+                false => "lm_head.weight".to_owned(),
+            },
             attn_gate,
             norm_plus1,
             eos_token_ids,
@@ -271,6 +293,7 @@ impl ModelSpec {
             inkling2,
             qwen4,
             muse_glimmer,
+            minicpm_o,
             nemochonk: None,
             is_embedding,
             pooling,

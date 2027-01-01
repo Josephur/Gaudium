@@ -82,7 +82,12 @@ fn in_fp8(d: Drafter) -> Drafter {
 
 /// The programs and the layout of a load of the mixture, with its drafter or without one.
 pub(super) fn load_35b(fp8: bool, ctx: u64, drafts: bool) -> Result<(Vec<(u32, GraphBuilder)>, layout::Layout)> {
-    let (s, program) = (model_35b(fp8), program_context(ctx));
+    load_routed(model_35b(fp8), ctx, drafts)
+}
+
+/// The same of a model with the mixture's sizes.
+pub(super) fn load_routed(s: ModelSpec, ctx: u64, drafts: bool) -> Result<(Vec<(u32, GraphBuilder)>, layout::Layout)> {
+    let program = program_context(ctx);
     if drafts {
         let gs = drafter_graphs(&s, &dflash2_35b(ctx), program);
         let l = layout::Layout::plan_ctx(&gs, true, ctx, false)?;
@@ -1413,6 +1418,109 @@ fn the_35b_is_admitted_for_text_without_a_drafter() {
     let quantized = crate::json::parse_json(r#"{"quantization_config": {"quant_method": "auto-round", "bits": 4}}"#).unwrap();
     packed.autoround = crate::engine::moe_autoround::AutoRoundConfig::from_config_root(&quantized).unwrap();
     assert!(engine::qualify(packed, &cfg, "Qwen3").unwrap_err().contains("AutoRound weights"));
+}
+
+/// The text decoder of a MiniCPM-o 5.5 checkpoint, from the configuration it is published with: the
+/// mixture's sizes with 248,168 tokens, which fill no whole blocks of 128.
+pub(super) fn model_minicpm_o() -> ModelSpec {
+    ModelSpec::from_config_json(include_str!("../../../../tests/data/minicpm-o-5_5.json")).unwrap()
+}
+
+/// A model whose tokens fill no whole blocks of 128 runs on the programs of its sizes: the card
+/// holds whole blocks of rows, no program changes a score, every step that scores tokens picks the
+/// best among the tokens alone, and the layout tells the tokens from the rows. A model of whole
+/// blocks has the pick it always had.
+#[test]
+fn a_vocabulary_of_no_whole_blocks_plans_with_a_pick_among_its_tokens() -> Result<()> {
+    use super::engine::Proposals;
+    use crate::engine::fp8_graph::WeightPrecision;
+    use crate::engine::lm_head::{first_scores, reads_tokens_alone};
+    // the nodes that read the scores of a program, with the count of scores each says it reads
+    let readers = |g: &GraphBuilder| {
+        let views = g.node_io_views();
+        let reads = views.iter().filter(|n| n.inputs.iter().any(|i| i.name == "logits"));
+        reads.map(|n| (n.guid.to_owned(), first_scores(g.node_params(n.name)))).collect::<Vec<_>>()
+    };
+    let scores = |g: &GraphBuilder| g.node_io_views().iter().any(|n| n.outputs.iter().any(|o| o.name == "logits"));
+    for precision in [WeightPrecision::Bf16, WeightPrecision::Fp8] {
+        for ctx in [KV_CHUNK, 32_768, 262_144] {
+            let mut cfg = seed_config(ctx, &[]);
+            (cfg.spec, cfg.precision) = (None, precision);
+            let what = format!("{precision:?} at {ctx}");
+            let m = engine::qualify(model_minicpm_o(), &cfg, "test")?;
+            assert_eq!((m.tokens, m.vocab, m.family), (248_168, 248_192, crate::model_spec::ModelFamily::Qwen35Moe), "{what}");
+            assert!(catalog::made::built(&m) && !commands::measured(&m), "{what}");
+            let (gs, l) = Proposals::Plain.layout_observed(&m, ctx, true, true, false, None).map_err(|e| format!("{what}: {e}"))?;
+            assert_eq!((l.vocab(), l.tokens(), l.tail(), l.bill.is_some()), (248_192, 248_168, true, true), "{what}");
+            // every program with a readout: the product writes the scores, and one pick reads the tokens' alone
+            let mut readouts = vec![];
+            for (t, g) in gs.iter().filter(|(_, g)| scores(g)) {
+                readouts.push(*t);
+                assert_eq!(readers(g), [("argmax_fwd_bf16".to_owned(), Some(248_168))], "{what} T{t}");
+                assert_eq!(reads_tokens_alone(g, "logits", 248_168), Ok(()), "{what} T{t}");
+                let writers: Vec<_> = g.node_io_views().iter().filter(|n| n.outputs.iter().any(|o| o.name == "logits")).map(|n| n.guid.to_owned()).collect();
+                assert_eq!(writers.len(), 1, "{what} T{t}: {writers:?}");
+                assert!(g.node_io_views().iter().all(|n| n.guid != "add_fwd_bf16" || n.outputs.iter().all(|o| o.name != "logits")), "{what} T{t}");
+            }
+            assert_eq!(readouts, [1, 8, 16], "{what}");
+            assert_eq!(l.fields.get("logits").map(|f| f.bytes), Some(16 * 248_192 * 2), "{what}");
+            // neither the card's sampler nor its lists of scores, which read every row
+            for field in ["samp_f", "samp_i", sampler::LISTS] {
+                assert!(!l.fields.contains_key(field), "{what}: {field}");
+            }
+
+            if ctx != KV_CHUNK {
+                continue;
+            }
+            // one lane without a drafter, as text: the rest is refused with the reason
+            let asked = |change: &dyn Fn(&mut EngineConfig)| {
+                let mut cfg = cfg.clone();
+                change(&mut cfg);
+                engine::qualify(model_minicpm_o(), &cfg, "test").map(|_| ()).unwrap_err()
+            };
+            for lanes in [2, 8] {
+                let e = asked(&|c| c.lanes = lanes);
+                assert!(e.contains("several lanes") && e.contains("248168 tokens") && e.contains("#1559"), "{e}");
+            }
+            let e = asked(&|c| {
+                c.spec = seed_config(KV_CHUNK, &[7]).spec;
+                c.spec.as_mut().unwrap().method = spec::SpecMethod::DFlash2 { draft_model: "d".into() };
+            });
+            assert!(e.contains("a drafter") && e.contains("#1559"), "{e}");
+            let e = asked(&|c| c.vision_max_patches = 4096);
+            assert!(e.contains("images of a MiniCPM-o model") && e.contains("#1560") && e.contains("--no-vision"), "{e}");
+            assert_eq!((engine::label(&m), engine::label(&model_35b(false))), ("MiniCPM-o Direct-SCAL", "Qwen3.6 Direct-SCAL"));
+
+            // the mixture itself: every row is a token, and nothing is added
+            let whole = engine::qualify(model_35b(false), &cfg, "test")?;
+            let (gs, l) = Proposals::Plain.layout_observed(&whole, ctx, true, true, false, None)?;
+            assert_eq!((l.vocab(), l.tokens()), (248_320, 248_320), "{what}");
+            assert!(!l.tail() && l.fields.contains_key("samp_f"), "{what}");
+            for (t, g) in gs.iter().filter(|(_, g)| scores(g)) {
+                assert_eq!(readers(g), [("argmax_fwd_bf16".to_owned(), None)], "{what} T{t}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The card draws a request's tokens for a model whose rows are all tokens alone. For one with rows
+/// behind its vocabulary every draw is the host's, at any temperature and with any cut on or off;
+/// the best score needs no draw from either.
+#[test]
+fn the_host_draws_every_request_of_a_model_with_rows_behind_its_vocabulary() {
+    let cuts = [(0, 1.0, 0.0), (20, 0.95, 0.0), (1, 1.0, 0.0), (0, 0.5, 0.1)];
+    for temperature in [3.0e-39, 1.0e-10, 0.6, 1.0, 1.0e20, 1.0e21, 1.0e35, 3.0e38] {
+        for (top_k, top_p, min_p) in cuts {
+            for seed in [0, 7, u64::MAX] {
+                let p = GenParams { temperature, top_k, top_p, min_p, seed, ..GenParams::default() };
+                assert!(sampler::supported(&p, false), "{temperature} {top_k} {top_p} {min_p}");
+                assert!(!sampler::supported(&p, true), "{temperature} {top_k} {top_p} {min_p}");
+            }
+        }
+    }
+    let greedy = GenParams { temperature: 0.0, ..GenParams::default() };
+    assert!(!sampler::supported(&greedy, false) && !sampler::supported(&greedy, true));
 }
 
 #[test]

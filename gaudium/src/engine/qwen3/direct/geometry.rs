@@ -8,7 +8,11 @@ use crate::graph::GraphBuilder;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Geometry {
     pub hidden: u64,
+    /// Rows of the vocabulary matrices on the card.
     pub vocab: u64,
+    /// How many of them are tokens, where a program says so (0: all of them): the rows behind are
+    /// never a token of a request (`engine/lm_head.rs`).
+    pub tokens: u64,
     /// Decoder layers.
     pub layers: usize,
     /// The layers with attention, in order; every other one is a recurrence.
@@ -56,6 +60,10 @@ impl Geometry {
             if let Some(l) = layout::layer(n.name) {
                 seen.insert(l);
             }
+            // (the pick of a model with rows behind its vocabulary says how many scores are tokens)
+            if let Some(tokens) = crate::engine::lm_head::first_scores(g.node_params(n.name)).filter(|_| n.guid == "argmax_fwd_bf16") {
+                out.tokens = tokens;
+            }
             if n.guid == crate::engine::direct_experts::NODE {
                 match n.inputs.get(4).map(|bank| &*bank.dims) {
                     Some(&[_, _, experts]) if experts > 0 && [0, experts].contains(&out.experts) => out.experts = experts,
@@ -102,6 +110,9 @@ impl Geometry {
         if out.hidden == 0 || out.vocab == 0 || !seen.into_iter().eq(0..out.layers) {
             return Err("programs without an embedding or with a missing layer".into());
         }
+        if out.tokens >= out.vocab {
+            return Err(format!("a readout of {} tokens in {} rows", out.tokens, out.vocab).into());
+        }
         if out.inter == 0 || !asked.is_multiple_of(rows) || (asked == 0) != out.attention.is_empty() {
             return Err("programs without an MLP or with uneven query rows".into());
         }
@@ -122,8 +133,13 @@ impl Geometry {
         self.draft_layers = self.draft_layers.max(other.draft_layers);
         self.draft_rows = self.draft_rows.max(other.draft_rows);
         self.draft_context = self.draft_context.max(other.draft_context);
-        let Self { draft_layers, draft_rows, draft_context, .. } = *self;
-        *self == Self { draft_layers, draft_rows, draft_context, ..other }
+        // (a prompt tile has no readout, so it does not say)
+        if other.tokens != 0 && self.tokens != 0 && other.tokens != self.tokens {
+            return false;
+        }
+        self.tokens = self.tokens.max(other.tokens);
+        let Self { draft_layers, draft_rows, draft_context, tokens, .. } = *self;
+        *self == Self { draft_layers, draft_rows, draft_context, tokens, ..other }
     }
 
     /// Whether a drafter's attention sums its values in two halves: its rings hold more rows than

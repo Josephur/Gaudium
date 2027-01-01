@@ -9,9 +9,15 @@ scripts, emoji, numbers, runs of whitespace, chat markup with added tokens), the
 (added tokens in the text are matched, nothing is prepended), and the engine's decoding of its ids with
 `Tokenizer.decode(ids, skip_special_tokens=False)`. Extra texts: --text (repeatable) or --text-file
 (one text per line, `\\n` for a newline). Exit status 0 when every comparison is equal.
+
+    uv run --with tokenizers tools/api_check/hf_tokenizer_check.py --write-ids <file.json> <model dir>
+
+writes the library's ids of every text instead, for a host test that compares the engine with them
+where no Python is at hand. It runs no engine and takes one model directory.
 """
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -74,6 +80,13 @@ def rust_debug_string(s):
     return "".join(out)
 
 
+def reference(model_dir):
+    """The library's tokenizer of a model directory, of either generation of the library."""
+    spec = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
+    # (since version 1 the loaded file is a description, and its compiled form encodes and decodes)
+    return spec.compile() if hasattr(spec, "compile") else spec
+
+
 def engine(binary, model_dir, text):
     p = subprocess.run([binary, "--tokenize", model_dir, text], capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
@@ -89,7 +102,8 @@ def engine(binary, model_dir, text):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--gaudium", required=True, help="the gaudium binary")
+    ap.add_argument("--gaudium", help="the gaudium binary")
+    ap.add_argument("--write-ids", metavar="FILE", help="write the library's ids of every text as JSON, and compare nothing")
     ap.add_argument("model_dirs", nargs="+", help="model directories with a tokenizer.json")
     ap.add_argument("--text", action="append", default=[], help="an extra text")
     ap.add_argument("--text-file", help="extra texts, one per line (\\n for a newline)")
@@ -98,9 +112,25 @@ def main():
     if a.text_file:
         with open(a.text_file, encoding="utf-8") as f:
             texts += [line.rstrip("\n").replace("\\n", "\n") for line in f if line.strip()]
+    if a.write_ids:
+        if a.gaudium or len(a.model_dirs) != 1:
+            ap.error("--write-ids takes one model directory and no --gaudium")
+        ref = reference(a.model_dirs[0])
+        cases = []
+        for t in texts:
+            ids = ref.encode(t, add_special_tokens=False).ids
+            cases.append({"text": t, "ids": ids, "decoded": ref.decode(ids, skip_special_tokens=False)})
+        with open(a.write_ids, "w", encoding="utf-8") as f:
+            # (one text per line, so that a change of the file shows which texts it is about)
+            lines = ",\n".join(json.dumps(c, ensure_ascii=True, separators=(",", ":")) for c in cases)
+            f.write('{"cases":[\n' + lines + "\n]}\n")
+        print(f"{len(cases)} texts written to {a.write_ids}")
+        return 0
+    if not a.gaudium:
+        ap.error("--gaudium is required without --write-ids")
     failed = passed = 0
     for d in a.model_dirs:
-        ref = Tokenizer.from_file(f"{d}/tokenizer.json")
+        ref = reference(d)
         print(d)
         for t in texts:
             want = ref.encode(t, add_special_tokens=False).ids

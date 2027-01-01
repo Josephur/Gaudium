@@ -786,7 +786,7 @@ mod tests {
         assert!(spec.is_embedding);
         assert_eq!(spec.pooling, PoolingType::Last);
         assert_eq!(spec.text_prefix, "model.");
-        assert_eq!((spec.hidden, spec.n_layers, spec.vocab), (512, 1, 4));
+        assert_eq!((spec.hidden, spec.n_layers, spec.tokens, spec.vocab), (512, 1, 4, 128));
         assert_eq!((spec.n_heads, spec.n_kv_heads, spec.head_dim, spec.rotary_dim), (4, 2, 128, 128));
         assert!((spec.rope_theta - 5_000_000.0).abs() < 1.0);
         assert!(!spec.tie_word_embeddings);

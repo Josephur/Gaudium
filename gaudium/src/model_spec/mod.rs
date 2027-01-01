@@ -30,14 +30,17 @@ pub use helpers::MAX_LAYERS;
 pub(crate) use helpers::assert_layers_bounded;
 pub(crate) use helpers::checked_layers;
 pub use types::{
-    Gemma4Spec, Inkling2Spec, ModelFamily, ModelSpec, MoeSlots, MuseGlimmerSpec,
+    Gemma4Spec, Inkling2Spec, MiniCpmOSpec, ModelFamily, ModelSpec, MoeSlots, MuseGlimmerSpec,
     MuseGlimmerVisionSpec, PoolingType, Qwen4Spec, SamplerDefaults, SpecError, INKLING2_PREFIX,
+    MINICPM_O_ROOT,
 };
 
 #[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
 use helpers::{
     too_many_layers, unknown_family, unknown_rope_type, yarn_without_factor, yarn_without_original,
 };
+#[cfg(all(feature = "rattle", target_os = "linux", target_arch = "x86_64"))]
+use families::unknown_minicpm_o_text;
 
 impl ModelSpec {
     pub fn from_config_file(path: impl AsRef<Path>) -> Result<Self, SpecError> {
@@ -105,7 +108,11 @@ impl ModelSpec {
             theta: self.rope_theta,
             dim: self.rotary_dim as usize,
             own_yarn: self.rope_yarn,
-            card: crate::engine::rope::card_extension(self.family, self.stated_ctx),
+            // (the card of a model around a text decoder is its own, and names no extension)
+            card: match self.minicpm_o {
+                Some(_) => None,
+                None => crate::engine::rope::card_extension(self.family, self.stated_ctx),
+            },
             stated: self.stated_ctx,
         }
     }

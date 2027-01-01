@@ -134,6 +134,9 @@ pub(in super::super) struct Shape {
     pub ops: &'static [Operand],
     pub scalars: Vec<u32>,
     pub space: IndexSpace,
+    /// Operands the kernel takes another view of than the node's whole tensor: the place of each
+    /// and its signature dimensions (`direct_abi::tensor`).
+    pub views: Vec<(usize, Vec<u32>)>,
 }
 
 /// `n` steps over the TPCs, as evenly as whole steps go.
@@ -218,7 +221,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
     const O8: Operand = Output(Fp8_143);
     const I8: Operand = Input(Fp8_143);
     let shape = |file, text, ops, scalars: &[u32], space: Option<IndexSpace>| {
-        Some(Shape { file, text, ops, scalars: scalars.to_vec(), space: space? })
+        Some(Shape { file, text, ops, scalars: scalars.to_vec(), space: space?, views: vec![] })
     };
     match (guid, params, dims) {
         ("add_fwd_bf16", [], [&[n], &[a], &[b]]) if whole(n) && [a, b] == [n; 2] => {
@@ -238,6 +241,13 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         }
         ("argmax_fwd_bf16", [0], [&[v, t], &[1, a]]) if whole(v) && a == t => {
             shape("ga_argmax_gaudi2.o", GA_ARGMAX_PIN, ops![B, OI], &[], line(t))
+        }
+        // The best of the first `n` scores of each row, of a model whose tokens fill no whole blocks
+        // (`lm_head::add_best`): the kernel goes by the size of its operand, and leaves out what a
+        // last block holds behind it.
+        ("argmax_fwd_bf16", [0, n], [&[v, t], &[1, a]]) if whole(v) && (1..v).contains(n) && a == t => {
+            let whole = shape("ga_argmax_gaudi2.o", GA_ARGMAX_PIN, ops![B, OI], &[], line(t))?;
+            Some(Shape { views: vec![(0, vec![*n, t, crate::engine::direct_abi::FIRST, v])], ..whole })
         }
         ("rms_norm_fwd_bf16", [1, eps, 0, 0, 0, 0, 0, 0, 0 | 256], [&[h, t], &[w], &[a, b]]) if whole(h) && w == h && [a, b] == [h, t] => {
             shape("ga_rmsnorm_gaudi2.o", GA_RMSNORM_PIN, ops![B, B, OB], &[*eps], line(t))
@@ -573,7 +583,7 @@ fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<Shape> {
         // a block drafter's own kernels
         _ => {
             let l = direct_dflash2::launch(guid, params, dims)?;
-            Some(Shape { file: l.object.0, text: l.object.1, ops: l.ops, scalars: l.scalars, space: line(l.points)? })
+            Some(Shape { file: l.object.0, text: l.object.1, ops: l.ops, scalars: l.scalars, space: line(l.points)?, views: vec![] })
         }
     }
 }
@@ -613,7 +623,8 @@ fn keep(key: Key, shape: Shape) -> Result<Program> {
     let known = table.by_text.iter().position(|t| t.0 == shape.text);
     let slot = known.unwrap_or(table.by_text.len());
     let validate = *CHECKS.as_flattened().get(slot).ok_or("too many kernel texts with contracts of their own")?;
-    let fixed: Vec<&'static [u32]> = key.2.iter().map(|d| leak_slice(d.clone())).collect();
+    let view = |i: usize, d: &Vec<u32>| shape.views.iter().find(|v| v.0 == i).map_or(d, |v| &v.1).clone();
+    let fixed: Vec<&'static [u32]> = key.2.iter().enumerate().map(|(i, d)| leak_slice(view(i, d))).collect();
     let scalars: &'static [u32] = leak_slice(shape.scalars);
     let sig: &'static Sig = Box::leak(Box::new(Sig { ops: shape.ops, dims: leak_slice(fixed), space: shape.space, scalars }));
     let entry: &'static Entry = Box::leak(Box::new(Entry {
@@ -847,7 +858,7 @@ mod tests {
         let dims: [&[u32]; 3] = [&[8192]; 3];
         let of = |guid: &str| (guid.to_owned(), vec![], dims.iter().map(|d| d.to_vec()).collect::<Vec<_>>());
         let own = rule("add_fwd_bf16", &[], &dims).ok_or("no rule")?;
-        let foreign = keep(of("test_look_alike"), Shape { file: "none.o", text: [7; 48], ops: own.ops, scalars: vec![1], space: own.space })?;
+        let foreign = keep(of("test_look_alike"), Shape { file: "none.o", text: [7; 48], ops: own.ops, scalars: vec![1], space: own.space, views: vec![] })?;
         let args: Vec<_> = own.ops.iter().copied().zip(dims).collect();
         let own = made("add_fwd_bf16", &[], &args)?.ok_or("no contract")?;
         let mut ar = Arena::hbm(0x1001_6000_8000_0000, 1 << 20)?;
@@ -856,6 +867,39 @@ mod tests {
         let holds = |p: Program, scalars: &[u32]| (p.spec.validate)(&x, scalars, &own.sig.space).is_ok();
         assert_eq!([holds(own, &[]), holds(own, &[1])], [true, false]);
         assert_eq!([holds(foreign, &[]), holds(foreign, &[1])], [false, true]);
+        Ok(())
+    }
+
+    /// The pick among the first scores of rows is the kernel of the pick over whole rows, on a view
+    /// of those scores alone: a launch over the whole rows is not that contract's, and a count that
+    /// is no part of a row has none.
+    #[test]
+    fn the_pick_among_the_first_scores_reads_those_alone() -> Result<()> {
+        use g2cf_exec::arena::Arena;
+        let (tokens, vocab) = (248_168u32, 248_192u32);
+        let mut ar = Arena::hbm(0x1001_6000_8000_0000, 1 << 30)?;
+        for t in [1u32, 8, 16] {
+            let dims: [&[u32]; 2] = [&[vocab, t], &[1, t]];
+            let io = [(Input(Bf16), dims[0]), (Output(I32), dims[1])];
+            let own = made("argmax_fwd_bf16", &[0, tokens], &io)?.ok_or("no contract")?;
+            let whole = made("argmax_fwd_bf16", &[0], &io)?.ok_or("no contract")?;
+            assert_eq!((own.file, own.spec.text_sha384, own.sig.space, own.sig.scalars), (whole.file, whole.spec.text_sha384, whole.sig.space, whole.sig.scalars));
+            assert_eq!(own.sig.dims, [&[tokens, t, crate::engine::direct_abi::FIRST, vocab][..], &[1, t][..]]);
+            assert_eq!(whole.sig.dims, dims);
+            let views = [ar.persistent(u64::from(vocab) * u64::from(t) * 2, 128)?, ar.persistent(u64::from(t) * 4, 128)?];
+            let (bound, all) = (own.args(&views)?, whole.args(&views)?);
+            assert_eq!((bound[0].size, bound[0].stride), ([tokens, t, 1, 1, 1], [1, if t > 1 { vocab } else { 0 }, 0, 0, 0]), "{t}");
+            assert_eq!(all[0].size[..2], [vocab, t]);
+            // each contract takes its own view and not the other's
+            assert!(own.sig.validate(&bound, &[], &own.sig.space).is_ok() && own.sig.validate(&all, &[], &own.sig.space).is_err());
+            assert!(whole.sig.validate(&all, &[], &whole.sig.space).is_ok() && whole.sig.validate(&bound, &[], &whole.sig.space).is_err());
+            for n in [0, vocab, vocab + 1] {
+                assert!(made("argmax_fwd_bf16", &[0, n], &io)?.is_none(), "{n} of {vocab}");
+            }
+            // (rows that are no whole blocks have no kernel)
+            let odd: [&[u32]; 2] = [&[tokens, t], &[1, t]];
+            assert!(made("argmax_fwd_bf16", &[0, 100], &[(Input(Bf16), odd[0]), (Output(I32), odd[1])])?.is_none());
+        }
         Ok(())
     }
 

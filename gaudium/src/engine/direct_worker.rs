@@ -340,7 +340,7 @@ fn spawn(
     let (parent, socket) = UnixStream::pair().map_err(|e| e.to_string())?;
     let mut link = Link::new(parent).map_err(|e| e.to_string())?;
     if q3 {
-        link.set_vocab(spec.vocab).map_err(|e| e.to_string())?;
+        link.set_vocab(spec.tokens, spec.vocab).map_err(|e| e.to_string())?;
     }
     // fd 0 is a private full-duplex socket, fd 1 a *read-only* duplicated
     // coefficient file. This supports the launcher's anonymous H6 memfd

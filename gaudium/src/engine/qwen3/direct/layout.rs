@@ -589,9 +589,31 @@ impl Layout {
         })
     }
 
-    /// The model's vocabulary, as the programs' ids count it.
+    /// The rows of the model's vocabulary matrices on the card: an id below it names a row a
+    /// program may read.
     pub(super) fn vocab(&self) -> u32 {
         self.geom.vocab as u32
+    }
+
+    /// The model's tokens: the ids a request may hold and a reply may be made of. Fewer than
+    /// [`Self::vocab`] where they fill no whole blocks of 128.
+    pub(super) fn tokens(&self) -> u32 {
+        if self.geom.tokens == 0 { self.vocab() } else { self.geom.tokens as u32 }
+    }
+
+    /// Whether the card holds rows behind the model's tokens: it then draws nothing and lists no
+    /// scores, and the host reads the tokens' scores (`lm_head::add_best`).
+    pub(super) fn tail(&self) -> bool {
+        self.tokens() < self.vocab()
+    }
+
+    /// Refuses a row named in `what` that is no token (`lm_head::no_token`). A token costs a
+    /// comparison: `what` is put into words for a refusal alone.
+    pub(super) fn is_token(&self, what: std::fmt::Arguments<'_>, id: u32) -> Result<()> {
+        match crate::engine::lm_head::no_token(id, self.tokens(), self.vocab()) {
+            Some(why) => Err(format!("{what}: {why}").into()),
+            None => Ok(()),
+        }
     }
 
     /// Bytes of one hidden row in BF16.
@@ -705,8 +727,16 @@ impl Layout {
                 return Err(format!("the T{t} program is of another model").into());
             }
             d.inspect(*t, g)?;
-            if matches!(*t, 1 | 8 | 16) {
+        }
+        // The card's sampler and its lists of the best scores read every row of the scores, so a
+        // model with rows behind its vocabulary has neither, and no program of it reads the scores
+        // but by the pick among its tokens.
+        // TODO(proof #1217): the token count every program of a load states is the model's.
+        for (t, g) in graphs.iter().filter(|(t, _)| matches!(*t, 1 | 8 | 16)) {
+            if geom.tokens == 0 {
                 d.inspect(*t, &super::sampler::graph(*t, geom.vocab))?;
+            } else {
+                crate::engine::lm_head::reads_tokens_alone(g, "logits", geom.tokens).map_err(|e| format!("the T{t} program: {e}"))?;
             }
         }
         // TODO(proof #1217): two T256 prompt tiles use opposite
@@ -915,7 +945,8 @@ impl Layout {
             let bytes = super::step::pages::workspace(a.prompt_rows, a.step_rows, kv_rows, &geom, a.attend());
             reserve(&mut a.fields, &mut a.bytes, "#attention", bytes)?;
         }
-        if a.step_rows > 0 {
+        // (the lists are of every row of the readout: a model with rows behind its tokens has none)
+        if a.step_rows > 0 && geom.tokens == 0 {
             let bytes = u64::from(a.step_rows) * crate::engine::direct_row_list::LIST_BYTES;
             reserve(&mut a.fields, &mut a.bytes, super::sampler::LISTS, bytes)?;
         }

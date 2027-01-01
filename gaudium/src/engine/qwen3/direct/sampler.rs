@@ -48,8 +48,14 @@ const ROW_LIST: &str = "gaudium_row_list";
 pub(super) fn reads_out(guid: &str) -> bool {
     matches!(guid, "gaudium_samp_bmax" | ROW_LIST)
 }
-pub(crate) fn supported(p: &crate::engine::GenParams) -> bool {
-    p.temperature > 0.
+/// Whether the card draws the tokens of a request. `tail`: the model has rows behind its
+/// vocabulary. The card's sampler has no count of tokens: it weighs every row it reads, and a low
+/// score still has a weight there. So the host draws every such request, from the scores of the
+/// tokens alone (`lm_head::add_best`).
+// TODO(proof #1217): a request the card draws is of a model whose rows are all tokens.
+pub(crate) fn supported(p: &crate::engine::GenParams, tail: bool) -> bool {
+    !tail
+        && p.temperature > 0.
         && p.temperature.is_finite()
         && p.temperature.recip().is_finite()
         && p.top_p.is_finite()
@@ -150,7 +156,7 @@ pub(super) fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<super:
         }
         let (own, scalars) = direct_row_list::operands(scores, rows);
         return own.iter().map(|o| &o.1[..]).eq(dims.iter().copied()).then(|| super::catalog::made::Shape {
-            file: direct_row_list::FILE, text: direct_row_list::ROW_LIST_PIN, ops: direct_row_list::OPS, scalars, space: direct_row_list::steps(rows),
+            file: direct_row_list::FILE, text: direct_row_list::ROW_LIST_PIN, ops: direct_row_list::OPS, scalars, space: direct_row_list::steps(rows), views: vec![],
         });
     }
     let listed = READOUTS[0].iter().find(|e| e.guid == guid && e.params == params)?.program;
@@ -178,7 +184,7 @@ pub(super) fn rule(guid: &str, params: &[u32], dims: &[&[u32]]) -> Option<super:
     } else {
         space([rows, 1, 1, 1, 1], [1, 1, 1, 1, 1])
     };
-    same.then(|| super::catalog::made::Shape { file: listed.file, text: listed.spec.text_sha384, ops: listed.sig.ops, scalars: listed.sig.scalars.to_vec(), space })
+    same.then(|| super::catalog::made::Shape { file: listed.file, text: listed.spec.text_sha384, ops: listed.sig.ops, scalars: listed.sig.scalars.to_vec(), space, views: vec![] })
 }
 /// The blocks of 1,024 tokens of the listed vocabulary.
 const LISTED_BLOCKS: u32 = 243;
