@@ -2,6 +2,7 @@
 //! its parent selected for the model, and the readouts it sends back. Every
 //! Direct worker uses these, so a model's link carries no tap code of its
 //! own beyond the message tags it reserves.
+use super::super::CHUNK_SIZES;
 use super::DirectPlan;
 use crate::nic::{
     insight::{InsightTap, Item, ProbeFrame, RadarFrame, SteerFrame},
@@ -430,7 +431,8 @@ pub(crate) struct Expect {
 }
 
 // TODO(proof #1217): every frame belongs to this drain, starting
-// at the committed output offset. No rejected proposal owns a readout.
+// at the committed output offset. Radar uses a supported chunk size.
+// No rejected proposal owns a readout.
 pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Result<Item> {
     let (base, step, rows) = (e.base, e.step, e.rows);
     if !(1..=MAX_GROUP).contains(&rows) || get(input)? != step {
@@ -452,7 +454,7 @@ pub(crate) fn read_frame(input: &mut impl Read, kind: Kind, e: Expect) -> io::Re
                 .collect::<io::Result<Vec<_>>>()?;
             if gen_from != expected
                 || gen_to != end
-                || !matches!(chunk_tokens, 32 | 64 | 128 | 256 | 512 | 1024)
+                || !CHUNK_SIZES.contains(&chunk_tokens)
                 || scores.is_empty()
                 || scores.contains(&i32::MIN)
                 || !core_us.is_finite()
@@ -696,6 +698,34 @@ mod tests {
             assert!(read_frame(&mut &wire[1..], Kind::Radar, e).is_err());
         }
         assert!(read_frame(&mut &wire[1..], Kind::Radar, expect(17, true)).is_err());
+    }
+
+    #[test]
+    fn radar_frames_round_trip_wide_chunks_and_refuse_unsupported_sizes() {
+        use io::ErrorKind::InvalidData;
+        for (chunk_tokens, expected) in [
+            (2048, Ok(2048)),
+            (4096, Ok(4096)),
+            (0, Err(InvalidData)),
+            (16, Err(InvalidData)),
+            (3072, Err(InvalidData)),
+            (8192, Err(InvalidData)),
+        ] {
+            let Item::Radar(mut frame) = radar() else { unreachable!("expected radar fixture") };
+            frame.chunk_tokens = chunk_tokens;
+            let mut wire = Vec::new();
+            write_frames(&mut wire, &tap_with(vec![Item::Radar(frame)]), true, tag).unwrap();
+            let mut input = &wire[..];
+            assert_eq!(word::<1>(&mut input).unwrap(), [6]);
+            let received = read_frame(&mut input, Kind::Radar, expect(2, true))
+                .map(|item| match item {
+                    Item::Radar(frame) => frame.chunk_tokens,
+                    _ => panic!("expected radar"),
+                })
+                .map_err(|err| err.kind());
+            assert_eq!(received, expected, "chunk size {chunk_tokens}");
+            assert!(input.is_empty());
+        }
     }
 
     #[test]

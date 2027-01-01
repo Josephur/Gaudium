@@ -74,14 +74,15 @@ pub(in crate::server) fn handle_messages_count(state: &AppState, req: &HttpReque
         .and_then(|mut t| {
             // the MCP servers' tools are part of the prompt: they are listed for the count too
             let _tools = tool_loop::open_server_tools(state, caller, &val, &mut t)?;
-            let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
+            let idx = state.find_model(t.chat.get("model").and_then(|v| v.as_str()));
+            let m = &state.models[idx];
             if m.is_embedding {
                 return Err(tool_loop::Refused::from(format!(
                     "model '{}' is an embedding model; use /v1/embeddings",
                     m.id
                 )));
             }
-            let p = prepare_prompt(state.cfg.a2ui, m, &t.chat)?;
+            let p = prepare_prompt(state.offers_a2ui(idx), m, &t.chat)?;
             Ok(tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media, NEVER_GONE)))
                 .map(|(ids, _, _)| ids.len())?)
         });
@@ -169,14 +170,15 @@ pub(in crate::server) fn handle_responses_count(state: &AppState, req: &HttpRequ
             return;
         }
     };
-    let m = &state.models[state.find_model(t.chat.get("model").and_then(|v| v.as_str()))];
+    let idx = state.find_model(t.chat.get("model").and_then(|v| v.as_str()));
+    let m = &state.models[idx];
     if m.is_embedding {
         let msg = format!("model '{}' is an embedding model; use /v1/embeddings", m.id);
         api.error(stream, 400, "invalid_request_error", &msg);
         return;
     }
     // image and video sizes come from the files' headers: no pixels are decoded for a count
-    let counted = prepare_prompt(state.cfg.a2ui, m, &t.chat).and_then(|p| {
+    let counted = prepare_prompt(state.offers_a2ui(idx), m, &t.chat).and_then(|p| {
         tokenize_prompt_with_media(m, &p, false, Some(DecodePass::Routed(&state.media, NEVER_GONE)))
             .map(|(ids, _, _)| ids.len())
     });
@@ -334,8 +336,9 @@ pub(in crate::server) fn handle_apply_template(state: &AppState, req: &HttpReque
         write_error(stream, 400, "invalid_request_error", &e);
         return;
     }
-    let m = &state.models[state.find_model(val.get("model").and_then(|v| v.as_str()))];
-    match prepare_prompt(state.cfg.a2ui, m, &val) {
+    let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
+    let m = &state.models[idx];
+    match prepare_prompt(state.offers_a2ui(idx), m, &val) {
         Ok(p) => write_json(stream, 200, &format!("{{\"prompt\":{}}}", jq(&p.text))),
         Err(e) => write_error(stream, 400, "invalid_request_error", &e),
     }

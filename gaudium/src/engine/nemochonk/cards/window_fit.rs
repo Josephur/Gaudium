@@ -43,6 +43,30 @@ pub(in crate::engine::nemochonk) enum ReclaimTarget {
         before: (usize, usize),
     },
 }
+
+/// Give up detached preparation inputs before evicting resident programs. A change in
+/// the other resource cannot justify retrying the original refusal.
+#[cfg(any(test, feature = "rapid-stage"))]
+pub(super) fn reclaim_detached<S>(
+    session: &mut S,
+    request: ReclaimTarget,
+    free: impl Fn(&S) -> usize,
+    free_tables: impl Fn(&S) -> (usize, usize),
+    release: impl FnOnce(&mut S) -> Result<(), String>,
+) -> Result<bool, String> {
+    match request {
+        ReclaimTarget::CommandPages(_) => {
+            let before = free(session);
+            release(session)?;
+            Ok(free(session) > before)
+        }
+        ReclaimTarget::CompactTables { before, .. } => {
+            release(session)?;
+            let after = free_tables(session);
+            Ok(after.0 > before.0 || after.1 > before.1)
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     Single,
@@ -391,6 +415,62 @@ mod tests {
             try_single(self, |s| &s.guard, Self::free, |s| s.prepare(pages), reclaim)?
                 .ok_or("unexpected split plan".into())
         }
+    }
+
+    #[test]
+    fn detached_donors_alone_can_retry_prefill_and_wide_moe() {
+        for program in ["prefill", "wide_moe", "wide_moe_uncached"] {
+            for capacity in [PacketError::CommandSpace, PacketError::CompactTableSpace] {
+                let mut pool = Pool::new(&[20, 20]);
+                let mut detached = Some(40);
+                let free = |s: &Pool| s.runs[0];
+                let tables = |s: &Pool| (s.runs[1], s.runs[1]);
+                let built = try_single_or_flush_with_tables(
+                    &mut pool,
+                    |s| &s.guard,
+                    free,
+                    tables,
+                    |s| {
+                        s.binds += 1;
+                        let room = if capacity == PacketError::CommandSpace { free(s) } else { tables(s).1 };
+                        if room < 50 {
+                            Err(PrepareError::released(format!("{program}: {capacity}")))
+                        } else {
+                            Ok(room)
+                        }
+                    },
+                    |s, request| {
+                        if reclaim_detached(s, request, free, tables, |s| {
+                            assert!(s.guard.is_idle());
+                            let pages = detached.take().expect("only one reclaim is needed");
+                            let resource = usize::from(capacity == PacketError::CompactTableSpace);
+                            s.runs[resource] += pages;
+                            Ok(())
+                        })? {
+                            return Ok(true);
+                        }
+                        panic!("detached donors suffice, so no resident cache should be touched");
+                    },
+                );
+                assert_eq!(built, Ok(Some(60)));
+                assert_eq!(pool.binds, 2);
+                assert!(detached.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_detached_release_error_stops_wide_moe_retry() {
+        let mut pool = Pool::new(&[20]);
+        let got = try_single_or_flush(
+            &mut pool, |s| &s.guard, Pool::free, |s| s.prepare(50), |s, mode| {
+                reclaim_detached(s, ReclaimTarget::CommandPages(mode), Pool::free, |_| (0, 0), |_| {
+                    Err("detached DAG release failed".into())
+                })
+            },
+        );
+        assert_eq!(got, Err("detached DAG release failed".into()));
+        assert_eq!(pool.binds, 1);
     }
 
     #[test]

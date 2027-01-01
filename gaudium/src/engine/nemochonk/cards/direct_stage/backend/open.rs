@@ -692,6 +692,14 @@ impl DirectStageBackend {
             return_head_logits_f32: true,
             take_head_lists: false,
             steps_in_tile: Vec::new(),
+            #[cfg(feature = "rapid-stage")]
+            rapid_prefill_donors: Vec::new(),
+            #[cfg(feature = "rapid-stage")]
+            rapid_prefill_kernels: BTreeMap::new(),
+            #[cfg(feature = "rapid-stage")]
+            rapid_wide_moe_kernels: BTreeMap::new(),
+            #[cfg(feature = "rapid-stage")]
+            rapid_decode_kernels: BTreeMap::new(),
         };
 
         // TODO(proof #1217): a load that fails behind the open closes its session and tells how that ended.

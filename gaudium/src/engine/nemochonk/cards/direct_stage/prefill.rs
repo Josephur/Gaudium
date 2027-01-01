@@ -166,23 +166,33 @@ fn one_attempt<S, D, P, E>(
     donor: &mut Option<D>,
     session: &mut S,
     build: impl FnOnce(&mut S, Option<&D>) -> Result<P, E>,
-    release: impl FnOnce(D, &mut S),
+    release: impl FnOnce(Option<D>, &mut S),
 ) -> Result<P, E> {
     let built = build(session, donor.as_ref());
     if built.is_err() {
-        if let Some(gone) = donor.take() {
-            release(gone, session);
-        }
+        release(donor.take(), session);
     }
     built
+}
+
+#[cfg(feature = "rapid-stage")]
+pub(super) fn release_detached_donors(
+    donors: &mut Vec<Arc<CachedPrefillFixed>>,
+    session: &mut DagSession,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let gone = Released::default();
+    for donor in donors.drain(..) {
+        gone.note(release_fixed_if_unique(donor, session));
+    }
+    gone.ended()
 }
 
 #[test]
 fn a_failed_attempt_gives_its_donor_back_before_room_is_made() {
     use std::sync::Arc;
     // A program is a counted page block; the pool gets it back when its last holder lets go.
-    fn let_go(held: Vec<Arc<usize>>, free: &mut usize) {
-        held.into_iter().filter_map(Arc::into_inner).for_each(|pages| *free += pages);
+    fn let_go(held: Option<Vec<Arc<usize>>>, free: &mut usize) {
+        held.into_iter().flatten().filter_map(Arc::into_inner).for_each(|pages| *free += pages);
     }
     let (shared, sparse_a, sparse_b) = (Arc::new(3_000usize), Arc::new(700usize), Arc::new(700usize));
     // Two context lengths of one lane: equal programs are one block, held twice.
@@ -195,12 +205,12 @@ fn a_failed_attempt_gives_its_donor_back_before_room_is_made() {
     let failed: Result<(), ()> = one_attempt(&mut donor, &mut free, |_, d| d.map(|_| ()).ok_or(()).and(Err(())), let_go);
     assert!(failed.is_err() && donor.is_none() && free == 0);
     // Evicting one entry frees what it holds alone, the other one the rest, each block once.
-    let_go(entry_a, &mut free);
+    let_go(Some(entry_a), &mut free);
     assert_eq!(free, 700);
     // The second attempt has no donor and builds alone.
     let alone: Result<bool, ()> = one_attempt(&mut donor, &mut free, |_, d| Ok(d.is_none()), let_go);
     assert_eq!(alone, Ok(true));
-    let_go(entry_b, &mut free);
+    let_go(Some(entry_b), &mut free);
     assert_eq!(free, 4_400);
 
     // A build that succeeds keeps its donor for the caller to release.
@@ -847,7 +857,7 @@ impl DirectStageBackend {
         let stage_order = self.stage_order;
         let mut routes = self.routes.as_mut();
         let mut v2_kind = None;
-        let dags = admit_secondary_wide_moe_with_reserve(
+        let mut build = || admit_secondary_wide_moe_with_reserve(
             optional_secondary,
             &mut live.session,
             |s| (s.total_compact_table_runs(), s.largest_compact_table_runs()),
@@ -904,7 +914,12 @@ impl DirectStageBackend {
                 Ok(dags)
             },
             |session, dags| release(session, dags),
-        )?;
+        );
+        #[cfg(feature = "rapid-stage")]
+        let (dags, rapid_recorded) = rapid::record_kernels(&mut build);
+        #[cfg(not(feature = "rapid-stage"))]
+        let dags = build();
+        let dags = dags?;
         let gone = Released::default();
         let kept = cache_wide_moe(
             &mut self.wide_moe_cache, &self.prefill_cache, &live.sram_guard, key, dags,
@@ -913,6 +928,8 @@ impl DirectStageBackend {
         self.wide_moe_v2_kinds
             .retain(|k, _| self.wide_moe_cache.contains(k));
         inserted("prewarm wide_moe_cache", kept, &gone, |dags| release(&mut live.session, dags))?;
+        #[cfg(feature = "rapid-stage")]
+        self.rapid_wide_moe_kernels.insert(key, rapid_recorded);
         Ok(Some((key, v2_kind)))
     }
 
@@ -1109,6 +1126,12 @@ impl DirectStageBackend {
         // Experts of a second width only take room that other prompt programs give up.
         // TODO(proof #1217): `Beside` releases no expert and no decode program.
         if keep == Keep::Beside {
+            #[cfg(feature = "rapid-stage")]
+            if !self.rapid_prefill_donors.is_empty() && live.session.free_command_pages() < beside {
+                ensure_idle_for_eviction(&live.sram_guard)?;
+                release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session)
+                    .map_err(|e| e.to_string())?;
+            }
             let gone = Released::default();
             let made = gone.behind(reclaim_prefill_only_for_pool_pin(
                 &mut self.prefill_cache,
@@ -1129,12 +1152,27 @@ impl DirectStageBackend {
             if !self.wide_moe_cache.contains(&key) {
                 from = 0;
                 let t_p0 = Instant::now();
+                #[cfg(feature = "rapid-stage")]
+                let mut rapid_recorded = BTreeMap::new();
                 let (dags, v2_kind) = prepare_stage_program(
                     live, self.arena.rank, "wide_moe", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                    #[cfg(feature = "rapid-stage")]
+                    &mut self.rapid_prefill_donors,
                     PrepareMode::of_prompt(self.prefill_options.tiles, false),
-                    |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
+                    |session, _| {
+                        #[cfg(feature = "rapid-stage")]
+                        {
+                            let (res, kmap) = rapid::record_kernels(|| compile_dags(session, self.routes.as_mut()));
+                            if res.is_ok() {
+                                rapid_recorded = kmap;
+                            }
+                            return res.map_err(PrepareError::released);
+                        }
+                        #[cfg(not(feature = "rapid-stage"))]
+                        compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released)
+                    },
                 )?;
                 self.step_profile.prepare_us += t_p0.elapsed().as_secs_f64() * 1e6;
                 let gone = Released::default();
@@ -1149,6 +1187,12 @@ impl DirectStageBackend {
                     self.wide_moe_v2_kinds.insert(key, kind);
                     self.v2_moe_selection.of_mut(expert_class).note_compiled(kind, 1);
                 }
+                #[cfg(feature = "rapid-stage")]
+                self.rapid_wide_moe_kernels.insert(key, rapid_recorded);
+            }
+            #[cfg(feature = "rapid-stage")]
+            if let Some(km) = self.rapid_wide_moe_kernels.get(&key) {
+                rapid::note_cached_kernels(rapid::CacheKey::WideMoe(key), km);
             }
             if pinned_wide.is_none() {
                 let _ = self.wide_moe_cache.pin(key);
@@ -1190,6 +1234,8 @@ impl DirectStageBackend {
             live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
             &mut self.wide_moe_cache, &mut self.prefill_cache,
             &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+            #[cfg(feature = "rapid-stage")]
+            &mut self.rapid_prefill_donors,
             PrepareMode::of_prompt(self.prefill_options.tiles, false),
             |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
         )?;
@@ -1275,13 +1321,24 @@ impl DirectStageBackend {
                 None
             };
             let shared;
+            #[cfg(feature = "rapid-stage")]
+            let mut rapid_recorded = BTreeMap::new();
             let compiled = {
                 let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
                 let live = guard
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
                 if let Some(budget) = pin_budget {
-                    let target_free = budget.target_for_build(&mut donor, built_pages.flatten(), live.session.free_command_pages());
+                    let target_free = budget.target_for_build(
+                        &mut donor, built_pages.flatten(), live.session.free_command_pages(),
+                        |local| {
+                            ensure_idle_for_eviction(&live.sram_guard)?;
+                            let returned = local.map_or(Ok(()), |d| d.release_if_unique(&mut live.session));
+                            #[cfg(feature = "rapid-stage")]
+                            let returned = both(returned, release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session));
+                            returned.map_err(|e| e.to_string())
+                        },
+                    )?;
                     // Proactively evict ONLY stale/unpinned prefill_cache buckets BEFORE compiling
                     // so wide_moe_cache and decode_cache experience zero evictions.
                     let gone = Released::default();
@@ -1312,35 +1369,75 @@ impl DirectStageBackend {
                     live, self.arena.rank, "prefill", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                    #[cfg(feature = "rapid-stage")]
+                    &mut self.rapid_prefill_donors,
                     PrepareMode::of_prompt(self.prefill_options.tiles, true),
                     |session, _| {
                         let mut returned = Ok(());
                         // A donor is held for one attempt. Making room comes next, and a program
                         // that a donor still holds would keep its pages when its entry goes.
-                        let built = one_attempt(&mut donor, session, |session, donor| compile_cached_prefill_program(
-                        session,
-                        &mut self.bank,
-                        &self.spec,
-                        &self.arena,
-                        base,
-                        sram_arena,
-                        &bound_lane,
-                        self.gdp_geom,
-                        self.dsa_geom,
-                        &self.dense_cfgs,
-                        &self.moe_cfgs,
-                        &self.gdp_index_of_block,
-                        &self.sparse_index_of_block,
-                        key,
-                        use_wide_moe,
-                        self.prefill_options,
-                        self.stage_order,
-                        donor,
-                        ), |gone, session| returned = gone.release_if_unique(session));
+                        let built = one_attempt(&mut donor, session, |session, donor| {
+                            #[cfg(feature = "rapid-stage")]
+                            {
+                                let (res, kmap) = rapid::record_kernels(|| compile_cached_prefill_program(
+                                    session,
+                                    &mut self.bank,
+                                    &self.spec,
+                                    &self.arena,
+                                    base,
+                                    sram_arena,
+                                    &bound_lane,
+                                    self.gdp_geom,
+                                    self.dsa_geom,
+                                    &self.dense_cfgs,
+                                    &self.moe_cfgs,
+                                    &self.gdp_index_of_block,
+                                    &self.sparse_index_of_block,
+                                    key,
+                                    use_wide_moe,
+                                    self.prefill_options,
+                                    self.stage_order,
+                                    donor,
+                                ));
+                                if res.is_ok() {
+                                    rapid_recorded = kmap;
+                                }
+                                return res;
+                            }
+                            #[cfg(not(feature = "rapid-stage"))]
+                            compile_cached_prefill_program(
+                                session,
+                                &mut self.bank,
+                                &self.spec,
+                                &self.arena,
+                                base,
+                                sram_arena,
+                                &bound_lane,
+                                self.gdp_geom,
+                                self.dsa_geom,
+                                &self.dense_cfgs,
+                                &self.moe_cfgs,
+                                &self.gdp_index_of_block,
+                                &self.sparse_index_of_block,
+                                key,
+                                use_wide_moe,
+                                self.prefill_options,
+                                self.stage_order,
+                                donor,
+                            )
+                        }, |gone, session| {
+                            returned = gone.map_or(Ok(()), |d| d.release_if_unique(session));
+                        });
                         built.map_err(|e| PrepareError::released(e).rolled_back(returned))
                     },
                 );
                 let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
+                #[cfg(feature = "rapid-stage")]
+                let returned = if compiled.is_err() && live.sram_guard.is_idle() {
+                    both(returned, release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session))
+                } else {
+                    returned
+                };
                 settled(compiled, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)))?
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
@@ -1360,6 +1457,8 @@ impl DirectStageBackend {
                 .try_insert_miss(key, compiled, &[], |old| gone.note(old.release(&mut live.session)))
                 .map(drop);
             inserted("prefill_cache", kept, &gone, |p| p.release(&mut live.session))?;
+            #[cfg(feature = "rapid-stage")]
+            self.rapid_prefill_kernels.insert(key, rapid_recorded);
             if self.profile_enabled {
                 write_stage_stderr_line(&format!(
                     "[PROFILE prefill_cache stage {}] MISS lane={} T={} ctx_bucket={} par={} cs={} wide_moe={} shared={shared} | dags={} steps={} nodes={} prep={:.2}ms | cmd_pages={} free_pages={} entries={}\n",
@@ -1379,6 +1478,10 @@ impl DirectStageBackend {
                     self.prefill_cache.stats().entries,
                 ));
             }
+        }
+        #[cfg(feature = "rapid-stage")]
+        if let Some(km) = self.rapid_prefill_kernels.get(&key) {
+            rapid::note_cached_kernels(rapid::CacheKey::Prefill(key), km);
         }
         Ok(true)
     }

@@ -1716,10 +1716,16 @@ Qwen prefill environment variables:
                         of four 512-row tiles with BF16 KV and converted
                         weights using one final row (default 1, 0 disables).
                         Keep narrow tiles for cache stops, images and steering.
+  GAUDIUM_Q4_DIRECT_SRAM_GATHER  Run Qwen4 Direct wide-prompt gathered
+                        sparse attention (T >= 256, reaches <= 262,144) through
+                        on-chip SRAM instead of HBM (default 1, 0 disables).
+                        Same tokens either way.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)
   GAUDIUM_IK_DUMP       Directory: what --dump writes there with --ik2-direct-batch
+  GAUDIUM_IK_PAGES      0: wide prompt tiles attend over their whole context at once
+                        instead of page by page in SRAM (same tokens, slower)
 Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes on):
   GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch
   GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with
@@ -2327,7 +2333,7 @@ Generate options:
                         apart, and a prompt that waits on a card busy with steps gets its
                         turn after four of them (same tokens; default 0, anything but 0
                         and 1 is refused),
-                        --parallel accepts 1..=16 lanes subject to per-card memory.
+                        --parallel accepts any positive lane count subject to per-card memory.
                         GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary
                         halfway to the last reusable tile (default 0). Other values
                         are refused. Requires --cache-ram or --prompt-store with saves.

@@ -21,7 +21,12 @@ use crate::engine::direct_schedule::priority;
 use super::*;
 use plan::{Trial, MAX_ROWS, STEP_ROWS};
 pub(crate) use program::issue;
-pub(super) use program::{bound_kernel, pinned_kernel};
+pub(in crate::engine::nemochonk::cards) use program::{
+    active_kernel_pin, has_active_replacements, note_reused_kernels,
+};
+pub(super) use program::{
+    bound_kernel, note_cached_kernels, pinned_kernel, record_kernels, CacheKey,
+};
 use program::{hex, Pool};
 use std::cell::RefCell;
 use std::time::{SystemTime, UNIX_EPOCH};

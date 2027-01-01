@@ -41,6 +41,8 @@ pub(crate) enum K {
     KvPrep,
     Softmax,
     Combine,
+    /// The same for prompt tiles over several pages: four rows together.
+    CombineP,
     Route,
     MoeAct,
     Argmax,
@@ -107,12 +109,18 @@ const fn def(file: &'static str, pin: [u8; 48], operands: &'static [Operand], sc
 /// value product reduces over at most [`super::lower::MAX_K`] keys. The graph compiler's glue
 /// declares half of it.
 pub(crate) const MAX_CHUNK: u64 = 8192;
+/// The program that merges the pages of `t` rows: a prompt tile takes four rows together, where each head has products of its
+/// own. A decode step, which has [`super::plan::MIN_TILE`] rows at most, keeps the shorter program. Both leave the same bytes.
+fn combine(t: u64, nch: u64, joint: u64) -> K {
+    if t > super::plan::MIN_TILE && nch > 1 && joint == 1 { K::CombineP } else { K::Combine }
+}
+
 /// Channels of a row the mix and gate kernels hold in local memory (`MAXB` blocks of 128).
 const MAX_WIDTH: u64 = 24 * 128;
 /// Lags of a short convolution whose taps the kernels hold in local memory (two vectors each).
 const MAX_TAPS: u64 = 8;
 
-pub(crate) const DEFS: [TableKernel; 59] = [
+pub(crate) const DEFS: [TableKernel; 60] = [
     def("ik_mix_gaudi2.o", pin("1ef8c384325789a694b4917c5d527cd74c2a233ad83e62db870e6a4d5c4f9b8c4a8bcc0cf978f2bdfba1a3e1a7ca5f2a"),
         &[Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(Bf16), Input(F32), Input(I32), Output(F32)], 2, structural::<7>),
     def("ik_mixf_gaudi2.o", pin("8f68752a74c9968e272ef450b9c53d02a0c56b3eb581dbe821d11b701482e04192933adecc7dd3a2ff97b782a7cd2c27"),
@@ -138,6 +146,8 @@ pub(crate) const DEFS: [TableKernel; 59] = [
     def("ik_softmaxh_gaudi2.o", pin("e37c950eb5fa99aecc007834c4ec7c85912ff67cb4bb660538f152f6c4f2a81b13752671495bb1656d1056eb852232cf"),
         &[Input(F32), Input(F32), Input(I32), Output(Bf16), Output(F32)], 8, structural::<3>),
     def("ik_combineh_gaudi2.o", pin("75545abd8caaf2f8eb9d9c258f6e601f5eb1fb4bb5bbfb7be5ea14908a2fa46382f563f034681d526dbd105d142ace21"),
+        &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 5, structural::<4>),
+    def("ik_combinehp_gaudi2.o", pin("96052539bc1edb978111704624ad754e5fe9dd45e2ad1063415814176eb765abf54aad7ad695ce26c890f0dc84f662fb"),
         &[Input(F32), Input(F32), Input(Bf16), Input(Bf16), Output(Bf16)], 5, structural::<4>),
     def("ik_route_gaudi2.o", pin("c34c274cd2a8b47e8a745446d6e5bfa3adf6aa6c981e6589acfbcedb04065cb075cfc610215879a15b30cf53b05f5f9a"),
         &[Input(Bf16), Input(F32), Output(F32)], 2, structural::<2>),
@@ -246,9 +256,14 @@ fn structural<const INPUTS: usize>(t: &[Tensor], _scalars: &[u32], space: &Index
         let [half, rows, heads, _, products] = v.size;
         i < INPUTS && tensor(&[half, rows, heads, HALVES, products], F32, v.buffer) == Some(*v)
     };
+    // (or some columns of the rows of a wider one, which the launch keeps inside its buffer)
+    let columns = |i: usize, v: &Tensor| {
+        let ([n, rows, 1, 1, 1], [1, step, 0, 0, 0]) = (v.size, v.stride) else { return false };
+        i < INPUTS && rows > 1 && step > n
+    };
     let ok = t.iter().enumerate().all(|(i, v)| {
         v.buffer.address().is_multiple_of(CACHE_LINE)
-            && (Tensor::dense(v.buffer, &v.size).ok() == Some(*v) || blocks(i, v))
+            && (Tensor::dense(v.buffer, &v.size).ok() == Some(*v) || blocks(i, v) || columns(i, v))
     }) && t.iter().enumerate().skip(INPUTS).all(|(i, o)| {
         t.iter().enumerate().all(|(j, v)| i == j || !o.buffer.overlaps(v.buffer))
     }) && space.base == [0; 5]
@@ -606,7 +621,7 @@ pub(crate) fn lower(guid: &str, ins: &[View], outs: &[View], p: &[u32]) -> Resul
             )?;
             want(outs[0].d(0) == 128 * nh, guid, "output")?;
             let s = vec![u32of(t, "rows")?, p[0], u32of(gq, "group")?, p[1], p[2]];
-            call(K::Combine, s, &[nh * t])
+            call(combine(t, nch, joint), s, &[nh * t])
         }
         "gaudium_ik_route" => {
             types(guid, ins, outs, &[B, F], &[F])?;
@@ -905,6 +920,18 @@ pub(crate) fn operands(k: K) -> &'static [Operand] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every decode step, of one slot with up to seven drafts, keeps the merge it had. Prompt tiles over several pages take the
+    /// other program, but for products that several heads share, which it does not merge.
+    #[test]
+    fn steps_keep_the_shorter_merge_of_the_pages() {
+        let widest = crate::engine::inkling2::DIRECT_MTP_WIDTHS.into_iter().max().unwrap() + 1;
+        for nch in [1, 2, 64, 256] {
+            assert!((1..=widest).all(|t| combine(t, nch, 1) == K::Combine), "{nch} pages");
+            assert_eq!([16, 1024].map(|t| combine(t, nch, 1)), [if nch == 1 { K::Combine } else { K::CombineP }; 2], "{nch} pages");
+            assert_eq!(combine(1024, nch, 4), K::Combine);
+        }
+    }
 
     #[test]
     fn index_spaces_use_at_most_24_cores_and_cover_the_grid() {

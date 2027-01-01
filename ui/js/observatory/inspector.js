@@ -1,6 +1,6 @@
 // The observatory's detail panel for the part a reader picked.
-import { banks } from './geometry.js';
-import { chipActivity } from './chip.js';
+import { bankUnits, banks } from './geometry.js';
+import { chipActivity, unitActivity, unitLevel } from './chip.js';
 import {
   bf16, cellBytes, cellCoverage, cellValue, clamp, expertCount, layerCounts, layerPeaks, logRange, ms,
   routed, routeSlots, sampledRows, topCells,
@@ -712,26 +712,111 @@ function dense(root, pick) {
 }
 
 function hardware(root, pick) {
-  root.innerHTML = `<div class="specs"><span>Direct</span><span>Physical busy <strong>Unavailable</strong></span></div>
+  root.innerHTML = `<div class="specs"><span>Direct</span><span>Physical busy <strong>Unavailable</strong></span><span>Temperature <strong>Unavailable</strong></span></div>
     <div class="bank-list"></div>
-    <div class="bank-readout"><h3 id="bank-title"></h3><p class="note" id="bank-note"></p></div>${stats}`;
+    <div class="unit-picker">
+      <div class="split"><h3 id="unit-picker-title">Units</h3><span id="unit-step"></span></div>
+      <div class="unit-grid" role="group" aria-label="Units in the selected bank. Choose one to inspect it."></div>
+    </div>
+    <div class="unit-readout">
+      <div class="split"><h3 id="unit-title"></h3><span id="unit-badge"></span></div>
+      <div class="unit-meter"><i id="unit-meter-fill"></i></div>
+      <div class="unit-meta"><span>Display signal <strong id="unit-level"></strong></span></div>
+      <div class="sram-usage" hidden>
+        <div class="split"><h3>Planned SRAM</h3><span id="sram-pct"></span></div>
+        <div class="sram-bar"><i id="sram-used-fill"></i></div>
+        <div class="unit-meta"><span>Used <strong id="sram-used"></strong></span><span>Free <strong id="sram-free"></strong></span><span>Capacity <strong id="sram-cap"></strong></span></div>
+      </div>
+      <canvas class="unit-history" role="img" aria-label="Display signal for the selected unit over recent steps"></canvas>
+      <div class="unit-meta"><span id="unit-hist-label"></span><span>Mean <strong id="unit-mean"></strong></span><span>Peak <strong id="unit-peak"></strong></span></div>
+      <p class="note" id="bank-note"></p>
+    </div>${stats}`;
   const buttons = banks.map((bank, i) => {
     const b = document.createElement('button');
     b.className = 'bank';
     b.style.setProperty('--tone', bank.color);
-    const n = document.createElement('strong'), title = document.createElement('span'), s = document.createElement('small');
+    const n = document.createElement('strong'), title = document.createElement('span'), sm = document.createElement('small');
     n.textContent = bank.count;
     title.textContent = bank.name;
-    s.textContent = bank.label;
-    b.append(n, title, s);
+    sm.textContent = bank.label;
+    b.append(n, title, sm);
     root.querySelector('.bank-list').append(b);
-    b.onclick = () => pick(i);
-    return { b, s, label: bank.label };
+    b.onclick = () => pick({ bank: i, unit: 0 });
+    return { b, s: sm, label: bank.label };
   });
-  return ({ frames }, index, bank) => {
+  const grid = root.querySelector('.unit-grid');
+  const historyCanvas = root.querySelector('.unit-history');
+  const hctx = historyCanvas.getContext('2d');
+  const toneOf = bank => banks[bank].color;
+  let builtBank = -1, unitButtons = [], histLevels = [], histTone = '#32ffb2', histWarn = false;
+  const history = new WeakMap();
+
+  function paintHistory() {
+    const r = historyCanvas.getBoundingClientRect();
+    if (!hctx || !r.width || !r.height || !histLevels.length) return;
+    const d = Math.min(2, devicePixelRatio || 1);
+    const pw = Math.round(r.width * d), ph = Math.round(r.height * d);
+    if (historyCanvas.width !== pw || historyCanvas.height !== ph) {
+      historyCanvas.width = pw;
+      historyCanvas.height = ph;
+    }
+    hctx.setTransform(d, 0, 0, d, 0, 0);
+    hctx.fillStyle = '#040c20';
+    hctx.fillRect(0, 0, r.width, r.height);
+    const w = r.width / histLevels.length;
+    histLevels.forEach((v, i) => {
+      const h = Math.max(1, v * (r.height - 4));
+      hctx.fillStyle = histWarn && i === histLevels.length - 1 ? '#ff944d' : histTone;
+      hctx.globalAlpha = i === histLevels.length - 1 ? 1 : .45 + .5 * v;
+      hctx.fillRect(i * w + .5, r.height - h, Math.max(1, w - 1), h);
+    });
+    hctx.globalAlpha = 1;
+    hctx.strokeStyle = '#cefbff';
+    hctx.lineWidth = 1;
+    const lx = (histLevels.length - 1) * w;
+    hctx.strokeRect(lx + .5, .5, Math.max(1, w - 1), r.height - 1);
+  }
+  const resize = new ResizeObserver(paintHistory);
+  resize.observe(historyCanvas);
+
+  function buildUnits(bank) {
+    builtBank = bank;
+    const count = bankUnits[bank];
+    grid.style.gridTemplateColumns = `repeat(${Math.min(count, 8)}, minmax(0, 1fr))`;
+    grid.replaceChildren();
+    unitButtons = [];
+    for (let u = 0; u < count; u++) {
+      const b = document.createElement('button');
+      b.className = 'unit';
+      b.style.setProperty('--tone', toneOf(bank));
+      b.textContent = bank === 0 ? 'ARC' : bank === 4 ? 'SRAM' : u;
+      b.title = unitActivityTitle(bank, u);
+      b.setAttribute('aria-label', unitActivityTitle(bank, u));
+      b.onclick = () => pick({ bank, unit: u });
+      grid.append(b);
+      unitButtons.push(b);
+    }
+  }
+  function unitActivityTitle(bank, u) {
+    return bank === 0 ? 'ARC 49 · NIC observer' : bank === 4 ? 'Shared SRAM · 48 MiB'
+      : `${banks[bank].name.replace(/s$/, '')} ${u}`;
+  }
+  // History uses the display level, which depends only on the current frame.
+  function activityAt(frame) {
+    let activity = history.get(frame);
+    if (!activity) {
+      activity = chipActivity(frame);
+      history.set(frame, activity);
+    }
+    return activity;
+  }
+
+  const update = ({ frames }, index, { bank, unit }) => {
     const f = frames[index], prev = frames[index - 1];
     const activity = chipActivity(f, prev);
-    const { summary } = activity;
+    history.set(f, activity);
+    const detail = unitActivity(f, prev, bank, unit, activity);
+    label('focus', detail.label);
     buttons.forEach(({ b, s, label: unitLabel }, i) => {
       const pressed = String(i === bank);
       if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed);
@@ -740,72 +825,47 @@ function hardware(root, pick) {
       b.dataset.state = st.warn ? 'warn' : st.standby ? 'standby' : 'ok';
       text(s, `${unitLabel} · ${st.badge}`);
     });
-    label('bank-title', banks[bank].name);
-    label('bank-note', [
-      f.sample === 'prefill'
-        ? 'ARC 49 stands by during prefill and begins asynchronous layer reads on decode steps.'
-        : f.sample !== 'ok'
-          ? `ARC 49 sample unavailable (${f.sample}). Compute timing for this step was still recorded.`
-          : 'ARC 49 samples completed outputs asynchronously. Its readback interval can overlap inference.',
-      'Two matrix pairs. Descriptor counts and submission share reflect step workload per reporting ARC, not physical execution time.',
-      'The 24 tensor processors are shown for orientation. Illumination reflects submission share, compute increments and layer samples.',
-      summary.outsideShare > .25 && f.phase === 'decode'
-        ? 'Most of this step fell outside device submissions, which can include host work, dispatch or DMA transfers.'
-        : 'Eight embedded DMA engines. Host staging/readout and outside-submit intervals reflect transfer and launch activity.',
-      '48 MiB on-chip SRAM capacity. Illumination reflects submission share, active row width and sampled layer activity.',
-    ][bank]);
-    const subShare = (summary.submitShare * 100).toFixed(1) + '%';
-    const outPct = (summary.outsideShare * 100).toFixed(1) + '%';
-    const numExperts = expertCount(f), k = routeSlots(f);
-    const layerSignal = f.phase === 'prefill'
-      ? 'Prefill · no sample'
-      : f.routes
-        ? (summary.reuseTotal ? `${k}/${numExperts} · ${Math.round(100 * summary.reuseCount / summary.reuseTotal)}% reused` : `${k}/${numExperts} experts`)
-        : f.bf16_peaks
-          ? `Peak ${summary.peakMag ? Number(summary.peakMag.toPrecision(3)) : '—'} · ${f.committed}/${f.rows}`
-          : `Unavailable (${f.sample})`;
-    const tables = [
-      [
-        ['Sample', f.sample],
-        ['NIC readback', f.sample_us ? number(f.sample_us) + ' µs' : (f.sample === 'prefill' ? 'Standby' : null)],
-        ['ARC ticks', f.arc_ticks ? number(f.arc_ticks) : null],
-        ['Dropped frames', f.dropped],
-      ],
-      [
-        ['Target / draft submit', f.draft.submit_us ? `${ms(f.target.submit_us)} + ${ms(f.draft.submit_us)} ms` : ms(f.target.submit_us) + ' ms'],
-        ['Submit share of wall', subShare],
-        ['Patched / skipped', `${number(f.target.patched + f.draft.patched)} / ${number(f.target.skipped + f.draft.skipped)}`],
-        ['Passthrough', f.draft.passthrough ? `${number(f.target.passthrough)} + ${number(f.draft.passthrough)}` : number(f.target.passthrough)],
-      ],
-      [
-        ['Compute increments', f.draft.increments ? `${number(f.target.increments)} + ${number(f.draft.increments)}` : number(f.target.increments)],
-        ['Program width', f.rows + (f.rows === 1 ? ' row' : ' rows')],
-        ['Layer signal', layerSignal],
-        ['Submit share of wall', subShare],
-      ],
-      [
-        ['Host upload / readout', f.host ? `${number(f.host.upload_us)} / ${number(f.host.readout_us)} µs` : null],
-        ['Wall outside submits', summary.outsideUs == null ? null : `${ms(summary.outsideUs)} ms (${outPct})`],
-        ['Program runs', f.draft.runs ? `${number(f.target.runs)} + ${number(f.draft.runs)}` : number(f.target.runs)],
-        [f.phase === 'prefill' ? 'Prompt staged' : 'Doorbell', f.phase === 'prefill'
-          ? `${number(summary.prefillTokens)} / ${number(f.prompt)} tok`
-          : number(f.target.doorbell_ns + f.draft.doorbell_ns) + ' ns'],
-      ],
-      [
-        ['Active width', f.phase === 'decode' ? `${f.committed} / ${f.rows} rows` : `${f.rows} prefill rows`],
-        ['Model depth', `${f.layers} layers · ${f.precision}`],
-        ['Working signal', f.phase === 'prefill'
-          ? `${number(f.prompt)} prompt · ${number(f.reused)} reused`
-          : f.routes
-            ? (summary.reuseTotal ? `${summary.reuseCount}/${summary.reuseTotal} slots reused` : `${f.layers}×${k} expert slots`)
-            : f.bf16_peaks
-              ? `${summary.nonfinite ? summary.nonfinite + ' nonfinite' : 'All finite'} · max ${summary.peakMag ? Number(summary.peakMag.toPrecision(3)) : '—'}`
-              : `Sample ${f.sample}`],
-        ['Target + draft submit', summary.subText],
-      ],
-    ];
-    table(root, tables[bank]);
+    if (builtBank !== bank) buildUnits(bank);
+    unitButtons.forEach((b, u) => {
+      const pressed = String(u === unit);
+      if (b.getAttribute('aria-pressed') !== pressed) b.setAttribute('aria-pressed', pressed);
+      b.style.setProperty('--level', unitLevel(activity, bank, u).toFixed(2));
+      b.dataset.state = u === unit && detail.warn ? 'warn' : detail.standby && u === unit ? 'standby' : 'ok';
+    });
+    text($('unit-picker-title'), bankUnits[bank] > 1 ? `${banks[bank].name} · ${bankUnits[bank]} units` : banks[bank].name);
+    text($('unit-step'), `Step ${number(f.step)} · ${f.phase}`);
+    text($('unit-title'), detail.title);
+    text($('unit-badge'), detail.badge);
+    $('unit-meter-fill').style.transform = `scaleX(${detail.level.toFixed(3)})`;
+    $('unit-meter-fill').style.background = detail.warn ? '#ff944d' : toneOf(bank);
+    text($('unit-level'), Math.round(detail.level * 100) + '%');
+    const sramBox = root.querySelector('.sram-usage');
+    sramBox.hidden = !detail.sram;
+    if (detail.sram) {
+      const { capacity, used, free } = detail.sram;
+      const mib = bytes => (bytes / 1048576).toLocaleString('en-US', { maximumFractionDigits: 4 }) + ' MiB';
+      const share = used == null ? null : used / capacity;
+      $('sram-used-fill').style.transform = `scaleX(${share ?? 0})`;
+      text($('sram-cap'), mib(capacity));
+      text($('sram-pct'), share == null ? 'Unavailable' : (share * 100).toFixed(1) + '% used');
+      text($('sram-used'), used == null ? '—' : mib(used));
+      text($('sram-free'), free == null ? '—' : mib(free));
+    }
+    const from = Math.max(0, index - 47);
+    histLevels = [];
+    for (let j = from; j <= index; j++) histLevels.push(unitLevel(activityAt(frames[j]), bank, unit));
+    histTone = toneOf(bank);
+    histWarn = detail.warn;
+    const mean = histLevels.reduce((a, v) => a + v, 0) / histLevels.length;
+    text($('unit-hist-label'), `Last ${histLevels.length} steps`);
+    text($('unit-mean'), Math.round(mean * 100) + '%');
+    text($('unit-peak'), Math.round(Math.max(...histLevels) * 100) + '%');
+    paintHistory();
+    text($('bank-note'), detail.note);
+    table(root, detail.rows);
   };
+  update.dispose = () => resize.disconnect();
+  return update;
 }
 
 export function inspector(pick) {
@@ -819,7 +879,7 @@ export function inspector(pick) {
       mode = next;
       update = mode(root, pick);
     }
-    label('focus', chip ? 'Gaudi 2' : 'Layer ' + focus);
+    if (!chip) label('focus', 'Layer ' + focus);
     update(data, index, focus);
   };
 }

@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Above this lane count, prewarm only lane 0's steady decode/verify widths so the 32,768-page
+/// command pool leaves room for active packed groups and prompt tiles until Lane-as-Data (#1296).
+const PREWARM_ALL_LANES_MAX: usize = 4;
+
 // TODO(proof #1217): every bucket keeps lane zero's steady steps, without warming permutations of packed lanes.
 pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
     let primary = buckets.iter().enumerate().flat_map(move |(i, &bucket)| {
@@ -13,7 +17,7 @@ pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl 
             .flat_map(move |w| (1..lanes).map(move |lane| (lane, bucket, w)))
     });
     primary.chain(others).filter(move |&(lane, _, width)| {
-        lanes <= PACKED_MAX_LANES || (lane == 0 && matches!(width, 1 | 4))
+        lanes <= PREWARM_ALL_LANES_MAX || (lane == 0 && matches!(width, 1 | 4))
     })
 }
 
@@ -21,9 +25,9 @@ pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl 
 fn parallel_prewarm_keeps_the_single_user_verify_and_decode_keys() {
     let buckets = [512, 2048, 8192, 16384].map(|n| ctx_bucket_for(n, 262144).unwrap());
     let one = hot_shapes(1, &buckets, 8).collect::<Vec<_>>();
-    for lanes in 2..=16 {
+    for lanes in [2usize, 3, 4, 5, 8, 16, 24, 32] {
         let keys = hot_shapes(lanes, &buckets, 16).take(DEFAULT_CACHE_CAPACITY).collect::<Vec<_>>();
-        if lanes <= PACKED_MAX_LANES {
+        if lanes <= PREWARM_ALL_LANES_MAX {
             assert!(keys.starts_with(&one));
         } else {
             assert_eq!(keys.len(), 2 * buckets.len());
@@ -152,7 +156,7 @@ impl DirectStageBackend {
                 (0u32, MtpProgramKind::Prime { rows: 2 }),
                 (0u32, MtpProgramKind::Prime { rows: 3 }),
             ];
-            let warm_lanes = if self.arena.lanes > PACKED_MAX_LANES { 1 } else { self.arena.lanes };
+            let warm_lanes = if self.arena.lanes > PREWARM_ALL_LANES_MAX { 1 } else { self.arena.lanes };
             'mtp_outer: for lane in 0..warm_lanes {
                 let extra = if lane == 0 { &buckets[1..] } else { &[] };
                 let chains = extra.iter().map(|&b| (b, mtp_specs[0].1));
@@ -174,7 +178,7 @@ impl DirectStageBackend {
                     if !free_ok {
                         break 'mtp_outer;
                     }
-                    self.ensure_mtp_program(mkey, &[], false)?;
+                    self.ensure_mtp_program(&mkey, &[], false)?;
                     mtp_compiled += 1;
                 }
             }
@@ -226,11 +230,17 @@ impl DirectStageBackend {
         key: DecodeProgramKey,
     ) -> Result<(), String> {
         if self.decode_cache.keep(&key) {
+            #[cfg(feature = "rapid-stage")]
+            if let Some(km) = self.rapid_decode_kernels.get(&key) {
+                rapid::note_cached_kernels(rapid::CacheKey::Decode(key), km);
+            }
             return Ok(());
         }
         let base = self.arena_base()?;
         let bound_lane = self.bound_lane(key.lane)?;
         let t0 = Instant::now();
+        #[cfg(feature = "rapid-stage")]
+        let mut rapid_recorded = BTreeMap::new();
         let compiled = {
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
             let live = guard
@@ -243,29 +253,43 @@ impl DirectStageBackend {
                 &mut self.wide_moe_cache, &mut self.prefill_cache,
                 &mut self.decode_cache, &mut self.mtp_cache,
                 &mut self.decode_packed_cache, &[],
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
                 PrepareMode::Step { demand: key.expert_class == ExpertClass::Writing },
-                |session, admission| compile_unified_stage_writing(
-                    session, admission,
-                    &mut self.bank,
-                    self.routes.as_mut(),
-                    pair_caps,
-                    Some(sram),
-                    &self.moe_scales_normal,
-                    &self.moe_v2_plans,
-                    &self.spec,
-                    &self.arena,
-                    base,
-                    &bound_lane,
-                    self.gdp_geom,
-                    self.dsa_geom,
-                    &self.dense_cfgs,
-                    &self.moe_cfgs,
-                    &self.gdp_index_of_block,
-                    &self.sparse_index_of_block,
-                    key,
-                    self.stage_order,
-                    self.bf16_join,
-                ),
+                |session, admission| {
+                        let mut build = || compile_unified_stage_writing(
+                        session, admission,
+                        &mut self.bank,
+                        self.routes.as_mut(),
+                        pair_caps,
+                        Some(sram),
+                        &self.moe_scales_normal,
+                        &self.moe_v2_plans,
+                        &self.spec,
+                        &self.arena,
+                        base,
+                        &bound_lane,
+                        self.gdp_geom,
+                        self.dsa_geom,
+                        &self.dense_cfgs,
+                        &self.moe_cfgs,
+                        &self.gdp_index_of_block,
+                        &self.sparse_index_of_block,
+                        key,
+                        self.stage_order,
+                        self.bf16_join,
+                    );
+                    #[cfg(feature = "rapid-stage")]
+                    {
+                        let (result, kernels) = rapid::record_kernels(&mut build);
+                        if result.is_ok() {
+                            rapid_recorded = kernels;
+                        }
+                        result
+                    }
+                    #[cfg(not(feature = "rapid-stage"))]
+                    build()
+                },
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
@@ -277,7 +301,7 @@ impl DirectStageBackend {
         let dags_n = compiled.dags.len();
         let pages = compiled.dags.iter().map(PreparedDag::command_pages).sum::<usize>();
         let nodes = compiled.total_nodes;
-        let target = if self.packed_step_enabled && self.arena.lanes > PACKED_MAX_LANES {
+        let target = if self.packed_step_enabled && self.arena.lanes > PREWARM_ALL_LANES_MAX {
             trunk_page_shares(self.arena.lanes).0
         } else { usize::MAX };
         let gone = Released::default();
@@ -287,6 +311,11 @@ impl DirectStageBackend {
             |old| gone.note(old.release(&mut live.session)),
         );
         inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
+        #[cfg(feature = "rapid-stage")]
+        {
+            rapid::note_cached_kernels(rapid::CacheKey::Decode(key), &rapid_recorded);
+            self.rapid_decode_kernels.insert(key, rapid_recorded);
+        }
         self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);

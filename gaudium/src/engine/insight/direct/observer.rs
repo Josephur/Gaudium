@@ -14,7 +14,7 @@ use crate::engine::direct_close::both;
 use crate::observatory;
 use g2cf_exec::{
     arena::CACHE_LINE,
-    runtime::{dag::PreparedDag, Memory},
+    runtime::{dag::{PreparedDag, SramFootprint}, Memory},
 };
 use std::{
     fs::{File, OpenOptions},
@@ -68,6 +68,8 @@ pub(crate) struct Model {
     /// Whether the NIC observer core reads `bf16_peaks` (`OBS_DENSE`) for this model.
     /// True for all dense models and for routed models whose expert IDs come from `L{l}_rid`.
     pub has_peaks: bool,
+    /// Planned SRAM peak at observer bind, before preparing its copies.
+    sram: Option<SramFootprint>,
 }
 /// Whether the firmware can form the address of any row but the first of a dense plane whose
 /// rows are `stride` bytes apart. An engine that lets one-row steps write two rows in turn, so
@@ -94,6 +96,7 @@ impl Model {
             experts: 256,
             top_k: 8,
             has_peaks: false,
+            sram: None,
         }
     }
     /// A routed MoE model whose NIC core reads `bf16_peaks` from `L{l}_out` while a shared
@@ -116,6 +119,7 @@ impl Model {
             experts,
             top_k,
             has_peaks: true,
+            sram: None,
         }
     }
     pub(crate) fn dense(checkpoint: impl AsRef<Path>, precision: &'static str, layers: usize, stride: u64) -> Self {
@@ -129,8 +133,15 @@ impl Model {
             experts: 0,
             top_k: 0,
             has_peaks: true,
+            sram: None,
         }
     }
+    fn with_sram_peak(mut self, session: &DagSession) -> Self {
+        let peak = session.prepared_sram_peak();
+        self.sram = (!peak.is_empty()).then_some(peak);
+        self
+    }
+
     /// Whether NIC ARC 49 is configured in `OBS_ROUTES` mode (rather than `OBS_DENSE`).
     pub(super) fn reads_nic_routes(&self) -> bool {
         self.kind == Kind::Routed && !self.has_peaks
@@ -391,7 +402,7 @@ impl Source {
         // The Compact arena is separate from general HBM. Authenticate the
         // actual SDK owner ID for either allocation, before configuration.
         let (planes, routes) = self.owned(session)?;
-        let mut model = self.model;
+        let mut model = self.model.with_sram_peak(session);
         let gather = SingleGather::prepare(
             session,
             &model,

@@ -16,6 +16,8 @@ pub(super) struct Pick {
     pub model: String,
     /// The taps switched off for the load.
     pub disabled: u8,
+    /// The live views chosen for the load (`None`: the start flags' defaults).
+    pub views: Option<u8>,
     /// The tag of the page.
     pub client: String,
     /// A person asked for it ([`by_person`]).
@@ -28,12 +30,31 @@ impl Pick {
             None => setup::initial_disabled(crate::nic::options::configured(), id),
             Some(bits) => bits.as_u64().filter(|&b| b <= 7).ok_or("Invalid NIC selection")? as u8,
         };
+        let views = match v.get("live_views") {
+            None => None,
+            Some(bits) => Some(bits.as_u64().filter(|&b| b <= 7).ok_or("Invalid live view selection")? as u8),
+        };
         let client = client_tag(v.get("client").and_then(JsonValue::as_str)).unwrap_or_default().into();
-        Ok(Self { model: id.into(), disabled, client, person })
+        Ok(Self { model: id.into(), disabled, views, client, person })
     }
 
     pub(super) fn line(&self) -> String {
-        format!(r#"{{"model":{},"disabled_taps":{},"client":{},"person":{}}}"#, jq(&self.model), self.disabled, jq(&self.client), self.person)
+        match self.views {
+            Some(views) => format!(
+                r#"{{"model":{},"disabled_taps":{},"live_views":{views},"client":{},"person":{}}}"#,
+                jq(&self.model),
+                self.disabled,
+                jq(&self.client),
+                self.person
+            ),
+            None => format!(
+                r#"{{"model":{},"disabled_taps":{},"client":{},"person":{}}}"#,
+                jq(&self.model),
+                self.disabled,
+                jq(&self.client),
+                self.person
+            ),
+        }
     }
 
     fn read(text: &str) -> Option<Self> {
@@ -112,8 +133,12 @@ impl AppState {
         let served = |p: &Pick| self.model_named(&p.model).filter(|&i| self.refusal(i).is_none());
         let take = |idx: usize, p: &Pick, by: By, client: Option<&str>| {
             let disabled = p.disabled & setup::available(self, idx);
+            let views = p.views.map(|v| v & setup::views_available(self, idx));
             let mut s = self.slot.lock().unwrap();
             s.disabled_taps.insert(idx, disabled);
+            if let Some(v) = views {
+                s.live_views.insert(idx, v);
+            }
             s.resident_idx = Some(idx);
             s.loads.ask_at_start(idx, by, client)
         };

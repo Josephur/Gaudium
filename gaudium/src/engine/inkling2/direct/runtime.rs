@@ -11,6 +11,7 @@ use super::{
     banks, bind, draft, kernels,
     lower::{self, Lowered},
     plan::{self, Place, Plan},
+    pages::{self, Part},
     program, taps,
 };
 use crate::engine::fp8_graph::WeightPrecision;
@@ -29,7 +30,7 @@ use crate::engine::direct_schedule::{StepFormat, StepLoad, StepOrder};
 use crate::engine::direct_trace;
 use crate::engine::direct_vit::{room::Room, DirectVit, Hold, Workspace};
 use crate::engine::lane_media::Fault;
-use super::pace::Pace;
+use super::pace::{Alone, Pace};
 use super::image::{CardVision, Images};
 use super::prompt::{self, Programs, Slot};
 use super::reuse;
@@ -172,6 +173,8 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     if let Some(n) = std::env::var("GAUDIUM_IK_APPS").ok().and_then(|v| v.parse::<usize>().ok()) {
         d.n_apps = n.clamp(1, d.apps.len());
     }
+    // (any width of tile that can; the plan names it)
+    d.paged = if std::env::var("GAUDIUM_IK_PAGES").is_ok_and(|v| v == "0") { 0 } else { u64::MAX };
     if o.draft {
         let c = draft::of_checkpoint(&o.model_dir, &d)?;
         d = draft::with(d, c)?;
@@ -191,7 +194,7 @@ pub(super) fn describe_tiled(o: &Options, widest: bool) -> Result<Model> {
     let least = if widest { plan::MAX_TILE } else { plan::MIN_TILE };
     let steer_app = o.steer.as_ref().map(|s| s.layer);
     let plan = plan::fit_lanes_steered(&d, o.max_ctx, o.hbm_budget, o.lanes, o.keep, readers, vision, least, steer_app)?;
-    d.attend = plan.attend;
+    (d.attend, d.paged) = (plan.attend, plan.paged);
     let drafter = draft::geom(&d, o.max_ctx, plan.tile)?;
     let (step_order, step_default) = StepOrder::of_load(StepLoad {
         format: match (d.fp8 || d.kv_fp8, d.fp8_banks) {
@@ -487,6 +490,16 @@ impl StepKey {
             Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => None,
         }
     }
+
+    /// It took `ms` to prepare: that counts for `pace` as the preparation of a request without drafts, if it is a step
+    /// that such a request prepares, for itself or with others.
+    fn prepared_plain(self, pace: &mut Pace, ms: f64) {
+        match self {
+            Self::One(nch) => pace.prepared_one(nch, ms),
+            Self::Lanes(nch, 1, set) => pace.joined(set.count_ones() as usize, nch, ms),
+            Self::Kept(_) | Self::Check(..) | Self::Lanes(..) | Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => {}
+        }
+    }
 }
 
 /// When programs that ran last at `used` count as run where they are kept for others to go first.
@@ -548,6 +561,8 @@ pub(super) enum PromptKey {
     Embed(u64),
     /// Application, tile rows, context chunks (0: a sliding application reads none).
     App(usize, u64, u64),
+    /// A part of a global application whose tile of these rows attends page by page.
+    Part(usize, u64, Part),
     /// Activation steering projection after the steered application, over `t` rows.
     Steer(u64),
     Final(u64),
@@ -631,6 +646,17 @@ pub(super) fn prompt_graph(d: &IkDims, drafter: Option<&MtpGeom>, max_ctx: u64, 
             }
             (try_build_app_graph(d, prompt::kind(d, a), t, max_ctx, nch.max(1), &[])?, format!("application {a} T={t} C={nch}"))
         }
+        PromptKey::Part(a, t, part) => {
+            // (lowered for the whole context, so that every tile finds the parts at the same places)
+            let all = plan::chunks(d, max_ctx);
+            if a >= d.n_apps || d.apps[a].sliding || !d.pages(t, all) {
+                return Err(format!("application {a} has no pages for {t} rows"));
+            }
+            let g = try_build_app_graph(d, prompt::kind(d, a), t, max_ctx, all, &[])?;
+            let l = plan::prompt_lower(&g)?;
+            let l = if let Part::Merge(nch) = part { pages::merging(l, nch)? } else { l };
+            return Ok((l, format!("application {a} T={t} {part:?}")));
+        }
         PromptKey::Steer(t) => return Ok((lower::prompt_steer(d.hid, t)?, format!("steer T={t}"))),
         PromptKey::Final(t) => (build_final_graph(d, t, &[]), format!("final mix T={t}")),
         PromptKey::Head(_) => (build_head_graph(d, &[]), "head".to_string()),
@@ -655,7 +681,7 @@ pub(super) fn prompt_names(
             rows.names(l, bufs, &|n| Ok(draft::tile_slot(g, d, n)))
         }
         PromptKey::Embed(_) => rows.names(l, bufs, &|n| Ok(prompt::embed_slot(n))),
-        PromptKey::App(a, ..) => rows.names(l, bufs, &|n| {
+        PromptKey::App(a, ..) | PromptKey::Part(a, ..) => rows.names(l, bufs, &|n| {
             if steer_app == Some(a) && n == "A_out" {
                 Ok(Slot::Named(plan::STEER_IN.to_string()))
             } else {
@@ -762,6 +788,27 @@ fn finish_preparation<T>(built: Result<()>, step: T, undo: impl FnOnce(T) -> Res
     }
 }
 
+/// The program of a group of [`pages`], whose scores and probabilities take turns in `sram`.
+fn prepare_pages(session: &mut DagSession, kernels: &Kernels, pieces: Vec<pages::Piece>, edges: Vec<(usize, usize)>, sram: Span) -> std::result::Result<Ready, Box<dyn std::error::Error>> {
+    let tiles = |p: &pages::Piece| if let pages::Piece::Scores(o) | pages::Piece::Values(o) = p { lower::tiles(o) } else { 0 };
+    let census = program::Census { plain: pieces.iter().map(tiles).sum(), passes: None };
+    let dag = session.prepare_tiled_windows_reusing(&[sram], |b| {
+        let mut nodes = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let op = match piece {
+                pages::Piece::Scores(op) | pages::Piece::Values(op) => op,
+                pages::Piece::Softmax(call, t) => Operation::Tpc(kernels.table.launch_tensors(b, call.kernel as usize, &t, &call.scalars, call.space)?),
+            };
+            nodes.push(Node { op, after: vec![] });
+        }
+        for (from, to) in edges {
+            nodes[to].after.push(from);
+        }
+        Ok(b.with_tiled_reuse(nodes, &[sram])?)
+    });
+    Ok(Ready { dag: dag?, census })
+}
+
 /// Prepares and verifies the programs of `l`, its persistent tensors bound by name in `names` and
 /// its intermediates in `scratch`. Rolls back a partial step on failure.
 #[allow(clippy::too_many_arguments)]
@@ -774,6 +821,7 @@ fn prepare(
     scratch: Span,
     what: &str,
     step_order: Option<StepOrder>,
+    part: Option<(Part, Span)>,
 ) -> Result<Step> {
     let spans = bind::spans(l, names, scratch)?;
     let edges = bind::edges(l, &spans)?;
@@ -783,10 +831,24 @@ fn prepare(
     let mut step = Step { programs: Vec::new(), words: Vec::new(), nodes: 0, used: 0, logits, lists: None };
     let programs = program::programs(l, &spans)?;
     program::own_bytes(l, &spans, &programs)?;
+    // TODO(proof #1217): the parts of an application begin and end with a program, so together they
+    // have each of its programs once.
+    let of = part.map(|(part, _)| part.ops(l)).transpose()?.unwrap_or(0..l.ops.len());
+    if ![of.start, of.end].iter().all(|&at| at == l.ops.len() || programs.iter().any(|p| p.ops.start == at)) {
+        return Err(format!("{what}: a part that begins inside a program"));
+    }
     let built = (|| {
-        for (i, p) in programs.into_iter().enumerate() {
+        for (i, p) in programs.into_iter().enumerate().filter(|(_, p)| of.contains(&p.ops.start)) {
             check_stop()?;
             let what = format!("{what} program {i}");
+            if let (Some((Part::Pages(first), sram)), lower::Work::Pages(pages)) = (part, &l.ops[p.ops.start].work) {
+                let (pieces, edges) = pages.group(&l.ops[p.ops.start], &spans, first, sram)?;
+                step.nodes += pieces.len();
+                let ready = prepare_pages(session, kernels, pieces, edges, sram).map_err(|e| format!("{what}: {e}"))?;
+                step.programs.push(ready);
+                session.verify_program(&step.programs.last().expect("just pushed").dag).map_err(|e| format!("{what}: {e}"))?;
+                continue;
+            }
             step.nodes += p.nodes;
             let (census, words) = program::place(l, &spans, &p, routes).map_err(|e| format!("{what}: {e}"))?;
             step.words.extend(words.map(|w| w.table));
@@ -847,6 +909,8 @@ pub(crate) struct Engine {
     steps: BTreeMap<StepUse, Step>,
     #[cfg(feature = "rapid-family")]
     rapid_zero: Option<ResidentBuffer>,
+    /// The places of the scores and probabilities of tiles that attend by [`pages`].
+    pages_sram: Option<Span>,
     /// Command pages of the steps prepared so far, by their shape.
     sizes: BTreeMap<StepKey, usize>,
     ran: u64,
@@ -999,6 +1063,7 @@ impl Engine {
             steps: BTreeMap::new(),
             #[cfg(feature = "rapid-family")]
             rapid_zero: None,
+            pages_sram: None,
             sizes: BTreeMap::new(),
             ran: 0,
             prompt: BTreeMap::new(),
@@ -1123,6 +1188,7 @@ impl Engine {
                     let (k, app) = (prompt::kind(&self.model.d, a), self.model.d.apps[a]);
                     format!("{} application{}, experts {:?}", if k.sliding { "sliding" } else { "global" }, if app.msgs { " with messages" } else { "" }, k.expert_fmt)
                 }
+                PromptKey::Part(_, _, part) => format!("global application page by page, {}", part.name()),
                 PromptKey::Embed(_) => "embedding".into(),
                 PromptKey::Steer(_) => "steering".into(),
                 PromptKey::Final(_) => "final mix".into(),
@@ -1228,7 +1294,7 @@ impl Engine {
                 link.pool(|pool| places.into_iter().zip(data).try_for_each(|((name, dst), data)| pool.copy(name, dst, data)))
             });
             sent.map_err(s)?;
-            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None)?;
+            let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, scratch, "expert banks", None, None)?;
             let ran = run(session, &made.programs.iter().collect::<Vec<_>>(), "expert banks");
             both(ran, made.release(session, &mut self.routes)).map_err(s)?;
         }
@@ -1239,7 +1305,7 @@ impl Engine {
                 for (name, width) in [("W_head", 2 * g.c.hid), ("mtw_fold", 2 * g.c.rank)] {
                     names.insert(name.into(), bufs[name].subspan(rows.start * width, (rows.end - rows.start) * width).map_err(s)?);
                 }
-                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None)?;
+                let made = prepare(session, &self.kernels, routes, &l, &names, scratch, "drafter fold", None, None)?;
                 let ran = owner.lease.before_program().map_err(Failed::from)
                     .and_then(|()| run(session, &made.programs.iter().collect::<Vec<_>>(), "drafter fold"));
                 both(ran, made.release(session, routes)).map_err(s)
@@ -1282,6 +1348,10 @@ impl Engine {
         #[cfg(feature = "rapid-family")]
         { self.rapid_zero = Some(sram); }
         zero_spans(self.session(), sram, zero.into_iter().chain([scratch])).map_err(|e| format!("zero state: {e}"))?;
+        if self.model.d.paged != 0 {
+            let area = self.session().alloc_sram_aligned(pages::Paged::sram(), bind::ALIGN).map_err(|e| format!("SRAM of the wide prompt tiles: {e}"))?;
+            self.pages_sram = Some(area.span());
+        }
         if self.verbose {
             eprintln!(
                 "[ik2-direct] zeroed {:.2} GiB in {:.2} s; load {:.2} s",
@@ -1419,7 +1489,7 @@ impl Engine {
                 let session = self.session.as_mut().expect("an open engine has a session");
                 #[cfg(feature = "rapid-family")]
                 let mark = crate::engine::rapid_family::checkpoint();
-                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}"), Some(self.model.step_order)) {
+                match prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &format!("Inkling 2 {what}"), Some(self.model.step_order), None) {
                     Ok(step) => break step,
                     Err(e) if no_room(&e) => {
                         #[cfg(feature = "rapid-family")]
@@ -1448,6 +1518,7 @@ impl Engine {
                     session.free_command_pages()
                 );
             }
+            key.prepared_plain(&mut self.pace, t.elapsed().as_secs_f64() * 1e3);
             self.steps.insert(at, step);
             if let Some((nch, 1, rows)) = key.wanted() {
                 self.pace.prepared(nch, rows, t.elapsed().as_secs_f64() * 1e3);
@@ -1518,7 +1589,12 @@ impl Engine {
         let what = format!("Inkling 2 prompt {what}");
         #[cfg(feature = "rapid-family")]
         let mark = crate::engine::rapid_family::checkpoint();
-        let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what, None);
+        let part = match (key, self.pages_sram) {
+            (PromptKey::Part(_, _, part), Some(sram)) => Some((part, sram)),
+            (PromptKey::Part(..), None) => return Err(format!("{what}: no SRAM for its pages")),
+            _ => None,
+        };
+        let made = prepare(session, &self.kernels, &mut self.routes, &l, &names, self.scratch, &what, None, part);
         #[cfg(feature = "rapid-family")]
         if made.is_err() { crate::engine::rapid_family::rollback(mark); }
         self.programs.spent += t.elapsed();
@@ -1540,8 +1616,7 @@ impl Engine {
     fn evict(&mut self, keys: &[PromptKey], ran: usize, next: usize) -> Result<bool> {
         let stale = self.prompt.iter().filter(|(k, _)| !keys.contains(k)).map(|(_, x)| x.used).min();
         let step = self.ages().into_iter().min();
-        // (a step that ran before every tile that is over, or beside tiles that all go on)
-        let step = step.filter(|s| self.model.plan.lanes > 1 && stale.is_none_or(|used| s.0 < used));
+        let step = step.filter(|s| prompt::step_goes(self.model.plan.lanes, s.0, stale));
         if let Some(old) = step.and_then(|s| self.steps.remove(&s.1)) {
             self.programs.gone += 1;
             old.release(self.session.as_mut().expect("an open engine has a session"), &mut self.routes)?;
@@ -1634,14 +1709,15 @@ impl Engine {
         }
         let (tile, n_apps) = ((self.model.plan.tile >> u32::from(half)).max(plan::MIN_TILE), self.model.d.n_apps);
         let max_ctx = self.model.plan.max_ctx;
-        let widest = plan::tile_rows(&self.model.d, tile, max_ctx, pos, &|end| self.bucket(end - 1));
-        let (tv, t) = plan::tile_at(len - pos, widest, max_ctx - pos);
+        let (tv, t) = plan::next_tile(&self.model.d, tile, max_ctx, pos, len - pos, &|end| self.bucket(end - 1));
         let nch = self.bucket(pos + t - 1);
         let last = pos + tv >= whole;
         let mut keys = vec![PromptKey::Embed(t)];
         for a in 0..n_apps {
-            let nkey = if self.model.d.apps[a].sliding { 0 } else { nch };
-            keys.push(PromptKey::App(a, t, nkey));
+            match self.model.d.apps[a].sliding {
+                false if self.model.d.pages(t, nch) => keys.extend(Part::all(nch).map(|part| PromptKey::Part(a, t, part))),
+                sliding => keys.push(PromptKey::App(a, t, if sliding { 0 } else { nch })),
+            }
             if self.model.plan.steer_app == Some(a) {
                 keys.push(PromptKey::Steer(t));
             }
@@ -1878,8 +1954,7 @@ impl Engine {
         let nch = self.step_chunks(pos);
         // (a request without drafts takes the step that is there: the drafter's context costs it less than a
         // preparation)
-        let there = |k: StepKey| self.steps.contains_key(&(self.lane, k));
-        let follow = self.follow || !there(StepKey::One(nch)) && there(StepKey::Kept(nch));
+        let follow = self.follow || self.alone(self.lane, pos).context;
         let one = Self::plain(follow && self.model.drafter.is_some(), nch);
         let mut keys = vec![one];
         let words = if n == 0 {
@@ -1899,6 +1974,7 @@ impl Engine {
         let (picks, ids) = self.tokens(1, if n == 0 { 0 } else { n as usize + 1 })?;
         if n == 0 {
             self.took(1, [nch; 2], 1, t);
+            self.pace.ran(1, nch, matches!(one, StepKey::Kept(_)), self.step_ms);
         } else {
             (self.width, self.step_ms) = (1, t.elapsed().as_secs_f64() * 1e3);
             self.price = StepTook::beside(self.step_ms, self.pace.spent(1, [nch; 2]).plain);
@@ -2145,6 +2221,13 @@ impl Engine {
         (if n == 0 { [StepKey::Kept(nch), StepKey::One(nch)].iter().any(ready) } else { Self::drafting(nch, rows).iter().all(ready) }, nch)
     }
 
+    /// The step at `pos` that a request without drafts takes alone.
+    pub(super) fn alone(&self, lane: Option<Place>, pos: u64) -> Alone {
+        let nch = self.step_chunks(pos);
+        let [one, kept] = [StepKey::One(nch), StepKey::Kept(nch)].map(|k| self.steps.contains_key(&(lane, k)));
+        Alone::of(one, kept, nch)
+    }
+
     /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
     /// read behind its last token, and the picks behind all of them. Row `r` of lane `turns[i]` is row
     /// `i * rows + r` of the step ([`Self::logits_of`]).
@@ -2193,6 +2276,9 @@ impl Engine {
         let out = out.collect::<Result<Vec<_>>>()?;
         if let Some(StepKey::Lanes(nch, ..)) = uses.iter().map(|u| u.1).find(|k| matches!(k, StepKey::Lanes(..))) {
             self.took(turns.len(), [nch; 2], rows, t0);
+            if rows == 1 {
+                self.pace.ran(turns.len(), nch, uses.iter().any(|u| matches!(u.1, StepKey::Taps(..))), self.step_ms);
+            }
         }
         Ok(out)
     }
@@ -2442,6 +2528,24 @@ impl Drop for Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Of all that a load prepares, two kinds price what requests without drafts prepare: the plain step of one lane
+    /// and the plain one that lanes share. Those with drafts or for the drafter's context change neither price.
+    #[test]
+    fn only_plain_steps_price_the_preparation_of_plain_ones() {
+        let prices = |p: &Pace| (p.alone(Alone::of(false, false, 4), 64.0), p.join((2, 4), 64, [Alone::of(false, false, 4); 2].into_iter(), 64.0).unwrap());
+        let mut p = Pace::default();
+        let before = prices(&p);
+        let others = [StepKey::Kept(4), StepKey::Check(4, 2), StepKey::Check(4, 8), StepKey::Lanes(4, 2, 3), StepKey::Lanes(4, 8, 15), StepKey::Block(4, 4), StepKey::Blocks(4, 4, 3), StepKey::Taps(1, 0)];
+        others.into_iter().for_each(|key| key.prepared_plain(&mut p, 900.0));
+        assert_eq!(prices(&p), before);
+        StepKey::One(2).prepared_plain(&mut p, 100.0);
+        let one = prices(&p);
+        assert!(one.0 > before.0 && one.1 == before.1);
+        StepKey::Lanes(2, 1, 3).prepared_plain(&mut p, 100.0);
+        let both = prices(&p);
+        assert!(both.0 == one.0 && both.1 > before.1);
+    }
 
     #[test]
     fn preparation_capacity_fallback_requires_a_successful_rollback() {

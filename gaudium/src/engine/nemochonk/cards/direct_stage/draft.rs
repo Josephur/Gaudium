@@ -72,7 +72,7 @@ impl DirectStageBackend {
         let cache = &mut self.mtp_cache;
         let pages = |p: &CachedMtpProgram| p.dags.iter().map(PreparedDag::command_pages).sum::<usize>();
         let cost = pages(&compiled);
-        let target = if self.arena.lanes > PACKED_MAX_LANES {
+        let target = if self.arena.lanes > 4 {
             DEFAULT_PACKED_MAX_COMMAND_PAGES / 2
         } else { usize::MAX };
         let gone = Released::default();
@@ -82,11 +82,11 @@ impl DirectStageBackend {
         );
         inserted("mtp_cache", kept, &gone, |p| p.release(&mut live.session))?;
         if self.profile_enabled {
-            let (kind, rows, lanes) = match key.kind {
-                MtpProgramKind::Prime { rows } => ("prime", rows, 1),
-                MtpProgramKind::PrimeBatch { rows } => ("host", rows, 1),
-                MtpProgramKind::PrimeFromHbm { rows, .. } => ("prompt", rows, 1),
-                MtpProgramKind::DraftChain { depth, .. } => ("draft", depth, 1),
+            let (kind, rows, lanes) = match &key.kind {
+                MtpProgramKind::Prime { rows } => ("prime", *rows, 1),
+                MtpProgramKind::PrimeBatch { rows } => ("host", *rows, 1),
+                MtpProgramKind::PrimeFromHbm { rows, .. } => ("prompt", *rows, 1),
+                MtpProgramKind::DraftChain { depth, .. } => ("draft", *depth, 1),
                 MtpProgramKind::BatchDraftChain(batch) => ("batch", batch.depth, batch.count()),
             };
             write_stage_stderr_line(&format!(
@@ -100,8 +100,8 @@ impl DirectStageBackend {
 
     /// Ensures `key` is compiled and resident in `self.mtp_cache` on rank `N - 1`.
     /// `beside`: the programs already prepared for the same launch, which stay resident.
-    pub(super) fn ensure_mtp_program(&mut self, key: MtpProgramKey, beside: &[MtpProgramKey], demand: bool) -> Result<(), String> {
-        if self.mtp_cache.keep(&key) {
+    pub(super) fn ensure_mtp_program(&mut self, key: &MtpProgramKey, beside: &[MtpProgramKey], demand: bool) -> Result<(), String> {
+        if self.mtp_cache.keep(key) {
             return Ok(());
         }
         let mtp_geom = self
@@ -120,7 +120,10 @@ impl DirectStageBackend {
                 live, self.arena.rank, "mtp", self.profile_enabled,
                 &mut self.wide_moe_cache, &mut self.prefill_cache,
                 &mut self.decode_cache, &mut self.mtp_cache,
-                &mut self.decode_packed_cache, beside, PrepareMode::Step { demand },
+                &mut self.decode_packed_cache, beside,
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
+                PrepareMode::Step { demand },
                 |session, admission| compile_cached_mtp_program(
                     session, admission, self.stage_order,
                     &mut self.bank,
@@ -134,13 +137,13 @@ impl DirectStageBackend {
                     &bound_lane,
                     mtp_geom,
                     &self.mtp_moe_cfgs,
-                    key,
+                    *key,
                     self.shortlist_is_identity,
                 ),
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
-        self.retain_mtp(key, compiled, beside, t0)
+        self.retain_mtp(*key, compiled, beside, t0)
     }
 
     /// The hidden rows of `rows` that MTP has not consumed after `primed` of them. The last row
@@ -203,7 +206,7 @@ impl DirectStageBackend {
                     ctx_bucket: 0,
                     kind: MtpProgramKind::Prime { rows: rem as u32 },
                 };
-                self.ensure_mtp_program(pk, &[], true)?;
+                self.ensure_mtp_program(&pk, &[], true)?;
                 let (prime_slab, payload) = {
                     let pp = self
                         .mtp_cache
@@ -495,7 +498,7 @@ impl DirectStageBackend {
                             work_base_addr: work_base.address(),
                         },
                     };
-                    self.ensure_mtp_program(pk, &[], true)?;
+                    self.ensure_mtp_program(&pk, &[], true)?;
                     let (upload_slab, payload) = {
                         let pp = self
                             .mtp_cache
@@ -600,7 +603,7 @@ impl DirectStageBackend {
                 ctx_bucket: 0,
                 kind: MtpProgramKind::PrimeBatch { rows: width },
             };
-            self.ensure_mtp_program(pk, &[], true)?;
+            self.ensure_mtp_program(&pk, &[], true)?;
             let (upload_slab, payload) = {
                 let pp = self
                     .mtp_cache
@@ -1460,7 +1463,7 @@ impl DirectStageBackend {
                         ctx_bucket: 0,
                         kind: MtpProgramKind::Prime { rows: rem_prime as u32 },
                     };
-                    self.ensure_mtp_program(k, &[], true)?;
+                    self.ensure_mtp_program(&k, &[], true)?;
                     let _ = self.mtp_cache.pin(k);
                     pinned_mtp.push(k);
                     Some(k)
@@ -1480,7 +1483,7 @@ impl DirectStageBackend {
                         searched,
                     },
                 };
-                self.ensure_mtp_program(draft_key, prime_key.as_slice(), true)?;
+                self.ensure_mtp_program(&draft_key, prime_key.as_slice(), true)?;
                 let _ = self.mtp_cache.pin(draft_key);
                 pinned_mtp.push(draft_key);
 
@@ -1506,10 +1509,10 @@ impl DirectStageBackend {
                     );
                     (du, dctrl.draft_tok_out_slab)
                 };
-                let pu = if let Some(pk) = prime_key {
+                let pu = if let Some(ref pk) = prime_key {
                     let pp = self
                         .mtp_cache
-                        .get_hit(&pk)
+                        .get_hit(pk)
                         .ok_or("cached MTP Prime vanished")?;
                     let pctrl = pp.ctrl.standard()?;
                     Some((
@@ -1540,7 +1543,7 @@ impl DirectStageBackend {
             // `session.run_sequence` with ZERO host round-trips between depths!
             let t_run = Instant::now();
             let ran_dags: u32 = {
-                let p_prog = prime_key.and_then(|pk| self.mtp_cache.get_ref(&pk));
+                let p_prog = prime_key.as_ref().and_then(|pk| self.mtp_cache.get_ref(pk));
                 let d_prog = self
                     .mtp_cache
                     .get_ref(&draft_key)
@@ -1657,8 +1660,8 @@ impl DirectStageBackend {
         }
     }
 
-    /// Ensures a batched `M ∈ 2..=4` `DraftChain(depth)` program is compiled and resident in
-    /// `self.mtp_cache` on rank `N - 1`.
+    /// Ensures a batched `M >= 2` `DraftChain(depth)` program is compiled and resident in
+    /// `self.mtp_cache` on rank `N - 1`. Performs zero lane binding or session locking on a hit.
     fn ensure_mtp_batch_program(
         &mut self,
         batch_key: MtpBatchKey,
@@ -1673,14 +1676,17 @@ impl DirectStageBackend {
         if self.mtp_cache.keep(&key) {
             return Ok(key);
         }
+        let MtpProgramKind::BatchDraftChain(ref batch_ref) = key.kind else {
+            unreachable!()
+        };
+        let mut bound_lanes = Vec::with_capacity(batch_ref.count());
+        for lane_key in batch_ref.active() {
+            bound_lanes.push(self.bound_lane(lane_key.lane as usize)?);
+        }
         let mtp_geom = self
             .mtp_dsa_geom
             .ok_or("ensure_mtp_batch_program missing mtp_dsa_geom")?;
         let base = self.arena_base()?;
-        let mut bound_lanes = Vec::with_capacity(batch_key.count());
-        for lane_key in batch_key.active() {
-            bound_lanes.push(self.bound_lane(lane_key.lane as usize)?);
-        }
         let t0 = Instant::now();
         let compiled = {
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
@@ -1699,6 +1705,8 @@ impl DirectStageBackend {
                 &mut self.mtp_cache,
                 &mut self.decode_packed_cache,
                 beside,
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
                 PrepareMode::Step { demand },
                 |session, admission| {
                     compile_cached_mtp_batch_program(
@@ -1715,7 +1723,7 @@ impl DirectStageBackend {
                         mtp_geom,
                         &self.mtp_moe_cfgs,
                         &self.mtp_v2_plans,
-                        batch_key,
+                        batch_ref,
                         self.shortlist_is_identity,
                     )
                 },
@@ -1727,10 +1735,10 @@ impl DirectStageBackend {
     }
 
     /// Runs Stage-3 built-in MTP drafting for `slices.len()` concurrent lanes, packing every
-    /// compatible group of `M ∈ 2..=4` lanes (splitting larger batches like `B=5..8` via
-    /// [`batch_chunk_sizes`] without singleton tails) into ONE cached `BatchDraftChain` DAG so
-    /// shared weights (`output.weight` / `w_fp8`, `mtp.linear`, attention projections, and dense
-    /// MTP MoE weights) are read once per depth instead of `M` times.
+    /// compatible group of `M >= 2` lanes (up to `min(border_rows, MTP_BATCH_MAX_ROWS)`, splitting
+    /// wider batches via [`batch_chunk_sizes`] without singleton tails) into ONE cached
+    /// `BatchDraftChain` DAG so shared weights (`output.weight` / `w_fp8`, `mtp.linear`, attention
+    /// projections, and dense MTP MoE weights) are read once per depth instead of `M` times.
     ///
     /// Preserves 100% per-lane isolation and bit-exact greedy + coupled Gumbel-max equivalence
     /// with single-lane [`Self::draft_with_mtp`].
@@ -1799,9 +1807,12 @@ impl DirectStageBackend {
         }));
         self.with_step_memory(|b| {
             let mut results = vec![Vec::new(); slices.len()];
+            let max_batch = (b.arena.border_rows as usize)
+                .min(MTP_BATCH_MAX_ROWS)
+                .max(MTP_BATCH_MIN_LANES);
             for ((_, head), indices) in groups {
                 let mut rest = indices.as_slice();
-                for len in batch_chunk_sizes(rest.len()) {
+                for len in batch_chunk_sizes(rest.len(), max_batch) {
                     let (chunk, tail) = rest.split_at(len);
                     rest = tail;
                     let requests: Vec<_> = chunk.iter().map(|&i| slices[i].clone()).collect();
@@ -1828,7 +1839,7 @@ impl DirectStageBackend {
         let max_ctx = u64::from(self.arena.lane_state.context_len);
         let depth = chunk[0].depth;
         let depth_u32 = depth as u32;
-        let uniform_cached_eligible = (MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_LANES).contains(&count)
+        let uniform_cached_eligible = (MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_ROWS).contains(&count)
             && !self.bypass_decode_cache
             && self.mtp_dsa_geom.is_some()
             && (1..=MTP_CACHE_MAX_DEPTH).contains(&depth_u32)
@@ -1934,7 +1945,7 @@ impl DirectStageBackend {
                     ctx_bucket: 0,
                     kind: MtpProgramKind::Prime { rows: rest.len() as u32 },
                 };
-                self.ensure_mtp_program(pk, pinned_mtp, true)?;
+                self.ensure_mtp_program(&pk, pinned_mtp, true)?;
                 let _ = self.mtp_cache.pin(pk);
                 pinned_mtp.push(pk);
                 let (pspan, pbytes) = {
@@ -1984,9 +1995,9 @@ impl DirectStageBackend {
 
         // 4. Build per-lane `ctx_bucket`, `sample_ctrl`, and `searched`, then ensure & run ONE
         //    batched `BatchDraftChain(depth)` DAG across all `M` packed lanes.
-        let mut lane_keys = Vec::with_capacity(count);
-        let mut sample_ctrls: Vec<[u8; 128]> = Vec::with_capacity(count);
-        for s in chunk {
+        let mut lane_keys = [MtpBatchLaneKey::default(); MTP_BATCH_MAX_ROWS];
+        let mut sample_ctrls = [[0u8; 128]; MTP_BATCH_MAX_ROWS];
+        for (m, s) in chunk.iter().enumerate() {
             let ctx_bucket = ctx_bucket_for((s.anchor_pos - 1) + u64::from(depth_u32), max_len)?;
             let (sample_ctrl, searched) = if let Some(sp) = s.sample {
                 let dev = sp.to_sample_params().to_dev(self.spec.vocab_size);
@@ -1997,14 +2008,14 @@ impl DirectStageBackend {
             } else {
                 (pack_draft_sample_ctrl_greedy(s.anchor_pos as u32), false)
             };
-            lane_keys.push(MtpBatchLaneKey {
+            lane_keys[m] = MtpBatchLaneKey {
                 lane: u16::try_from(s.lane).map_err(|_| "MTP batch lane index overflows u16")?,
                 ctx_bucket,
                 searched,
-            });
-            sample_ctrls.push(sample_ctrl);
+            };
+            sample_ctrls[m] = sample_ctrl;
         }
-        let batch_key = MtpBatchKey::new(&lane_keys, depth_u32, head_mode)?;
+        let batch_key = MtpBatchKey::new(&lane_keys[..count], depth_u32, head_mode)?;
         let cache_key = self.ensure_mtp_batch_program(batch_key, pinned_mtp, true)?;
         let _ = self.mtp_cache.pin(cache_key);
         pinned_mtp.push(cache_key);

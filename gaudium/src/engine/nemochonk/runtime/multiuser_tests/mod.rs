@@ -433,6 +433,41 @@ fn a_new_prompt_is_read_while_other_users_keep_the_last_card_busy() {
 }
 
 #[test]
+fn more_than_sixteen_users_match_single_user_replies_with_and_without_drafts() {
+    for lanes in [20usize, 24] {
+        for drafts in [false, true] {
+            let setup = Setup {
+                packed: true,
+                batched: drafts,
+                ..fast(lanes, drafts, LaneSpread::Off, CACHE_FMT_FP8)
+            };
+            let users: Vec<User> = (0..lanes)
+                .map(|id| {
+                    let mut u = user(id);
+                    u.prompt.truncate(TILE_ROWS as usize);
+                    u.max_new = 18;
+                    u
+                })
+                .collect();
+            let out = run(setup, &users);
+            check(setup, &users, &out);
+            let waves = out.seen.waves.lock().unwrap();
+            for rank in &waves[..4] {
+                let seen_lanes: std::collections::BTreeSet<_> = rank.iter().flatten().copied().collect();
+                assert_eq!(seen_lanes.len(), lanes);
+                if !drafts {
+                    // K=0 waves pack up to 6 lanes per wave on 4 stages at N=24 without a 4-lane cap.
+                    assert!(rank.iter().any(|w| w.len() > 4), "expected >4-lane K=0 wave for N={lanes}: {rank:?}");
+                }
+            }
+            if drafts {
+                assert!(*out.seen.batched.lock().unwrap() > 0);
+            }
+        }
+    }
+}
+
+#[test]
 fn one_user_alone_is_never_held() {
     let setup = fast(4, true, LaneSpread::On, CACHE_FMT_FP8);
     let users = [User { max_new: 40, ..user(3) }];
@@ -475,12 +510,16 @@ fn up_to_sixteen_users_on_four_stages_are_planned_or_refused_with_numbers() {
             let one = plan(ctx, 1, kv, idx).unwrap().placement;
             if ctx == 8192 {
                 assert_eq!(plan(ctx, 16, kv, idx).unwrap().placement.lanes, 16);
+                assert_eq!(plan(ctx, 20, kv, idx).unwrap().placement.lanes, 20);
+                assert_eq!(plan(ctx, 32, kv, idx).unwrap().placement.lanes, 32);
             }
             if ctx == MAX_CTX && name == "BF16" {
                 let why = plan(ctx, 16, kv, idx).unwrap_err();
                 assert!(why.contains("bytes needed") && why.contains("requested lanes=16") && why.contains("largest fitting lower width="), "{why}");
+                let why_big = plan(ctx, 200, kv, idx).unwrap_err();
+                assert!(why_big.contains("requested lanes=200") && why_big.contains("largest fitting lower width="), "{why_big}");
             }
-            for lanes in [1usize, 2, 4, 8, 9, 12, 16] {
+            for lanes in [1usize, 2, 4, 8, 9, 12, 16, 20, 24, 32] {
                 let p = match plan(ctx, lanes, kv, idx) {
                     Ok(p) => p.placement,
                     Err(e) => {

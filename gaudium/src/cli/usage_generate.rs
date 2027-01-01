@@ -297,10 +297,16 @@ pub(super) fn print_tail() {
          \x20                       of four 512-row tiles with BF16 KV and converted\n\
          \x20                       weights using one final row (default 1, 0 disables).\n\
          \x20                       Keep narrow tiles for cache stops, images and steering.\n\
+         \x20 GAUDIUM_Q4_DIRECT_SRAM_GATHER  Run Qwen4 Direct wide-prompt gathered\n\
+         \x20                       sparse attention (T >= 256, reaches <= 262,144) through\n\
+         \x20                       on-chip SRAM instead of HBM (default 1, 0 disables).\n\
+         \x20                       Same tokens either way.\n\
          \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\
          \x20 GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)\n\
          \x20 GAUDIUM_IK_DUMP       Directory: what --dump writes there with --ik2-direct-batch\n\
+         \x20 GAUDIUM_IK_PAGES      0: wide prompt tiles attend over their whole context at once\n\
+         \x20                       instead of page by page in SRAM (same tokens, slower)\n\
          Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes on):\n\
          \x20 GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch\n\
          \x20 GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with\n\
@@ -908,7 +914,7 @@ pub(super) fn print_tail() {
          \x20                       apart, and a prompt that waits on a card busy with steps gets its\n\
          \x20                       turn after four of them (same tokens; default 0, anything but 0\n\
          \x20                       and 1 is refused),\n\
-         \x20                       --parallel accepts 1..=16 lanes subject to per-card memory.\n\
+         \x20                       --parallel accepts any positive lane count subject to per-card memory.\n\
          \x20                       GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary\n\
          \x20                       halfway to the last reusable tile (default 0). Other values\n\
          \x20                       are refused. Requires --cache-ram or --prompt-store with saves.\n\

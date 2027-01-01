@@ -17,7 +17,7 @@ struct Pool {
     old: bool,
 }
 
-fn resident<K: Ord + Copy>(cache: &PreparedProgramCache<K, usize>) -> usize {
+fn resident<K: Ord + Clone>(cache: &PreparedProgramCache<K, usize>) -> usize {
     cache.iter().map(|(_, n)| n).sum()
 }
 

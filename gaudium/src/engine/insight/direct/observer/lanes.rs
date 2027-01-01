@@ -987,7 +987,7 @@ impl LaneObserver {
     /// Starts to watch the `lanes` lanes of `model`, whose steps leave every layer's rows where `source`
     /// says. `place`: [`place_bytes`] inside one ARC window, and the buffer that holds them.
     pub(in crate::engine::insight::direct) fn start(
-        mut model: Model,
+        model: Model,
         source: &dyn TapSource,
         lanes: usize,
         place: View,
@@ -1008,6 +1008,7 @@ impl LaneObserver {
         if !fits {
             return Err(format!("the observatory cannot watch {} layers of {} bytes a row on {lanes} lanes", model.layers, model.stride));
         }
+        let mut model = model.with_sram_peak(session);
         let before = session.free_command_pages();
         let copies = Copies::prepare(&model, source, lanes, place, session)?;
         let gather = LaneGather::prepare(session, &model, source, lanes, staging_limit)?;

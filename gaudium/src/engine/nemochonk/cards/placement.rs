@@ -1052,10 +1052,9 @@ pub(crate) fn plan_direct_for_flash_wide(
     tiles: TileOptions,
     flash_single_wide: bool,
 ) -> Result<PlacementPlan, String> {
-    use crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_LANES;
     let lanes = opts.state.lanes as usize;
-    if !(1..=NEMOCHONK_MAX_LANES).contains(&lanes) {
-        return Err(format!("requested {lanes} lanes outside NemoChonk range 1..={NEMOCHONK_MAX_LANES}"));
+    if lanes == 0 {
+        return Err("requested 0 lanes; NemoChonk requires at least 1 lane".into());
     }
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let _ = flash_single_wide;
@@ -1083,8 +1082,21 @@ pub(crate) fn plan_direct_for_flash_wide(
         }
     }
     fit(lanes, false).map_err(|why| {
+        // Binary search in `1..lanes` so refusing any large requested slot count reports the exact
+        // largest fitting width in O(log lanes) placement trials.
         // TODO(proof #1217): report only widths independently checked with the same context, scratch and formats.
-        let limit = (1..lanes).rev().find(|&b| fit(b, false).is_ok()).unwrap_or(0);
+        let mut lo = 1usize;
+        let mut hi = lanes.saturating_sub(1);
+        let mut limit = 0usize;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            if fit(mid, false).is_ok() {
+                limit = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid.saturating_sub(1);
+            }
+        }
         format!("{why} (ctx={}, requested lanes={lanes}, largest fitting lower width={limit})", opts.state.context_len)
     })
 }

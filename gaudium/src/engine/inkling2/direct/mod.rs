@@ -15,6 +15,7 @@ pub(crate) mod image;
 pub(crate) mod kernels;
 mod lanes;
 mod pace;
+pub(crate) mod pages;
 pub(crate) mod lower;
 pub(crate) mod plan;
 pub(crate) mod program;
@@ -117,6 +118,8 @@ mod tests {
                         c.tiles += u64::from(tiles);
                     }
                 }
+                // (their programs are checked with the parts of the application they belong to)
+                lower::Work::Pages(_) => {}
                 lower::Work::Experts(e) => {
                     let storage = arena.persistent(1 << 20, bind::ALIGN).unwrap();
                     let steps = e.steps(op, &spans, storage, 0).unwrap();
@@ -644,6 +647,86 @@ mod tests {
                 p.tile,
                 routes.taken()
             );
+        }
+        // A tile that attends page by page: its parts have every operation of the application, the groups every
+        // row of every page once, and the merge of some pages is that of a tile that reads no others.
+        // One page more than the programs of a load may take: no tile of it goes by pages, and the chunks it reads
+        // are bound by its scores as they always were.
+        for pages in [64, 65, 256] {
+            let whole = routed(plan::MAX_TILE);
+            let p = plan::fit(&IkDims { paged: u64::MAX, ..whole.clone() }, pages * IK_CHUNK, u64::MAX).unwrap();
+            assert_eq!(p.paged, if pages == 64 { plan::MAX_TILE } else { 0 });
+            let d = IkDims { paged: p.paged, ..whole.clone() };
+            if p.paged == 0 {
+                assert!((1..=pages).all(|nch| !d.pages(p.tile, nch)));
+                assert_eq!(plan::tile_chunks(&d, p.tile, pages * IK_CHUNK), (i32::MAX as u64 / (d.nh * p.tile * d.chunk)).min(pages));
+            }
+        }
+        for max_ctx in [64 * IK_CHUNK, 10 * IK_CHUNK] {
+            use super::pages::{Paged, Part, Piece};
+            let whole = routed(plan::MAX_TILE);
+            let p = plan::fit(&IkDims { paged: u64::MAX, ..whole.clone() }, max_ctx, u64::MAX).unwrap();
+            assert_eq!(p.paged, plan::MAX_TILE);
+            let d = IkDims { paged: p.paged, ..whole.clone() };
+            let (t, all) = (p.tile, plan::chunks(&d, max_ctx));
+            assert_eq!((plan::tile_chunks(&d, t, max_ctx), plan::next_tile(&d, t, max_ctx, max_ctx - t, u64::MAX, &|_| all).1), (all, t));
+            let mut arena = Arena::hbm(0x1001_6000_0000_0000, 120 << 30).unwrap();
+            let bufs: BTreeMap<String, _> = p.buffers.iter().map(|(n, &b)| (n.clone(), arena.persistent(b, bind::ALIGN).unwrap())).collect();
+            let rows = runtime::Rows::carve(&d, t, &mut |b| arena.persistent(b, bind::ALIGN).map_err(|e| e.to_string())).unwrap();
+            let scratch = arena.persistent(p.scratch, bind::ALIGN).unwrap();
+            let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES).unwrap().persistent(Paged::sram(), bind::ALIGN).unwrap();
+            let mut routes = Routes::new(words);
+            let buffers = [arena.backing(), words, sram, code];
+            let global = d.apps.iter().position(|a| !a.sliding).unwrap();
+            for nch in [8, all] {
+                let (mut had, mut stats, mut places) = (vec![], vec![], None);
+                for part in Part::all(nch) {
+                    let key = PromptKey::Part(global, t, part);
+                    let (l, what) = runtime::prompt_graph(&d, None, max_ctx, key).unwrap();
+                    let names = runtime::prompt_names(&rows, &bufs, &d, None, None, key, &l).unwrap();
+                    let spans = bind::spans(&l, &names, scratch).unwrap();
+                    assert_eq!(*places.get_or_insert(spans.clone()), spans, "{what}: every part finds the same places");
+                    let edges = bind::edges(&l, &spans).unwrap();
+                    let programs = program::programs(&l, &spans).unwrap();
+                    program::own_bytes(&l, &spans, &programs).unwrap();
+                    let of = part.ops(&l).unwrap();
+                    for prog in programs.iter().filter(|p| of.contains(&p.ops.start)) {
+                        assert!(prog.ops.end <= of.end, "{what}");
+                        had.extend(prog.ops.clone());
+                        if let (Part::Pages(first), lower::Work::Pages(w)) = (part, &l.ops[prog.ops.start].work) {
+                            let (pieces, order) = w.group(&l.ops[prog.ops.start], &spans, first, sram).unwrap();
+                            let mut node = |piece| match piece {
+                                Piece::Scores(o) | Piece::Values(o) => o,
+                                Piece::Softmax(call, t) => {
+                                    stats.push((t[4].buffer.address(), t[4].buffer.bytes()));
+                                    (kernels::DEFS[call.kernel as usize].validate)(&t, &call.scalars, &call.space).unwrap();
+                                    host(&buffers, &l.ops[prog.ops.start], program::Launch::Table(&call, t)).unwrap()
+                                }
+                            };
+                            let mut nodes: Vec<Node> = pieces.into_iter().map(|p| Node { op: node(p), after: vec![] }).collect();
+                            order.into_iter().for_each(|(from, to)| nodes[to].after.push(from));
+                            let nodes = Dag::with_tiled_reuse(nodes, &buffers, &[sram]).unwrap_or_else(|e| panic!("{what}: {e}"));
+                            assert!(Dag::tiled_window_pages(&nodes, &[sram], 128).unwrap() > 0);
+                            continue;
+                        }
+                        let (_, at) = program::place(&l, &spans, prog, &mut routes).unwrap();
+                        let nodes = program::nodes(&l, &spans, &edges, prog, at, &mut |op, launch| host(&[buffers[0], words, code], op, launch)).unwrap();
+                        in_place(&nodes);
+                        completes(&nodes, &[arena.backing(), words], &what, program::records(&l, &spans, prog).unwrap());
+                    }
+                    if matches!(part, Part::Merge(n) if n < 16) {
+                        let one = runtime::prompt_graph(&whole, None, max_ctx, PromptKey::App(global, t, nch)).unwrap().0;
+                        let merge = |l: &lower::Lowered| l.ops.iter().find(|o| o.node.ends_with("combine")).map(|o| (o.work.clone(), o.inputs.iter().map(|v| (v.dims.clone(), v.offset, v.bytes)).collect::<Vec<_>>())).unwrap();
+                        assert_eq!(merge(&l), merge(&one));
+                    }
+                }
+                had.dedup();
+                assert!(had.iter().copied().eq(0..had.len()), "{had:?}");
+                stats.sort_unstable();
+                assert!(stats.windows(2).all(|w| w[0].0 + w[0].1 == w[1].0), "a row of a page is missing or comes twice");
+                let pages = nch.next_multiple_of(super::pages::GROUP).min(all);
+                assert_eq!(stats.iter().map(|s| s.1).sum::<u64>(), pages * d.nh * t * 2 * 64 * 4);
+            }
         }
     }
 

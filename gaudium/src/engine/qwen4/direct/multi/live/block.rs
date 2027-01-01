@@ -371,7 +371,7 @@ struct Readout {
 
 // TODO(proof #1217): the suffix contains exactly the final layer and readout, one
 // complete routed pass and no acceptance, recurrent or earlier-layer work.
-fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
+pub(super) fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
     let last = |label: &String| split_layer(label).is_some_and(|(l, _)| l == LAYERS - 1);
     let start = seq.labels.iter().position(last).ok_or("missing final layer")?;
     let end = seq.labels.iter().position(|l| l == "argmax").ok_or("missing final pick")? + 1;
@@ -386,7 +386,7 @@ fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
     }
     Ok(Section {
         ops, labels, pairs: pairs::within(&seq.pairs, start..end), layers: 1,
-        beside: seq.beside, core: false, reuse: vec![],
+        beside: seq.beside, core: false, reuse: vec![], explicit: vec![],
     })
 }
 
@@ -445,8 +445,12 @@ impl Session<'_, '_> {
         };
         let Some(program) = if_room(make())? else { return Ok(()) };
         if let Err(e) = check_plan(&program, true).and_then(|_| Ok(self.s.verify_program(&program)?)) {
+            #[cfg(feature = "rapid-family")]
+            crate::engine::rapid_family::untracked(&program);
             return super::super::cleanup::finish(Err(e), "release block readout", self.s.release(program).map_err(Into::into));
         }
+        #[cfg(feature = "rapid-family")]
+        crate::engine::rapid_family::remember(&program);
         let part = Part { program, planned: Planned::of(1, &section), names: vec![] };
         block.readout = Some(Readout { part, inputs });
         let free = self.s.free_command_pages();

@@ -207,6 +207,8 @@ pub struct IkDims {
     /// The most rows times K/V chunks the global attention of a prompt tile computes at once; a tile with
     /// more does it in two halves ([`IkDims::halved`]).
     pub attend: u64,
+    /// The rows of the prompt tiles that attend page by page ([`IkDims::pages`]; 0: none do).
+    pub paged: u64,
     /// The expanded banks hold FP8 codes with a scale a column (`--precision hybrid-moe-fp8` of the
     /// Direct backend).
     pub fp8_banks: bool,
@@ -284,6 +286,7 @@ impl IkDims {
             layer_fmt: vec![packer::IkExpertFmt::W8; spec.n_layers as usize],
             pieced: false,
             attend: u64::MAX,
+            paged: 0,
             fp8_banks: false,
             fp8: false,
             kv_fp8: false,
@@ -311,7 +314,14 @@ impl IkDims {
     /// Whether a prompt tile of `t` rows that reads `nch` chunks computes its global attention in halves.
     // TODO(proof #1217): a tile in halves has an even number of rows.
     pub(crate) fn halved(&self, t: u64, nch: u64) -> bool {
-        t > 1 && t % 2 == 0 && t.saturating_mul(nch) > self.attend
+        t > 1 && t % 2 == 0 && t.saturating_mul(nch) > self.attend && !self.pages(t, nch)
+    }
+
+    /// Whether a prompt tile of `t` rows that reads `nch` chunks computes its global attention page by page,
+    /// with its scores and probabilities in SRAM. Below [`PAGES_FROM`] chunks a group of pages would
+    /// compute more than the tile reads.
+    pub(crate) fn pages(&self, t: u64, nch: u64) -> bool {
+        self.paged != 0 && t == self.paged && nch >= PAGES_FROM
     }
 
     /// As the Direct backend runs the model: [`IkDims::pieced`].
@@ -898,6 +908,13 @@ fn append_ik_scores(
         ik_view(gb, bias3, &format!("{own}bias"), f32t, &[8 * d.bw, ng * t])
     };
 
+    if !sliding && d.pages(t, nch) {
+        let parts = gb.add_persistent_tensor(format!("{own}ao_part"), f32t, &[128, r, b]);
+        let stats = gb.add_persistent_tensor(format!("{own}stats"), f32t, &[64, 2, r, b]);
+        gb.add_node(IK_PAGES, format!("{own}pages"), &[qb, bias, cursor, kc, vc], &[parts, stats], &u32_params(&[t as u32, d.boff as u32]));
+        return Ok([parts, stats]);
+    }
+
     // scores, softmax numerator, values
     let scores = gb.get_or_add_persistent_tensor(format!("{a}scores"), f32t, &[c, r, b]);
     gb.op_batch_gemm(format!("{own}qk"), qb, kc, scores, false, true);
@@ -1363,6 +1380,10 @@ fn append_ik_pieced_experts(
 const IK_EXPERTS: &str = "gaudium_ik_experts";
 /// The value products of an application whose cache rows hold every head ([`IkDims::values`]).
 const IK_VALUES: &str = "gaudium_ik_values";
+/// The scores, probabilities and value products of a prompt tile, page after page (Direct alone runs it).
+const IK_PAGES: &str = "gaudium_ik_pages";
+/// The fewest chunks a tile reads page by page.
+pub(crate) const PAGES_FROM: u64 = 8;
 const IK_BANK_GU: &str = "EW12";
 const IK_BANK_DN: &str = "EW3";
 const IK_BANK_SCALE: &str = "s";

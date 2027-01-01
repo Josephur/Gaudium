@@ -74,6 +74,13 @@ def rust_debug_string(s):
     return "".join(out)
 
 
+def reference(model_dir):
+    """The library's tokenizer of a model directory, of either generation of the library."""
+    spec = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
+    # (since version 1 the loaded file is a description, and its compiled form encodes and decodes)
+    return spec.compile() if hasattr(spec, "compile") else spec
+
+
 def engine(binary, model_dir, text):
     p = subprocess.run([binary, "--tokenize", model_dir, text], capture_output=True, text=True, timeout=120)
     if p.returncode != 0:
@@ -100,7 +107,7 @@ def main():
             texts += [line.rstrip("\n").replace("\\n", "\n") for line in f if line.strip()]
     failed = passed = 0
     for d in a.model_dirs:
-        ref = Tokenizer.from_file(f"{d}/tokenizer.json")
+        ref = reference(d)
         print(d)
         for t in texts:
             want = ref.encode(t, add_special_tokens=False).ids

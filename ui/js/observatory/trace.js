@@ -35,6 +35,9 @@ export const ms = us => (us / 1000).toFixed(us < 100000 ? 2 : 1);
 export const bf16 = bits => bits >= 0x7f80 ? null :
   (bits & 127 | (bits < 128 ? 0 : 128)) * 2 ** (Math.max(1, bits >> 7) - 134);
 export const CELL_ENCODING = 'bf16-u8-v1';
+// Gaudi 2 on-chip SRAM capacity. A frame may optionally carry `sram_used`
+// (bytes of it the step's program planned); most captures do not.
+export const SRAM_CAPACITY = 48 * 1024 * 1024;
 export const cellValue = byte => byte === 0 ? 0 : byte >= 255 ? null : bf16(0x3800 + (byte << 4));
 
 const B64 = new Int8Array(128).fill(-1);
@@ -156,6 +159,17 @@ export function frame(input) {
     f[part] = numbers(input[part], 'runs submit_us doorbell_ns increments patched skipped passthrough');
   }
   if ('host' in input) f.host = numbers(input.host, 'prepare_us upload_us readout_us');
+  if ('sram_used' in input) {
+    Object.assign(f, numbers(input, 'sram_used'));
+    if (f.sram_used > SRAM_CAPACITY) throw new Error('Invalid SRAM usage');
+  }
+  if ('sram_capacity' in input) {
+    Object.assign(f, numbers(input, 'sram_capacity'));
+    if (!f.sram_capacity || f.sram_capacity > SRAM_CAPACITY ||
+        (f.sram_used != null && f.sram_used > f.sram_capacity)) {
+      throw new Error('Invalid SRAM capacity');
+    }
+  }
   const hasRoutes = 'routes' in input, hasPeaks = 'bf16_peaks' in input, hasCells = 'cells' in input;
   if (sample !== 'ok') {
     if (hasRoutes || hasPeaks || hasCells) throw new Error('Inconsistent sample payload');

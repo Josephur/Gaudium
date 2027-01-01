@@ -1832,7 +1832,7 @@ fn draft_batches_preserve_lane_inputs_and_short_eos_outputs() {
             ..Default::default()
         }),
     }).collect();
-    for width in [0, 1, 2, 4, 5, 8, 9] {
+    for width in [0, 1, 2, 4, 5, 8, 16, 32, MAX_DRAFT_BATCH, MAX_DRAFT_BATCH + 1] {
         let cmd = WorkerCmd::MtpDraftBatch {
             step_seq: 51,
             requests: requests.iter().cloned().cycle().take(width).collect(),

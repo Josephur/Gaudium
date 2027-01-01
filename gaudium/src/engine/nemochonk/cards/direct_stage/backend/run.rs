@@ -211,6 +211,8 @@ impl DirectStageBackend {
             live, self.arena.rank, "stage_kernel", self.profile_enabled,
             &mut self.wide_moe_cache, &mut self.prefill_cache,
             &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+            #[cfg(feature = "rapid-stage")]
+            &mut self.rapid_prefill_donors,
             PrepareMode::Step { demand: true },
             |session, _| {
                 for (file, spec) in pins.clone() {

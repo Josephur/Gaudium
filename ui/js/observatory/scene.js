@@ -1,5 +1,5 @@
 // The observatory's stage: camera, picking and the choice of the drawing code.
-import { at, banks, board, camera, hit, stack } from './geometry.js';
+import { at, banks, board, camera, hit, hitUnit, stack } from './geometry.js';
 import { chipActivity } from './chip.js';
 import { gpu } from './gpu.js';
 import { fallback } from './fallback.js';
@@ -229,9 +229,9 @@ export function stage(pick, notify) {
     if (animate || orbit || moving) schedule();
   }
   function build() {
-    const {chip,index} = scene;
+    const {chip,index,unit} = scene;
     if (chip) {
-      Object.assign(scene,board(index));
+      Object.assign(scene,board(index,unit));
       scene.beacon = scene.blocks.find(p => p.id === 0);
     } else {
       scene.faces = stack(frame.layers,index,layout.w/layout.h);
@@ -246,18 +246,20 @@ export function stage(pick, notify) {
     if (chip && scene.chipGoal) updateLabels.values?.(scene.chipGoal);
     invalidate();
   }
-  function show(f,chip,index,prev = null) {
+  function show(f,chip,focus,prev = null) {
     const changed = scene?.chip !== chip;
     frame = f;
+    const index = chip ? focus.bank : focus;
+    const unit = chip ? focus.unit : 0;
     const rows = sampledRows(f);
     const lanes = f.sample === 'ok' ? (f.routes ? f.routes[0].length : (f.cells && rows < 2 ? 8 : rows)) : 0;
     const committed = f.routes ? lanes : (f.cells && rows < 2 ? lanes : f.committed);
     const chipState = chip ? chipActivity(f, prev) : null;
     const chipKey = chip && backend.name === 'Canvas 2D' ? `${f.run}:${f.step}:${f.sample}` : 0;
-    const next = [chip,index,f.layers,lanes,backend.name === 'Canvas 2D' ? committed : 0,chipKey].join('/');
+    const next = [chip,index,unit,f.layers,lanes,backend.name === 'Canvas 2D' ? committed : 0,chipKey].join('/');
     if (key !== next) {
       key = next;
-      scene = { chip,index,lanes,committed,chipGoal:chipState,chipDisplay:scene?.chipDisplay ?? null };
+      scene = { chip,index,unit,lanes,committed,chipGoal:chipState,chipDisplay:scene?.chipDisplay ?? null };
       if (changed) {
         reset();
         pose = {...goal};
@@ -303,8 +305,9 @@ export function stage(pick, notify) {
       if (!pointers.delete(e.pointerId)) return;
       if (dragged || !cam || !scene || pointers.size) return;
       const r = canvas.getBoundingClientRect();
-      const id = hit(scene.blocks,cam,e.clientX-r.left,e.clientY-r.top);
-      if (id != null) pick(id);
+      const x = e.clientX-r.left, y = e.clientY-r.top;
+      const picked = scene.chip ? hitUnit(scene.blocks,cam,x,y) : hit(scene.blocks,cam,x,y);
+      if (picked != null) pick(picked);
     },{ signal });
     for (const event of ['pointercancel','lostpointercapture']) {
       canvas.addEventListener(event,e => pointers.delete(e.pointerId),{ signal });

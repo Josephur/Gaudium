@@ -486,6 +486,7 @@ pub(crate) fn start_with_grant(
     grant: direct_owner::Grant<'_>,
 ) -> Reply<Box<dyn GenEngine>> {
     crate::engine::direct_hbm::check_single_worker_placement(cfg)?;
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(nic);
     let spec = super::descriptor(cfg)?;
     super::taps::capture_plan(super::layout::Formats::of(&spec), cfg.lanes)?;
     if cfg.lanes > 1 {

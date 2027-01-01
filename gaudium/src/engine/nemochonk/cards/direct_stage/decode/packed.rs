@@ -26,7 +26,7 @@ impl DirectStageBackend {
             || self.tap_writer.is_some()
             || self.observations.as_ref().is_some_and(|o| slices.iter().any(|sl| o.active(sl.lane)))
             || slices.len() < PACKED_MIN_LANES
-            || slices.len() > PACKED_MAX_LANES
+            || slices.len() > PACKED_MAX_ROWS as usize
         {
             return Ok(None);
         }
@@ -208,6 +208,8 @@ impl DirectStageBackend {
                     &mut self.mtp_cache,
                     &mut self.decode_packed_cache,
                     &[],
+                    #[cfg(feature = "rapid-stage")]
+                    &mut self.rapid_prefill_donors,
                     PrepareMode::Step { demand: true },
                     |session, admission| {
                         compile_packed_stage_writing(
@@ -229,7 +231,7 @@ impl DirectStageBackend {
                             &self.moe_cfgs,
                             &self.gdp_index_of_block,
                             &self.sparse_index_of_block,
-                            key,
+                            &key,
                             max_step_rows,
                             self.stage_order,
                         )

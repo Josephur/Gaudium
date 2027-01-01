@@ -155,18 +155,30 @@ pub(crate) fn start_dspine(
     let vision = images
         .then(|| VisionSpec::from_model_dir(&cfg.model_dir))
         .transpose()?;
-    let plan = ds::plan_taps(&model, cfg.max_ctx, [1, 1], cfg.probes_file.as_deref(), profile.is_some())?;
+    let (plan, cfg, plans, park) = crate::engine::insight::direct::profile::with_profile_lazy(
+        || {
+            if model.is_moe() {
+                profile.and_then(|_| crate::engine::direct_owner::routed_nic_root())
+            } else {
+                profile.map(Path::to_path_buf)
+            }
+        },
+        || {
+            let plan = ds::plan_taps(&model, cfg.max_ctx, [1, 1], cfg.probes_file.as_deref(), profile.is_some())?;
+            // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
+            let mut cfg = ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
+            if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
+                cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
+            }
+            let plans = ds::serving_plans(&cfg, profile.is_some(), Some(images))?;
+            let park = ds::park_told(&cfg, profile.is_some())?;
+            Ok::<_, String>((plan, cfg, plans, park))
+        },
+    )?;
     let taps = super::Ask::selected(plan.as_ref(), cfg.probes_file.as_deref())
         .and_then(super::Ask::with_decode_capture)
         .map_err(|e| e.to_string())?;
-    // (the prompt tiles and kept positions are decided here, once: the worker plans them as told)
-    let mut cfg = ds::with_commands(ds::kept_config(cfg, profile.is_some())?, profile.is_some())?;
-    if cfg.cards.is_some() || cfg.hbm_limit_bytes.is_some() {
-        cfg.hbm_limit_bytes = crate::engine::direct_hbm::limit_opt_for(&cfg)?;
-    }
     let cfg = &cfg;
-    let plans = ds::serving_plans(cfg, profile.is_some(), Some(images))?;
-    let park = ds::park_told(cfg, profile.is_some())?;
     let steer = crate::engine::direct_steer::resolve_patch(cfg.steer_file.as_ref(), &model)?
         .map(|p| p.steering);
     let client = Client {

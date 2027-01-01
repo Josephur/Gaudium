@@ -116,6 +116,15 @@ pub(super) fn victim(cached: &[(PromptKey, u64)], keys: &[PromptKey], ran: usize
     stale.or_else(|| keys[..ran].iter().rev().find(held)).or_else(|| later.iter().rev().find(held)).copied()
 }
 
+/// Whether the decode step that ran longest ago, at `step`, goes before a program of the prompt, where `stale` is when the
+/// oldest program ran that this tile does not use. With several lanes the older of the two goes. One lane keeps its steps
+/// for the next reply until the tile has nothing else to give but its own programs: each of those is prepared again in
+/// every tile that follows, a step once.
+// TODO(proof #1217): a lane alone releases no step while a program is left that its tile does not use.
+pub(super) fn step_goes(lanes: usize, step: u64, stale: Option<u64>) -> bool {
+    stale.is_none_or(|used| lanes > 1 && step < used)
+}
+
 /// Which of the programs `held` (each with when it ran last and the command bytes it takes) to release
 /// for one free run of `need` bytes: neighbours with none of `fixed` between them, those that ran
 /// longest ago, and the fewest of them. None: no run is that long.
@@ -174,6 +183,37 @@ const _: () = assert!(PF_DUMMIES >= 2 * IK_MAX_STATES as usize);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt whose tiles do not fit beside the steps of earlier replies takes their place once, and prepares no
+    /// program of its own twice. While only steps of its own depth and programs of other tiles are there, those go.
+    #[test]
+    fn a_tile_takes_the_place_of_old_steps_and_not_its_own() {
+        assert!(step_goes(1, 7, None) && !step_goes(1, 1, Some(2)) && !step_goes(1, 2, Some(1)));
+        assert!(step_goes(2, 7, None) && step_goes(2, 1, Some(2)) && !step_goes(2, 2, Some(1)));
+        // 6 programs a tile, room for 8, 5 held by steps, 4 tiles
+        let keys: Vec<PromptKey> = (0..6).map(|a| PromptKey::App(a, 1024, 0)).collect();
+        for steps_go in [true, false] {
+            let (mut steps, mut held, mut made) = (5usize, Vec::<(PromptKey, u64)>::new(), 0);
+            for tile in 0..4u64 {
+                let mut ran = 0;
+                for next in 0..keys.len() {
+                    while !held.iter().any(|h| h.0 == keys[next]) {
+                        if steps + held.len() < 8 {
+                            held.push((keys[next], tile));
+                            made += 1;
+                        } else if steps_go && steps > 0 && step_goes(1, 0, None) {
+                            steps -= 1;
+                        } else if let Some(old) = victim(&held, &keys, ran, next) {
+                            held.retain(|h| h.0 != old);
+                        } else {
+                            ran = next;
+                        }
+                    }
+                }
+            }
+            assert_eq!((made == keys.len(), steps), if steps_go { (true, 2) } else { (false, 5) });
+        }
+    }
 
     #[test]
     fn a_step_takes_the_place_of_the_fewest_neighbours() {

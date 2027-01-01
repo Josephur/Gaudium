@@ -54,7 +54,7 @@ use super::decode_cache::{
     step_ctx_bucket, CachedMtpProgram, DecodeProgramKey, ExpertClass, MtpBatchCtrlLayout,
     MtpBatchDraftInput, MtpBatchKey, MtpBatchLaneKey, MtpCtrlLayout, MtpDraftHeadMode,
     MtpPrimeCtrlLayout, MtpProgramKey, MtpProgramKind, PreparedProgramCache, WideMoeCacheKey,
-    DEFAULT_CACHE_CAPACITY, FINE_SCAN_ENV, MIN_FREE_CMD_PAGES_FOR_COMPILE, MTP_BATCH_MAX_LANES,
+    DEFAULT_CACHE_CAPACITY, FINE_SCAN_ENV, MIN_FREE_CMD_PAGES_FOR_COMPILE, MTP_BATCH_MAX_ROWS,
     MTP_BATCH_MIN_LANES, MTP_CACHE_MAX_DEPTH, MTP_PRIME_BATCH_WIDTHS,
 };
 use super::decode_stage_join::{
@@ -62,7 +62,7 @@ use super::decode_stage_join::{
     packed::{
         compile_packed_stage_writing, trunk_page_shares, DecodePackedCache, PackedLaneSlice,
         PackedProgramKey, DEFAULT_PACKED_CACHE_CAPACITY, DEFAULT_PACKED_MAX_COMMAND_PAGES,
-        PACKED_MAX_LANES, PACKED_MAX_ROWS, PACKED_MIN_LANES,
+        PACKED_MAX_ROWS, PACKED_MIN_LANES,
     },
     require_bf16_join,
     CachedUnifiedWritingProgram, HeadLogitsLayout, HeadPick, HeadPickKind, StageOrder,
@@ -73,6 +73,8 @@ use super::prefill_cache::{
     CachedPrefillStep, PrefillOptions, PrefillProgramKey, TileOptions, DEFAULT_PREFILL_CACHE_CAPACITY,
     SHORT_TILE_ROWS,
 };
+#[cfg(feature = "rapid-stage")]
+use super::prefill_cache::{release_fixed_if_unique, CachedPrefillFixed};
 use super::live_bench::spawn_scoped_card_process;
 use super::window_fit::{
     inserted, settled, try_single_or_flush, try_single_or_flush_with_tables, undone, Admission,
@@ -741,6 +743,16 @@ pub struct DirectStageBackend {
     take_head_lists: bool,
     /// Rows of the steps that ran inside the running tile, for its profile line.
     steps_in_tile: Vec<u32>,
+    /// Detached control prefill donors kept for Rapid selective DAG reuse on kernel-only edits (#1314).
+    #[cfg(feature = "rapid-stage")]
+    rapid_prefill_donors: Vec<Arc<CachedPrefillFixed>>,
+    /// Per-entry kernel usage maps for Rapid selective invalidation (#1314).
+    #[cfg(feature = "rapid-stage")]
+    rapid_prefill_kernels: BTreeMap<PrefillProgramKey, BTreeMap<String, usize>>,
+    #[cfg(feature = "rapid-stage")]
+    rapid_wide_moe_kernels: BTreeMap<WideMoeCacheKey, BTreeMap<String, usize>>,
+    #[cfg(feature = "rapid-stage")]
+    rapid_decode_kernels: BTreeMap<DecodeProgramKey, BTreeMap<String, usize>>,
 }
 
 /// The served tile and its load-time program must request the same final-stage outputs.
@@ -1102,27 +1114,55 @@ fn prepare_stage_program<T>(
     mtp: &mut PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
     packed: &mut DecodePackedCache,
     beside: &[MtpProgramKey],
+    #[cfg(feature = "rapid-stage")] detached: &mut Vec<Arc<CachedPrefillFixed>>,
     mode: PrepareMode,
     mut compile: impl FnMut(&mut DagSession, Admission) -> Result<T, PrepareError>,
 ) -> Result<T, String> {
     // (ahead of a prompt, prompt programs stay and the wide ones go; the pool pin gives up prompts first)
-    let mut reclaim = |live: &mut LiveCardSession, target: ReclaimTarget| match target {
-        ReclaimTarget::CommandPages(request) => {
-            let gone = Released::default();
-            if matches!(
-                (&request, &mode),
-                (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true })
-            ) && gone.behind(prefill.release_unpinned_if_idle(
-                &live.sram_guard,
-                &[],
-                |old| gone.note(old.release(&mut live.session)),
-            ))? > 0
-            {
-                return Ok(true);
+    let mut reclaim = |live: &mut LiveCardSession, target: ReclaimTarget| {
+        // The retry loop samples the resource before arriving here. Releasing a
+        // donor during compilation would hide that gain and could lose the retry.
+        #[cfg(feature = "rapid-stage")]
+        if !detached.is_empty() && super::window_fit::reclaim_detached(
+            &mut live.session, target, DagSession::free_command_pages,
+            |s| (s.free_compact_table_runs(), s.largest_compact_table_runs()),
+            |s| prefill::release_detached_donors(detached, s).map_err(|e| e.to_string()),
+        )? {
+            return Ok(true);
+        }
+        match target {
+            ReclaimTarget::CommandPages(request) => {
+                let gone = Released::default();
+                if matches!(
+                    (&request, &mode),
+                    (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true })
+                ) && gone.behind(prefill.release_unpinned_if_idle(
+                    &live.sram_guard,
+                    &[],
+                    |old| gone.note(old.release(&mut live.session)),
+                ))? > 0
+                {
+                    return Ok(true);
+                }
+                reclaim_step_pages(
+                    live,
+                    request,
+                    rank,
+                    reason,
+                    profile_enabled,
+                    wide,
+                    prefill,
+                    decode,
+                    mtp,
+                    packed,
+                    beside,
+                    !matches!(mode, PrepareMode::Prompt),
+                )
             }
-            reclaim_step_pages(
+            ReclaimTarget::CompactTables { mode: request, before } => reclaim_step_compact_tables(
                 live,
                 request,
+                before,
                 rank,
                 reason,
                 profile_enabled,
@@ -1132,23 +1172,8 @@ fn prepare_stage_program<T>(
                 mtp,
                 packed,
                 beside,
-                !matches!(mode, PrepareMode::Prompt),
-            )
+            ),
         }
-        ReclaimTarget::CompactTables { mode: request, before } => reclaim_step_compact_tables(
-            live,
-            request,
-            before,
-            rank,
-            reason,
-            profile_enabled,
-            wide,
-            prefill,
-            decode,
-            mtp,
-            packed,
-            beside,
-        ),
     };
     if matches!(mode, PrepareMode::Step { demand: true }) {
         if let Some(program) = try_single_or_flush_with_tables(

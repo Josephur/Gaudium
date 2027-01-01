@@ -25,7 +25,7 @@ function state(text,mode) {
   $('source').dataset.state = mode;
   $('source').setAttribute('aria-label',text+' · Choose source');
 }
-let records = [], data, position = 0, chip = false, layer = 20, bank = 0;
+let records = [], data, position = 0, chip = false, layer = 20, bank = 0, unit = 0;
 let paused = true, live = false, start = 0, scheduled = 0, carry = 0;
 let lastPaint = -Infinity, deferred = false, waitingTimer;
 const canvas = stage(pick,notify);
@@ -33,18 +33,22 @@ const inspect = inspector(pick);
 const plot = timeline(seek);
 const input = source({show,notify,state});
 const current = () => data?.frames[position];
-const focus = () => chip ? bank : layer;
+const focus = () => chip ? { bank, unit } : layer;
 
 function pick(index) {
   if (!data) return;
-  if (chip) bank = index;
-  else layer = index;
+  if (chip) {
+    bank = index.bank;
+    unit = index.unit;
+  } else {
+    layer = index;
+  }
   display();
 }
 function shift(step) {
   if (!data) return;
-  const n = chip ? banks.length : current().layers;
-  pick((focus()+n+step)%n);
+  if (chip) pick({ bank: (bank + banks.length + step) % banks.length, unit: 0 });
+  else pick((layer + current().layers + step) % current().layers);
 }
 function display(now) {
   const f = current();
@@ -181,8 +185,11 @@ function view(value) {
   $('projection').hidden = !chip;
   $('flow').setAttribute('aria-pressed',String(!chip));
   $('chip').setAttribute('aria-pressed',String(chip));
+  $('universe').setAttribute('aria-label', chip
+    ? 'Orbit by dragging. Select a bank with the up and down arrows. Select a unit by clicking the board or using the unit buttons.'
+    : 'Orbit by dragging. Select a layer with the up and down arrows or by clicking the stack.');
   for (const dir of ['prev','next']) {
-    $(dir+'-layer').setAttribute('aria-label',(dir==='prev'?'Previous':'Next')+(chip?' resource':' layer'));
+    $(dir+'-layer').setAttribute('aria-label',(dir==='prev'?'Previous':'Next')+(chip?' bank':' layer'));
   }
   display();
 }
@@ -246,10 +253,10 @@ $('help').onclick = () => {
     <p><strong>Flow.</strong> One sheet per decoder layer. The fan shows eight router slots or the rows of a dense step. Light travels at an illustrative speed. Select a layer to inspect the recorded values.</p>
     <p><strong>Squares and sheets.</strong> A square is a recorded expert or one of the strongest channel groups of its layer. A step without that data has no squares: each layer then glows as a whole, by its strongest sampled value. Channel groups are recorded while this page is open, in a hidden tab for up to 15 minutes. That slows replies slightly. The source menu has a switch for the hidden tab.</p>
     <p><strong>Timing.</strong> Wall is elapsed time between readouts. Target and Draft measure submission through drain, including waits. Outside is the remainder. NIC readback overlaps inference. Throughput uses committed decode tokens in this window. AL is the average committed tokens per step.</p>
-    <p><strong>Gaudi 2.</strong> Lights and flows on each logical unit reflect per-step submission share, descriptors, compute increments, host/outside intervals, active width and NIC readback. They do not establish physical utilization, HBM traffic, overlap or idle time.</p>
+    <p><strong>Gaudi 2.</strong> Lights and flows on each logical unit reflect per-step submission share, descriptors, compute increments, host/outside intervals, active width and NIC readback. They do not establish physical utilization, HBM traffic, overlap or idle time. Select a block on the board or use the unit buttons to see its signal and recent history. Pause or scrub to inspect a single step. SRAM shows planned use when the capture includes it.</p>
     <p><strong>Analyze.</strong> Pause on a step to see host timing and the five slowest steps. Choose one to inspect. Remaining time includes dispatch, delivery and any other work or waits outside the recorded intervals.</p>
     <p><strong>Coverage.</strong> Amber bars flag missing samples or gaps in the stream. Prefill contributes the first token and TTFT. The timeline separates decode when available.</p>
-    <p><kbd>Space</kbd> Play or pause · <kbd>←</kbd> <kbd>→</kbd> Step · <kbd>↑</kbd> <kbd>↓</kbd> Layer · <kbd>R</kbd> Reset · <kbd>F</kbd> Fullscreen</p>`);
+    <p><kbd>Space</kbd> Play or pause · <kbd>←</kbd> <kbd>→</kbd> Step · <kbd>↑</kbd> <kbd>↓</kbd> Layer or bank · <kbd>R</kbd> Reset · <kbd>F</kbd> Fullscreen</p>`);
 };
 $('breakdown').onclick = () => {
   if (!data?.count) return;

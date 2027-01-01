@@ -9,6 +9,7 @@
 //! | `gemm`, BF16 result | the shared packed walk over the weight as the checkpoint has it ([`crate::engine::direct_dense`]); a weight of a size it does not take is uploaded once as `[K, N]` and read by one `Gemm::bf16` per row block |
 //! | `batch_gemm`, F32 result | `Fp32Gemm`s of up to 512 rows per batch member, B as `[N, K]` or `[K, N]` as the node reads it |
 //! | `gaudium_ik_values` | the products the heads of a page share ([`crate::engine::direct_pages::joint`]) |
+//! | `gaudium_ik_pages` | the attention of a wide tile page by page ([`super::pages`]), programs of its own |
 //! | `gaudium_ik_experts` | the shared routed pass ([`crate::engine::direct_experts::pieces`]) |
 //! | `gaudium_ik_*`, `gaudium_ga_rmsnorm`, `gather_fwd_bf16`, `add_fwd_bf16`, `concat` | the pinned TPC text the glue would pick ([`super::kernels::lower`]) |
 //!
@@ -16,6 +17,7 @@
 //! host, before any device work.
 
 use super::kernels::{self, Call, View};
+use super::pages::Paged;
 use crate::engine::direct_experts::{pieces::{self, Pieced}, Step};
 use crate::engine::direct_dense;
 use crate::engine::direct_pages::{grid::part, joint::{Attend, PAGE}};
@@ -100,6 +102,7 @@ pub(crate) enum Work {
     Tpc(Call),
     Matrix(Matrix),
     Values(Values),
+    Pages(Paged),
     Experts(Experts),
     /// Shared `gaudium_steer` residual projection (`rows = rows_per_slot * slots`).
     Steer { rows: u32, slots: u32 },
@@ -460,6 +463,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
                 Work::Matrix(m)
             }
             crate::engine::inkling2::IK_VALUES => Work::Values(Values::of(n, &words(attrs))?),
+            crate::engine::inkling2::IK_PAGES => Work::Pages(Paged::of(n, &words(attrs))?),
             crate::engine::inkling2::IK_EXPERTS => Work::Experts(Experts::of(n, &words(attrs))?),
             guid => {
                 let view = |v: &TensorView<'_>| View { dims: dims(v), dtype: v.dtype };
@@ -474,7 +478,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
         };
         let mut inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
         let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
-        if let Work::Tpc(Call { kernel: kernels::K::Combine | kernels::K::Dcomb, .. }) = &work {
+        if let Work::Tpc(Call { kernel: kernels::K::Combine | kernels::K::CombineP | kernels::K::Dcomb, .. }) = &work {
             inputs[0].dims = kernels::parts(&inputs[0].dims);
         }
         if let Work::Tpc(c) = &work {
