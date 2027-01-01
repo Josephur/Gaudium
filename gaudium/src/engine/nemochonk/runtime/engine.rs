@@ -1262,9 +1262,13 @@ pub(crate) fn wide_tiles_measured(
     cfg: &Qwen3Config, formats: &StageFormats, kv: crate::engine::nemochonk::spec::KvCacheFormat,
 ) -> Result<bool, String> {
     use crate::engine::nemochonk::cards::stage_loader::MeasuredLoad;
-    let boundaries = scheduler_switch(PREFIX_CHECKPOINTS_ENV, std::env::var_os(PREFIX_CHECKPOINTS_ENV).as_deref())?;
-    let load = MeasuredLoad { max_ctx: cfg.max_ctx, checkpoints: boundaries || cfg.prompt_store.is_some() };
+    let load = MeasuredLoad { max_ctx: cfg.max_ctx, checkpoints: saves_prompt_boundaries(cfg)? };
     Ok(formats.wide_tiles_measured(kv == crate::engine::nemochonk::spec::KvCacheFormat::Bf16, load))
+}
+
+fn saves_prompt_boundaries(cfg: &Qwen3Config) -> Result<bool, String> {
+    let boundaries = scheduler_switch(PREFIX_CHECKPOINTS_ENV, std::env::var_os(PREFIX_CHECKPOINTS_ENV).as_deref())?;
+    Ok(boundaries || cfg.prompt_store.is_some())
 }
 
 // TODO(proof #1217): only draft batching defaults on and only literal 0 or 1 can override it.
