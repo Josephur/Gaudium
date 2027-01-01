@@ -252,7 +252,7 @@ fn flash_4hpu_batched_mtp_draft_binds_m2_m3_m4_across_heads_and_kv_formats() {
                 mtp_geom,
                 &moe,
                 &[],
-                batch_key,
+                &batch_key,
                 true,
                 |p| {
                     pinned.insert(p.file);
@@ -381,7 +381,7 @@ fn flash_4hpu_batched_mtp_distinct_ctx_buckets_and_zero_cross_lane_bleed() {
         mtp_geom,
         &moe,
         &[],
-        key,
+        &key,
         true,
         |_| Ok(()),
     )
@@ -663,7 +663,7 @@ fn mtp_batch_ctrl_pack_unpack_tight_scratch_and_chunk_invariants() {
         mtp_geom,
         &moe,
         &[],
-        key,
+        &key,
         true,
         |_| Ok(()),
     )
@@ -694,16 +694,30 @@ fn mtp_batch_ctrl_pack_unpack_tight_scratch_and_chunk_invariants() {
         STOCK_SHARED_PAGES
     );
 
-    // 4. Chunking partition never leaves a singleton tail for B >= 2.
-    assert_eq!(batch_chunk_sizes(0), Vec::<usize>::new());
-    assert_eq!(batch_chunk_sizes(1), vec![1]);
-    assert_eq!(batch_chunk_sizes(2), vec![2]);
-    assert_eq!(batch_chunk_sizes(3), vec![3]);
-    assert_eq!(batch_chunk_sizes(4), vec![4]);
-    assert_eq!(batch_chunk_sizes(5), vec![3, 2]);
-    assert_eq!(batch_chunk_sizes(6), vec![4, 2]);
-    assert_eq!(batch_chunk_sizes(7), vec![4, 3]);
-    assert_eq!(batch_chunk_sizes(8), vec![4, 4]);
+    // 4. Chunking partition never leaves a singleton tail for B >= 2 across any hardware batch cap.
+    assert_eq!(batch_chunk_sizes(0, 4), Vec::<usize>::new());
+    assert_eq!(batch_chunk_sizes(1, 4), vec![1]);
+    assert_eq!(batch_chunk_sizes(2, 4), vec![2]);
+    assert_eq!(batch_chunk_sizes(3, 4), vec![3]);
+    assert_eq!(batch_chunk_sizes(4, 4), vec![4]);
+    assert_eq!(batch_chunk_sizes(5, 4), vec![3, 2]);
+    assert_eq!(batch_chunk_sizes(6, 4), vec![4, 2]);
+    assert_eq!(batch_chunk_sizes(7, 4), vec![4, 3]);
+    assert_eq!(batch_chunk_sizes(8, 4), vec![4, 4]);
+    assert_eq!(batch_chunk_sizes(16, 16), vec![16]);
+    assert_eq!(batch_chunk_sizes(17, 16), vec![15, 2]);
+    assert_eq!(batch_chunk_sizes(24, 16), vec![16, 8]);
+    assert_eq!(batch_chunk_sizes(32, 16), vec![16, 16]);
+    assert_eq!(batch_chunk_sizes(33, 16), vec![16, 15, 2]);
+    // Key accepts up to MTP_BATCH_MAX_ROWS (16) distinct lanes and rejects > 16.
+    let wide16: Vec<_> = (0..16u16)
+        .map(|lane| MtpBatchLaneKey { lane, ctx_bucket: 8192, searched: false })
+        .collect();
+    assert!(MtpBatchKey::new(&wide16, 3, MtpDraftHeadMode::FullBf16).is_ok());
+    let wide17: Vec<_> = (0..17u16)
+        .map(|lane| MtpBatchLaneKey { lane, ctx_bucket: 8192, searched: false })
+        .collect();
+    assert!(MtpBatchKey::new(&wide17, 3, MtpDraftHeadMode::FullBf16).is_err());
 }
 
 /// An FP8 load as its settings give it: FP8 weights with the full FP8 draft head, and FP8 K/V and
@@ -754,7 +768,7 @@ fn four_lanes_of_mixed_lengths_draft_in_one_program_of_an_fp8_load() {
             );
             let mut pinned = BTreeSet::new();
             let plan = plan_cached_mtp_batch_program(
-                &launcher, &spec, &steps, backing, Some(sram), &[[true, true]], &bound, mtp_geom, &moe, &[], key, true,
+                &launcher, &spec, &steps, backing, Some(sram), &[[true, true]], &bound, mtp_geom, &moe, &[], &key, true,
                 |p| {
                     pinned.insert(p.file);
                     Ok(())
@@ -839,7 +853,7 @@ fn batched_drafts_read_every_weight_in_its_loaded_format() {
                     );
                     let planned = plan_cached_mtp_batch_program(
                         &launcher, &spec, &arena, hbm, Some(sram), &[[true, true]], &bound[..m], geom, &moe,
-                        &experts, key, true, |_| Ok(()),
+                        &experts, &key, true, |_| Ok(()),
                     )
                     .unwrap_or_else(|e| panic!("{what}, M={m}: {e}"));
                     let [MtpDecodeUnit::Plain(group)] = planned.units.as_slice() else {
@@ -948,7 +962,7 @@ fn batched_mtp_draft_uses_fp8_mme_decode_in_one_program_across_m2_to_m4() {
                 mtp_geom,
                 &moe,
                 &[],
-                key,
+                &key,
                 true,
                 |p| {
                     pinned.insert(p.file);
@@ -1061,7 +1075,7 @@ fn lbf16_batched_chain_shares_the_head_and_consumes_each_bound_product_once() {
             geom,
             &moe,
             &[],
-            key,
+            &key,
             true,
             |_| Ok(()),
         )
@@ -1093,4 +1107,54 @@ fn lbf16_batched_chain_shares_the_head_and_consumes_each_bound_product_once() {
         assert!(pages < 4096);
         eprintln!("LBF16 4c M=4 d=3 head={head} draft={draft} pages={pages}");
     }
+}
+
+#[test]
+fn mtp_batch_cache_keys_are_copy_and_resident_hits_work_above_sixteen_slots() {
+    use crate::engine::multi_card::program_cache::PreparedProgramCache;
+    use super::mtp::{MtpProgramKey, MtpProgramKind};
+
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<MtpBatchKey>();
+    assert_copy::<MtpProgramKind>();
+    assert_copy::<MtpProgramKey>();
+
+    let mut cache: PreparedProgramCache<MtpProgramKey, u32> = PreparedProgramCache::new(8);
+    let pair = MtpBatchKey::new(
+        &[
+            MtpBatchLaneKey { lane: 0, ctx_bucket: 512, searched: false },
+            MtpBatchLaneKey { lane: 1, ctx_bucket: 512, searched: false },
+        ],
+        3,
+        MtpDraftHeadMode::FullFp8,
+    )
+    .unwrap();
+    let pair_key = MtpProgramKey {
+        lane: 0,
+        ctx_bucket: 0,
+        kind: MtpProgramKind::BatchDraftChain(pair),
+    };
+    cache.try_insert_miss(pair_key, 42, &[], |_| panic!("unexpected evict")).unwrap();
+    assert!(cache.keep(&pair_key));
+    assert_eq!(cache.pin(pair_key), 1);
+    assert_eq!(cache.get_hit(&pair_key), Some(&42));
+    assert!(cache.unpin(pair_key));
+
+    // Inline row storage bounds per-program rows (MTP_BATCH_MAX_ROWS=16), never lane indices.
+    let high_lanes: [MtpBatchLaneKey; 16] = core::array::from_fn(|i| MtpBatchLaneKey {
+        lane: (100 + i) as u16,
+        ctx_bucket: 8192,
+        searched: false,
+    });
+    let wide = MtpBatchKey::new(&high_lanes, 3, MtpDraftHeadMode::FullFp8).unwrap();
+    assert_eq!(wide.count(), 16);
+    assert_eq!(wide.active()[15].lane, 115);
+    let wide_key = MtpProgramKey {
+        lane: 0,
+        ctx_bucket: 0,
+        kind: MtpProgramKind::BatchDraftChain(wide),
+    };
+    cache.try_insert_miss(wide_key, 99, &[], |_| panic!("unexpected evict")).unwrap();
+    assert!(cache.keep(&wide_key));
+    assert_eq!(cache.get_hit(&wide_key), Some(&99));
 }

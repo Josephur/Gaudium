@@ -174,7 +174,7 @@ fn admission_counts_the_cards_that_the_load_takes() {
 #[test]
 fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_others() {
     let (base, _model, _) = setup("registry-first");
-    let pick = |model: &str| Pick { model: model.into(), disabled: 5, client: "tab-7".into(), person: true };
+    let pick = |model: &str| Pick { model: model.into(), disabled: 5, views: None, client: "tab-7".into(), person: true };
     let put = |name: &str, line: &str| publish(&base.0, name, line).unwrap();
     let last = || Some(pick("last"));
     // left behind by a change that was never written: gone, and nothing is loaded for it
@@ -187,7 +187,7 @@ fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_
     put("chosen", &pick("first").line());
     assert_eq!(read(&base.0), First { chosen: Some(pick("first")), last: last() });
     assert_eq!(read(&base.0), First { chosen: None, last: last() }, "once");
-    for bad in ["not json", "{}", r#"{"model":"last","disabled_taps":8}"#] {
+    for bad in ["not json", "{}", r#"{"model":"last","disabled_taps":8}"#, r#"{"model":"last","live_views":8}"#] {
         put("chosen", bad);
         put("last", bad);
         assert_eq!(read(&base.0), First::default(), "{bad}");
@@ -209,6 +209,16 @@ fn a_choice_loads_at_the_start_that_tries_its_change_and_a_persons_model_at_the_
     let s = state.slot.lock().unwrap();
     assert_eq!(s.resident_idx, Some(1));
     assert_eq!(s.disabled_taps[&1] & !available, 0);
+    drop(s);
+
+    // live_views round-trips through Pick::line and masks out unavailable views at start
+    let with_views = Pick { model: "last".into(), disabled: 0, views: Some(7), client: "tab-7".into(), person: true };
+    put("pending", "");
+    put("chosen", &with_views.line());
+    assert_eq!(read(&base.0).chosen, Some(with_views.clone()));
+    assert_eq!(asks(First { chosen: Some(with_views), last: None }, true), Some((1, Why::Chosen(Pick { model: "last".into(), disabled: 0, views: Some(7), client: "tab-7".into(), person: true }))));
+    let views_avail = crate::server::setup::views_available(state, 1);
+    assert_eq!(state.slot.lock().unwrap().live_views[&1], 7 & views_avail);
 }
 
 #[test]
@@ -266,7 +276,7 @@ fn the_first_model_follows_a_remembered_one_that_failed_by_itself_and_nothing_el
 #[test]
 fn a_load_of_the_start_gives_way_to_what_is_asked_after_it() {
     let harness = || build_embed_harness(&[("first", false, None), ("last", false, None)], 4096, 64, 1, Vec::new(), None);
-    let person = |model: &str| Pick { model: model.into(), disabled: 0, client: String::new(), person: true };
+    let person = |model: &str| Pick { model: model.into(), disabled: 0, views: None, client: String::new(), person: true };
     let broken = |state: &AppState| state.ensure_loaded_using(1, true, &|| false, &|_| true, |_| Err("broken".into())).unwrap_err();
     // `meanwhile` runs while the load has to wait for the card
     let run = |state: &AppState, ask: Ask, meanwhile: &dyn Fn()| {

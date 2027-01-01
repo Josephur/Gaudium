@@ -34,6 +34,7 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
         );
         rep.set_hbm_detail("{\"other_gb\":{\"workspace\":0.256}}");
         rep.set_hbm_kinds("{\"weights_gb\":{\"target\":[[\"W_up\",30.5,64]]}}");
+        rep.set_sram_mib(36.4, 48.0);
         rep.begin_request(39, "K=0 BF16", "code");
         rep.first_token(Some(35.2), 1);
         thread::sleep(Duration::from_millis(5));
@@ -71,6 +72,14 @@ fn writes_schema_v1_json_and_unlinks_on_drop() {
         let hbm = v.get("hbm").expect("hbm object present");
         assert!((hbm.get("weights_gb").unwrap().as_f64().unwrap() - 50.0).abs() < 1e-3);
         assert!((hbm.get("kv_gb").unwrap().as_f64().unwrap() - 0.5).abs() < 1e-3);
+        let sram = v.get("sram").expect("sram object present");
+        assert!((sram.get("used_mib").unwrap().as_f64().unwrap() - 36.4).abs() < 1e-6);
+        assert!((sram.get("capacity_mib").unwrap().as_f64().unwrap() - 48.0).abs() < 1e-6);
+        rep.set_sram_mib(0.0, 48.0);
+        rep.flush_for_test();
+        let raw = fs::read_to_string(&record_path).unwrap();
+        let v = json::parse_json(&raw).expect("valid JSON output");
+        assert!(v.get("sram").is_none(), "an empty session clears the SRAM report");
 
         // the job's own record gets the engine's note; the tool's keys stay as they were
         let holder_txt = fs::read_to_string(&holder_path).unwrap();

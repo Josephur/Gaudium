@@ -163,8 +163,9 @@ pub(crate) enum MtpProgramKind {
         head_mode: MtpDraftHeadMode,
         searched: bool,
     },
-    /// Chains `depth` (`1..=3`) autoregressive draft steps across `M ∈ 2..=4` concurrent lanes in
-    /// ONE `PreparedDag`, amortizing fixed MTP + LM-head weights across all `M` packed rows.
+    /// Chains `depth` (`1..=3`) autoregressive draft steps across `M >= 2` concurrent lanes (up to
+    /// `MTP_BATCH_MAX_ROWS`) in ONE `PreparedDag`, amortizing fixed MTP + LM-head weights across
+    /// all `M` packed rows.
     BatchDraftChain(MtpBatchKey),
 }
 

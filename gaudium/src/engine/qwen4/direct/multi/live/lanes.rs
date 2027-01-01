@@ -2194,6 +2194,7 @@ pub(crate) fn serve(cfg: &EngineConfig, h6: &Path, parent: Option<u32>, serve: S
         files.unchanged()?;
         let model = setup.load(&mut session, &lease, &live, &ple, &files, &spec, &fp8, vision, &cfg.kernels_dir, steer.as_ref())?;
         let mut engine = Lanes::prepare(model, &setup, &files, &cfg, taps.map(|plan| (plan, cfg.model_dir.as_path(), &verified)))?;
+        engine.model.note_sram_peak();
         // (every weight is on the card, and the lookup table has file handles of its own)
         drop(files);
         let hosts = engine.host_sides()?;

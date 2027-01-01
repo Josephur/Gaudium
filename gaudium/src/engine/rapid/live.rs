@@ -119,6 +119,7 @@ struct LiveState {
     ledger: PathBuf,
     model_dir: PathBuf,
     vocab_size: u64,
+    formats: Vec<(&'static str, String)>,
 }
 
 impl LiveState {
@@ -186,6 +187,15 @@ impl LiveState {
                 JsonValue::Int(self.budget.host_bytes_max as i64),
             ),
             ("context".into(), JsonValue::Int(s.context as i64)),
+            (
+                "formats".into(),
+                JsonValue::Object(
+                    self.formats
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), JsonValue::Str(v.clone())))
+                        .collect(),
+                ),
+            ),
             ("settings".into(), JsonValue::Str(s.settings.clone())),
         ];
         if let Some(w) = &self.workload {
@@ -1174,10 +1184,13 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     }
     let (model_path, kernels_path) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model_path).map_err(|e| e.to_string())?;
-    let (formats, settings) = super::formats_of(&spec)?;
+    let rapid_formats = resolve_rapid_formats(&spec, Path::new(root), kernels_path)?;
+    let (formats, settings) = (rapid_formats.formats, rapid_formats.settings);
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels_path)?;
     let mut s = Session::read(Path::new(root), Path::new(prompt), model_path, &spec)?;
+    s.index = rapid_formats.index;
+    s.bf16_join = rapid_formats.bf16_join;
     if s.rounds != 0 || !(1..=group::MAX_CARDS).contains(&s.cards) {
         return Err(format!(
             "live mode requires rounds=0 and 1..={} cards in session file",
@@ -1214,7 +1227,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         tap_cfg: None,
         live_tag_prefix: std::env::var("GAUDI_LIVE_TAG").map_err(|_| "no group grant tag")?,
         kv_format: Some(s.kv),
-        indexer_format: None,
+        indexer_format: s.index,
         vision_max_patches: 0,
         settings,
         wide_profile: None,
@@ -1225,7 +1238,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let root_canon = s.root.canonicalize().map_err(|e| e.to_string())?;
     let (cluster, _) = s.attempt(|sess| {
         let r = root_canon.to_str().ok_or("non-UTF8 bundle path")?.to_owned();
-        HANDED.set(Some((r, sess.reserve.unwrap_or(u64::MAX))));
+        HANDED.set(Some((r, sess.reserve.unwrap_or(u64::MAX), sess.bf16_join)));
         live_worker::spawn_with_readers(&launch, &spec, None, None, None)
     })?;
     let mut b = replay::Cluster::new(cluster, spec.vocab_size as usize);
@@ -1257,6 +1270,15 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                 ledger: PathBuf::from(ledger),
                 model_dir: model_path.to_path_buf(),
                 vocab_size: spec.vocab_size as u64,
+                formats: resolved_format_summary(
+                    &formats,
+                    spec.vocab_size,
+                    s.kv,
+                    spec.default_state_opts(s.context, 1)
+                        .with_cache_formats(Some(s.kv), s.index)
+                        .indexer_format,
+                    s.bf16_join,
+                ),
             };
             b.barrier("wait")?;
             let ready = st.status_json(&s, "ready");
@@ -1627,6 +1649,8 @@ mod tests {
             reserve: None,
             context: 8192,
             kv: KvCacheFormat::Bf16,
+            index: None,
+            bf16_join: None,
             cards: 4,
             tokens: initial_tokens.clone(),
             pool: Pool::default(),

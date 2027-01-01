@@ -821,6 +821,7 @@ const jobs = setupJobs({
   onEngine: (e) => { if (S().downSince) set({ downSince: 0 }); setEngine(e); },   // (it answered: back before the event stream is)
   onChange: (job) => {
     set({ job });
+    if (job && job.ended === 'ok') loadProps();
     if (!job || S().dialog === 'card') return;
     if (job.ended === 'error') toast(`${job.plan.label} did not load. Open “Engine & Model” for the reason.`);
     else if (job.ended) jobs.clear();
@@ -840,9 +841,10 @@ function onEvent(ev) {
       break;
     }
     case 'engine': {
-      const p = S().props;
+      const p = S().props, prev = S().engine;
+      const loadDone = !!(prev && prev.load && prev.load.active && ev.load && !ev.load.active);
       set({ engine: ev, engineAt: Date.now(), ...(ev.telemetry ? { telemetry: ev.telemetry } : {}) });
-      if (ev.state === 'ready' && ev.model && p && p.model_alias && ev.model !== p.model_alias) loadProps();
+      if (ev.state === 'ready' && ((ev.model && p && p.model_alias && ev.model !== p.model_alias) || loadDone)) loadProps();
       break;
     }
     case 'telemetry': set({ telemetry: ev }); break;

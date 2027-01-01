@@ -21,7 +21,11 @@ use crate::engine::direct_lanes::LanePace;
 use crate::engine::mem_report::MemReport;
 use crate::engine::multi_card::lane_spread::{LaneSpread, LANE_SPREAD_ENV};
 use crate::engine::multi_card::telemetry::{reported_job, ReportedFeed};
-use crate::engine::nemochonk::cards::decode_stage_join::packed::{parse_packed_step_env, PACKED_MAX_ROWS, PACKED_STEP_ENV};
+#[cfg(test)]
+use crate::engine::nemochonk::cards::decode_stage_join::packed::PACKED_MAX_ROWS;
+use crate::engine::nemochonk::cards::decode_stage_join::packed::{
+    parse_packed_step_env, PACKED_STEP_DEFAULT_ROWS, PACKED_STEP_ENV,
+};
 use crate::engine::nemochonk::cards::pci::{parse_pci_list, PciAddr};
 use crate::engine::nemochonk::cards::placement::{
     BlockWorkspace, CardBudget, PlacementPlan, SpecPlacementOpts,
@@ -523,9 +527,6 @@ fn wide_tile_room(p: crate::engine::nemochonk::cards::prefill_cache::StagePages,
     if p.prefill + reserve > pool { Err(reserve) } else { Ok(()) }
 }
 
-/// Protocol ceiling. Every requested width must also pass per-stage placement and arena checks.
-// TODO(proof #1217): only 1..=16 lanes fitting every stage can reach live launch.
-pub const NEMOCHONK_MAX_LANES: usize = 16;
 /// Maximum context length per lane supported by NemoChonk (1,048,576 tokens).
 pub const NEMOCHONK_MAX_CTX: u64 = 1_048_576;
 
@@ -923,10 +924,8 @@ pub(crate) fn plan_with_readers_for_route(
     options.tiles.check_rows(tile_rows)?;
     options.tiles.check_formats(tile_rows, formats)?;
     crate::engine::nemochonk::experts::activation::for_formats(formats)?;
-    if lanes == 0 || lanes > NEMOCHONK_MAX_LANES {
-        return Err(format!(
-            "requested {lanes} lanes outside NemoChonk range 1..={NEMOCHONK_MAX_LANES}"
-        ));
+    if lanes == 0 {
+        return Err("requested 0 lanes; NemoChonk requires at least 1 lane".into());
     }
     if max_ctx == 0 || max_ctx > spec.max_position_embeddings || max_ctx > NEMOCHONK_MAX_CTX {
         let cap = spec.max_position_embeddings.min(NEMOCHONK_MAX_CTX);
@@ -1168,7 +1167,7 @@ impl NemoChonkEngine {
 /// Opens a live `1..=N`-card NemoChonk Direct-SCAL engine for the HTTP server (`Route::NemoChonk`)
 /// or CLI (`--nemochonk-direct`).
 ///
-/// Validates PCI addresses, lanes (`1..=16`), context (`1..=1,048,576`), transport, drafter
+/// Validates PCI addresses, lanes (`>= 1`, bounded by per-card HBM), context (`1..=1,048,576`), transport, drafter
 /// support, and per-card HBM budgets BEFORE spawning any worker process or opening any card.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub fn open_live(
@@ -1222,7 +1221,7 @@ fn lookup_max_is_strict_and_includes_the_anchor() {
         assert_eq!(parse_lookup_max(Some(raw.as_ref()), true).unwrap(), n);
         assert!(validate_lookup_rows(n, n as u32 + 1).is_ok());
         assert!(validate_lookup_rows(n, n as u32).is_err());
-        for lanes in 1..=NEMOCHONK_MAX_LANES {
+        for lanes in [1, 2, 4, 8, 16, 20, 32, 65] {
             for packed in [false, true] {
                 let rows = step_rows(lanes, 8, packed, n);
                 assert!(validate_lookup_rows(n, rows).is_ok());
@@ -1327,7 +1326,7 @@ fn packed_steps_follow_the_formats_of_the_load() {
 // TODO(proof #1217): both placement and launch reserve every row of an enabled group.
 fn step_rows(lanes: usize, single: u32, packed: bool, lookup_max: usize) -> u32 {
     let single = single.max(1 + lookup_max as u32);
-    if lanes > 1 && packed { single.max(PACKED_MAX_ROWS) } else { single }
+    if lanes > 1 && packed { single.max(PACKED_STEP_DEFAULT_ROWS) } else { single }
 }
 
 /// Verify rows reserved for a load across pre-open placement, server routing, and live worker
@@ -2182,22 +2181,49 @@ mod tests {
         .unwrap_err()
         .contains("off by default"));
 
-        // Lanes outside 1..=16 MUST be refused before card open!
-        for bad_lanes in [0usize, 17usize] {
-            assert!(plan_from_spec(
-                &flash,
-                "01:00.0,02:00.0,03:00.0,04:00.0",
-                8192,
-                bad_lanes,
-                NEMOCHONK_TILE_ROWS,
-                false,
-                DrafterKind::None,
-                &TransportConfig::default(),
-                Some(flash_budgets.clone()),
-            )
-            .unwrap_err()
-            .contains("1..=16"));
-        }
+        // Zero lanes MUST be refused before card open; > 16 lanes are admitted when HBM allows
+        // and refused with exact HBM numbers when exceeded.
+        assert!(plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            8192,
+            0,
+            NEMOCHONK_TILE_ROWS,
+            false,
+            DrafterKind::None,
+            &TransportConfig::default(),
+            Some(flash_budgets.clone()),
+        )
+        .unwrap_err()
+        .contains("at least 1 lane"));
+
+        let plan_f20 = plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            8192,
+            20,
+            NEMOCHONK_TILE_ROWS,
+            false,
+            DrafterKind::None,
+            &TransportConfig::default(),
+            Some(flash_budgets.clone()),
+        )
+        .unwrap();
+        assert_eq!(plan_f20.placement.lanes, 20);
+
+        assert!(plan_from_spec(
+            &flash,
+            "01:00.0,02:00.0,03:00.0,04:00.0",
+            1_048_576,
+            200,
+            NEMOCHONK_TILE_ROWS,
+            false,
+            DrafterKind::None,
+            &TransportConfig::default(),
+            Some(flash_budgets.clone()),
+        )
+        .unwrap_err()
+        .contains("largest fitting lower width="));
 
         // Up to 8 lanes on Flash at 131,072 ctx must plan cleanly.
         let plan_f8 = plan_from_spec(

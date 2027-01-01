@@ -1716,6 +1716,10 @@ Qwen prefill environment variables:
                         of four 512-row tiles with BF16 KV and converted
                         weights using one final row (default 1, 0 disables).
                         Keep narrow tiles for cache stops, images and steering.
+  GAUDIUM_Q4_DIRECT_SRAM_GATHER  Run Qwen4 Direct wide-prompt gathered
+                        sparse attention (T >= 256, reaches <= 262,144) through
+                        on-chip SRAM instead of HBM (default 1, 0 disables).
+                        Same tokens either way.
 
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)
@@ -2136,7 +2140,8 @@ Generate options:
                         independent SRAM weight fills ahead of their products.
                         Use bf16-burst with joined pure BF16 or all three LBF16
                         groups to issue ready matrix siblings together while
-                        preserving SRAM fill order, also in the MTP programs,
+                        preserving SRAM fill order, also in the MTP programs, or with
+                        the FP8 parts beside which GAUDIUM_NEMO_BF16_JOIN is automatic,
                         GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority
                                                |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover
                                                |polish-v2-gentle|chain-polish-v2|feed-polish-v2
@@ -2207,7 +2212,10 @@ Generate options:
                         the same BF16 arithmetic. Automatic on compatible pure BF16
                         loads with reports firmware, one lane on one card, with or
                         without a drafter, cached decode, no order override and tiles
-                        up to 1024 rows. Set 0 for separate programs. V2 excludes
+                        up to 1024 rows. Of Nano, also beside FP8 drafter layers or
+                        experts and one FP8 part of the target (output layer, dense,
+                        recurrent, attention or latent), with its drafter loaded, BF16
+                        K/V and FP8 index keys. Set 0 for separate programs. V2 excludes
                         join=1, and with a drafter it needs one card and one lane.
                         GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the
                         V2 experts of prompt pieces of more than 64 rows next to their
@@ -2325,7 +2333,7 @@ Generate options:
                         users enter one last-card cycle apart, and a prompt that waits on a
                         card busy with steps gets its turn after four of them (same tokens;
                         anything other than 0 and 1 is refused before opening),
-                        --parallel accepts 1..=16 lanes subject to per-card memory.
+                        --parallel accepts any positive lane count subject to per-card memory.
                         GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary
                         halfway to the last reusable tile (default 0). Other values
                         are refused. Requires --cache-ram or --prompt-store with saves.

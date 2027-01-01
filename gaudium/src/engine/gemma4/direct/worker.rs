@@ -59,7 +59,8 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         crate::prompt_store::Store::check_dir(store)?;
     }
     let card = card_bytes(cfg)?;
-    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } = admit(cfg, card, nic.is_some())?;
+    let Admitted { spec, report, total, kept, taps, images, audio, draft, more, .. } =
+        crate::engine::insight::direct::profile::with_profile(nic, || admit(cfg, card, nic.is_some()))?;
     if let Some(note) = super::codes::quality_note(&spec) {
         eprintln!("[gaudium] Gemma 4 Direct: {note}");
     }
@@ -866,6 +867,7 @@ pub(super) fn open_resident(cfg: &EngineConfig, h6: &Path, parent: Option<u32>) 
         Ok((r, total)) if r.matches_plan(adm.total) && total == adm.total && r.totals() == owner.ledger => {
             r.log_plan();
             r.publish_live(&owner.live);
+            crate::engine::mem_report::note_sram_peak(&owner.live, &resident.session);
         }
         _ => {
             let why = direct_owner::load_failed("Gemma 4 Direct memory plan changed during loading".into(), resident.close());

@@ -38,6 +38,7 @@ const GATHER_WIDE: &str = "qsa_gatherpv8_gaudi2.o";
 /// The copies of a narrow step's groups ([`super::multi`]) and of the start of a cache.
 pub(super) const NEAR: (&str, [u8; 48]) = ("qsa_nearv8_gaudi2.o", abi::pin("34aa49da3a396d926ae8d8e61e41537fa88cf5b274035e6ab48472f01908ccf7516db0e28db070ea954fe19d11017653"));
 pub(super) const FLAT: (&str, [u8; 48]) = ("qsa_flat_valuesv8_gaudi2.o", abi::pin("d27e95c638ac7dc9035eebf80a4e46f6903e2b3c476305c531eb66ccb7d735ec60da6dca944596ea4d1c1f151ba0cd05"));
+pub(super) const GATHER_V8: (&str, [u8; 48]) = ("qsa_gathervv8_gaudi2.o", abi::pin("f4715815f20d13690c5f0af676b2311cceef90520a6cf6b38aa65ed53887330cdbf1ca5f56685919feac7efc324b6f60"));
 
 /// The builds for FP8 values of the kernels that write and gather the cache.
 const BUILDS: &[Build] = &[
@@ -49,7 +50,7 @@ const BUILDS: &[Build] = &[
 /// Whether `file` is a kernel only loads with FP8 values launch.
 #[cfg(test)]
 pub(super) fn is_kernel(file: &str) -> bool {
-    [NEAR.0, FLAT.0].contains(&file) || BUILDS.iter().any(|b| b.1 == file)
+    [NEAR.0, FLAT.0, GATHER_V8.0].contains(&file) || BUILDS.iter().any(|b| b.1 == file)
 }
 
 /// `p`, which writes or gathers a V cache, on one of FP8 codes.

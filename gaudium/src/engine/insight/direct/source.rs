@@ -6,7 +6,7 @@
 //! request and [`Taps::stage`] per drained step, and closes before its
 //! session. Which unit is read, the NIC workspace, staging, scoring and frame
 //! delivery are decided here from the description and the process options.
-use super::{lanes::Shape, observer, Delivery, DirectPlan, DirectStep, DirectTaps, InPlace, VerifiedArcs, View};
+use super::{lanes::Shape, observer, Delivery, DirectPlan, DirectStep, DirectTaps, InPlace, KeyViews, VerifiedArcs, View};
 use crate::core::kv_cache;
 use crate::engine::direct_trace::take_reports;
 use crate::engine::insight::TapModel;
@@ -52,6 +52,12 @@ pub(crate) trait TapSource {
     /// to the context limit, rounded up to a cache chunk.
     fn keys(&self, unit: u64, lane: usize) -> Result<View, String>;
 
+    /// Per-row BF16 step scales for packed 8-bit key rows of attention `unit` on `lane`
+    /// (`None`: keys are not packed).
+    fn key_steps(&self, _unit: u64, _lane: usize) -> Result<Option<View>, String> {
+        Ok(None)
+    }
+
     /// How the keys of attention `unit` lie in every run of positions, and the
     /// queries of a step. The layout says it, as it gives them to the kernels:
     /// a source never repeats the `TapModel`, which is held against it.
@@ -61,6 +67,12 @@ pub(crate) trait TapSource {
     /// time, before a lane's own has their rows (`None`: they are read in the
     /// lanes' own). Its keys lie as those do.
     fn staged_keys(&self, _unit: u64) -> Result<Option<View>, String> {
+        Ok(None)
+    }
+
+    /// Per-row BF16 step scales for [`Self::staged_keys`] when keys are packed
+    /// (`None`: keys are not packed or prompts are read in the lanes' own caches).
+    fn staged_key_steps(&self, _unit: u64) -> Result<Option<View>, String> {
         Ok(None)
     }
 
@@ -139,7 +151,7 @@ pub(super) type Planes = (Option<View>, Option<View>);
 
 /// The key cache of every lane, and by lane, width and parity the planes of
 /// the steps it takes alone.
-type LanePlanes = (Vec<View>, BTreeMap<(usize, u32, bool), Planes>);
+type LanePlanes = (Vec<KeyViews>, BTreeMap<(usize, u32, bool), Planes>);
 
 pub(super) fn own_planes(plan: &DirectPlan, source: &dyn TapSource) -> Result<LanePlanes, String> {
     let (radar, probes) = (plan.radar_unit(), plan.probe_unit());
@@ -155,7 +167,10 @@ pub(super) fn own_planes(plan: &DirectPlan, source: &dyn TapSource) -> Result<La
     let mut planes = BTreeMap::new();
     for lane in 0..plan.lanes() as usize {
         if let Some(unit) = radar {
-            keys.push(source.keys(unit, lane)?);
+            keys.push(KeyViews {
+                rows: source.keys(unit, lane)?,
+                steps: source.key_steps(unit, lane)?,
+            });
         }
         for &width in &widths {
             for &odd in source.parities() {
@@ -506,8 +521,12 @@ impl DirectPlan {
     // the blocks and rows the radar's core walks over.
     pub(crate) fn reads(&self, lie: [Blocks; 2]) -> Result<(), String> {
         let m: &TapModel = self.model();
-        let row = m.dh * kv_cache::elem_bytes(m.kv_dtype);
-        let read = [m.nkv, m.nkv * m.gq].map(|count| Blocks { count, row });
+        let key_elem = if m.kstep_name.is_some() { 1 } else { kv_cache::elem_bytes(m.kv_dtype) };
+        let q_elem = kv_cache::elem_bytes(m.kv_dtype);
+        let read = [
+            Blocks { count: m.nkv, row: m.dh * key_elem },
+            Blocks { count: m.nkv * m.gq, row: m.dh * q_elem },
+        ];
         if lie == read {
             return Ok(());
         }

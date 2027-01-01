@@ -413,7 +413,7 @@ impl CardStageBackend for Stage {
             _ => self.step_time,
         });
         if slices.len() > 1 {
-            assert!(slices.len() <= 4 && all_rows <= 16);
+            assert!(slices.len() <= all_rows && all_rows <= STEP_ROWS as usize);
             self.seen.packed.lock().unwrap()[self.rank] += 1;
         }
         let mut behind = Vec::new();

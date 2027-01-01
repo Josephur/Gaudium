@@ -1603,11 +1603,61 @@ mod cases {
         let rows = json.get("profiles").unwrap().as_array().unwrap();
         assert_eq!(rows.len(), h.state.models.len());
         assert_eq!(rows[0].get("id").unwrap().as_str(), Some(h.state.models[0].id.as_str()));
+        let model_id = h.state.models[0].id.clone();
+        let row0 = &rows[0];
+        // Chat harness starts with a2ui=true, xray=false, ghost_drafts=false and no drafter:
+        // X-Ray (1) and A2UI (4) are available (views == 5), Ghost drafts (2) explains why not.
+        assert_eq!(row0.get("views").unwrap().as_u64(), Some(5), "{data}");
+        assert_eq!(row0.get("viewsOn").unwrap().as_u64(), Some(4), "{data}");
+        assert_eq!(row0.get("viewsStart").unwrap().as_u64(), Some(4), "{data}");
+        let view_why = row0.get("viewWhy").unwrap().as_array().unwrap();
+        assert_eq!(view_why.len(), 3, "{data}");
+        assert!(matches!(view_why[0], JsonValue::Null));
+        assert_eq!(view_why[1].as_str(), Some("This model is loaded without a drafter."));
+        assert!(matches!(view_why[2], JsonValue::Null));
+        let tap_why = row0.get("tapWhy").unwrap().as_array().unwrap();
+        assert_eq!(tap_why.len(), 3, "{data}");
+        assert!(tap_why[0].as_str().unwrap().contains("--context-radar"), "{data}");
+        let bad_ghost = format!(r#"{{"action":"load","model":{},"live_views":2}}"#, jq(&model_id));
         for request in [
             r#"{"action":"load","model":"unknown-target","disabled_taps":0}"#,
             r#"{"action":"load","disabled_taps":8}"#,
+            r#"{"action":"load","live_views":8}"#,
+            bad_ghost.as_str(),
         ] {
-            assert_eq!(h.post("/gaudium/engine", request).0, 400);
+            assert_eq!(h.post("/gaudium/engine", request).0, 400, "{request}");
+        }
+
+        // Switching X-Ray ON (1) and Interactive interfaces OFF (0) per model updates /props and /gaudium/a2ui.
+        for (views_bits, want_xray, want_a2ui) in [(1u64, true, false), (5, true, true)] {
+            let (st, load_body) = h.post(
+                "/gaudium/engine",
+                &format!(r#"{{"action":"load","model":{},"disabled_taps":0,"live_views":{views_bits}}}"#, jq(&model_id)),
+            );
+            assert_eq!(st, 200, "{load_body}");
+            for _ in 0..50 {
+                if h.state.slot.lock().unwrap().loads.is_asked() {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                } else {
+                    break;
+                }
+            }
+            let props = json::parse_json(&h.state.props_json(0, true)).unwrap();
+            assert_eq!(props.get("xray").and_then(|v| v.as_bool()), Some(want_xray), "{props:?}");
+            assert_eq!(
+                props.get("a2ui").and_then(|v| v.get("enabled")).and_then(|v| v.as_bool()),
+                Some(want_a2ui),
+                "{props:?}"
+            );
+            let (a2_st, a2_body) = h.get("/gaudium/a2ui");
+            assert_eq!(a2_st, 200, "{a2_body}");
+            let a2 = json::parse_json(&a2_body).unwrap();
+            assert_eq!(a2.get("enabled").and_then(|v| v.as_bool()), Some(want_a2ui), "{a2_body}");
+            let (_, after_setup) = h.post("/gaudium/engine", r#"{"action":"setup"}"#);
+            let after_json = json::parse_json(&after_setup).unwrap();
+            let p0 = &after_json.get("profiles").unwrap().as_array().unwrap()[0];
+            assert_eq!(p0.get("viewsOn").and_then(|v| v.as_u64()), Some(views_bits), "{after_setup}");
+            assert_eq!(p0.get("viewsStart").and_then(|v| v.as_u64()), Some(4), "{after_setup}");
         }
     }
 

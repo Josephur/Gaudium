@@ -94,11 +94,12 @@ impl DirectStageBackend {
         if schedule.chains() {
             crate::engine::nemochonk::cards::placement::check_chain_scratch(&spec, &arena)?;
         }
+        let mixed_join = arena.mixed_join_measured(&spec);
         let stage_order = std::env::var_os(STAGE_ORDER_ENV);
         let explicit = requested.is_some() || stage_order.is_some();
         let bypass_decode_cache = std::env::var("GAUDIUM_NEMO_NO_DECODE_CACHE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats)?;
+        let stage_order = StageOrder::resolve(stage_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), bf16_join, &formats, mixed_join)?;
         check_v2_overlap(want_v2_moe)?;
         let mut prefill_options = PrefillOptions::for_load(arena.world_size, arena.lanes, arena.border_rows, &formats)?;
         let prefill_buckets = prefill_buckets_from_env()? || prefill_options.mask_tail;
@@ -145,7 +146,7 @@ impl DirectStageBackend {
         }
         formats.require_v2(arena.rank, expert_blocks, use_compact_reports)?;
         let auto_join = raw_join.is_none() && arena.world_size == 1
-            && formats.bf16_join(None, automatic, drafting)?;
+            && formats.auto_join(automatic, drafting, mixed_join)?;
         if bf16_join || auto_join {
             if !use_compact_reports {
                 return Err(format!("{BF16_JOIN_ENV}=1: stage {} has no routed experts to replace on this firmware", arena.rank));
@@ -161,7 +162,7 @@ impl DirectStageBackend {
             }
         }
         // The burst order of joined BF16 was measured on one card only.
-        let stage_order = stage_order.or_automatic(bf16_join, automatic && arena.world_size == 1, &formats);
+        let stage_order = stage_order.or_automatic(bf16_join, automatic && arena.world_size == 1, &formats, mixed_join);
         if auto_join || default_order != Schedule::Default {
             let _ = emit_auto_schedule(
                 &mut std::io::stderr().lock(),
@@ -741,6 +742,14 @@ impl DirectStageBackend {
             self.with_step_memory(Self::prewarm_hot_decode_programs)?;
             if !prompt_first {
                 self.prewarm_hot_prefill_programs()?;
+            }
+        }
+        // The prewarmed load's planned SRAM peak, for the dashboard's SRAM bar.
+        // Later requests prepare more programs into the same session; the bar
+        // keeps this load-time snapshot, like the observatory's sram footprint.
+        if let Ok(guard) = self.shared.lock() {
+            if let Some(card) = guard.as_ref() {
+                crate::engine::mem_report::note_sram_peak(&self.live, &card.session);
             }
         }
         Ok(())
