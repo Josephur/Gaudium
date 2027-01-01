@@ -2538,35 +2538,65 @@ fn lbf16_shared_head_and_mtp_bind_all_rows() {
 #[test]
 fn bf16_burst_requires_joined_exact_storage_before_open() {
     use crate::engine::nemochonk::experts::weights::DensePrecision;
-    let resolve = |join, formats| StageOrder::resolve(Some("bf16-burst"), join, &formats);
+    let resolve = |join, formats, measured| StageOrder::resolve(Some("bf16-burst"), join, &formats, measured);
+    let automatic = |order: StageOrder, join, automatic, formats: &StageFormats, measured| order.or_automatic(join, automatic, formats, measured);
     let pure = StageFormats::BF16;
     let packed = StageFormats { lbf16_trunk: true, lbf16_head: true, lbf16_drafter: true, ..pure };
-    for valid in [pure, packed] {
-        assert!(resolve(false, valid).is_err());
-        let order = resolve(true, valid).unwrap();
+    // Pure BF16 and the three packed groups take the order on every layout, as before.
+    for (valid, measured) in [(pure, false), (pure, true), (packed, false), (packed, true)] {
+        assert!(resolve(false, valid, measured).is_err());
+        let order = resolve(true, valid, measured).unwrap();
         assert_eq!(order, StageOrder::Bf16Burst);
         assert_eq!(order.of_program(ExpertClass::Writing, true), order);
         assert_eq!(order.of_program(ExpertClass::Reading, true), StageOrder::Listed);
         assert_eq!(order.of_program(ExpertClass::Writing, false), StageOrder::Listed);
-        assert_eq!(StageOrder::resolve(None, true, &valid), Ok(StageOrder::Listed));
+        assert_eq!(StageOrder::resolve(None, true, &valid, measured), Ok(StageOrder::Listed));
         assert_eq!(order.for_mtp(), order);
+        let first = if valid == pure { StageOrder::Bf16Burst } else { StageOrder::Listed };
+        assert_eq!(automatic(StageOrder::Listed, true, true, &valid, measured), first);
+        assert_eq!(automatic(StageOrder::Listed, false, true, &valid, measured), StageOrder::Listed);
+        assert_eq!(automatic(StageOrder::Listed, true, false, &valid, measured), StageOrder::Listed);
+    }
+    const FP8: DensePrecision = DensePrecision::Fp8;
+    // Beside one FP8 part only in a measured load. A forced join elsewhere, Flash on four cards without a drafter
+    // for example, keeps its listed order, and the burst is refused there as it was.
+    for beside in [
+        StageFormats { mtp_v2_experts: true, ..pure },
+        StageFormats { drafter_layers: FP8, ..pure },
+        StageFormats { target_head: FP8, ..pure },
+        StageFormats { dense: FP8, ..pure },
+        StageFormats { recurrent_mixers: FP8, ..pure },
+        StageFormats { attention_mixers: FP8, ..pure },
+        StageFormats { moe_latent: FP8, ..pure },
+    ] {
+        assert_eq!(beside.bf16_join(Some("1"), false, None), Ok(true));
+        assert_eq!(resolve(true, beside, true), Ok(StageOrder::Bf16Burst));
+        assert!(resolve(false, beside, true).is_err());
+        assert!(resolve(true, beside, false).unwrap_err().contains("one card with one slot"));
+        for measured in [false, true] {
+            assert_eq!(StageOrder::resolve(None, true, &beside, measured), Ok(StageOrder::Listed));
+            assert_eq!(StageOrder::resolve(Some("listed"), true, &beside, measured), Ok(StageOrder::Listed));
+            assert_eq!(StageOrder::resolve(Some("time"), true, &beside, measured), Ok(StageOrder::Time));
+        }
+        assert_eq!(automatic(StageOrder::Listed, true, true, &beside, true), StageOrder::Bf16Burst);
+        assert_eq!(automatic(StageOrder::Listed, true, true, &beside, false), StageOrder::Listed);
+        assert_eq!(automatic(StageOrder::Listed, false, true, &beside, true), StageOrder::Listed);
+        assert_eq!(automatic(StageOrder::Listed, true, false, &beside, true), StageOrder::Listed);
     }
     for invalid in [
         StageFormats { v2_experts: true, ..pure },
         StageFormats { fp8_mode: true, ..pure },
-        StageFormats { dense: DensePrecision::Fp8, ..pure },
-        StageFormats { recurrent_mixers: DensePrecision::Fp8, ..pure },
-        StageFormats { target_head: DensePrecision::Fp8, ..pure },
+        StageFormats { dense: FP8, recurrent_mixers: FP8, ..pure },
+        StageFormats { attention_mixers: FP8, moe_latent: FP8, ..pure },
+        StageFormats { target_head: FP8, ..packed },
         StageFormats { lbf16_drafter: false, ..packed },
         StageFormats { lbf16_trunk: false, ..packed },
     ] {
-        assert!(resolve(true, invalid).is_err());
-        assert_eq!(StageOrder::Listed.or_automatic(true, true, &invalid), StageOrder::Listed);
+        for measured in [false, true] {
+            assert!(resolve(true, invalid, measured).is_err());
+            assert_eq!(automatic(StageOrder::Listed, true, true, &invalid, measured), StageOrder::Listed);
+        }
     }
-    // Without a setting: joined pure BF16 only, and never over an order that was asked for.
-    assert_eq!(StageOrder::Listed.or_automatic(true, true, &pure), StageOrder::Bf16Burst);
-    assert_eq!(StageOrder::Listed.or_automatic(true, true, &packed), StageOrder::Listed);
-    assert_eq!(StageOrder::Listed.or_automatic(false, true, &pure), StageOrder::Listed);
-    assert_eq!(StageOrder::Listed.or_automatic(true, false, &pure), StageOrder::Listed);
-    assert_eq!(StageOrder::PolishBurst.or_automatic(true, true, &pure), StageOrder::PolishBurst);
+    // An order that was asked for stays.
+    assert_eq!(automatic(StageOrder::PolishBurst, true, true, &pure, true), StageOrder::PolishBurst);
 }
