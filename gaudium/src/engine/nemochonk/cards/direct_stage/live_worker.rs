@@ -418,7 +418,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     }
     // (no worker of the runner's binary starts without the bundle and the reserve of its coordinator)
     #[cfg(feature = "rapid-stage")]
-    let (rapid_root, rapid_reserve) = super::rapid::handed()?;
+    let (rapid_root, rapid_reserve, requested_join) = super::rapid::handed()?;
     let _ = prefill_buckets_from_env()?;
     mask_tail_from_env()?;
     let want_dsa_contig_kv = dsa_contig_kv_from_env()?;
@@ -500,7 +500,11 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
     let vision_max_patches = launch.vision_max_patches;
     let formats = StageFormats::resolve(spec, launch.settings.vars())?;
     let raw_join = std::env::var_os(BF16_JOIN_ENV);
-    let joined = formats.bf16_join(raw_join.as_ref().map(|v| v.to_string_lossy()).as_deref(), false,
+    let env_join = raw_join.as_ref().map(|v| v.to_string_lossy());
+    let join = env_join.as_deref();
+    #[cfg(feature = "rapid-stage")]
+    let join = requested_join.map(super::rapid::join_word).or(join);
+    let joined = formats.bf16_join(join, false,
         launch.include_mtp.then_some((budgets.len(), launch.lanes as usize)))?;
     let drafter = launch.include_mtp.then_some((state_opts.mtp_kv_format, state_opts.mtp_indexer_format));
     let mixed = mixed_join_measured(spec, budgets.len(), launch.lanes as usize, (state_opts.kv_format, state_opts.indexer_format), drafter);
@@ -611,6 +615,9 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             None if launch.preserve_sram_b => direct_owner::WorkerProfile::InheritedSramB,
             None => direct_owner::WorkerProfile::Default,
         };
+        let settings = worker_tiles(launch.lanes, launch.wide_profile.is_some());
+        #[cfg(feature = "rapid-stage")]
+        let settings = settings.chain(requested_join.map(|join| (BF16_JOIN_ENV, super::rapid::join_word(join))));
         let child = crate::engine::multi_card::live_bench::spawn_with_grant(
             &exe,
             CARD_WORKER_FLAG,
@@ -620,7 +627,7 @@ pub(in crate::engine::nemochonk) fn spawn_with_readers(
             n,
             &launch.live_tag_prefix,
             grant,
-            worker_tiles(launch.lanes, launch.wide_profile.is_some()),
+            settings,
             worker_profile,
         )?;
         let child = crate::engine::direct_left::started(child, std::os::fd::AsFd::as_fd(&listener));
