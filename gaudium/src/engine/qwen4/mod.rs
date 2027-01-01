@@ -1097,8 +1097,7 @@ pub(in crate::engine) mod tests {
         assert!(check_options(&optout_single).is_ok());
     }
 
-    /// Today's gather width: `4 * nblk + 4` slots rounded up to 128. The laws bound it from below
-    /// and keep it 128-aligned; how much padding it adds is tuning, so it is pinned here.
+    /// Pin the padding policy. Round at least `4 * nblk + 4` slots up to a multiple of 128.
     #[test]
     fn qsa_gather_slots_pad_to_128() {
         let slots = crate::core::qwen4::qsa_gather_slots_checked;

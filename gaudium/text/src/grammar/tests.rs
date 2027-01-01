@@ -1212,10 +1212,19 @@ fn deep_stacks_are_charged_by_the_frames_they_copy() {
     assert!(deep >= shallow * (1 + 140 / FRAMES_PER_UNIT) / 2, "{shallow} {deep}");
 }
 
-/// The ledger goes only through the verified `gram_budget_charge`: an accepted charge adds what
+/// The ledger goes through `gram_budget_charge`: an accepted charge adds what
 /// was charged, and after a refused one every later charge is refused, an empty one included.
 #[test]
 fn a_refused_charge_cuts_the_call_short_for_good() {
+    for cap in [0, 10, u64::MAX - 1] {
+        let full = decisions::gram_budget_charge(0, cap, cap);
+        assert_eq!(full, cap);
+        assert!(decisions::gram_budget_ok(full, 0, cap));
+        let refused = decisions::gram_budget_charge(full, u64::MAX, cap);
+        assert_eq!(refused, cap + 1);
+        assert!(!decisions::gram_budget_ok(refused, 0, cap));
+        assert_eq!(decisions::gram_budget_charge(refused, 0, cap), refused);
+    }
     let mut w = Work::new(10);
     assert!(w.spend(0) && w.used() == 1);
     assert!(w.spend(8 * FRAMES_PER_UNIT as usize) && w.used() == 10);

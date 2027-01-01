@@ -295,8 +295,7 @@ impl RowLayout {
             }
         }
         // The offsets of a piece count whole tiles of a chunk, so the tiles must fill a chunk
-        // exactly (a tile that divides the chunk does); the laws that keep every piece inside
-        // its cache are stated for such chunks.
+        // exactly. Reject a partial tile before computing any piece offsets.
         let tiles_per_chunk = hc_tiles_per_chunk(chunk_rows, tile);
         if !hc_tiles_fill_chunk(tiles_per_chunk, tile, chunk_rows) {
             return Err(format!(
@@ -360,7 +359,7 @@ impl RowLayout {
     /// The device ranges `(address, bytes)` of tile `t`: per cache, per head, the tile's rows of
     /// that head. Where a range starts in its cache and how long it is are `hc_piece_dev_off` and
     /// `hc_piece_len`; a range is used only when `hc_piece_inside` says that the place is the
-    /// tile's and one the layout has (its laws then keep the range inside the cache). An error
+    /// tile's and the range fits inside the cache. An error
     /// names a tile the caches have no place for.
     pub(crate) fn tile_ranges(&self, t: u64) -> Result<Vec<(u64, u64)>, String> {
         let (chunk, slot) = (
@@ -530,7 +529,7 @@ impl RowSet {
     /// Appends the pieces of tile `t`, whose segment of [`Self::tile_bytes`] is at `host`. An
     /// error names a tile some cache has no place for; nothing was appended for it.
     // TODO(proof #1217): the parts' pieces fill the segment, each byte once: part `i`
-    // writes `[sum of the parts before it, + its tile_bytes)`, which its own laws fill.
+    // writes `[sum of the parts before it, + its tile_bytes)`, with no gaps or overlaps.
     pub(crate) fn tile_pieces(
         &self,
         t: u64,
@@ -4123,7 +4122,7 @@ mod tests {
 
     #[test]
     fn today_s_tuning_values() {
-        // pinned here, not in a law: each may change with measurements
+        // Pin the current values here because each may change with measurements
         assert_eq!(IDLE_GRACE, std::time::Duration::from_millis(30));
         assert_eq!(
             (ROUND_TILES, RATE_MIN_BYTES, CALIBRATE_BYTES),

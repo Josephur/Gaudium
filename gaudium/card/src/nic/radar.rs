@@ -434,7 +434,7 @@ mod tests {
 
     #[test]
     fn launches_made_ahead_write_four_buffers_in_turn() {
-        // today's ring of the loops that keep two launches in flight (the laws bound it; this pins it)
+        // today's ring of the loops that keep two launches in flight
         let ring = v::nc_tap_ring(true);
         assert_eq!((ring, v::nc_tap_ring(false)), (4, 2));
         for first_odd in [false, true] {

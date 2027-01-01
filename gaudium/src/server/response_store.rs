@@ -438,7 +438,7 @@ mod tests {
 
     #[test]
     fn a_store_of_one_entry_replaces_it_with_the_newest() {
-        // evict-oldest is today's policy for a full store (the laws leave refusing open): a
+        // evict-oldest is today's policy for a full store: a
         // store bounded to one entry forgets the old one as soon as a new one comes
         let s = ResponseStore::new(StoreLimits {
             entries: 1,

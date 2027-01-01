@@ -817,7 +817,7 @@ mod tests {
             assert_eq!(d(true, fit, shape_ok), off);
             assert_eq!(d(false, fit, shape_ok), Err("why".to_string()));
         }
-        // cores that do not answer fail the load everywhere (today's choice, not a law)
+        // cores that do not answer fail the load everywhere
         assert_eq!(d(true, NfNoCores, true), Err("why".to_string()));
         assert_eq!(d(false, NfNoCores, true), Err("why".to_string()));
     }
