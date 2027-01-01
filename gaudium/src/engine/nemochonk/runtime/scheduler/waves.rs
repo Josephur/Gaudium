@@ -277,7 +277,7 @@ impl Cohorts {
         packed_cap: usize,
     ) -> Option<Self> {
         let mut draft = LaneSet::default();
-        let mut verified = LaneSet::default();
+        let mut drafted = 0;
         let mut draining = false;
         let mut live = LaneSet::default();
         let mut ready = LaneSet::default();
@@ -295,9 +295,7 @@ impl Cohorts {
             live.insert(i);
             if a.ready_for_decode_inject() {
                 ready.insert(i);
-                if a.pending_drafts.as_ref().is_some_and(|d| !d.is_empty()) {
-                    verified.insert(i);
-                }
+                drafted += usize::from(cfg.spread_lanes && a.has_pending_drafts());
                 // If a neural request is certain, issue it first. A peer with
                 // only its final anchor left can then verify in the same step.
                 if cfg.batched_draft
@@ -328,7 +326,19 @@ impl Cohorts {
                 Self::partition(live, &ready, &draft, lanes.len(), 1, max_width)
             }
         }?;
-        out.verified = verified;
+        // Wave packing can pace individual steps independently. Only the resolved
+        // spread switch enables a wait between cohorts. Once the partition is
+        // fixed, reuse its ready bits instead of allocating another wide set.
+        if drafted != 0 {
+            if drafted != ready.len() {
+                for (i, lane) in lanes.iter().enumerate() {
+                    if !lane.as_ref().is_some_and(ActiveLane::has_pending_drafts) {
+                        ready.remove(i);
+                    }
+                }
+            }
+            out.verified = ready;
+        }
         Some(out)
     }
 
@@ -786,17 +796,6 @@ mod tests {
         pace.note_draft(6_000.0);
         assert_eq!(pace.gap_us(), 15_000);
         pace.entered(0, 100_000);
-
-        let all = LaneSet::from_range(72);
-        let mut wide = Cohorts::partition(all.clone(), &all, &LaneSet::default(), 72, 4, 4).unwrap();
-        wide.verified = all;
-        // Starting above bit 63 must wrap to the only eligible unheld group.
-        assert_eq!(wide.next_paced(68, Some(&pace), 105_000), (Some(0), None));
-        for lane in 0..4 {
-            wide.take(lane);
-        }
-        assert_eq!(wide.next_paced(68, Some(&pace), 105_000), (None, Some(10_000)));
-        assert_eq!(wide.next_paced(68, Some(&pace), 115_000), (Some(68), None));
 
         // Four pairs of 8 lanes: all 4 pairs carry verified drafts.
         let mut all_verified = partition(0, 0xff);

@@ -1011,6 +1011,10 @@ impl ActiveLane {
         self.cancelling
     }
 
+    fn has_pending_drafts(&self) -> bool {
+        self.pending_drafts.as_ref().is_some_and(|drafts| !drafts.is_empty())
+    }
+
     fn finish_draft(&mut self, tokens: Vec<i32>) {
         self.draft_in_flight = false;
         self.mtp_primed_until = self.history.len().saturating_sub(1);
@@ -2624,7 +2628,10 @@ pub(crate) fn serve_lane_feed_with_vision(
             // How long the first held step still waits, as the last choice below saw it.
             let mut wake = None;
             while pending_vision_job.is_none() {
-                let now_us = if entry_pace.is_some() { pace_now() } else { 0 };
+                // Wave packing still paces individual lanes when spread is off.
+                // TODO(proof #1217): a cohort waits only when spread is enabled.
+                let pace = entry_pace.as_ref().filter(|_| groups.is_none() || cfg.spread_lanes);
+                let now_us = if pace.is_some() { pace_now() } else { 0 };
                 let pick_decode = || {
                     #[cfg(test)]
                     if cfg.synchronize_first_decode && stats.total_decode_steps == 0
@@ -2633,15 +2640,15 @@ pub(crate) fn serve_lane_feed_with_vision(
                         return (None, None);
                     }
                     if let Some(g) = &groups {
-                        return g.next_paced(next_decode_rr, entry_pace.as_ref(), now_us);
+                        return g.next_paced(next_decode_rr, pace, now_us);
                     }
                     let ready = (0..cfg.max_lanes).filter_map(|off| {
                         let idx = (next_decode_rr + off) % cfg.max_lanes;
                         let lane = lanes[idx].as_ref()?;
                         lane.ready_for_decode_inject()
-                            .then_some((idx, lane.pending_drafts.as_ref().is_some_and(|d| !d.is_empty())))
+                            .then_some((idx, lane.has_pending_drafts()))
                     });
-                    waves::next_step(ready, entry_pace.as_ref(), now_us)
+                    waves::next_step(ready, pace, now_us)
                 };
                 let short_prompt_cap = (cfg.tile_rows as usize / 4).max(64);
                 let pick_tile = || -> Option<usize> {
@@ -7941,81 +7948,120 @@ mod tests {
         }
     }
 
+    fn pacing_lane(id: u64, drafts: Option<Vec<i32>>) -> Option<ActiveLane> {
+        let prompt = vec![10, 11, 12, 13];
+        Some(ActiveLane {
+            job: LaneJob {
+                id,
+                prompt: prompt.clone(),
+                params: GenParams {
+                    spec_k: Some(3),
+                    max_new: 64,
+                    stop_on_eos: true,
+                    cache_prompt: false,
+                    ..Default::default()
+                },
+                images: None,
+                audio: None,
+                cancel: Arc::default(),
+                out: Box::new(|_| {}),
+            },
+            exclusive: false,
+            host_report: Default::default(),
+            started_at: Instant::now(),
+            first_token_at: Some(Instant::now()),
+            prompt_injected: prompt.len(),
+            prompt_committed: prompt.len(),
+            reused_tokens: 0,
+            prefix_lcp: 0,
+            in_flight: 0,
+            draft_in_flight: false,
+            draft_started_at: None,
+            unread: None,
+            grouped: waves::LaneSet::default(),
+            pending_drafts: drafts,
+            committed_pos: prompt.len() as u64,
+            committed_tokens: prompt.clone(),
+            last_token: Some(14),
+            history: prompt.clone(),
+            mtp_primed_until: 3,
+            lookup: SuffixLookup::new(&prompt),
+            lookup_step: false,
+            steps: LaneSteps::default(),
+            emitted_tokens: vec![14],
+            picker: None,
+            forks: Vec::new(),
+            lane_error: None,
+            had_rollback: false,
+            launches: 1,
+            drafted_total: 0,
+            accepted_total: 0,
+            cancelling: false,
+            finished: false,
+            end_told: None,
+            hit_eos: false,
+            pending_rollback: None,
+            saved_prompt_checkpoint: None,
+            saved_pre_end_pos: None,
+            saved_boundary: None,
+            suppress_pre_end_split: false,
+            image_digests: Vec::new(),
+            image_start_positions: Vec::new(),
+            vision_report: None,
+        })
+    }
+
+    #[test]
+    fn cohort_pacing_respects_spread_with_wave_packing_and_interleave() {
+        use crate::engine::multi_card::lane_spread::{EntryPace, LaneSpread};
+        let lanes: Vec<_> = (0..72).map(|i| {
+            // The representative of the high group only has an anchor. Its
+            // peers still have drafts, so the group as a whole must verify.
+            pacing_lane(i, Some(if i == 68 { vec![] } else { vec![20, 21, 22] }))
+        }).collect();
+        let mut pace = EntryPace::default();
+        pace.note_step(12_000.0);
+        pace.note_draft(6_000.0);
+        pace.entered(0, 100_000);
+        for (stages, setting, enabled) in [(4, Some("0"), false), (1, None, false), (4, None, true)] {
+            let spread = LaneSpread::parse_for_stages(setting, stages).unwrap();
+            let mut cfg = SchedulerConfig::for_cluster(lanes.len(), 4096, 1024, stages)
+                .with_builtin_mtp(3, 0)
+                .with_lane_spread(spread.is_on());
+            cfg.packed_step = true;
+            cfg.wave_pack = true;
+            cfg.prefill_interleave = stages == 1;
+            let mut groups = waves::Cohorts::decoding(&lanes, &cfg, stages, 4).unwrap();
+            // A clock can exist for ungrouped waves even with spread off.
+            if !enabled {
+                assert_eq!(groups.next_paced(68, Some(&pace), 105_000), (Some(68), None));
+                continue;
+            }
+            // Starting above bit 63 must wrap to the only unheld group.
+            assert_eq!(groups.next_paced(68, Some(&pace), 105_000), (Some(0), None));
+            for lane in 0..4 {
+                groups.take(lane);
+            }
+            assert_eq!(groups.next_paced(68, Some(&pace), 105_000), (None, Some(10_000)));
+            assert_eq!(groups.next_paced(68, Some(&pace), 115_000), (Some(68), None));
+        }
+    }
+
     #[test]
     fn empty_draft_anchor_only_cohort_is_not_paced_by_entry_pace() {
-        let cfg = SchedulerConfig::for_cluster(8, 4096, 1024, 4).with_builtin_mtp(3, 0);
-        let mk_lane = |id: u64, drafts: Option<Vec<i32>>| -> Option<ActiveLane> {
-            let prompt = vec![10, 11, 12, 13];
-            Some(ActiveLane {
-                job: LaneJob {
-                    id,
-                    prompt: prompt.clone(),
-                    params: GenParams {
-                        spec_k: Some(3),
-                        max_new: 64,
-                        stop_on_eos: true,
-                        cache_prompt: false,
-                        ..Default::default()
-                    },
-                    images: None,
-                    audio: None,
-                    cancel: Arc::default(),
-                    out: Box::new(|_| {}),
-                },
-                exclusive: false,
-                host_report: Default::default(),
-                started_at: Instant::now(),
-                first_token_at: Some(Instant::now()),
-                prompt_injected: prompt.len(),
-                prompt_committed: prompt.len(),
-                reused_tokens: 0,
-                prefix_lcp: 0,
-                in_flight: 0,
-                draft_in_flight: false,
-                draft_started_at: None,
-                unread: None,
-                grouped: waves::LaneSet::default(),
-                pending_drafts: drafts,
-                committed_pos: prompt.len() as u64,
-                committed_tokens: prompt.clone(),
-                last_token: Some(14),
-                history: prompt.clone(),
-                mtp_primed_until: 3,
-                lookup: SuffixLookup::new(&prompt),
-                lookup_step: false,
-                steps: LaneSteps::default(),
-                emitted_tokens: vec![14],
-                picker: None,
-                forks: Vec::new(),
-                lane_error: None,
-                had_rollback: false,
-                launches: 1,
-                drafted_total: 0,
-                accepted_total: 0,
-                cancelling: false,
-                finished: false,
-                end_told: None,
-                hit_eos: false,
-                pending_rollback: None,
-                saved_prompt_checkpoint: None,
-                saved_pre_end_pos: None,
-                saved_boundary: None,
-                suppress_pre_end_split: false,
-                image_digests: Vec::new(),
-                image_start_positions: Vec::new(),
-                vision_report: None,
-            })
-        };
+        let cfg = SchedulerConfig::for_cluster(8, 4096, 1024, 4)
+            .with_builtin_mtp(3, 0)
+            .with_lane_spread(true);
         let lanes = vec![
-            mk_lane(0, Some(vec![20, 21, 22])),
-            mk_lane(1, Some(vec![20, 21, 22])),
+            pacing_lane(0, Some(vec![20, 21, 22])),
+            pacing_lane(1, Some(vec![20, 21, 22])),
             // EOS-first MTP batch yields Some(empty): anchor-only verify must not be paced.
-            mk_lane(2, Some(Vec::new())),
-            mk_lane(3, Some(Vec::new())),
-            mk_lane(4, Some(vec![20, 21, 22])),
-            mk_lane(5, Some(vec![20, 21, 22])),
-            mk_lane(6, Some(vec![20, 21, 22])),
-            mk_lane(7, Some(vec![20, 21, 22])),
+            pacing_lane(2, Some(Vec::new())),
+            pacing_lane(3, Some(Vec::new())),
+            pacing_lane(4, Some(vec![20, 21, 22])),
+            pacing_lane(5, Some(vec![20, 21, 22])),
+            pacing_lane(6, Some(vec![20, 21, 22])),
+            pacing_lane(7, Some(vec![20, 21, 22])),
         ];
         let mut groups = waves::Cohorts::decoding(&lanes, &cfg, 4, 4).expect("8 lanes form 4 pairs");
         let mut pace = crate::engine::multi_card::lane_spread::EntryPace::default();

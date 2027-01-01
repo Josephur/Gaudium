@@ -243,17 +243,22 @@ fn wave_pack_default_and_single_rank_preserve_greedy_packing() {
 
 #[test]
 fn wave_pack_paces_batched_drafts_with_unsynchronized_arrivals() {
-    for lanes in [4, 8, 16] {
+    for (lanes, spread) in [(4, LaneSpread::Off), (8, LaneSpread::Off), (16, LaneSpread::Off),
+                            (8, LaneSpread::On), (16, LaneSpread::On)] {
         let cfg = Setup {
             synchronize_first_decode: false,
-            spread: LaneSpread::Off,
+            spread,
             step_time: Duration::from_millis(2),
             draft_time: Duration::from_micros(200),
             ..setup(lanes, false, true)
         };
         let users = cohort(lanes);
         let out = compare_schedule(cfg, &users, false);
-        assert!(out.stats.paced_waits > 0, "lanes={lanes} {:?}", out.stats);
+        // The original ungrouped clock still runs at four lanes. A larger
+        // run can also become ungrouped when its last few users drain.
+        if lanes == 4 || spread.is_on() {
+            assert!(out.stats.paced_waits > 0, "lanes={lanes} {:?}", out.stats);
+        }
         assert!((1..=4).contains(&out.stats.peak_wave_depth));
         assert_eq!(out.replies.len(), lanes);
         eprintln!(
