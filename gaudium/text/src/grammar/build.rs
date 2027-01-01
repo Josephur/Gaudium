@@ -14,7 +14,7 @@
 //! may be left out.
 //!
 //! A schema is a client's input: everything it makes the compiler build is charged to one
-//! budget of [`MAX_GRAMMAR_BYTES`] (the verified `gram_budget_ok`), and a schema past it, or one
+//! budget of [`MAX_GRAMMAR_BYTES`] (`gram_budget_ok`), and a schema past it, or one
 //! whose alternatives could not all be followed (`gram_alive_ok`), is refused before any token.
 
 use std::collections::{HashMap, HashSet};
@@ -334,9 +334,9 @@ struct Builder {
     tries: Vec<TrieNode>,
     objs: Vec<ObjDef>,
     dfas: Vec<super::regex::Dfa>,
-    /// Bytes charged to the compile budget (below `u64::MAX`), changed only through the verified
+    /// Bytes charged to the compile budget (below `u64::MAX`), changed only through
     /// `gram_budget_charge`. A refused charge leaves `used` past `cap`, where every further
-    /// charge is refused (`gram_budget_refused_latches`): the builder then adds nothing more,
+    /// charge is refused. The builder then adds nothing more,
     /// returns node 0, and `finish` refuses the grammar.
     used: u64,
     cap: u64,

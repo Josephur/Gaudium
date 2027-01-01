@@ -592,6 +592,13 @@ pub fn decode_frames(
 }
 
 #[cfg(test)]
+pub(super) fn vision_fixture(dir: &str, name: &str) -> Vec<u8> {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/data/vision/");
+    let path = format!("{root}{dir}/{name}");
+    std::fs::read(&path).unwrap_or_else(|e| panic!("failed to read fixture {path}: {e}"))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

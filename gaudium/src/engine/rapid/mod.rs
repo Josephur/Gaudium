@@ -3,6 +3,7 @@
 //! The private Rapid binary uses the engine's normal Direct worker per rank.
 mod group;
 mod live;
+mod live_wire;
 mod rank;
 use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
 use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
@@ -152,7 +153,6 @@ impl Session {
         let live_mode = rounds == 0;
         let wait_max = if live_mode { 900 } else { 120 };
         if !(1..=group::MAX_CARDS).contains(&cards)
-            || (live_mode && cards != 1)
             || (!live_mode && !(1..=group::MAX_ROUNDS).contains(&rounds))
             || !(2..=20).contains(&samples)
             || (live_mode && wait == 0)
@@ -523,12 +523,14 @@ pub(super) fn preflight(
         .iter()
         .map(|(key, value)| format!("{key}={value}"))
         .collect();
-    // The engine by itself gives such a load its wide command area and wider prompt tiles
-    // (`direct_owner::nemo_area`: one lane on one card, in the formats and up to the context they
-    // were measured with). This runner keeps the common area, so its control is then the program
-    // of the engine with that area switched off, and the report has to say so.
-    // TODO(proof #1217): a load the engine would serve from its wide command area is never reported as the served program.
-    let wide = run.cards == 1
+    // On one card (`wide_tiles_measured`), the engine serves this exact non-MTP K=0 load from its
+    // wide command area (`served=wide-tiles`). On four-card Flash, Rapid runs the K=0 trunk without
+    // MTP (which the engine itself also runs in the 128 MiB common command area), while served
+    // single-lane Flash with active built-in MTP and a full FP8 draft head uses the wide command
+    // area (`served=flash-mtp-wide-tiles`); the report distinguishes both explicitly.
+    // TODO(proof #1217): `served=wide-tiles` is emitted only when this exact non-MTP load would
+    // itself be served from the wide command area; four-card Flash notes its MTP+FP8-head wide route separately.
+    let one_card_wide = run.cards == 1
         && formats.wide_tiles_measured(
             run.kv == KvCacheFormat::Bf16,
             MeasuredLoad {
@@ -536,11 +538,24 @@ pub(super) fn preflight(
                 checkpoints: false,
             },
         );
+    let flash_mtp_wide = run.cards == 4
+        && run.kv == KvCacheFormat::Bf16
+        && run.context <= crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_CTX
+        && spec.mtp.is_some()
+        && [state.indexer_format, state.mtp_indexer_format]
+            == [crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128; 2]
+        && formats.flash_v2_hybrid_measured(spec, false);
+    let served_tag = if one_card_wide {
+        "\tserved=wide-tiles"
+    } else if flash_mtp_wide {
+        "\tserved=flash-mtp-wide-tiles"
+    } else {
+        ""
+    };
     println!(
-        "RAPID\tformats\t{}\tkv={}{}",
+        "RAPID\tformats\t{}\tkv={}{served_tag}",
         words.join("\t"),
         run.kv.label(),
-        if wide { "\tserved=wide-tiles" } else { "" }
     );
     let mut expected = Vec::new();
     let mut chain = Ok(());
@@ -643,6 +658,39 @@ fn with_measured_experts(mut settings: FormatSettings, join: bool) -> FormatSett
     settings
 }
 
+pub(super) fn probe_card_budgets(
+    cards: usize,
+    pci: &str,
+) -> Result<(Vec<String>, Vec<CardBudget>), String> {
+    let pcis = parse_pci_list(pci)?;
+    group::check_cards(
+        cards,
+        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
+    )?;
+    let resolved = resolve_pci_cards(&pcis)?;
+    let actual = resolved
+        .iter()
+        .map(|p| p.pci.canonical())
+        .collect::<Vec<_>>();
+    group::check_cards(cards, &actual)?;
+    let mut dram = u64::MAX;
+    for info in &resolved {
+        dram = info
+            .probe_hw()
+            .map(|p| p.dram_size_bytes)
+            .filter(|&x| x > 0)
+            .ok_or("HBM probe failed")?
+            .min(dram);
+    }
+    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
+    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
+    let budgets = resolved
+        .iter()
+        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
+        .collect();
+    Ok((actual, budgets))
+}
+
 fn command(args: &[String]) -> Result<(), String> {
     if args == ["kernels"] {
         for (file, pin) in program::pins() {
@@ -699,32 +747,7 @@ fn command(args: &[String]) -> Result<(), String> {
     run.queue = PathBuf::from(hook);
     run.available()?;
     run.gate("check")?;
-    let pcis = parse_pci_list(pci)?;
-    group::check_cards(
-        run.cards,
-        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
-    )?;
-    let resolved = resolve_pci_cards(&pcis)?;
-    let actual = resolved
-        .iter()
-        .map(|p| p.pci.canonical())
-        .collect::<Vec<_>>();
-    group::check_cards(run.cards, &actual)?;
-    let mut dram = u64::MAX;
-    for info in &resolved {
-        dram = info
-            .probe_hw()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&x| x > 0)
-            .ok_or("HBM probe failed")?
-            .min(dram);
-    }
-    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
-    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
-    let budgets = resolved
-        .iter()
-        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
-        .collect();
+    let (actual, budgets) = probe_card_budgets(run.cards, pci)?;
     let (expected, room) = preflight(&spec, &formats, &run, budgets)?;
     run.chain = room;
     admitted(&run, &rounds)?;
@@ -753,6 +776,8 @@ fn command(args: &[String]) -> Result<(), String> {
         settings,
         // Every load of this runner stays in the common command area, on the profile of its job.
         wide_profile: None,
+        preserve_sram_b: false,
+        flash_single_wide: false,
     };
     let clock = Instant::now();
     let root = run.root.canonicalize().map_err(|e| e.to_string())?;
@@ -853,46 +878,46 @@ mod tests {
         // scored, picked, pinned_kernel, bound_kernel, handed, stage_arena, check_worker,
         // install and worker each have one caller. The dead-code check catches their loss.
         // Add them here if they gain a second caller.
+        // Identify each call by the start of its argument. Plain and Compact
+        // programs issue separately, so checking just the count can miss a
+        // duplicated hook in one branch and a missing hook in the other.
+        let issue = "rapid::issue(";
         let sites = [
             (
                 "prefill cache",
                 include_str!("../nemochonk/cards/prefill_cache/compile.rs"),
-                None,
+                issue,
+                &["order.issue("][..],
             ),
             (
                 "joined decode",
                 include_str!("../nemochonk/cards/decode_stage_join/compile.rs"),
-                None,
+                issue,
+                &["nodes)"][..],
             ),
             (
                 "wide MoE decode",
                 include_str!("../nemochonk/cards/decode_cache/wide_moe.rs"),
-                None,
+                issue,
+                &["if sched.is_v2()", "wired)"][..],
             ),
             (
                 "chained prefill",
                 include_str!("../nemochonk/cards/direct_stage/prefill_chain.rs"),
-                None,
+                issue,
+                &["wired)", "match priority"][..],
             ),
             (
                 "stage open",
                 include_str!("../nemochonk/cards/direct_stage/backend/open.rs"),
-                Some(["\"schedule\",", "\"prewarm\","]),
+                "rapid::opened(",
+                &["\"schedule\",", "\"prewarm\","][..],
             ),
         ];
-        for (site, source, open_settings) in sites {
-            let hook = if open_settings.is_some() {
-                "rapid::opened("
-            } else {
-                "rapid::issue("
-            };
+        for (site, source, hook, expected) in sites {
             let calls: Vec<_> = source.match_indices(hook).collect();
-            assert_eq!(
-                calls.len(),
-                open_settings.map_or(1, |settings| settings.len()),
-                "{site}: {hook}"
-            );
-            for (index, (at, _)) in calls.into_iter().enumerate() {
+            assert_eq!(calls.len(), expected.len(), "{site}: {hook}");
+            for ((at, _), &prefix) in calls.into_iter().zip(expected) {
                 let (previous, statement) = source[..at].rsplit_once('\n').unwrap();
                 assert!(
                     !statement.trim_start().starts_with("//"),
@@ -903,14 +928,8 @@ mod tests {
                     Some(r#"#[cfg(feature = "rapid-stage")]"#),
                     "{site}: {hook} needs its feature gate"
                 );
-                if let Some(settings) = open_settings {
-                    let args = source[at + hook.len()..].trim_start();
-                    assert!(
-                        args.starts_with(settings[index]),
-                        "{site}: expected {}",
-                        settings[index]
-                    );
-                }
+                let args = source[at + hook.len()..].trim_start();
+                assert!(args.starts_with(prefix), "{site}: expected {hook}{prefix}");
             }
         }
     }

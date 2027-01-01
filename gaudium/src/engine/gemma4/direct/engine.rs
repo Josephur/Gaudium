@@ -330,6 +330,10 @@ pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(admit(cfg, card_bytes(cfg)?, profile)?.total)
 }
 
+pub(crate) fn kept_slots(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    Ok(admit(cfg, card_bytes(cfg)?, profile)?.kept.slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::draft::tests::assist;
@@ -410,7 +414,7 @@ mod tests {
         let of = |cfg: &EngineConfig, card: u64| lanes_of(cfg, &d, 262_144, &Extra::default(), 0, EncoderBytes::default(), Some(card)).unwrap().unwrap();
         let bare = of(&cfg, 97_536 * MIB);
         assert_eq!((bare.parked(), bare.slots), ((0, 0), 4));
-        cfg.park = Some(crate::prefix_park::Config { bytes: 16 << 30, rows: 5000, copy: Default::default() });
+        cfg.park = Some(crate::prefix_park::Config { bytes: 16 << 30, rows: 5000 });
         let all = of(&cfg, 97_536 * MIB);
         let (shelves, rows) = all.parked();
         assert!(shelves > 1 && rows == 8192, "{shelves} of {rows}");

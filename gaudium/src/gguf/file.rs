@@ -251,6 +251,11 @@ impl Gguf {
                 ));
             }
         } else if let Some((stem, _, count)) = split_name(path) {
+            // TODO(proof #1217): a split filename with count == 0 is refused before the loop,
+            // and `files` is nonempty before shard 0 is read.
+            if count == 0 {
+                return Err(err(&where_, "split filename declares 0 shards"));
+            }
             for k in 1..=count {
                 files.push(GgufFile::open(Path::new(&format!(
                     "{stem}-{k:05}-of-{count:05}.gguf"
@@ -261,7 +266,10 @@ impl Gguf {
         }
 
         files.sort_by_key(|f| f.get_u64("split.no").unwrap_or(0));
-        let count = files[0].get_u64("split.count").unwrap_or(0);
+        let Some(first) = files.first() else {
+            return Err(err(&where_, "no GGUF shard opened"));
+        };
+        let count = first.get_u64("split.count").unwrap_or(0);
         if count == 0 {
             if files.len() > 1 {
                 return Err(err(

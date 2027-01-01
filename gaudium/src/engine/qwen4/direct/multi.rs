@@ -10,12 +10,13 @@ use super::{
     weights::packed,
     Program,
 };
+use crate::engine::direct_abi;
 use crate::engine::direct_dense;
 use crate::engine::direct_experts::{self, group, Buffers, Layer, Part, Pass, SlotShape, Step};
 use crate::engine::direct_gdn;
 use crate::engine::qwen4::{split_layer, KV_CHUNK};
 use crate::engine::shared::lease::Lease;
-use crate::graph::{DataType as SynDataType, NodeIoView, TensorView};
+use crate::graph::{DataType, NodeIoView, TensorView};
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE},
     kernel::Kernel,
@@ -393,9 +394,7 @@ impl Library {
         let mut out = BTreeMap::new();
         for (&name, Image(p, bytes)) in &self.0 {
             let k = if let Some(words) = direct_experts::published(name, width)? {
-                p.spec
-                    .authenticate_u32_slice(Kernel::elf(bytes, ".text")?, words)
-                    .map_err(|e| format!("route publisher {name}: {e}"))?
+                direct_abi::admit_object(name, p.spec, bytes, Some(words))?
             } else if let Some(lanes) = super::fp8::cast_lanes(name) {
                 let k = crate::engine::direct_fp8::cast_plan(lanes)
                     .authenticate(Kernel::binary(bytes)?)
@@ -428,7 +427,7 @@ pub(super) struct Bound<'a> {
 
 /// Whether `n` writes or reads the values of an attention as FP8 codes ([`super::values`]).
 fn codes(n: &NodeIoView<'_>) -> bool {
-    n.inputs.iter().chain(&n.outputs).any(|t| t.name.ends_with("vcache") && t.dtype == SynDataType::Fp8_143)
+    n.inputs.iter().chain(&n.outputs).any(|t| t.name.ends_with("vcache") && t.dtype == DataType::Fp8_143)
 }
 
 impl Bound<'_> {
@@ -802,8 +801,10 @@ impl Bound<'_> {
         for i in 0..2 {
             let (a, w, c) = (inputs.subspan(2 * i * t * half, 2 * t * half)?, w.subspan(2 * i * half * n, 2 * half * n)?, parts.subspan(4 * i * t * n, 4 * t * n)?);
             let [m, k, n] = [t, half, n].map(|v| v as u32);
-            let g = Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
-                .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?;
+            let g = direct_dense::preserve_qualified_short_rows(
+                Fp32Gemm::new(m, k, n, BLayout::Kn, Bf16Matrix::new(a.address(), a.bytes(), k), Bf16Matrix::new(w.address(), w.bytes(), n), Fp32Matrix::new(c.address(), c.bytes(), n))
+                    .map_err(|e| format!("half of K{} N{n}: {e}", 2 * k))?,
+            );
             ops.push(Work::Matrix(Operation::Fp32(g)));
         }
         let (p, args) = sum::of_two(parts, c)?;

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::engine::test_dir::TestDir;
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Child, Command, Stdio};
 
 const ACTIVE: CardState = CardState { active: true, in_release: false, opens: None };
 const RELEASED: CardState = CardState { active: false, in_release: true, opens: None };
@@ -100,14 +100,14 @@ fn accepted_thunk_digests_are_validated_and_merged() {
 const ROLE: &str = "GAUDIUM_TEST_OWN_CARD";
 
 /// This test program again as `role`, with the card `file` stands for and `vars`, and nothing else in its environment.
-fn start(role: &str, file: &Path, vars: &[(&str, &str)]) -> std::process::Child {
+fn start(role: &str, file: &Path, vars: &[(&str, &str)]) -> Child {
     let mut cmd = Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", "own_card::tests::one_process_at_a_time_has_the_card", "--nocapture"]).env_clear();
     cmd.env(ROLE, role).env(probe::CARD_CONTROL_ENV, format!("scan:{}", file.display())).env("TMPDIR", file.parent().unwrap());
     cmd.envs(vars.iter().copied()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap()
 }
 
-fn said(child: std::process::Child) -> String {
+fn said(child: Child) -> String {
     let out = child.wait_with_output().unwrap();
     String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr)
 }

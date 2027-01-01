@@ -5,6 +5,9 @@
     any(feature = "rapid-family", feature = "rapid-stage")
 ))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::{fs, io, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 const SIGCHLD: i32 = 17;
@@ -84,7 +87,7 @@ fn rapid_family_reports_the_real_worker_exit_status() {
     for ignored in [false, true] {
         // The real coordinator launches its worker, which refuses the fixture's
         // family before it can read a checkpoint or try to open a card.
-        let out = launch(env!("CARGO_BIN_EXE_rapid-family"), ignored)
+        let out = launch(bin_path::rapid_family(), ignored)
             .current_dir(&fixture.0)
             .args(["run", ".", ".", ".", "prompt", "pci", "0", "queue", "h6"])
             .output()
@@ -102,6 +105,164 @@ fn rapid_family_reports_the_real_worker_exit_status() {
         assert!(
             out.stdout.is_empty(),
             "a refused run must not report a clean close"
+        );
+    }
+}
+
+#[cfg(feature = "rapid-family")]
+#[test]
+fn rapid_family_coordinator_forwards_parent_term_in_run_and_live() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+
+    for mode in ["run", "live"] {
+        let fixture = Fixture::new(&format!("family-term-{mode}"));
+        let bundle = fixture.0.join("bundle");
+        let files = fixture.0.join("files");
+        let model = fixture.0.join("model");
+        fs::create_dir_all(&bundle).unwrap();
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(&model).unwrap();
+        fs::write(files.join("family"), "gemma4\n").unwrap();
+        fs::write(
+            model.join("tokenizer.json"),
+            gaudium::tokenizer::test_tokenizer_json(&[]),
+        )
+        .unwrap();
+        fs::write(fixture.0.join("prompt"), "hello world test prompt").unwrap();
+        let rounds = if mode == "live" { 0 } else { 1 };
+        fs::write(
+            bundle.join("session"),
+            format!("rapid2 {rounds} 2 60 0 4096 bf16 1\n"),
+        )
+        .unwrap();
+        // Queue hook records the real --rapid-direct-worker PID, waits for bundle/STOP,
+        // simulates a brief drain, and writes drained before returning cleanly.
+        let worker_pid_file = fixture.0.join("worker.pid");
+        let drained_file = fixture.0.join("drained");
+        let queue_hook = fixture.0.join("queue.sh");
+        fs::write(
+            &queue_hook,
+            format!(
+                "#!/usr/bin/env bash\nset -eu\nprintf '%s\\n' \"$PPID\" > \"{0}.tmp\"\nmv -f \"{0}.tmp\" \"{0}\"\nfor _ in $(seq 1 200); do\n  if [[ -f \"{1}\" ]]; then\n    sleep 0.05\n    printf 'drained\\n' > \"{2}.tmp\"\n    mv -f \"{2}.tmp\" \"{2}\"\n    exit 0\n  fi\n  sleep 0.02\ndone\nexit 1\n",
+                worker_pid_file.display(),
+                bundle.join("STOP").display(),
+                drained_file.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&queue_hook, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut cmd = Command::new(bin_path::rapid_family());
+        cmd.current_dir(&fixture.0)
+            .env("GAUDI_CARD_OWNER", "test-owner")
+            .env("GAUDI_CARD_PCI", "test-pci")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if mode == "live" {
+            cmd.args([
+                "live",
+                "bundle",
+                model.to_str().unwrap(),
+                "kernels",
+                "prompt",
+                "test-pci",
+                fixture.0.join("live.sock").to_str().unwrap(),
+                fixture.0.join("ledger.jsonl").to_str().unwrap(),
+                queue_hook.to_str().unwrap(),
+                "h6",
+            ]);
+        } else {
+            cmd.args([
+                "run",
+                "bundle",
+                model.to_str().unwrap(),
+                "kernels",
+                "prompt",
+                "test-pci",
+                "9999999999",
+                queue_hook.to_str().unwrap(),
+                "h6",
+            ]);
+        }
+
+        let parent = cmd.spawn().unwrap();
+        let wait_ready = Instant::now() + Duration::from_secs(10);
+        let worker_pid = loop {
+            if let Ok(raw) = fs::read_to_string(&worker_pid_file) {
+                if raw.ends_with('\n') {
+                    if let Ok(pid) = raw.trim().parse::<i32>() {
+                        if pid > 0 {
+                            break Ok(pid);
+                        }
+                    }
+                }
+            }
+            if Instant::now() >= wait_ready {
+                break Err(format!(
+                    "{mode}: timed out waiting for complete worker PID in {}",
+                    worker_pid_file.display()
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let worker_pid = match worker_pid {
+            Ok(pid) => pid,
+            Err(why) => {
+                unsafe {
+                    kill(parent.id() as i32, SIGTERM);
+                }
+                let out = parent.wait_with_output().unwrap();
+                panic!(
+                    "{why}\nstdout={}\nstderr={}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        };
+        assert_ne!(worker_pid as u32, parent.id());
+
+        // Send SIGTERM to the parent coordinator PID ONLY (not the process group or worker).
+        let t0 = Instant::now();
+        // SAFETY: sending SIGTERM to our live child process id.
+        assert_eq!(unsafe { kill(parent.id() as i32, SIGTERM) }, 0);
+        let out = parent.wait_with_output().unwrap();
+        let elapsed = t0.elapsed();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "{mode}: expected clean exit on parent-only TERM, got {:?}\nstdout={stdout}\nstderr={stderr}",
+            out.status
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "{mode}: coordinator exit took too long: {elapsed:?}"
+        );
+        assert!(bundle.join("STOP").is_file(), "{mode}: STOP file missing");
+        assert!(drained_file.is_file(), "{mode}: worker did not drain before exit");
+        assert!(
+            stdout.contains("RAPID\tclosing\tstop"),
+            "{mode}: missing closing stop event: {stdout}"
+        );
+        assert!(
+            stdout.contains("RAPID\tclosed"),
+            "{mode}: missing closed event: {stdout}"
+        );
+        assert!(
+            !std::path::Path::new(&format!("/proc/{worker_pid}")).exists(),
+            "{mode}: worker {worker_pid} was not reaped before parent exit"
         );
     }
 }
@@ -124,7 +285,7 @@ fn rapid_stage_claims_child_exits_before_reading_the_checkpoint() {
         .unwrap()
         .success());
     for ignored in [false, true] {
-        let mut child = launch(env!("CARGO_BIN_EXE_rapid-stage"), ignored)
+        let mut child = launch(bin_path::rapid_stage(), ignored)
             .current_dir(&fixture.0)
             .args(["check", ".", ".", ".", "prompt"])
             .stderr(Stdio::piped())

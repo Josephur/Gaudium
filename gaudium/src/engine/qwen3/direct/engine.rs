@@ -24,7 +24,7 @@ use crate::{
     },
     live_report::{LaunchEvent, LaunchSink, LiveReporter, ProfileHandle},
     model_spec::ModelFamily,
-    graph::DataType as SynDataType,
+    graph::DataType,
     decisions::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
@@ -297,7 +297,7 @@ struct Engine {
     // A DFusion seed verifier: `widths` is its one loaded width (none without a drafter).
     seed: bool,
     /// What proposes, and the format of the drafter's weights.
-    proposed: (&'static str, Option<SynDataType>),
+    proposed: (&'static str, Option<DataType>),
     ready: Prepared,
     tx: Option<SyncSender<Ask>>,
     owner: Option<JoinHandle<Reply<()>>>,
@@ -939,7 +939,7 @@ fn block_spec_info(method: &'static str, draft_k: Vec<u64>, fp8: bool) -> SpecIn
         draft_k,
         samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
         tree: None,
-        drafter_matrix: Some(if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
+        drafter_matrix: Some(if fp8 { DataType::Fp8_143 } else { DataType::Bf16 }),
     }
 }
 
@@ -1072,7 +1072,13 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
     // (a prompt on disk is a kept position)
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
-    let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
+    let asked = if cfg.prefix_cache_asked {
+        cfg.prefix_slots.min(super::batch::KEPT)
+    } else if cfg.prefix_slots > 0 {
+        super::batch::KEPT
+    } else {
+        0
+    };
     crate::engine::direct_lanes::lanes_config(cfg, card, asked, runtime::may_be_tall(cfg.max_ctx), plan)
 }
 
@@ -1163,7 +1169,7 @@ pub(crate) fn load_with_transport(
     let embed_batch = model.is_embedding.then(|| crate::engine::embed::normalize_embed_batch(cfg.embed_batch)).transpose()?;
     let seed = source.seed().is_some();
     let proposed = match &source {
-        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),
+        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { DataType::Fp8_143 } else { DataType::Bf16 })),
         // (a seed has no drafter checkpoint of its own)
         _ => ("dfusion", None),
     };

@@ -17,11 +17,14 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// `false`: it does not fit, and then nothing fits any more.
-    // TODO(proof #1217): what was charged never passes the cap, and a refused charge refuses all that follow.
+    /// A refusal sets the ledger past the cap. This needs room for the sentinel,
+    /// so the caller reserves the last u64 value. Even a zero charge then fails.
     fn charge(&mut self, bytes: u64) -> bool
         ensures fits { result ≡ true → self.new.used ≤ self.new.cap }
         ensures same { self.new.cap ≡ self.old.cap }
+        ensures exact { result ≡ true → self.new.used ≡ self.old.used + bytes }
+        ensures refused { result ≡ false → self.old.cap < 18446744073709551615 → self.new.used ≡ self.old.cap + 1 }
+        ensures exhausted { self.old.cap < self.old.used → result ≡ false }
     {
         let ok = self.used <= self.cap && bytes <= self.cap - self.used;
         self.used = if ok { self.used + bytes } else { self.cap.saturating_add(1) };

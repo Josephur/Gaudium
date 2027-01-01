@@ -878,7 +878,8 @@ fn q3_batch_programs(d: &Dims, lanes: u32, (each, drafts): (u32, bool)) -> Resul
            vec![Input(Bf16), Input(Bf16), Output(Bf16)],
            vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes])])),
         // 2: add_norm
-        Some(mk(add_norm, add_norm_pin, space([lanes,1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
+        // (a box for every core, as a step of fewer rows than cores has it. The kernel leaves points past the rows alone)
+        Some(mk(add_norm, add_norm_pin, space([lanes.max(24),1,1,1,1], [b_tile,1,1,1,1]), vec![lanes],
            vec![Input(Bf16), Input(Bf16), Input(Bf16), Output(Bf16), Output(Bf16)],
            vec![leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden]), leak_slice(vec![d.hidden, lanes]), leak_slice(vec![d.hidden, lanes])])),
         // 3: silu
@@ -2157,6 +2158,8 @@ pub(super) struct Plan {
     /// Steering buffers inside the lane arena (0 when `--steer` is off).
     pub steer_bytes: u64,
     steer: bool,
+    /// Whether the steering kernel's text is among those `commands` has windows for.
+    steers: bool,
     pub commands: CommandFootprint,
     /// HBM the card sets aside for more commands than the common ones, for lanes that route experts.
     pub wide: u64,
@@ -2309,6 +2312,7 @@ impl Plan {
         let texts: std::collections::BTreeSet<_> = lib.texts.programs.iter().map(|p| p.spec.text_sha384).collect();
         // (and the text that lists rows)
         let windows = 1 + texts.len() + taken.files() + if dims.fp8 { casts(&dims, &[lanes, if own.is_empty() { lanes } else { 1 }])?.len() } else { 0 };
+        let steers = texts.contains(&crate::engine::direct_steer::STEER_KERNEL.pin);
         let drawn = std::sync::Arc::new(layout);
         let few = |n: usize| -> Vec<u32> { counts[..n].iter().chain(counts.last()).copied().collect() };
         let some = |at: &[usize]| -> Vec<u32> { at.iter().map(|&i| counts[i]).chain(counts.last().copied()).collect() };
@@ -2353,6 +2357,7 @@ impl Plan {
                 bytes,
                 steer_bytes,
                 steer: steered.is_some(),
+                steers,
                 commands: CommandFootprint {
                     command_pages: copies + fixed + whole + n.iter().map(|&i| shorter[i]).sum::<usize>() + verify.as_ref().map_or(0, |(fixed, views)| fixed + sum(m, views)) + if at.is_empty() { 0 } else { heads + at.iter().map(|&i| lone[i]).sum::<usize>() },
                     kernel_windows: windows,
@@ -2384,6 +2389,11 @@ impl Plan {
         }
         out.extend(gaps(own, alone, "a lane alone"));
         out
+    }
+
+    /// What the load that holds them bills for their programs.
+    pub(super) fn bill(&self) -> super::commands::LaneBill {
+        super::commands::LaneBill { commands: self.commands, steers: self.steers }
     }
 
     /// HBM of what the lanes have for the drafts of all of them (0: they have none).
@@ -2499,14 +2509,18 @@ fn casts(d: &Dims, lanes: &[u32]) -> Result<std::collections::BTreeSet<u32>> {
 
 /// The command pages a program of the lanes is billed for: four, and one for every four of its calls.
 /// The SDK takes 0.6 to 1.0 of them (`the_programs_of_the_lanes_bind_and_fit_their_bill`). Those
-/// of a program with routed products follow those, their descriptors and the tiles of the others: the SDK takes 0.77 to 0.96
+/// of a program with routed products follow those, their descriptors and the tiles of the others: the SDK takes 0.7 to 1.0
 /// of them (`the_sdk_takes_the_steps_of_routed_lanes`). A load whose programs take more than
 /// is billed fails with the pages it lacked.
 // TODO(proof #1217): no program takes more pages than its bill.
 fn command_pages(p: &Section) -> usize {
+    // A layer has one routed product. In steps of a few rows its launches have a box for every core, which takes
+    // more pages. With FP8 weights, whose layers all convert rows, the bill had room for them.
+    // TODO(proof #1217): no program of BF16 layers with routed products converts rows.
+    let a_layer = if p.converts() { 17 } else { 19 };
     match p.routed() as usize {
         0 => 4 + p.len().div_ceil(4),
-        routed => 4 + (17 * p.routed_products()).div_ceil(10) + (3 * p.tiles() as usize).div_ceil(8) + routed.div_ceil(11),
+        routed => 4 + (a_layer * p.routed_products()).div_ceil(10) + (3 * p.tiles() as usize).div_ceil(8) + routed.div_ceil(11),
     }
 }
 
@@ -4364,7 +4378,7 @@ mod tests {
     fn the_sdk_takes_the_programs_of_lanes_that_draft() -> Result<()> {
         std::thread::scope(|all| {
             let runs: Vec<_> = drafting_loads(8192).into_iter().map(|(name, spec, source)| {
-                all.spawn(move || exact_with(name, &spec, &source, 2, 8192, None).map_err(|e| format!("{name}: {e}")))
+                all.spawn(move || exact_with(name, &spec, &source, None, 2, 8192, None).map_err(|e| format!("{name}: {e}")))
             }).collect();
             runs.into_iter().try_for_each(|r| r.join().map_err(|_| "a load panicked".to_owned())?)
         })?;
@@ -5147,11 +5161,12 @@ mod tests {
     #[test]
     fn lanes_that_draft_share_the_steps_of_lanes_that_do_not() {
         // (what each load takes: turns or the split form, and its shared views)
-        let loads: [(bool, u32, u32, bool, &[u32]); 8] = [
+        let loads: [(bool, u32, u32, bool, &[u32]); 10] = [
             (true, 2, 262_144, true, &[1, 2, 4, 8, 16, 32, 64]), (true, 4, 262_144, true, &[4, 8, 16, 64]),
             (true, 8, 262_144, false, &[1, 2, 4, 8, 16, 64]), (true, 8, 131_072, true, &[4, 8, 16, 32]),
             (true, 8, 65_536, true, &[4, 8, 16]), (true, 4, 65_536, true, &[1, 2, 4, 8, 16]),
             (false, 2, 262_144, true, &[1, 2, 4, 8, 16, 32, 64]), (true, 8, 8192, true, &[1, 2]),
+            (false, 4, 65_536, true, &[1, 2, 4, 8, 16]), (false, 6, 16_384, true, &[1, 2, 4]),
         ];
         std::thread::scope(|s| for (fp8, lanes, ctx, turns, views) in loads { s.spawn(move || {
             let (spec, source) = (model_35b(fp8), drafting_35b(ctx));
@@ -5415,6 +5430,7 @@ mod tests {
                     let host = Host::new(&lib, &[slab, own, routes], arena(512, 1024 * g2cf_exec::tpc::KERNEL_BYTES), commands).unwrap();
                     // (the steps of a lane alone take what command pages the load leaves: no more than the formula says)
                     let mut told = [0; 3];
+                    let mut over = vec![];
                     let own_steps: Vec<[u32; 2]> = plan.turns.iter().map(|&n| [EACH, n]).chain(plan.more.iter().copied()).collect();
                     for (lane, &[rows, pages]) in (0..lanes as usize).flat_map(|lane| own_steps.iter().map(move |x| (lane, x))) {
                         let of = all.of_rows(rows).unwrap().alone(lane).unwrap();
@@ -5429,9 +5445,10 @@ mod tests {
                             }
                         }
                         if lane == 0 { eprintln!("fp8={fp8}, {lanes} lanes of {ctx}, steered {layer:?}, a lane alone, {rows} rows over {pages} pages: {sum:?} command pages, formula"); }
-                        assert!(sum[0] <= sum[1], "bf16 values {bf16}, {lanes} lanes of {ctx}, {rows} rows over {pages}: {sum:?}");
+                        if sum[0] > sum[1] { over.push(format!("lane {lane}, {rows} rows over {pages}: {sum:?}")); }
                         if plan.turns.contains(&pages) && rows > 1 { told[1] += sum[0]; }
                     }
+                    assert!(over.is_empty(), "fp8={fp8}, bf16 values {bf16}, {lanes} lanes of {ctx}: {over:#?}");
                     let mut take = |kind: usize, what: String, part: &Section| {
                         let nodes = host.check(part).unwrap_or_else(|e| panic!("{what}: edges: {e}"));
                         let most = nodes.iter().map(|n| n.after.len()).max().unwrap();
@@ -5595,12 +5612,13 @@ mod tests {
     }
 
     fn exact(name: &str, spec: &ModelSpec, lanes: u32, ctx: u32, dir: Option<&Path>) -> Result<()> {
-        exact_with(name, spec, &Proposals::Plain, lanes, ctx, dir)
+        exact_with(name, spec, &Proposals::Plain, None, lanes, ctx, dir)
     }
 
-    fn exact_with(name: &str, spec: &ModelSpec, source: &Proposals, lanes: u32, ctx: u32, dir: Option<&Path>) -> Result<()> {
+    /// `steered`: the layer that is.
+    fn exact_with(name: &str, spec: &ModelSpec, source: &Proposals, steered: Option<usize>, lanes: u32, ctx: u32, dir: Option<&Path>) -> Result<()> {
         let cfg = config(lanes, ctx);
-        let (gs, one, slab) = shared_by(source, spec, ctx);
+        let (gs, one, slab) = steered.map_or_else(|| shared_by(source, spec, ctx), |l| steered_by(source, spec, ctx, l));
         // (with the rows for the readers, whose programs are the longest)
         let plans = Plan::of(&cfg, spec, &one, &gs, Tapped::of(Some(&readers(spec, lanes, ctx))))?;
         let (all, few) = (&plans[0], plans.last().ok_or("no plan")?);
@@ -5930,7 +5948,7 @@ mod tests {
         // A worker, which is told the positions and the shelves alone, settles what its parent did.
         let shelved = |c: &EngineConfig| Ok(plan(c)? + (c.park_told.unwrap_or_default().0 << 30));
         for (card, shelves) in [(48, 3), (60, 8), (45, 0), (42, 0)] {
-            let park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 8192, copy: Default::default() });
+            let park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 8192 });
             let parent = lanes_config(&EngineConfig { park, ..asked.clone() }, card << 30, shelved).unwrap();
             assert_eq!(parent.park_told.unwrap_or_default().0, shelves, "{card}");
             let told = EngineConfig { prefix_slots: parent.prefix_slots, park_told: Some(parent.park_told.unwrap_or_default()), ..config(4, 40_960) };
@@ -5952,6 +5970,88 @@ mod tests {
         assert_eq!(of("--context-radar needs a profile"), "--context-radar needs a profile");
         let full = crate::engine::direct_hbm::no_room("no command pages");
         assert!(of(&full).starts_with("4 lanes of 40960 positions do not fit: no command pages"));
+    }
+
+    /// The long loads that the lanes' steering is billed for: measured and counted ones, over BF16 and
+    /// FP8 K/V, with and without a drafter.
+    fn steered_loads() -> Vec<(&'static str, ModelSpec, Proposals, u32)> {
+        let spine = |of: (ModelSpec, crate::engine::qwen3::spec::dspine::DSpineCfg), ctx: u32| {
+            let mut block = Drafter::DSpine(of.1);
+            block.plan(ctx.into()).unwrap();
+            Proposals::Drafter { draft: "d".into(), block }
+        };
+        let small = |fp8| ModelSpec { fp8_weights: fp8, ..model_8b().0 };
+        vec![
+            ("27B FP8, FP8 K/V", kv8(model(true).0), Proposals::Plain, 65_536),
+            ("27B FP8, FP8 K/V, DSpine", kv8(model(true).0), spine(model(true), 65_536), 65_536),
+            ("27B FP8, FP8 K/V, DSpine", kv8(model(true).0), spine(model(true), 131_072), 131_072),
+            ("27B BF16, FP8 K/V", kv8(model(false).0), Proposals::Plain, 65_536),
+            ("27B FP8, DSpine", model(true).0, spine(model(true), 65_536), 65_536),
+            ("27B BF16", model(false).0, Proposals::Plain, 65_536),
+            ("8B FP8, FP8 K/V", kv8(small(true)), Proposals::Plain, 65_536),
+            ("8B BF16", small(false), Proposals::Plain, 65_536),
+        ]
+    }
+
+    /// A steered load of two lanes, planned as a load plans it, has the pages of both its own steering
+    /// launches and the lanes', and one window for the kernel they share.
+    #[test]
+    fn two_steered_lanes_share_one_steering_window_with_their_load() {
+        std::thread::scope(|all| {
+            for (name, spec, source, ctx) in steered_loads() {
+                all.spawn(move || {
+                    let planned = |layer: Option<usize>| {
+                        let (gs, one, _) = layer.map_or_else(|| shared_by(&source, &spec, ctx), |l| steered_by(&source, &spec, ctx, l));
+                        let plans = Plan::of(&config(2, ctx), &spec, &one, &gs, Tapped::default()).unwrap();
+                        runtime::lanes_beside(&spec, &one, false, None, None, plans).unwrap()
+                    };
+                    let ((off, bare), (on, steered)) = (planned(None), planned(Some(20)));
+                    assert_eq!((bare.bill().steers, steered.bill().steers), (false, true), "{name}");
+                    let [off_w, on_w, bare_w, steered_w] = [off.plan.footprint(), on.plan.footprint(), bare.commands, steered.commands].map(|f| f.kernel_windows);
+                    eprintln!("{name}, 2 lanes of {ctx}: windows {off_w} ({bare_w} the lanes'), steered {on_w} ({steered_w}); pages {} ({}), steered {} ({})", off.billed, bare.commands.command_pages, on.billed, steered.commands.command_pages);
+                    // Either bill has the window of the kernel, and their sum has it once.
+                    assert_eq!((steered_w, on_w), (bare_w + 1, off_w + 1), "{name}");
+                    // (with the same optional programs; the pages of the lanes are rounded up from the calls of
+                    // each program, and may have had room for two more)
+                    assert_eq!((on.forms, on.coverage, &steered.views, &steered.turns), (off.forms, off.coverage, &bare.views, &bare.turns), "{name}");
+                    let lanes = steered.commands.command_pages - bare.commands.command_pages;
+                    let own = on.billed - off.billed - lanes;
+                    assert!(own > 0, "{name}: {lanes} pages of the lanes' steering, {own} of the load's");
+                    if super::super::commands::measured_load(&spec) {
+                        assert_eq!(own, super::super::commands::STEER_PAGES, "{name}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// With the kernels as built: the programs of such a load and of its lanes, in one library as a load
+    /// stages them, have one steering text and no more windows than are billed, and the SDK takes the lanes'
+    /// within their pages.
+    #[test]
+    #[ignore = "requires the pinned Direct DSpine objects in GAUDIUM_KERNELS, no card"]
+    fn two_steered_lanes_and_their_load_fit_the_windows_billed() {
+        let dir = std::env::var("GAUDIUM_KERNELS").unwrap();
+        let dir = Path::new(&dir);
+        std::thread::scope(|all| {
+            for (name, spec, source, ctx) in steered_loads() {
+                all.spawn(move || {
+                    let (gs, one, _) = steered_by(&source, &spec, ctx, 20);
+                    let plans = Plan::of(&config(2, ctx), &spec, &one, &gs, Tapped::default()).unwrap();
+                    let (choice, lanes) = runtime::lanes_beside(&spec, &one, false, None, None, plans).unwrap();
+                    let mut lib = super::super::tests::staged(&gs, &one, [false, true], choice, dir).unwrap();
+                    let alone = lib.window_kernels().unwrap().len();
+                    let draft = source.drafter().map(|_| drafting_step(&gs).unwrap());
+                    lanes.kernels(&mut lib, dir, draft, &one).unwrap();
+                    let (windows, billed) = (lib.window_kernels().unwrap(), choice.plan.footprint().kernel_windows);
+                    eprintln!("{name}, 2 steered lanes of {ctx}: {} of {billed} windows, {alone} without the lanes", windows.len());
+                    assert!(windows.len() <= billed, "{name}: {billed} billed for {windows:#?}");
+                    let steers = windows.iter().flatten().filter(|n| *n == crate::engine::direct_steer::STEER_KERNEL.file).count();
+                    assert_eq!(steers, 1, "{name}: {windows:#?}");
+                    exact_with(name, &spec, &source, Some(20), 2, ctx, Some(dir)).unwrap();
+                });
+            }
+        });
     }
 
     /// Multi-lane Qwen3 steering keeps strict SSA (single writer per span, disjoint outputs),

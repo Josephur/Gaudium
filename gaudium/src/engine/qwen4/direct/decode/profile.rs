@@ -3,7 +3,7 @@
 //! Device boundaries for a single execution of each selected row. Trace
 //! calls replace the usual submission, since replay would advance state twice.
 use super::super::resident::Result;
-use crate::synapse::profiler::ProfileWindow;
+use crate::profiler::ProfileWindow;
 use g2cf_exec::runtime::dag::{DagSession, PreparedDag, RunReport, SequenceProfile};
 use std::{
     fs::OpenOptions,

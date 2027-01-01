@@ -420,12 +420,44 @@ impl StageFormats {
     // TODO(proof #1217): false for a load all in BF16, with FP8 mixers or FP8 K/V, with a
     // longer context, or with checkpoint saves.
     pub(crate) fn wide_tiles_measured(&self, kv_bf16: bool, load: MeasuredLoad) -> bool {
+        load.max_ctx <= WIDE_TILES_MEASURED_CTX && self.wide_formats(kv_bf16, load.checkpoints)
+    }
+
+    /// Format and checkpoint requirements shared by the single and multi-lane plans.
+    /// The caller checks the context budget for its own tile geometry.
+    pub(crate) fn wide_formats(&self, kv_bf16: bool, checkpoints: bool) -> bool {
         self.v2_experts
             && kv_bf16
-            && load.max_ctx <= WIDE_TILES_MEASURED_CTX
-            && !load.checkpoints
+            && !checkpoints
             && [self.recurrent_mixers, self.attention_mixers] == [DensePrecision::Bf16; 2]
             && !self.checked_tiles(4_096)
+    }
+
+    /// Whether `spec` has four-card Flash geometry `(5632, 52, 36)` and `self` matches the
+    /// measured static V2 FP8 hybrid weight formats (requiring a full FP8 draft head when
+    /// `require_fp8_draft_head` is true, or also accepting the default disabled draft head for
+    /// non-MTP Rapid preflight when false). Never alters formats.
+    // TODO(proof #1217): rejects non-Flash geometry, routed compact MME, lossless packing,
+    // FP8 dense/mixer/target-head overrides, and unmeasured draft-head modes.
+    pub(crate) fn flash_v2_hybrid_measured(
+        &self,
+        spec: &NemoChonkSpec,
+        require_fp8_draft_head: bool,
+    ) -> bool {
+        if (spec.dim, spec.num_blocks, spec.num_moe_blocks()) != (5632, 52, 36) {
+            return false;
+        }
+        let actual = Self { fp8_mode: false, ..*self };
+        let matches = |head: Option<DraftHead>| {
+            FormatSettings {
+                moe_v2: Some("1".into()),
+                ..FormatSettings::default()
+            }
+            .with_draft_head(head, spec.vocab_size)
+            .and_then(|s| Self::resolve(spec, s.vars()))
+            .is_ok_and(|want| actual == want)
+        };
+        matches(Some(DraftHead::Fp8)) || (!require_fp8_draft_head && matches(None))
     }
 
     pub(crate) fn checked_tiles(&self, rows: u32) -> bool {

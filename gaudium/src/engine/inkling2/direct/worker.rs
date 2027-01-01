@@ -34,7 +34,7 @@ use crate::engine::mem_report::MemReport;
 use crate::engine::shared::prefix_cache::{ImageId, PrefixStats, Reuse};
 use crate::engine::shared::spec::{SpecInfo, SpecConfig, SpecMethod, DraftBudget};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use crate::vision::{PreparedImage, VisionReport, VisionSpec};
 use crate::engine::{direct_close::{Failed, Left}, direct_hbm, direct_owner, rope::RopeScaling, EngineConfig, GenEngine, GenReport};
 use crate::live_profile::{part, Phase};
@@ -241,6 +241,11 @@ fn admit_with_budget(cfg: &EngineConfig, h6: &Path, nic: bool, parent: Option<u3
 /// The HBM a load of `cfg` reserves: the plan its worker allocates.
 pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     Ok(admit(cfg, Path::new(""), nic, None)?.total)
+}
+
+pub(crate) fn kept_slots(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
+    let load = admit(cfg, Path::new(""), nic, None)?;
+    Ok(if load.options.lanes > 1 { load.options.keep.slots } else { load.kept.slots })
 }
 
 /// Like [`serving_bytes`], sizing offline against an explicit card HBM capacity (`card_dram_bytes`)
@@ -850,7 +855,7 @@ pub(super) fn drafter_spec_info(counts: Vec<u64>) -> Option<SpecInfo> {
         draft_k: counts,
         samples: crate::engine::inkling2::DIRECT_DRAFTING.samples,
         tree: None,
-        drafter_matrix: Some(SynDataType::Bf16),
+        drafter_matrix: Some(DataType::Bf16),
     })
 }
 

@@ -360,6 +360,31 @@ mod tests {
         binds_heads(None)
     }
 
+    /// The output matrix of the 27B is on the card once when both it and DSpine run FP8, at one page and at the longest
+    /// context: the load is smaller than the one with a BF16 output layer by that layer and the drafter's own codes.
+    #[test]
+    fn an_fp8_dspine_keeps_no_copy_of_an_fp8_output_layer() -> Result<()> {
+        use crate::engine::{lm_head::LmHeadPrecision, qwen3::direct::{engine::Proposals, plan_context, Drafter}};
+        let (mut m, dc) = tests::model(true);
+        let matrix = m.hidden * m.vocab;
+        for ctx in [KV_CHUNK, 262_144] {
+            let mut dc = dc.clone();
+            plan_context(&mut dc, ctx)?;
+            let source = Proposals::Drafter { draft: "d".into(), block: Drafter::DSpine(dc) };
+            let mut plan = |head| {
+                m.lm_head = head;
+                source.layout_observed(&m, ctx, true, false, false, None).map(|p| p.1)
+            };
+            let (bf16, fp8) = (plan(LmHeadPrecision::Bf16)?, plan(LmHeadPrecision::Fp8)?);
+            eprintln!("27B, DSpine, {ctx}: {} bytes with a BF16 output layer, {} with an FP8 one", bf16.bytes, fp8.bytes);
+            let copies: u64 = fp8.fields.iter().filter(|(_, f)| f.bytes >= matrix && f.offset < fp8.weight_bytes).map(|(_, f)| f.bytes).sum();
+            // (the embedding table and the output matrix)
+            assert_eq!(copies, 3 * matrix);
+            assert!(bf16.bytes - fp8.bytes > 2 * matrix - (24 << 20), "{} and {}", bf16.bytes, fp8.bytes);
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires the pinned Direct objects in GAUDIUM_KERNELS, no card"]
     fn an_fp8_output_layer_binds_with_built_kernels() -> Result<()> {
@@ -370,15 +395,20 @@ mod tests {
         use crate::engine::{lm_head::{LmHeadPrecision, CAST_CS, CAST_SA, FP8_NAME, FP8_SCALE}, qwen3::direct::{engine::Proposals, Drafter}};
         let dir = built.unwrap_or(Path::new(""));
         let (small, mut dspine) = tests::model_8b_in(true);
+        let mut dspine16 = tests::model_8b_in(false).1;
         let ctx = 8192;
         crate::engine::qwen3::direct::plan_context(&mut dspine, ctx)?;
+        crate::engine::qwen3::direct::plan_context(&mut dspine16, ctx)?;
         for (mut m, block) in [
-            (small, Some(Drafter::DSpine(dspine))),
+            (small.clone(), Some(Drafter::DSpine(dspine))),
+            (small, Some(Drafter::DSpine(dspine16))),
             (tests::model(true).0, Some(tests::dflash2_27b(ctx))),
             (tests::model_35b(true), Some(tests::dflash2_35b(ctx))),
         ] {
             for source in std::iter::once(Proposals::Plain).chain(block.map(|block| Proposals::Drafter { draft: "d".into(), block })) {
                 let drafts = matches!(source, Proposals::Drafter { .. });
+                // (an FP8 DSpine reads the output layer, a BF16 one scores its candidates from BF16 rows of its own)
+                let spine = match &source { Proposals::Drafter { block: Drafter::DSpine(dc), .. } => Some(dc.fp8), _ => None };
                 m.lm_head = LmHeadPrecision::Bf16;
                 let before = source.layout_observed(&m, ctx, true, false, false, None)?.1;
                 m.lm_head = LmHeadPrecision::Fp8;
@@ -388,8 +418,15 @@ mod tests {
                 assert_eq!(l.fields[FP8_SCALE].bytes, 4 * m.vocab);
                 assert_eq!(l.fields[&crate::engine::direct_fp8::table_name(FP8_NAME)].bytes, 2 * m.vocab);
                 assert_eq!((l.fields[CAST_CS].bytes, l.fields[CAST_SA].bytes), (4, 4));
-                // (DSpine scores its candidates from BF16 rows of its own)
                 let own = l.fields.get("ds_W_lm").map_or(0, |f| f.bytes);
+                assert_eq!(own, if spine == Some(false) { 2 * m.hidden * m.vocab } else { 0 });
+                assert_eq!(before.fields.contains_key("ds_W_lmd_f8"), spine == Some(true));
+                assert!(!l.fields.keys().any(|k| k.starts_with("ds_W_lmd")));
+                if spine == Some(true) {
+                    // (the matrix once, and a channel table for the drafter's own cast: neither copy)
+                    assert_eq!(l.fields["#table.ds_D5_xin_sa.W_lm8"].bytes, 2 * m.vocab);
+                    assert!(l.bytes < before.bytes - 2 * m.hidden * m.vocab + (24 << 20), "{} of {}", l.bytes, before.bytes);
+                }
                 // (half the matrix goes; the scales, the cast rows and the f32 scores of the widest step come)
                 assert!(l.bytes - own < before.bytes - m.hidden * m.vocab + (24 << 20), "{} of {}", l.bytes, before.bytes);
                 let mut lib = if built.is_some() { Library::new() } else { Library::unread() };

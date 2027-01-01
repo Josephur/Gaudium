@@ -4,6 +4,9 @@
 //! Hardware-free: names a nonexistent card control node and never opens a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::fp8_pack;
 use gaudium::engine::load_formats::{self, Cache, Kind, Shape, Support, Weights};
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
@@ -11,7 +14,7 @@ use gaudium::engine::{DirectLoad, EngineConfig};
 use gaudium::model_spec::ModelFamily;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use gaudium_base::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const QWEN3: &str = r#"{
@@ -76,7 +79,7 @@ impl Scratch {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.0)
@@ -111,7 +114,7 @@ fn s(p: &Path) -> &str {
 ///   for both 1 model and 2 models.
 /// - `--busy-wait` is accepted with a one-line notice on `--serve`, `serve`, `--generate`, `run`
 ///   for both 1 model and 2 models.
-/// - `--prefix-park-gb` / `--prefix-park-rows` / `--prefix-park-copy` are accepted on `--serve` / `serve`
+/// - `--prefix-park-gb` / `--prefix-park-rows` are accepted on `--serve` / `serve`
 ///   for both 1 model and 2 models, and refused by name on `--generate` / `run`.
 /// - `--nic-firmware` and `--mme-firmware` are refused by name with `--direct-nic` / `--q4-direct-nic`
 ///   (and `--steer` needs no firmware) on both 1 model and 2 models (`--serve` and `--generate`).
@@ -381,6 +384,29 @@ fn old_checks_of_the_card_name_their_replacement() {
     ] {
         let said = f.stderr(args);
         assert!(expected.iter().all(|part| said.contains(part)) && !said.contains("unknown or incomplete"), "{args:?}: {said}");
+    }
+}
+
+/// #1074: three replays of files that no build records are gone, from the help too. The replays beside them stay.
+#[test]
+fn removed_qwen4_replays_are_refused_and_not_in_the_help() {
+    let f = Scratch::new("removed-replays");
+    let help = f.run(&["--help-all"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout).into_owned() + &String::from_utf8_lossy(&help.stderr);
+    for args in [
+        &["--q4-direct-w12", "capture"][..],
+        &["--q4-direct-hot", "capture", "model"],
+        &["--q4-direct-hc", "capture", "model", "kernels", "h6"],
+    ] {
+        let said = f.stderr(args);
+        assert!(said.contains(&format!("unknown or incomplete command '{}'", args[0])), "{args:?}: {said}");
+        assert!(!help.contains(args[0]), "{} is in the help", args[0]);
+    }
+    for kept in ["--q4-direct-experts", "--q4-direct-dag", "--q4-v5-experts", "--q4-v5-readout"] {
+        let said = f.stderr(&[kept]);
+        assert!(said.contains("direct replay requires the capture and arguments"), "{kept}: {said}");
+        assert!(help.contains(kept), "{kept} is not in the help");
     }
 }
 
@@ -672,7 +698,7 @@ fn server_setup_prints_notices_and_configures_prefix_parking() {
             "2048",
         ];
         args.extend_from_slice(&mode);
-        let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+        let out = Command::new(bin_path::gaudium())
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &f.0)

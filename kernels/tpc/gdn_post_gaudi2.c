@@ -85,8 +85,16 @@ __local__ float64 RV[32];   // a kernel that uses special functions has 16 KB of
 __local__ bfloat128 B0[16]; // 4 KB + 8 KB RV = 12 KB static VLM; splits head pair so neither pass spills VRF
 #endif
 #endif
+// -DSCALED (with DECODE, FP8_OUT): qkvz is a raw FP8 product and `rs` {Z} its BF16 scale per channel, as in gdn_prep_dec_gaudi2.c.
+#ifdef SCALED
+#define RS tensor rs,
+#define LDZ(c_, s_) v_bf16_mul_b(v_bf16_ld_tnsr_b(c_, qkvz), s_)
+#else
+#define RS
+#define LDZ(c_, s_) v_bf16_ld_tnsr_b(c_, qkvz)
+#endif
 #ifdef FP8_OUT
-void main(tensor o, tensor qkvz, tensor norm_w, tensor cs, tensor core, int T, int flags)
+void main(tensor o, tensor qkvz, tensor norm_w, tensor cs, RS tensor core, int T, int flags)
 #else
 void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
 #endif
@@ -118,6 +126,9 @@ void main(tensor o, tensor qkvz, tensor norm_w, tensor core, int T, int flags)
     // Two LUT passes per 16-row tile so rsqrt and sigmoid never thrash the single TPC LUT table.
     for (int hp = idx[0]; hp < idx[0] + isz[0]; ++hp) {
         const int h0 = 2 * hp, h1 = 2 * hp + 1;
+#ifdef SCALED
+        const bfloat128 rs0 = v_bf16_ld_tnsr_b((int5){GDN_Z_BASE + 128 * h0, 0, 0, 0, 0}, rs), rs1 = v_bf16_ld_tnsr_b((int5){GDN_Z_BASE + 128 * h1, 0, 0, 0, 0}, rs);
+#endif
         for (int tb = 0; tb < T; tb += 16) {
             const int te = tb + 16 < T ? tb + 16 : T;
             for (int p = 0; p < 2; ++p) {
@@ -136,7 +147,7 @@ ROW_LOOP
                 float64 oa0 = v_f32_ld_tnsr_b(oc0, o); oc0[0] = 64; float64 ob0 = v_f32_ld_tnsr_b(oc0, o);
                 float64 r0 = RV[t - tb];
                 int5 zc0 = {GDN_Z_BASE + 128 * h0, t, 0, 0, 0};
-                float128 z0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc0, qkvz));
+                float128 z0 = v_convert_bf16_to_f32_all_b(LDZ(zc0, rs0));
                 float128 res0;
                 res0.v1 = (oa0 * r0) * wa * GATE(z0.v1);
                 res0.v2 = (ob0 * r0) * wb * GATE(z0.v2);
@@ -148,7 +159,7 @@ ROW_LOOP
                 float64 oa1 = v_f32_ld_tnsr_b(oc1, o); oc1[0] = 64; float64 ob1 = v_f32_ld_tnsr_b(oc1, o);
                 float64 r1 = RV[16 + (t - tb)];
                 int5 zc1 = {GDN_Z_BASE + 128 * h1, t, 0, 0, 0};
-                float128 z1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zc1, qkvz));
+                float128 z1 = v_convert_bf16_to_f32_all_b(LDZ(zc1, rs1));
                 float128 res1;
                 res1.v1 = (oa1 * r1) * wa * GATE(z1.v1);
                 res1.v2 = (ob1 * r1) * wb * GATE(z1.v2);

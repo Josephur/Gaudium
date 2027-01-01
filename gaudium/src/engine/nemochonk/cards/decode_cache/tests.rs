@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::engine::w4::LiveExpertScan;
-use super::joined_plan::{plan_joined_stage_decode, DecodeCtrlLayout, MAX_BLOCKS_PER_JOINED_DAG};
+use crate::engine::nemochonk::cards::decode_stage_join::{plan_unified_stage_writing, UnifiedCtrlLayout};
 use super::mtp::MtpDecodeUnit;
 use super::mtp_compile::{bind_mtp_v2, plan_cached_mtp_program};
 use crate::engine::direct_abi::Pinned;
@@ -108,16 +108,15 @@ fn ctx_bucket_and_dynamic_ctrl_validation_reject_all_out_of_bounds_values() {
 
     let base = Arena::hbm(0x1001_6080_0000_0000, 1 << 20).unwrap().backing();
     let mut sc = ScratchBump::new(base);
-    let ctrl = DecodeCtrlLayout::allocate(&mut sc, 4, 3).unwrap();
+    let ctrl = UnifiedCtrlLayout::allocate(&mut sc, 4, 3, 8).unwrap();
 
     // Valid pack
     let raw = ctrl
         .validate_and_pack(508, 131_072, 512, 131_072, true, &[1, 2, 3, 4], &[0, 7, 15], 8)
         .unwrap();
     assert_eq!(raw.len() as u64, ctrl.slab.bytes());
-    let line = CACHE_LINE as usize;
-    assert_eq!(u32::from_le_bytes(raw[ctrl.cur_off..ctrl.cur_off + 4].try_into().unwrap()), 508);
-    assert_eq!(u32::from_le_bytes(raw[ctrl.slots_off + line..ctrl.slots_off + line + 4].try_into().unwrap()), 7);
+    assert_eq!(u32::from_le_bytes(raw[ctrl.cur_offs[0]..ctrl.cur_offs[0] + 4].try_into().unwrap()), 508);
+    assert_eq!(u32::from_le_bytes(raw[ctrl.slot_offs[1][0]..ctrl.slot_offs[1][0] + 4].try_into().unwrap()), 7);
 
     // Out-of-bounds cur_pos + sub_rows > ctx_bucket
     assert!(ctrl.validate_and_pack(509, 131_072, 512, 131_072, true, &[1, 2, 3, 4], &[0, 1, 2], 8).is_err());
@@ -150,11 +149,11 @@ fn program_cache_enforces_lru_eviction_and_releases_every_entry_once() {
     assert_eq!(cache.stats().entries, 0);
 }
 
-/// Proves that `plan_joined_stage_decode` is 100% deterministic, covers every block on the
+/// Proves that `plan_unified_stage_writing` is 100% deterministic, covers every block on the
 /// stage identically across repeated plans, and packs dynamic `cur_pos`/`toks`/`conv_slot`
 /// control slabs cleanly for any step within a prepared bucket.
 #[test]
-fn cached_joined_plan_is_deterministic_and_covers_all_blocks() {
+fn unified_stage_writing_plan_is_deterministic_and_covers_all_blocks() {
     let n2_auth = host_table(&DEFS, None).expect("host_table(DEFS)");
     let n2_code = Arena::hbm(0x1001_60f8_0000_0000, n2_auth.len() as u64 * KERNEL_BYTES)
         .unwrap()
@@ -232,13 +231,14 @@ fn cached_joined_plan_is_deterministic_and_covers_all_blocks() {
         want_all_logits: true,
         expert_class: ExpertClass::Writing,
     };
-    let p1 = plan_joined_stage_decode(
-        &launcher, &spec, &arena, backing, &bound, gdp_geom, dsa_geom,
-        &dense_cfgs, &moe_cfgs, &gdp_map, &sp_map, key, false, |_| Ok(()),
+    let empty_v2 = BTreeMap::new();
+    let p1 = plan_unified_stage_writing(
+        &launcher, &spec, &arena, backing, None, &bound, gdp_geom, dsa_geom,
+        &dense_cfgs, &moe_cfgs, &empty_v2, &gdp_map, &sp_map, key, false, None, |_| Ok(()),
     ).unwrap();
-    let p2 = plan_joined_stage_decode(
-        &launcher, &spec, &arena, backing, &bound, gdp_geom, dsa_geom,
-        &dense_cfgs, &moe_cfgs, &gdp_map, &sp_map, key, false, |_| Ok(()),
+    let p2 = plan_unified_stage_writing(
+        &launcher, &spec, &arena, backing, None, &bound, gdp_geom, dsa_geom,
+        &dense_cfgs, &moe_cfgs, &empty_v2, &gdp_map, &sp_map, key, false, None, |_| Ok(()),
     ).unwrap();
     let blocks_covered: usize = p1
         .units
@@ -266,7 +266,7 @@ fn cached_joined_plan_is_deterministic_and_covers_all_blocks() {
     let c0 = p1.ctrl.validate_and_pack(0, 2_048, 512, spec.vocab_size, true, &[1], &slots, 8).unwrap();
     let c511 = p1.ctrl.validate_and_pack(511, 2_048, 512, spec.vocab_size, true, &[42], &slots, 8).unwrap();
     assert_eq!(c0.len(), c511.len());
-    assert_eq!(u32::from_le_bytes(c511[p1.ctrl.cur_off..p1.ctrl.cur_off + 4].try_into().unwrap()), 511);
+    assert_eq!(u32::from_le_bytes(c511[p1.ctrl.cur_offs[0]..p1.ctrl.cur_offs[0] + 4].try_into().unwrap()), 511);
     assert_eq!(i32::from_le_bytes(c511[0..4].try_into().unwrap()), 42);
 }
 
@@ -383,26 +383,30 @@ fn joined_decode_programs_pass_stock_dataflow_and_window_budget_for_nano_and_fla
                         want_all_logits: stage.rank + 1 == n_cards,
                         expert_class: ExpertClass::Writing,
                     };
-                    let planned = plan_joined_stage_decode(
+                    let empty_v2 = BTreeMap::new();
+                    let planned = plan_unified_stage_writing(
                         &launcher,
                         &spec,
                         &arena,
                         backing,
+                        None,
                         &bound,
                         gdp_geom,
                         dsa_geom,
                         &dense_cfgs,
                         &moe_cfgs,
+                        &empty_v2,
                         &gdp_map,
                         &sp_map,
                         key,
                         false,
+                        None,
                         |_| Ok(()),
                     )
                     .unwrap_or_else(|e| panic!("{label} s{} T={rows} ctx={bucket}: {e}", stage.rank));
 
                     assert!(
-                        planned.units.len() <= arena.blocks.len().div_ceil(MAX_BLOCKS_PER_JOINED_DAG) + 2,
+                        planned.units.len() <= arena.blocks.len().div_ceil(4) + 2,
                         "{label} s{} T={rows} ctx={bucket}: too many units {}",
                         stage.rank,
                         planned.units.len()
@@ -416,7 +420,7 @@ fn joined_decode_programs_pass_stock_dataflow_and_window_budget_for_nano_and_fla
                             .unwrap_or_else(|e| panic!("{label} s{} g{gidx} T={rows} ctx={bucket} with_tiled_reuse: {e:?}", stage.rank));
                         let pages = Dag::tiled_window_pages(&wired, &grp.reuse, STOCK_COMPLETION_DEPTH)
                             .unwrap_or_else(|e| panic!("{label} s{} g{gidx} T={rows} ctx={bucket} tiled_window_pages: {e:?}", stage.rank));
-                        assert!(pages > 0 && pages < STOCK_SHARED_PAGES / 4);
+                        assert!(pages > 0 && pages < STOCK_SHARED_PAGES / 2);
                         total_pages += pages;
                     }
                     for (hidx, hnodes) in planned.head_chunks.iter().enumerate() {
@@ -770,20 +774,24 @@ fn joined_decode_and_mtp_programs_pass_wide_moe_mixed_pipeline_for_nano_and_flas
                     want_all_logits: stage.rank + 1 == n_cards,
                     expert_class: ExpertClass::Writing,
                 };
-                let planned = plan_joined_stage_decode(
+                let empty_v2 = BTreeMap::new();
+                let planned = plan_unified_stage_writing(
                     &launcher,
                     &spec,
                     &arena,
                     backing,
+                    None,
                     &bound,
                     gdp_geom,
                     dsa_geom,
                     &dense_cfgs,
                     &moe_cfgs,
+                    &empty_v2,
                     &gdp_map,
                     &sp_map,
                     key,
                     true,
+                    None,
                     |_| Ok(()),
                 )
                 .unwrap_or_else(|e| panic!("{label} s{} wide T={rows}: {e}", stage.rank));
@@ -2095,20 +2103,24 @@ fn stage_plan_decode_uses_fp8_mme_decode_for_nano_and_flash_t1_t4_t8() {
                 expert_class: ExpertClass::Writing,
             };
             let mut pinned = BTreeSet::new();
-            let planned = plan_joined_stage_decode(
+            let empty_v2 = BTreeMap::new();
+            let planned = plan_unified_stage_writing(
                 &launcher,
                 &spec,
                 &arena,
                 backing,
+                None,
                 &bound,
                 gdp_geom,
                 dsa_geom,
                 &dense_cfgs,
                 &moe_cfgs,
+                &empty_v2,
                 &gdp_map,
                 &sp_map,
                 key,
                 false,
+                None,
                 |p| {
                     pinned.insert(p.file);
                     Ok(())

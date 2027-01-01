@@ -4,6 +4,9 @@
 //! names another command. Stop at an unknown option before any model load.
 //! A command is named where its own parser reads an option, so options may
 //! stand before it. Help reads no input, writes no file and sets nothing up.
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
@@ -14,7 +17,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 fn command(args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+    let mut command = Command::new(bin_path::gaudium());
     command
         .args(args)
         .env_remove("GAUDIUM_MODEL")
@@ -684,6 +687,10 @@ fn task_help_is_focused_and_keeps_the_operator_reference_discoverable() {
         for front in [
             &["--mind-reader"][..],
             &["--mind-reader", "auto"],
+            &["--mind-reader", "on"],
+            &["--mind-reader", "off"],
+            &["--mind-reader", "first=on"],
+            &["--mind-reader", "first=off"],
             &["--mind-reader", "./serve"],
             &["--mind-reader", "first=run"],
         ] {
@@ -1136,6 +1143,15 @@ fn tasks_select_the_direct_engine_of_the_checkpoint() {
     assert_refused(
         &["run", "--model", model.path(), "--kernels=absent", "--h6=absent", "--g4-direct-check"],
         "--g4-direct-check requires --g4-direct",
+    );
+    // `--mind-reader off` asks no NIC tap, while an unknown `<model id>=...` on `serve` is refused.
+    assert_refused(
+        &["--mind-reader", "off", "run", "--model", model.path(), "--kernels=absent", "--h6=absent", "--kv-scales=absent"],
+        "reads no K/V scale table",
+    );
+    assert_refused(
+        &["--mind-reader", "typo=off", "serve", "--mock-engine", "--kernels", model.path(), "--model", &format!("real={}", model.path())],
+        "unknown model alias 'typo'",
     );
 }
 

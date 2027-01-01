@@ -1,0 +1,14 @@
+{
+ "about": "The Qwen3 family at the longest prompt of each model, with the output layer in BF16 and in FP8, one slot. Read by tools/bench/max_context.py, which certifies nothing but these loads.",
+ "reply": 160,
+ "loads": {
+  "q38-bf16-dspine-fp8": {"model": "q38", "checkpoint": "Qwen3.8-27B-FP8", "context": 262144, "weights": "FP8", "cache": "BF16 keys, FP8 values", "head": "BF16", "drafter": "DSpine", "draft_checkpoint": "Qwen3.8-27B-DSpine-b16", "draft_format": "FP8"},
+  "q38-fp8-dspine-fp8": {"model": "q38", "checkpoint": "Qwen3.8-27B-FP8", "context": 262144, "weights": "FP8", "cache": "BF16 keys, FP8 values", "head": "FP8", "drafter": "DSpine", "draft_checkpoint": "Qwen3.8-27B-DSpine-b16", "draft_format": "FP8"},
+  "q36-bf16-dflash2-bf16": {"model": "q36", "checkpoint": "Qwen3.6-35B-A3B-FP8", "context": 262144, "weights": "FP8", "cache": "BF16", "head": "BF16", "drafter": "DFlash2", "draft_checkpoint": "Qwen3.6-35B-A3B-DFlash2", "draft_format": "BF16"},
+  "q36-fp8-dflash2-bf16": {"model": "q36", "checkpoint": "Qwen3.6-35B-A3B-FP8", "context": 262144, "weights": "FP8", "cache": "BF16", "head": "FP8", "drafter": "DFlash2", "draft_checkpoint": "Qwen3.6-35B-A3B-DFlash2", "draft_format": "BF16"},
+  "q3b-bf16-dspine-fp8": {"model": "q3b", "checkpoint": "Qwen3-8B", "context": 40960, "weights": "FP8", "cache": "BF16 keys, FP8 values", "head": "BF16", "drafter": "DSpine", "draft_checkpoint": "Qwen3-8B-DSpine-b16", "draft_format": "FP8"},
+  "q3b-fp8-dspine-fp8": {"model": "q3b", "checkpoint": "Qwen3-8B", "context": 40960, "weights": "FP8", "cache": "BF16 keys, FP8 values", "head": "FP8", "drafter": "DSpine", "draft_checkpoint": "Qwen3-8B-DSpine-b16", "draft_format": "FP8"},
+  "q3b-bf16-dspine-bf16": {"model": "q3b", "checkpoint": "Qwen3-8B", "context": 40960, "weights": "FP8", "cache": "BF16 keys, FP8 values", "head": "BF16", "drafter": "DSpine", "draft_checkpoint": "Qwen3-8B-DSpine-b16", "draft_format": "BF16"},
+  "q3b-fp8-dspine-bf16": {"model": "q3b", "checkpoint": "Qwen3-8B", "context": 40960, "weights": "FP8", "cache": "BF16 keys, FP8 values", "head": "FP8", "drafter": "DSpine", "draft_checkpoint": "Qwen3-8B-DSpine-b16", "draft_format": "BF16"}
+ }
+}

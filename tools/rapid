@@ -10,7 +10,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
-from rapid_lib import adapter, facts, kernels, live, orders, plans, results, scope
+from rapid_lib import adapter, facts, kernels, live, orders, plans, promote, results, scope
 
 
 def parser():
@@ -58,7 +58,7 @@ Set GAUDIUM_DIRECT_PLANNER to a trusted Direct planner executable to check custo
             a.add_argument("--replay", nargs="?", const=True, metavar="TOKENS|max", help="print the built-in list of a replay instead: "
                            "orders only, no switch candidates. The same list suits a timed screen, so one file can go through both")
             a.add_argument("--model", choices=plans.MODELS, default="nano")
-            a.add_argument("--cards", type=int, choices=range(1,9), default=1, help="include pipeline examples for multi-tile prefill")
+            a.add_argument("--cards", type=int, choices=range(1,9), default=None, help="include pipeline examples for multi-tile prefill (default 1, or 4 with --model flash)")
             a.formatter_class=argparse.RawDescriptionHelpFormatter
             a.epilog="""Save the list, edit it, then pass it to run or next with --variants FILE.
 Every entry needs a unique id. The control is automatic.
@@ -140,8 +140,8 @@ Use order, kernel or changes to generate lists for code experiments."""
                            help="runner binary to build (default: rapid-stage)")
         if name == "kernel":
             a.add_argument("target", help="original filename, for example gdp_gate_gaudi2.o")
-            a.add_argument("sources", nargs="+", help="one or more alternative .c implementations")
-            a.add_argument("--sweep", help="compile one source for each selector, for example UNROLL=1,2,4")
+            a.add_argument("sources", nargs="+", help="one or more alternative .c or .s implementations")
+            a.add_argument("--sweep", help="compile one .c source for each selector, for example UNROLL=1,2,4")
             a.add_argument("--out", required=True, help="new output directory for objects, source and manifest")
         if name == "changes":
             a.add_argument("--active", metavar="TSV", help="only rebuild targets used in this kernels-NNN.tsv control capture")
@@ -187,10 +187,14 @@ Use order, kernel or changes to generate lists for code experiments."""
     a.add_argument("session", help="session ID printed by run")
     lv = cmds.add_parser("live", help="open-ended single-candidate live card session (one command in, one JSON line out)")
     lcmds = lv.add_subparsers(required=True, dest="live_cmd")
-    ls = lcmds.add_parser("start", help="start a live resident Nano session on a dedicated yielding card")
-    ls.add_argument("--model", type=str.lower, choices=("nano",), default="nano")
+    ls = lcmds.add_parser("start", help="start a live resident session (1..8 cards on nano/flash, 1 card on all other Direct models)")
+    ls.add_argument("--model", type=str.lower, choices=plans.MODELS, default=None,
+                    help="model selector (all Direct models; defaults to nano for 1..3 cards and flash for 4..8)")
+    ls.add_argument("--cards", type=int, choices=range(1, 9), default=None,
+                    help="workers in the same grant, 1..8 on nano/flash (default 1, or 4 with --model flash); 1 on single-card families")
     ls.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
-    ls.add_argument("--context", type=int, default=8192)
+    ls.add_argument("--context", type=int, default=None,
+                    help="context (default 4096 on gemma4/inkling2/qwen4, 8192 elsewhere)")
     ls.add_argument("--reserve-mib", default="auto")
     ls.add_argument("--prompt", choices=("a", "b", "ab", "stream"), default="stream")
     ls.add_argument("--idle", type=int, default=900, help="idle silence cutoff in seconds, 1..900 (default 900)")
@@ -199,14 +203,14 @@ Use order, kernel or changes to generate lists for code experiments."""
     ls.add_argument("--prepare-only", action="store_true")
     ls.add_argument("--reload", action="store_true", help="automatically reload after clean queue yields (exit 75/143) when health passes")
     lc = lcmds.add_parser("check", help="off-card TPC assembly audit (spills, NOPs, set_indx, .text size, loop depth, Small-VLM)")
-    lc.add_argument("specs", nargs="*", metavar="TARGET.o:SOURCE.c",
-                    help="one or more TARGET.o:SOURCE.c kernel edits to compile and audit off card")
-    lc.add_argument("--kernel", "-k", action="append", default=[], metavar="TARGET.o:SOURCE.c",
-                    help="additional TARGET.o:SOURCE.c kernel spec (repeatable)")
+    lc.add_argument("specs", nargs="*", metavar="TARGET.o:SOURCE",
+                    help="one or more TARGET.o:SOURCE kernel edits (.c or .s) to compile and audit off card")
+    lc.add_argument("--kernel", "-k", action="append", default=[], metavar="TARGET.o:SOURCE",
+                    help="additional TARGET.o:SOURCE kernel spec (repeatable)")
     lc.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
                     help="extra -D compiler define(s)")
     lc.add_argument("--engine", help="engine revision for kernel headers and recipes")
-    lc.add_argument("--save-asm", metavar="PATH", help="save generated .s assembly to this file or directory")
+    lc.add_argument("--save-asm", metavar="PATH", help="save the assembly generated from .c sources to this file or directory")
     lc.add_argument("--json", action="store_true", help="print machine-readable JSON audit summary")
     for name, help_text in (
         ("workload", "set phase, prefix, rows, prompt and control cadence on a live session"),
@@ -222,6 +226,7 @@ Use order, kernel or changes to generate lists for code experiments."""
             la.add_argument("--prefix", type=int)
             la.add_argument("--rows", type=int)
             la.add_argument("--tile", type=int)
+            la.add_argument("--pipeline", type=int, help="multi-card prefill tiles in flight (1..min(cards, rows/tile); NemoChonk only)")
             la.add_argument("--chain", dest="chain", action="store_true", default=None)
             la.add_argument("--no-chain", dest="chain", action="store_false")
             la.add_argument("--time", dest="time", action="store_true", default=None)
@@ -230,23 +235,44 @@ Use order, kernel or changes to generate lists for code experiments."""
             la.add_argument("--control-every", type=int, default=5)
             la.add_argument("--prompt-path", help="optional real prompt file on the card host for held-out or custom checks")
             la.add_argument("--context", type=int, default=1 << 20, help="context upper bound for offline validation")
+        elif name == "control":
+            la.add_argument("--samples", type=int, help="warm samples for this control check, 2..20 (defaults to workload samples)")
         elif name == "try":
-            la.add_argument("--id", required=True, help="unique candidate identifier")
+            la.add_argument("candidate_id", nargs="?", help="unique candidate identifier (optional if --id is given)")
+            la.add_argument("--id", help="unique candidate identifier (optional if positional candidate_id is given)")
             la.add_argument("--tile", type=int)
+            la.add_argument("--pipeline", type=int, help="multi-card prefill tiles in flight (1..min(cards, rows/tile); NemoChonk only)")
             la.add_argument("--chain", dest="chain", action="store_true", default=None)
             la.add_argument("--no-chain", dest="chain", action="store_false")
             la.add_argument("--time", dest="time", action="store_true", default=None)
             la.add_argument("--no-time", dest="time", action="store_false")
             la.add_argument("--priority", help='JSON priority weights, e.g. \'{"matrix":128}\'')
             la.add_argument("--order", help="path to a checked .order TSV file")
-            la.add_argument("--kernel", action="append", metavar="TARGET:PATH",
-                            help="replacement kernel TARGET.o:SOURCE.c or TARGET.o:OBJECT.o (repeatable)")
+            la.add_argument("-k", "--kernel", action="append", metavar="TARGET:PATH|TARGET=PATH",
+                            help="replacement kernel TARGET.o:PATH or TARGET.o=PATH (.c or .s source or .o object, repeatable)")
             la.add_argument("--define", action="append", default=[], metavar="KEY=VAL",
                             help="extra -D compiler define(s) when --kernel names a .c source")
-            la.add_argument("--engine", help="engine revision for compiling .c kernels")
+            la.add_argument("--engine", help="engine revision for compiling .c and .s kernels")
             la.add_argument("--samples", type=int)
             la.add_argument("--force", action="store_true", help="re-measure even if program signature matches an earlier try")
             la.add_argument("--force-control", action="store_true", help="run a paired control check immediately after this try")
+            la.add_argument("--phase", dest="wrong_phase", help=argparse.SUPPRESS)
+            la.add_argument("--prefix", dest="wrong_prefix", help=argparse.SUPPRESS)
+            la.add_argument("--rows", dest="wrong_rows", help=argparse.SUPPRESS)
+        elif name == "stop":
+            la.add_argument("--ledger", help="optional path to client-ledger.jsonl for stop-time winner promotion guidance")
+    lexp = lcmds.add_parser("export-kernels", help="export verified winning kernel objects, sources, SHA256SUMS, and MANIFEST.md")
+    lexp.add_argument("session", help="live session ID, session directory, or client-ledger.jsonl path")
+    lexp.add_argument("selector", help="try sequence number (e.g. 12) or candidate id")
+    lexp.add_argument("out", help="output directory for exported .o files, sources, SHA256SUMS, and MANIFEST.md")
+    lexp.add_argument("--force", action="store_true", help="allow exporting a non-exact try or overwriting a non-empty directory")
+    lexp.add_argument("--json", action="store_true", help="print machine-readable export summary")
+    lpro = lcmds.add_parser("promote", help="copy winning .c or .s kernel sources into a worktree and update Rust pins + direct_sources.txt")
+    lpro.add_argument("session", help="live session ID, session directory, or client-ledger.jsonl path")
+    lpro.add_argument("selector", help="try sequence number (e.g. 12) or candidate id")
+    lpro.add_argument("worktree", help="target Gaudium worktree directory")
+    lpro.add_argument("--force", action="store_true", help="allow promoting despite source hash drift or non-exact status (debugging only)")
+    lpro.add_argument("--json", action="store_true", help="print machine-readable promotion summary")
     return p
 
 
@@ -375,11 +401,15 @@ def main():
             print(exe)
         return 0
     if args.cmd == "init":
-        rows = args.rows if args.rows is not None else (1024 if args.phase == "prefill" else 1)
+        args.cards = args.cards if args.cards is not None else plans.default_cards(args.model)
+        rows = args.rows if args.rows is not None else plans.default_rows(args.phase, args.model)
+        served = plans.baseline_option(args.baseline)
         if args.model in plans.DIRECT:
+            if served:
+                raise ValueError(f"{args.model} takes its control from the engine. Remove --baseline")
             if args.cards != 1 or (args.phase == "decode" and rows != 1) or rows > plans.DIRECT[args.model][1]:
                 raise ValueError("use one card, a single decode row and prefill within the model context")
-        control = plans.baseline_option(args.baseline).get(args.phase)
+        control = served.get(args.phase)
         usual = (6 if args.model in plans.WINDOWS else 2) if args.replay else 20
         items = plans.defaults(args.phase, rows, args.count if args.count is not None else usual, args.cards, args.model, control,
                                not args.replay)
@@ -391,12 +421,19 @@ def main():
         return 0
     if args.cmd == "live":
         if args.live_cmd == "start":
-            plans.bounded("context", args.context, 1024, 1 << 20)
-            if args.context % 1024:
-                raise ValueError("context must be a multiple of 1024")
-            plans.bounded("idle", args.idle, 1, 900)
-            if args.reserve_mib != "auto":
-                plans.bounded("reserve-mib", int(args.reserve_mib), 0, 16384)
+            resolved = live.resolve_live_start(
+                model=args.model,
+                cards=args.cards,
+                context=args.context,
+                kv=args.kv,
+                reserve_mib=args.reserve_mib,
+                idle=args.idle,
+            )
+            args.model = resolved["model"]
+            args.cards = resolved["cards"]
+            args.context = resolved["context"]
+            args.kv = resolved["kv"]
+            args.reserve_mib = resolved["reserve_mib"]
             facts_path = facts.default_path(adapter.ROOT)
             if facts_path.is_file():
                 print(facts.startup_banner(facts_path), flush=True)
@@ -404,7 +441,7 @@ def main():
         if args.live_cmd == "check":
             raw_specs = [*args.specs, *args.kernel]
             if not raw_specs:
-                raise ValueError("provide at least one TARGET.o:SOURCE.c kernel to check")
+                raise ValueError("provide at least one TARGET.o:SOURCE.c or .s kernel to check")
             tree = Path(adapter.git(adapter.ROOT, "rev-parse", "--show-toplevel").decode().strip())
             defaults = site(argparse.Namespace(cmd="defaults"), None) if (local_tools() / "rapid-site").is_file() else {}
             rev = adapter.revision(tree, args.engine or defaults.get("engine", "HEAD"))
@@ -428,12 +465,35 @@ def main():
                 for rep in reports:
                     print(live.format_check_report(rep))
             return 0 if all(r["ok"] for r in reports) else 1
+        if args.live_cmd in ("export-kernels", "promote"):
+            src = Path(args.session)
+            sid = args.session if promote.SESSION_RE.fullmatch(args.session) else ""
+            if not src.exists() and sid:
+                src = Path(site(argparse.Namespace(cmd="locate", session=args.session), None)["folder"])
+            if args.live_cmd == "export-kernels":
+                rep = promote.export_kernels(src, args.selector, args.out, force=args.force, session_id=sid)
+                if args.json:
+                    print(json.dumps(rep, separators=(",", ":")))
+                else:
+                    print(f"Exported {len(rep['kernels'])} kernel(s) from try `{rep['id']}` (seq {rep['seq']}) to {rep['out_dir']}")
+                    print(f"  Manifest:   {rep['manifest']}")
+                    print(f"  SHA256SUMS: {rep['sha256sums']}")
+                    print(f"  Next: tools/rapid live promote {sid or src} {rep['seq'] if rep['seq'] is not None else rep['id']} <worktree>")
+                return 0
+            helper = local_tools() / "rapid-compile"
+            compiler = helper if helper.is_file() else None
+            rep = promote.promote_try(src, args.selector, args.worktree, compiler=compiler, force=args.force, session_id=sid)
+            if args.json:
+                print(json.dumps(rep, separators=(",", ":")))
+            else:
+                print(promote.format_promote_report(rep))
+            return 0
         target = args.target
         is_sock = "/" in target or target.endswith(".sock") or Path(target).is_socket()
         if args.live_cmd == "status":
             req = {"cmd": "status"}
         elif args.live_cmd == "control":
-            req = {"cmd": "control"}
+            req = live.build_control_request(samples=args.samples)
         elif args.live_cmd == "stop":
             req = {"cmd": "stop"}
         elif args.live_cmd == "workload":
@@ -442,6 +502,7 @@ def main():
                 prefix=args.prefix,
                 rows=args.rows,
                 tile=args.tile,
+                pipeline=args.pipeline,
                 chain=args.chain,
                 time=args.time,
                 samples=args.samples,
@@ -450,6 +511,16 @@ def main():
                 context=args.context,
             )
         elif args.live_cmd == "try":
+            if any(x is not None for x in (args.wrong_phase, args.wrong_prefix, args.wrong_rows)):
+                raise ValueError(
+                    "--phase, --prefix, and --rows belong on 'tools/rapid live workload <SID> <phase> --prefix N --rows R', "
+                    "not 'live try'; set the workload first, then run 'live try'"
+                )
+            if args.id and args.candidate_id and args.id != args.candidate_id:
+                raise ValueError(f"conflicting candidate IDs: positional {args.candidate_id!r} vs --id {args.id!r}")
+            try_id = args.id or args.candidate_id
+            if not try_id:
+                raise ValueError("provide a candidate id either positionally ('live try <SID> <id> ...') or with --id <id>")
             order_sha, order_path = (live.prepare_order(args.order) if args.order else (None, None))
             kernel_specs = []
             if args.kernel:
@@ -467,8 +538,9 @@ def main():
                     else:
                         kernel_specs.append(live.compile_kernel(tree, rev, k_target, k_path, cache_dir, compiler=compiler, defines=defines))
             req = live.build_try_request(
-                args.id,
+                try_id,
                 tile=args.tile,
+                pipeline=args.pipeline,
                 chain=args.chain,
                 time=args.time,
                 priority=args.priority,
@@ -482,10 +554,40 @@ def main():
         if is_sock:
             reply = live.send(target, req)
             reply = live.enrich_ledger_entry(reply, req)
+            if args.live_cmd == "stop":
+                ledger_cand = Path(args.ledger) if getattr(args, "ledger", None) else Path(target).parent / "client-ledger.jsonl"
+                if ledger_cand.is_file():
+                    leaders, guide = live.stop_promotion_summary(ledger_cand, session_id=reply.get("session", ""))
+                    if leaders:
+                        reply["leaders"] = leaders
+                        print(guide, file=sys.stderr)
             print(json.dumps(reply, separators=(",", ":")))
             return 0 if reply.get("ok") else 1
         args.payload = req
-        return site(args, "-")
+        rc = site(args, "-")
+        if args.live_cmd == "stop" and rc == 0:
+            ledger_cand = Path(args.ledger) if getattr(args, "ledger", None) else None
+            if ledger_cand is None:
+                if promote.SESSION_RE.fullmatch(target):
+                    try:
+                        located = site(argparse.Namespace(cmd="locate", session=target), None)
+                        if isinstance(located, dict):
+                            if located.get("ledger"):
+                                ledger_cand = Path(located["ledger"])
+                            elif located.get("folder"):
+                                ledger_cand = promote.find_ledger(located["folder"])
+                    except (SystemExit, ValueError, KeyError, OSError, subprocess.CalledProcessError):
+                        ledger_cand = None
+                elif Path(target).is_dir():
+                    try:
+                        ledger_cand = promote.find_ledger(Path(target))
+                    except ValueError:
+                        ledger_cand = None
+            if ledger_cand is not None and ledger_cand.is_file():
+                _, guide = live.stop_promotion_summary(ledger_cand, session_id=target)
+                if guide:
+                    print(guide, file=sys.stderr)
+        return rc
     if args.cmd in ("status","finish","attach","collect","cancel"):
         return site(args, "-")
     if args.cmd == "next":
@@ -498,8 +600,8 @@ def main():
         if args.samples is None and args.replay is None:
             args.samples = loaded.get("samples")
     else:
-        args.cards = args.cards or (4 if args.model == "flash" else 1)
-        args.model = args.model or ("flash" if args.cards >= 4 else "nano")
+        args.cards = args.cards or plans.default_cards(args.model)
+        args.model = args.model or plans.default_model(args.cards)
     if args.cmd == "run":
         most = 90 if args.replay is not None else 25
         if not 12 <= args.minutes <= most:
@@ -526,6 +628,8 @@ def main():
         print(f"{args.model.upper()} on {args.cards} card(s), {weights}{args.kv.upper()} KV, {args.context} context, extra HBM per card {reserve}.", flush=True)
         if args.model == "qwen4":
             print("Qwen4 runs the serving block verifier without a drafter. Defaults to 32 prompt tokens.")
+        elif args.model == "flash" and args.cards == 4 and args.kv == "bf16":
+            print("Flash in Rapid omits the MTP block and runs trunk-only in the 128 MiB common command area (1,024-row tiles). Served four-card Flash keeps MTP resident on the last rank (different last-rank memory and placement inputs): MTP-disabled loads (--draft-model <id>=off) choose the 128 MiB common area at load time, while eligible one-lane loads with active built-in MTP and --draft-head fp8 choose the 224 MiB wide command area at load time (selecting 1,024-row tiles up to 65,536 unread tokens and 4,096-row tiles above 65,536 within that area; a K=0 request on that active-MTP load uses the very same plan as K=3).")
         limits, told = {}, False
         for path in sorted(folder.glob("round-*/plan")):
             lines = path.read_text().splitlines()

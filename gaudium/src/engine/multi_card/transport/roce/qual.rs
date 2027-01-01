@@ -665,7 +665,7 @@ pub fn run_roce_border_qual(args: &[String]) -> Result<(), String> {
     };
 
     let uverbs_accessible =
-        gaudium_card::synapse::preflight::scan_uverbs(Path::new("/dev")).accessible.len();
+        gaudium_card::preflight::scan_uverbs(Path::new("/dev")).accessible.len();
     let override_path = std::env::var_os("SCAL_CFG_OVERRIDE_PATH").ok_or_else(|| {
         "refusing --roce-border-qual: SCAL_CFG_OVERRIDE_PATH must point to pinned compute-net.json or mme-sram-net.json (never silently downgrading to HostMemory)".to_string()
     })?;

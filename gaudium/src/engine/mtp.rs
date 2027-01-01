@@ -119,10 +119,10 @@ pub use crate::engine::shared::drafts::draft_vocab::draft_vocab_ids;
 /// Draft-vocabulary indices `li` (`dims`) -> token ids, as the persistent tensor `name`.
 fn dv_map(gb: &mut GraphBuilder, li: TensorId, dims: &[u64], name: &str, nvd: u64) -> TensorId {
     let n: u64 = dims.iter().product();
-    let tab = gb.get_or_add_persistent_tensor("mtp_dv_ids", SynDataType::Int32, &[1, nvd]);
-    let flat = gb.add_intermediate(format!("{name}_flat"), SynDataType::Int32, &[n]);
+    let tab = gb.get_or_add_persistent_tensor("mtp_dv_ids", DataType::Int32, &[1, nvd]);
+    let flat = gb.add_intermediate(format!("{name}_flat"), DataType::Int32, &[n]);
     gb.op_reshape(format!("{name}_rs"), li, flat);
-    let o2 = gb.add_intermediate(format!("{name}_o2"), SynDataType::Int32, &[1, n]);
+    let o2 = gb.add_intermediate(format!("{name}_o2"), DataType::Int32, &[1, n]);
     gb.add_node(
         "gather_fwd_i32",
         format!("{name}_dvmap"),
@@ -130,7 +130,7 @@ fn dv_map(gb: &mut GraphBuilder, li: TensorId, dims: &[u64], name: &str, nvd: u6
         &[o2],
         crate::graph::ops::as_param_bytes(&crate::graph::ops::GatherParams { axis: 1 }),
     );
-    let out = gb.add_persistent_tensor(name, SynDataType::Int32, dims);
+    let out = gb.add_persistent_tensor(name, DataType::Int32, dims);
     gb.op_reshape(format!("{name}_rs_out"), o2, out);
     out
 }
@@ -144,11 +144,11 @@ fn append_argmax(
     nvd: u64,
 ) -> TensorId {
     if nvd == 0 {
-        let tok = gb.add_persistent_tensor(name, SynDataType::Int32, &[1, t]);
+        let tok = gb.add_persistent_tensor(name, DataType::Int32, &[1, t]);
         gb.op_argmax_bf16(format!("{name}_argmax"), logits, tok, 0);
         return tok;
     }
-    let li = gb.add_persistent_tensor(format!("{name}_li"), SynDataType::Int32, &[1, t]);
+    let li = gb.add_persistent_tensor(format!("{name}_li"), DataType::Int32, &[1, t]);
     gb.op_argmax_bf16(format!("{name}_argmax"), logits, li, 0);
     dv_map(gb, li, &[1, t], name, nvd)
 }
@@ -211,9 +211,9 @@ fn append_draft_mlp(
     } else {
         let gate = add_linear_bf16(gb, h2, "M_W_gate", hid, inter, t, &n("gate"));
         let up = add_linear_bf16(gb, h2, "M_W_up", hid, inter, t, &n("up"));
-        let act = gb.add_persistent_tensor(n("act"), SynDataType::Bf16, &[inter, t]);
+        let act = gb.add_persistent_tensor(n("act"), DataType::Bf16, &[inter, t]);
         gb.op_silu_bf16(n("silu"), gate, act);
-        let m = gb.add_persistent_tensor(n("m"), SynDataType::Bf16, &[inter, t]);
+        let m = gb.add_persistent_tensor(n("m"), DataType::Bf16, &[inter, t]);
         gb.op_mult_bf16(n("mul"), act, up, m);
         let mo = add_linear_bf16(gb, m, "M_W_down", inter, hid, t, &n("mo"));
         add_fused_add_norm(gb, spec, x2, mo, "mtp_w_norm", &n("out"), &n("hfin"), t)
@@ -247,11 +247,11 @@ pub fn append_step_drafter_slots(
     let b = packed_rows(&ones);
     let rows = packed_rows(&ts);
     let table =
-        gb.get_or_add_persistent_tensor("embed_table", SynDataType::Bf16, &[hid, spec.vocab]);
+        gb.get_or_add_persistent_tensor("embed_table", DataType::Bf16, &[hid, spec.vocab]);
     let shared_rope = (!per_lane_rope).then(|| {
         (
-            gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]),
-            gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]),
+            gb.get_or_add_persistent_tensor("rope_c", DataType::Float, &[128, lmax]),
+            gb.get_or_add_persistent_tensor("rope_s", DataType::Float, &[128, lmax]),
         )
     });
     let slot_rope: Vec<(TensorId, TensorId)> = slots
@@ -261,26 +261,26 @@ pub fn append_step_drafter_slots(
                 (
                     gb.get_or_add_persistent_tensor(
                         format!("{}rope_c", sl.pfx),
-                        SynDataType::Float,
+                        DataType::Float,
                         &[128, lmax],
                     ),
                     gb.get_or_add_persistent_tensor(
                         format!("{}rope_s", sl.pfx),
-                        SynDataType::Float,
+                        DataType::Float,
                         &[128, lmax],
                     ),
                 )
             })
         })
         .collect();
-    let zero = gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]);
+    let zero = gb.get_or_add_persistent_tensor("zero_slot", DataType::Int32, &[1]);
 
     // the catch-up rows: every slot's verify tokens and hidden rows
     let c_ids: Vec<TensorId> = slots
         .iter()
         .map(|sl| {
             let p = &sl.pfx;
-            let ids = gb.add_persistent_tensor(format!("{p}mtp_c_ids"), SynDataType::Int32, &[sl.t]);
+            let ids = gb.add_persistent_tensor(format!("{p}mtp_c_ids"), DataType::Int32, &[sl.t]);
             gb.add_node(
                 "gaudium_sel",
                 format!("{p}mtp_c_ids_sel"),
@@ -291,8 +291,8 @@ pub fn append_step_drafter_slots(
             ids
         })
         .collect();
-    let all_ids = cat_slot_cols(gb, &c_ids, SynDataType::Int32, &[rows], 0, "mtp_c_ids_all");
-    let e = gb.add_persistent_tensor("M_e", SynDataType::Bf16, &[hid, rows]);
+    let all_ids = cat_slot_cols(gb, &c_ids, DataType::Int32, &[rows], 0, "mtp_c_ids_all");
+    let e = gb.add_persistent_tensor("M_e", DataType::Bf16, &[hid, rows]);
     gb.op_gather_bf16("M_embed", table, all_ids, e, 1);
     let (x, h64) = append_fuse(gb, spec, e, h_final, "M_", rows);
     let (qg, k, v) = append_attn_proj(gb, spec, x, Some(h64), "M_", rows);
@@ -300,7 +300,7 @@ pub fn append_step_drafter_slots(
         split_slot_cols(
             gb,
             x,
-            SynDataType::Bf16,
+            DataType::Bf16,
             d,
             &ts,
             &format!("M_{what}_split"),
@@ -334,7 +334,7 @@ pub fn append_step_drafter_slots(
             .zip(cols)
             .map(|(sl, &c)| {
                 let name = format!("{}M_{what}_a", sl.pfx);
-                let o = gb.add_persistent_tensor(name.as_str(), SynDataType::Bf16, &[d, 1]);
+                let o = gb.add_persistent_tensor(name.as_str(), DataType::Bf16, &[d, 1]);
                 gb.op_gather_bf16(format!("{name}_pick"), c, sl.a_out, o, 1);
                 o
             })
@@ -342,7 +342,7 @@ pub fn append_step_drafter_slots(
         cat_slot_cols(
             gb,
             &picked,
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[d, b],
             1,
             &format!("M_{what}_a_all"),
@@ -364,7 +364,7 @@ pub fn append_step_drafter_slots(
     let readout = |gb: &mut GraphBuilder, hn: TensorId, ap: &str| {
         let logits = add_draft_readout(gb, spec, hn, nvd, b, &format!("{ap}logits"));
         let tok = append_argmax(gb, logits, &format!("{ap}tok"), b, nvd);
-        let flat = gb.add_intermediate(format!("{ap}draft_ids"), SynDataType::Int32, &[b]);
+        let flat = gb.add_intermediate(format!("{ap}draft_ids"), DataType::Int32, &[b]);
         gb.op_reshape(format!("{ap}draft_ids_rs"), tok, flat);
         flat
     };
@@ -372,13 +372,13 @@ pub fn append_step_drafter_slots(
     let mut drafts = vec![readout(gb, hn.expect("fused MTP norm"), "M_")];
 
     // the recursive drafts: one row per slot, the fresh-window attention per slot
-    let fpos = gb.get_or_add_persistent_tensor("mtp_fpos", SynDataType::Int32, &[NF]);
-    let zk = gb.get_or_add_persistent_tensor("mtp_fz_k", SynDataType::Bf16, &[dh, NF, nkv]);
-    let zv = gb.get_or_add_persistent_tensor("mtp_fz_v", SynDataType::Bf16, &[dh, NF, nkv]);
+    let fpos = gb.get_or_add_persistent_tensor("mtp_fpos", DataType::Int32, &[NF]);
+    let zk = gb.get_or_add_persistent_tensor("mtp_fz_k", DataType::Bf16, &[dh, NF, nkv]);
+    let zv = gb.get_or_add_persistent_tensor("mtp_fz_v", DataType::Bf16, &[dh, NF, nkv]);
     let mut win = vec![(zk, zv); slots.len()];
     for d in 2..=kd {
         let ap = format!("d{d}_");
-        let e = gb.add_persistent_tensor(format!("{ap}e"), SynDataType::Bf16, &[hid, b]);
+        let e = gb.add_persistent_tensor(format!("{ap}e"), DataType::Bf16, &[hid, b]);
         let last = *drafts.last().expect("the draft before");
         gb.op_gather_bf16(format!("{ap}embed"), table, last, e, 1);
         let (x, h) = append_fuse(gb, spec, e, out, &ap, b);
@@ -395,7 +395,7 @@ pub fn append_step_drafter_slots(
             split_slot_cols(
                 gb,
                 p,
-                SynDataType::Bf16,
+                DataType::Bf16,
                 d,
                 &ones,
                 &format!("{ap}{what}_split"),
@@ -427,7 +427,7 @@ pub fn append_step_drafter_slots(
         let core = cat_slot_cols(
             gb,
             &cores,
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[nh * dh, b],
             1,
             &format!("{ap}core_all"),
@@ -449,7 +449,7 @@ pub fn append_step_drafter_slots(
             let parts: Vec<TensorId> = slots
                 .iter()
                 .map(|sl| {
-                    gb.add_intermediate(format!("{}draft{}", sl.pfx, d + 1), SynDataType::Int32, &[1])
+                    gb.add_intermediate(format!("{}draft{}", sl.pfx, d + 1), DataType::Int32, &[1])
                 })
                 .collect();
             gb.op_split(format!("draft{}_split", d + 1), all, &parts, 0);
@@ -458,7 +458,7 @@ pub fn append_step_drafter_slots(
         .collect();
     for (j, sl) in slots.iter().enumerate() {
         let p = &sl.pfx;
-        let first = gb.add_intermediate(format!("{p}mtp_next0"), SynDataType::Int32, &[1]);
+        let first = gb.add_intermediate(format!("{p}mtp_next0"), DataType::Int32, &[1]);
         gb.add_node(
             "gaudium_sel",
             format!("{p}mtp_next0_sel"),
@@ -468,7 +468,7 @@ pub fn append_step_drafter_slots(
         );
         let mut ids = vec![first];
         ids.extend(cols.iter().map(|c| c[j]));
-        let next = gb.add_persistent_tensor(format!("{p}next_ids"), SynDataType::Int32, &[kd + 1]);
+        let next = gb.add_persistent_tensor(format!("{p}next_ids"), DataType::Int32, &[kd + 1]);
         gb.op_concat(format!("{p}mtp_next_ids"), &ids, next, 0);
     }
 }
@@ -504,23 +504,23 @@ fn append_draft_attn_slots(
     let (nh, nkv, dh) = (spec.n_heads, spec.n_kv_heads, spec.head_dim);
     let r = nh / nkv;
     let b = nkv * nch;
-    let qn_w = gb.get_or_add_persistent_tensor("M_qn_w", SynDataType::Float, &[dh]);
-    let kn_w = gb.get_or_add_persistent_tensor("M_kn_w", SynDataType::Float, &[dh]);
+    let qn_w = gb.get_or_add_persistent_tensor("M_qn_w", DataType::Float, &[dh]);
+    let kn_w = gb.get_or_add_persistent_tensor("M_kn_w", DataType::Float, &[dh]);
     let n = |row: &DraftRow, s: &str| format!("{}{ap}{s}", row.pfx);
     let mut st = Vec::with_capacity(rows.len());
     for row in rows {
         let cache = |gb: &mut GraphBuilder, c: &str| {
             gb.get_or_add_persistent_tensor(
                 format!("{}M_{c}", row.pfx),
-                SynDataType::Bf16,
+                DataType::Bf16,
                 &[dh, KV_CHUNK, b],
             )
         };
         let (kbig, vbig) = (cache(gb, "kcache"), cache(gb, "vcache"));
-        let qb = gb.add_persistent_tensor(n(row, "qb"), SynDataType::Bf16, &[dh, r, b]);
-        let qb_f = gb.add_persistent_tensor(n(row, "qb_f"), SynDataType::Bf16, &[dh, r, nkv]);
-        let kf = gb.add_persistent_tensor(n(row, "kf"), SynDataType::Bf16, &[dh, NF, nkv]);
-        let vf = gb.add_persistent_tensor(n(row, "vf"), SynDataType::Bf16, &[dh, NF, nkv]);
+        let qb = gb.add_persistent_tensor(n(row, "qb"), DataType::Bf16, &[dh, r, b]);
+        let qb_f = gb.add_persistent_tensor(n(row, "qb_f"), DataType::Bf16, &[dh, r, nkv]);
+        let kf = gb.add_persistent_tensor(n(row, "kf"), DataType::Bf16, &[dh, NF, nkv]);
+        let vf = gb.add_persistent_tensor(n(row, "vf"), DataType::Bf16, &[dh, NF, nkv]);
         gb.add_node(
             "gaudium_attn_prep",
             n(row, "attn_prep"),
@@ -544,16 +544,16 @@ fn append_draft_attn_slots(
     // the cache below the new cursor, and the window of this step's earlier drafts
     let mut scores = Vec::with_capacity(rows.len());
     for (row, &(qb, qb_f, kf, _, kbig, _)) in rows.iter().zip(&st) {
-        let sc = gb.add_persistent_tensor(n(row, "scores"), SynDataType::Float, &[KV_CHUNK, r, b]);
+        let sc = gb.add_persistent_tensor(n(row, "scores"), DataType::Float, &[KV_CHUNK, r, b]);
         gb.op_batch_gemm(n(row, "qk"), qb, kbig, sc, false, true);
-        let sf = gb.add_persistent_tensor(n(row, "scores_f"), SynDataType::Float, &[NF, r, nkv]);
+        let sf = gb.add_persistent_tensor(n(row, "scores_f"), DataType::Float, &[NF, r, nkv]);
         gb.op_batch_gemm(n(row, "qk_f"), qb_f, kf, sf, false, true);
         scores.push((sc, sf));
     }
     let mut probs = Vec::with_capacity(rows.len());
     for (row, &(sc, sf)) in rows.iter().zip(&scores) {
-        let pm = gb.add_persistent_tensor(n(row, "P"), SynDataType::Bf16, &[KV_CHUNK, r, b]);
-        let stats = gb.add_persistent_tensor(n(row, "stats"), SynDataType::Float, &[64, 2, r, b]);
+        let pm = gb.add_persistent_tensor(n(row, "P"), DataType::Bf16, &[KV_CHUNK, r, b]);
+        let stats = gb.add_persistent_tensor(n(row, "stats"), DataType::Float, &[64, 2, r, b]);
         gb.add_node(
             "gaudium_attn_softmax_chunk",
             n(row, "softmax"),
@@ -561,8 +561,8 @@ fn append_draft_attn_slots(
             &[pm, stats],
             &u32_params(&[1, nch as u32, 0, 1]),
         );
-        let pf = gb.add_persistent_tensor(n(row, "P_f"), SynDataType::Bf16, &[NF, r, nkv]);
-        let stf = gb.add_persistent_tensor(n(row, "stats_f"), SynDataType::Float, &[64, 2, r, nkv]);
+        let pf = gb.add_persistent_tensor(n(row, "P_f"), DataType::Bf16, &[NF, r, nkv]);
+        let stf = gb.add_persistent_tensor(n(row, "stats_f"), DataType::Float, &[64, 2, r, nkv]);
         gb.add_node(
             "gaudium_attn_softmax_fresh",
             n(row, "softmax_f"),
@@ -574,9 +574,9 @@ fn append_draft_attn_slots(
     }
     let mut parts = Vec::with_capacity(rows.len());
     for ((row, &(_, _, _, vf, _, vbig)), &(pm, _, pf, _)) in rows.iter().zip(&st).zip(&probs) {
-        let ao_part = gb.add_persistent_tensor(n(row, "ao_part"), SynDataType::Float, &[dh, r, b]);
+        let ao_part = gb.add_persistent_tensor(n(row, "ao_part"), DataType::Float, &[dh, r, b]);
         gb.op_batch_gemm(n(row, "pv"), pm, vbig, ao_part, false, false);
-        let aof = gb.add_persistent_tensor(n(row, "ao_f"), SynDataType::Float, &[dh, r, nkv]);
+        let aof = gb.add_persistent_tensor(n(row, "ao_f"), DataType::Float, &[dh, r, nkv]);
         gb.op_batch_gemm(n(row, "pv_f"), pf, vf, aof, false, false);
         parts.push((ao_part, aof));
     }
@@ -587,7 +587,7 @@ fn append_draft_attn_slots(
         .map(
             |(((row, &(_, _, kf, vf, _, _)), &(_, stats, _, stf)), &(ao_part, aof))| {
                 let ao =
-                    gb.add_persistent_tensor(n(row, "ao"), SynDataType::Float, &[dh, r, nkv]);
+                    gb.add_persistent_tensor(n(row, "ao"), DataType::Float, &[dh, r, nkv]);
                 gb.add_node(
                     "gaudium_attn_combine",
                     n(row, "combine"),
@@ -596,7 +596,7 @@ fn append_draft_attn_slots(
                     &u32_params(&[nch as u32]),
                 );
                 let core =
-                    gb.add_persistent_tensor(n(row, "core"), SynDataType::Bf16, &[nh * dh, 1]);
+                    gb.add_persistent_tensor(n(row, "core"), DataType::Bf16, &[nh * dh, 1]);
                 gb.add_node(
                     "gaudium_attn_post_f32",
                     n(row, "attn_post"),

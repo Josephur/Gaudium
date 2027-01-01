@@ -162,8 +162,9 @@ pub(super) fn print_tail() {
          \x20                       are not counted). On a --q4-direct-model: the same of the\n\
          \x20                       steps that write, with the time of each kind of operation.\n\
          \x20                       On exact NemoChonk, count cached decode and MTP submissions\n\
-         \x20                       together. Report MME and TPC queue coverage and time outside\n\
-         \x20                       both queues. Marked calls include trace costs. Set\n\
+         \x20                       together. V2 experts also count packed decode and cached\n\
+         \x20                       prompt expert submissions. Report MME and TPC queue coverage\n\
+         \x20                       and time outside both queues. Marked calls include trace costs. Set\n\
          \x20                       GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps\n\
          \x20                       between calls on a rank and mean accepted drafts in --generate.\n\
          \x20                       Several windows: first,count;first,count.\n\
@@ -174,7 +175,12 @@ pub(super) fn print_tail() {
          \x20                       on a Direct model, every other one runs unchanged while the\n\
          \x20                       card notes when each vector core starts and stops, and the\n\
          \x20                       others give the times of their queues. Programs with eDMA\n\
-         \x20                       and no TPC signal always give queue times. Each process writes\n\
+         \x20                       and no TPC signal always give queue times. So does a program\n\
+         \x20                       that no marked step timed by its queues before, or that\n\
+         \x20                       took under 500 us on the card: the check of the card's\n\
+         \x20                       clock against the host's is not reliable for so short a\n\
+         \x20                       capture. Start each window at an even step, e.g.\n\
+         \x20                       0,2;14,2. Each process writes\n\
          \x20                       <file>.<process id>, a line of JSON a program. Marked steps\n\
          \x20                       take longer, their tokens are the same, and the load does not\n\
          \x20                       count its memory traffic. The matrix engines give no signals:\n\
@@ -772,6 +778,11 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM\n\
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\
+         \x20                       GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route 16+-row V2 FP8-143 SRAM-B\n\
+         \x20                       expert slots with Compact MME trains that skip empty slots and clip\n\
+         \x20                       partial slot rows when both MME controllers support SRAM-B and pitches;\n\
+         \x20                       joined writing plans keep single-chunk blocks embedded static\n\
+         \x20                       (default 0 for static FP32 products, set 1 to test routing),\n\
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\
@@ -837,13 +848,17 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,\n\
          \x20                       GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command\n\
          \x20                       area itself: unset, a load of one lane on one card without a reader, with V2\n\
-         \x20                       FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144 and\n\
+         \x20                       FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144\n\
+         \x20                       (or one lane on four-card Flash up to 1,048,576 context with active built-in\n\
+         \x20                       MTP, a full FP8 draft head and an FP8 index) and\n\
          \x20                       no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers\n\
-         \x20                       on a private copy of their staged Reports profile with the SDK's wide patch if\n\
+         \x20                       on a private copy of their staged Reports (or four-card SramB) profile with the SDK's wide patch if\n\
          \x20                       the plan with 96 MiB more on the card fits, and in the common area with a line\n\
-         \x20                       in the log if not. On the same conditions, Nano with MTP and an FP8 index\n\
-         \x20                       can also use the wide area for two to four lanes with 1,024-row tiles, no\n\
-         \x20                       mixer split, slot height 32 and pool pinning off. Conflicting overrides\n\
+         \x20                       in the log if not. On the same conditions, loads with MTP, a full FP8 draft\n\
+         \x20                       head and an FP8 index also use the wide area with 1,024-row tiles, no mixer\n\
+         \x20                       split, slot height 32 and pool pinning off for two to four lanes on one-card\n\
+         \x20                       Nano (up to 1,048,576 total context) or, on Reports or SramB, two or more lanes on four-card\n\
+         \x20                       Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides\n\
          \x20                       keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8\n\
          \x20                       prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer\n\
@@ -975,6 +990,10 @@ pub(super) fn print_tail() {
          \x20                       prompt tile with its engine and times, and prints the time of\n\
          \x20                       that step; --profile-at <pos> takes the step at another\n\
          \x20                       position (its result is meaningless, its work is not).\n\
+         \x20                       Each of chain.tsv, step.tsv, draft.tsv and prompt.tsv is\n\
+         \x20                       written as it is measured and ends with \"# complete\", or\n\
+         \x20                       with \"# incomplete: <reason>\". A failure on the card stops\n\
+         \x20                       the profile and the command exits with an error.\n\
          \x20                       --time-at <pos,...> times the widest prompt tile at\n\
          \x20                       each position, its graphs by kind and the steps by draft\n\
          \x20                       count, without reading up to there.\n\

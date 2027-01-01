@@ -25,7 +25,7 @@ use crate::{
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
-    synapse::profiler::ProfileWindow,
+    profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::qwen_vl::{self, Early, Site};
@@ -1006,6 +1006,10 @@ impl super::Options {
     /// ([`Self::kept_config`]).
     pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         self.verifier_bytes_for(spec, cfg, profile, true)
+    }
+
+    pub(crate) fn kept_slots(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+        Ok(self.kept_plan_for(spec, cfg, profile, true)?.0.prefix_slots)
     }
 
     pub(super) fn verifier_bytes_for(
@@ -2939,7 +2943,7 @@ fn a_load_without_a_drafter_verifies_blocks_unless_a_diagnostic_option_is_given(
         assert_eq!(of(&cfg(ctx, patches), Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
         // parking is a server-wide option and never picks the engine
         let mut parked = cfg(ctx, patches);
-        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096, copy: Default::default() });
+        parked.park = Some(crate::prefix_park::Config { bytes: 1 << 30, rows: 4096 });
         assert_eq!(of(&parked, Options::TOKEN, [false; 3]).unwrap(), Some((false, 0)));
     }
     let gib = 3u64 << 29;

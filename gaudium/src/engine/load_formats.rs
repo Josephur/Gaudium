@@ -403,7 +403,7 @@ type Record = (ModelFamily, bool, Weights, Cache, Option<Kind>, Option<bool>, u8
 /// there; this says that somebody saw it answer on a card. The page notes the difference and greys nothing
 /// out for it. A line is added with the run that proves it.
 #[rustfmt::skip]
-const RECORDED: [Record; 41] = {
+const RECORDED: [Record; 42] = {
     use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
     const FP8: Option<bool> = Some(true);
     const BF16: Option<bool> = Some(false);
@@ -449,6 +449,8 @@ const RECORDED: [Record; 41] = {
         (Qwen3, false, W::Fp8, C::Bf16Fp8, None, None, 3),
         (Qwen4Moe, true, W::Fp8Experts, C::Bf16Fp8, None, None, 2),
         (Qwen35Moe, true, W::Fp8, C::Bf16, Some(DFlash2), FP8, 1),
+        // docs/measurements/qwen3-head-max
+        (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), FP8, 1),
         // docs/measurements/fp8-tasks
         (Qwen3, false, W::Bf16, C::Bf16, None, None, 2),
         (Qwen35Moe, true, W::Bf16, C::Bf16, None, None, 2),
@@ -460,12 +462,14 @@ const RECORDED: [Record; 41] = {
 
 /// The same with the output layer in FP8 (`--lm-head fp8`), #721.
 #[rustfmt::skip]
-const RECORDED_FP8_HEAD: [Record; 4] = {
+const RECORDED_FP8_HEAD: [Record; 5] = {
     use {Cache as C, Kind::*, ModelFamily::*, Weights as W};
     [
         (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(true), 1),
         (Qwen35Dense, false, W::Fp8, C::Bf16Fp8, Some(DFlash2), Some(false), 3),
         (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(false), 3),
+        // docs/measurements/qwen3-head-max
+        (Qwen3, false, W::Fp8, C::Bf16Fp8, Some(DSpine), Some(true), 1),
         (Qwen35Moe, true, W::Fp8, C::Bf16, Some(DFlash2), Some(false), 3),
     ]
 };
@@ -505,6 +509,23 @@ mod tests {
         assert!(!ran_on_card(&shape, &spine));
         assert!(ran_on_card(&shape, &Loaded { head_fp8: false, ..spine }));
         assert!(ran_on_card(&shape, &Loaded { drafter: Some(Kind::DFlash2), draft_fp8: Some(false), ..spine }));
+    }
+
+    /// The loads of docs/measurements/qwen3-head-max, one slot each.
+    #[test]
+    fn the_loads_run_at_the_longest_prompt_are_recorded() {
+        for (family, cache, kind, draft) in [
+            (ModelFamily::Qwen35Dense, Cache::Bf16Fp8, Kind::DSpine, true),
+            (ModelFamily::Qwen35Moe, Cache::Bf16, Kind::DFlash2, false),
+            (ModelFamily::Qwen3, Cache::Bf16Fp8, Kind::DSpine, true),
+            (ModelFamily::Qwen3, Cache::Bf16Fp8, Kind::DSpine, false),
+        ] {
+            let shape = Shape { family, experts: family == ModelFamily::Qwen35Moe, lanes: 1, embeds: false };
+            for head_fp8 in [false, true] {
+                let load = Loaded { head_fp8, weights: Weights::Fp8, cache, drafter: Some(kind), draft_fp8: Some(draft) };
+                assert!(ran_on_card(&shape, &load), "{family:?}, output layer in FP8: {head_fp8}, drafter in FP8: {draft}");
+            }
+        }
     }
 
     #[test]

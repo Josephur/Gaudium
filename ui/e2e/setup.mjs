@@ -25,7 +25,7 @@ if (!arg('address')) {
 }
 const READS = ['setup', 'management', 'heads', 'context_limits', 'load_options'];
 const profile = (id, more) => ({ id, path: `/models/${id}`, drafter: 'dflash2', draftPath: `/models/${id}-draft`, direct: true, embedding: false, fusion: false,
-  taps: 7, disabled: 0, context: 262144, contextMax: 262144, modelMax: 262144, slots: 1, slotsSet: null, imagesSet: null, formats: { weights: id.includes('FP8') ? 'fp8' : 'bf16', values: 'bf16' },
+  taps: 7, disabled: 0, context: 262144, contextMax: 262144, modelMax: 262144, slots: 1, slotsSet: null, imagesSet: null, keptStart: 'auto', keptSet: null, pleSet: null, draftsStart: 'auto', draftsSet: null, formats: { weights: id.includes('FP8') ? 'fp8' : 'bf16', values: 'bf16' },
   formatsLabel: 'BF16 cache', formatsChanged: false, formatsLost: null, ...more });
 const profiles = [profile('Alpha-12B-Direct'), profile('Glimmer-30B', { contextMax: 1048576, modelMax: 1048576 }),
   profile('Glimmer-30B-FP8', { contextMax: 1048576, modelMax: 1048576 }), profile('Glimmer-30B-Long', { direct: false, drafter: '', formats: null, formatsLabel: null })];
@@ -50,10 +50,22 @@ function describe(p, asked) {
 
 // The slots and the images of that answer: started with one slot and no images; 6 slots fit, 4 with images on the card.
 function room(p, asked) {
+  const slotsNow = asked.slots ?? p.slots;
   const images = asked.images === undefined ? p.imagesSet : asked.images, fits = images === 'on' ? 4 : 6;
-  const full = (asked.slots ?? p.slots) > 4 ? 'the images need 1.20 GiB more than the card has left' : null;
+  const kept = asked.kept === undefined ? p.keptSet : asked.kept, ple = asked.ple === undefined ? p.pleSet : asked.ple;
+  const drafts = asked.drafts === undefined ? p.draftsSet : asked.drafts;
+  const full = slotsNow > 4 ? 'the images need 1.20 GiB more than the card has left' : null;
+  const keptFits = images === 'on' ? 4 : 8;
+  const draftMax = !p.drafter || slotsNow > 1 ? 0 : 15;
+  const draftReason = !p.drafter ? 'This model has no drafter selected.' : slotsNow > 1 ? `With ${slotsNow} slots this model runs without a drafter.` : null;
+  const draftRefused = drafts && drafts !== 'auto' && drafts !== 'off' && (!draftMax || Number(String(drafts).replace(/^max:/, '')) > draftMax)
+    ? (draftMax ? `must be 1 to ${draftMax}, got ${drafts}` : 'this model is loaded without a drafter') : null;
   return { slots: { value: asked.slots === undefined ? p.slotsSet : asked.slots, start: 1, most: 64, fits, reason: `${fits + 1} slots need 98.20 GiB of 95.00 GiB` },
-    vision: p.id.startsWith('Glimmer') ? { start: 'off', value: images, options: [null, 'on', 'host', 'off'].map((value) => ({ value, refused: value === 'on' ? full : null })) } : null };
+    draftTokens: { value: drafts ?? null, start: p.draftsStart || 'auto', max: draftMax, drafter: draftMax ? p.drafter : null, widths: draftMax ? [15] : [], sampled: false, lookup: null, reason: draftReason, refused: draftRefused },
+    vision: p.id.startsWith('Glimmer') ? { start: 'off', value: images, options: [null, 'on', 'host', 'off'].map((value) => ({ value, refused: value === 'on' ? full : null })) } : null,
+    kept: { value: kept, start: 'auto', default: 8, most: 16, fits: keptFits, auto: Math.min(8, keptFits) },
+    ple: p.id.startsWith('Alpha') ? { start: 'auto', value: ple, bytes: 11 * 2 ** 30, options: [null, 'auto', 'ram', 'nvme', 'hbm'].map((value) => ({ value, refused: value === 'hbm' ? '--ple-tier HBM placement is not supported on Direct Qwen4' : null })) } : null,
+    cacheRam: { budget: 16 * 2 ** 30, used: 2 * 2 ** 30, entries: 3, named: false } };
 }
 
 const s = { trusted: true, mock: false, instance: 1, away: false, state: 'ready', resident: profiles[0].id, target: '', load: null, posts: [], timer: null, streams: new Set(), stops: null, asked: 0, long: 0 };
@@ -127,7 +139,7 @@ const server = createServer(async (req, res) => {
   }
   if (body.action === 'set_context') {
     json({ restarting: true, notice: null }); s.sent = body;
-    restart(() => Object.assign(profiles.find((x) => x.id === body.id), { context: body.context, slots: body.slots ?? 1, slotsSet: body.slots ?? null, imagesSet: body.images ?? null }), body.id, body.client || '');
+    restart(() => Object.assign(profiles.find((x) => x.id === body.id), { context: body.context, slots: body.slots ?? 1, slotsSet: body.slots ?? null, imagesSet: body.images ?? null, keptSet: body.kept ?? null, pleSet: body.ple ?? null, draftsSet: body.drafts ?? null }), body.id, body.client || '');
     return;
   }
   if (body.action === 'context_limits') { const p = profiles.find((x) => x.id === body.id); return json({ id: p.id, step: 4096, model: p.contextMax, stops: [65536, 262144, p.contextMax], fits: 262144, planned: true, reason: 'more needs 120 GiB of 95 GiB' }); }
@@ -293,8 +305,11 @@ try {
       await visit(); await open(); await change(NAME, 'Alpha-12B'); await page.until(`!!document.querySelector('#setup-slots') && ${settled}`, 'the slots');
       ok(!(await page.eval(`!!${FORMAT('images', 'On')}`)), 'no images are offered for a model without them');
       await change(NAME, 'Glimmer-30B'); await page.until(`!!${FORMAT('images', 'On')} && ${settled}`, 'the images');
-      ok((await page.eval(T)).includes('One reply at a time, with all 262,144 tokens.'), 'what one slot means');
+      ok((await page.eval(T)).includes('One reply at a time, with all 262,144 tokens.') && (await page.eval(T)).includes('Default draft tokens'), 'what one slot and default draft tokens mean');
       s.posts = [];
+      await change('document.querySelector("#setup-drafts")', '7'); await ready('seven default draft tokens');
+      await slots('4'); await stuck('Draft tokens: this model is loaded without a drafter');
+      await change('document.querySelector("#setup-drafts")', ''); await ready('four slots after clearing default draft tokens');
       await slots('4'); await ready('four slots'); ok((await page.eval(T)).includes('Up to 4 replies at once, 65,536 tokens for each.'), 'what four slots mean');
       await slots('9'); await stuck('At most 6 slots fit with the current settings.');
       await slots('0'); await stuck('Enter a whole number of slots, 1 or more.');

@@ -9,10 +9,10 @@ const GRAPH: &str = "it steered the old graph engine, and nothing replaces it";
 
 /// Each retired variable and what to use now. A line of `--help` names it too.
 const RETIRED: &[(&str, &str)] = &[
-    ("GAUDIUM_Q4_CAPTURE_HOT", "no build records these files any more (issue #1074), --q4-direct-hot and --q4-direct-hc still replay an existing one"),
+    ("GAUDIUM_Q4_CAPTURE_HOT", "no build records or replays these files any more (issue #1074)"),
     (
         "GAUDIUM_Q4_CAPTURE_W12",
-        "no build records these files any more (issue #1074), --q4-direct-w12, -experts and -dag and --q4-v5-experts still replay an existing one",
+        "no build records these files any more (issue #1074), --q4-direct-experts, --q4-direct-dag and --q4-v5-experts still replay an existing one",
     ),
     (
         "GAUDIUM_PREFILL_LOGITS_DUMP",

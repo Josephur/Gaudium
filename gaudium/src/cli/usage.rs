@@ -133,8 +133,9 @@ pub(super) fn print_operator_reference() {
          \x20 gaudium --doctor                          Check Gaudi 2 host readiness without opening the\n\
          \x20                                           card (kernel >= 6.8 iommu=pt, wedged D-state\n\
          \x20                                           /dev/accel/accel* holders, /dev/infiniband/uverbs*\n\
-         \x20                                           accessibility, NIC pcs_link_toggles, and host\n\
-         \x20                                           sysctl/THP summary; respects --no-comm-layer).\n\
+         \x20                                           accessibility, NIC pcs_link_toggles, free 2 MiB\n\
+         \x20                                           blocks of host memory, and host sysctl/THP\n\
+         \x20                                           summary; respects --no-comm-layer).\n\
          \x20                                           Exit 0 clean, 2 warnings, 1 blocked\n\
          \x20 gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card\n\
          \x20                                           with the compiled kernels, checked bit for bit\n\
@@ -147,15 +148,12 @@ pub(super) fn print_operator_reference() {
          \x20                                           model is loaded; docs/nic-cores.md).\n\
          \x20                                           --nic-selftest-worker is its internal second\n\
          \x20                                           process\n\
-         \x20 gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on\n\
-         \x20                                           stock SCAL with SRAM and HBM weights.\n\
-         \x20                                           Requires Linux x86-64, an exclusive lease,\n\
+         \x20 gaudium --q4-direct-experts <capture> <kernels>\n\
+         \x20                                           Replay Qwen4 BF16 experts through the layer 0\n\
+         \x20                                           sum on stock SCAL. Requires pinned kernels,\n\
+         \x20                                           Linux x86-64, an exclusive lease,\n\
          \x20                                           GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the\n\
          \x20                                           pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.\n\
-         \x20 gaudium --q4-direct-experts <capture> <kernels>\n\
-         \x20                                           Replay BF16 experts through the layer 0 sum.\n\
-         \x20                                           Requires a new capture, pinned kernels\n\
-         \x20                                           and the same lease and SCAL setup as above.\n\
          \x20 gaudium --q4-direct-dag <capture> <kernels>\n\
          \x20                                           Compare one resident expert graph with four\n\
          \x20                                           stages using the same BF16 expert capture.\n\
@@ -179,16 +177,11 @@ pub(super) fn print_operator_reference() {
          \x20                                           Verify full BF16 output rows and greedy IDs\n\
          \x20                                           with a separate V5 Compact lease and the\n\
          \x20                                           same checkpoint as --q4-save-readout.\n\
-         \x20 gaudium --q4-direct-hot <capture> <model>\n\
-         \x20                                           Check Qwen4 projections and attention from\n\
-         \x20                                           a capture with the same checkpoint and lease.\n\
-         \x20 gaudium --q4-direct-hc <capture> <model> <kernels> <H6>\n\
-         \x20                                           Replay BF16 hyper-connections with a private\n\
-         \x20                                           H6 table under a separate stock SCAL lease.\n\
          \x20 GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12\n\
          \x20                                           Retired: a start that has one says so and goes\n\
          \x20                                           on. No build records a <capture> of the Qwen4\n\
-         \x20                                           replays above any more. They read existing files.\n\
+         \x20                                           expert replays above any more. They read\n\
+         \x20                                           existing files.\n\
          \x20 gaudium --apply-template <model_dir> <request.json|->\n\
          \x20                                           Print the prompt a chat request renders to with\n\
          \x20                                           the model's own chat template (host only; a GGUF\n\
@@ -212,7 +205,8 @@ pub(super) fn print_operator_reference() {
          \x20                       --image-latents <new.f32> saves final HWC (64 channels),\n\
          \x20                       little-endian, before VAE scaling. Single renders only.\n\
          \x20                       --rapid-image flow|vae|both screens a candidate against the\n\
-         \x20                       control on one load with fresh conditioning. Requires --kernels.\n\
+         \x20                       control on one load with fresh conditioning. vae replays the\n\
+         \x20                       served BF16 VAE packing (duplicate, exactness only). Requires --kernels.\n\
          \x20                       Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).\n\
          \x20                       --serve --model <id>=<pipeline> --precision <id>=bf16|fp8\n\
          \x20                       serves image aliases with --parallel 1 to 16 (kernels above 1).\n\
@@ -343,7 +337,7 @@ pub(super) fn print_operator_reference() {
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
          \x20                       default: the one nearest to four fifths of the depth)\n\
-         \x20 --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]\n\
+         \x20 --mind-reader [on | auto | off | <probes file> | <model id>=on|auto|off|<probes file>]\n\
          \x20                       Off by default. Needs a staged NIC profile:\n\
          \x20                       --direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
@@ -357,11 +351,14 @@ pub(super) fn print_operator_reference() {
          \x20                       are not for, is handled the same way; graphs as for\n\
          \x20                       --context-radar), tokens and speed stay as they are. A plain file is\n\
          \x20                       for every model it was made for; <model id>=<file>\n\
-         \x20                       (repeatable, one per id) gives a model probes of its own, and a\n\
-         \x20                       model with neither has the mind reader off (/props says why).\n\
+         \x20                       (repeatable, one per id) gives a model probes of its own,\n\
+         \x20                       <model id>=on turns it on for that model (taking the plain file\n\
+         \x20                       when one fits, else auto), <model id>=off leaves it off at start,\n\
+         \x20                       and the model page can switch it on or off per model (/props\n\
+         \x20                       reports each model's state).\n\
          \x20                       A one-lane Direct model that the plain file does not fit, or\n\
          \x20                       that it was not calibrated for, runs as with auto. With no file, or with\n\
-         \x20                       auto, a Direct model makes its own probes the first time\n\
+         \x20                       on or auto, a Direct model makes its own probes the first time\n\
          \x20                       gaudium --serve loads it (at most 160 built-in prompts and\n\
          \x20                       300 s, before the load is ready; never inside a request) and\n\
          \x20                       keeps them in <model dir>-gaudium-pc/probes.json, keyed on the\n\
@@ -471,12 +468,7 @@ pub(super) fn print_operator_reference() {
          \x20                       to 1048576); id=N for one model, as --prefix-park-gb. A longer\n\
          \x20                       prompt is parked up to its last kept position inside that; needs\n\
          \x20 --prefix-park-gb for the same model\n\
-         \x20 --prefix-park-copy <d2d|edma>\n\
-         \x20                       How parked rows are copied on the card (default: d2d, the\n\
-         \x20                       runtime's device-to-device copies). edma: the card's idle\n\
-         \x20                       network DMA engines. The Direct engines, which are all there\n\
-         \x20                       are, copy by their own eDMA programs and read neither value;\n\
-         \x20                       needs --prefix-park-gb\n\
+         \x20 --prefix-park-copy <d2d|edma>  Retired. Direct engines copy parked prefixes with their own programs.\n\
          \x20 --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request\n\
          \x20                       whose prompt starts like one saved in <dir> (absolute; made\n\
          \x20                       for its user only) copies that part from disk and reads only\n\
@@ -527,7 +519,8 @@ pub(super) fn print_operator_reference() {
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total\n\
          \x20                       of a model's --parallel slots, each of which gets an equal\n\
          \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
-         \x20                       262144 per slot); an embedding model's input limit is not split\n\
+         \x20                       262144 per slot). A slot's share is also the longest input\n\
+         \x20                       of an embedding model\n\
          \x20 --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)\n\
          \x20                       and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is\n\
          \x20                       retired: it named the folder of compiled recipes.\n\
@@ -624,8 +617,10 @@ pub(super) fn print_operator_reference() {
          \x20                       Needs GAUDIUM_CARD_LAUNCH, and does not go with the card\n\
          \x20                       queue, embeddings or DFusion\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
-         \x20                       generation, up to 64 for embedding models and on the Direct\n\
-         \x20                       engine; pass <id>=<N> for a\n\
+         \x20                       generation, up to 64 on the Direct engine; an embedding\n\
+         \x20                       model takes any number that the context and the card\n\
+         \x20                       memory allow, and joins the short texts of up to N\n\
+         \x20                       requests; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
          \x20                       lane of its own (its own K/V rows, recurrent state and prefix\n\
          \x20                       reuse), the decoding lanes in each compatible group\n\
@@ -712,7 +707,7 @@ pub(super) fn print_operator_reference() {
          \x20                       one behind the turn before; then that whole conversation.\n\
          \x20                       /props counts both. A budget that does\n\
          \x20                       not fit in what is available is refused at start with the\n\
-         \x20                       numbers. While a model is loaded, 256 MiB of pinned transfer\n\
+         \x20                       numbers. While a model is loaded, 90 MiB of transfer\n\
          \x20                       buffers come on top, and 128 MiB for a moment at each load;\n\
          \x20                       all of it is asked for against what the host has left at that\n\
          \x20                       moment, and an engine that cannot have it serves without the\n\

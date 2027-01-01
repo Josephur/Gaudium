@@ -13,7 +13,7 @@ use super::super::{ModelFamily, ModelSpec};
 use crate::engine::lm_head::{self, LmHeadPrecision};
 use crate::engine::shared::drafts::dflash2;
 use crate::engine::shared::drafts::dflash2::DFlash2Cfg;
-use crate::graph::{DataType as SynDataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
+use crate::graph::{DataType, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 use g2cf_exec::arena::CACHE_LINE;
 use g2cf_mme_desc::{MAX_BF16_K, MAX_M, N};
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,11 +53,11 @@ pub enum Element {
 }
 
 impl Element {
-    pub(super) fn of(dtype: SynDataType) -> Result<Self> {
+    pub(super) fn of(dtype: DataType) -> Result<Self> {
         match dtype {
-            SynDataType::Bf16 => Ok(Self::Bf16),
-            SynDataType::Float => Ok(Self::F32),
-            SynDataType::Int32 => Ok(Self::I32),
+            DataType::Bf16 => Ok(Self::Bf16),
+            DataType::Float => Ok(Self::F32),
+            DataType::Int32 => Ok(Self::I32),
             other => Err(format!("unsupported drafter element {other:?}")),
         }
     }
@@ -311,9 +311,9 @@ fn admit(spec: &ModelSpec, dc: &DFlash2Cfg, g: Geometry) -> Result<()> {
 /// The drafter section alone, on the tensors a speculative step gives it.
 fn graph(spec: &ModelSpec, dc: &DFlash2Cfg, g: Geometry) -> GraphBuilder {
     let mut gb = GraphBuilder::new(format!("direct_df2_T{}", g.rows));
-    let i32s = SynDataType::Int32;
+    let i32s = DataType::Int32;
     let taps: Vec<TensorId> = (0..dc.taps.len())
-        .map(|i| gb.add_persistent_tensor(tap_name(i), SynDataType::Bf16, &[spec.hidden, g.rows]))
+        .map(|i| gb.add_persistent_tensor(tap_name(i), DataType::Bf16, &[spec.hidden, g.rows]))
         .collect();
     let cursor = gb.add_persistent_tensor("cursor", i32s, &[1]);
     let depth = gb.add_persistent_tensor("sp_depth", i32s, &[g.rows]);

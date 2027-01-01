@@ -25,7 +25,7 @@ pub(super) struct Pick {
 impl Pick {
     pub(super) fn asked(id: &str, v: &JsonValue, person: bool) -> Result<Self, String> {
         let disabled = match v.get("disabled_taps") {
-            None => 0,
+            None => setup::initial_disabled(crate::nic::options::configured(), id),
             Some(bits) => bits.as_u64().filter(|&b| b <= 7).ok_or("Invalid NIC selection")? as u8,
         };
         let client = client_tag(v.get("client").and_then(JsonValue::as_str)).unwrap_or_default().into();

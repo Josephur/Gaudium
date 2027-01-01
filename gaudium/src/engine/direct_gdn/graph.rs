@@ -18,6 +18,10 @@ pub(crate) const GDN_ONE_FP8: &str = "gaudium_gdn_one_fp8";
 /// The same in a whole step, with both sides of the convolution rows in one operand.
 pub(crate) const GDN_ONE_SIDES: &str = "gaudium_gdn_one_sides";
 pub(crate) const GDN_ONE_SIDES_FP8: &str = "gaudium_gdn_one_sides_fp8";
+/// The last one behind the raw FP8 product of its projection, with that product's scale per channel.
+pub(crate) const GDN_ONE_SIDES_FP8_SCALED: &str = "gaudium_gdn_one_sides_fp8_scaled";
+/// Its kernel for 48 value heads and a SiLU gate.
+pub(crate) const GDN_ONE_SCALED: (&str, &str) = ("gdn_ones_fp8c_gaudi2.o", "401fa6a6509bc34907ad48bafac9d6c0135b3198ee2bbbf3b41fc23a5ceb39ae69a59963929274493d07ee31535ebfa5");
 /// Its kernels and their hashes, with a BF16 and with an FP8 output: for 32 value heads and a sigmoid gate, for as many
 /// and a SiLU gate, and for 48 and a SiLU gate. A step of their space is two value heads.
 pub(crate) const GDN_ONE_SIGMOID: [(&str, &str); 2] = [
