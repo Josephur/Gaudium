@@ -168,7 +168,8 @@ impl Engine {
     /// The step the lanes that ask share, if it makes more tokens a millisecond than steps of their own.
     /// One with drafts is a choice only where the lanes that draft can pay for it. Its programs name the buffers of its lanes, so there is
     /// a step for every two lanes and for each group of four, and so on ([`plan::group`]): resting lanes
-    /// fill it, which write behind the rows they keep.
+    /// fill it, which write behind the rows they keep. One without drafts that is not prepared yet has to pay for its
+    /// preparation in the steps that can follow, of lanes that draft none ([`pace::Pace::join`]).
     // TODO(proof #1217): every lane that asks has one part, and every part lies inside the context.
     fn shared(&self, asks: &[Ask<'_>], parked: &[u32]) -> Option<Shared> {
         let ctx = self.max_ctx() as u64;
@@ -182,7 +183,8 @@ impl Engine {
         }
         let mut lanes: Vec<usize> = asks.iter().map(|a| a.lane).collect();
         lanes.sort_unstable();
-        let (mut best, mut most) = (None, tokens / own);
+        let mut choice = pace::Choice::over(tokens / own);
+        let plain = asks.iter().all(|a| self.seats[a.lane].drafts.is_none());
         for (n, rows) in plan::shared_shapes(self.seats.len(), block) {
             let Some(group) = plan::group(n, self.seats.len(), &lanes) else { continue };
             // (a count the user named is taken, not the fastest)
@@ -201,8 +203,17 @@ impl Engine {
                 continue;
             }
             let ready = self.card.shared_ready(&turns, rows);
-            let rate = made / self.card.pace.ms(n, rows, ready, steps);
-            if rate <= most {
+            let join = plain && rows == 1 && !ready.0;
+            let ms = if join {
+                let rounds = pace::rounds(asks.iter().map(|a| (a.left, a.pos)), ready.1 * self.card.model.d.chunk);
+                let alone = asks.iter().map(|a| self.card.alone(Some(Place::Lane(a.lane)), a.pos as u64));
+                let Some(ms) = self.card.pace.join((n, ready.1), rounds, alone, steps) else { continue };
+                ms
+            } else {
+                self.card.pace.ms(n, rows, ready, steps)
+            };
+            let rate = made / ms;
+            if !choice.wants(join, rate) {
                 continue;
             }
             let parts = if rows == 1 {
@@ -212,10 +223,10 @@ impl Engine {
                 self.card.pace.share(n, [ready.1, self.card.shared_ready(&turns, 1).1], rows, &asks.iter().map(seen).collect::<Vec<_>>())
             };
             if let Some(parts) = parts {
-                (best, most) = (Some(Shared { turns, rows, parts }), rate);
+                choice.take(join, rate, Shared { turns, rows, parts });
             }
         }
-        best
+        choice.done()
     }
 
     fn check_steer_fault(&self) -> Result<()> {
@@ -631,6 +642,7 @@ impl Server {
             Ok(both) => both,
             Err(e) => return Err(engine.ends(format!("Inkling 2 Direct lanes: {e}"))),
         };
+        engine.card.note_sram_peak();
         engine.card.owner.live.set_phase("idle", "ready");
         let lanes = LaneLoop::new(&engine).with_host(hosts).with_files(files);
         Ok(Self { engine, lanes })

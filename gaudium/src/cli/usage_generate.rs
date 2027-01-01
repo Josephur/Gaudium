@@ -297,6 +297,10 @@ pub(super) fn print_tail() {
          \x20                       of four 512-row tiles with BF16 KV and converted\n\
          \x20                       weights using one final row (default 1, 0 disables).\n\
          \x20                       Keep narrow tiles for cache stops, images and steering.\n\
+         \x20 GAUDIUM_Q4_DIRECT_SRAM_GATHER  Run Qwen4 Direct wide-prompt gathered\n\
+         \x20                       sparse attention (T >= 256, reaches <= 262,144) through\n\
+         \x20                       on-chip SRAM instead of HBM (default 1, 0 disables).\n\
+         \x20                       Same tokens either way.\n\
          \n\
          Inkling 2 environment variables (debugging; none changes a served stream unless noted):\n\
          \x20 GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)\n\
@@ -717,7 +721,8 @@ pub(super) fn print_tail() {
          \x20                       independent SRAM weight fills ahead of their products.\n\
          \x20                       Use bf16-burst with joined pure BF16 or all three LBF16\n\
          \x20                       groups to issue ready matrix siblings together while\n\
-         \x20                       preserving SRAM fill order, also in the MTP programs,\n\
+         \x20                       preserving SRAM fill order, also in the MTP programs, or with\n\
+         \x20                       the FP8 parts beside which GAUDIUM_NEMO_BF16_JOIN is automatic,\n\
          \x20                       GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority\n\
          \x20                                              |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover\n\
          \x20                                              |polish-v2-gentle|chain-polish-v2|feed-polish-v2\n\
@@ -786,7 +791,10 @@ pub(super) fn print_tail() {
          \x20                       the same BF16 arithmetic. Automatic on compatible pure BF16\n\
          \x20                       loads with reports firmware, one lane on one card, with or\n\
          \x20                       without a drafter, cached decode, no order override and tiles\n\
-         \x20                       up to 1024 rows. Set 0 for separate programs. V2 excludes\n\
+         \x20                       up to 1024 rows. Of Nano, also beside FP8 drafter layers or\n\
+         \x20                       experts and one FP8 part of the target (output layer, dense,\n\
+         \x20                       recurrent, attention or latent), with its drafter loaded, BF16\n\
+         \x20                       K/V and FP8 index keys. Set 0 for separate programs. V2 excludes\n\
          \x20                       join=1, and with a drafter it needs one card and one lane.\n\
          \x20                       GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the\n\
          \x20                       V2 experts of prompt pieces of more than 64 rows next to their\n\
@@ -904,7 +912,7 @@ pub(super) fn print_tail() {
          \x20                       apart, and a prompt that waits on a card busy with steps gets its\n\
          \x20                       turn after four of them (same tokens; default 0, anything but 0\n\
          \x20                       and 1 is refused),\n\
-         \x20                       --parallel accepts 1..=16 lanes subject to per-card memory.\n\
+         \x20                       --parallel accepts any positive lane count subject to per-card memory.\n\
          \x20                       GAUDIUM_NEMO_PREFIX_CHECKPOINTS=0|1 adds a shared tile boundary\n\
          \x20                       halfway to the last reusable tile (default 0). Other values\n\
          \x20                       are refused. Requires --cache-ram or --prompt-store with saves.\n\

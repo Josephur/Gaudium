@@ -569,6 +569,25 @@ impl DirectPlan {
         self.serving_bytes_inner(Some(card_dram_bytes))
     }
 
+    /// The staged NIC profile directory whose image this load's worker/owner opens, resolving
+    /// routed families (`Inkling2`, `NemoChonk`, routed `Qwen3`) through `routed_nic_root()`.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn effective_nic(&self) -> Option<PathBuf> {
+        match self.engine {
+            DirectEngine::Gemma4Check => None,
+            DirectEngine::Inkling2 => {
+                super::inkling2::direct::worker::own_profile(self.nic.as_deref())
+            }
+            DirectEngine::Qwen3 if self.spec.is_moe() => {
+                super::insight::direct::profile::routed_profile(self.nic.as_deref())
+            }
+            DirectEngine::NemoChonk => {
+                super::insight::direct::profile::routed_profile(self.nic.as_deref())
+            }
+            _ => self.nic.clone(),
+        }
+    }
+
     // TODO(proof #1217): the bytes a plan tells are those of the plan its owner allocates:
     // each arm is the owner's own planner, given the configuration and options the open gives it.
     fn serving_bytes_inner(&self, card_dram_bytes: Option<u64>) -> Result<u64, String> {
@@ -582,7 +601,7 @@ impl DirectPlan {
             let nic = self.nic.is_some();
             // (the owner of a load of edited weights reads them from a folder and knows of no patch)
             let cfg = &self.owner_config();
-            match self.engine {
+            super::insight::direct::profile::with_profile_lazy(|| self.effective_nic(), || match self.engine {
                 DirectEngine::Qwen3 if cfg.lanes > 1 => {
                     super::qwen3::direct::serving_lanes(cfg, nic).map(|(b, _)| b)
                 }
@@ -632,7 +651,7 @@ impl DirectPlan {
                         nc::place_load(cfg, self.nic.as_deref(), nc::model_label(cfg), false, budgets)?;
                     Ok(placed.card_bytes())
                 }
-            }
+            })
         }
     }
 
@@ -739,7 +758,7 @@ impl DirectPlan {
     fn admit_owner(&self) -> Result<(), String> {
         let nic = self.nic.is_some();
         let cfg = &self.owner_config();
-        match self.engine {
+        super::insight::direct::profile::with_profile_lazy(|| self.effective_nic(), || match self.engine {
             DirectEngine::Qwen3 if cfg.lanes > 1 => {
                 super::qwen3::direct::batch_worker::admit_load(cfg, nic)
             }
@@ -789,7 +808,7 @@ impl DirectPlan {
                 }
                 nc::admit_load(cfg).map(drop)
             }
-        }
+        })
     }
 
     /// Transitions a validated [`DirectPlan`] into [`PreparedDirect`]: ensures first-load FP8
@@ -976,6 +995,7 @@ fn open_live_engine(plan: &DirectPlan, cfg: &EngineConfig) -> Result<Box<dyn Gen
     {
         let h6 = plan.h6.as_path();
         let nic = plan.nic.as_deref();
+        let _radar_caps = super::insight::direct::profile::enter_profile_lazy(|| plan.effective_nic());
         match plan.engine {
             DirectEngine::Gemma4Check => Err(
                 "--g4-direct-check runs a diagnostic self-check instead of returning a live engine"

@@ -799,13 +799,16 @@ impl AppState {
         if crate::engine::direct_masks_suppressed(m.spec.family) { &[] } else { &m.suppressed }
     }
 
+    pub(super) fn offers_xray(&self, idx: usize) -> bool {
+        setup::views_on(self, idx) & setup::VIEW_XRAY != 0
+    }
+
     pub(super) fn offers_ghosts(&self, idx: usize) -> bool {
-        self.cfg.ghost_drafts
-            && self.run_facts(idx).drafter.is_some()
-            && self
-                .comparison
-                .as_ref()
-                .is_some_and(|c| c.preview_worker(&self.models[idx].id))
+        setup::views_on(self, idx) & setup::VIEW_GHOSTS != 0
+    }
+
+    pub(super) fn offers_a2ui(&self, idx: usize) -> bool {
+        setup::views_on(self, idx) & setup::VIEW_A2UI != 0
     }
 
     pub(super) fn props_json(&self, idx: usize, include_router: bool) -> String {
@@ -914,8 +917,8 @@ impl AppState {
             jq(eos_token),
             jq(&format!("gaudium-rust {}", crate::version())),
             self.proxy.enabled(),
-            a2ui::capabilities_json(self.cfg.a2ui, false),
-            self.cfg.xray,
+            a2ui::capabilities_json(self.offers_a2ui(idx), false),
+            self.offers_xray(idx),
         );
         // the repetition guard as the server runs it (a request may set its own)
         out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));

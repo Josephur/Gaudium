@@ -371,14 +371,17 @@ impl<'p> Plan<'p> {
             if b.members.iter().any(|(name, _, _)| Q4_DRAFT_TAPS.contains(&name.as_str())) {
                 fixed.push((b.offset, b.bytes, (end, end)));
             }
-            if b.members.iter().any(|(name, _, _)| cores.contains(name.as_str())) {
+            fn base(name: &str) -> &str {
+                name.strip_suffix("#raw").unwrap_or(name)
+            }
+            if b.members.iter().any(|(name, _, _)| cores.contains(base(name))) {
                 if let Some(u) = whole {
                     fixed.push((b.offset, b.bytes, u));
                 }
                 // TODO(proof #1217): what a core reads or leaves lies at one place for all
                 // parts, so nothing but a part's own preparation, core and output program uses it.
                 let shared = |(at, names): (&(usize, At), &BTreeSet<&str>)| {
-                    !matches!(at.1, At::Prep | At::Core | At::Post) && b.members.iter().any(|(name, _, _)| names.contains(name.as_str()))
+                    !matches!(at.1, At::Prep | At::Core | At::Post) && b.members.iter().any(|(name, _, _)| names.contains(base(name)))
                 };
                 if nodes.tensors.iter().any(shared) {
                     return Err(format!("{name} of an attention core is used outside its programs").into());
@@ -628,7 +631,7 @@ impl Step {
     /// The program as a section of its own.
     pub(super) fn section(&self) -> Option<Section<'_>> {
         let Self::Program { ops, labels, layers, reuse } = self else { return None };
-        Some(Section { ops, labels, pairs: vec![], layers: *layers, beside: false, core: false, reuse: reuse.clone() })
+        Some(Section { ops, labels, pairs: vec![], layers: *layers, beside: false, core: false, reuse: reuse.clone(), explicit: vec![] })
     }
 }
 

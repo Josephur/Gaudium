@@ -230,8 +230,9 @@ pub struct StepOutput {
     pub lists: Vec<u8>,
 }
 
-/// Maximum requests in one draft frame. A backend can split this into smaller programs.
-pub(crate) const MAX_DRAFT_BATCH: usize = 8;
+/// Maximum requests in one draft wire frame (transport allocation guard, decoupled from user slot
+/// count; backends chunk larger batches to their own hardware width).
+pub(crate) const MAX_DRAFT_BATCH: usize = 64;
 
 /// One lane's input to the final stage. A zero depth only primes the cache.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -1853,13 +1853,42 @@ impl Setup {
         if !s.has_compact_mme() || s.hbm_max_alloc() < cap {
             return Err("Direct verifier needs one contiguous model segment".into());
         }
+        let chip = self.plans.iter().map(RowsPlan::chip_bytes).max().unwrap_or(0);
+        let free_sram = s.sram_remaining();
+        let gather_sram = if self.plans.iter().any(sram_gather::admits) {
+            if sram_gather::enabled()? {
+                match sram_gather::budget(free_sram, 0) {
+                    Some(bytes) => {
+                        eprintln!(
+                            "[gaudium] Qwen4 Direct prompt QSA gather: SRAM half-split ({:.2} MiB of {:.2} MiB free, 0 B co-resident)",
+                            bytes as f64 / f64::from(1 << 20),
+                            free_sram as f64 / f64::from(1 << 20),
+                        );
+                        bytes
+                    }
+                    None => {
+                        eprintln!(
+                            "[gaudium] Qwen4 Direct prompt QSA gather: HBM fallback ({:.2} MiB SRAM free < {:.2} MiB required)",
+                            free_sram as f64 / f64::from(1 << 20),
+                            sram_gather::required_bytes() as f64 / f64::from(1 << 20),
+                        );
+                        0
+                    }
+                }
+            } else {
+                eprintln!("[gaudium] Qwen4 Direct prompt QSA gather: HBM fallback ({}=0)", sram_gather::ENV);
+                0
+            }
+        } else {
+            0
+        };
         let buf = Buffers {
             model: s.alloc_hbm(cap)?,
             scratch: s.alloc_hbm(self.scratch)?,
             ids: s.alloc_hbm(staging(self.plans.iter().chain(self.lanes.iter().flat_map(|(plan, _)| plan.steps()))))?,
-            sram: match self.plans.iter().map(RowsPlan::chip_bytes).max() {
-                None | Some(0) => None,
-                Some(bytes) => {
+            sram: match chip.max(gather_sram) {
+                0 => None,
+                bytes => {
                     let b = s.alloc_sram(bytes)?;
                     // (every byte has been written before a partial write can read its line)
                     s.upload(b, &vec![0; usize::try_from(b.bytes())?])?;
@@ -2044,6 +2073,9 @@ fn kernels(plans: &mut [RowsPlan], lanes: Option<&mut lanes::LanePlan>, pins: &P
         };
         if forms {
             in_place::add_kernels(&mut lib, p, in_place, pins)?;
+        }
+        if sram_gather::admits(p) {
+            sram_gather::add_kernels(&mut lib, p, pins)?;
         }
         Ok::<_, Box<dyn std::error::Error>>(lib)
     };
@@ -2654,6 +2686,12 @@ impl<'a, 'b> Resident<'a, 'b> {
 }
 
 impl Resident<'_, '_> {
+    /// Stamps the live record with the session's prepared SRAM peak; see
+    /// [`crate::engine::mem_report::note_sram_peak`].
+    pub(in crate::engine::qwen4::direct) fn note_sram_peak(&self) {
+        crate::engine::mem_report::note_sram_peak(self.session.live, &self.session.s);
+    }
+
     /// Joins the other cards of `group`, once every part of the load is there. Waits for all of them.
     pub(in crate::engine::qwen4::direct) fn join(&mut self, group: &crate::engine::multi_card::relay::Group) -> Result<()> {
         let s = &mut self.session;

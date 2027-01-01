@@ -504,6 +504,7 @@ pub fn load_with_profile(
     readout: Option<&Path>,
     nic: Option<&Path>,
 ) -> Reply<Box<dyn GenEngine>> {
+    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(nic);
     load_with_transport(cfg, h6, resume, options, readout, nic, Client::Local)
 }
 
@@ -1554,6 +1555,7 @@ fn run(
         };
         owner.verify_environment(&mut session)?;
         taps = load.taps.map(|p| taps::bind(p, &owner, &mut session, &verified, model_dir)).transpose()?;
+        crate::engine::mem_report::note_sram_peak(&live, &session);
         let mut capture = load.capture.map(|p| taps::bind_capture(p, &owner)).transpose()?;
         eprintln!(
             "[gaudium] Qwen4-35B-A3B BF16 Direct-SCAL ready in {:.3}s, no libSynapse.so",
