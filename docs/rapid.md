@@ -182,6 +182,11 @@ Keep generated `build` records intact. Sources are single `.c` or `.s` files und
 - The compiler keeps the distance in instructions between a result and its use, the assembler does not. No check here finds a use that comes too early, and the [simulator](kernel-sim.md) models the numerics, not the timing. Rapid finds only a read of `S0` right behind a load-unit move into it, for C and assembly alike, and the engine checks scalar addresses again at load. The card's exact output check decides.
 - `live promote` copies a `.s` winner over a `.s` kernel. It refuses to change a kernel's language and names the steps: add the file, change its rule in `kernels.mk`, update the pin.
 
+**Kernel-screening rules before promoting edits (lessons from #1416):**
+1. **Screen every consumer phase for shared kernels:** when an edited kernel runs in more than one path, screen **prefill, decode, and MTP verification** — not prefill alone.
+2. **Audit static caps against both served tile widths:** verify static buffer, loop, and grid caps against **both `1,024`-row and `4,096`-row served tiles** (1-card Nano Rapid screens at `1,024` rows under #745, while serving uses `4,096`-row tiles up to 262,144 context).
+3. **Isolate kernel attribution:** test **one kernel per trial** or run a **leave-one-out comparison** before combining edits into one PR so regressions or no-ops cannot hide inside a multi-kernel bundle.
+
 ### Commands and key options
 
 | Command | Purpose |
@@ -234,17 +239,19 @@ tools/rapid live check v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c [--save-asm /tmp
 ```
 
 **4. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.s`/`.o` kernel — combinable):
+Use a positional candidate ID or `--id`. Both `-k TARGET=PATH` and `--kernel TARGET:PATH` work.
 ```bash
-tools/rapid live try <SID> --id pri-m128 --priority '{"matrix":128,"depth":32}'
+tools/rapid live try <SID> pri-m128 --priority '{"matrix":128,"depth":32}'
 tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
-tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c
+tools/rapid live try <SID> k-1 -k v2_mxfp4_deq_fp8_gaudi2.o=path/to/edit.c
 ```
+To pull a single capture file (e.g. `graphs-001.tsv` or `kernels-001.tsv`) from a remote card host, pass a destination **directory** (such as `.` or `$work/`) rather than a renamed filename so the file lands directly inside that directory.
 
 **5. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Kernel tries also record a structured `kernels` provenance array (`target`, `source`, `source_sha256`, `object`, `object_sha256`, `text_sha384`, `text_bytes`, and any `-D` `defines`) on the reply and in `client-ledger.jsonl`, and order tries record `order` (`path`, `sha384`). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
 
 **6. Explicit control check, status, clean stop, and promoting winners to `main`:**
 ```bash
-tools/rapid live control <SID>
+tools/rapid live control <SID> --samples 5
 tools/rapid live status <SID>
 tools/rapid live stop <SID>
 # Export winning .o + source + SHA256SUMS + MANIFEST.md from a verified exact try:

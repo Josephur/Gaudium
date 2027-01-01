@@ -3910,6 +3910,72 @@ sys.stdin.readline()
         err_base = run("init", "prefill", "--model", "gemma4", "--baseline", '{"prefill":{"chain":true}}', success=False)
         self.assertIn("Remove --baseline", err_base)
 
+    def test_cli_ergonomics_orders_str_control_samples_and_try_flags(self):
+        import socket
+        import threading
+
+        # 1. orders.graphs() and captures.unpack() accept str paths as well as Path (#1408).
+        body = "M10;V20,0"
+        key = orders.sha(body.encode())
+        gfile = self.temp / "graphs.tsv"
+        gfile.write_text(f"{key}\t1\t{body}\n")
+        self.assertIn(key, orders.graphs(str(gfile)))
+        self.assertEqual(captures.unpack(str(gfile))[1], f"{key}\t1\t{body}\n")
+
+        # 2. parse_kernel_arg accepts TARGET=PATH and TARGET:PATH.
+        obj = self.temp / "sample.o"
+        obj.write_bytes(elf(code=b"K" * 64))
+        self.assertEqual(live.parse_kernel_arg(f"nc_relu2_gaudi2.o={obj}"), ("nc_relu2_gaudi2.o", obj.resolve()))
+        self.assertEqual(live.parse_kernel_arg(f"nc_relu2_gaudi2.o:{obj}"), ("nc_relu2_gaudi2.o", obj.resolve()))
+
+        # 3. live try with --phase/--prefix/--rows prints actionable hint pointing to live workload.
+        for bad_flag in (["--phase", "prefill"], ["--prefix", "65536"], ["--rows", "1024"]):
+            err = run("live", "try", self.temp / "unused.sock", "cand-1", *bad_flag, success=False)
+            self.assertIn("live workload", err)
+
+        # 4. live control --samples N and live try positional ID + -k TARGET=PATH work over socket.
+        sock_path = self.temp / "ergo.sock"
+        seen = []
+        def serve():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(5.0)
+            try:
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    with conn:
+                        req = json.loads(conn.recv(65536).decode("utf-8").strip())
+                        seen.append(req)
+                        if req.get("cmd") == "control":
+                            rep = {"ok": True, "cmd": "control", "exact": True, "samples": req.get("samples", 5)}
+                        else:
+                            rep = {"ok": True, "cmd": "try", "id": req["id"], "status": "ok", "exact": True}
+                        conn.sendall((json.dumps(rep) + "\n").encode("utf-8"))
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        for _ in range(50):
+            if sock_path.exists():
+                break
+            time.sleep(0.02)
+        ctrl = json.loads(run("live", "control", sock_path, "--samples", "7"))
+        self.assertEqual((ctrl["ok"], ctrl["samples"]), (True, 7))
+        self.assertEqual(seen[0], {"cmd": "control", "samples": 7})
+
+        tried = json.loads(run("live", "try", sock_path, "pos-id-1", "-k", f"nc_relu2_gaudi2.o={obj}"))
+        t.join(timeout=3.0)
+        self.assertEqual((tried["ok"], tried["id"]), (True, "pos-id-1"))
+        self.assertEqual(seen[1]["id"], "pos-id-1")
+        self.assertEqual(seen[1]["kernels"][0]["target"], "nc_relu2_gaudi2.o")
+
+        # Out-of-range --samples on live control is refused locally.
+        self.assertIn("samples", run("live", "control", sock_path, "--samples", "1", success=False))
+        # Conflicting positional and --id is refused.
+        self.assertIn("conflicting", run("live", "try", sock_path, "a", "--id", "b", success=False))
+
 
 if __name__ == "__main__":
     unittest.main()

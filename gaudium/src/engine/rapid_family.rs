@@ -2057,6 +2057,7 @@ fn handle_family_workload(
 }
 
 fn handle_family_control(
+    req: &crate::json::JsonValue,
     c: &Config,
     a: &mut impl Resident,
     st: &mut FamilyLiveState,
@@ -2067,6 +2068,15 @@ fn handle_family_control(
             live_wire::refused_json("control", "control", "refused", "set a workload first", None),
             false,
         ));
+    };
+    let samples = match live_wire::request_samples(req, w.samples) {
+        Ok(n) => n,
+        Err(e) => {
+            return Ok((
+                live_wire::refused_json("control", "control", "refused", &e, None),
+                false,
+            ));
+        }
     };
     if family_gate(c, "begin")? == live_wire::Gate::Yield {
         return Ok((
@@ -2090,7 +2100,7 @@ fn handle_family_control(
         plan::Weights::default(),
         plan::Orders::new(),
         "control",
-        w.samples,
+        samples,
         true,
         Some(&w.expected_bits),
         Some(&w.control_sig),
@@ -2127,6 +2137,7 @@ fn handle_family_control(
         ("cmd".into(), JsonValue::Str("control".into())),
         ("exact".into(), JsonValue::Bool(true)),
         ("status".into(), JsonValue::Str("ok".into())),
+        ("samples".into(), JsonValue::Int(samples as i64)),
         ("control_ms".into(), live_wire::round3(arm.med_ns as f64 / 1e6)),
         ("drift_pct".into(), live_wire::round3(drift)),
         (
@@ -2209,16 +2220,7 @@ fn parse_family_try(
     } else {
         plan::Orders::new()
     };
-    let samples = match req.get("samples") {
-        Some(v) => {
-            let n = v.as_u64().ok_or("samples must be an integer")? as usize;
-            if !(2..=20).contains(&n) {
-                return Err("samples must be in 2..=20".into());
-            }
-            n
-        }
-        None => w.samples,
-    };
+    let samples = live_wire::request_samples(req, w.samples)?;
     let force = req.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
     let force_control = req
         .get("force_control")
@@ -2599,7 +2601,7 @@ fn live_screen(c: &Config, a: &mut impl Resident) -> Result<&'static str, String
                     }
                     "control" => {
                         last_activity = Instant::now();
-                        let (reply, yield_after) = handle_family_control(c, a, &mut st)?;
+                        let (reply, yield_after) = handle_family_control(&req, c, a, &mut st)?;
                         live_wire::write_line_json(&mut stream, &reply);
                         c.live.set_phase("ready", "Rapid live waiting");
                         a.heartbeat("Rapid live waiting");

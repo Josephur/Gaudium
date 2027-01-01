@@ -1,6 +1,6 @@
 //! Open-ended Unix-socket live Rapid session for real-time single-candidate screening (1..=8 cards).
 use super::live_wire::{
-    append_ledger, effective_rate, format_priority_change, gate_from_code, parse_priority,
+    append_ledger, effective_rate, format_priority_change, gate_from_code, parse_priority, request_samples,
     phase_str, read_line_json, refused_json, round2, round3, write_atomic, write_line_json, Gate,
     Signatures, SocketGuard, DRIFT_LIMIT_PCT, IDLE_TELEMETRY_SECS, LEADER_CHECK_PCT, MAX_TRY_SECS,
 };
@@ -433,16 +433,7 @@ fn parse_try_request(req: &JsonValue, w: &Workload, cards: usize) -> Result<Pars
     }
     let trial = Trial::parse(&plan_line)?;
     trial.depth(cards)?;
-    let samples = match req.get("samples") {
-        Some(v) => {
-            let n = v.as_u64().ok_or("samples must be an integer")? as usize;
-            if !(2..=20).contains(&n) {
-                return Err("samples must be in 2..=20".into());
-            }
-            n
-        }
-        None => w.samples,
-    };
+    let samples = request_samples(req, w.samples)?;
     let force = req.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
     let force_control = req
         .get("force_control")
@@ -875,12 +866,22 @@ fn handle_control(
     s: &Session,
     b: &mut replay::Cluster,
     st: &mut LiveState,
+    req: &JsonValue,
 ) -> Result<(JsonValue, bool), String> {
     let Some(w) = st.workload.as_mut() else {
         return Ok((
             refused_json("control", "control", "refused", "set a workload first", Some(st.budget.code_slots_left)),
             false,
         ));
+    };
+    let samples = match request_samples(req, w.samples) {
+        Ok(n) => n,
+        Err(e) => {
+            return Ok((
+                refused_json("control", "control", "refused", &e, Some(st.budget.code_slots_left)),
+                false,
+            ));
+        }
     };
     if gate(s, "begin")? == Gate::Yield {
         return Ok((
@@ -894,7 +895,7 @@ fn handle_control(
         b,
         &w.control,
         0,
-        w.samples,
+        samples,
         Some(&reference),
         None,
         Some(&w.control_sig),
@@ -922,6 +923,7 @@ fn handle_control(
         ("cmd".into(), JsonValue::Str("control".into())),
         ("exact".into(), JsonValue::Bool(true)),
         ("status".into(), JsonValue::Str("ok".into())),
+        ("samples".into(), JsonValue::Int(samples as i64)),
         ("control_ms".into(), round3(arm.med_ns as f64 / 1e6)),
         (
             "control_compute_ms".into(),
@@ -1325,7 +1327,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                             }
                             "control" => {
                                 last_activity = Instant::now();
-                                let (reply, yield_after) = handle_control(&s, &mut b, &mut st)?;
+                                let (reply, yield_after) =
+                                    handle_control(&s, &mut b, &mut st, &req)?;
                                 write_line_json(&mut stream, &reply);
                                 b.barrier("wait")?;
                                 last_telemetry = Instant::now();
@@ -1595,6 +1598,22 @@ mod tests {
         assert_eq!(rep.get("id").and_then(JsonValue::as_str), Some("k1"));
         assert_eq!(rep.get("status").and_then(JsonValue::as_str), Some("code-budget-full"));
         assert_eq!(rep.get("code_slots_left").and_then(JsonValue::as_i64), Some(0));
+    }
+
+    #[test]
+    fn control_samples_override_is_bounded() {
+        let def = parse_json(r#"{"cmd":"control"}"#).unwrap();
+        assert_eq!(request_samples(&def, 5).unwrap(), 5);
+        let custom = parse_json(r#"{"cmd":"control","samples":7}"#).unwrap();
+        assert_eq!(request_samples(&custom, 5).unwrap(), 7);
+        for bad in [
+            r#"{"cmd":"control","samples":1}"#,
+            r#"{"cmd":"control","samples":21}"#,
+            r#"{"cmd":"control","samples":"5"}"#,
+        ] {
+            let v = parse_json(bad).unwrap();
+            assert!(request_samples(&v, 5).is_err(), "{bad} should be refused");
+        }
     }
 
     #[test]
