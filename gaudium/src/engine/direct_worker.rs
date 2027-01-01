@@ -161,6 +161,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         "GAUDIUM_DIRECT_PROMPT_LOOKUP",
         "GAUDIUM_Q4_DIRECT_PROMPT_BLOCK",
         "GAUDIUM_Q4_DIRECT_BLOCK_READOUT",
+        "GAUDIUM_Q4_DIRECT_SRAM_GATHER",
         crate::engine::qwen4::direct::PREFILL_COMMIT_ENV,
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
