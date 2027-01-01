@@ -240,9 +240,13 @@ pub(crate) fn issue(mut nodes: Vec<Node>) -> Result<Vec<Node>, String> {
                 Operation::ExternalWait(x) => (Kind::Exchange, 1 << 16 | u64::from(x.exchange_id)),
             })
             .collect();
-        // Transfers, exchanges, paired reductions and compact trains stay in their native order. Only the
-        // signature records them. The catalog and the counters cover what Rapid can reorder.
+        // Transfers, exchanges, paired reductions and compact trains stay in their native order.
+        // Record graph/node counts and signature so workloads with non-movable DAGs (such as
+        // joined BF16 decode with CompactMme trains) are recognized as executed programs without
+        // exposing them to external order rewriting.
         if !kinds.iter().all(|(kind, _)| kind.movable()) {
+            b.trace.graphs += 1;
+            b.trace.nodes += nodes.len();
             group::sign(
                 &mut b.trace.encoded,
                 nodes
@@ -586,6 +590,9 @@ impl Pool {
             (StageOrder::Listed, PrefillDagOrder::Listed),
             (StageOrder::Time, PrefillDagOrder::Time),
         );
+        if program.chain && !b.arena.formats.v2_experts {
+            return Err("chaining experts requires V2 FP8 experts (experts=fp8-v2)".into());
+        }
         let depth = trial.depth(b.arena.world_size)?;
         let next_key = SelectionKey {
             phase: trial.phase,
@@ -762,6 +769,43 @@ pub(super) fn stats(b: &DirectStageBackend) -> [ProgramCacheStats; 5] {
         b.mtp_cache.stats(),
         b.decode_packed_cache.stats(),
     ]
+}
+
+#[cfg(test)]
+mod non_movable_tests {
+    use super::*;
+    use g2cf_exec::arena::Arena;
+    use g2cf_exec::packets::dag::EdmaTransfer;
+    use g2cf_exec::tpc::Element;
+
+    #[test]
+    fn non_movable_dag_records_graph_and_node_counts_without_reordering() {
+        ACTIVE.set(Binding {
+            capture: true,
+            sample0: true,
+            ..Binding::default()
+        });
+        let a = Arena::hbm(0x1001_6000_8000_0000, 4096).unwrap().backing().subspan(0, 128).unwrap();
+        let b = Arena::hbm(0x1001_6000_8000_1000, 4096).unwrap().backing().subspan(0, 128).unwrap();
+        let nodes = vec![
+            Node {
+                op: Operation::Edma(EdmaTransfer::linear(a, b, 128, Element::Bf16).unwrap()),
+                after: vec![],
+            },
+            Node {
+                op: Operation::Edma(EdmaTransfer::linear(b, a, 128, Element::Bf16).unwrap()),
+                after: vec![0],
+            },
+        ];
+        let issued = issue(nodes).unwrap();
+        assert_eq!(issued.len(), 2);
+        let tr = finish_sample0();
+        assert_eq!(tr.graphs, 1);
+        assert_eq!(tr.nodes, 2);
+        assert_eq!(tr.moved, 0);
+        assert!(tr.catalog.is_empty());
+        assert!(!tr.signature(1, 1).is_empty());
+    }
 }
 
 // TODO(proof #1217): accepts nonempty `.text` strictly below 65,536 bytes (64 KiB) and reports exact size and overage otherwise.

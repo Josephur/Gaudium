@@ -115,6 +115,16 @@ Rapid sandwiches every candidate between control runs (`C - V - C`), checks logi
 
 ---
 
+NemoChonk `plan`, `run`, and `live start` accept `--precision`, `--experts file|fp8`, `--dense`,
+`--recurrent`, `--attention`, `--latent`, `--lm-head`, and `--index` alongside `--kv`. A named weight
+part overrides `--precision` for that part. Live starts without weight flags request BF16 layers and
+file experts. Without format flags, batch runs use the format in the table. The preflight prints
+resolved weight and cache formats. `--bf16-join 1` requires file experts. Rapid runs at K=0.
+
+For live starts and explicitly formatted batch runs, the queue adapter must advertise
+`format_bundle: 1` in `defaults`, include `bundle/formats` in off-card preflight and in the pinned
+queue inputs, and compare the bundle contents when reusing or appending to a loaded session.
+
 ## Short reference
 
 ### Custom JSON variants (`init`, `--variants`, `--baseline`)
@@ -203,7 +213,7 @@ Keep generated `build` records intact. Sources are single `.c` or `.s` files und
 | `live` | Open-ended real-time session (all models; 1..8 cards on `nano`/`flash`, 1 card on other Direct families): `start`, `check` (off-card `-S` audit), `workload`, `try`, `control`, `status`, `stop`, `export-kernels`, `promote` (1 JSON line in/out). |
 | `build` | Compile a runner (`--target rapid-stage\|rapid-family`, `--build auto\|native\|cargo`, `--sdk`). |
 
-**Key options:** `--kv bf16|fp8` (NemoChonk), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
+**Key options:** `--kv bf16|fp8` (NemoChonk), `--precision auto|bf16|hybrid-moe-fp8|fp8|fp8-all`, `--experts file|bf16|fp8-v2`, `--dense bf16|fp8`, `--mixers bf16|fp8`, `--mixers-bf16 CSV`, `--full-fp8`/`--no-full-fp8`, `--target-head bf16|fp8`, `--index bf16|fp8`, `--lbf16-head 0|1`, `--bf16-join auto|0|1`, `--v2-hbm off|compact|speed|decode-speed`, `--stages blocks|reads|decode|decode-k0|fullfp8` (NemoChonk per-part formats; drafter flags and `--lbf16-trunk` are refused off card), `--context` (multiple of 1,024 or 4,096 up to rated max), `--rows` (prefill 32–1,024 by 32 or 2,048–8,192 by 1,024; decode 1–16 on NemoChonk, 1 on single-card families), `--prefix` (0–8,192 by 32), `--samples 2..20` (default 5 prefill, 7 decode), `--repeat 1..8`, `--prompt a|b|ab|stream`, `--wait 0..120`, `--minutes 12..25` (up to 90 for `--replay`), `--reserve-mib auto|N`, `--new-session`, `--allow-unbound`.
 
 **Native OpenRattle builds:** When `RATTLE_HOME` and `--sdk` (or `GAUDIUM_RAPID_SDK`) point to the pinned OpenRattle checkout and prebuilt G2CFirm SDK, `build` and `kernels` compile natively with `tools/rattle/native` (`--build auto`, default); otherwise they fall back to Cargo (`--build native` forbids fallback; `--build cargo` forces Cargo). `GAUDIUM_RAPID_NATIVE_CACHE` shares the OpenRattle crate cache across checkouts.
 
@@ -213,10 +223,12 @@ Keep generated `build` records intact. Sources are single `.c` or `.s` files und
 
 For interactive or adaptive search without a 20-candidate batch cap, keep a model loaded on a yielding card grant and send one candidate at a time (one command in, one compact JSON line out). `nano` and `flash` run on `rapid-stage` across `1..8` cards (`--cards`, `--pipeline`, switches, orders, and TPC `.c`/`.s`/`.o` kernels); all other Direct models (`gemma4`, `gemma4-e4b`, `gemma4-12b`, `gemma4-31b`, `inkling2`, `muse`, `qwen3`, `qwen3.6`, `qwen3.8`, `holo4-27b`, `holo4-35b`, `qwen4`) run on `rapid-family` on 1 card in BF16 (priority weights and captured `.order` schedules; unsupported switches, kernels, or `--cards > 1` are refused cleanly).
 
-**1. Start a session** (use `--prepare-only` first to verify off card; add `--reload` to reload automatically after clean queue yields when health passes):
+**1. Start a session** (defaults to pure BF16 / `experts=file` with zero silent FP8; pass `--experts fp8-v2` or `--precision hybrid-moe-fp8|fp8|auto` for FP8 experts; use `--prepare-only` first to verify resolved formats and HBM off card; add `--reload` to reload automatically after clean queue yields when health passes):
 ```bash
 # Single-card Nano (256K):
 tools/rapid live start --model nano --context 262144 --prompt stream --reload
+# Explicit V2 FP8 experts:
+tools/rapid live start --model nano --experts fp8-v2 --context 262144 --prompt stream
 # Four-card Flash (default 4 cards):
 tools/rapid live start --model flash --cards 4 --context 8192 --prompt stream
 # Single-card Direct family (Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4):

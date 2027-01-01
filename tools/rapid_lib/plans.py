@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import struct
 
-from . import captures, orders
+from . import captures, formats, orders
 from .results import describe_control
 
 FEATURES = ("matrix", "depth", "fanout", "bytes", "position", "locality")
@@ -159,7 +159,7 @@ def control_line(control, phase, rows, prefix, cards):
     return "\t".join(map(str, parts))
 
 
-def defaults(phase, rows, count, cards=1, model=None, control=None, switches=True):
+def defaults(phase, rows, count, cards=1, model=None, control=None, switches=True, allow_chain=True):
     control = (control or {}) if model not in DIRECT else {}
     base = effective({}, control, phase, rows, cards)
     # A replay takes no switch candidates, and the single-card runners know none.
@@ -168,7 +168,7 @@ def defaults(phase, rows, count, cards=1, model=None, control=None, switches=Tru
     def raw():
         # Of each on and off pair one may be the control's own program. The runner names it a duplicate
         # and does not time it. The other one measures what the engine's choice is worth.
-        if phase == "prefill" and switches:
+        if phase == "prefill" and switches and allow_chain:
             yield {"id": "plain", "chain": False}
             yield {"id": "chain", "chain": True}
         if switches:
@@ -535,6 +535,10 @@ def prepare(args, folder):
         if args.context % step or not step <= args.context <= cap:
             raise ValueError(f"{model} needs --context in multiples of {step} through {cap}")
         args.reserve_mib = "0"
+    fmt_spec = getattr(args, "formats", None)
+    if fmt_spec is None:
+        fmt_spec = formats.extract(args, model, direct_models=DIRECT, live=False)
+        args.formats = fmt_spec
     if args.samples is not None:
         bounded("samples", args.samples, 2, 20)
     bounded("wait", args.wait, 0, 120)
@@ -603,8 +607,9 @@ def _rounds(args, model, served, replay, check):
             # A candidate that fills the whole context costs as much as the control: two by default.
             # In windows a candidate costs seconds.
             usual = 20 if generate is None else 6 if generate[1] else 2
+            allow_chain = formats.allows_chain(getattr(args, "formats", None))
             items = defaults(phase, rows, usual if args.count is None else args.count, args.cards, model, served.get(phase),
-                             generate is None)
+                             generate is None, allow_chain=allow_chain)
         if model in DIRECT:
             if generate is None and ((prefill and prefix) or (not prefill and (rows != 1 or not prefix))):
                 raise ValueError("use prefill from zero or a single decode row after a positive prefix")
@@ -658,6 +663,9 @@ def _save(args, folder, rounds):
         for pin, blob in objects.items():
             (dest / pin).write_bytes(blob)
     (folder / "session").write_text(f"rapid2 {len(rounds)} {args.samples or SAMPLES['prefill']} {args.wait} {args.reserve_mib} {args.context} {args.kv} {args.cards}\n")
+    fmt_spec = getattr(args, "formats", None)
+    if fmt_spec:
+        (folder / "formats").write_text(formats.render(fmt_spec))
 
 
 def replay_reach(model, rows):

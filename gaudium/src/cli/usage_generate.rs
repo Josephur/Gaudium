@@ -717,7 +717,8 @@ pub(super) fn print_tail() {
          \x20                       independent SRAM weight fills ahead of their products.\n\
          \x20                       Use bf16-burst with joined pure BF16 or all three LBF16\n\
          \x20                       groups to issue ready matrix siblings together while\n\
-         \x20                       preserving SRAM fill order, also in the MTP programs,\n\
+         \x20                       preserving SRAM fill order, also in the MTP programs, or with\n\
+         \x20                       the FP8 parts beside which GAUDIUM_NEMO_BF16_JOIN is automatic,\n\
          \x20                       GAUDIUM_NEMO_DAG_SCHED=default|large-gemm-first|chain-time|chained-priority\n\
          \x20                                              |polish-burst|chain-polish-burst|feed-polish-burst|polish-short-cover\n\
          \x20                                              |polish-v2-gentle|chain-polish-v2|feed-polish-v2\n\
@@ -786,7 +787,10 @@ pub(super) fn print_tail() {
          \x20                       the same BF16 arithmetic. Automatic on compatible pure BF16\n\
          \x20                       loads with reports firmware, one lane on one card, with or\n\
          \x20                       without a drafter, cached decode, no order override and tiles\n\
-         \x20                       up to 1024 rows. Set 0 for separate programs. V2 excludes\n\
+         \x20                       up to 1024 rows. Of Nano, also beside FP8 drafter layers or\n\
+         \x20                       experts and one FP8 part of the target (output layer, dense,\n\
+         \x20                       recurrent, attention or latent), with its drafter loaded, BF16\n\
+         \x20                       K/V and FP8 index keys. Set 0 for separate programs. V2 excludes\n\
          \x20                       join=1, and with a drafter it needs one card and one lane.\n\
          \x20                       GAUDIUM_NEMO_V2_OVERLAP=0|1 to run part of the activation of the\n\
          \x20                       V2 experts of prompt pieces of more than 64 rows next to their\n\

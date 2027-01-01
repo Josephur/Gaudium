@@ -301,14 +301,15 @@ impl Rank {
         match args.as_slice() {
             ["hello"] if self.step == 1 => {
                 if !b.has_compact_mme
-                    || (b
-                        .arena
-                        .blocks
-                        .iter()
-                        .any(|blk| matches!(blk.ffn, FfnWeightsPlan::ShortcutMoe(_)))
+                    || (b.arena.formats.v2_experts
+                        && b
+                            .arena
+                            .blocks
+                            .iter()
+                            .any(|blk| matches!(blk.ffn, FfnWeightsPlan::ShortcutMoe(_)))
                         && b.moe_v2_plans.is_empty())
                 {
-                    return Err("requires authenticated reports and V2 expert weights".into());
+                    return Err("requires authenticated reports (and V2 expert weights when experts=fp8-v2)".into());
                 }
                 return Ok(format!("{} {}", self.uploaded, b.hbm_used_bytes()));
             }
