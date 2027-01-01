@@ -357,10 +357,9 @@ impl RowLayout {
     }
 
     /// The device ranges `(address, bytes)` of tile `t`: per cache, per head, the tile's rows of
-    /// that head. Where a range starts in its cache and how long it is are `hc_piece_dev_off` and
-    /// `hc_piece_len`; a range is used only when `hc_piece_inside` says that the place is the
-    /// tile's and the range fits inside the cache. An error
-    /// names a tile the caches have no place for.
+    /// that head. `hc_piece_inside` checks the tile and cache indices. For a validated
+    /// layout those indices keep `hc_piece_dev_off` plus `hc_piece_len` within the cache
+    /// (see `inside_the_cache` in `safety/cache_pieces.rt`).
     pub(crate) fn tile_ranges(&self, t: u64) -> Result<Vec<(u64, u64)>, String> {
         let (chunk, slot) = (
             hc_tile_chunk(t, self.tiles_per_chunk),
