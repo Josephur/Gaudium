@@ -118,6 +118,27 @@ pub(crate) fn lane_place(lane: u64, per: u64, c: u64) -> Option<u64>
     sum(before, c)
 }
 
+/// `rd_key_word`: how far into its handle (`held_bytes` bytes from `held` on) a key plane of `bytes` bytes at `at` begins.
+/// The plane, and the word of 4 bytes that is read of it, lie inside the handle.
+///
+/// That the open session refuses a handle of another one, before a byte moves, is the SDK's part. It is assumed here
+/// and not proved: no number tells such a handle from a live one with the same bytes.
+pub(crate) fn key_word(held: u64, held_bytes: u64, at: u64, bytes: u64) -> Option<u64>
+    ensures place { (r : ℕ) → result ≡ Some r → held + r ≡ at }
+    ensures plane_inside { (r : ℕ) → result ≡ Some r → r + bytes ≤ held_bytes }
+    ensures word_inside { (r : ℕ) → result ≡ Some r → (4 ≤ bytes) × (r + 4 ≤ held_bytes) }
+    ensures none { result ≡ None → held ≤ at → 4 ≤ bytes → held + held_bytes < at + bytes }
+{
+    if at < held || bytes < 4 {
+        return None;
+    }
+    let offset = at - held;
+    if offset > held_bytes || bytes > held_bytes - offset {
+        return None;
+    }
+    Some(offset)
+}
+
 /// `rd_take`: whether the firmware takes a model's attention: `kv` heads of `width` channels and `per_kv` query heads
 /// each, in the order and the format that it reads.
 pub(crate) fn takes_attention(ordered: bool, known: bool, kv: u64, width: u64, per_kv: u64, most_kv: u64, most_row: u64, most_per_kv: u64) -> bool
@@ -192,6 +213,11 @@ pub extern "C" fn gr_radar_head_off(chunk: u64, head: u64, heads: u64, bytes: u6
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_radar_lane_place(lane: u64, per: u64, c: u64) -> Num {
     num(lane_place(lane, per, c))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_radar_key_word(held: u64, held_bytes: u64, at: u64, bytes: u64) -> Num {
+    num(key_word(held, held_bytes, at, bytes))
 }
 
 #[unsafe(no_mangle)]

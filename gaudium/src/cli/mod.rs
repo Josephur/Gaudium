@@ -263,8 +263,8 @@ pub(crate) fn run() {
         }
         return;
     }
-    if args[1] == "--doctor" {
-        let (report, tuning) = gaudium::synapse::preflight::run_doctor(links);
+    if mode == Some("--doctor") {
+        let (report, tuning) = gaudium::preflight::run_doctor(links);
         print!("{}", report.format_doctor(&tuning));
         if report.blocks_open() {
             process::exit(1);

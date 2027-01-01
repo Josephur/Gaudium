@@ -101,6 +101,7 @@ impl DirectStageBackend {
                 Admission::Conservative,
                 &mut self.bank,
                 self.routes.as_mut(),
+                self.mme_pair_caps,
                 Some(live.sram_base),
                 &self.moe_scales_normal,
                 &self.moe_v2_plans,
@@ -122,12 +123,14 @@ impl DirectStageBackend {
                 Err(PrepareError::Full(_)) => break 'outer,
                 Err(e) => return Err(e.message()),
             };
+            let v2_counts = prog.v2_moe_counts;
             let gone = Released::default();
             let kept = self
                 .decode_cache
                 .try_insert_miss(key, prog, &[], |old| gone.note(old.release(&mut live.session)))
                 .map(drop);
             inserted("prewarm decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
+            self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
             compiled_count += 1;
         }
 
@@ -240,6 +243,7 @@ impl DirectStageBackend {
                 .as_mut()
                 .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
             let sram = live.sram_base;
+            let pair_caps = self.mme_pair_caps;
             prepare_stage_program(
                 live, self.arena.rank, "decode", self.profile_enabled,
                 &mut self.wide_moe_cache, &mut self.prefill_cache,
@@ -247,39 +251,12 @@ impl DirectStageBackend {
                 &mut self.decode_packed_cache, &[],
                 PrepareMode::Step { demand: key.expert_class == ExpertClass::Writing },
                 |session, admission| {
-                    #[cfg(feature = "rapid-stage")]
-                    {
-                        let (res, kmap) = rapid::record_kernels(|| compile_unified_stage_writing(
-                            session, admission,
-                            &mut self.bank,
-                            self.routes.as_mut(),
-                            Some(sram),
-                            &self.moe_scales_normal,
-                            &self.moe_v2_plans,
-                            &self.spec,
-                            &self.arena,
-                            base,
-                            &bound_lane,
-                            self.gdp_geom,
-                            self.dsa_geom,
-                            &self.dense_cfgs,
-                            &self.moe_cfgs,
-                            &self.gdp_index_of_block,
-                            &self.sparse_index_of_block,
-                            key,
-                            self.stage_order,
-                            self.bf16_join,
-                        ));
-                        if res.is_ok() {
-                            rapid_recorded = kmap;
-                        }
-                        return res;
-                    }
-                    #[cfg(not(feature = "rapid-stage"))]
-                    compile_unified_stage_writing(
+                    #[allow(unused_mut)]
+                    let mut build = || compile_unified_stage_writing(
                         session, admission,
                         &mut self.bank,
                         self.routes.as_mut(),
+                        pair_caps,
                         Some(sram),
                         &self.moe_scales_normal,
                         &self.moe_v2_plans,
@@ -296,11 +273,22 @@ impl DirectStageBackend {
                         key,
                         self.stage_order,
                         self.bf16_join,
-                    )
+                    );
+                    #[cfg(feature = "rapid-stage")]
+                    {
+                        let (result, kernels) = rapid::record_kernels(build);
+                        if result.is_ok() {
+                            rapid_recorded = kernels;
+                        }
+                        result
+                    }
+                    #[cfg(not(feature = "rapid-stage"))]
+                    build()
                 },
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
+        let v2_counts = compiled.v2_moe_counts;
         let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
         let live = guard
             .as_mut()
@@ -320,6 +308,7 @@ impl DirectStageBackend {
         inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
         #[cfg(feature = "rapid-stage")]
         self.rapid_decode_kernels.insert(key, rapid_recorded);
+        self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);
             let raw_bf16 = self.dsa_geom.decode_raw_bf16(ak);
@@ -405,7 +394,16 @@ impl DirectStageBackend {
         *pinned_decode = Some(key);
 
         // Validate dynamic control words and pack into ONE single host->card transfer.
-        let (ctrl_slab, ctrl_bytes, head_spans, head_layout, head_pick, expert_words, dag_count) = {
+        let (
+            ctrl_slab,
+            ctrl_bytes,
+            head_spans,
+            head_layout,
+            head_pick,
+            expert_words,
+            v2_moe_counts,
+            dag_count,
+        ) = {
             let prog = self
                 .decode_cache
                 .get_hit(&key)
@@ -427,6 +425,7 @@ impl DirectStageBackend {
                 prog.head_layout,
                 prog.head_pick,
                 prog.expert_words,
+                prog.v2_moe_counts,
                 prog.dags.len() as u32,
             )
         };
@@ -471,6 +470,7 @@ impl DirectStageBackend {
                 &refs,
             )?;
         }
+        self.v2_moe_selection.of_mut(expert_class).note_executed_counts(v2_moe_counts);
         self.step_profile.run_us += t_run.elapsed().as_secs_f64() * 1e6;
         self.step_profile.dag_count += dag_count;
         if let Some(words) = expert_words {

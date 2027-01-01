@@ -753,7 +753,7 @@ pub(super) fn run_embed_with(
             }
             "--precision" => {
                 let s = options.value()?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| format!("invalid --precision '{s}' (auto, bf16, fp8)"))?;
+                precision = WeightPrecision::named(&s)?;
             }
             "--fp8-act" => fp8_act = Some(options.path()?),
             "--fp8-cache" => fp8_cache = Some(options.path()?),
@@ -932,7 +932,7 @@ mod tests {
         use super::{env, report_fp8_calibration_progress};
         use std::io::{self, Write};
         use std::os::{fd::OwnedFd, unix::net::UnixStream};
-        use std::process::{Command, Stdio};
+        use gaudium_base::process::{Command, Stdio};
 
         const CHILD: &str = "GAUDIUM_CALIBRATION_PROGRESS_TEST";
         match env::var(CHILD).as_deref() {

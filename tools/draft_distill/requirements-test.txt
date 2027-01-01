@@ -1,0 +1,6 @@
+# What the CPU tests of the drafter training need (README.md, "Unit tests"). The version with +cpu exists only in
+# PyTorch's own index, so pip can never take the much larger CUDA build from PyPI instead.
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy==2.6.0
+safetensors==0.8.0
+torch==2.16.0+cpu

@@ -705,7 +705,7 @@ mod tests {
         }
     }
 
-    /// Today's host ring (the laws bound it; the layout itself is pinned here): one slot per
+    /// Pin the host ring layout. It has one slot per
     /// launch parity, as many rows as the widest launch, slot 1 right after slot 0.
     #[test]
     fn host_ring_layout_today() {

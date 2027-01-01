@@ -87,7 +87,7 @@ pub fn retired_breaker(flag: &str, mode: &str) -> String {
 }
 
 pub const DIRECT_PREFIX_PARK_SERVE_ONLY: &str =
-    "--prefix-park-gb, --prefix-park-rows and --prefix-park-copy apply to --serve only; for --generate use --prompt-store or --prefix-cache";
+    "--prefix-park-gb and --prefix-park-rows apply to --serve only; for --generate use --prompt-store or --prefix-cache";
 pub const DIRECT_NO_COMM_LAYER_NOTICE: &str =
     "--no-comm-layer has no effect: the Direct engines do not start that layer";
 pub const DIRECT_BUSY_WAIT_NOTICE: &str =
@@ -434,7 +434,7 @@ fn refuse_front(front: &DirectFront) -> ! {
 /// Single-model Direct loads with NIC taps require the engine's parsed profile flag before
 /// global setup or model loading.
 pub fn check_tap_profile(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
-    if front.taps() {
+    if front.asks_taps() {
         let (profile, needs) = if engine == DirectEngine::Qwen4 {
             (q4_profile, "--q4-direct-nic <dir> and --q4-direct-plan token")
         } else {

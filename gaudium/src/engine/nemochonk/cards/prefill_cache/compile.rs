@@ -3,12 +3,11 @@
 use super::mask::{commit, Control, Mask};
 use super::layout::{
     push_compute, release_fixed_if_unique, CachedPrefillFixed, CachedPrefillProgram, CachedPrefillStep,
-    CachedSplitLoop, FixedStepTemplate, NextReadSpec, PlannedPrefillDag, PlannedSplitLoop, PlannedStagePrefill,
-    PrefillDagKind, PrefillDagRef, PrefillFixedKey, PrefillProgramKey, SplitBodyTemplate, SplitCopySpec,
+    CachedSplitLoop, NextReadSpec, PlannedPrefillDag, PlannedSplitLoop,
+    PrefillDagKind, PrefillDagRef, PrefillFixedKey, PrefillProgramKey, SplitCopySpec,
 };
 use super::options::{PrefillOptions, Reordered};
 use super::plan::plan_cached_stage_prefill;
-use super::plan_dsa::emit_index_scan;
 use super::record::{fingerprint, launches_in, touches, Recorded, Recorder};
 use super::super::window_fit::{undone, PrepareError};
 use crate::engine::{direct_close::all as every, direct_prefix::release, direct_refusal::left_something};
@@ -291,21 +290,16 @@ pub(super) fn append_dsa_steps(
 
 /// Programs another program of the stage already holds, to build a new one from.
 pub(crate) enum PrefillDonor {
-    /// The same program for another context length: only the index scans are built.
-    Exact(Arc<CachedPrefillFixed>),
-    /// The same tile of the same user with other mixers in a loop: equal programs are shared.
-    CrossTier(Arc<CachedPrefillFixed>),
     /// The same tile of other users: equal programs that touch no user's state are shared.
     CrossLane(Vec<Arc<CachedPrefillFixed>>),
-    /// The same tile of the same user at other context lengths, without hoisted mixers:
-    /// every equal program of `own` is shared, and of `others` what [`Self::CrossLane`] shares.
+    /// The same tile of the same user at other context lengths: every equal program of `own` is
+    /// shared, and of `others` what [`Self::CrossLane`] shares.
     SameUser { own: Vec<Arc<CachedPrefillFixed>>, others: Vec<Arc<CachedPrefillFixed>> },
 }
 
 impl PrefillDonor {
     pub(crate) fn release_if_unique(self, session: &mut DagSession) -> Result<(), Box<dyn std::error::Error>> {
         match self {
-            Self::Exact(a) | Self::CrossTier(a) => release_fixed_if_unique(a, session),
             Self::CrossLane(all) => every(all.into_iter().map(|a| release_fixed_if_unique(a, session))),
             Self::SameUser { own, others } => every(own.into_iter().chain(others).map(|a| release_fixed_if_unique(a, session))),
         }
@@ -315,7 +309,6 @@ impl PrefillDonor {
     // TODO(proof #1217): a program of another user is offered only if it touches no user's state.
     fn programs(&self) -> BTreeMap<u128, Arc<PreparedDag>> {
         let (own, others) = match self {
-            Self::Exact(a) | Self::CrossTier(a) => (std::slice::from_ref(a), [].as_slice()),
             Self::CrossLane(all) => ([].as_slice(), all.as_slice()),
             Self::SameUser { own, others } => (own.as_slice(), others.as_slice()),
         };
@@ -336,15 +329,14 @@ impl PrefillDonor {
 /// Where one planned program went.
 enum Placed {
     Fixed(usize),
-    /// A program of this context length, the first one of index scan `.1` when it has one.
-    Ctx(usize, Option<usize>),
+    Ctx(usize),
 }
 
 impl Placed {
     fn dag(&self) -> PrefillDagRef {
         match *self {
             Self::Fixed(i) => PrefillDagRef::Fixed(i),
-            Self::Ctx(i, _) => PrefillDagRef::Ctx(i),
+            Self::Ctx(i) => PrefillDagRef::Ctx(i),
         }
     }
 }
@@ -365,8 +357,6 @@ struct Builder<'a> {
     dag_keys: Vec<u128>,
     lane_invariant: Vec<bool>,
     ctx_dags: Vec<PreparedDag>,
-    scan_sites: Vec<super::layout::FullSparseScanSite>,
-    fixed_nodes: usize,
     reach: BTreeMap<PrefillDagRef, crate::engine::nemochonk::sparse::KeyReach>,
 }
 
@@ -398,18 +388,17 @@ impl Builder<'_> {
         done.map_err(|e| e.to_string())
     }
 
-    fn keep(&mut self, dag: Arc<PreparedDag>, key: u128, free: bool, nodes: usize) -> usize {
+    fn keep(&mut self, dag: Arc<PreparedDag>, key: u128, free: bool) -> usize {
         self.dags.push(dag);
         self.dag_keys.push(key);
         self.lane_invariant.push(free);
-        self.fixed_nodes += nodes;
         self.dags.len() - 1
     }
 
     // TODO(proof #1217): a program of another user is taken only if it holds the same steps
     // and touches no user's state; each launch goes to the program that asked for it.
     fn place(&mut self, dag: PlannedPrefillDag) -> Result<Placed, String> {
-        let PlannedPrefillDag { kind, nodes, reuse, reach, ctx_dependent, scan_site, .. } = dag;
+        let PlannedPrefillDag { kind, nodes, reuse, reach, ctx_dependent, .. } = dag;
         let (launches, rest) = self
             .launches
             .as_slice()
@@ -419,14 +408,10 @@ impl Builder<'_> {
         let placed = if ctx_dependent {
             let built = self.build(&kind, nodes, &reuse, launches)?;
             self.ctx_dags.push(built);
-            let site = scan_site.map(|site| {
-                self.scan_sites.push(site);
-                self.scan_sites.len() - 1
-            });
-            Placed::Ctx(self.ctx_dags.len() - 1, site)
+            Placed::Ctx(self.ctx_dags.len() - 1)
         } else {
             let free = !touches(&nodes, &reuse, launches, &self.held);
-            let (key, n) = (fingerprint(&nodes, &reuse, launches), nodes.len());
+            let key = fingerprint(&nodes, &reuse, launches);
             let dag = match self.shared.get(&key).filter(|_| free || !self.other_users) {
                 Some(dag) => {
                     #[cfg(feature = "rapid-stage")]
@@ -437,7 +422,7 @@ impl Builder<'_> {
                 }
                 None => Arc::new(self.build(&kind, nodes, &reuse, launches)?),
             };
-            Placed::Fixed(self.keep(dag, key, free, n))
+            Placed::Fixed(self.keep(dag, key, free))
         };
         self.reach.extend(reach.map(|r| (placed.dag(), r)));
         Ok(placed)
@@ -447,34 +432,24 @@ impl Builder<'_> {
     fn place_copies(&mut self, copies: &[SplitCopySpec]) -> Result<usize, String> {
         let nodes = copies.iter().map(|c| c.to_node()).collect::<Result<Vec<_>, _>>()?;
         let free = !copies.iter().any(|c| self.held.iter().any(|h| c.src.overlaps(*h) || c.dst.overlaps(*h)));
-        let (key, n) = (fingerprint(&nodes, &[], &[]), nodes.len());
+        let key = fingerprint(&nodes, &[], &[]);
         let dag = match self.shared.get(&key).filter(|_| free || !self.other_users) {
             Some(dag) => Arc::clone(dag),
             None => Arc::new(self.build(&PrefillDagKind::Edma, nodes, &[], &[])?),
         };
-        Ok(self.keep(dag, key, free, n))
+        Ok(self.keep(dag, key, free))
     }
 
-    fn place_loop(&mut self, l: PlannedSplitLoop) -> Result<(CachedSplitLoop, FixedStepTemplate), String> {
+    fn place_loop(&mut self, l: PlannedSplitLoop) -> Result<CachedSplitLoop, String> {
         let copies_in = l.per_chunk_in_copies.iter().map(|c| self.place_copies(c)).collect::<Result<Vec<_>, _>>()?;
         let body = l.body.into_iter().map(|d| self.place(d)).collect::<Result<Vec<_>, _>>()?;
         let copies_out = l.per_chunk_out_copies.iter().map(|c| self.place_copies(c)).collect::<Result<Vec<_>, _>>()?;
         let fixed = |ids: &[usize]| ids.iter().map(|&i| PrefillDagRef::Fixed(i)).collect();
-        let cached = CachedSplitLoop {
+        Ok(CachedSplitLoop {
             per_chunk_edma_in: fixed(&copies_in),
             body: body.iter().map(Placed::dag).collect(),
             per_chunk_edma_out: fixed(&copies_out),
-        };
-        let body = body.iter().filter_map(|p| match *p {
-            Placed::Fixed(i) => Some(SplitBodyTemplate::Fixed(i)),
-            Placed::Ctx(_, site) => site.map(SplitBodyTemplate::ScanSite),
-        });
-        let template = FixedStepTemplate::SplitLoop {
-            edma_in: copies_in,
-            body: body.collect(),
-            edma_out: copies_out,
-        };
-        Ok((cached, template))
+        })
     }
 
     fn release(self) -> Result<(), Box<dyn std::error::Error>> {
@@ -489,35 +464,6 @@ impl Builder<'_> {
             key.sub_rows, key.ctx_bucket, key.lane, self.orders.len(), first.digest, first.listed,
         ));
     }
-}
-
-/// The steps of `fixed` for another context length. The programs of index scan `i` are `scans[i]`.
-fn spliced(fixed: &CachedPrefillFixed, scans: &[std::ops::Range<usize>]) -> Vec<CachedPrefillStep> {
-    let scan = |i: usize| scans[i].clone().map(PrefillDagRef::Ctx);
-    let refs = |ids: &[usize]| ids.iter().map(|&i| PrefillDagRef::Fixed(i)).collect();
-    let mut steps = Vec::with_capacity(fixed.template.len());
-    for t in &fixed.template {
-        match t {
-            FixedStepTemplate::Fixed(i) => steps.push(CachedPrefillStep::Prepared(PrefillDagRef::Fixed(*i))),
-            FixedStepTemplate::ScanSite(i) => steps.extend(scan(*i).map(CachedPrefillStep::Prepared)),
-            FixedStepTemplate::WideMoe(wide) => steps.push(CachedPrefillStep::WideMoe(*wide)),
-            FixedStepTemplate::SplitLoop { edma_in, body, edma_out } => {
-                let mut dags = Vec::with_capacity(body.len() + 4);
-                for b in body {
-                    match b {
-                        SplitBodyTemplate::Fixed(i) => dags.push(PrefillDagRef::Fixed(*i)),
-                        SplitBodyTemplate::ScanSite(i) => dags.extend(scan(*i)),
-                    }
-                }
-                steps.push(CachedPrefillStep::SplitLoop(CachedSplitLoop {
-                    per_chunk_edma_in: refs(edma_in),
-                    body: dags,
-                    per_chunk_edma_out: refs(edma_out),
-                }));
-            }
-        }
-    }
-    steps
 }
 
 impl PrefillProgramKey {
@@ -600,36 +546,18 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         Ok(())
     };
     let rec = Recorder::new()?;
-    let splice = match donor {
-        Some(PrefillDonor::Exact(fixed)) if fixed.can_splice => Some(fixed),
-        _ => None,
+    let planned = plan_cached_stage_prefill(
+        &rec, spec, arena, arena_base, sram_arena, bound_lane, gdp_geom, dsa_geom, dense_cfgs, moe_cfgs,
+        gdp_index_of_block, sparse_index_of_block, key, use_wide_moe, options, &mut pin,
+    ).and_then(|mut p| {
+        options.dag_order.group(&mut p.dags)?;
+        Ok(p)
+    });
+    let mut plan = match planned {
+        Ok(p) => p,
+        Err(e) => return key.unbuilt(options, checked, e),
     };
-    let mut scans = Vec::new();
-    let mut plan: Option<PlannedStagePrefill> = None;
-    let dags = if let Some(fixed) = splice {
-        let mut dags = Vec::new();
-        for &site in &fixed.scan_sites {
-            let from = dags.len();
-            emit_index_scan(&rec, &mut pin, dsa_geom, sram_arena, options, site, key.ctx_bucket, &mut dags)?;
-            scans.push(from..dags.len());
-        }
-        dags
-    } else {
-        let planned = plan_cached_stage_prefill(
-            &rec, spec, arena, arena_base, sram_arena, bound_lane, gdp_geom, dsa_geom, dense_cfgs, moe_cfgs,
-            gdp_index_of_block, sparse_index_of_block, key, use_wide_moe, options, &mut pin,
-        ).and_then(|mut p| {
-            options.dag_order.group(&mut p.dags)?;
-            Ok(p)
-        });
-        let mut planned = match planned {
-            Ok(p) => p,
-            Err(e) => return key.unbuilt(options, checked, e),
-        };
-        let dags = std::mem::take(&mut planned.dags);
-        plan = Some(planned);
-        dags
-    };
+    let dags = std::mem::take(&mut plan.dags);
     let launches = rec.into_launches();
     for (file, kernel) in &to_stage {
         bank.ensure_staged(session, file, kernel)?;
@@ -640,7 +568,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         bank,
         options,
         launches: launches.iter(),
-        shared: donor.filter(|_| splice.is_none()).map(PrefillDonor::programs).unwrap_or_default(),
+        shared: donor.map(PrefillDonor::programs).unwrap_or_default(),
         other_users: matches!(donor, Some(PrefillDonor::CrossLane(_))),
         held: [arena.state_arena.bind(arena_base)?, bound_lane.lane_span],
         orders: Vec::new(),
@@ -648,11 +576,9 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         dag_keys: Vec::new(),
         lane_invariant: Vec::new(),
         ctx_dags: Vec::new(),
-        scan_sites: Vec::new(),
-        fixed_nodes: 0,
         reach: BTreeMap::new(),
     };
-    let (mut steps, mut template) = (Vec::with_capacity(dags.len()), Vec::with_capacity(dags.len()));
+    let mut steps = Vec::with_capacity(dags.len());
     let (count, nodes) = (dags.len(), dags.iter().map(PlannedPrefillDag::node_count).sum::<usize>());
     let placed = dags.into_iter().enumerate().try_for_each(|(i, dag)| {
         let failed = |e: String| {
@@ -664,20 +590,14 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         match dag.kind {
             PrefillDagKind::WideMoe(wide) => {
                 steps.push(CachedPrefillStep::WideMoe(wide));
-                template.push(FixedStepTemplate::WideMoe(wide));
             }
             PrefillDagKind::SplitLoop(l) => {
-                let (step, t) = b.place_loop(l).map_err(failed)?;
+                let step = b.place_loop(l).map_err(failed)?;
                 steps.push(CachedPrefillStep::SplitLoop(step));
-                template.push(t);
             }
             _ => {
                 let placed = b.place(dag).map_err(failed)?;
                 steps.push(CachedPrefillStep::Prepared(placed.dag()));
-                match placed {
-                    Placed::Fixed(i) => template.push(FixedStepTemplate::Fixed(i)),
-                    Placed::Ctx(_, site) => template.extend(site.map(FixedStepTemplate::ScanSite)),
-                }
             }
         }
         Ok(())
@@ -690,29 +610,18 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         return key.unbuilt(options, checked, undone(e, b.release()));
     }
     b.log_orders(arena.rank, key);
-    let Builder { dags, dag_keys, lane_invariant, ctx_dags, scan_sites, fixed_nodes, reach, .. } = b;
-    let fixed = match (splice, plan) {
-        (Some(fixed), _) => {
-            steps = spliced(fixed, &scans);
-            Arc::clone(fixed)
-        }
-        (None, Some(plan)) => Arc::new(CachedPrefillFixed {
-            key: PrefillFixedKey::from_program_key(key, plan.zero_edma_tiers),
-            ctrl: plan.ctrl,
-            dags,
-            dag_keys,
-            lane_invariant,
-            template,
-            scan_sites,
-            next_conv_slot: plan.next_conv_slot,
-            all_hidden: plan.all_hidden,
-            last_head: plan.last_head,
-            block_work: plan.block_work,
-            fixed_nodes,
-            can_splice: plan.can_splice_ctx_scans,
-        }),
-        (None, None) => return Err("internal: a prompt program without a plan".into()),
-    };
+    let Builder { dags, dag_keys, lane_invariant, ctx_dags, reach, .. } = b;
+    let fixed = Arc::new(CachedPrefillFixed {
+        key: PrefillFixedKey::from_program_key(key),
+        ctrl: plan.ctrl,
+        dags,
+        dag_keys,
+        lane_invariant,
+        next_conv_slot: plan.next_conv_slot,
+        all_hidden: plan.all_hidden,
+        last_head: plan.last_head,
+        block_work: plan.block_work,
+    });
     Ok(Some(CachedPrefillProgram {
         ctrl: fixed.ctrl.clone(),
         ctx_dags,
@@ -721,7 +630,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_prefill_program(
         all_hidden: fixed.all_hidden,
         last_head: fixed.last_head,
         block_work: fixed.block_work,
-        total_nodes: if splice.is_some() { fixed.fixed_nodes + nodes } else { nodes },
+        total_nodes: nodes,
         reach,
         fixed,
     }))

@@ -19,7 +19,7 @@ mod protocol;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::os::unix::process::ExitStatusExt;
-use std::process::{Command, Stdio};
+use gaudium_base::process::{Command, ExitStatus, Stdio};
 
 /// The number of requests, and the digests of their lines and of the lines of their answers. A
 /// change of the planner that changes an answer changes the last one: run
@@ -1005,12 +1005,36 @@ fn every_answer_keeps_the_bounds_the_native_program_proves() {
     assert!(tiles > 20_000 && lists > 20_000 && orders > 2_000, "{tiles} tiles, {lists} lists, {orders} orders");
 }
 
+const _: [(); 5] = [(); IMPOSSIBLE_LOADS.len()];
+
 #[test]
-fn an_impossible_load_ends_the_program_with_the_planners_words() {
-    for request in IMPOSSIBLE_LOADS {
-        let end = std::panic::catch_unwind(|| protocol::answer(request)).expect_err(request);
-        assert_eq!(end.downcast_ref::<&str>(), Some(&IMPOSSIBLE), "{request}");
-    }
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_0() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[0]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_1() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[1]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_2() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[2]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_3() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[3]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_4() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[4]);
 }
 
 /// The address space the program gets, in KiB: the 256 MiB that an OpenRattle program reserves at
@@ -1019,7 +1043,7 @@ fn an_impossible_load_ends_the_program_with_the_planners_words() {
 const ROOM: u64 = 384 << 10;
 
 /// What `program` writes for these lines within [`ROOM`], and how it ends.
-fn run(program: &std::ffi::OsStr, lines: &[String]) -> (Vec<String>, String, std::process::ExitStatus) {
+fn run(program: &std::ffi::OsStr, lines: &[String]) -> (Vec<String>, String, ExitStatus) {
     let limited = format!("ulimit -v {ROOM} && exec \"$0\"");
     let mut child = Command::new("sh").arg("-c").arg(limited).arg(program).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().expect("the planner starts");
     let mut input = child.stdin.take().unwrap();

@@ -685,7 +685,11 @@ mod tests {
 
     /// Reads `prompt` in lane `lane` in tiles of 512 rows; where it went on from.
     fn read(r: &mut LaneReuse, lane: usize, prompt: &[i32], marks: &[ImageId]) -> Start {
-        let start = r.begin(lane, prompt, marks, true).unwrap();
+        read_with(r, lane, prompt, marks, Reuse::Keep)
+    }
+
+    fn read_with(r: &mut LaneReuse, lane: usize, prompt: &[i32], marks: &[ImageId], reuse: Reuse) -> Start {
+        let start = r.begin(lane, prompt, marks, reuse).unwrap();
         let mut at = start.rows;
         while at < prompt.len() {
             let to = (at + 512).min(prompt.len());
@@ -694,6 +698,59 @@ mod tests {
         }
         assert_eq!(r.end(lane, prompt.len(), false, false), None);
         start
+    }
+
+    #[test]
+    fn uncached_recovery_after_decode_cancel_keeps_only_shared_rows() {
+        // Gemma 4 keeps a position every two 512-row tiles. Distinct chats share a five-token header.
+        let chat = |tag| {
+            let mut p = ids(2302, tag);
+            p[..5].copy_from_slice(&[1, 2, 3, 4, 5]);
+            p
+        };
+        let (e, f, x) = (chat(5), chat(6), chat(7));
+        for (order, shared, positions, rows) in [([1, 0], 5, 4, 9218), ([0, 1], 2302, 6, 11515)] {
+            let mut r = LaneReuse::new(2, Kept::of(1024, 3, 640 << 20, 4096)).unwrap()
+                .with_shelves(Shelves { count: 4, rows: 4096, row_bytes: 16384 });
+            let mut homes = LaneHomes::new(2);
+            let mut request = |r: &mut LaneReuse, expected, prompt: &[i32], reuse: Reuse| {
+                let lane = homes.choose(prompt, |_| true).unwrap();
+                assert_eq!(lane, expected);
+                homes.give(lane, prompt, 0);
+                r.admitted(lane);
+                let parked = r.park(lane, prompt, &[], reuse.keeps());
+                if reuse == Reuse::Not {
+                    assert_eq!(parked.unwrap().rows, 2048);
+                }
+                let start = read_with(r, lane, prompt, &[], reuse);
+                r.scored(lane);
+                start
+            };
+            // Fill the four shelves, then replay F and E in their own lanes.
+            for (i, p) in [chat(1), chat(2), chat(3), chat(4), f.clone(), e.clone()].iter().enumerate() {
+                assert_eq!(request(&mut r, i % 2, p, Reuse::Keep).rows, 0);
+            }
+            for lane in order {
+                assert_eq!(request(&mut r, lane, [&f, &e][lane], Reuse::Keep).rows, 2048);
+            }
+            // X takes the older lane. Cancellation during decode leaves its scored prompt intact.
+            let [cancelled, other] = order;
+            assert_eq!(request(&mut r, cancelled, &x, Reuse::Keep).rows, 0);
+            let before = r.stats();
+            assert_eq!((before.held_positions, before.held_rows), (8, 13812));
+            for (lane, p, common) in [(other, &e, shared), (cancelled, &f, 5)] {
+                let start = request(&mut r, lane, p, Reuse::Not);
+                assert_eq!((start.common, start.rows, r.held(lane)), (common, 0, common));
+            }
+            let after = r.stats();
+            assert_eq!((after.hits, after.reused_rows), (before.hits, before.reused_rows));
+            assert_eq!((after.slots, after.held_positions, after.held_rows), (10, positions, rows));
+            // A matching lane keeps its own state. Otherwise the parked prompt supplies it.
+            let resumed = request(&mut r, other, &e, Reuse::Keep);
+            assert_eq!((resumed.rows, resumed.common), (2048, 2302));
+            assert_eq!(resumed.from == other, shared == e.len());
+            assert_eq!(request(&mut r, cancelled, &f, Reuse::Keep).rows, 2048);
+        }
     }
 
     #[test]

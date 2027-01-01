@@ -26,8 +26,9 @@ pub(crate) struct Access {
     pub writes: Vec<Range<u64>>,
 }
 
+/// Whether a range of `a` and one of `b` share a byte.
 #[inline]
-fn overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
+pub(crate) fn overlap(a: &[Range<u64>], b: &[Range<u64>]) -> bool {
     for x in a {
         if x.start >= x.end {
             continue;

@@ -33,15 +33,21 @@ pub(super) struct Counts {
     pub qkv: usize,
     pub mlp: usize,
     pub patch_rows: usize,
+    /// VAE decode stage split in microseconds (profile only, never verified).
+    pub vae_pack_us: u128,
+    pub vae_upload_us: u128,
+    pub vae_prepare_us: u128,
+    pub vae_run_us: u128,
+    pub vae_download_us: u128,
+    pub vae_png_us: u128,
 }
 
 impl Counts {
     // TODO(proof #1217): each joined tile completes both shared products and each requested path actually runs.
     fn verify(self, variant: Variant) -> Result<()> {
-        if self.qkv != self.mlp
-            || (self.qkv > 0) != variant.flow()
-            || (self.patch_rows > 0) != variant.vae()
-        {
+        // BF16 VAE packing is the served path since #679, so every arm,
+        // Control included, must report packed patch rows.
+        if self.qkv != self.mlp || (self.qkv > 0) != variant.flow() || self.patch_rows == 0 {
             return Err("image Rapid execution does not match selected variant".into());
         }
         Ok(())
@@ -131,9 +137,19 @@ pub(super) fn capture(
         let wall_us = sample.start.elapsed().as_micros();
         let vae_us = sample.split();
         let latent = checked_latent(&mut sample, request.tokens())?;
+        let c = sample.counts;
+        let vae_host_us = vae_us.saturating_sub(
+            c.vae_pack_us
+                + c.vae_upload_us
+                + c.vae_prepare_us
+                + c.vae_run_us
+                + c.vae_download_us
+                + c.vae_png_us,
+        );
         eprintln!(
-            "image timing precision={} native_fp8={} load_us={load_us} condition_us={} step_us={:?} capture_us={} vae_png_us={vae_us} wall_us={wall_us}",
-            model.precision(), model.native_fp8(), sample.condition_us, sample.steps, sample.hash_us
+            "image timing precision={} native_fp8={} load_us={load_us} condition_us={} step_us={:?} capture_us={} vae_png_us={vae_us} vae_pack_us={} vae_upload_us={} vae_prepare_us={} vae_run_us={} vae_download_us={} vae_host_us={vae_host_us} png_us={} wall_us={wall_us}",
+            model.precision(), model.native_fp8(), sample.condition_us, sample.steps, sample.hash_us,
+            c.vae_pack_us, c.vae_upload_us, c.vae_prepare_us, c.vae_run_us, c.vae_download_us, c.vae_png_us
         );
         Ok((png, latent))
     };
@@ -179,6 +195,11 @@ struct Render {
 
 // TODO(proof #1217): compare every completed replay to the same control before accepting timing evidence.
 fn compare(candidate: Variant, mut run: impl FnMut(Variant) -> Result<Render>) -> Result<Vec<u8>> {
+    // Since #679 the BF16 VAE packing is the served path, so a vae-only
+    // candidate runs the control's exact programs. It still proves
+    // exactness across replays, but must never win or lose on timing
+    // noise (#1465). `both` therefore compares only its flow pairing.
+    let duplicate = candidate == Variant::Vae;
     let reference = run(Variant::Control)?;
     let mut times = vec![reference.wall_us];
     for variant in [candidate, candidate, Variant::Control] {
@@ -192,10 +213,14 @@ fn compare(candidate: Variant, mut run: impl FnMut(Variant) -> Result<Render>) -
             ));
         }
         times.push(next.wall_us);
-        if times.len() == 2 && next.wall_us * 10 > reference.wall_us * 11 {
+        if !duplicate && times.len() == 2 && next.wall_us * 10 > reference.wall_us * 11 {
             eprintln!("image Rapid verdict=stop-slower exact=true wall_us={times:?}");
             return Ok(reference.png);
         }
+    }
+    if duplicate {
+        eprintln!("image Rapid verdict=duplicate-control exact=true wall_us={times:?}");
+        return Ok(reference.png);
     }
     let pass = times[1] * 100 < times[0] * 95 && times[2] * 100 < times[3] * 95;
     eprintln!(
@@ -221,9 +246,9 @@ pub(super) fn screen(
     let steps = model.validate(request)?;
     let replay = |session: &mut ResidentSession<'_>| {
         eprintln!(
-            "image Rapid precision={} native_fp8={} size={}x{} steps={steps} seed={} references={} resident_load_us={}",
+            "image Rapid precision={} native_fp8={} size={}x{} steps={steps} seed={} references={} resident_load_us={} vae_requested={} (packing is always on since #679)",
             model.precision(), model.native_fp8(), request.width, request.height, request.seed,
-            request.images.len(), load.elapsed().as_micros()
+            request.images.len(), load.elapsed().as_micros(), candidate.vae()
         );
         compare(candidate, |variant| {
             session.screen = Some(Sample::new(variant));
@@ -239,9 +264,19 @@ pub(super) fn screen(
             if s.steps.len() != steps {
                 return Err("incomplete image replay".into());
             }
+            let c = s.counts;
+            let vae_host_us = vae_us.saturating_sub(
+                c.vae_pack_us
+                    + c.vae_upload_us
+                    + c.vae_prepare_us
+                    + c.vae_run_us
+                    + c.vae_download_us
+                    + c.vae_png_us,
+            );
             eprintln!(
-                "image Rapid variant={variant:?} qkv={} mlp={} patch_rows={} condition_us={} step_us={:?} latent_hash_us={} vae_png_us={vae_us} wall_us={wall_us}",
-                s.counts.qkv, s.counts.mlp, s.counts.patch_rows, s.condition_us, s.steps, s.hash_us
+                "image Rapid variant={variant:?} qkv={} mlp={} patch_rows={} condition_us={} step_us={:?} latent_hash_us={} vae_png_us={vae_us} vae_pack_us={} vae_upload_us={} vae_prepare_us={} vae_run_us={} vae_download_us={} vae_host_us={vae_host_us} png_us={} wall_us={wall_us}",
+                s.counts.qkv, s.counts.mlp, s.counts.patch_rows, s.condition_us, s.steps, s.hash_us,
+                c.vae_pack_us, c.vae_upload_us, c.vae_prepare_us, c.vae_run_us, c.vae_download_us, c.vae_png_us
             );
             Ok(Render {
                 png,
@@ -278,6 +313,40 @@ fn replay_order_and_exact_comparison() {
         assert_eq!(seen, [Control, Both, Both, Control][..count]);
         assert_eq!(png, [4]);
     }
+    // #1465: a vae-only candidate now runs the control's programs, so
+    // wildly different timings must neither stop it early as slower nor
+    // shortlist it: all four replays run and exactness still decides.
+    for (times, ok) in [([100, 150, 60, 100], true), ([100, 60, 150, 100], true)] {
+        let mut seen = vec![];
+        let png = compare(Vae, |v| {
+            let wall_us = times[seen.len()];
+            seen.push(v);
+            Ok(Render {
+                png: vec![4],
+                latent: [3; 48],
+                wall_us,
+            })
+        })
+        .unwrap();
+        assert!(ok);
+        assert_eq!(seen, [Control, Vae, Vae, Control]);
+        assert_eq!(png, [4]);
+    }
+    {
+        let mut idx = 0;
+        let err = compare(Vae, |_| {
+            let changed = idx == 2;
+            idx += 1;
+            Ok(Render {
+                png: vec![4],
+                latent: [changed as u8; 48],
+                wall_us: 1,
+            })
+        })
+        .unwrap_err();
+        assert!(err.contains("mismatch"));
+        assert_eq!(idx, 3);
+    }
     for bad in 1..4 {
         for latent in [true, false] {
             let mut idx = 0;
@@ -305,10 +374,13 @@ fn screen_rejects_missing_or_unexpected_work() {
         let mut counts = Counts {
             qkv: variant.flow() as usize,
             mlp: variant.flow() as usize,
-            patch_rows: variant.vae() as usize,
+            patch_rows: 1,
+            ..Default::default()
         };
         for arm in [Control, Flow, Vae, Both] {
-            assert_eq!(counts.verify(arm).is_ok(), arm == variant);
+            // Packing is always on (#679); only the flow pairing still
+            // distinguishes arms.
+            assert_eq!(counts.verify(arm).is_ok(), arm.flow() == variant.flow());
         }
         counts.mlp += 1;
         assert!(counts.verify(variant).is_err());

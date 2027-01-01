@@ -1,0 +1,152 @@
+from RattleGenerated.Prelude use ThisTarget
+mod DraftBudget ⦃this_target : ThisTarget⦄ where
+-- The goals of `safety::draft_budget` that the default tactic leaves: a place behind the end of the list holds nothing,
+-- and what `DraftRounding` says of the rules in `f64` holds of the code.
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.gaudium_rt.crate.needs use
+    safety-draft_budget-admits_ms-returns-clause-as_stated-goal,
+    safety-draft_budget-after_look_ms-returns-clause-never_overdrawn-goal,
+    safety-draft_budget-after_ms-returns-clause-as_stated-goal,
+    safety-draft_budget-after_part_ms-returns-clause-never_overdrawn-goal,
+    safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt-goal,
+    safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn-goal,
+    safety-draft_budget-after_step_ms-returns-clause-charged_in_full-goal,
+    safety-draft_budget-after_step_ms-returns-clause-leaves_the_margin-goal,
+    safety-draft_budget-after_step_ms-returns-clause-never_overdrawn-goal,
+    safety-draft_budget-beside_ms-returns-clause-as_stated-goal
+from Rattle.gaudium_rt.crate.proofs.DraftRounding use
+    add_read_left, add_read_right, admitted_in_full, admitted_leaves, charge_number, dearest_read, div_read, look_leaves,
+    lt_number, not_overdrawn, part_leaves, plain_leaves, read, smaller_is, weaker
+from Rattle.gaudium_rt.specs use
+    From, InFull, after_charge, dearest_look, is_price, left_of, margin, most, none, one, share
+from RattleFloats.Ieee use Float, add, binary64, canonicalize, div, lt, mul, of_int, sub
+from RattleFloats.Proofs.ErrorFree use of_int-fits
+from RattleIntegers.Integer use pos
+from std.Bool use cond, false, false≢true, not, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt {𝓁} : safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt-goal {𝓁}
+safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt known = λ found.
+  grind (at_bound known.args.funds.now known.args.at found, found)
+
+pub safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn {𝓁} : safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn-goal {𝓁}
+safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn known = λ balance small found.
+  grind (at_bound known.args.funds.now known.args.at found, found)
+
+-- ---- The rules in `f64`
+
+pub safety-draft_budget-admits_ms-returns-clause-as_stated {𝓁} : safety-draft_budget-admits_ms-returns-clause-as_stated-goal {𝓁}
+safety-draft_budget-admits_ms-returns-clause-as_stated known =
+    let steps : canonicalize known.div.result ≡ div binary64 known.args.ms known.args.plain =
+      known.div.ensures.value ∙ div_read known.args.ms known.args.plain known.ranges.ms.0 known.ranges.plain.0 in
+    let lost : canonicalize known.sub.result ≡ sub binary64 (div binary64 known.args.ms known.args.plain) one =
+      known.sub.ensures.value ∙ ap (λ z. sub binary64 z one) (read known.div.result _ known.div.range.0 steps) in
+    ap not (lt_number known.args.balance known.sub.result ∙ ap (lt known.args.balance) lost)
+
+pub safety-draft_budget-after_ms-returns-clause-as_stated {𝓁} : safety-draft_budget-after_ms-returns-clause-as_stated-goal {𝓁}
+safety-draft_budget-after_ms-returns-clause-as_stated known =
+    let b = known.args.balance in
+    let kept = of_int binary64 (pos known.args.kept) in
+    let d = div binary64 known.args.ms known.args.plain in
+    let steps : canonicalize known.div-steps.result ≡ d =
+      known.div-steps.ensures.value ∙ div_read known.args.ms known.args.plain known.ranges.ms.0 known.ranges.plain.0 in
+    let a : canonicalize known.mul.result ≡ mul binary64 share d = known.mul.ensures.value ∙ ap (mul binary64 share) (read known.div-steps.result _ known.div-steps.range.0 steps) in
+    let c : canonicalize known.add.result ≡ add binary64 b (mul binary64 share d) =
+      known.add.ensures.value ∙ add_read_left b _ known.ranges.balance.0 ∙ ap (add binary64 b) (read known.mul.result _ known.mul.range.0 a) in
+    let e : canonicalize known.add-2.result ≡ add binary64 (add binary64 b (mul binary64 share d)) one =
+      known.add-2.ensures.value ∙ ap (λ z. add binary64 z one) (read known.add.result _ known.add.range.0 c) in
+    let f : canonicalize known.add-3.result ≡ add binary64 (add binary64 (add binary64 b (mul binary64 share d)) one) kept =
+      known.add-3.ensures.value ∙ add_read_right _ kept (of_int-fits binary64 (pos known.args.kept)) ∙ ap (λ z. add binary64 z kept) (read known.add-2.result _ known.add-2.range.0 e) in
+    let left : canonicalize known.sub-left.result ≡ left_of b d known.args.kept =
+      known.sub-left.ensures.value ∙ λ i.
+        sub binary64 (read known.add-3.result _ known.add-3.range.0 f i) (read known.div-steps.result _ known.div-steps.range.0 steps i) in
+    let ms_is : is_price known.args.ms ≡ true =
+      λ i. (sym known.is_finite.ensures.value ∙ known.if-is_finite.is) i && known.if-ms-gt0.is i in
+    let plain_is : is_price known.args.plain ≡ true =
+      λ i. (sym known.is_finite-then-ms-gt0.ensures.value ∙ known.if-is_finite-then-ms-gt0.is) i && known.if-plain-gt0.is i in
+    let rule : after_charge b known.args.ms known.args.plain known.args.kept ≡ cond (lt (left_of b d known.args.kept) most) (left_of b d known.args.kept) most =
+      λ i. cond (ms_is i && plain_is i) (cond (lt (left_of b d known.args.kept) most) (left_of b d known.args.kept) most) b in
+    elim known.if-left-lt.branch [
+      | inl way ↦ way.value-is ∙ smaller_is known.sub-left.result _ most left true way.if-left-lt.is ∙ sym rule
+      | inr way ↦ way.value-is ∙ smaller_is known.sub-left.result _ most left false way.if-left-lt.is ∙ sym rule
+    ]
+
+pub safety-draft_budget-beside_ms-returns-clause-as_stated {𝓁} : safety-draft_budget-beside_ms-returns-clause-as_stated-goal {𝓁}
+safety-draft_budget-beside_ms-returns-clause-as_stated known =
+    let ms = known.args.ms in
+    let plain = known.args.plain in
+    let dearest = mul binary64 dearest_look plain in
+    let is : canonicalize known.mul-dearest.result ≡ dearest = known.mul-dearest.ensures.value ∙ dearest_read plain known.ranges.plain.0 in
+    let rule = λ (t : _). cond t plain (cond (lt dearest ms) dearest ms) in
+    elim known.if-ms-plain.branch [
+      | inl way ↦ way.value-is ∙ ap rule (sym way.if-ms-plain.is)
+      | inr way ↦ way.value-is ∙ elim way.if-ms-dearest.branch [
+          | inl last ↦ last.value-is ∙ smaller_is known.mul-dearest.result dearest ms is true last.if-ms-dearest.is
+          | inr last ↦ last.value-is ∙ smaller_is known.mul-dearest.result dearest ms is false last.if-ms-dearest.is
+        ] ∙ ap rule (sym way.if-ms-plain.is)
+    ]
+
+pub safety-draft_budget-after_step_ms-returns-clause-leaves_the_margin {𝓁} : safety-draft_budget-after_step_ms-returns-clause-leaves_the_margin-goal {𝓁}
+safety-draft_budget-after_step_ms-returns-clause-leaves_the_margin known = λ range few ms_price plain_price.
+    let args = known.args in
+    let ranges = known.ranges in
+    elim known.if-admits_ms.branch [
+      | inl way ↦ subst (From margin most) (sym (way.value-is ∙ way.after_ms.ensures.as_stated))
+          (admitted_leaves args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range args.kept few
+            (sym known.admits_ms.ensures.as_stated ∙ way.if-admits_ms.is) ms_price plain_price)
+      | inr way ↦ subst (From margin most) (sym (way.value-is ∙ way.after_ms-else-admits_ms.ensures.as_stated))
+          (plain_leaves args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range plain_price)
+    ]
+
+pub safety-draft_budget-after_step_ms-returns-clause-never_overdrawn {𝓁} : safety-draft_budget-after_step_ms-returns-clause-never_overdrawn-goal {𝓁}
+safety-draft_budget-after_step_ms-returns-clause-never_overdrawn known = λ range few.
+    let args = known.args in
+    let ranges = known.ranges in
+    elim known.if-admits_ms.branch [
+      | inl way ↦ subst (From none most) (sym (way.value-is ∙ way.after_ms.ensures.as_stated))
+          (not_overdrawn args.balance args.ms args.plain args.kept range
+            (admitted_leaves args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range args.kept few
+              (sym known.admits_ms.ensures.as_stated ∙ way.if-admits_ms.is)))
+      | inr way ↦ subst (From none most) (sym (way.value-is ∙ way.after_ms-else-admits_ms.ensures.as_stated))
+          (not_overdrawn args.balance args.plain args.plain 0 range
+            λ _. plain_leaves args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range)
+    ]
+
+pub safety-draft_budget-after_step_ms-returns-clause-charged_in_full {𝓁} : safety-draft_budget-after_step_ms-returns-clause-charged_in_full-goal {𝓁}
+safety-draft_budget-after_step_ms-returns-clause-charged_in_full known = λ range few ms_price plain_price test.
+    let args = known.args in
+    let ranges = known.ranges in
+    elim known.if-admits_ms.branch [
+      | inl way ↦ subst (InFull args.balance args.ms args.plain args.kept) (sym (way.value-is ∙ way.after_ms.ensures.as_stated))
+          (admitted_in_full args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range args.kept few test ms_price plain_price)
+      | inr way ↦ absurd (false≢true (sym way.if-admits_ms.is ∙ known.admits_ms.ensures.as_stated ∙ test))
+    ]
+
+pub safety-draft_budget-after_look_ms-returns-clause-never_overdrawn {𝓁} : safety-draft_budget-after_look_ms-returns-clause-never_overdrawn-goal {𝓁}
+safety-draft_budget-after_look_ms-returns-clause-never_overdrawn known = λ range plain_range.
+    let args = known.args in
+    let ranges = known.ranges in
+    elim known.if-balance-ge.branch [
+      | inl way ↦ subst (From none most)
+          (sym (way.value-is ∙ way.after_ms.ensures.as_stated ∙ ap (λ z. after_charge args.balance z args.plain 0) way.beside_ms.ensures.as_stated))
+          (look_leaves args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range way.if-balance-ge.is plain_range)
+      | inr way ↦ subst (From none most) (sym (way.value-is ∙ way.after_ms-else-balance-ge.ensures.as_stated))
+          (not_overdrawn args.balance args.plain args.plain 0 range
+            λ _. plain_leaves args.balance args.ms args.plain ranges.balance.0 ranges.ms.0 ranges.plain.0 range)
+    ]
+
+pub safety-draft_budget-after_part_ms-returns-clause-never_overdrawn {𝓁} : safety-draft_budget-after_part_ms-returns-clause-never_overdrawn-goal {𝓁}
+safety-draft_budget-after_part_ms-returns-clause-never_overdrawn known = λ range few.
+    let args = known.args in
+    let ranges = known.ranges in
+    elim known.after-if-part-ge0.branch [
+      | inl way ↦
+          let sum : canonicalize way.add.result ≡ add binary64 one args.part =
+            way.add.ensures.value ∙ add_read_right one args.part ranges.part.0 in
+          subst (From none most)
+            (sym (way.value-is ∙ way.after_ms.ensures.as_stated ∙ charge_number args.balance way.add.result one args.kept
+              ∙ ap (λ z. after_charge args.balance z one args.kept) sum))
+            (weaker (after_charge args.balance (add binary64 one args.part) one args.kept) (part_leaves args.balance args.part ranges.balance.0 ranges.part.0 range (way.if-part-ge0.is, way.if-part-balance.is) args.kept few))
+      | inr way ↦ subst (From none most) (sym way.value-is) range
+    ]

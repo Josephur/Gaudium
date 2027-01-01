@@ -3,11 +3,11 @@
 //!
 //! All hooks target server-side / pre-grant / no-card subprocess container sniffing and demuxing
 //! where Rattle remains open; post-grant per-frame card decode (`extract_annex_b_sample`) stays
-//! untouched.
+//! untouched. The damage mark of units is asked on both sides of the grant, and behind it Rust answers.
 
 use std::path::PathBuf;
 
-use gaudium_both::both::{self, Part, SameBits};
+use gaudium_both::both::{self, Part, Same, SameBits};
 use crate::mp4::{Mp4Error, Mp4ParameterSets, Mp4Sample, Mp4VideoTrack};
 use crate::MediaCodec;
 use gaudium_rattle::video as rv;
@@ -84,6 +84,26 @@ pub(super) fn parse_card_index(s: &str, rust: impl Fn() -> Option<u32>) -> Optio
         || rv::probe::parse_card_index(s.as_bytes()).map(SameU32),
     )
     .map(|n| n.0)
+}
+
+/// As `both::run`, but behind the close Rust answers at once: the way to a core asks for every packet, and
+/// `both::run` would take a lock there to count the call.
+#[track_caller]
+fn ask_mark(bytes: usize, rust: impl Fn() -> bool, rattle: impl Fn() -> bool) -> bool {
+    if both::closed() {
+        return rust();
+    }
+    both::run(Part::VideoContainer, bytes, || Same(rust()), || Same(rattle())).0
+}
+
+#[track_caller]
+pub(super) fn unit_marked(unit: &[u8], rust: impl Fn() -> bool) -> bool {
+    ask_mark(unit.len(), rust, || rv::units::unit_marked(unit))
+}
+
+#[track_caller]
+pub(super) fn packet_marked(packet: &[u8], rust: impl Fn() -> bool) -> bool {
+    ask_mark(packet.len(), rust, || rv::units::packet_marked(packet))
 }
 
 #[track_caller]

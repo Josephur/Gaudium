@@ -9,6 +9,7 @@ import { methodInfo, familyAt, liveStats, finalStats, stepsFromSamples, fmtInt, 
 import { busyInfo } from '../lib/card.js';
 import { requestSections } from '../lib/model.js';
 import { parseArgs, endNotice } from '../lib/stream.js';
+import { heldCalls } from '../lib/answers.js';
 import { splitContent, hasA2ui, readUserTurn, actionLabel } from '../lib/a2ui.js';
 import { A2uiBlock, A2Icon } from './a2ui.js';
 import { draftLabel } from '../lib/drafts.js';
@@ -125,7 +126,7 @@ function ToolCard({ c, act, live }) {
   const [open, setOpen] = useState(false);
   const args = parseArgs(c.arguments);
   const st = c.status || 'done';
-  const label = { streaming: 'writing the call…', ask: 'waiting for you', running: 'running…', done: c.ms != null ? `done · ${fmtMs(c.ms)}` : 'done', error: 'failed', denied: 'declined', skipped: 'not run' }[st] || st;
+  const label = { streaming: 'writing the call…', ask: 'waiting for you', running: 'running…', done: c.ms != null ? `done · ${fmtMs(c.ms)}` : 'done', error: 'failed', denied: 'declined', skipped: 'not run', held: 'not run yet' }[st] || st;
   const showBody = open || st === 'ask' || st === 'error';
   return html`<div class=${cx('tool', st === 'error' && 'error')}>
     <div class="tool-head">
@@ -234,6 +235,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
   const selPass = pass == null || pass >= passes.length ? passes.length - 1 : pass;
   const text = all.filter((g) => isNode || g.kind !== 'compaction').map((g) => g.content || '').join('\n\n');
   const waiting = isLive && !live.started;
+  const held = isLive ? 0 : heldCalls(m);
   return html`<div class=${cx('msg assistant', isNode && 'compaction')} data-id=${m.id}>
     ${xrayOn && !isNode && view.desc && view.desc.moe ? html`<${MoeOverlay} desc=${view.desc} sec=${isLive ? requestSections(null, live.sections) : requestSections(lastDone && lastDone.gaudium)} live=${isLive} />` : null}
     ${all.map((g, i) => {
@@ -282,6 +284,9 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
       <button class="icon-btn" title="Copy the summary" onClick=${() => act.copy(text)}><${Icon} name="copy" /></button>
       <button class="icon-btn" title="Undo this compaction (the summary goes; every message stays)" disabled=${busy} onClick=${() => act.undoCompact(m.id)}><${Icon} name="undo" /></button>
     </div>` : null}
+    ${isLive && live.answers ? html`<div class="msg-meta"><${Branch} sib=${sib} onNav=${(d) => act.nav(m.id, d)} /><span class="notice">${live.answers.length} answers are being written. Stop ends all of them.</span></div>` : null}
+    ${!isLive && !isNode && held ? html`<div class="tool-ask held"><span>This answer asks for ${held === 1 ? 'a tool' : `${held} tools`}. Nothing has run yet.</span>
+      <button class="btn primary" disabled=${busy} onClick=${() => act.runHeld(m.id)}>Continue with this answer</button></div>` : null}
     ${!isLive && !isNode ? html`<div class="msg-meta">
       <${Branch} sib=${sib} onNav=${(d) => act.nav(m.id, d)} />
       ${m.fork ? html`<span class="xr-fork-badge" title="Branched from an X-Ray alternate token">forked at “${m.fork.altToken}”</span>` : null}

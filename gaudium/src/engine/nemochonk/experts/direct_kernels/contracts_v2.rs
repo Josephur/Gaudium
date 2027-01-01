@@ -126,6 +126,9 @@ pub(super) fn validate_v2_split_2row(
         return Err(PacketError::Job);
     }
     let h = 1u32 << h_shift;
+    let Some(two_m) = m_out.checked_mul(2) else {
+        return Err(PacketError::Job);
+    };
     require(
         k > 0
             && k % 256 == 0
@@ -134,7 +137,7 @@ pub(super) fn validate_v2_split_2row(
             && m_out > 0
             && n_slots.checked_mul(h) == Some(m_out)
             && t[2].size == [4, n_slots, 1, 1, 1]
-            && t[3].size == [k, 2 * m_out, 1, 1, 1]
+            && t[3].size == [k, two_m, 1, 1, 1]
             && t[4].size == [64, m_out, 1, 1, 1]
             && space.grid == [g_stride, m_out.div_ceil(g_stride), 1, 1, 1],
     )
@@ -338,4 +341,57 @@ pub(super) fn validate_v2_plan_place(
             && t[5].size == [4, n_slots, 1, 1, 1]
             && space.grid == [g, 1, 1, 1, 1],
     )
+}
+
+fn validate_v2_route_words_tail(
+    route_words: &Tensor,
+    n_slots: u32,
+    pack_wc: u32,
+) -> Result<(), PacketError> {
+    let w_exp = pack_wc & 0xFF;
+    let c_waves = (pack_wc >> 8) & 0xFFF;
+    let w1_cols = (pack_wc >> 20) & 0x3F;
+    let w2_cols = (pack_wc >> 26) & 0x3F;
+    if !(1..=6).contains(&w_exp)
+        || c_waves == 0
+        || w1_cols == 0
+        || w2_cols == 0
+        || n_slots == 0
+        || !n_slots.is_multiple_of(w_exp)
+    {
+        return Err(PacketError::Job);
+    }
+    let n_waves = n_slots / w_exp;
+    let need_words =
+        crate::decisions::v2_moe_chunk_route_words(n_waves, w_exp, w1_cols, w2_cols)
+            .ok_or(PacketError::Job)?;
+    require(c_waves <= n_waves && route_words.size == [need_words, 1, 1, 1, 1])
+}
+
+/// `v2_route_plan_r`: [`validate_v2_route_plan`] plus `CompactTrain` route-word output bounds.
+pub(super) fn validate_v2_route_plan_r(
+    t: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    if t.len() != 8 || scalars.len() != 3 {
+        return Err(PacketError::Job);
+    }
+    structural::<3>(t, scalars, space)?;
+    validate_v2_route_plan(&t[..7], &scalars[..2], space)?;
+    validate_v2_route_words_tail(&t[7], scalars[1], scalars[2])
+}
+
+/// `v2_plan_place_r`: [`validate_v2_plan_place`] plus `CompactTrain` route-word output bounds.
+pub(super) fn validate_v2_plan_place_r(
+    t: &[Tensor],
+    scalars: &[u32],
+    space: &IndexSpace,
+) -> Result<(), PacketError> {
+    if t.len() != 7 || scalars.len() != 4 {
+        return Err(PacketError::Job);
+    }
+    structural::<3>(t, scalars, space)?;
+    validate_v2_plan_place(&t[..6], &scalars[..3], space)?;
+    validate_v2_route_words_tail(&t[6], scalars[1], scalars[3])
 }

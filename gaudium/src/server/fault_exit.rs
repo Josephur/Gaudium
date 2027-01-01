@@ -111,7 +111,7 @@ impl FaultExit {
     }
 
     /// As [`Self::stop`], for this server alone: the limit counts for the whole process.
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "openrattle-native")))]
     pub(super) fn stopped_for_test(&self) {
         let _ = self.stopped.set(Instant::now());
     }

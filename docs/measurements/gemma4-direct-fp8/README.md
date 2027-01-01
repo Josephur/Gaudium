@@ -39,6 +39,8 @@ measurement (A) unless it says otherwise.
 
 - A passkey at 10 %, 50 % and 90 % of prompts of about 8,080, 32,070 and 131,000 tokens is found every
   time, 9 of 9 in both formats. Three codes in a 261,426-token prompt are found with FP8.
+  Later tests with other prompts above 131,072 tokens missed facts in both formats
+  ([facts in long prompts](../../quality.md#gemma-4-12b-facts-in-long-prompts)).
 - Short tasks with FP8: code 3 of 3 (the replies were run), sums 4 of 4, JSON schema 2 of 2, tool calls
   2 of 2. BF16 was not given these tasks, and they are too few to rank the formats.
 

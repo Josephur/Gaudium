@@ -5,7 +5,7 @@ import { greyWord, greyed, memoryLine, reason } from '../lib/formats.js';
 
 const shortPath = (value) => value.split('/').pop();
 
-function Part({ part, disabled, onPick }) {
+export function Part({ part, disabled, onPick }) {
   const [asked, ask] = useState('');
   const why = part.options.find((o) => o.value === asked && o.why);
   return html`<div class="format-part" role="radiogroup" aria-labelledby=${'format-' + part.key}>

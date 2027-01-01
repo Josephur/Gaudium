@@ -2,11 +2,49 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 -- The goals that the default tactic leaves are answered in a file for their module.
 pub mod DirectPrefix
+pub mod DraftBudget
+pub mod DraftRounding
+pub mod DraftTokens
+pub mod FreeBlocks
 pub mod Retention
+pub mod VideoUnits
 
 pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 pub from Rattle.gaudium_rt.crate.proofs.DirectPrefix use
     direct_prefix-plan-write_slot-returns-clause-untouched,
     direct_prefix-plan-write_slot-returns-clause-at_any
+pub from Rattle.gaudium_rt.crate.proofs.DraftBudget use
+    safety-draft_budget-admits_ms-returns-clause-as_stated,
+    safety-draft_budget-after_look_ms-returns-clause-never_overdrawn,
+    safety-draft_budget-after_ms-returns-clause-as_stated,
+    safety-draft_budget-after_part_ms-returns-clause-never_overdrawn,
+    safety-draft_budget-after_shared-returns-then-at-len-clause-fixed_is_exempt,
+    safety-draft_budget-after_shared-returns-then-at-len-clause-never_overdrawn,
+    safety-draft_budget-after_step_ms-returns-clause-charged_in_full,
+    safety-draft_budget-after_step_ms-returns-clause-leaves_the_margin,
+    safety-draft_budget-after_step_ms-returns-clause-never_overdrawn,
+    safety-draft_budget-beside_ms-returns-clause-as_stated
+pub from Rattle.gaudium_rt.crate.proofs.DraftTokens use
+    safety-draft_tokens-cover-returns-clause-narrowest, safety-draft_tokens-cover-returns-clause-none,
+    safety-draft_tokens-mark-loop-i-preserved, safety-draft_tokens-mark-returns-clause-each,
+    safety-draft_tokens-widest-returns-clause-none_wider
+pub from Rattle.gaudium_rt.crate.proofs.FreeBlocks use
+    hostmem-free_blocks-allowed-loop-at-preserved,
+    hostmem-free_blocks-allowed-word-names-requires,
+    hostmem-free_blocks-nodes-loop-at-preserved,
+    hostmem-free_blocks-nodes-returns-clause-zone_normal,
+    hostmem-free_blocks-nodes-returns-clause-on_an_allowed_node,
+    hostmem-free_blocks-nodes-returns-clause-no_normal_none,
+    hostmem-free_blocks-nodes-returns-clause-none_allowed_none,
+    hostmem-free_blocks-number-returns-clause-read,
+    hostmem-free_blocks-number-returns-else-from_utf8-clause-refused,
+    hostmem-free_blocks-order_of-loop-size-preserved,
+    hostmem-free_blocks-order_of-returns-clause-only_no_size,
+    hostmem-free_blocks-part-returns-then-dash-len-clause-several,
+    hostmem-free_blocks-range_with-returns-clause-has_it,
+    hostmem-free_blocks-range_with-returns-clause-none,
+    hostmem-free_blocks-total-returns-clause-zero_only_of_zeros
 pub from Rattle.gaudium_rt.crate.proofs.Retention use
     retention-sizing-fill-loop-i-preserved, retention-sizing-fill-returns-clause-each
+pub from Rattle.gaudium_rt.crate.proofs.VideoUnits use
+    video-units-first_marked-returns-clause-none_left_out

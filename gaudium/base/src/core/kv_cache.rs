@@ -605,7 +605,7 @@ mod tests {
         assert!(check_fp8_shape(256, 0).is_err());
     }
 
-    /// Today's policy, pinned here rather than in sealed laws.
+    /// Pin the current cache policy.
     #[test]
     fn settings_taken_today() {
         assert!(check_setting_taken(false, KvDtype::KvBf16, "Gemma 4").is_ok());

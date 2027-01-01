@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Video ⦃this_target : ThisTarget⦄ where
+from Rattle.gaudium_rt.crate.given use
+    video-units-first_marked-given
+from RattleGenerated.Prelude use Some, length, ℕ, ◌<◌, ◌≤◌, ◌≡◌, ◌+◌
+from native.List use get_elem?
+
+-- No unit whose start code is before this turn's place is damaged.
+abbrev pub video-units-first_marked {𝓁} : video-units-first_marked-given {𝓁, _}
+video-units-first_marked = record {
+  loop-i = λ now. (at : ℕ) → (head : ℕ) → at < now.i →
+    get_elem? now.packet.now at ≡ Some 0 → get_elem? now.packet.now (at + 1) ≡ Some 0 →
+    get_elem? now.packet.now (at + 2) ≡ Some 1 → get_elem? now.packet.now (at + 3) ≡ Some head → head < 128;
+}

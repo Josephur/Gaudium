@@ -10,4 +10,8 @@ pub use gaudium_base::{
 pub mod live_profile;
 pub mod live_report;
 pub mod nic;
-pub mod synapse;
+pub mod preflight;
+pub mod profiler;
+pub mod scal_fw;
+pub mod upload;
+pub mod xfer;

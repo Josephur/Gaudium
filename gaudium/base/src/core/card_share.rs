@@ -12,8 +12,8 @@
 use crate::decisions::{
     cs_abandons_open, cs_device_free, cs_granted, cs_has_ticket, cs_has_turn, cs_holds_lock,
     cs_idle_action, cs_joins_queue, cs_leaves_queue, cs_lock_lost, cs_may_load, cs_may_open,
-    cs_may_reopen, cs_may_unlock, cs_release_done, cs_starts_open, cs_step, cs_unlocks,
-    cs_wants_ticket, CsAction, CsEvent, CsState,
+    cs_may_reopen, cs_may_unlock, cs_release_done, cs_starts_open, cs_step, cs_ticket_known,
+    cs_unlocks, cs_wants_ticket, CsAction, CsEvent, CsState,
 };
 
 /// What one transition asks of the shell.
@@ -146,6 +146,12 @@ pub fn granted(exit_ok: bool, listed: bool) -> bool {
     cs_granted(exit_ok, listed)
 }
 
+/// A ticket file stands for a waiter: it is written up to its closing line (`closed`), names an owner and has a
+/// process number (`None`: none that can be read).
+pub fn ticket_known(closed: bool, owner: &str, pid: Option<u32>) -> bool {
+    cs_ticket_known(closed, owner.len() as u64, pid.is_some())
+}
+
 /// A release is complete: the queue no longer lists this server as holder.
 pub fn release_done(free: bool, listed: bool) -> bool {
     cs_release_done(free, listed)
@@ -218,8 +224,8 @@ pub struct IdleFacts {
 
 /// The oldest waiting job has waited `--card-fair-max-wait`: no request starts until the card has
 /// gone back, which it does as soon as nothing runs, whatever the pause and the requests that wait.
-// TODO(proof #1217): max_wait_due only for a holder without hold, with a waiter, a max wait
-// set (> 0) and reached; then idle_releases is true iff nothing runs (active == 0) or a park is due.
+// Proved of its twin in `rattle/rt/src/safety/card_queue.rt`: due only for a holder without hold, with a waiter, a
+// max wait set (> 0) and reached. Then the card goes back exactly when no request runs.
 pub fn max_wait_due(st: CsState, f: &IdleFacts, l: &IdleLimits) -> bool {
     st == CsState::CsHeld && !f.hold && f.waiters > 0 && l.max_wait_s > 0 && f.waited_s >= l.max_wait_s
 }
@@ -415,7 +421,7 @@ mod tests {
         }
     }
 
-    // today's values of the idle rules (the laws bound them; these pin the chosen formula)
+    // Pin the current formula for idle time.
     #[test]
     fn idle_rules_today() {
         let l = IdleLimits {

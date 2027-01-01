@@ -42,13 +42,13 @@ function server({ takes = true, loads = () => '' } = {}) {
   const s = { instance:1, formats:{ weights:'old' }, posts:[], error:'' };
   s.jobs = setupJobs({ pause:async () => {}, api:{
     read:async () => ({ instance:s.instance, profiles:[{ id:'M', context:4096, formats:s.formats }] }),
-    change:async (action, data) => { s.posts.push([action, data]); s.instance++; if (takes) s.formats = data.formats; return { restarting:true }; },
+    change:async (action, data) => { s.posts.push([action, data]); s.instance++; if (action === 'undo') s.formats = { weights:'old' }; else if (takes) s.formats = data.formats; return { restarting:true, change:'server-edit' }; },
     load:async () => { s.error = loads(s.formats); return { status:null }; },
     engine:async () => (s.error ? { state:'failed', load:{ model:'M', error:s.error } } : { state:'ready', resident:'M' }),
   } });
   return s;
 }
-const plan = { target:'M', label:'M', disabled:0, instance:1, edits:{}, formats:{ weights:'new' }, formatsBefore:{ weights:'old' }, context:0, before:0 };
+const plan = { target:'M', label:'M', disabled:0, instance:1, edits:{}, formats:{ weights:'new' }, context:0, earlier:{ context:4096, formats:{ weights:'old' }, disabled:2 } };
 test('the job sends the choice, checks that the server runs it, and goes back when it does not load', async () => {
   let s = server();
   await s.jobs.start({ ...plan });
@@ -61,7 +61,18 @@ test('the job sends the choice, checks that the server runs it, and goes back wh
 
   s = server({ loads:f => (f.weights === 'new' ? 'no room' : '') });
   await s.jobs.start({ ...plan });
-  assert.deepEqual(s.posts.map(p => p[1].formats.weights), ['new', 'old']);
-  assert.match(s.jobs.get().error, /no room The model is back at its earlier formats/);
+  assert.deepEqual(s.posts.map(p => p[0]), ['set_formats', 'undo']); assert.deepEqual(s.posts[1][1], { id:'M', change:'server-edit', disabled_taps:2 }, 'this change, with the features it had');
+  assert.match(s.jobs.get().error, /no room The model is back at its earlier settings/);
   assert.deepEqual(s.formats, { weights:'old' });
+});
+
+test('an output-only change reaches the model restart with every other choice intact', async () => {
+  const before = { weights:'fp8', keys:'bf16', values:'fp8', drafter:'/draft', draft:'bf16', head:'bf16' };
+  const choice = pickOption({ state:'ok', entry:'M', formats:{ ...before, head:'fp8' } });
+  assert.ok(!sameFormats(before, choice.formats));
+  const s = server();
+  s.formats = before;
+  await s.jobs.start({ ...plan, formatsBefore:before, formats:choice.formats });
+  assert.deepEqual(s.posts, [['set_formats', { id:'M', formats:{ ...before, head:'fp8' }, disabled_taps:0 }]]);
+  assert.equal(s.jobs.get().ended, 'ok');
 });

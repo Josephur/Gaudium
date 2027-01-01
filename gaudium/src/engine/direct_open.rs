@@ -186,6 +186,12 @@ impl DirectLoad {
                 ));
             }
         }
+        // (a NemoChonk load has a format for each part and settles them itself)
+        let mut settled = cfg.clone();
+        if spec.family != ModelFamily::NemoChonk {
+            settled.precision = cfg.parts.with(cfg.precision, &spec)?;
+        }
+        let cfg = &settled;
         let h6 = self
             .h6
             .clone()
@@ -398,6 +404,8 @@ impl DirectLoad {
                 "they are calibrated by `gaudium --serve` when it loads the model",
             )
             .probes_file;
+        } else if cfg.probes_file.is_some() {
+            cfg = super::insight::calibrate::check_named_probes(&cfg);
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let (DirectEngine::MuseGlimmer, Some(draft_dir)) =

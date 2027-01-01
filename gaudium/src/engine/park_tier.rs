@@ -638,7 +638,6 @@ mod tests {
         Config {
             bytes: (gb * (1u64 << 30) as f64) as u64,
             rows,
-            copy: Default::default(),
         }
     }
 

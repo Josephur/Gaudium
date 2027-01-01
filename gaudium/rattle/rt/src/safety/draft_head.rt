@@ -1,0 +1,55 @@
+//! Which token each row of a block drafter's readout stands for, and whether the drafter reads the FP8 output matrix of
+//! its target instead of a copy, as `ds_draft_token` and `ds_shares_head` of the decision crate decide it.
+//!
+//! What reads the shared matrix relies on the top-16 that writes the candidates. For a readout of `rows` rows it writes
+//! ids below `rows`, or `NONE` where the scores were no numbers. With these contracts an id below `rows` is a row of the
+//! matrix and of its scales and is its own token, and `NONE` is no row, so the kernel can tell it by the bound.
+#![dialect(Rust)]
+
+/// Rows at the end of a shortened list for the control tokens.
+const TAIL: u64 = 128;
+/// The id of no candidate, `i32::MAX`.
+const NONE: u64 = 2147483647;
+
+/// The token of row `row` in a list of `rows` rows. `eos`: the lowest EOS id, if `has_eos`.
+pub(crate) fn token(row: u64, rows: u64, vocab: u64, has_eos: bool, eos: u64) -> u64
+    ensures a_whole_list_is_in_order { vocab ≤ rows → result ≡ row }
+    ensures a_token { row < rows → rows ≤ vocab → result < vocab }
+    ensures the_lowest_ids { row + 128 < rows → result ≡ row }
+    ensures without_control_tokens { has_eos ≡ false → result ≡ row }
+{
+    if !has_eos || rows >= vocab || rows < TAIL {
+        return row;
+    }
+    let first = rows - TAIL;
+    if eos <= first || eos >= vocab || row < first {
+        return row;
+    }
+    let at = row - first;
+    let room = vocab - 1 - eos;
+    if at < room { eos + at } else { eos + room }
+}
+
+/// `target_fp8`, `draft_fp8`: that side's matrix holds FP8 codes with a power of two per row. `rows`: how many rows the
+/// drafter proposes from. `vocab`: the rows of the target's matrix.
+pub(crate) fn shares(target_fp8: bool, draft_fp8: bool, rows: u64, vocab: u64) -> bool
+    ensures both_formats { result ≡ true → (target_fp8 ≡ true) × (draft_fp8 ≡ true) }
+    ensures every_candidate_is_a_row { result ≡ true → (id : ℕ) → id < rows → id < vocab }
+    ensures every_row_is_a_candidate { result ≡ true → (id : ℕ) → id < vocab → id < rows }
+    ensures none_is_no_row { result ≡ true → vocab ≤ 2147483647 }
+    ensures a_whole_list { result ≡ true → vocab ≤ rows }
+    ensures not_empty { result ≡ true → 0 < vocab }
+    ensures whenever_it_can { target_fp8 ≡ true → draft_fp8 ≡ true → rows ≡ vocab → 0 < vocab → vocab ≤ 2147483647 → result ≡ true }
+{
+    target_fp8 && draft_fp8 && rows == vocab && rows > 0 && vocab <= NONE
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_head_token(row: u64, rows: u64, vocab: u64, has_eos: bool, eos: u64) -> u64 {
+    token(row, rows, vocab, has_eos, eos)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_draft_head_shares(target_fp8: bool, draft_fp8: bool, rows: u64, vocab: u64) -> bool {
+    shares(target_fp8, draft_fp8, rows, vocab)
+}

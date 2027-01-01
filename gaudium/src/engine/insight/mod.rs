@@ -234,16 +234,22 @@ fn want(o: &options::Options, m: &TapModel, max_ctx: u64, lanes: u64, caps: u32,
         match probes {
             ProbeAsk::Calibrate => w.calibrate = taken(options::PROBES_FLAG, calibration_shape(m))?,
             ProbeAsk::File(file) => {
-                // a probes file that cannot be read fails the load (no model could use it); a model
-                // whose calibration gave none runs without, and says why
-                let set = match file {
-                    None => Err(format!("{}: no probes file is named for this model", options::PROBES_FLAG)),
-                    Some(path) if probes::pending(path) || probes::failure(path).is_some() => {
-                        Err(format!("{}: {}", options::PROBES_FLAG, probes::load(path).err().unwrap_or_default()))
-                    }
-                    Some(path) => probes_shape(m, probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?),
-                };
-                w.probes = taken(options::PROBES_FLAG, set)?;
+                if file.is_none() && options::has_load_note(options::PROBES_FLAG) {
+                    // A named probes file was already refused (e.g. checkpoint fingerprint mismatch)
+                    // with an unavailable note: load the model without the mind reader.
+                    w.probes = None;
+                } else {
+                    // a probes file that cannot be read fails the load (no model could use it); a model
+                    // whose calibration gave none runs without, and says why
+                    let set = match file {
+                        None => Err(format!("{}: no probes file is named for this model", options::PROBES_FLAG)),
+                        Some(path) if probes::pending(path) || probes::failure(path).is_some() => {
+                            Err(format!("{}: {}", options::PROBES_FLAG, probes::load(path).err().unwrap_or_default()))
+                        }
+                        Some(path) => probes_shape(m, probes::load(path).map_err(|e| format!("{}: {e}", options::PROBES_FLAG))?),
+                    };
+                    w.probes = taken(options::PROBES_FLAG, set)?;
+                }
             }
         }
     }

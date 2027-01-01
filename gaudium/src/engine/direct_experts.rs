@@ -7,7 +7,7 @@
 //! [`group`] above).
 use crate::engine::direct_abi::{pin, Build, Pinned};
 use crate::model_spec::ModelSpec;
-use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
+use crate::graph::{DataType, GraphBuilder, TensorId};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     packets::dag::CompactTrain,
@@ -444,19 +444,19 @@ pub(crate) fn pass(spec: &ModelSpec, t: u64) -> Pass {
 pub(crate) fn append(gb: &mut GraphBuilder, spec: &ModelSpec, h2: TensorId, rid: TensorId, rw: TensorId, mo: TensorId, wpfx: &str, lpfx: &str, t: u64) -> TensorId {
     let (hidden, inter, experts) = (spec.hidden, spec.moe_intermediate, spec.n_experts);
     let fp8 = spec.has_fp8_moe();
-    let element = if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 };
+    let element = if fp8 { DataType::Fp8_143 } else { DataType::Bf16 };
     let mut inputs = vec![h2, rid, rw, mo];
     inputs.push(gb.get_or_add_persistent_tensor(format!("{wpfx}EW12"), element, &[hidden, 2 * inter, experts]));
     inputs.push(gb.get_or_add_persistent_tensor(format!("{wpfx}EW3"), element, &[inter, hidden, experts]));
     if fp8 {
         for (name, n) in [("EW12_scale", 2 * inter), ("EW3_scale", hidden)] {
-            inputs.push(gb.get_or_add_persistent_tensor(format!("{wpfx}{name}"), SynDataType::Float, &[n, experts]));
+            inputs.push(gb.get_or_add_persistent_tensor(format!("{wpfx}{name}"), DataType::Float, &[n, experts]));
         }
     }
-    let sum = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), SynDataType::Bf16, &[hidden, t]);
+    let sum = gb.add_persistent_tensor(format!("{lpfx}mlp_sr"), DataType::Bf16, &[hidden, t]);
     let pass = pass(spec, t);
     let words = (pass.scratch(fp8) + pass.line_bytes()) / 4;
-    let scratch = gb.add_persistent_tensor(format!("{lpfx}experts"), SynDataType::Int32, &[words]);
+    let scratch = gb.add_persistent_tensor(format!("{lpfx}experts"), DataType::Int32, &[words]);
     gb.add_node(NODE, format!("{lpfx}experts"), &inputs, &[sum, scratch], &[]);
     sum
 }

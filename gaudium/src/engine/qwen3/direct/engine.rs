@@ -24,7 +24,7 @@ use crate::{
     },
     live_report::{LaunchEvent, LaunchSink, LiveReporter, ProfileHandle},
     model_spec::ModelFamily,
-    graph::DataType as SynDataType,
+    graph::DataType,
     decisions::KvDtype,
     vision::{PreparedImage, VisionReport, VisionSpec},
 };
@@ -297,7 +297,7 @@ struct Engine {
     // A DFusion seed verifier: `widths` is its one loaded width (none without a drafter).
     seed: bool,
     /// What proposes, and the format of the drafter's weights.
-    proposed: (&'static str, Option<SynDataType>),
+    proposed: (&'static str, Option<DataType>),
     ready: Prepared,
     tx: Option<SyncSender<Ask>>,
     owner: Option<JoinHandle<Reply<()>>>,
@@ -368,8 +368,8 @@ fn admit_owner(cfg: &EngineConfig) -> Reply<()> {
         };
         return Err(format!("Direct Qwen3 does not support --kv-cache {asked}: needs BF16 or FP8 K/V (#447)"));
     }
-    if !matches!(cfg.lm_head, LmHeadPrecision::Bf16) {
-        return Err("Direct Qwen3 does not support --lm-head fp8: needs a BF16 readout (#721)".into());
+    if cfg.lm_head == LmHeadPrecision::Fp8Amax {
+        return Err("Direct Qwen3 does not support --lm-head fp8-amax: it scales by powers of two only (--lm-head fp8)".into());
     }
     if cfg.kv_calibrate {
         return Err("Direct Qwen3 does not support --kv-calibrate: Direct K/V scale calibration and reload are pending (#785)".into());
@@ -424,7 +424,7 @@ pub(super) fn seed_shape(cfg: &EngineConfig) -> Reply<u64> {
         _ => return Err("a Direct Qwen3.8 DFusion seed verifies one width, 7 or 15".into()),
     };
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -572,6 +572,12 @@ pub(crate) fn qualify(mut model: ModelSpec, cfg: &EngineConfig, what: &str) -> R
     }
     model.fp8_weights = fp8;
     model.is_embedding = embeds;
+    // An FP8 output layer has FP8 layers below it and power-of-two
+    // row scales, the only ones the channel table holds.
+    if cfg.lm_head.is_fp8() && (embeds || cfg.lm_head == LmHeadPrecision::Fp8Amax) {
+        return Err(format!("Direct {what} runs --lm-head fp8 when it generates text, not --lm-head {}{}", cfg.lm_head.name(), if embeds { " for embeddings" } else { "" }));
+    }
+    crate::engine::lm_head::resolve(cfg.lm_head, &mut model, false)?;
     with_values(ModelSpec { kv_dtype: cfg.kv_dtype, ..model }, cfg.kv_fp8_values)
 }
 
@@ -651,7 +657,7 @@ pub(super) fn vision(cfg: &EngineConfig) -> Reply<Option<VisionSpec>> {
 pub(crate) fn plain_descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     admit_owner(cfg)?;
     if cfg.step.draft_fp8.is_some()
-        || cfg.step.draft_head_fp8.is_some()
+        || cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -683,7 +689,7 @@ pub(crate) fn descriptor(cfg: &EngineConfig) -> Reply<(&Path, Vec<u64>, ModelSpe
                 .into(),
         );
     }
-    if cfg.step.draft_head_fp8.is_some() {
+    if cfg.step.draft_head.is_some() {
         return Err(
             "Direct Qwen3 ties the drafter readout precision to the drafter and does not support --draft-head"
                 .into(),
@@ -933,7 +939,7 @@ fn block_spec_info(method: &'static str, draft_k: Vec<u64>, fp8: bool) -> SpecIn
         draft_k,
         samples: crate::engine::qwen3::DIRECT_DRAFTING.samples,
         tree: None,
-        drafter_matrix: Some(if fp8 { SynDataType::Fp8_143 } else { SynDataType::Bf16 }),
+        drafter_matrix: Some(if fp8 { DataType::Fp8_143 } else { DataType::Bf16 }),
     }
 }
 
@@ -1066,7 +1072,13 @@ pub(crate) fn kept_config(cfg: &EngineConfig, nic: bool) -> Reply<EngineConfig> 
 pub(super) fn lanes_config(cfg: &EngineConfig, card: u64, plan: impl Fn(&EngineConfig) -> Reply<u64>) -> Reply<EngineConfig> {
     // (a prompt on disk is a kept position)
     let cfg = &EngineConfig { prefix_slots: cfg.prefix_slots.max(cfg.prompt_store.is_some().into()), ..cfg.clone() };
-    let asked = if cfg.prefix_slots > 0 { super::batch::KEPT } else { 0 };
+    let asked = if cfg.prefix_cache_asked {
+        cfg.prefix_slots.min(super::batch::KEPT)
+    } else if cfg.prefix_slots > 0 {
+        super::batch::KEPT
+    } else {
+        0
+    };
     crate::engine::direct_lanes::lanes_config(cfg, card, asked, runtime::may_be_tall(cfg.max_ctx), plan)
 }
 
@@ -1157,7 +1169,7 @@ pub(crate) fn load_with_transport(
     let embed_batch = model.is_embedding.then(|| crate::engine::embed::normalize_embed_batch(cfg.embed_batch)).transpose()?;
     let seed = source.seed().is_some();
     let proposed = match &source {
-        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { SynDataType::Fp8_143 } else { SynDataType::Bf16 })),
+        Proposals::Drafter { block, .. } => (block.method(), Some(if block.fp8() { DataType::Fp8_143 } else { DataType::Bf16 })),
         // (a seed has no drafter checkpoint of its own)
         _ => ("dfusion", None),
     };

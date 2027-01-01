@@ -210,10 +210,11 @@ impl AppState {
         // A load that settles its formats part by part says them itself, as its start will
         // (a load its start refuses never runs: the words of its precision stand in).
         let own_formats = m.spec.nemochonk.as_deref().and_then(|nc| {
-            use crate::engine::nemochonk::runtime::engine::formats_for_cards;
-            let cards = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).and_then(|(_, o)| o.cards.as_deref());
+            use crate::engine::nemochonk::cards::stage_loader::{FormatSettings, NamedParts, StageFormats};
+            let own = self.cfg.per_model.iter().find(|(id, _)| *id == m.id).map(|(_, o)| o.clone()).unwrap_or_default();
+            let named = NamedParts { parts: own.parts, target_head_fp8: own.lm_head.map(|p| p.is_fp8()), draft_fp8: own.draft_fp8, draft_head: own.draft_head };
             let formats = self.comparison.as_ref().and_then(|c| c.nemo_formats(&m.id))
-                .or_else(|| formats_for_cards(nc, configured, cards, m.ctx_budget.slots as u64).ok().map(|v| v.0))?;
+                .or_else(|| StageFormats::of_named(nc, configured, FormatSettings::from_env(), &named).ok().map(|v| v.0))?;
             Some((formats.spec_flags(), formats.parts(m.spec.vocab).to_vec()))
         });
         let (flags, parts) = own_formats.unzip();
@@ -918,6 +919,8 @@ impl AppState {
         );
         // the repetition guard as the server runs it (a request may set its own)
         out.push_str(&format!(",\"loop_guard\":{}", self.cfg.loop_guard.props_json()));
+        // the most choices a chat completion may ask for with `n` (`--max-choices`)
+        out.push_str(&format!(",\"max_choices\":{}", self.cfg.max_choices));
         if m.is_embedding {
             out.push_str(&format!(
                 ",\"embedding\":true,\"pooling\":{},\"embed_batch\":{}",
@@ -927,10 +930,11 @@ impl AppState {
         }
         // (only a server with a feature on the NIC cores says so: nothing is added without one)
         weight_control::props(self, idx, &mut out);
-        out.push_str(&insight::props_member(
+        out.push_str(&insight::props_member_for(
             self.insight_off(idx).as_deref(),
             &self.models[idx].id,
             self.models[idx].spec.family,
+            setup::disabled(self, idx),
         ));
         out.push_str(&crate::engine::option_support::props_member(self.insight_off(idx).as_deref()));
         // (only a server started with --ghost-drafts says so: nothing is added without it)

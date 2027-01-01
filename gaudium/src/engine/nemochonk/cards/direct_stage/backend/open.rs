@@ -67,6 +67,8 @@ impl DirectStageBackend {
         let requested = std::env::var_os(crate::engine::nemochonk::cards::dag_sched::ENV);
         let schedule = Schedule::parse(requested.as_deref())?;
         let mut prefill_chain = prefill_chain_from_env(arena.formats.v2_experts)?;
+        let want_v2_compact_mme =
+            crate::engine::nemochonk::experts::wide::v2_compact_mme_from_env()?;
         let formats = arena.formats;
         let want_v2_moe = formats.v2_experts;
         let want_idx_fastpath = {
@@ -118,7 +120,7 @@ impl DirectStageBackend {
             let root = direct_owner::routed_nic_root().ok_or("missing routed NIC images")?;
             Some(routes::Images::checked(Some(root)).map_err(|e| e.to_string())?)
         } else { None };
-        let use_compact_reports = images.is_some() || g2cf_exec::runtime::dag_report_preflight().is_ok();
+        let use_compact_reports = images.is_some() || routes::dag_routed_preflight().is_ok();
         let expert_blocks = arena.blocks.iter().filter(|b| matches!(b.ffn, FfnWeightsPlan::ShortcutMoe(_))).count();
         let native = use_compact_reports && expert_blocks > 0
             && crate::engine::nemochonk::cards::placement::auto_order_layout(&spec, &arena, prefill_options.tiles);
@@ -160,7 +162,13 @@ impl DirectStageBackend {
         // The burst order of joined BF16 was measured on one card only.
         let stage_order = stage_order.or_automatic(bf16_join, automatic && arena.world_size == 1, &formats);
         if auto_join || default_order != Schedule::Default {
-            eprintln!("[stage {}] automatic schedule={default_order:?} prefill-chain={prefill_chain} bf16-join={bf16_join}", arena.rank);
+            let _ = emit_auto_schedule(
+                &mut std::io::stderr().lock(),
+                arena.rank,
+                default_order,
+                prefill_chain,
+                bf16_join,
+            );
         }
         let tiles = prefill_options.tiles;
         tiles.check_rows(arena.border_rows)?;
@@ -274,6 +282,10 @@ impl DirectStageBackend {
                 let s = images.open(&[cfg.into()], &guards.1, &arcs).map_err(|e| e.to_string())?;
                 reader_lease = Some(guards);
                 s
+            } else if g2cf_exec::runtime::dag_sram_b_preflight().is_ok() {
+                routes::opened(DagSession::open_compact_mme_sram_b(cfg)
+                    .map_err(|e| format!("stage {} open_compact_mme_sram_b: {e}", arena.rank))?)
+                    .map_err(|e| format!("stage {} routes::opened: {e}", arena.rank))?
             } else {
                 routes::opened(DagSession::open_compact_mme_reports(cfg)
                     .map_err(|e| format!("stage {} open_compact_mme_reports: {e}", arena.rank))?)
@@ -451,10 +463,44 @@ impl DirectStageBackend {
         } else {
             String::new()
         };
+        let raw_mme_pair_caps = if has_compact_mme {
+            crate::engine::nemochonk::experts::wide::session_mme_pair_caps(&session)
+        } else {
+            [0, 0]
+        };
+        let mme_pair_caps = if want_v2_compact_mme {
+            raw_mme_pair_caps
+        } else {
+            [0, 0]
+        };
+        let has_v2_compact_sram_b = crate::decisions::v2_moe_pair_supports_compact(
+            mme_pair_caps[0],
+            mme_pair_caps[1],
+            crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+        );
+        let has_v2_compact_rows_128 = crate::decisions::v2_moe_pair_supports_compact(
+            mme_pair_caps[0],
+            mme_pair_caps[1],
+            64,
+        );
+        let v2_compact_route_32 = crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
+            has_compact_mme,
+            want_v2_compact_mme,
+            raw_mme_pair_caps,
+            crate::engine::nemochonk::experts::wide::DEFAULT_PREFILL_SLOT_H,
+        );
+        let v2_compact_route_64 = crate::engine::nemochonk::experts::wide::v2_compact_route_reason(
+            has_compact_mme,
+            want_v2_compact_mme,
+            raw_mme_pair_caps,
+            64,
+        );
         write_stage_stderr_line(&format!(
-            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes})\n",
+            "[stage {}] session={} (WideMoeSchedule={has_compact_mme}, v2_compact={has_v2_compact_sram_b}, v2_compact_128={has_v2_compact_rows_128}, mme_caps=[{:#x},{:#x}], v2_compact_route={v2_compact_route_32}, v2_compact_route_128={v2_compact_route_64}, v2_compact_min_rows={V2_COMPACT_MIN_ROWS}, v2_fp8_sram_b={}/{}, saved={:.2} GiB, moe_normal={n_normal}/{}, kv={}, idx={}{mtp_fmt_note}, border_buffers={}, idx_fastpath={want_idx_fastpath}, dsa_dense_short={want_dsa_dense_short}, dsa_fp8_mme={want_dsa_fp8_mme}, dsa_fp8_mme_decode={want_dsa_fp8_mme_decode}, dsa_contig_kv={want_dsa_contig_kv}, moe_sram={}, moe_extra_bytes={}, v2_weight_positive_bytes={}, v2_weight_net_bytes={net_weight_bytes}, cmd_shared_bytes={}, cmd_pages_free={})\n",
             arena.rank,
             if has_compact_mme { "compact-mme-reports" } else { "stock-sram" },
+            raw_mme_pair_caps[0],
+            raw_mme_pair_caps[1],
             moe_v2_plans.len(),
             moe_scales_normal.len(),
             report.moe_v2_saved_bytes as f64 / (1u64 << 30) as f64,
@@ -465,6 +511,8 @@ impl DirectStageBackend {
             arena.moe_sram,
             arena.moe_extra.map_or(0, |sp| sp.bytes()),
             report.moe_v2_saved_bytes,
+            session.shared_bytes(),
+            session.free_command_pages(),
         ));
         if let Some(p) = &arena.packed {
             write_stage_stderr_line(&format!(
@@ -526,12 +574,12 @@ impl DirectStageBackend {
         let border_banks_base = border_banks_buf.map(|b| b.span());
         let sram_base = sram_buf.span();
         let exact = !formats.fp8_mode && !formats.v2_experts;
-        let marks = exact && crate::engine::direct_trace::mark_pages() != 0;
+        let marks = (exact || formats.v2_experts) && crate::engine::direct_trace::mark_pages() != 0;
         let profile_enabled = marks || std::env::var("GAUDIUM_NEMO_PROFILE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let shared = Arc::new(Mutex::new(Some(LiveCardSession {
-            timing: (profile_enabled && exact).then_some(super::super::session::SequenceTiming {
-                rank: arena.rank, marks, last_return: None,
+            timing: (marks || (profile_enabled && exact)).then_some(super::super::session::SequenceTiming {
+                rank: arena.rank, marks, v2: formats.v2_experts, last_return: None,
             }),
             session,
             arena_buf,
@@ -587,6 +635,7 @@ impl DirectStageBackend {
             bank,
             routes,
             has_compact_mme,
+            mme_pair_caps,
             moe_scales_normal,
             moe_v2_plans,
             mtp_scales_normal,
@@ -621,6 +670,8 @@ impl DirectStageBackend {
                 if prefill_buckets { 24 } else { DEFAULT_PREFILL_CACHE_CAPACITY }.max(4 * lanes),
             ),
             wide_moe_cache: PreparedProgramCache::new(if prefill_buckets { 192 } else { 64 }),
+            wide_moe_v2_kinds: BTreeMap::new(),
+            v2_moe_selection: V2MoeStageSelection::default(),
             mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(mtp_capacity)),
             bypass_decode_cache,
             packed_step_enabled,
@@ -768,5 +819,79 @@ fn long_indexer_stages_merge_pins_before_the_first_program() {
             cache.idx_k_cache = None;
             assert!(indexer_pins(geom, cache, scratch).unwrap().is_empty());
         }
+    }
+}
+
+/// Format and emit a rank's automatic schedule line in a single `write_all` call so concurrent
+/// multi-card workers sharing `stderr` do not interleave fragments mid-line (#740).
+fn emit_auto_schedule(
+    sink: &mut impl std::io::Write,
+    rank: usize,
+    schedule: Schedule,
+    prefill_chain: bool,
+    bf16_join: bool,
+) -> std::io::Result<()> {
+    let line = format!(
+        "[stage {rank}] automatic schedule={schedule:?} prefill-chain={prefill_chain} bf16-join={bf16_join}\n"
+    );
+    sink.write_all(line.as_bytes())
+}
+
+#[test]
+fn auto_schedule_log_emits_one_intact_line_per_rank_under_concurrency() {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    struct CallCounter(Vec<Vec<u8>>);
+    impl Write for CallCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.push(buf.to_vec());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = CallCounter(Vec::new());
+    emit_auto_schedule(&mut counter, 2, Schedule::ChainPolishBurst, true, false).unwrap();
+    assert_eq!(counter.0.len(), 1, "must emit the entire line in a single write call");
+    assert_eq!(
+        String::from_utf8(counter.0.pop().unwrap()).unwrap(),
+        "[stage 2] automatic schedule=ChainPolishBurst prefill-chain=true bf16-join=false\n"
+    );
+
+    let path = std::env::temp_dir().join(format!(
+        "gaudium-auto-sched-log-{}.log",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let _ = OpenOptions::new().create(true).write(true).truncate(true).open(&path).unwrap();
+
+    const RANKS: usize = 4;
+    const ROUNDS: usize = 32;
+    std::thread::scope(|s| {
+        for rank in 0..RANKS {
+            let path = &path;
+            s.spawn(move || {
+                let mut f = OpenOptions::new().append(true).open(path).unwrap();
+                for _ in 0..ROUNDS {
+                    emit_auto_schedule(&mut f, rank, Schedule::ChainPolishBurst, true, false)
+                        .unwrap();
+                }
+            });
+        }
+    });
+
+    let body = std::fs::read_to_string(&path).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), RANKS * ROUNDS);
+    for rank in 0..RANKS {
+        let want = format!(
+            "[stage {rank}] automatic schedule=ChainPolishBurst prefill-chain=true bf16-join=false"
+        );
+        let seen = lines.iter().filter(|&&l| l == want).count();
+        assert_eq!(seen, ROUNDS, "rank {rank} missing or corrupted lines");
     }
 }

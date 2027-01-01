@@ -892,26 +892,10 @@ mod tests {
         max_pixels: 1 << 20,
     };
 
-    macro_rules! fixtures {
-        ($(($name:literal, $width:literal, $height:literal, $hash:literal),)*) => {
-            &[$((
-                $name,
-                include_bytes!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../tests/data/vision/png/",
-                    $name
-                )) as &[u8],
-                $width,
-                $height,
-                $hash,
-            ),)*]
-        };
-    }
-
-    /// Name, file, width, height, and the FNV-1a 64 hash of the RGB bytes the reference image
+    /// Name, width, height, and the FNV-1a 64 hash of the RGB bytes the reference image
     /// library returns for the file. `tests/data/vision/png/make_fixtures.py` writes the files
     /// and prints these lines.
-    const FIXTURES: &[(&str, &[u8], usize, usize, u64)] = fixtures![
+    const FIXTURES: &[(&str, usize, usize, u64)] = &[
         ("grey1.png", 17, 13, 0xfbae8fa6eca8a7b3),
         ("grey2.png", 17, 13, 0xe1fa709febec013b),
         ("grey4.png", 17, 13, 0x527b5b0667f2eada),
@@ -966,12 +950,12 @@ mod tests {
         })
     }
 
-    fn fixture(name: &str) -> &'static [u8] {
-        FIXTURES
-            .iter()
-            .find(|f| f.0 == name)
-            .unwrap_or_else(|| panic!("no fixture {name}"))
-            .1
+    fn fixture(name: &str) -> Vec<u8> {
+        assert!(
+            FIXTURES.iter().any(|f| f.0 == name),
+            "no fixture {name}"
+        );
+        super::super::vision_fixture("png", name)
     }
 
     /// The chunks of a file as (type, data).
@@ -986,19 +970,20 @@ mod tests {
 
     /// A fixture with its chunk list edited and every CRC made right again.
     fn edited(name: &str, edit: impl FnOnce(&mut Vec<([u8; 4], Vec<u8>)>)) -> Vec<u8> {
-        let mut chunks = chunks_of(fixture(name));
+        let mut chunks = chunks_of(&fixture(name));
         edit(&mut chunks);
         file_of(&chunks)
     }
 
     #[test]
     fn fixtures_match_the_reference() {
-        for &(name, bytes, width, height, hash) in FIXTURES {
-            let still = decode(bytes, &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
+        for &(name, width, height, hash) in FIXTURES {
+            let bytes = super::super::vision_fixture("png", name);
+            let still = decode(&bytes, &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!((still.width, still.height), (width, height), "{name}");
             assert_eq!(still.rgb.len(), width * height * 3, "{name}");
             assert_eq!(fnv1a64(&still.rgb), hash, "{name}");
-            assert_eq!(probe(bytes), Ok((width, height)), "{name}");
+            assert_eq!(probe(&bytes), Ok((width, height)), "{name}");
             let exif = (name == "exif.png").then(|| EXIF.to_vec());
             assert_eq!(still.exif, exif, "{name}");
         }
@@ -1065,10 +1050,10 @@ mod tests {
     #[test]
     fn damaged_chunks_are_refused() {
         let good = fixture("rgb8_ancillary.png");
-        let pixels = decode(good, &LIMITS).unwrap().rgb;
+        let pixels = decode(&good, &LIMITS).unwrap().rgb;
         // Positions of each chunk's CRC.
         let mut crc_at = Vec::new();
-        let mut reader = ChunkReader::new(good).unwrap();
+        let mut reader = ChunkReader::new(&good).unwrap();
         while let Some(chunk) = reader.next().unwrap() {
             crc_at.push((chunk.kind, reader.pos - 4));
         }
@@ -1147,7 +1132,7 @@ mod tests {
         let with_note = edited("rgb8.png", |c| c.insert(1, (*b"abCd", vec![1, 2, 3])));
         assert_eq!(
             decode(&with_note, &LIMITS).unwrap(),
-            decode(fixture("rgb8.png"), &LIMITS).unwrap()
+            decode(&fixture("rgb8.png"), &LIMITS).unwrap()
         );
         // The last EXIF chunk wins, also after the image data.
         let two = edited("exif.png", |c| {
@@ -1190,11 +1175,11 @@ mod tests {
         let tight = DecodeLimits {
             max_pixels: 17 * 13 - 1,
         };
-        assert!(decode(bytes, &tight).unwrap_err().contains("limit"));
+        assert!(decode(&bytes, &tight).unwrap_err().contains("limit"));
         let exact = DecodeLimits {
             max_pixels: 17 * 13,
         };
-        assert!(decode(bytes, &exact).is_ok());
+        assert!(decode(&bytes, &exact).is_ok());
         // A header that announces far more than the file holds is refused by the limit, and
         // within the limit by the missing data, without a buffer of the announced size.
         let huge = png_of(0x7fff_ffff, 0x7fff_ffff, 16, 6, 0, &[0; 9]);
@@ -1264,7 +1249,8 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        for &(_, bytes, _, _, _) in FIXTURES {
+        for &(name, _, _, _) in FIXTURES {
+            let bytes = super::super::vision_fixture("png", name);
             for len in 0..bytes.len() {
                 let _ = decode(&bytes[..len], &LIMITS);
                 let _ = probe(&bytes[..len]);
@@ -1276,7 +1262,7 @@ mod tests {
                 let _ = decode(&bad, &LIMITS);
             }
             // Damage inside the chunks with the CRCs made right, to reach the code behind them.
-            let chunks = chunks_of(bytes);
+            let chunks = chunks_of(&bytes);
             for index in 0..chunks.len() {
                 for at in 0..chunks[index].1.len() {
                     let mut bad = chunks.clone();
