@@ -1724,6 +1724,8 @@ Qwen prefill environment variables:
 Inkling 2 environment variables (debugging; none changes a served stream unless noted):
   GAUDIUM_IK_APPS       Load and run only the first N layer applications (kernel checks)
   GAUDIUM_IK_DUMP       Directory: what --dump writes there with --ik2-direct-batch
+  GAUDIUM_IK_PAGES      0: wide prompt tiles attend over their whole context at once
+                        instead of page by page in SRAM (same tokens, slower)
 Retired Inkling 2 and Gemma 4 variables (a start that has one says so and goes on):
   GAUDIUM_IK_STEP_PREFILL  Use --step-prompt with --ik2-direct-batch
   GAUDIUM_IK_VERIFY_CHECK, GAUDIUM_IK_MTP_DUMP  Use --draft-check with

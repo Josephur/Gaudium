@@ -246,9 +246,14 @@ fn structural<const INPUTS: usize>(t: &[Tensor], _scalars: &[u32], space: &Index
         let [half, rows, heads, _, products] = v.size;
         i < INPUTS && tensor(&[half, rows, heads, HALVES, products], F32, v.buffer) == Some(*v)
     };
+    // (or some columns of the rows of a wider one, which the launch keeps inside its buffer)
+    let columns = |i: usize, v: &Tensor| {
+        let ([n, rows, 1, 1, 1], [1, step, 0, 0, 0]) = (v.size, v.stride) else { return false };
+        i < INPUTS && rows > 1 && step > n
+    };
     let ok = t.iter().enumerate().all(|(i, v)| {
         v.buffer.address().is_multiple_of(CACHE_LINE)
-            && (Tensor::dense(v.buffer, &v.size).ok() == Some(*v) || blocks(i, v))
+            && (Tensor::dense(v.buffer, &v.size).ok() == Some(*v) || blocks(i, v) || columns(i, v))
     }) && t.iter().enumerate().skip(INPUTS).all(|(i, o)| {
         t.iter().enumerate().all(|(j, v)| i == j || !o.buffer.overlaps(v.buffer))
     }) && space.base == [0; 5]

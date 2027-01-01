@@ -1,5 +1,5 @@
 //! Drop the two lazy program caches while keeping the native load and its staged kernels.
-use super::super::reuse;
+use super::super::{pages::Paged, reuse};
 use super::{check_host, describe, s, zero_spans, Engine, Left, Model, Options, Result};
 use crate::engine::direct_close::all;
 use crate::engine::direct_prefix::Kept;
@@ -108,6 +108,23 @@ fn a_control_in_another_order_is_not_called_the_served_program() {
     }
 }
 
+/// Why the prompt programs of a replay cannot be changed: the groups of a tile that attends page by page are not
+/// among the programs a candidate is made of (#1360). A replay of changed decode steps (one row) reads its
+/// prompt with them as serving does.
+// TODO(proof #1217): no candidate for the prompt runs beside programs that Rapid did not see.
+fn unseen(replaying: bool, rows: usize, paged: u64) -> Option<&'static str> {
+    (replaying && rows > 1 && paged > 0).then_some(
+        "the prompt tiles of this load attend page by page, and Rapid cannot change those programs yet (#1360). \
+         With GAUDIUM_IK_PAGES=0 it can, but then the control is not the program that serving runs",
+    )
+}
+
+#[test]
+fn a_replay_of_the_prompt_refuses_tiles_of_pages() {
+    assert!(unseen(true, 1024, 1024).is_some_and(|why| why.contains("#1360") && why.contains("GAUDIUM_IK_PAGES=0")));
+    assert_eq!([unseen(true, 1, 1024), unseen(true, 1024, 0), unseen(false, 1024, 1024)], [None; 3]);
+}
+
 /// Where a request stands: the rows read, the card's pick behind the last of them, and the row of
 /// the last pass the drafter's next block would start from.
 #[derive(Clone, Copy, Default)]
@@ -180,9 +197,16 @@ impl rapid_family::Resident for Adapter {
         Some(self.e.session.as_ref()?.free_command_pages() + self.mark.pages())
     }
     fn control_is(&self) -> String {
+        let (d, plan) = (&self.e.model.d, &self.e.model.plan);
+        if Paged::tiles(d, plan.tile, plan.max_ctx) != plan.paged {
+            return "its prompt tiles attend over the whole context at once, set by GAUDIUM_IK_PAGES, and serving defaults to page by page".into();
+        }
         control_is(self.e.model.step_order, self.e.model.step_default)
     }
-    fn rebind(&mut self, _: usize, _: usize) -> std::result::Result<(), rapid_family::RebindError> {
+    fn rebind(&mut self, _: usize, rows: usize) -> std::result::Result<(), rapid_family::RebindError> {
+        if let Some(why) = unseen(rapid_family::replaying(), rows, self.e.model.plan.paged) {
+            return Err(rapid_family::RebindError::Fatal(why.into()));
+        }
         // The programs of a load are made as a request needs them and fill the command pages: the
         // copies of a marked position come first, as those of a kept position do in serving.
         self.e.owner.lease.before_program().map_err(|e| rapid_family::RebindError::Fatal(e.into()))?;
@@ -305,7 +329,7 @@ fn rapid_control_uses_the_serving_mini_prompt_and_step_lowering() {
     let ctx = super::IK_CHUNK;
     let p = plan::build(&d, ctx, plan::MAX_TILE).unwrap();
     let build = |rows| {
-        let (_, t) = plan::tile_at(rows, p.tile, ctx);
+        let (_, t) = plan::tile_at(rows, ctx, &|w| w <= p.tile);
         let prompt = prompt_graph(
             &d,
             None,
@@ -432,8 +456,7 @@ mod tests {
                     let mut at = pos;
                     while at < end {
                         // (as `Engine::tile` asks, with the whole of the rows left as its prompt)
-                        let widest = plan::tile_rows(&d, tile, ctx, at, &bucket);
-                        let (rows, t) = plan::tile_at(end - at, widest, ctx - at);
+                        let (rows, t) = plan::next_tile(&d, tile, ctx, at, end - at, &bucket);
                         assert!(rows >= 1 && at + rows <= end && at + t <= ctx, "tile at {at}: {rows} of {t} rows");
                         assert!(bucket(at + t) <= plan::tile_chunks(&d, t, ctx) || t == 1, "tile at {at} reads too many chunks");
                         at += rows;
@@ -461,8 +484,7 @@ mod tests {
                     let (mut at, mut tiles) = (pos, 0);
                     while at < end {
                         // (as `Engine::tile` asks, with the whole of the rows left as its prompt)
-                        let widest = plan::tile_rows(&d, tile, ctx, at, &bucket);
-                        let (rows, t) = plan::tile_at(end - at, widest, ctx - at);
+                        let (rows, t) = plan::next_tile(&d, tile, ctx, at, end - at, &bucket);
                         assert!(rows >= 1 && at + rows <= end && at + t <= ctx, "tile at {at}: {rows} of {t} rows");
                         assert!(rows == t || at + rows == end, "a padded tile at {at} before the end of rows {pos}..{end}");
                         (at, tiles) = (at + rows, tiles + 1);
