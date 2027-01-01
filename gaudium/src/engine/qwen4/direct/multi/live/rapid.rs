@@ -2,7 +2,8 @@
 //!
 //! A token replay reads a recorded stream in pieces. Each piece is read as serving reads a prompt
 //! that ends with it from a position it kept: wide tiles and blocks while more than one of them is
-//! left, then tiles of up to 64 rows, which alone have scores and the card's pick behind each row.
+//! left (or a final block when the load staged its one-row readout), then tiles of up to 64 rows,
+//! so the last row of every piece has scores and the card's pick behind it.
 use super::super::super::planner::Layout;
 use super::*;
 use crate::engine::rapid_family::{self, Config};
@@ -215,49 +216,50 @@ pub(in crate::engine::qwen4::direct) fn screen(
 
 impl Adapter<'_, '_, '_> {
     /// Reads `prompt` from the lane's cursor to its end.
-    // TODO(proof #1217): prompt padding never contributes to position or to the scored row.
+    // TODO(proof #1217): prompt padding never contributes to position or to the scored row, and
+    // no prompt is read here in other programs than serving reads it in.
     fn prompt(&mut self, ids: &[i32]) -> Result<()> {
         let s = &mut self.owner.session;
         let lane = &mut self.lane;
         let (edge, near, limit) = (s.in_place, s.near, lane.limit);
+        let final_block = s.block.as_ref().filter(|b| b.has_readout()).map(|b| b.rows);
         let block = |from, settled| {
             let wide = if from < edge && !near {
                 &[][..]
             } else {
                 &self.wide
             };
-            request::prompt_block(ids, from, limit, wide, settled, None, edge)
+            request::prompt_tile(ids, from, limit, wide, settled, None, edge, final_block)
         };
-        // (only a load with FP8 weights has it, and Rapid loads BF16)
-        let final_block = s.block.as_ref().filter(|b| b.has_readout()).map(|b| b.rows);
         while lane.pos < ids.len() {
-            // TODO(proof #1217): no prompt is read here in other programs than serving reads it in.
-            if ends_in_a_block(final_block, ids.len() - lane.pos, lane.settled(), lane.pos) {
-                return Err("Rapid does not read a prompt that ends in a block with its own readout yet".into());
-            }
             let (input, n) = block(lane.pos, lane.settled())?;
             let end = lane.pos + n;
-            let next = if end == ids.len() {
+            let last = end == ids.len();
+            let next = if last {
                 None
             } else {
                 block(end, true).ok().map(|b| b.0)
             };
             let t = input.len();
+            let readout = last && final_block == Some(t);
             note_chunks(&mut self.replay.dirty, lane.pos, t);
-            let r = if s.block.as_ref().is_some_and(|b| b.rows == t) {
+            let mut r = if s.block.as_ref().is_some_and(|b| b.rows == t) {
                 s.read_block(lane, &input, next, &crate::signals::term_requested)?
                     .ok_or("interrupted Rapid block")?
             } else {
                 s.step_with(lane, &input, Some(n), next)?
             };
+            if readout {
+                s.finish_block(lane, &mut r)?;
+            }
             s.live.prefill_progress(end as u64);
-            if end == ids.len() {
-                self.scores = Some((t, lane.odd, n - 1));
-                // (the prompt's last tile has scores, and the step has read the card's picks)
+            if last {
+                self.scores = Some(scored_row(t, lane.odd, n, readout));
+                // (the prompt's last tile has scores, and the step or block readout has read the card's pick)
                 self.replay.pick = r.tokens.get(n - 1).copied();
             }
             lane.advance(&input, n)?;
-            if end < ids.len() {
+            if !last || readout {
                 s.settle(lane, t)?;
             }
             drop(r);
@@ -422,10 +424,15 @@ impl Adapter<'_, '_, '_> {
     }
 }
 
-/// Whether serving reads the last `left` rows of a prompt as one block with a readout of its own, of
-/// `block` rows: this adapter has no such read, and says so where a prompt would need it.
-fn ends_in_a_block(block: Option<usize>, left: usize, settled: bool, pos: usize) -> bool {
-    block == Some(left) && settled && pos.is_multiple_of(128)
+/// `(width, odd, row)` of the last prompt row's scores behind a final tile or final block readout.
+// TODO(proof #1217): a final block readout writes row 0 of the even one-row step; every other
+// final tile writes row `n - 1` of its own width and parity before the lane advances.
+fn scored_row(t: usize, odd: bool, n: usize, readout: bool) -> (usize, bool, usize) {
+    if readout {
+        (1, false, 0)
+    } else {
+        (t, odd, n - 1)
+    }
 }
 
 /// How a lane that is not settled gets there before a wide tile.
@@ -677,6 +684,54 @@ fn rapid_control_lowers_serving_prompt_and_step_with_the_same_companions() -> Re
     Ok(())
 }
 
+#[test]
+fn rapid_control_lowers_block_readout_with_the_same_companions_and_scored_row() -> Result<()> {
+    use crate::engine::qwen4::{direct::decode::resolved_fp8_spec, tests::spec_35b};
+    assert_eq!(scored_row(2048, false, 2048, true), (1, false, 0));
+    assert_eq!(scored_row(32, true, 17, false), (32, true, 16));
+    for spec in [spec_35b(), resolved_fp8_spec(true)] {
+        let p = RowsPlan::build_replay_ctx(&spec, 1, 262_144)?;
+        let [model, scratch, id_lines, storage] = step_spans(&p, ROUTE_ARENA)?;
+        let bindings = p.bind(model, scratch)?;
+        let scores = bindings.tensor("logits", false)?;
+        let first = request::logits_row(scores, 1, 0)?;
+        assert_eq!(first.address(), scores.address());
+        assert_eq!(first.bytes(), (2 * VOCAB) as u64);
+        let b = Bound {
+            p: &p,
+            b: bindings,
+            odd: false,
+            id_lines,
+            prefill_commit: false,
+        };
+        let lower = || b.lower_paired_steered(storage, Reach::whole(&p), None);
+        let native_seq = lower()?;
+        let rapid_seq = rapid_family::recording(|| rapid_family::control(1, 0, lower))?;
+        let native = block::last_layer(&native_seq)?;
+        let rapid = block::last_layer(&rapid_seq)?;
+        assert_eq!(native.layers, 1);
+        assert_eq!(native.labels.last().map(String::as_str), Some("argmax"));
+        assert_eq!(rapid.labels, native.labels);
+        assert_eq!(rapid.pairs, native.pairs);
+        assert_eq!(rapid.ops.len(), native.ops.len());
+        for (a, b) in rapid.ops.iter().zip(native.ops) {
+            match (a, b) {
+                (Work::Routed(_, n), Work::Routed(_, m)) => assert_eq!(n, m),
+                (Work::Kernel(p, _, x), Work::Kernel(q, _, y)) => {
+                    assert_eq!((p.file, x), (q.file, y));
+                    assert_eq!(a.operands(), b.operands());
+                }
+                (Work::Matrix(_), Work::Matrix(_)) => {
+                    assert_eq!(a.stock(), b.stock());
+                    assert_eq!(a.operands(), b.operands());
+                }
+                _ => panic!("different operation in block readout control"),
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod replay_tests {
     use super::*;
@@ -809,20 +864,144 @@ mod replay_tests {
         }
     }
 
-    /// A load whose block has a readout of its own ends a prompt in it where exactly its rows are left.
-    /// Serving's planner says where (`final_block`); the adapter refuses there and nowhere else.
+    /// Simulates `Adapter::prompt` from `(pos, settled)` to `end`, returning
+    /// `(tile_pos, tile_rows, valid_rows, readout, next_rows)` for every step and the final
+    /// `(settled, scored_row)` state left behind it.
+    fn prompt_walk(
+        wide: &[usize],
+        limit: usize,
+        mut pos: usize,
+        mut settled: bool,
+        end: usize,
+        edge: usize,
+        near: bool,
+        final_block: Option<usize>,
+    ) -> (Vec<(usize, usize, usize, bool, Option<usize>)>, bool, (usize, bool, usize)) {
+        let stream: Vec<i32> = (0..end as i32).map(|i| 1 + (i % 1000)).collect();
+        let block = |from: usize, is_settled: bool| {
+            let avail = if from < edge && !near { &[][..] } else { wide };
+            request::prompt_tile(&stream, from, limit, avail, is_settled, None, edge, final_block)
+        };
+        let mut steps = Vec::new();
+        let mut odd = !settled;
+        let mut last_scores = None;
+        while pos < end {
+            let (input, n) = block(pos, settled).unwrap();
+            let next_pos = pos + n;
+            let last = next_pos == end;
+            let next = if last {
+                None
+            } else {
+                block(next_pos, true).ok().map(|b| b.0.len())
+            };
+            let t = input.len();
+            let readout = last && final_block == Some(t);
+            if last {
+                last_scores = Some(scored_row(t, odd, n, readout));
+            }
+            odd = !odd;
+            if !last || readout {
+                odd = false;
+                settled = true;
+            } else {
+                settled = !odd && n == 1;
+            }
+            steps.push((pos, t, n, readout, next));
+            pos = next_pos;
+        }
+        (steps, settled, last_scores.expect("non-empty prompt walk"))
+    }
+
+    /// A load whose block has its own one-row readout ends a prompt in that block wherever serving
+    /// does (`final_block`), scores row 0 of the even one-row step, and settles the lane so a kept
+    /// mark or single-row decode step can follow directly.
     #[test]
-    fn a_prompt_that_serving_ends_in_a_block_is_refused_and_no_other() {
+    fn a_prompt_ending_in_a_block_with_readout_matches_serving_and_settles() -> Result<()> {
         let wide = [32, 64, 128, 256, 512, 2048];
-        for (pos, end) in [(0, 2048), (0, 4096), (2048, 4096), (4096, 8192 - 32), (0, 2047), (128, 2176), (64, 2112)] {
+        let limit = 1 << 20;
+        for (pos, end) in [
+            (0, 2048),
+            (0, 4096),
+            (2048, 4096),
+            (4096, 8192),
+            (4096, 8192 - 32),
+            (0, 2047),
+            (128, 2176),
+            (64, 2112),
+        ] {
             let stream = vec![1; end];
             for settled in [true, false] {
-                let plain = request::prompt_block(&stream, pos, 1 << 20, &wide, settled, None, 0).unwrap();
-                let serving = request::prompt_tile(&stream, pos, 1 << 20, &wide, settled, None, 0, Some(2048)).unwrap();
-                assert_eq!(ends_in_a_block(Some(2048), end - pos, settled, pos), plain != serving, "{pos} {end} {settled}");
-                assert!(!ends_in_a_block(None, end - pos, settled, pos));
+                for (edge, near) in [(0, false), (1024, false), (1024, true), (2048, false), (4096, false)] {
+                    let avail = if pos < edge && !near { &[][..] } else { &wide[..] };
+                    let plain = request::prompt_block(&stream, pos, limit, avail, settled, None, edge).unwrap();
+                    let serving = request::prompt_tile(&stream, pos, limit, avail, settled, None, edge, Some(2048)).unwrap();
+                    let uses_final_block = end - pos == 2048
+                        && settled
+                        && pos.is_multiple_of(128)
+                        && (pos >= edge || near)
+                        && !(pos < edge && edge < end);
+                    assert_eq!(
+                        plain != serving,
+                        uses_final_block,
+                        "pos={pos} end={end} settled={settled} edge={edge} near={near}"
+                    );
+                    if uses_final_block {
+                        assert_eq!(serving.0.len(), 2048);
+                        assert_eq!(serving.1, 2048);
+                    }
+                }
             }
         }
+
+        // A 4,096-row walk block with --generate 0 (or a 4,096-row decode prefix reset) reads two
+        // 2,048-row blocks: the first prefetches all 2,048 PLE rows of the final block, and the
+        // second finishes with the one-row readout and settles the lane.
+        let (steps, settled_after, scores) = prompt_walk(&wide, limit, 0, true, 4096, 0, false, Some(2048));
+        assert_eq!(
+            steps,
+            vec![
+                (0, 2048, 2048, false, Some(2048)),
+                (2048, 2048, 2048, true, None),
+            ]
+        );
+        assert!(settled_after);
+        assert_eq!(scores, (1, false, 0));
+
+        // Walk blocks with n > 0 generated tokens stay identical to final_block = None; n = 0 uses readout.
+        for n in [0, 1, 7, 8, 31, 32, 33, 64, 255, 256, 511, 512] {
+            for at in [0, 4096, 262_144 - 4096] {
+                let (with_ro, ro_settled, ro_scores) =
+                    prompt_walk(&wide, limit, at, true, at + 4096 - n, 0, false, Some(2048));
+                if n == 0 {
+                    assert_eq!(with_ro.len(), 2);
+                    assert!(with_ro[1].3 && ro_settled);
+                    assert_eq!(ro_scores, (1, false, 0));
+                } else {
+                    let (without_ro, _, plain_scores) =
+                        prompt_walk(&wide, limit, at, true, at + 4096 - n, 0, false, None);
+                    assert_eq!(with_ro, without_ro, "n={n} at={at}");
+                    assert_eq!(ro_scores, plain_scores);
+                }
+            }
+        }
+
+        // Verify Lane state invariants behind a settled 2,048-row final block before a mark or 1-row step.
+        let spec = crate::engine::qwen4::tests::spec_35b();
+        let json = crate::json::parse_json(r#"{"ple_layer_ids":[1],"vocab_size":1000,"eos_token_id":7}"#)?;
+        let cfg = crate::engine::qwen4_ple::PleConfig::from_text_config(&json)?.ok_or("missing test PleConfig")?;
+        let layout = RowsPlan::build_ctx_capped(&spec, 8, 16_384, RING)?.layout;
+        let mut lane = Lane::with_limit(&cfg, 16_384);
+        lane.advance(&vec![3; 2048], 2048)?;
+        assert_eq!((lane.pos, lane.odd, lane.prev, lane.slot), (2048, true, 2048, 2047));
+        // Settle::tile resets (odd, slot) to (false, 0) while keeping prev = 2048.
+        (lane.odd, lane.slot) = (false, 0);
+        assert!(lane.settled());
+        assert!(lane.slot < lane.prev);
+        assert_eq!(settling(lane.odd, lane.slot, lane.prev, true, true), Settling::Nothing);
+        assert_eq!(marked_state(&layout, lane.pos, lane.settled())?, kept::target_state(&layout)?);
+        lane.advance(&[9], 1)?;
+        assert_eq!((lane.pos, lane.odd, lane.prev, lane.slot), (2049, true, 1, 0));
+        Ok(())
     }
 
     /// Behind forced reply steps the cursor is anywhere. Single rows and narrow tiles lead to the next
