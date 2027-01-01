@@ -453,7 +453,7 @@ fn _keep_btree(_: BTreeMap<String, String>) {}
 mod http_tests;
 
 /// Runs the process of a test of the panic guard, if `arg` names one.
-#[cfg(all(test, any(feature = "rattle-trial", not(feature = "openrattle-native")), target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(test, not(feature = "openrattle-native"), target_os = "linux", target_arch = "x86_64"))]
 pub(crate) fn panic_peer(arg: &str) {
     http_tests::panics::peer(arg);
 }
