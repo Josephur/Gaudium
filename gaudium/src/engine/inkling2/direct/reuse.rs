@@ -213,7 +213,7 @@ mod tests {
         }
         assert!(s.plan_kept(&cfg, base, Some(base - 1)).unwrap_err().contains(&base.to_string()));
         // parked prompts are whole chunks of the caches with a copy of the rest
-        cfg.park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 5000, copy: Default::default() });
+        cfg.park = Some(crate::prefix_park::Config { bytes: 8 << 30, rows: 5000 });
         let park = s.plan_kept(&cfg, base, None).unwrap().park.unwrap();
         assert_eq!((park.slot_rows() % s.chunk_rows, park.state_bytes), (0, s.each()));
     }

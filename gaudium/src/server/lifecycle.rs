@@ -199,7 +199,7 @@ impl AppState {
             if s.admin_parked && !force_unpark {
                 return Err("engine is parked (card released); click Start or POST /gaudium/engine {\"action\":\"start\"} to resume".into());
             }
-            let disabled = s.disabled_taps.get(&target_idx).copied().unwrap_or_default();
+            let disabled = setup::disabled_in(&s, &self.models, target_idx);
             let weights = s.weight_selection.selection == s.weight_selection.wanted(target_idx);
             if weights && disabled == s.loaded_taps_off && matches!(s.lifecycle, Lifecycle::Ready(cur) if cur == target_idx)
                 && s.engine.is_some()
@@ -304,7 +304,7 @@ impl AppState {
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         // Direct PLE comes first before default --cache-ram; reserve only an explicitly named --cache-ram budget.
-        qcfg.ple_prefix_reserve = Some(if self.cfg.cache_ram_bytes.is_some() {
+        qcfg.ple_prefix_reserve = Some(if qcfg.prefix_slots > 0 && self.cfg.cache_ram_bytes.is_some() {
             match &self.host_cache {
                 Some(c) => {
                     let st = c.stats();

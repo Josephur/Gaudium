@@ -32,6 +32,20 @@ fn chunks_rows_and_ranges_are_the_same() {
         seen.note("a place in the table", place.is_some());
         seen.note("a place past 64 bits", place.is_none());
 
+        // a plane around the ends of its handle, and any numbers
+        let (held, all) = (num(&mut d), num(&mut d));
+        let inside = held.wrapping_add(d.next() % all.max(1));
+        let at = if d.below(4) == 0 { a } else { near(&mut d, inside) };
+        let left = held.wrapping_add(all).wrapping_sub(at);
+        let bytes = match d.below(4) { 0 => b, 1 => d.below(8) as u64, _ => near(&mut d, left) };
+        let word = alike(|| v::rd_key_word(held, all, at, bytes), || radar::key_word(held, all, at, bytes));
+        if let Some(offset) = word {
+            assert!(held + offset == at && bytes >= v::RD_KEY_WORD && offset + bytes <= all);
+        }
+        seen.note("a key plane inside its handle", word.is_some());
+        seen.note("a key plane outside its handle", word.is_none() && bytes >= v::RD_KEY_WORD);
+        seen.note("a key plane shorter than a word", word.is_none() && bytes < v::RD_KEY_WORD);
+
         let small = |d: &mut Dice| 1 + d.below(12) as u64;
         let any = d.below(4) == 0;
         let (kv, width, per_kv) = if any { (a, b, c) } else { (small(&mut d), 4 * small(&mut d) + u64::from(d.below(9) == 0), small(&mut d)) };

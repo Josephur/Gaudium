@@ -240,7 +240,7 @@ pub fn upload_stage_weights_with_v2(
                 let e = if mt.experts.num_experts > 10 { 7 } else { 0 };
                 let cname = mt.experts.w1_weight_name(e);
                 if let Ok(Some(bytes)) = store.tensor_bytes(&cname) {
-                    sum += crate::synapse::upload::resident_fraction(bytes);
+                    sum += crate::upload::resident_fraction(bytes);
                     cnt += 1;
                     if cnt >= 3 {
                         break;
@@ -255,7 +255,7 @@ pub fn upload_stage_weights_with_v2(
             .tensor_bytes(&spec.tok_embeddings.name)
             .ok()
             .flatten()
-            .map(crate::synapse::upload::resident_fraction)
+            .map(crate::upload::resident_fraction)
     })()
     .unwrap_or(0.0);
 

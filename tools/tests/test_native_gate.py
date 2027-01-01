@@ -115,6 +115,24 @@ class NativeGateTests(unittest.TestCase):
         self.assertEqual(trace[-1][0], "process-check")
         self.assertTrue(all("--no-cache" in args for name, args, _ in trace if name == "native"))
 
+    def test_lint_runs_only_when_asked_for(self):
+        self.assertEqual(self.run_gate("--source-only", "--lint", RATTLE_HOME="").returncode, 2)
+        self.native()
+        self.assertFalse([args for name, args, _ in self.trace() if name == "native" and args[0] == "lint"])
+        result = self.native("--lint")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OpenRattle lint", result.stdout)
+        self.assertEqual(self.trace()[-1][:2], ["native", ["lint"]])
+
+    def test_the_unit_tests_run_only_when_asked_for(self):
+        self.assertEqual(self.run_gate("--source-only", "--unit-tests", RATTLE_HOME="").returncode, 2)
+        self.native()
+        self.assertFalse([args for name, args, _ in self.trace() if name == "native" and args[0] == "test"])
+        result = self.native("--unit-tests")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("unit tests of the inner crates", result.stdout)
+        self.assertEqual(self.trace()[-1][:2], ["native", ["test", "--sdk", str(self.root / "prebuilt sdk")]])
+
     def test_rapid_flag_builds_and_smoke_checks_both_rapid_binaries(self):
         bad = self.run_gate("--source-only", "--rapid", RATTLE_HOME="")
         self.assertEqual(bad.returncode, 2)

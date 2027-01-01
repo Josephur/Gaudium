@@ -9,6 +9,7 @@ export const DEFAULTS = {
   temperature: '', top_k: '', top_p: '', min_p: '', seed: '', max_tokens: '',
   presence_penalty: '', frequency_penalty: '', repetition_penalty: '', thinking_budget: '',
   format: 'text', schema: '', // text | json | schema (response_format), with the schema as typed
+  answers: '',                // answers to one message (`n`), each a branch ('': 1)
   stop: '', bias: '',         // stop texts, one per line; token biases, "number value" per line
   promptCache: 'on', coupled: 'on', draftTrunc: 'on', ignoreEos: 'off',
   loopGuard: 'default', loopRepeats: '', loopTokens: '',   // default (the server's) | off | own
@@ -33,6 +34,7 @@ export const DEFAULTS = {
   insight: true,              // the panels of the NIC-core features, on a server that offers them (lib/insight.js)
   ghost: true,                // ghost drafts: the drafts of each speculative step in grey ahead of the reply, on a server that offers them (lib/ghost.js)
   xray: false,                // Brain Scan X-Ray mode: request top_logprobs, shade tokens by Shannon entropy, hover branches, click-to-fork, MoE routing overlay
+  xrayTop: '',                // the likeliest tokens X-Ray asks for at each place ('': 5)
   custom: '',                 // extra request JSON (merged last)
   mcpServers: [],             // [{id, name, url, headers, proxy, enabled, enabledTools, disabledTools}]
   allowedTools: [],           // tools that run without asking ("server/tool")

@@ -162,8 +162,9 @@ pub(super) fn print_tail() {
          \x20                       are not counted). On a --q4-direct-model: the same of the\n\
          \x20                       steps that write, with the time of each kind of operation.\n\
          \x20                       On exact NemoChonk, count cached decode and MTP submissions\n\
-         \x20                       together. Report MME and TPC queue coverage and time outside\n\
-         \x20                       both queues. Marked calls include trace costs. Set\n\
+         \x20                       together. V2 experts also count packed decode and cached\n\
+         \x20                       prompt expert submissions. Report MME and TPC queue coverage\n\
+         \x20                       and time outside both queues. Marked calls include trace costs. Set\n\
          \x20                       GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps\n\
          \x20                       between calls on a rank and mean accepted drafts in --generate.\n\
          \x20                       Several windows: first,count;first,count.\n\
@@ -174,7 +175,12 @@ pub(super) fn print_tail() {
          \x20                       on a Direct model, every other one runs unchanged while the\n\
          \x20                       card notes when each vector core starts and stops, and the\n\
          \x20                       others give the times of their queues. Programs with eDMA\n\
-         \x20                       and no TPC signal always give queue times. Each process writes\n\
+         \x20                       and no TPC signal always give queue times. So does a program\n\
+         \x20                       that no marked step timed by its queues before, or that\n\
+         \x20                       took under 500 us on the card: the check of the card's\n\
+         \x20                       clock against the host's is not reliable for so short a\n\
+         \x20                       capture. Start each window at an even step, e.g.\n\
+         \x20                       0,2;14,2. Each process writes\n\
          \x20                       <file>.<process id>, a line of JSON a program. Marked steps\n\
          \x20                       take longer, their tokens are the same, and the load does not\n\
          \x20                       count its memory traffic. The matrix engines give no signals:\n\
@@ -264,6 +270,9 @@ pub(super) fn print_tail() {
          \x20 GAUDIUM_DIRECT_BF16_TAILS  0 = keep four pages in the last attention group of\n\
          \x20                       Qwen3 Direct 512-row prompt tiles over BF16 keys and values.\n\
          \x20                       By default spare command pages let the tile skip unseen pages.\n\
+         \x20                       Zero also keeps scores and probabilities in HBM. With spare\n\
+         \x20                       command pages, routed FP8 loads can use SRAM for full groups\n\
+         \x20                       unless step profiling needs the command space.\n\
          \x20 GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row\n\
          \x20                       prompt tile with its own first score product. Default on:\n\
          \x20                       the previous program of the tile computes it while its last\n\
@@ -347,7 +356,8 @@ pub(super) fn print_tail() {
          \x20                       with --precision fp8 and such a table, with FP8 weights over\n\
          \x20                       BF16 KV: any context that is a multiple of 4096 up to 262144.\n\
          \x20                       For Qwen3.8-27B:\n\
-         \x20                       Use BF16 or FP8 weights with a BF16 head. A single lane\n\
+         \x20                       Use BF16 or FP8 weights. With FP8 weights the output\n\
+         \x20                       layer can be FP8 too (--lm-head fp8). A single lane\n\
          \x20                       supports any context that is a multiple of 4096 up to\n\
          \x20                       262144; above 4096 it runs the 262144-position programs,\n\
          \x20                       with K/V caches sized to the context in 16384-row groups.\n\
@@ -545,7 +555,7 @@ pub(super) fn print_tail() {
          \x20                       Use --lanes <n> for concurrency, --prompts <file> for JSONL\n\
          \x20                       requests and --out <file> for JSONL results. Qwen3 needs at\n\
          \x20                       least 2 lanes (one runs with --q3-direct), and takes\n\
-         \x20                       --precision, --fp8-act and --fp8-cache.\n\
+         \x20                       --precision, --fp8-act, --fp8-cache and --lm-head.\n\
          \x20                       It takes --kv-cache bf16, bf16-fp8 or fp8. Qwen4 also\n\
          \x20                       accepts --input and --output as aliases. With --lanes 1, Qwen4\n\
          \x20                       processes up to 64 prompt tokens per step, then one token\n\
@@ -602,14 +612,19 @@ pub(super) fn print_tail() {
          \x20                       --nemochonk-net-fw. --nemochonk-verify-transport enables\n\
          \x20                       per-transfer 64-bit checksums. --precision chooses the weight\n\
          \x20                       formats of the load: bf16 (default; routed experts as in the\n\
-         \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts and FP8\n\
-         \x20                       draft head) or fp8 (also GAUDIUM_NEMO_DENSE=fp8 and\n\
-         \x20                       GAUDIUM_NEMO_MIXERS=fp8); attention and the experts' latent\n\
-         \x20                       projections are BF16 without GAUDIUM_NEMO_FULL_FP8=1, the target's\n\
-         \x20                       head without GAUDIUM_NEMO_TARGET_HEAD=fp8 and the drafter's layers\n\
-         \x20                       without GAUDIUM_NEMO_DRAFTER_LAYERS=fp8. A GAUDIUM_NEMO_* setting\n\
-         \x20                       that contradicts the word refuses the load before a card is\n\
-         \x20                       opened; auto leaves the formats to those settings. With --serve,\n\
+         \x20                       file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8\n\
+         \x20                       (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);\n\
+         \x20                       attention and the experts' latent projections are BF16 without\n\
+         \x20                       --attention fp8 and --latent fp8 (or GAUDIUM_NEMO_FULL_FP8=1), the\n\
+         \x20                       target's head without --lm-head fp8 (GAUDIUM_NEMO_TARGET_HEAD=fp8),\n\
+         \x20                       the drafter's layers without --draft-fp8 1\n\
+         \x20                       (GAUDIUM_NEMO_DRAFTER_LAYERS=fp8) and the drafter's head without\n\
+         \x20                       --draft-head. --experts, --dense, --recurrent, --attention, --latent\n\
+         \x20                       and --draft-experts name one part each and win over --precision.\n\
+         \x20                       Cards, slots, context and free memory never\n\
+         \x20                       change a format: what does not fit is refused.\n\
+         \x20                       A GAUDIUM_NEMO_* setting that contradicts an option refuses the\n\
+         \x20                       load before a card is opened. With --serve,\n\
          \x20                       pass --nemochonk-direct-model <id> (repeatable) and\n\
          \x20                       --precision <id>=<p>.\n\
          \x20                       Host transport supports Context Radar, Mind Reader and\n\
@@ -634,24 +649,14 @@ pub(super) fn print_tail() {
          \x20                       and per-stage step breakdowns (GAUDIUM_NEMO_PROFILE=1; set\n\
          \x20                       GAUDIUM_NEMO_NO_DECODE_CACHE=1 to bypass cached joined decode DAGs,\n\
          \x20                       GAUDIUM_NEMO_PREWARM=0 to skip load-time hot decode pre-warming,\n\
-         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts and the\n\
-         \x20                       full FP8 draft head. Per-part settings take precedence.\n\
-         \x20                       With --precision auto and no weight settings, one lane on\n\
-         \x20                       one or four cards uses V2 routed experts when geometry and\n\
-         \x20                       reports firmware allow it. Dense and shared weights, mixers\n\
-         \x20                       and the target head stay BF16. With MTP, one-lane hybrid\n\
-         \x20                       loads try grouped FP8 on one card only. On four cards, or\n\
-         \x20                       if groups do not fit, they try full FP8. Both fall back\n\
-         \x20                       to shared BF16 to preserve the requested context.\n\
-         \x20                       With two to four lanes on one card, Nano with MTP tries\n\
-         \x20                       V2 experts and the full FP8 draft head together when the\n\
-         \x20                       wide command area fits. Explicit formats take precedence.\n\
-         \x20                       GAUDIUM_DRAFT_SHORTLIST=full-fp8 selects the full FP8 head,\n\
-         \x20                       and 0 keeps the shared head. Grouped tables are cached in\n\
+         \x20                       GAUDIUM_NEMO_FP8=0|1 for V2 FP8-143 SRAM-B experts (default 0:\n\
+         \x20                       the experts as in the file). Per-part settings take precedence.\n\
+         \x20                       GAUDIUM_DRAFT_SHORTLIST names the drafter's head as --draft-head\n\
+         \x20                       does: full-fp8, groups or 0 (default, the shared BF16 head).\n\
+         \x20                       Grouped tables are cached in\n\
          \x20                       <checkpoint>-gaudium-pc/draft-groups. The loaded formats\n\
          \x20                       line reports experts=fp8-v2 or experts=file. V2 can change\n\
-         \x20                       target tokens. Use --precision bf16 or\n\
-         \x20                       GAUDIUM_NEMO_MOE_V2=0 for file experts.\n\
+         \x20                       target tokens.\n\
          \x20                       GAUDIUM_NEMO_LBF16_TRUNK=0|1|speed (default off) streams\n\
          \x20                       lossless BF16 trunk weights. Mode 1 keeps expanding FFNs\n\
          \x20                       raw. Experimental speed also keeps matrices raw when\n\
@@ -673,6 +678,8 @@ pub(super) fn print_tail() {
          \x20                       routers, decay, beta and index projections, norms, embeddings, the\n\
          \x20                       drafter's layers and the target's head stay BF16 or FP32 (the last\n\
          \x20                       two have variables of their own), and a part's own variable wins,\n\
+         \x20                       GAUDIUM_NEMO_ATTENTION=bf16|fp8 and GAUDIUM_NEMO_LATENT=bf16|fp8 for\n\
+         \x20                       one of those two alone (as --attention and --latent),\n\
          \x20                       GAUDIUM_NEMO_MIXERS_BF16=<block,...> for blocks whose mixer stays\n\
          \x20                       BF16 in a load that has it in FP8,\n\
          \x20                       GAUDIUM_NEMO_DRAFTER_LAYERS=bf16|fp8 for the products of the\n\
@@ -767,6 +774,11 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM\n\
          \x20                       on 256/512/1024-row cached tiles and routed activations where\n\
          \x20                       they fit in 1-8 row joined V2 steps, default 0,\n\
+         \x20                       GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route 16+-row V2 FP8-143 SRAM-B\n\
+         \x20                       expert slots with Compact MME trains that skip empty slots and clip\n\
+         \x20                       partial slot rows when both MME controllers support SRAM-B and pitches;\n\
+         \x20                       joined writing plans keep single-chunk blocks embedded static\n\
+         \x20                       (default 0 for static FP32 products, set 1 to test routing),\n\
          \x20                       GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a\n\
          \x20                       transfer overlaps the work on the next tile or step (default 0: one),\n\
          \x20                       GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing\n\
@@ -832,13 +844,17 @@ pub(super) fn print_tail() {
          \x20                       GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,\n\
          \x20                       GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command\n\
          \x20                       area itself: unset, a load of one lane on one card without a reader, with V2\n\
-         \x20                       FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144 and\n\
+         \x20                       FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144\n\
+         \x20                       (or one lane on four-card Flash up to 1,048,576 context with active built-in\n\
+         \x20                       MTP, a full FP8 draft head and an FP8 index) and\n\
          \x20                       no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers\n\
-         \x20                       on a private copy of their staged Reports profile with the SDK's wide patch if\n\
+         \x20                       on a private copy of their staged Reports (or four-card SramB) profile with the SDK's wide patch if\n\
          \x20                       the plan with 96 MiB more on the card fits, and in the common area with a line\n\
-         \x20                       in the log if not. On the same conditions, Nano with MTP and an FP8 index\n\
-         \x20                       can also use the wide area for two to four lanes with 1,024-row tiles, no\n\
-         \x20                       mixer split, slot height 32 and pool pinning off. Conflicting overrides\n\
+         \x20                       in the log if not. On the same conditions, loads with MTP, a full FP8 draft\n\
+         \x20                       head and an FP8 index also use the wide area with 1,024-row tiles, no mixer\n\
+         \x20                       split, slot height 32 and pool pinning off for two to four lanes on one-card\n\
+         \x20                       Nano (up to 1,048,576 total context) or, on Reports or SramB, two or more lanes on four-card\n\
+         \x20                       Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides\n\
          \x20                       keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8\n\
          \x20                       prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer\n\
@@ -879,20 +895,9 @@ pub(super) fn print_tail() {
          \x20                       sub-tiles reusing one compiled 1024-row program via eDMA slice staging,\n\
          \x20                       cutting prefill command pages ~2x-4x with bit-exact outputs so T=4096\n\
          \x20                       fits cleanly through 1M alongside GAUDIUM_NEMO_PREFILL_POOL_PIN=1),\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=0|1 for opt-in full-T hoisting of\n\
-         \x20                       row-independent BF16 GEMMs out of the 1024-row split-mixer loop (default\n\
-         \x20                       0; requires GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1; executes Dense FFN directly\n\
-         \x20                       at full T with zero SplitLoop eDMA copies, hoists GDP in_proj/gdp_gate and\n\
-         \x20                       wo/wres_write around the 1024-row recurrence loop, and hoists Sparse MQA\n\
-         \x20                       qkv/indexer projs/idx_prep and wo/wres_write around the 1024-row DSA/KV\n\
-         \x20                       loop, reusing idle block_work with 0 extra stage HBM and bit-exact outputs),\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_ZERO_EDMA=0|1|gdp|auto for opt-in budget-gated\n\
-         \x20                       direct-offset 1024-row hoisted mixer chunks (default 0; requires both\n\
-         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1 and GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS=1;\n\
-         \x20                       1 = full budget-gated GDP+Sparse across 8K..1M, gdp = GDP-only keeping\n\
-         \x20                       Sparse in compact SplitLoop, auto = full GDP+Sparse at <=8K and page-delta\n\
-         \x20                       capped <=3,500 pages at >8K so Nano 32K..1M has zero page bloat while\n\
-         \x20                       preserving the 8K win and Flash GDP_PP=1 keeps GDP zero-eDMA across 8K..1M),\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_HOIST_MIXER_GEMMS and GAUDIUM_NEMO_PREFILL_ZERO_EDMA\n\
+         \x20                       are retired (active values refused before card open; unset to use\n\
+         \x20                       GAUDIUM_NEMO_PREFILL_SPLIT_MIXER=1),\n\
          \x20                       GAUDIUM_LANE_SPREAD=1 for several users on several cards: the last\n\
          \x20                       card drafts for one user while another user's step is still on its\n\
          \x20                       way, drafted steps of different users enter one last-card cycle\n\
@@ -983,6 +988,10 @@ pub(super) fn print_tail() {
          \x20                       prompt tile with its engine and times, and prints the time of\n\
          \x20                       that step; --profile-at <pos> takes the step at another\n\
          \x20                       position (its result is meaningless, its work is not).\n\
+         \x20                       Each of chain.tsv, step.tsv, draft.tsv and prompt.tsv is\n\
+         \x20                       written as it is measured and ends with \"# complete\", or\n\
+         \x20                       with \"# incomplete: <reason>\". A failure on the card stops\n\
+         \x20                       the profile and the command exits with an error.\n\
          \x20                       --time-at <pos,...> times the widest prompt tile at\n\
          \x20                       each position, its graphs by kind and the steps by draft\n\
          \x20                       count, without reading up to there.\n\
@@ -1199,9 +1208,11 @@ pub(super) fn print_tail() {
          \x20                       has it in FP8 only: name it with 1. DFlash2 and the assistant\n\
          \x20                       of Gemma 4 take FP8 beside either format.\n\
          \x20                       The verify stays as it is: the output is unchanged\n\
-         \x20 --draft-head <m>      Inkling 2 MTP drafter vocabulary head precision under --draft-fp8:\n\
-         \x20                       bf16 (16-bit W_head, default) or fp8 (8-bit mtw_W_head; or\n\
-         \x20                       GAUDIUM_DRAFT_HEAD_FP8)\n\
+         \x20 --draft-head <m>      The output layer the drafter scores with: bf16 (default), fp8, or for\n\
+         \x20                       NemoChonk also fp8-groups (only the best groups of similar\n\
+         \x20                       output rows are scored). Inkling 2 takes fp8 beside --draft-fp8 1\n\
+         \x20                       (or GAUDIUM_DRAFT_HEAD_FP8), NemoChonk beside any weights on any\n\
+         \x20                       number of cards. The output is unchanged\n\
          \x20 --draft-fp8-act <f>   The drafter's activation-scale table (or GAUDIUM_DRAFT_FP8_ACT;\n\
          \x20                       default <draft dir>-gaudium-pc/act_scales_ds.txt)\n\
          \x20 --draft-fp8-calibrate <f>  Calibration run for that table: the drafter runs BF16, one\n\
@@ -1329,8 +1340,7 @@ pub(super) fn print_tail() {
          \x20 --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)\n\
          \x20 --build-cache         Retired. Direct engines compile no Synapse recipes.\n\
          \x20 --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.\n\
-         \x20 --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,\n\
-         \x20                       else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
+         \x20 --precision <p>       Weight format: bf16 (an FP8 checkpoint is dequantised at load), fp8\n\
          \x20                       (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised\n\
          \x20                       at load per output channel, and so is a GGUF model of any tensor\n\
          \x20                       type, decoded first. Needs the model's activation scales: a\n\
@@ -1348,21 +1358,33 @@ pub(super) fn print_tail() {
          \x20                       Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16\n\
          \x20                       tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw\n\
          \x20                       BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).\n\
+         \x20                       Default: the format the checkpoint is stored in. The engine never\n\
+         \x20                       picks one, so auto is refused: leave the option out or name the format\n\
+         \x20 --experts <p>         Format of the routed experts: bf16, fp8 or file (the low-bit codes a\n\
+         \x20                       checkpoint such as Inkling 2 or NemoChonk stores)\n\
+         \x20 --dense <p>           Format of the dense feed-forward blocks and the shared experts\n\
+         \x20 --recurrent <p>       Format of the wide products of the recurrent mixers\n\
+         \x20 --attention <p>       Format of the attention's projections\n\
+         \x20 --latent <p>          Format of the projections into and out of the experts' latent space\n\
+         \x20 --draft-experts <p>   Format of the routed experts of a NemoChonk drafter\n\
+         \x20                       bf16 or fp8 each. An option wins over --precision for its part and\n\
+         \x20                       changes no other. NemoChonk has a format for each part. The other\n\
+         \x20                       families run their layers in one format and the experts in another at\n\
+         \x20                       most, and refuse what they cannot run with the reason\n\
          \x20 --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated\n\
          \x20                       split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct\n\
          \x20                       Qwen4, auto/ram/nvme load in the background after ready with\n\
          \x20                       parallel disk reads for uncached rows; HBM tiers are refused.\n\
-         \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:\n\
+         \x20 --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default) or fp8 (opt-in:\n\
          \x20                       fp8_143 codes with one power-of-two scale per vocabulary row, read\n\
-         \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step) or\n\
-         \x20                       fp8-amax (the same, each row scaled by its own amax / 240). For an\n\
-         \x20                       untied dense or mixture-of-experts Qwen3-family or Qwen4-MoE model\n\
-         \x20                       running FP8 weights or hybrid-moe-fp8; any other load is refused\n\
+         \x20                       by an FP8 GEMM: half the matrix's HBM and bytes read per step).\n\
+         \x20                       For NemoChonk, or Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights\n\
+         \x20                       and untied embeddings, on one or several lanes. Other loads fail\n\
          \x20                       with the reason. The cast scale of the final-norm rows is derived\n\
          \x20                       from the norm's weight (no calibration). A precision of its own:\n\
          \x20                       its K=0 stream is not the BF16 head's, and it is the reference of\n\
          \x20                       its speculation. A DSpine drafter keeps a BF16 copy of the matrix\n\
-         \x20                       for its base scores\n\
+         \x20                       for its base scores (docs/lm-head-fp8.md)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:\n\
          \x20                       <model_dir>-gaudium-pc/act_scales_lc.txt)\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)\n\
@@ -1490,8 +1512,8 @@ pub(super) fn print_tail() {
          \x20 --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)\n\
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the\n\
          \x20                       longest prompt needs, with the engine's reserve)\n\
-         \x20 --precision <p>       Weight precision of the measuring load, as the served one: auto\n\
-         \x20                       (default), bf16, fp8 or fp8-all (every matrix of Qwen4)\n\
+         \x20 --precision <p>       Weight precision of the measuring load, as the served one: bf16,\n\
+         \x20                       fp8 or fp8-all (every matrix of Qwen4; default: as stored)\n\
          \x20 --fp8-act <file>      FP8 activation-scale table of an fp8 load\n\
          \x20 --fp8-cache <dir>     Cache directory for the quantised FP8 matrices\n\
          \x20 --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)\n\

@@ -15,7 +15,7 @@ RUST = ROOT / "gaudium/src/engine/rapid"
 # The NemoChonk runner is part of the engine: the files below, compiled behind this Cargo feature.
 RUNNER = Path("gaudium/src/engine/rapid")
 FAMILY_RUNNER = Path("gaudium/src/engine/rapid_family.rs")
-FAMILY_SHARED = ("group.rs", "overlay.rs", "plan.rs")
+FAMILY_SHARED = ("group.rs", "live_wire.rs", "overlay.rs", "plan.rs")
 MANIFEST = Path("gaudium/Cargo.toml")
 FEATURE = "rapid-stage"
 TARGETS = ("rapid-stage", "rapid-family")

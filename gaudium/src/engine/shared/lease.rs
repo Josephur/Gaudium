@@ -296,7 +296,7 @@ mod tests {
         let dir = crate::engine::test_dir::TestDir::new("holder-delay");
         let lease = grant_for_test(&dir);
         let holder = lease.holder.clone();
-        assert!(std::process::Command::new("mkfifo").arg(&holder).status().unwrap().success());
+        assert!(gaudium_base::process::Command::new("mkfifo").arg(&holder).status().unwrap().success());
         let (started, starting) = mpsc::channel();
         let (done, result) = mpsc::channel();
         let check = std::thread::spawn(move || {
@@ -334,7 +334,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("gaudium-made-up-grant-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("holder"), "owner=made-up\nlease_until=99999999999\npid=2\n").unwrap();
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut child = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         let out = child.args(["--exact", NAME, "--nocapture"]).env_clear().env(DIR, &dir).env("GAUDI_CARD_OWNER", "made-up").output().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));

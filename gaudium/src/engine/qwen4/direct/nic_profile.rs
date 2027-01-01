@@ -4,7 +4,7 @@
 pub(crate) use crate::engine::shared::nic_profile::*;
 use super::multi::batch::Firmware;
 use crate::engine::shared::nic_profile::{probe, Profile, Result};
-use crate::synapse::scal_fw::STOCK_DIR;
+use crate::scal_fw::STOCK_DIR;
 use std::path::Path;
 
 pub fn nic_profile(args: &[String]) -> std::result::Result<(), String> {

@@ -195,11 +195,23 @@ pub(crate) fn fp8_f32_rows(m: u32, k: u32, n: u32, layout: BLayout, spans: [Span
     f32_product(true, m, k, n, layout, spans)
 }
 
+/// Keeps `Fp32Gemm::is_short_rows()` limited to the earlier qualified `(128, 4096, 1024 | 2048)`
+/// shapes on paths not yet card-qualified for generalized 128-row short walks.
+pub(crate) const fn preserve_qualified_short_rows(g: Fp32Gemm) -> Fp32Gemm {
+    let [m, k, n] = g.dimensions();
+    if g.is_short_rows() && !(m == 128 && k == 4096 && matches!(n, 1024 | 2048)) {
+        g.without_short_rows()
+    } else {
+        g
+    }
+}
+
 fn f32_product(fp8: bool, m: u32, k: u32, n: u32, layout: BLayout, [a, b, c]: [Span; 3]) -> Result<Vec<Operation>, LayoutError> {
     let pitch_b = if layout == BLayout::Nk { k } else { n };
     let one = |m: u32, a: Span, c: Span| -> Result<Fp32Gemm, LayoutError> {
         let to = Fp32Matrix::new(c.address(), c.bytes(), n);
         let g = if fp8 { Fp32Gemm::fp8_143(m, k, n, layout, codes(a, k), codes(b, pitch_b), to)? } else { Fp32Gemm::new(m, k, n, layout, view(a, k), view(b, pitch_b), to)? };
+        let g = preserve_qualified_short_rows(g);
         if fp8 && layout == BLayout::Kn {
             // (one activation for all rows from 1,024 on, which reads B once)
             return Ok(g.with_split_loop(true).or_else(|| g.with_split_rows()).unwrap_or(g));
@@ -473,6 +485,24 @@ mod tests {
             if dh == 256 && m >= 1024 {
                 assert!(matches!(pv8[..], [Operation::Fp32(g)] if g.tile_count() == 1), "{m} rows of 256 values in one activation");
             }
+        }
+    }
+
+    #[test]
+    fn preserve_qualified_short_rows_isolates_unrelated_128_row_callers() {
+        for &(k, n, want_short, want_tiles) in &[
+            (4096u32, 1024u32, true, 1u32),
+            (4096, 2048, true, 1),
+            (4096, 4096, false, 8),
+            (2048, 2048, false, 4),
+            (2048, 1536, false, 4),
+        ] {
+            let [a, b, c] = f32_spans(128, k, n);
+            let raw = Fp32Gemm::new(128, k, n, BLayout::Kn, view(a, k), view(b, n), Fp32Matrix::new(c.address(), c.bytes(), n)).unwrap();
+            assert!(raw.is_short_rows(), "SDK 128-row short walk expected on 128x{k}x{n}");
+            let kept = preserve_qualified_short_rows(raw);
+            assert_eq!(kept.is_short_rows(), want_short, "128x{k}x{n} short_rows mismatch");
+            assert_eq!(kept.tile_count(), want_tiles, "128x{k}x{n} tile_count mismatch");
         }
     }
 }

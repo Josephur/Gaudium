@@ -323,6 +323,29 @@ fn short_multi_card_prompts_fill_the_pipeline() {
         assert_eq!(prompt_width(4, 16385, cap), cap);
         let rows = |cards, length| SchedulerConfig::for_cluster(1, 1 << 20, cap as u32, cards).rows_per_tile(length, 0);
         assert_eq!([rows(1, 8192), rows(4, 16384), rows(4, 16385)], [cap as u32, 1024, cap as u32]);
+        assert_eq!(
+            SchedulerConfig::for_cluster(1, 1 << 20, cap as u32, 4).rows_per_tile(131_072, 122_880),
+            cap as u32,
+            "fixed-width multi-card layouts keep their existing length rule untouched"
+        );
+        let two_res_tiles = TileOptions {
+            split: crate::engine::nemochonk::cards::prefill_cache::MixerSplit::Loop,
+            slot_h: 64,
+            pool_pin: true,
+            pool_pages: crate::engine::nemochonk::cards::prefill_cache::pool_pages(96 << 20),
+            ..TileOptions::default()
+        };
+        let two_res_cfg = SchedulerConfig::for_cluster(1, 262_144, 4_096, 4)
+            .with_adaptive_tile(true)
+            .with_tiles(two_res_tiles);
+        for short_len in [1_024, 8_192, 32_768, 65_536] {
+            assert_eq!(two_res_cfg.rows_per_tile(short_len, 0), 1_024, "short/medium {short_len}");
+        }
+        for long_len in [65_537, 98_304, 131_072, 250_000] {
+            assert_eq!(two_res_cfg.rows_per_tile(long_len, 0), 4_096, "long {long_len}");
+        }
+        assert_eq!(two_res_cfg.rows_per_tile(131_072, 100_000), 1_024, "cached prefix leaving <=64K unread");
+        assert_eq!(two_res_cfg.rows_per_tile(250_000, 131_072), 4_096, "cached prefix leaving >64K unread");
         for length in [8192, 16384, 8191] {
             let width = prompt_width(4, length, cap);
             let mut at = 0;

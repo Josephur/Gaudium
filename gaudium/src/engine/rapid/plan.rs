@@ -14,19 +14,10 @@ pub const STEP_ROWS: u32 = 16;
 pub const MAX_CONTEXT: usize = 1 << 20;
 /// Maximum prefix length before a measured tile or step; checked against loaded context and prompt.
 pub const MAX_PREFIX: usize = MAX_CONTEXT;
-/// 4 KiB command pages consumed by one 64 KiB staged TPC kernel window.
-pub const CODE_WINDOW_PAGES: usize = 16;
-/// Minimum 4 KiB command pages kept free for prepared DAGs (8 MiB).
-pub const MIN_CMD_RESERVE_PAGES: usize = 2048;
-
 /// Distinct 64 KiB kernel windows that still fit in the shared command/code pool while reserving
 /// 1.5x the control's prepared command pages (and at least 8 MiB) for upcoming DAGs.
-// TODO(proof #1217): staging a kernel only when `code_slots_left >= 1` leaves at least `max(1.5 * control_cmd_pages, 2048)` total 4 KiB pages for command preparation.
 pub fn code_slots_left(total_cmd_pages: usize, control_cmd_pages: usize) -> usize {
-    let reserve = control_cmd_pages
-        .saturating_add(control_cmd_pages / 2)
-        .max(MIN_CMD_RESERVE_PAGES);
-    total_cmd_pages.saturating_sub(reserve) / CODE_WINDOW_PAGES
+    gaudium_base::decisions::code_slots_left(total_cmd_pages as u64, control_cmd_pages as u64) as usize
 }
 
 /// Lower median of a non-empty slice of nanosecond timings (0 when empty).
@@ -966,6 +957,7 @@ mod tests {
 
     #[test]
     fn code_slots_and_deep_prefix_bounds() {
+        const MIN_CMD_RESERVE_PAGES: usize = gaudium_base::decisions::MIN_CMD_RESERVE_PAGES as usize;
         assert_eq!(code_slots_left(0, 0), 0);
         assert_eq!(code_slots_left(MIN_CMD_RESERVE_PAGES, 0), 0);
         assert_eq!(code_slots_left(MIN_CMD_RESERVE_PAGES + 15, 0), 0);

@@ -3,7 +3,7 @@
 use super::mask::{stage_cache, Control};
 use super::compile::{append_dsa_steps, emit_mixer_write_boundary};
 use super::layout::{
-    push_compute, push_ctx_compute, FullSparseScanSite, NextReadSpec, PlannedPrefillDag, PrefillCtrlLayout,
+    push_compute, FullSparseScanSite, NextReadSpec, PlannedPrefillDag, PrefillCtrlLayout,
     PrefillDagKind, PrefillProgramKey,
 };
 use super::options::PrefillOptions;
@@ -350,7 +350,6 @@ pub(super) fn emit_sparse_mqa_mixer_chunk(
             in_iq: s_iq,
             in_weff: s_weff,
             opos_sp: s_out_pos,
-            work_span: phase_work,
             cache,
             ctrl_s_cur_4: ctrl.s_cur_4,
         };
@@ -713,35 +712,4 @@ fn scan_parts(
         parts.push(ScanPart { steps, reuse, first_panel: false, reach: None });
     }
     Ok(parts)
-}
-
-/// The programs of an index scan apart from the program that prepares its queries. They alone
-/// depend on the context length, so another length builds them again and shares the rest.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_index_scan(
-    launcher: &dyn PinnedLauncher,
-    on_pinned: &mut dyn FnMut(&Pinned) -> Result<(), String>,
-    geom: DsaGeometry,
-    sram: Option<Span>,
-    options: PrefillOptions,
-    site: FullSparseScanSite,
-    ctx_bucket: u32,
-    dags: &mut Vec<PlannedPrefillDag>,
-) -> Result<(), String> {
-    let keys = ctx_bucket.min(site.cache.max_len);
-    let stream_keys = keys.next_multiple_of(DSA_STREAM_TILE_K).min(site.cache.max_len);
-    let streams = sram.is_some() && prefer_sram_stream(geom, stream_keys, site.chunk_rows);
-    let mut sc = ScratchBump::new(site.work_span);
-    let parts = if !streams && scans_together(geom, keys, site.chunk_rows) {
-        let (steps, reuse) = scan_together(geom, keys, &site, &mut sc)?;
-        vec![ScanPart { steps, reuse, first_panel: false, reach: None }]
-    } else {
-        scan_parts(geom, sram, options, keys, &site, sc, &[])?
-    };
-    for (i, part) in parts.into_iter().enumerate() {
-        let mut nodes = Vec::new();
-        append_dsa_steps(launcher, on_pinned, &part.steps, &[], &mut nodes)?;
-        push_ctx_compute(dags, nodes, part.reuse, (i == 0).then_some(site), part.reach);
-    }
-    Ok(())
 }

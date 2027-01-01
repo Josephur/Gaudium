@@ -32,7 +32,7 @@ All three are given first, before the mode (like `--load-threads`).
 |---|---|
 | `--prefix-park-gb <GiB\|id=GiB>` | Turns parking on. A ceiling for the device memory parking takes. |
 | `--prefix-park-rows <N\|id=N>` | Rows of a prompt one slot holds (default 4096). |
-| `--prefix-park-copy <d2d\|edma>` | No effect: the Direct engines copy with programs of their own. The former values are still accepted. |
+| `--prefix-park-copy <d2d\|edma>` | Removed: the Direct engines copy parked prefixes with their own programs; leave it out. |
 
 Both size options take a plain value, for every served model, or `<model id>=<value>` for one
 model (given again for another), as `--model-ctx` and `--parallel` do; a model's own value wins

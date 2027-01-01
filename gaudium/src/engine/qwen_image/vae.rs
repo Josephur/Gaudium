@@ -182,14 +182,27 @@ impl Map {
         for start in (0..w * h).step_by(direct::TILE) {
             let count = direct::TILE.min(w * h - start);
             let width = self.x.len() / (self.w * self.h) * k * k;
-            let mut out = if dev.variant.vae() {
+            // VAE matrices are always BF16 (weights.rs never marks them FP8),
+            // so pack patches straight to BF16 bytes on parallel rows. The
+            // staged F32 patch path remains only for a hypothetical FP8 VAE
+            // matrix. Card screen #679: packing took VAE decode at 512x512
+            // from 33.1 s to 10.5 s with identical latent and PNG bytes.
+            let packed = dev
+                .model
+                .weights
+                .matrices
+                .get(&format!("{p}.weight"))
+                .is_some_and(|m| !m.fp8);
+            let mut out = if packed {
                 let out = dev.convolution(p, count, width, |first, rows, pitch| {
                     self.packed(k, step, start + first, rows, pitch)
                 })?;
                 dev.counts.patch_rows += count;
                 out
             } else {
+                let t = std::time::Instant::now();
                 let patch = self.patches(k, step, start, count, width, |v| v)?;
+                dev.counts.vae_pack_us += t.elapsed().as_micros();
                 dev.linear(p, &patch)?
             };
             for row in out.chunks_mut(n) {
@@ -321,6 +334,13 @@ pub(super) fn encode(dev: &mut Device, r: &Reference) -> Result<Vec<f32>> {
 }
 
 pub(super) fn decode(dev: &mut Device, r: &Request, mut x: Vec<f32>) -> Result<Vec<u8>> {
+    // Isolate the decode stage split from flow-step tiles timed earlier.
+    dev.counts.vae_pack_us = 0;
+    dev.counts.vae_upload_us = 0;
+    dev.counts.vae_prepare_us = 0;
+    dev.counts.vae_run_us = 0;
+    dev.counts.vae_download_us = 0;
+    dev.counts.vae_png_us = 0;
     let c = &dev.model.config;
     for row in x.chunks_exact_mut(Z) {
         for j in 0..Z {
@@ -333,7 +353,10 @@ pub(super) fn decode(dev: &mut Device, r: &Request, mut x: Vec<f32>) -> Result<V
         x,
     }
     .run(dev, true)?;
-    png(r.width, r.height, r.rgba, &pixels)
+    let t = std::time::Instant::now();
+    let out = png(r.width, r.height, r.rgba, &pixels);
+    dev.counts.vae_png_us = t.elapsed().as_micros();
+    out
 }
 
 fn png(w: usize, h: usize, alpha: bool, pixels: &[f32]) -> Result<Vec<u8>> {

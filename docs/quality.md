@@ -200,6 +200,61 @@ tools/quality/quality.py --models <models dir> --kernels <dir> --gaudium <binary
     --long-score 30000,128000 --long-text <file> --out <dir>
 ```
 
+### Gemma 4 12B: facts in long prompts
+
+**Gemma 4 12B can miss facts in prompts above 131,072 tokens.** Up to that length it found every fact
+in this test. Longer prompts, up to the full context of 262,144 tokens including the reply, run as
+usual, without a refusal or a warning. For exact facts from very long prompts, Gemma 4 31B is the
+safer choice: it found all three at 250,000 tokens in prose and code, with BF16 and with FP8 weights.
+
+The test puts three number codes near the start, the middle and the end of one prompt and asks for all
+three. One user, context 262,144, BF16 K/V, greedy, one prompt per cell. The newest comparison ran
+both weight formats on the same build (`760e4311a`, December 30, 2026) with identical prompts:
+
+| Prompt | BF16 weights | FP8 weights |
+|---|---:|---:|
+| Prose and code at 8,192, 32,768, 65,536 and 131,072 tokens, together | 24 of 24 | 24 of 24 |
+| Prose, 250,000 tokens | 1 of 3 (first) | 1 of 3 (first) |
+| Code, 250,000 tokens | 2 of 3 (first and last) | 1 of 3 (first) |
+
+Replies with the BF16 assistant drafter had the same 256 tokens as those without.
+
+An earlier build (December 27, 2026) gave the same counts at 250,000 tokens and also ran other lengths:
+
+| Prompt tokens | FP8, prose | FP8, code | BF16, prose | BF16, code |
+|---:|---:|---:|---:|---:|
+| 163,840 | 2 of 3 | – | – | – |
+| 196,608 | 1 of 3 | – | – | – |
+| 229,376 | 1 of 3 | – | – | – |
+| 261,760 | 1 of 3 | 3 of 3 | 1 of 3 | 3 of 3 |
+
+"–" was not run. The loss depends on the text, not only on the length: the longest code prompt kept
+all three facts, and so did [another prompt of 261,426 tokens](measurements/gemma4-direct-fp8/README.md)
+with FP8. A missed code was often replaced by another number from the prompt, so a wrong answer can
+look right.
+
+**The original model misses the same fact at 163,840 tokens.** The published checkpoint ran on a CPU
+with the published model code and 32-bit weights, one prose prompt per length, 40 greedy reply tokens. The
+engine ran the same prompts with FP8 weights and no drafter:
+
+| Prose prompt | Original, 32-bit | Engine, FP8 | Equal first tokens |
+|---:|---:|---:|---:|
+| 8,192 | 3 of 3 | 3 of 3 | 33 of 40 |
+| 163,840 | 2 of 3 | 2 of 3 | 40 of 40 |
+
+So on that prompt the model is the limit, not the engine. The original was not run on longer prompts or on
+code. That the model is the cause there too is likely, but not measured.
+
+**No loss from FP8 weights was found with one fact in the prompt.** In 12 prompts of exactly 250,000 tokens,
+one code stood at 0.3 to 97 % of the same code passage, and the question asked only for that code. BF16 and FP8
+weights both found it 12 of 12 times, with and without drafts, on build `5f89f7927`
+([measurement](measurements/gemma4-12b-fact-depths/README.md)). These results give no reason to prefer BF16 to FP8
+weights for finding facts in long prompts. BF16 weights miss facts there too, as the tables show.
+
+Asking for one fact is easier than asking for three, and with no miss at all the test cannot show a small
+difference. The one extra FP8 miss in the first table stays a single prompt. It appeared on both older builds,
+which used another FP8 scale table, and that prompt has not been asked again.
+
 ## Where two formats differ
 
 The suite says whether a format passes. Two more tools say what it changed. Both work on one load per

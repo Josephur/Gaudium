@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use super::bits::{payload, units, Bits};
+use super::bits::{marked_damaged, payload, refuse_marked, units, Bits};
 use super::mem::Span;
 use super::picture::{Frame, Frames, Shape, Window, MAX_SIDE};
 use super::regs::{self, base, hevc as f, Field, Regs};
@@ -842,16 +842,18 @@ impl<F: Clone> Dpb<F> {
     }
 }
 
-/// Whether a file's video is one that a core takes: no parameter set asks for what only the
-/// processor does, and no picture is too small.
+/// Whether a file's video is one that a core takes: no unit is [`marked_damaged`], no parameter set asks
+/// for what only the processor does, and no picture is too small.
+// TODO(proof #1217): false for every track of which `refuse_marked` refuses a packet.
 pub(crate) fn for_card(track: &Mp4VideoTrack, file: &[u8]) -> bool {
     let fits = |u: &[u8]| {
-        u.first().is_none_or(|b| b >> 1 & 63 != 33)
-            || u.len() > 2
-                && Sps::read(&mut Bits::new(&u[2..], usize::MAX))
-                    .is_ok_and(|(_, s)| s.for_card().is_none() && s.shape().check("HEVC", SMALL, None).is_ok())
+        !marked_damaged(u)
+            && (u.first().is_none_or(|b| b >> 1 & 63 != 33)
+                || u.len() > 2
+                    && Sps::read(&mut Bits::new(&u[2..], usize::MAX))
+                        .is_ok_and(|(_, s)| s.for_card().is_none() && s.shape().check("HEVC", SMALL, None).is_ok()))
     };
-    track.params.sps.iter().all(|u| fits(u))
+    [&track.params.vps, &track.params.sps, &track.params.pps].into_iter().flatten().all(|u| fits(u))
         && (0..track.samples.len()).all(|i| track.units(i, file).is_ok_and(|mut units| units.all(|u| u.is_ok_and(fits))))
 }
 
@@ -869,6 +871,7 @@ impl Stream {
 
     /// Decodes one access unit.
     pub fn decode(&mut self, host: &mut Host, packet: &[u8]) -> Result<Option<Coded>, String> {
+        refuse_marked(packet)?;
         let Some((h, slices)) = self.sets.read(packet)? else { return Ok(None) };
         let (pps, sps) = self.sets.of(h.pps)?;
         let (pps, sps) = (pps.clone(), sps.clone());
@@ -1052,6 +1055,34 @@ mod tests {
         sneaky.samples[1].size += unit.len();
         assert!(!for_card(&sneaky, &[&file[..last], &unit, &file[last..]].concat()));
         assert!(!for_card(&good, &file[..file.len() - 1]));
+    }
+
+    /// Everything else in the unit is as before, so its first bit alone keeps the file from a core.
+    #[test]
+    fn a_card_gets_no_unit_with_its_first_bit_set() {
+        let (mut good, file) = crate::soft::small_hevc([90, 60]);
+        // 64x64 without stored blocks, as above, and a set that only the check of the first bit looks at.
+        good.params.sps[0].splice(19.., [0x20, 0x81, 0x05, 0xfd, 0x6f, 0x08, 0x20]);
+        good.params.vps.push(vec![0x40, 0x01, 0x0c]);
+        assert!(for_card(&good, &file));
+        for set in 0..3 {
+            let mut bad = good.clone();
+            [&mut bad.params.vps, &mut bad.params.sps, &mut bad.params.pps][set][0][0] ^= 0x80;
+            assert!(!for_card(&bad, &file), "set {set}");
+        }
+        for s in &good.samples {
+            let mut bad = file.clone();
+            bad[s.offset + 4] ^= 0x80;
+            assert!(!for_card(&good, &bad));
+        }
+        // Side data before the last picture, whole and damaged, also of a layer that nobody reads.
+        let last = good.samples[1].offset;
+        for (head, fits) in [([0x4e, 0x01], true), ([0xce, 0x01], false), ([0x4e, 0x09], true), ([0xce, 0x09], false)] {
+            let unit = [&[0, 0, 0, 3][..], &head, &[0x80]].concat();
+            let mut more = good.clone();
+            more.samples[1].size += unit.len();
+            assert_eq!(for_card(&more, &[&file[..last], &unit, &file[last..]].concat()), fits, "{head:x?}");
+        }
     }
 
     #[test]

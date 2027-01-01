@@ -194,9 +194,10 @@ fn softmax_code(x: f32, n: f32, key: usize) -> u8 {
 
 /// Compares the queries-as-rows attention of [`super::row_pipe`] with the CPU, stage by stage: two K/V heads over a page and
 /// over a window's ring, with BF16 and with FP8 weights and values. Prints the rms error of each stage relative to its rms, and how
-/// many FP8 weights are not the byte of [`softmax_code`].
+/// many FP8 weights are not the byte of [`softmax_code`]. Then runs the units once more, each alone and joined
+/// ([`RowPipeline::run`]), and fails unless every byte of their sums is the same.
 fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error> {
-    use super::row_pipe::{self, RowMask, RowPageTexts, RowPipeline, RowUnit};
+    use super::row_pipe::{self, RowMask, RowPageTexts, RowPipeline, RowRun, RowUnit};
     const D: usize = DIM as usize;
     let half = |x: f32| ((x.to_bits() + 0x7fff + ((x.to_bits() >> 16) & 1)) >> 16) as u16;
     let bf16 = |b: &[u8]| -> Vec<f32> { b.as_chunks::<2>().0.iter().map(|x| f32::from_bits(u32::from(u16::from_le_bytes(*x)) << 16)).collect() };
@@ -228,7 +229,7 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
         let (d, n) = got.iter().zip(want).fold((0f64, 0f64), |(d, n), (&g, &w)| (d + f64::from(g - w).powi(2), n + f64::from(w).powi(2)));
         (d / n.max(1e-300)).sqrt()
     };
-    for (rows, block) in [(1024usize, 64usize), (16, 1)] {
+    for (rows, block) in [(1024usize, 64usize), (64, 4), (16, 1)] {
         for (keys, cur, ring) in [(4096usize, 9000usize, false), (4096, 700, false), (2560, 700, true), (2560, 9000, true)] {
             // K unit rms, Q the same times Glimmer's score scale in 1/512 octaves, V as wide as Glimmer's
             let unit = |scale: f32, n: usize, rnd: &mut dyn FnMut() -> f32| -> Vec<f32> {
@@ -248,7 +249,8 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                 let (qs, ks) = (h.take((2 * rows * D * 2) as u64)?, h.take((2 * keys * D * 2) as u64)?);
                 let el = if eight { 1 } else { 2 };
                 let vs = h.take((keys * 2 * D * el) as u64)?;
-                let line = h.take(4096)?;
+                let line_at = h.take(4096)?;
+                let line = line_at;
                 let scores = [h.take(SLOT)?, h.take(SLOT)?];
                 let probs = [h.take(SLOT)?, h.take(SLOT)?];
                 let (pu, su) = ((rows * 2 * D * 4) as u64, (rows * 128 * 4) as u64);
@@ -357,6 +359,53 @@ fn numbers(session: &mut DagSession, dir: &std::path::Path) -> Result<(), Error>
                     }
                 }
                 eprintln!("{line}");
+                // (a second page of the same rows, one page further on)
+                let pages = if ring { 1 } else { 2 };
+                let units = 2 * pages as u64;
+                let (part, stats) = (h.take(units * pu)?, h.take(units * su)?);
+                let places = [h.take(SLOT)?, h.take(SLOT)?];
+                let mut sums = |joined: bool| -> Result<Vec<u8>, Error> {
+                    let dag = session.prepare_tiled_windows_reusing(&[], |b| {
+                        let mut nodes = Vec::new();
+                        let mut pipe = RowPipeline::new(&kernels, rows as u32, DIM, scores, probs)?.with_places(&places)?;
+                        let cursor = line_at.subspan(0, 4)?;
+                        let mask = |page: usize| if ring {
+                            RowMask::Ring { cursor, block_t: block as u32, t0: 0, window: 2048, ring: keys as u32 }
+                        } else {
+                            RowMask::Causal { cursor, block_t: block as u32, coff: 0, pbase: (page * keys) as u32 }
+                        };
+                        let head = |s: Span, n: usize, g: usize| s.subspan((g * n * D * 2) as u64, (n * D * 2) as u64);
+                        let (queries, page_keys) = ([head(qs, rows, 0)?, head(qs, rows, 1)?], [head(ks, keys, 0)?, head(ks, keys, 1)?]);
+                        if joined {
+                            pipe.run(b, &mut nodes, &RowRun {
+                                queries: &queries, keys: &page_keys.repeat(pages), values: &vec![vs; pages], key_rows: keys as u32,
+                                partial: part, stats, mask: mask(0), block: None,
+                            }, |_| Ok(()))?;
+                        } else {
+                            for u in 0..2 * pages {
+                                pipe.unit(b, &mut nodes, &RowUnit {
+                                    queries: queries[u % 2], keys: page_keys[u % 2], key_rows: keys as u32, values_pair: vs,
+                                    partial: part.subspan(u as u64 * pu, pu)?, stats: stats.subspan(u as u64 * su, su)?, mask: mask(u / 2), block: None,
+                                }, None, None)?;
+                            }
+                        }
+                        pipe.finish(&mut nodes);
+                        Ok(b.with_tiled_reuse(nodes, &[])?)
+                    }).map_err(|e| format!("prepare sums: {e}"))?;
+                    session.upload_range(hbm, at(part), &vec![0x7f; (units * pu) as usize])?;
+                    session.upload_range(hbm, at(stats), &vec![0x7f; (units * su) as usize])?;
+                    session.run_streamed(&dag)?;
+                    session.release(dag)?;
+                    let mut got = session.download_range(hbm, at(part), units * pu)?;
+                    got.extend(session.download_range(hbm, at(stats), units * su)?);
+                    Ok(got)
+                };
+                let (alone, joined) = (sums(false)?, sums(true)?);
+                let odd = alone.iter().zip(&joined).filter(|(a, b)| a != b).count();
+                eprintln!("[numbers] rows={rows} keys={keys} cursor={cur}: {odd} of {} bytes of the joined sums differ", alone.len());
+                if odd > 0 {
+                    return Err("joined units do not give the sums of single ones".into());
+                }
             }
         }
     }
@@ -1280,10 +1329,8 @@ fn lc2(
     kernels_dir: &std::path::Path,
     s: &Scratch,
 ) -> Result<(), Error> {
-    use g2cf_exec::{
-        kernel::Kernel as Elf,
-        tpc::{Cache, Element::{Bf16, F32, I32}, KernelSpec, Operand::{Input, Output}, Tensor},
-    };
+    use crate::engine::direct_abi::admit_object;
+    use g2cf_exec::tpc::{Cache, Element::{Bf16, F32, I32}, KernelSpec, Operand::{Input, Output}, Tensor};
     let sub = |sp: Span, bytes: u64| sp.subspan(0, bytes).map_err(Error::from);
     let sram0 = s.sram_slots.first().copied();
     let sram1 = s.sram_slots.get(1).copied();
@@ -1398,26 +1445,24 @@ fn lc2(
         .map_err(|e| format!("read attn_softmax16i_gaudi2.o: {e}"))?;
     let comb_bytes = std::fs::read(kernels_dir.join("attn128_combinex_gaudi2.o"))
         .map_err(|e| format!("read attn128_combinex_gaudi2.o: {e}"))?;
-    let auth_s16i = KernelSpec {
+    let spec_s16i = KernelSpec {
         text_sha384: crate::engine::direct_abi::pin(
             "1c344e13f4e2924fe1fe7696501d83c1dea2d2f3a1d0b1fb7e596803de20cf7d75eb38f9c841bd1482a0d06d25f7dcfa",
         ),
         operands: &[Input(Bf16), Input(I32), Output(Bf16), Output(F32)],
         scalar_words: 4,
         validate: |_, _, _| Ok(()),
-    }
-    .authenticate(Elf::elf(&s16i_bytes, ".text")?)
-    .map_err(|e| format!("auth attn_softmax16i: {e}"))?;
-    let auth_comb = KernelSpec {
+    };
+    let auth_s16i = admit_object("attn_softmax16i_gaudi2.o", spec_s16i, &s16i_bytes, None)?;
+    let spec_comb = KernelSpec {
         text_sha384: crate::engine::direct_abi::pin(
             "2afab3b07e5db186860e532ca7ade7f8dd9de6c325036ca82985468af2aed80378cab4f1265753517f85570e8722c2f5",
         ),
         operands: &[Input(F32), Input(F32), Output(F32)],
         scalar_words: 1,
         validate: |_, _, _| Ok(()),
-    }
-    .authenticate(Elf::elf(&comb_bytes, ".text")?)
-    .map_err(|e| format!("auth attn128_combinex: {e}"))?;
+    };
+    let auth_comb = admit_object("attn128_combinex_gaudi2.o", spec_comb, &comb_bytes, None)?;
     let h_s16i = session.stage_kernel(&auth_s16i).map_err(|e| format!("stage s16i: {e}"))?;
     let h_comb = session.stage_kernel(&auth_comb).map_err(|e| format!("stage comb: {e}"))?;
 

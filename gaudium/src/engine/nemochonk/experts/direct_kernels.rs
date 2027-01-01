@@ -183,6 +183,10 @@ pub enum K {
     NcBf16ToFp8Row = 39,
     /// Single-pass FP8 GEMM output descale (`raw * weight_scale * row_scale[0, r]` -> BF16).
     NcFp8DescaleBf16 = 40,
+    /// V2 1-core ascending-ID router + `slot_meta` + `CompactTrain` route-word publisher (`T <= 64`).
+    V2RoutePlanR = 41,
+    /// V2 24-core Pass 3 `row_map` / `slot_map` / `slot_meta` + `CompactTrain` route-word publisher (`T > 64`).
+    V2PlanPlaceR = 42,
 }
 
 impl K {
@@ -230,7 +234,7 @@ pub(crate) const MXFP4_FAST_NORMAL_FLAG: u32 = 1 << 30;
 pub(crate) const MXFP4_MME_ZERO_FLAG: u32 = 1 << 31;
 
 /// Pinned SHA-384 `.text` digests (`tpc-clang 2.7.33 -march=gaudi2 -O2`, matching `kernels/tpc/kernels.mk`).
-pub(crate) const DEFS: [TableKernel; 41] = [
+pub(crate) const DEFS: [TableKernel; 43] = [
     def(
         "mxfp4_deq_gaudi2.o",
         pin("ebb1e4596ed34b01c43b66e05ddf7239748a7b4a18a55eeb8bf9daf9f75f525e0741f79af28b0b4429eb7d851b796661"),
@@ -459,7 +463,7 @@ pub(crate) const DEFS: [TableKernel; 41] = [
     ),
     def(
         "v2_split_2row_gaudi2.o",
-        pin("71a08b3ebc69c7848f0f42132f025811a6940b64be22e782b2220127cd162599052f237f5dc1218a1eea2b3c3bd6dcd6"),
+        pin("a42ab625b3800b6fc6d7087664319a87269648ce0fc365d4eb1017b8efd3ef7092432f8ed7da2dde5653b4e23da39623"),
         &[Input(Bf16), Input(I32), Input(I32), Output(Fp8_143), Output(F32)],
         1,
         validate_v2_split_2row,
@@ -552,5 +556,36 @@ pub(crate) const DEFS: [TableKernel; 41] = [
         &[Input(Bf16), Input(Bf16), Input(F32), Output(Bf16)],
         0,
         validate_nc_fp8_descale_bf16,
+    ),
+    def(
+        "v2_route_plan_r_gaudi2.o",
+        pin("b2e55856be53aad29018bda777feabff4f5053952eb54c702d0c9f9efcf55297db69073281f9471907c28547c00d51f1"),
+        &[
+            Input(I32),
+            Input(F32),
+            Input(I32),
+            Output(I32),
+            Output(I32),
+            Output(F32),
+            Output(I32),
+            Output(U32),
+        ],
+        3,
+        validate_v2_route_plan_r,
+    ),
+    def(
+        "v2_plan_place_r_gaudi2.o",
+        pin("4b4fb7d4268c0d7ee2b93914d94cc138cfccec46c33fb21a448e4dab2b403f467591af823079b315acb968e8bd067f37"),
+        &[
+            Input(I32),
+            Input(I32),
+            Input(I32),
+            Output(I32),
+            Output(I32),
+            Output(I32),
+            Output(U32),
+        ],
+        4,
+        validate_v2_plan_place_r,
     ),
 ];

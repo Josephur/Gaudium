@@ -15,6 +15,8 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::time::Instant;
 
 use crate::engine::{FeedHead, LaneDone, LaneFeed, LaneJob, LaneOut, LaneView};
@@ -28,6 +30,8 @@ struct ModelLanes {
     queue: VecDeque<(Instant, LaneJob)>,
     /// The lanes as the running session last reported them (empty: no session ran yet).
     view: Vec<LaneView>,
+    #[cfg(test)]
+    pause: Option<(u64, mpsc::Sender<mpsc::Sender<()>>)>,
     /// The running session's engine's reader of the live record's `profile` block (the whole
     /// card's launches: every busy lane's); `None` while no session serves.
     profile: Option<crate::live_report::ProfileHandle>,
@@ -119,6 +123,35 @@ impl LaneHub {
     /// The lanes of model `idx` as its session last reported them.
     pub fn view(&self, idx: usize) -> Vec<LaneView> {
         self.mu.lock().unwrap()[idx].view.clone()
+    }
+
+    #[cfg(test)]
+    pub(super) fn queued(&self, idx: usize) -> usize {
+        self.mu.lock().unwrap()[idx].queue.len()
+    }
+
+    /// The driver sends a handle once all the requested streams are decoding.
+    /// Dropping it releases the driver, including when the test unwinds.
+    #[cfg(test)]
+    pub(super) fn pause_streams(&self, idx: usize, streams: u64) -> mpsc::Receiver<mpsc::Sender<()>> {
+        let (tx, rx) = mpsc::channel();
+        assert!(self.mu.lock().unwrap()[idx].pause.replace((streams, tx)).is_none());
+        rx
+    }
+
+    #[cfg(test)]
+    fn pause_if_started(&self, idx: usize, busy: u64, view: &[LaneView]) {
+        let pause = self.mu.lock().unwrap()[idx].pause.take_if(|(streams, _)| {
+            busy == *streams && view.iter().filter(|v| v.busy).all(|v| v.state == "decode" && v.generated >= 8)
+        });
+        // The test can still queue work and inspect the view while the driver waits.
+        if let Some((_, notify)) = pause {
+            let (resume, wait) = mpsc::channel();
+            if notify.send(resume).is_ok() {
+                let end = wait.recv_timeout(std::time::Duration::from_secs(60));
+                assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected));
+            }
+        }
     }
 
     /// Ends a session of model `idx` that could not start or did not end through its feed: every
@@ -256,6 +289,8 @@ impl LaneFeed for HubFeed<'_> {
         if let Some(f) = self.on_lanes.as_mut() {
             f(busy);
         }
+        #[cfg(test)]
+        self.hub.pause_if_started(self.idx, busy, view);
     }
 }
 

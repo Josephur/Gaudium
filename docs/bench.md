@@ -34,6 +34,8 @@ turns the thinking block off). `--prompts <file>` takes another file of the same
 
 The [Qwen4 native-context retrieval measurement](measurements/qwen4-needle-317/README.md)
 records the million-token needle grid and its reproduction commands.
+`tools/bench/fact_depths.py` hides one fact at 12 depths of one long prompt and pairs two weight formats
+([Gemma 4 12B at 250,000 tokens](measurements/gemma4-12b-fact-depths/README.md)).
 
 ## Driving a server
 

@@ -179,16 +179,18 @@ impl Attention {
                     c = c.subspan(0, u64::from(live) * s.m * 4).map_err(|e| e.to_string())?;
                 }
                 products.push(
-                    Fp32Gemm::new(
-                        m,
-                        k,
-                        live,
-                        layout,
-                        Bf16Matrix::new(a.address(), a.bytes(), k),
-                        Bf16Matrix::new(b.address(), b.bytes(), ldb),
-                        Fp32Matrix::new(c.address(), c.bytes(), live),
-                    )
-                    .map_err(|e| e.to_string())?,
+                    crate::engine::direct_dense::preserve_qualified_short_rows(
+                        Fp32Gemm::new(
+                            m,
+                            k,
+                            live,
+                            layout,
+                            Bf16Matrix::new(a.address(), a.bytes(), k),
+                            Bf16Matrix::new(b.address(), b.bytes(), ldb),
+                            Fp32Matrix::new(c.address(), c.bytes(), live),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ),
                 );
             }
         }

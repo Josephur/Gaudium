@@ -39,6 +39,12 @@
 //     Scalars: pack_hd = h_shift | (d_lat << 16), n_slots, pack_ts = t_per_g | (s_per_g << 16)
 //     Index space: 1D {G}
 //
+//   -DEMIT_ROUTES (v2_route_plan_r_gaudi2.o and -DPLAN_PLACE -DEMIT_ROUTES v2_plan_place_r_gaudi2.o):
+//     Appends out_last route_words i32/u32 {N_slots * (w1_cols + w2_cols)} and scalar
+//     pack_wc = w_exp | (c_waves << 8) | (w1_cols << 20) | (w2_cols << 26), emitting
+//     CompactTrain::fp32_with_layout route words ((used > 0) ? (((2 * used) << 16) | u) : 0)
+//     in column-tile-outer, bank-slot-inner order per chunk with zero integer division.
+//
 // Distinct input/output parameter names across builds guarantee zero read-back within any launch.
 #define V2_MAX_E 512
 #define V2_MAX_K 16
@@ -149,7 +155,7 @@ __local__ int SLOT_E[V2_MAX_SLOTS];
 __local__ unsigned SEEN[V2_MAX_E / 32];
 #endif
 
-static inline void v2_emit_slot_meta(
+static inline int v2_emit_slot_meta(
     tensor exp_meta,
     tensor slot_meta,
     int s,
@@ -172,13 +178,57 @@ static inline void v2_emit_slot_meta(
         s_i32_st_g_inc(&sp, tbase);
         s_i32_st_g_inc(&sp, w2);
         s_i32_st_g_inc(&sp, w3);
+        return used;
     } else {
         s_i32_st_g_inc(&sp, -1);
         s_i32_st_g_inc(&sp, 0);
         s_i32_st_g_inc(&sp, 0);
         s_i32_st_g_inc(&sp, 0);
+        return 0;
     }
 }
+
+#if defined(EMIT_ROUTES)
+static inline void v2_divmod_small(int num, int den, int& out_q, int& out_r)
+{
+    int q = 0, r = num;
+#pragma unroll
+    for (int sh = 11; sh >= 0; --sh) {
+        const int step = den << sh;
+        if (r >= step) {
+            r -= step;
+            q += (1 << sh);
+        }
+    }
+    out_q = q;
+    out_r = r;
+}
+
+static inline void v2_emit_slot_routes(
+    tensor route_words,
+    int used,
+    int w0,
+    int dw,
+    int w_cnt,
+    int u,
+    int w_exp,
+    int w1_cols,
+    int w2_cols,
+    int w1_step,
+    int w2_step)
+{
+    const int word = (used > 0) ? ((((2 * used) & 0xFFFF) << 16) | (u & 0xFFFF)) : 0;
+    const int chunk_base = w0 * (w1_step + w2_step);
+    const int w1_base = chunk_base + dw * w1_step + u;
+    for (int c = 0; c < w1_cols; ++c) {
+        s_i32_st_g(gen_addr(((int5){w1_base + c * w_exp, 0, 0, 0, 0}), route_words), word);
+    }
+    const int w2_base = chunk_base + w_cnt * w1_step + dw * w2_step + u;
+    for (int c = 0; c < w2_cols; ++c) {
+        s_i32_st_g(gen_addr(((int5){w2_base + c * w_exp, 0, 0, 0, 0}), route_words), word);
+    }
+}
+#endif
 
 static inline int v2_assign_expert(int e, int cur_slot, int n_slots, int H_shift, int H_mask)
 {
@@ -264,9 +314,16 @@ void main(
     tensor row_map,
     tensor slot_map,
     tensor slot_meta,
+#if defined(EMIT_ROUTES)
+    tensor route_words,
+#endif
     int pack_hd,
     int n_slots,
-    int pack_ts)
+    int pack_ts
+#if defined(EMIT_ROUTES)
+    , int pack_wc
+#endif
+)
 {
     const int K = get_dim_size(ids, 0);
     const int T = get_dim_size(ids, 1);
@@ -283,6 +340,21 @@ void main(
     if (K <= 0 || K > V2_MAX_K || T <= 0 || E <= 0 || E > V2_MAX_E || G <= 0) return;
     if (H_shift < 0 || H_shift > 6 || d_lat <= 0 || n_slots <= 0 || n_slots > V2_MAX_SLOTS) return;
     if (t_per_g <= 0 || s_per_g <= 0) return;
+
+#if defined(EMIT_ROUTES)
+    const unsigned u_wc = (unsigned)pack_wc;
+    const int w_exp = (int)(u_wc & 0xFFu);
+    const int c_waves = (int)((u_wc >> 8) & 0xFFFu);
+    const int w1_cols = (int)((u_wc >> 20) & 0x3Fu);
+    const int w2_cols = (int)((u_wc >> 26) & 0x3Fu);
+    if (w_exp <= 0 || w_exp > 6 || c_waves <= 0 || w1_cols <= 0 || w2_cols <= 0) return;
+    int n_waves = 0, rem_n = 0;
+    v2_divmod_small(n_slots, w_exp, n_waves, rem_n);
+    if (rem_n != 0 || c_waves > n_waves) return;
+    const int w1_step = w_exp * w1_cols;
+    const int w2_step = w_exp * w2_cols;
+    if (get_dim_size(route_words, 0) < n_waves * (w1_step + w2_step)) return;
+#endif
 
     const int H = 1 << H_shift;
     const int H_mask = H - 1;
@@ -318,8 +390,34 @@ void main(
 
         const int s0 = g * s_per_g;
         const int s1 = s0 + s_per_g < n_slots ? s0 + s_per_g : n_slots;
+#if defined(EMIT_ROUTES)
+        int w_cur = 0, u_cur = 0;
+        if (s0 < s1) {
+            v2_divmod_small(s0, w_exp, w_cur, u_cur);
+        }
+        int ch_cur = 0, dw_cur = 0;
+        if (s0 < s1) {
+            v2_divmod_small(w_cur, c_waves, ch_cur, dw_cur);
+        }
+        int w0_cur = ch_cur * c_waves;
+        int w_cnt_cur = w0_cur + c_waves < n_waves ? c_waves : (n_waves - w0_cur);
+#endif
         for (int s = s0; s < s1; ++s) {
-            v2_emit_slot_meta(exp_meta, slot_meta, s, H, H_shift);
+            const int used = v2_emit_slot_meta(exp_meta, slot_meta, s, H, H_shift);
+#if defined(EMIT_ROUTES)
+            v2_emit_slot_routes(
+                route_words, used, w0_cur, dw_cur, w_cnt_cur, u_cur, w_exp, w1_cols, w2_cols, w1_step, w2_step);
+            if (++u_cur == w_exp) {
+                u_cur = 0;
+                if (++dw_cur == c_waves) {
+                    dw_cur = 0;
+                    w0_cur += c_waves;
+                    w_cnt_cur = w0_cur + c_waves < n_waves ? c_waves : (n_waves - w0_cur);
+                }
+            }
+#else
+            (void)used;
+#endif
         }
     }
 }
@@ -334,8 +432,15 @@ void main(
     tensor slot_map,
     tensor rw_sorted,
     tensor slot_meta,
+#if defined(EMIT_ROUTES)
+    tensor route_words,
+#endif
     int pack_hd,
-    int n_slots)
+    int n_slots
+#if defined(EMIT_ROUTES)
+    , int pack_wc
+#endif
+)
 {
     const int K = get_dim_size(ids, 0);
     const int T = get_dim_size(ids, 1);
@@ -347,6 +452,21 @@ void main(
 
     if (K <= 0 || K > V2_MAX_K || T <= 0 || E <= 0 || E > V2_MAX_E) return;
     if (H_shift < 0 || H_shift > 6 || d_lat <= 0 || n_slots <= 0 || n_slots > V2_MAX_SLOTS) return;
+
+#if defined(EMIT_ROUTES)
+    const unsigned u_wc = (unsigned)pack_wc;
+    const int w_exp = (int)(u_wc & 0xFFu);
+    const int c_waves = (int)((u_wc >> 8) & 0xFFFu);
+    const int w1_cols = (int)((u_wc >> 20) & 0x3Fu);
+    const int w2_cols = (int)((u_wc >> 26) & 0x3Fu);
+    if (w_exp <= 0 || w_exp > 6 || c_waves <= 0 || w1_cols <= 0 || w2_cols <= 0) return;
+    int n_waves = 0, rem_n = 0;
+    v2_divmod_small(n_slots, w_exp, n_waves, rem_n);
+    if (rem_n != 0 || c_waves > n_waves) return;
+    const int w1_step = w_exp * w1_cols;
+    const int w2_step = w_exp * w2_cols;
+    if (get_dim_size(route_words, 0) < n_waves * (w1_step + w2_step)) return;
+#endif
 
     const int H = 1 << H_shift;
     const int H_mask = H - 1;
@@ -377,8 +497,26 @@ void main(
     v2_assign_slots(E, n_slots, H_shift, H_mask);
     v2_place_tokens(ids, row_map, slot_map, K, E, 0, T, n_slots, H_shift, H_mask, y_vecs_per_row);
 
+#if defined(EMIT_ROUTES)
+    int w0_cur = 0, dw_cur = 0, u_cur = 0;
+    int w_cnt_cur = c_waves < n_waves ? c_waves : n_waves;
+#endif
     for (int s = 0; s < n_slots; ++s) {
-        v2_emit_slot_meta(exp_meta, slot_meta, s, H, H_shift);
+        const int used = v2_emit_slot_meta(exp_meta, slot_meta, s, H, H_shift);
+#if defined(EMIT_ROUTES)
+        v2_emit_slot_routes(
+            route_words, used, w0_cur, dw_cur, w_cnt_cur, u_cur, w_exp, w1_cols, w2_cols, w1_step, w2_step);
+        if (++u_cur == w_exp) {
+            u_cur = 0;
+            if (++dw_cur == c_waves) {
+                dw_cur = 0;
+                w0_cur += c_waves;
+                w_cnt_cur = w0_cur + c_waves < n_waves ? c_waves : (n_waves - w0_cur);
+            }
+        }
+#else
+        (void)used;
+#endif
     }
 }
 

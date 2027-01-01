@@ -2386,6 +2386,566 @@ mod direct_binding {
     /// Non-`GAUDIUM_*` marker for isolated child re-execution in host tests.
     const ALONE_KEY: &str = "TEST_REGISTRY_ALONE";
 
+    /// Whatever number of slots and place for the images is chosen, the model stays in the formats it was started with,
+    /// also those that nobody named (#1203).
+    #[test]
+    fn no_choice_of_slots_or_images_moves_a_format() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::server::{direct, formats, room};
+        if alone_with(&[(ALONE_KEY, "room-formats")]).is_some() {
+            return;
+        }
+        let (root, _, q3_dir, mg_dir, h6, common_h6, mut cfg) = direct_site("room-formats");
+        let nano_dir = root.0.join("models/nano");
+        write_nano_checkpoint(&nano_dir);
+        let at = |id: &str, dir: &Path| ModelSpecEntry { id: id.into(), dir: dir.into() };
+        cfg.models = vec![at("q3", &q3_dir), at("glim", &mg_dir), at("nano", &nano_dir), at("nano-drafts", &nano_dir), at("nano-4", &nano_dir)];
+        let own = |cards: Option<&str>| ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), cards: cards.map(Into::into), ..Default::default() };
+        cfg.per_model = vec![
+            ("q3".into(), own(None)), ("glim".into(), own(None)), ("nano".into(), own(Some("01:00.0"))),
+            ("nano-drafts".into(), ModelRunOptions { own_mtp: true, ..own(Some("01:00.0")) }),
+            ("nano-4".into(), own(Some("01:00.0,02:00.0,03:00.0,04:00.0"))),
+        ];
+        let ids: [Vec<String>; 3] = [&["q3"][..], &["glim"], &["nano", "nano-drafts", "nano-4"]].map(|l| l.iter().map(|s| s.to_string()).collect());
+        let of = |i: usize, h6: &PathBuf| Some(DirectAliases { ids: &ids[i], h6: h6.clone(), profile: None });
+        let sel = Selection::from_owners(&[of(0, &h6), None, of(1, &common_h6), None, None, of(2, &common_h6)], DirectDefaults::default(), None, None);
+        let _scoped = direct::scope_selection(&sel);
+        for (id, _) in &cfg.per_model {
+            let loads = |more: String| {
+                let next = room::on_screen(&cfg, id, &json::parse_json(&more).unwrap()).unwrap();
+                // (the load as it is planned: the plan of several cards or slots could choose what its options leave open)
+                let cards = [1, 2, 3, 4].map(|n| (["01:00.0", "02:00.0", "03:00.0", "04:00.0"][n - 1], n as u32 - 1, Some(TEST_CARD_BYTES)));
+                with_test_probes(TestFixture::from_cards(&cards, Ok(Some("/dev/accel/accel_controlD0".into()))), || {
+                    formats::loaded_as(&next, id, None).map(|a| formats::json_of(&a.choice)).map_err(|e| e.text().to_string())
+                })
+            };
+            let start = loads("{}".into()).unwrap();
+            // (each number of slots, each place for the images beside one and two, and kept prompt positions)
+            for slots in [1, 2, 3, 4, 8] {
+                for images in ["null", r#""on""#, r#""host""#, r#""off""#].into_iter().take(if slots <= 2 { 4 } else { 1 }) {
+                    match loads(format!(r#"{{"slots":{slots},"images":{images}}}"#)) {
+                        Ok(now) => assert_eq!(now, start, "{id}, {slots} slots, images {images}"),
+                        // (a load that is refused moves nothing, but the slots alone are refused by the memory only)
+                        Err(why) => assert_ne!(images, "null", "{id}, {slots} slots: {why}"),
+                    }
+                }
+            }
+            for kept in ["null", r#""auto""#, r#""off""#, "1"] {
+                assert_eq!(loads(format!(r#"{{"kept":{kept}}}"#)).unwrap(), start, "{id}, kept {kept}");
+            }
+            for drafts in ["null", r#""auto""#, r#""off""#, "1", r#""max:2""#] {
+                assert_eq!(loads(format!(r#"{{"drafts":{drafts}}}"#)).unwrap(), start, "{id}, drafts {drafts}");
+            }
+        }
+    }
+
+    /// Slots and images are chosen beside the context, in the same record. What is asked for is loaded or refused, no
+    /// format changes with it, and `null` gives back what the server was started with.
+    #[test]
+    fn the_model_screen_changes_slots_and_images_and_never_a_format() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
+        use crate::server::{direct, room};
+        if alone_with(&[(ALONE_KEY, "room")]).is_some() {
+            return;
+        }
+        let (_root, reg, _, mg_dir, _, common_h6, _) = direct_site("room");
+        let mut e = build_embed_harness(&[("glim", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            (state.cfg.mock_engine, state.cfg.vision, state.cfg.max_ctx) = (None, false, 65_536);
+            state.cfg.models = vec![ModelSpecEntry { id: "glim".into(), dir: mg_dir.clone() }];
+            let own = ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16), ..Default::default() };
+            state.cfg.per_model = vec![("glim".into(), own)];
+            state.models[0].dir = mg_dir;
+        }
+        let ids = ["glim".to_string()];
+        let owners = [None, None, Some(DirectAliases { ids: &ids, h6: common_h6, profile: None }), None, None, None];
+        let sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let _scoped = direct::scope_selection(&sel);
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/gaudium/engine".into(),
+            path: "/gaudium/engine".into(),
+            query: HashMap::new(),
+            headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")].map(|(k, v)| (k.into(), v.into())).into(),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ask = |card: u64, action: &str, more: &str| {
+            // (each question goes to a server that has started again after the last change)
+            crate::signals::term_flag().store(false, std::sync::atomic::Ordering::Release);
+            let body = json::parse_json(&format!(r#"{{"action":"{action}","id":"glim"{more}}}"#)).unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            let cards = TestFixture::from_cards(&[("01:00.0", 0, Some(card))], Ok(Some("/dev/accel/accel_controlD0".into())));
+            with_test_probes(cards, || crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, action, &body, &reg, &|| Ok(())));
+            let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            (head.starts_with("HTTP/1.1 200"), body.to_string())
+        };
+        let limits = |card, more: &str| {
+            let (ok, body) = ask(card, "load_options", more);
+            assert!(ok, "{body}");
+            json::parse_json(&body).unwrap()
+        };
+        let n = |v: &JsonValue, k: &str| v.get("slots").unwrap().get(k).unwrap().as_u64();
+        let v = limits(TEST_CARD_BYTES, "");
+        assert_eq!((n(&v, "value"), n(&v, "start"), n(&v, "most")), (None, Some(1), Some(16)), "{}", v.dump());
+        let fits = n(&v, "fits").unwrap();
+        assert!(fits >= 4, "{}", v.dump());
+        let vision = v.get("vision").unwrap();
+        assert_eq!((vision.get("value").unwrap().as_str(), vision.get("start").unwrap().as_str()), (None, Some("off")), "{}", v.dump());
+        assert_eq!(n(&limits(TEST_CARD_BYTES, r#","slots":4"#), "value"), Some(4));
+
+        // a wrong choice is refused and leaves nothing to start with
+        for wrong in [r#""slots":0"#, r#""slots":17"#, r#""slots":9007199254740991"#, r#""slots":"many""#, r#""images":"maybe""#, r#""images":true"#] {
+            let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":65536,{wrong}"#));
+            assert!(!ok && !reg.join("pending").exists(), "{wrong}: {body}");
+        }
+        // images asked for by name on a card with room for the text alone: the reason, not a load without them
+        let bytes = |images: &str| {
+            let v = json::parse_json(&format!(r#"{{"images":"{images}"}}"#)).unwrap();
+            let mut cfg = room::on_screen(&e.h.state.cfg, "glim", &v).unwrap();
+            with_test_probes(TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into()))), || {
+                direct::plan(&mut cfg, "glim", Some(TEST_CARD_BYTES)).unwrap().map_err(|e| e.text().to_string()).unwrap().bytes
+            })
+        };
+        let (text, all) = (bytes("off"), bytes("on"));
+        assert!(text < all, "the images take room: {text} {all}");
+        let small = text + SCAL_OVERHEAD;
+        let (ok, why) = ask(small, "set_context", r#","context":65536,"images":"on""#);
+        assert!(!ok && why.contains("GiB") && !reg.join("pending").exists(), "{why}");
+        let v = limits(small, "");
+        let options = v.get("vision").unwrap().get("options").unwrap().as_array().unwrap().to_vec();
+        let refused: Vec<_> = options.iter().map(|o| (o.get("value").unwrap().as_str(), o.get("refused").unwrap().as_str().is_some())).collect();
+        assert_eq!((refused[0], refused[1], refused[3]), ((None, false), (Some("on"), true), (Some("off"), false)), "{}", v.dump());
+
+        // what is chosen is one line, and the next start has it
+        let (ok, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":65536,"slots":4,"images":"on""#);
+        assert!(ok, "{body}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "{\"context\":65536,\"slots\":4,\"images\":\"on\",\"id\":\"glim\"}\n");
+        // the start takes the trial; then one step puts back what this change replaced, once, and nothing that came after it
+        let text = |name: &str| fs::read_to_string(reg.join(name)).unwrap();
+        let start_takes_it = || fs::rename(reg.join("pending"), reg.join("active")).unwrap();
+        let model = r#"{"id":"other","path":"/models/other","draft":"","context":8192}"#;
+        let trial = text("pending");
+        let size = |ctx: u64| {
+            let (ok, body) = ask(TEST_CARD_BYTES, "set_context", &format!(r#","context":{ctx},"change":"edit""#));
+            assert!(ok, "{body}");
+            let v = json::parse_json(&body).unwrap();
+            let name = v.get("change").unwrap().as_str().unwrap();
+            assert_ne!(name, "edit", "only the server names the change");
+            name.to_string()
+        };
+        let undo = |name: &str| ask(TEST_CARD_BYTES, "undo", &format!(r#","change":"{name}""#));
+        publish(&reg, "active", model).unwrap();
+        let first = size(32_768);
+        let (ok, why) = undo(&first);
+        assert!(!ok && why.contains("in between"), "a change that no start has taken is not undone: {why}");
+        start_takes_it();
+        assert!(!ask(TEST_CARD_BYTES, "undo", "").0 && !undo("edit").0 && !undo("no name").0, "only by its name");
+        assert!(undo(&first).0);
+        assert_eq!(text("pending"), model);
+        start_takes_it();
+        assert!(!undo(&first).0, "once");
+        // #1399: two requests with the same client name, including a return to a previous result.
+        let a = size(32_768);
+        start_takes_it();
+        assert!(!undo(&first).0);
+        let b = size(16_384);
+        start_takes_it();
+        assert_ne!(a, b);
+        let second = text("active");
+        assert!(!undo(&a).0 && !undo("edit").0 && !reg.join("pending").exists());
+        assert!(undo(&b).0 && text("pending").contains("32768"));
+        start_takes_it();
+        let c = size(16_384);
+        start_takes_it();
+        assert_eq!(second, text("active"));
+        assert!(!undo(&b).0, "a later change with the same result");
+        // #1422: saving the identical settings is still a new edit and its undo works just once.
+        let same = size(16_384);
+        assert_eq!(second, text("pending"));
+        assert!(!undo(&same).0, "the identical save has not been accepted yet");
+        start_takes_it();
+        assert!(!undo(&c).0 && !reg.join("pending").exists());
+        assert!(undo(&same).0);
+        start_takes_it();
+        assert_eq!(second, text("active"));
+        assert!(!undo(&same).0 && !reg.join("pending").exists(), "an identical restore consumes the record");
+        let last = size(16_384);
+        start_takes_it();
+        let added = format!("{}{{\"context\":8192,\"id\":\"other\"}}\n", text("active"));
+        publish(&reg, "active", &added).unwrap();
+        assert!(!undo(&last).0, "another model was changed since");
+        assert_eq!(text("active"), added);
+        // a change without a name gets one, which the answer tells
+        let (_, body) = ask(TEST_CARD_BYTES, "set_context", r#","context":32768"#);
+        start_takes_it();
+        let name = json::parse_json(&body).unwrap().get("change").unwrap().as_str().unwrap().to_string();
+        assert!(undo(&name).0);
+        assert_eq!(text("pending"), added);
+        publish(&reg, "active", "").unwrap();
+        publish(&reg, "pending", &trial).unwrap();
+
+        let was = e.h.state.cfg.clone();
+        let mut now = was.clone();
+        assert_eq!(restore_from_with(&mut now, &reg, Some(&mut sel.clone())), Ok(true));
+        let own = |cfg: &ServerConfig| {
+            let o = &cfg.per_model[0].1;
+            (o.max_ctx, o.parallel, o.vision_patches, o.vision_device, o.precision, o.kv_fp8_values, o.draft_model.clone())
+        };
+        let (before, after) = (own(&was), own(&now));
+        assert_eq!((after.0, after.1, after.2, after.3), (Some(65_536), Some(4), None, Some(crate::decisions::VisDevice::VisCard)));
+        assert_eq!((after.4, after.5, &after.6), (before.4, before.5, &before.6), "no format changes");
+        // a request that names neither keeps both, and `null` goes back to the start
+        let of = |more: &str| own(&room::on_screen(&now, "glim", &json::parse_json(more).unwrap()).unwrap());
+        assert_eq!(of("{}"), after);
+        assert_eq!(of(r#"{"slots":null,"images":null}"#), (after.0, before.1, before.2, before.3, before.4, before.5, before.6.clone()));
+        assert_eq!(of(r#"{"slots":2}"#).1, Some(2));
+        // the largest image that the start names for the model stays, wherever images are read, also after off
+        let mut capped = was.clone();
+        capped.per_model[0].1.vision_patches = Some(1024);
+        for (more, want) in [(r#"{"images":"on"}"#, Some(1024)), (r#"{"images":"host"}"#, Some(1024)), (r#"{"images":"off"}"#, Some(0)), (r#"{"images":null}"#, Some(1024))] {
+            let off = room::on_screen(&capped, "glim", &json::parse_json(r#"{"images":"off"}"#).unwrap()).unwrap();
+            for from in [&capped, &off] {
+                assert_eq!(room::on_screen(from, "glim", &json::parse_json(more).unwrap()).unwrap().per_model[0].1.vision_patches, want, "{more}");
+            }
+        }
+        // a start that had to leave its images out plans them anew when a choice is taken back
+        let mut left = was.clone();
+        let o = &mut left.per_model[0].1;
+        (o.vision_patches, o.images_by_default, o.images_left_out) = (Some(0), true, Some("no room".into()));
+        let pick = |cfg: &ServerConfig, more: &str| room::on_screen(cfg, "glim", &json::parse_json(more).unwrap()).unwrap();
+        let host = pick(&left, r#"{"images":"host"}"#);
+        assert_eq!((host.per_model[0].1.images_by_default, host.per_model[0].1.images_left_out.clone()), (false, None), "asked for by name");
+        let o = &pick(&host, r#"{"images":null}"#).per_model[0].1;
+        assert_eq!((o.vision_patches, o.vision_device, o.images_by_default), (None, None, true));
+    }
+
+    /// Kept prompt positions (`--prefix-cache`), Qwen4's lookup table (`--ple-tier`) and the read-only host
+    /// memory store (`--cache-ram`) join the room record without changing any format.
+    #[test]
+    fn the_model_screen_changes_tiers_and_caches_and_shows_host_cache_ram() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, SCAL_OVERHEAD, TEST_CARD_BYTES};
+        use crate::server::{admission::host_cache_of, direct, room};
+        if alone_with(&[(ALONE_KEY, "tiers")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, mg_dir, _, common_h6, _) = direct_site("tiers");
+        let q4_dir = root.0.join("models/q4");
+        let mut e = build_embed_harness(&[("glim", false, None), ("q4", false, None), ("q3", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            (state.cfg.mock_engine, state.cfg.vision, state.cfg.max_ctx) = (None, false, 65_536);
+            (state.cfg.prefix_slots, state.cfg.prefix_cache_asked) = (8, false);
+            state.host_cache = Some(Arc::new(crate::cache_ram::SharedCache::new(16 << 30, 0, false, true).budget_named(true)));
+            state.cfg.models = vec![
+                ModelSpecEntry { id: "glim".into(), dir: mg_dir.clone() },
+                ModelSpecEntry { id: "q4".into(), dir: q4_dir.clone() },
+                ModelSpecEntry { id: "q3".into(), dir: q3_dir.clone() },
+            ];
+            let glim_own = ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16), ..Default::default() };
+            let q4_own = ModelRunOptions { max_ctx: Some(16_384), parallel: Some(2), precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16), ..Default::default() };
+            let q3_own = ModelRunOptions { max_ctx: Some(65_536), parallel: Some(1), precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16), ..Default::default() };
+            state.cfg.per_model = vec![("glim".into(), glim_own), ("q4".into(), q4_own), ("q3".into(), q3_own)];
+            state.models[0].dir = mg_dir;
+            state.models[1].dir = q4_dir;
+            state.models[2].dir = q3_dir;
+        }
+        let q3_ids = ["q3".to_string()];
+        let q4_ids = ["q4".to_string()];
+        let mg_ids = ["glim".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &q3_ids, h6: common_h6.clone(), profile: None }),
+            Some(DirectAliases { ids: &q4_ids, h6: common_h6.clone(), profile: None }),
+            Some(DirectAliases { ids: &mg_ids, h6: common_h6, profile: None }),
+            None,
+            None,
+            None,
+        ];
+        let sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let _scoped = direct::scope_selection(&sel);
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/gaudium/engine".into(),
+            path: "/gaudium/engine".into(),
+            query: HashMap::new(),
+            headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")].map(|(k, v)| (k.into(), v.into())).into(),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ask = |card: u64, id: &str, action: &str, more: &str| {
+            crate::signals::term_flag().store(false, std::sync::atomic::Ordering::Release);
+            let body = json::parse_json(&format!(r#"{{"action":"{action}","id":"{id}"{more}}}"#)).unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            let cards = TestFixture::from_cards(&[("01:00.0", 0, Some(card))], Ok(Some("/dev/accel/accel_controlD0".into())));
+            with_test_probes(cards, || crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, action, &body, &reg, &|| Ok(())));
+            let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            (head.starts_with("HTTP/1.1 200"), body.to_string())
+        };
+        let options_of = |card: u64, id: &str, more: &str| {
+            let (ok, body) = ask(card, id, "load_options", more);
+            assert!(ok, "{id}: {body}");
+            json::parse_json(&body).unwrap()
+        };
+
+        // Muse Glimmer: no Qwen4 PLE table, 16 max kept positions, read-only 16 GiB cacheRam budget
+        let glim_view = options_of(TEST_CARD_BYTES, "glim", "");
+        assert!(matches!(glim_view.get("ple"), Some(JsonValue::Null)), "{}", glim_view.dump());
+        let cr = glim_view.get("cacheRam").unwrap();
+        assert_eq!(
+            (cr.get("budget").unwrap().as_u64(), cr.get("used").unwrap().as_u64(), cr.get("named").unwrap().as_bool()),
+            (Some(16 << 30), Some(0), Some(true)),
+            "{}",
+            cr.dump()
+        );
+        let kept = glim_view.get("kept").unwrap();
+        assert_eq!(
+            (kept.get("start").unwrap().as_str(), kept.get("default").unwrap().as_u64(), kept.get("most").unwrap().as_u64()),
+            (Some("auto"), Some(8), Some(16)),
+            "{}",
+            kept.dump()
+        );
+        assert!(kept.get("fits").unwrap().as_u64().unwrap() >= 8, "{}", kept.dump());
+
+        // Single-lane Qwen3 keeps at most 1 resident prefix on the card
+        let q3_view = options_of(TEST_CARD_BYTES, "q3", "");
+        assert_eq!(q3_view.get("kept").unwrap().get("most").unwrap().as_u64(), Some(1), "{}", q3_view.dump());
+        let (ok, why) = ask(TEST_CARD_BYTES, "q3", "set_context", r#","context":65536,"kept":2"#);
+        assert!(!ok && why.contains("at most 1") && !reg.join("pending").exists(), "{why}");
+
+        // Tight card for Glimmer where only 2 kept positions fit: automatic and 2 pass, 3 is refused
+        let bytes_with = |choice: &str| {
+            let v = json::parse_json(&format!(r#"{{"kept":{choice}}}"#)).unwrap();
+            let mut cfg = room::on_screen(&e.h.state.cfg, "glim", &v).unwrap();
+            with_test_probes(TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into()))), || {
+                direct::plan(&mut cfg, "glim", Some(TEST_CARD_BYTES)).unwrap().unwrap().bytes
+            })
+        };
+        let (b0, b2, b3) = (bytes_with(r#""off""#), bytes_with("2"), bytes_with("3"));
+        assert!(b0 < b2 && b2 < b3, "{b0} {b2} {b3}");
+        let tight = b2 + SCAL_OVERHEAD;
+        let tight_view = options_of(tight, "glim", "");
+        assert_eq!(
+            (tight_view.get("kept").unwrap().get("fits").unwrap().as_u64(), tight_view.get("kept").unwrap().get("auto").unwrap().as_u64()),
+            (Some(2), Some(2)),
+            "{}",
+            tight_view.dump()
+        );
+        let (ok, why) = ask(tight, "glim", "set_context", r#","context":65536,"kept":3"#);
+        assert!(!ok && why.contains("At most 2") && !reg.join("pending").exists(), "{why}");
+        assert!(ask(tight, "glim", "set_context", r#","context":65536,"kept":"auto""#).0);
+        let _ = fs::remove_file(reg.join("pending"));
+
+        // Invalid kept/ple requests are refused cleanly
+        for (id, wrong) in [
+            ("glim", r#""kept":0"#),
+            ("glim", r#""kept":17"#),
+            ("glim", r#""kept":"maybe""#),
+            ("glim", r#""ple":"nvme""#),
+            ("q4", r#""ple":"hbm""#),
+            ("q4", r#""ple":"tape""#),
+        ] {
+            let ctx = if id == "q4" { 16384 } else { 65536 };
+            let (ok, body) = ask(TEST_CARD_BYTES, id, "set_context", &format!(r#","context":{ctx},{wrong}"#));
+            assert!(!ok && !reg.join("pending").exists(), "{id} {wrong}: {body}");
+        }
+
+        // Qwen4 offers its lookup table, greys out card memory ("hbm") with Direct's refusal reason, and saves kept + ple in one line
+        let q4_view = options_of(TEST_CARD_BYTES, "q4", "");
+        let ple = q4_view.get("ple").unwrap();
+        assert_eq!(ple.get("start").unwrap().as_str(), Some("auto"), "{}", ple.dump());
+        assert!(ple.get("bytes").unwrap().as_u64().unwrap() > 0, "{}", ple.dump());
+        let opts = ple.get("options").unwrap().as_array().unwrap();
+        let hbm_opt = opts.iter().find(|o| o.get("value").and_then(JsonValue::as_str) == Some("hbm")).unwrap();
+        assert!(hbm_opt.get("refused").and_then(JsonValue::as_str).is_some_and(|r| r.contains("HBM placement is not supported")), "{}", hbm_opt.dump());
+        let nvme_opt = opts.iter().find(|o| o.get("value").and_then(JsonValue::as_str) == Some("nvme")).unwrap();
+        assert!(matches!(nvme_opt.get("refused"), Some(JsonValue::Null)), "{}", nvme_opt.dump());
+
+        assert_eq!(q4_view.get("kept").unwrap().get("most").unwrap().as_u64(), Some(16), "{}", q4_view.dump());
+        let (ok, body) = ask(TEST_CARD_BYTES, "q4", "set_context", r#","context":16384,"kept":3,"ple":"nvme""#);
+        assert!(ok, "{body}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), concat!(r#"{"context":16384,"kept":3,"ple":"nvme","id":"q4"}"#, "\n"));
+        let change_id = json::parse_json(&body).unwrap().get("change").unwrap().as_str().unwrap().to_string();
+
+        let mut restored = e.h.state.cfg.clone();
+        assert_eq!(restore_from_with(&mut restored, &reg, Some(&mut sel.clone())), Ok(true));
+        let q4_after = &restored.per_model.iter().find(|(id, _)| id == "q4").unwrap().1;
+        assert_eq!(q4_after.prefix_cache, Some((3, true)));
+        assert_eq!(q4_after.ple_tier, Some("nvme".parse().unwrap()));
+        assert_eq!(q4_after.precision, Some(crate::engine::fp8_graph::WeightPrecision::Bf16), "no format changes");
+
+        // `null` restores the startup defaults, and `undo` restores the state before the edit
+        let reset = room::on_screen(&restored, "q4", &json::parse_json(r#"{"kept":null,"ple":null}"#).unwrap()).unwrap();
+        let q4_reset = &reset.per_model.iter().find(|(id, _)| id == "q4").unwrap().1;
+        assert_eq!((q4_reset.prefix_cache, q4_reset.ple_tier), (None, None));
+        fs::rename(reg.join("trial"), reg.join("active")).unwrap();
+        let (ok, body) = ask(TEST_CARD_BYTES, "q4", "undo", &format!(r#","change":"{change_id}""#));
+        assert!(ok, "{body}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "");
+
+        // `host_cache_of` respects per-model `prefix_cache` when global `prefix_slots == 0`
+        let mut cache_cfg = e.h.state.cfg.clone();
+        cache_cfg.prefix_slots = 0;
+        cache_cfg.cache_ram_bytes = Some(1 << 20);
+        assert!(host_cache_of(&cache_cfg).unwrap().is_none());
+        cache_cfg.per_model[0].1.prefix_cache = Some((4, true));
+        assert!(host_cache_of(&cache_cfg).unwrap().is_some());
+    }
+
+    /// Default draft tokens (`--draft-tokens`) sit beside the slots in the room record, reflect multi-slot and
+    /// drafter-less limits, and never change a format.
+    #[test]
+    fn the_model_screen_changes_default_draft_tokens_beside_slots_and_drafter() {
+        use crate::engine::direct_hbm::{with_test_probes, TestFixture, TEST_CARD_BYTES};
+        use crate::engine::shared::spec::DraftTokens;
+        use crate::server::{direct, room};
+        if alone_with(&[(ALONE_KEY, "drafts")]).is_some() {
+            return;
+        }
+        let (root, reg, q3_dir, mg_dir, _, common_h6, _) = direct_site("draft-tokens-room");
+        let heads = root.0.join("heads");
+        fs::create_dir_all(&heads).unwrap();
+        let mut df_args = crate::dfusion::Arguments::default();
+        df_args.set("--dfusion-file", heads.join("default.dfusion").display().to_string()).unwrap();
+        df_args.set("--dfusion-model", "glim".into()).unwrap();
+        let df_opts = df_args.finish().unwrap().unwrap();
+        let mut e = build_embed_harness(&[("glim", false, None), ("q3", false, None)], 65_536, 64, 1, Vec::new(), None);
+        {
+            let state = Arc::get_mut(&mut e.h.state).unwrap();
+            (state.cfg.mock_engine, state.cfg.vision, state.cfg.max_ctx) = (None, false, 65_536);
+            state.cfg.dfusion = Some(df_opts);
+            state.cfg.models = vec![
+                ModelSpecEntry { id: "glim".into(), dir: mg_dir.clone() },
+                ModelSpecEntry { id: "q3".into(), dir: q3_dir.clone() },
+            ];
+            let glim_own = ModelRunOptions {
+                max_ctx: Some(65_536),
+                parallel: Some(1),
+                precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16),
+                ..Default::default()
+            };
+            let q3_own = ModelRunOptions {
+                max_ctx: Some(65_536),
+                parallel: Some(1),
+                precision: Some(crate::engine::fp8_graph::WeightPrecision::Bf16),
+                ..Default::default()
+            };
+            state.cfg.per_model = vec![("glim".into(), glim_own), ("q3".into(), q3_own)];
+            state.models[0].dir = mg_dir;
+            state.models[1].dir = q3_dir;
+        }
+        let q3_ids = ["q3".to_string()];
+        let mg_ids = ["glim".to_string()];
+        let owners = [
+            Some(DirectAliases { ids: &q3_ids, h6: common_h6.clone(), profile: None }),
+            None,
+            Some(DirectAliases { ids: &mg_ids, h6: common_h6, profile: None }),
+            None,
+            None,
+            None,
+        ];
+        let sel = Selection::from_owners(&owners, DirectDefaults::default(), None, None);
+        let _scoped = direct::scope_selection(&sel);
+        let req = crate::server::http_io::HttpRequest {
+            method: "POST".into(),
+            target: "/gaudium/engine".into(),
+            path: "/gaudium/engine".into(),
+            query: HashMap::new(),
+            headers: [("content-type", "application/json"), ("sec-fetch-site", "same-origin")]
+                .map(|(k, v)| (k.into(), v.into()))
+                .into(),
+            body: Vec::new(),
+            streamed: None,
+        };
+        let ask = |id: &str, action: &str, more: &str| {
+            crate::signals::term_flag().store(false, std::sync::atomic::Ordering::Release);
+            let body = json::parse_json(&format!(r#"{{"action":"{action}","id":"{id}"{more}}}"#)).unwrap();
+            let out = Arc::new(Mutex::new(Vec::new()));
+            let mut conn = crate::server::conn::Conn::memory(Arc::clone(&out));
+            let cards = TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into())));
+            with_test_probes(cards, || crate::server::registry::handle_in(&e.h.state, &req, true, &mut conn, action, &body, &reg, &|| Ok(())));
+            let text = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            (head.starts_with("HTTP/1.1 200"), body.to_string())
+        };
+        let options_of = |id: &str, more: &str| {
+            let (ok, body) = ask(id, "load_options", more);
+            assert!(ok, "{id}: {body}");
+            json::parse_json(&body).unwrap()
+        };
+
+        let cat = json::parse_json(&format!("{{{}}}", room::catalog(&e.h.state.cfg, "glim"))).unwrap();
+        assert_eq!(cat.get("draftsStart").and_then(JsonValue::as_str), Some("auto"));
+        assert!(matches!(cat.get("draftsSet"), Some(JsonValue::Null)));
+
+        let glim_1 = options_of("glim", "");
+        let dt_1 = glim_1.get("draftTokens").unwrap();
+        assert_eq!(
+            (
+                dt_1.get("start").and_then(JsonValue::as_str),
+                dt_1.get("max").and_then(JsonValue::as_u64),
+                dt_1.get("drafter").and_then(JsonValue::as_str),
+                dt_1.get("sampled").and_then(JsonValue::as_bool),
+            ),
+            (Some("auto"), Some(15), Some("dfusion"), Some(true)),
+            "{}",
+            dt_1.dump()
+        );
+        assert!(matches!(dt_1.get("refused"), Some(JsonValue::Null)), "{}", dt_1.dump());
+
+        // At 2 slots DFusion seed does not draft, so max drops to 0 with a slot-specific reason and fixed drafts are refused.
+        let glim_2 = options_of("glim", r#","slots":2"#);
+        let dt_2 = glim_2.get("draftTokens").unwrap();
+        assert_eq!(dt_2.get("max").and_then(JsonValue::as_u64), Some(0), "{}", dt_2.dump());
+        assert!(dt_2.get("reason").and_then(JsonValue::as_str).unwrap().contains("With 2 slots"), "{}", dt_2.dump());
+        assert!(matches!(dt_2.get("refused"), Some(JsonValue::Null)), "{}", dt_2.dump());
+
+        let glim_2_bad = options_of("glim", r#","slots":2,"drafts":"5""#);
+        assert!(
+            glim_2_bad.get("draftTokens").unwrap().get("refused").and_then(JsonValue::as_str).unwrap().contains("without a drafter"),
+            "{}",
+            glim_2_bad.dump()
+        );
+
+        let q3_0 = options_of("q3", "");
+        assert_eq!(q3_0.get("draftTokens").unwrap().get("max").and_then(JsonValue::as_u64), Some(0));
+        assert!(q3_0.get("draftTokens").unwrap().get("reason").and_then(JsonValue::as_str).unwrap().contains("no drafter"));
+
+        for bad in [
+            r#","context":65536,"drafts":16"#,
+            r#","context":65536,"drafts":"many""#,
+            r#","context":65536,"slots":2,"drafts":5"#,
+        ] {
+            let (ok, why) = ask("glim", "set_context", bad);
+            assert!(!ok && !reg.join("pending").exists(), "{bad}: {why}");
+        }
+
+        let (ok, body) = ask("glim", "set_context", r#","context":65536,"drafts":"max:7""#);
+        assert!(ok, "{body}");
+        let change_id = json::parse_json(&body).unwrap().get("change").unwrap().as_str().unwrap().to_string();
+        let pending = fs::read_to_string(reg.join("pending")).unwrap();
+        assert!(pending.contains(r#""drafts":"max:7""#), "{pending}");
+
+        let mut restored = e.h.state.cfg.clone();
+        let cards = TestFixture::from_cards(&[("01:00.0", 0, Some(TEST_CARD_BYTES))], Ok(Some("/dev/accel/accel_controlD0".into())));
+        assert_eq!(
+            with_test_probes(cards, || restore_from_with(&mut restored, &reg, Some(&mut sel.clone()))),
+            Ok(true)
+        );
+        assert_eq!(restored.per_model[0].1.draft_tokens, Some(DraftTokens::UpTo(7)));
+        let cat_after = json::parse_json(&format!("{{{}}}", room::catalog(&restored, "glim"))).unwrap();
+        assert_eq!(cat_after.get("draftsSet").and_then(JsonValue::as_str), Some("max:7"));
+        let reset = room::on_screen(&restored, "glim", &json::parse_json(r#"{"drafts":null}"#).unwrap()).unwrap();
+        assert_eq!(reset.per_model[0].1.draft_tokens, None);
+        fs::rename(reg.join("trial"), reg.join("active")).unwrap();
+        let (ok, body) = ask("glim", "undo", &format!(r#","change":"{change_id}""#));
+        assert!(ok, "{body}");
+        assert_eq!(fs::read_to_string(reg.join("pending")).unwrap(), "");
+    }
     /// Runs this test again alone, in a process with `vars`; `None` in that process.
     fn alone_with(vars: &[(&str, &str)]) -> Option<()> {
         if vars.iter().all(|(k, v)| std::env::var(k).is_ok_and(|own| own == *v)) {
@@ -2921,9 +3481,8 @@ mod direct_binding {
             }
         }
         assert_eq!(copying_cards(&single), 1);
-        // (the ring, the kept buffers and the first copies are all in the plan, on every card)
-        let one = admission::TRANSFER_BYTES
-            + crate::engine::direct_host::KEPT_BYTES
+        // (the kept buffers and the first copies are both in the plan, on every card)
+        let one = crate::engine::direct_host::KEPT_BYTES
             + crate::engine::qwen3::host_tier::first_copies_bytes();
         assert_eq!((CopyMemory::of(&single).bytes(), CopyMemory::of(&cfg).bytes()), (one, 2 * one));
         let mut emb_cfg = cfg.clone();
@@ -4762,6 +5321,7 @@ mod direct_binding {
         let fmt_b_line = {
             let _scope = crate::server::direct::scope_selection(&sel_a);
             let choice_b = Choice {
+                head_fp8: false,
                 weights: Weights::Bf16,
                 cache: Cache::Bf16,
                 drafter: Drafter::File(drafter_b.clone()),
@@ -4770,6 +5330,7 @@ mod direct_binding {
             formats::record(&with_a, "q3-b", &choice_b).unwrap().0.unwrap()
         };
         let bf16_none = Choice {
+            head_fp8: false,
             weights: Weights::Bf16,
             cache: Cache::Bf16,
             drafter: Drafter::None,
@@ -4920,6 +5481,12 @@ mod direct_binding {
             let _scope = crate::server::direct::scope_selection(&default_sel);
             let (cur, _) = formats::current(&default_cfg, "nano").unwrap();
             assert_eq!(cur.drafter, Drafter::Own, "default Nano must auto-enable built-in MTP");
+            // The target head from the admitted stage is independent of both the experts and the draft head.
+            assert!(!cur.head_fp8);
+            let target = Choice { head_fp8: true, ..cur.clone() };
+            let (_, changed) = formats::record(&default_cfg, "nano", &target).unwrap();
+            assert_eq!(formats::current(&changed, "nano").unwrap().0, target);
+            assert_eq!(formats::record(&changed, "nano", &cur).unwrap().0, None);
         }
 
         // 1. Live registration with explicit `drafter: "none", draft: null` persists both lines
@@ -4960,6 +5527,7 @@ mod direct_binding {
                     assert!(matches!(parsed.get("set").unwrap().get("draft"), Some(json::JsonValue::Null)));
                     if expected_weights == Weights::Bf16 {
                         let back_own = Choice {
+                            head_fp8: false,
                             weights: Weights::Bf16,
                             cache: Cache::Bf16,
                             drafter: Drafter::Own,
@@ -5100,7 +5668,7 @@ mod direct_binding {
         {
             let _scope = crate::server::direct::scope_selection(&sel_q3);
             let (cur, _) = formats::current(&reset_q3, "q3-reset").unwrap();
-            assert_eq!(cur, Choice { weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
+            assert_eq!(cur, Choice { head_fp8: false, weights: Weights::Bf16, cache: Cache::Bf16, drafter: Drafter::None, draft_fp8: None });
         }
 
         let nano_base = add_line("nano-reset", &nano_dir, 8192);

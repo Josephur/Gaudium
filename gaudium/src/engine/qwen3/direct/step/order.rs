@@ -119,7 +119,11 @@ pub(super) fn schedule_gates(
         let front = !packed && halves && geom.halved_front();
         let (p, first) = &bounds[i];
         // The 27B's projection is one product. One of other sizes may take a product per 256 rows.
-        let count = if front {
+        // (a scale that the kernels behind the product apply is no call of its own)
+        let folded = q && width <= 16 && !packed && first.len() == 1;
+        let count = if folded || width == 1 && !packed {
+            first.len()
+        } else if front {
             2 * (1 + usize::from(q))
         } else if packed || geom.halved_front() {
             1 + usize::from(q) + usize::from(packed)
@@ -175,7 +179,7 @@ pub(super) fn schedule_gates(
         } else if front && q {
             Cow::Borrowed(SIDE_HALVES)
         } else {
-            Cow::Owned(plain(count - usize::from(q), slices, q))
+            Cow::Owned(plain(count - usize::from(q && !folded), slices, q && !folded))
         }));
     }
     let recurrent = geom.recurrent().count();

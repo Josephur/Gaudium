@@ -20,13 +20,16 @@
 //! Test code is a `#[cfg(test)]` item, a file whose name ends in `tests.rs`, and everything
 //! under a `tests` directory.
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 #[path = "support/source_literals.rs"]
 mod source_literals;
 use source_literals::{is_env_name, is_ident, is_project_name, is_test_file, literals, source_files};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// The variable to set to `1` to rewrite the help block of `docs/reference.md` from the binary.
 const UPDATE_VAR: &str = "GAUDIUM_UPDATE_REFERENCE";
@@ -157,7 +160,7 @@ fn scan_sources(manifest: &Path) -> Found {
 }
 
 fn help_text() -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .arg("--help-all")
         .output()
         .expect("gaudium --help-all runs");

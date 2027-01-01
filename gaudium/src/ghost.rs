@@ -79,7 +79,7 @@ mod tests {
     use super::*;
 
     /// Today's window: the narrowest of the width, the accept cap, the room left and the block's
-    /// draft rows (the laws only bound it; this pins the current choice).
+    /// draft rows.
     #[test]
     fn rows_is_the_narrowest_bound() {
         assert_eq!(rows(15, 15, 100, 16), 15);

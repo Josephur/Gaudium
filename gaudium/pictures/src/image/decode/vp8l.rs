@@ -1083,63 +1083,57 @@ pub(super) fn decode_alpha_plane(
 mod tests {
     use super::*;
 
-    macro_rules! fixture {
-        ($name:literal) => {
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../tests/data/vision/webp/",
-                $name
-            ))
-        };
+    fn fixture(name: &str) -> Vec<u8> {
+        super::super::vision_fixture("webp", name)
     }
 
     /// Simple lossless fixtures with the FNV-1a 64 hash of the RGB bytes the reference image
     /// library returns (from `tests/data/vision/webp/make_fixtures.py`).
-    const FIXTURES: &[(&str, &[u8], u64)] = &[
-        ("ll_1x1", fixture!("ll_1x1.webp"), 0x2d44_3218_9add_adc3),
+    const FIXTURES: &[(&str, &str, u64)] = &[
+        ("ll_1x1", "ll_1x1.webp", 0x2d44_3218_9add_adc3),
         (
             "ll_pal2_33x9",
-            fixture!("ll_pal2_33x9.webp"),
+            "ll_pal2_33x9.webp",
             0xb099_2b46_5515_a2ba,
         ),
         (
             "ll_pal4_33x9",
-            fixture!("ll_pal4_33x9.webp"),
+            "ll_pal4_33x9.webp",
             0x3d44_c106_9b1a_fb12,
         ),
         (
             "ll_pal16_33x9",
-            fixture!("ll_pal16_33x9.webp"),
+            "ll_pal16_33x9.webp",
             0xd5e9_c298_1acc_7450,
         ),
         (
             "ll_pal40_33x9",
-            fixture!("ll_pal40_33x9.webp"),
+            "ll_pal40_33x9.webp",
             0xc914_8f8c_2fbd_b7a3,
         ),
         (
             "ll_photo_40x30",
-            fixture!("ll_photo_40x30.webp"),
+            "ll_photo_40x30.webp",
             0x3c28_6988_ced3_01a8,
         ),
         (
             "ll_synth_a",
-            fixture!("ll_synth_a.webp"),
+            "ll_synth_a.webp",
             0x45f8_3599_480c_c6ca,
         ),
         (
             "ll_synth_b",
-            fixture!("ll_synth_b.webp"),
+            "ll_synth_b.webp",
             0x6b32_e363_e5cc_0002,
         ),
         (
             "ll_synth_c",
-            fixture!("ll_synth_c.webp"),
+            "ll_synth_c.webp",
             0x8ec6_a3da_f0a9_e1fc,
         ),
         (
             "ll_tiles_45x35",
-            fixture!("ll_tiles_45x35.webp"),
+            "ll_tiles_45x35.webp",
             0x68c7_b32e_1845_ea16,
         ),
     ];
@@ -1170,8 +1164,9 @@ mod tests {
     #[test]
     fn images_decode_to_the_reference_pixels() {
         for &(name, file, hash) in FIXTURES {
+            let raw = fixture(file);
             let (width, height, pixels) =
-                decode(bitstream(file), &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
+                decode(bitstream(&raw), &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(pixels.len(), width * height, "{name}");
             assert_eq!(fnv1a(&rgb(&pixels)), hash, "{name}");
         }
@@ -1179,7 +1174,8 @@ mod tests {
 
     #[test]
     fn alpha_channel_is_decoded_with_the_colours() {
-        let data = bitstream(fixture!("ll_photo_alpha_31x16.webp"));
+        let raw = fixture("ll_photo_alpha_31x16.webp");
+        let data = bitstream(&raw);
         let (width, height, pixels) = decode(data, &LIMITS).unwrap();
         assert_eq!((width, height), (31, 16));
         assert_eq!(read_header(data), Some((31, 16, true)));
@@ -1192,7 +1188,8 @@ mod tests {
 
     #[test]
     fn header_is_checked() {
-        let good = bitstream(FIXTURES[5].1);
+        let raw = fixture(FIXTURES[5].1);
+        let good = bitstream(&raw);
         assert_eq!(read_header(good), Some((40, 30, false)));
         assert_eq!(read_header(&good[..4]), None);
         let mut bad = good.to_vec();
@@ -1215,7 +1212,8 @@ mod tests {
 
     #[test]
     fn image_over_the_limit_is_refused() {
-        let good = bitstream(FIXTURES[5].1);
+        let raw = fixture(FIXTURES[5].1);
+        let good = bitstream(&raw);
         let exact = DecodeLimits {
             max_pixels: 40 * 30,
         };
@@ -1230,9 +1228,10 @@ mod tests {
     #[test]
     fn truncated_images_are_refused() {
         for &(name, file, _) in FIXTURES {
-            let data = bitstream(file);
+            let raw = fixture(file);
+            let data = bitstream(&raw);
             // the chunk may end with a padding byte the stream does not use
-            let used = data.len() - (file[16] & 1) as usize;
+            let used = data.len() - (raw[16] & 1) as usize;
             for cut in 0..used {
                 let result = decode(&data[..cut], &LIMITS);
                 // a stream of under 8 bytes is read as 8 bytes, zero filled; every longer one
@@ -1257,8 +1256,9 @@ mod tests {
             max_pixels: 1 << 16,
         };
         for &(_, file, _) in FIXTURES {
+            let raw = fixture(file);
             for round in 0..600 {
-                let mut data = bitstream(file).to_vec();
+                let mut data = bitstream(&raw).to_vec();
                 for _ in 0..1 + round % 4 {
                     let at = next() % data.len();
                     data[at] = if round % 2 == 0 {
