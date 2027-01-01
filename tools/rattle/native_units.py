@@ -40,7 +40,13 @@ SECONDS = 120  # for one test
 # A line of the compiler's test list, as `list_of` of its compiler/cli/rattle/src/testing.rt writes it.
 # The bytes are matched as they are: reading them as text would turn a bare CR into a line end.
 LISTED = re.compile(rb"([0-9a-f]{16}) ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)(?: (ignored)| (panics) ((?:[0-9a-f]{2})*))?")
-WITH_MESSAGE = "a #[should_panic] with an expected message is not supported yet (step 4 of #1298)"
+# How OpenRattle's std panic hook and core::panicking write a panic on standard error,
+# extracted by the same rule as OpenRattle's bazel/run_tests.sh.
+PANIC_HEADER = rb"(?:thread '[^\n]*' )?panicked(?:: | at [^\n]*:\n)"
+PANIC_LINE = re.compile(rb"(?:\A|\n)" + PANIC_HEADER)
+PANIC_ANY = re.compile(PANIC_HEADER)
+HEX_DIGITS = set("0123456789abcdefABCDEF")
+SIMPLE_ESCAPES = {"0": 0, "n": 10, "r": 13, "t": 9, "\\": 92, "'": 39, '"': 34}
 # How a test process ends, by the compiler's bazel/harness/protocol.rt and bazel/run_tests.sh. A plain
 # exit with 0 is no pass: the test ended its process before the harness could report.
 PASSED = "passed"
@@ -53,6 +59,175 @@ class Test(NamedTuple):
     key: str
     name: str
     ending: str  # "", "panics" or "ignored"
+    message: bytes = b""
+
+
+def expectation(test):
+    return ("panics", test.message) if test.ending == "panics" and test.message else test.ending
+
+
+def describe_expectation(value):
+    if isinstance(value, tuple):
+        kind, message = value
+        try:
+            shown = repr(message.decode("utf-8"))
+        except UnicodeDecodeError:
+            shown = f"0x{message.hex()}"
+        return f"{kind} ({shown})"
+    return value or "to run"
+
+
+def panic_message(stderr):
+    """Return the panic payload bytes from standard error, following bazel/run_tests.sh."""
+    body = stderr[:-1] if stderr.endswith(b"\n") else stderr
+    if matches := list(PANIC_LINE.finditer(body)):
+        return body[matches[-1].end():]
+    if first := PANIC_ANY.search(body):
+        return body[first.end():]
+    return b""
+
+
+def parse_rust_string(text, start):
+    """Parse a Rust string literal (`"..."` or `r#*"..."#*`) starting at `start`.
+
+    Returns `(decoded_bytes, next_index)` or `None` if malformed or suffixed.
+    """
+    n = len(text)
+    if text[start:start + 1] == "r":
+        hashes = 0
+        at = start + 1
+        while at < n and text[at] == "#":
+            hashes += 1
+            at += 1
+        if at >= n or text[at] != '"':
+            return None
+        closer = '"' + "#" * hashes
+        end = text.find(closer, at + 1)
+        if end < 0:
+            return None
+        after = end + len(closer)
+        if after < n and (text[after].isalnum() or text[after] == "_"):
+            return None
+        raw = text[at + 1:end]
+        if "\r" in raw.replace("\r\n", ""):
+            return None
+        return raw.replace("\r\n", "\n").encode("utf-8"), after
+
+    if text[start:start + 1] != '"':
+        return None
+    out = bytearray()
+    at = start + 1
+    while at < n:
+        ch = text[at]
+        if ch == '"':
+            after = at + 1
+            if after < n and (text[after].isalnum() or text[after] == "_"):
+                return None
+            return bytes(out), after
+        if ch == "\r":
+            if text[at + 1:at + 2] != "\n":
+                return None
+            out.append(10)
+            at += 2
+            continue
+        if ch != "\\":
+            out.extend(ch.encode("utf-8"))
+            at += 1
+            continue
+        if at + 1 >= n:
+            return None
+        esc = text[at + 1]
+        if esc in SIMPLE_ESCAPES:
+            out.append(SIMPLE_ESCAPES[esc])
+            at += 2
+        elif esc == "\n" or (esc == "\r" and text[at + 2:at + 3] == "\n"):
+            at += 3 if esc == "\r" else 2
+            while at < n and text[at] in " \t\n\r":
+                if text[at] == "\r" and text[at + 1:at + 2] != "\n":
+                    return None
+                at += 1
+        elif esc == "x":
+            hh = text[at + 2:at + 4]
+            if len(hh) != 2 or not set(hh) <= HEX_DIGITS:
+                return None
+            byte = int(hh, 16)
+            if byte > 0x7F:
+                return None
+            out.append(byte)
+            at += 4
+        elif esc == "u" and text[at + 2:at + 3] == "{":
+            close = text.find("}", at + 3)
+            if close < 0:
+                return None
+            inner = text[at + 3:close]
+            digits = inner.replace("_", "")
+            if inner.startswith("_") or not (1 <= len(digits) <= 6) or not set(digits) <= HEX_DIGITS:
+                return None
+            code = int(digits, 16)
+            if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+                return None
+            out.extend(chr(code).encode("utf-8"))
+            at = close + 1
+        else:
+            return None
+    return None
+
+
+def parse_should_panic(text):
+    """Parse `#[should_panic]`, `#[should_panic = "..."]` or `#[should_panic(expected = "...")]`."""
+    tokens = []
+    at, n = 0, len(text)
+    while at < n:
+        ch = text[at]
+        if ch in " \t\n":
+            at += 1
+        elif ch == "\r":
+            if text[at + 1:at + 2] != "\n":
+                return None
+            at += 2
+        elif text[at:at + 2] == "//":
+            end = text.find("\n", at + 2)
+            at = n if end < 0 else end + 1
+        elif text[at:at + 2] == "/*":
+            depth = 1
+            at += 2
+            while at < n and depth > 0:
+                if text[at:at + 2] == "/*":
+                    depth += 1
+                    at += 2
+                elif text[at:at + 2] == "*/":
+                    depth -= 1
+                    at += 2
+                else:
+                    at += 1
+            if depth != 0:
+                return None
+        elif ch == '"' or (ch == "r" and re.match(r'r#*"', text[at:])):
+            parsed = parse_rust_string(text, at)
+            if parsed is None:
+                return None
+            value, at = parsed
+            tokens.append(("str", value))
+        elif ch.isalpha() or ch == "_":
+            end = at + 1
+            while end < n and (text[end].isalnum() or text[end] == "_"):
+                end += 1
+            tokens.append(text[at:end])
+            at = end
+        elif ch in "#[]()=,":
+            tokens.append(ch)
+            at += 1
+        else:
+            return None
+    if tokens == ["#", "[", "should_panic", "]"]:
+        return b""
+    if len(tokens) == 6 and tokens[:4] == ["#", "[", "should_panic", "="] \
+            and isinstance(tokens[4], tuple) and tokens[5] == "]":
+        return tokens[4][1]
+    if len(tokens) >= 9 and tokens[:6] == ["#", "[", "should_panic", "(", "expected", "="] \
+            and isinstance(tokens[6], tuple) and tokens[7:] in ([")", "]"], [",", ")", "]"]):
+        return tokens[6][1]
+    return None
 
 
 def plan(crate):
@@ -74,9 +249,7 @@ def read_list(data):
         if not (entry := LISTED.fullmatch(line)):
             raise identity.IdentityError(f"the compiler's test list has an unknown entry: {line!r}")
         key, name, ignored, panics, message = (field.decode() for field in entry.groups(default=b""))
-        if message:
-            raise identity.IdentityError(f"{name}: {WITH_MESSAGE}")
-        tests.append(Test(key, name, ignored or panics))
+        tests.append(Test(key, name, ignored or panics, bytes.fromhex(message)))
     for field in ("key", "name"):
         for value, count in Counter(getattr(test, field) for test in tests).most_common(1):
             if count > 1:
@@ -122,9 +295,10 @@ def source_tests(entry, crate):
                         named = text_of(source, offsets[at], offsets[end - 1])
                     elif attribute[:1] == ["path"]:
                         named = text_of(source, offsets[at], offsets[end - 1])
+                    elif "should_panic" in attribute:
+                        panics.append(source[offsets[at]:offsets[end - 1] + 1])
                     is_test |= attribute == ["test"]
                     ignored |= attribute[:1] == ["ignore"]
-                    panics += attribute if attribute[:1] == ["should_panic"] else []
                     at = end
                 if words[at:at + 1] == ["pub"]:
                     at = native_source.end_group(words, at + 1) if words[at + 1] == "(" else at + 1
@@ -137,9 +311,15 @@ def source_tests(entry, crate):
                         name = f"{module}::{words[at + 1]}"
                         if name in found:
                             refuse(path, f"{name} is a #[test] twice")
-                        if not ignored and len(panics) > 1:
-                            refuse(path, f"{name}: {WITH_MESSAGE}")
-                        found[name] = "ignored" if ignored else "panics" if panics else ""
+                        if len(panics) > 1:
+                            refuse(path, f"{name}: more than one #[should_panic]")
+                        message = b""
+                        if panics:
+                            parsed = parse_should_panic(panics[0])
+                            if parsed is None:
+                                refuse(path, f"{name}: cannot read {panics[0]}")
+                            message = parsed
+                        found[name] = "ignored" if ignored else ("panics", message) if message else "panics" if panics else ""
                     while at < stop and words[at] not in ("{", ";"):
                         at = native_source.end_group(words, at) if words[at] in ("(", "[") else at + 1
                     at = native_source.end_group(words, at) if words[at:at + 1] == ["{"] else at + 1
@@ -167,21 +347,26 @@ def source_tests(entry, crate):
 
 def run_test(program, test, cwd, env, seconds=SECONDS):
     """Run one test in a process of its own. Return how it ended and what it printed."""
-    with tempfile.TemporaryFile() as output:
+    with tempfile.TemporaryFile() as out_file, tempfile.TemporaryFile() as err_file:
         process = subprocess.Popen([program, test.key], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                                   stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+                                   stdout=out_file, stderr=err_file, start_new_session=True)
         try:
             status = process.wait(seconds)
         except subprocess.TimeoutExpired:
             status = None
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-        output.seek(0)
-        printed = output.read()
+        out_file.seek(0)
+        err_file.seek(0)
+        stdout, stderr = out_file.read(), err_file.read()
     ending = ENDINGS.get(status, f"ended with status {status}")
     if test.ending == "panics":
-        ending = {PASSED: "did not panic", PANICKED: PASSED}.get(ending, ending)
-    return ending, printed.decode(errors="replace")
+        if ending == PASSED:
+            ending = "did not panic"
+        elif ending == PANICKED:
+            ending = PASSED if not test.message or test.message in panic_message(stderr) \
+                else "panicked without the expected message"
+    return ending, (stdout + stderr).decode(errors="replace")
 
 
 def known_failures(expected):
@@ -196,7 +381,7 @@ def check_list(expected, tests, in_source):
     compiler alone marks would drop out of the run unseen.
     """
     left_out = {name for group in expected.get("left_out", ()) for name in group["tests"]}
-    listed = {test.name: test.ending for test in tests}
+    listed = {test.name: expectation(test) for test in tests}
     missing = set(in_source) - set(listed)
     for name in sorted(missing - left_out):
         yield f"{name} is a #[test] in the sources, and the compiler did not list it"
@@ -206,8 +391,8 @@ def check_list(expected, tests, in_source):
         yield f"{name} is in the compiler's list, and it is no #[test] in the sources"
     for name in sorted(set(listed) & set(in_source)):
         if listed[name] != in_source[name]:
-            yield (f"{name} is {listed[name] or 'to run'} in the compiler's list and "
-                   f"{in_source[name] or 'to run'} in the sources")
+            yield (f"{name} is {describe_expectation(listed[name])} in the compiler's list and "
+                   f"{describe_expectation(in_source[name])} in the sources")
 
 
 def judge(expected, results):
