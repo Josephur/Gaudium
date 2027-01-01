@@ -74,7 +74,10 @@ The screen also warns if the chosen size leaves too little room for image input.
 The field rounds up to a multiple of 4,096 tokens within the entry's limit. Applying a new size needs
 the same access as **Add model**, restarts the supervised server and saves the size for later starts.
 **Parallel slots** is how many replies run at once. The slots share the context evenly, and the screen shows
-the tokens each one gets and the largest number that fits. **Images** chooses whether the model reads images, and
+the tokens each one gets and the largest number that fits. **Default draft tokens** chooses the model's `--draft-tokens`
+default right below the slots (**As started**, `auto`, `off`, an exact count or `at most <n>` within the planned drafter's
+range, or disabled with the reason when the selected drafter or slot count runs without speculation; per-request
+`gaudium_draft_tokens` still overrides it). **Images** chooses whether the model reads images, and
 whether the card or the server's processor does it. **Kept prompt positions** chooses `--prefix-cache` for that model
 (**Automatic** up to the default 8, **Off**, or an explicit **Number**, with the plan showing how many fit beside the context,
 slots and images and refusing an explicit count above what fits). For a model with Qwen4's per-layer lookup table,

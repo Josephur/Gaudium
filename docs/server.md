@@ -534,7 +534,7 @@ assistant checkpoints.
 |---|---|
 | Start | `--draft-tokens <n>` for every model with a drafter, `--draft-tokens <id>=<n>` for one (repeatable). A number that a served drafter cannot do ends the start with the allowed range |
 | Request | `gaudium_draft_tokens` on every endpoint that writes text |
-| Web page | "drafts" beside the message box and in Settings, Replies (`ui.md` 3.2) |
+| Web page | **Default draft tokens** beside **Parallel slots** on **Engine & Model** (the model's `--draft-tokens` default), and "drafts" beside the message box and in Settings, Replies (`ui.md` 3.2) for one request |
 
 `<n>` is `auto`, `off`, a number, or `max:` and a number. `auto` is the default: the engine picks the
 number of each step from how many drafts were right and how long the steps took. A plain number is used
@@ -737,21 +737,23 @@ repeats itself ends at `--max-new`.
   Only the server assigns IDs. It ignores a `change` sent with a new edit. Undo works once, even after an identical
   save, and only until the next edit of any model. If a load fails, the page asks for undo only when it received
   the ID. If the restart lost that reply, the page asks you to check the current settings.
-- Slots, images, kept prompt positions and Qwen4's lookup table go beside the context: `set_context`, `set_formats` and
-  `select_head` take `slots` (any number that fits, the parallel slots that share the context), `images` (`on`: on the card,
-  `host`: on the server's processor, `off`), `kept` (`"auto"`, `"off"` or a whole number of kept prompt positions on the card,
-  replacing `--prefix-cache` for that model) and `ple` (`"auto"`, `"ram"`, `"nvme"` or `"hbm"` for `--ple-tier` on a model that
-  has a Qwen4 per-layer lookup table). With any of them `context` must be there too, because they are planned from the same
-  memory. Left out keeps what was chosen before, `null` goes back to `--parallel`, `--model-vision`, `--prefix-cache` and
-  `--ple-tier` / `--model-ple-tier` of the start. They never change a format: a choice that does not fit is refused with the
-  reason, and images or an explicit kept-position count asked for on the screen are never left out silently. `context_limits`
-  and `load_options` take all four and answer for them. `load_options` adds `slots` (`value`: chosen, or null; `start`; `most`
-  that the context can be split into; `fits`, the largest number that passes the checks; `reason` for the next one), `vision`
-  (null for a model without images, else `value`, `start` and the `options`, each with the reason it is `refused` for, or null),
-  `kept` (`value`, `start`, `default`, `most`, `fits`, `auto`), `ple` (null for a model without the lookup table, else `value`,
-  `start`, `bytes` and `options`, where `"hbm"` is refused on Direct with its reason) and `cacheRam` (read-only `budget`, `used`,
-  `entries` and `named` for the server-wide `--cache-ram` store). A profile of `setup` has the choices as `slotsSet`,
-  `imagesSet`, `keptStart`, `keptSet` and `pleSet`.
+- Slots, default draft tokens, images, kept prompt positions and Qwen4's lookup table go beside the context: `set_context`,
+  `set_formats` and `select_head` take `slots` (any number that fits, the parallel slots that share the context), `drafts`
+  (`"auto"`, `"off"`, a number or `"max:<n>"`, replacing `--draft-tokens` for that model), `images` (`on`: on the card, `host`:
+  on the server's processor, `off`), `kept` (`"auto"`, `"off"` or a whole number of kept prompt positions on the card, replacing
+  `--prefix-cache` for that model) and `ple` (`"auto"`, `"ram"`, `"nvme"` or `"hbm"` for `--ple-tier` on a model that has a Qwen4
+  per-layer lookup table). With any of them `context` must be there too, because they travel in one room record. Left out keeps
+  what was chosen before, `null` goes back to `--parallel`, `--draft-tokens`, `--model-vision`, `--prefix-cache` and `--ple-tier`
+  / `--model-ple-tier` of the start. They never change a format: a choice that does not fit or that the planned drafter cannot do
+  is refused with the reason, and images or an explicit kept-position count asked for on the screen are never left out silently.
+  `context_limits` and `load_options` take all five and answer for them. `load_options` adds `slots` (`value`: chosen, or null;
+  `start`; `most` that the context can be split into; `fits`, the largest number that passes the checks; `reason` for the next
+  one), `draftTokens` (null for embeddings, else `value`, `start`, `max`, `drafter`, `widths`, `sampled`, `lookup`, `reason` and
+  `refused`), `vision` (null for a model without images, else `value`, `start` and the `options`, each with the reason it is
+  `refused` for, or null), `kept` (`value`, `start`, `default`, `most`, `fits`, `auto`), `ple` (null for a model without the
+  lookup table, else `value`, `start`, `bytes` and `options`, where `"hbm"` is refused on Direct with its reason) and `cacheRam`
+  (read-only `budget`, `used`, `entries` and `named` for the server-wide `--cache-ram` store). A profile of `setup` has the
+  choices as `slotsSet`, `imagesSet`, `keptStart`, `keptSet`, `pleSet`, `draftsStart` and `draftsSet`.
 - The restart of `set_formats`, `set_context`, `select_head` or `register` loads the model of the change by itself, once,
   also when the page that asked is gone. `disabled_taps` and `client` mean what they mean for `load`.
 - With a model registry, every other start loads the model that a person loaded last with the button of the page, with

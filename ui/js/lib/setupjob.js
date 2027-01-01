@@ -44,7 +44,8 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
 
   const sameRoom = (row, room) => row.slotsSet === room.slots && row.imagesSet === room.images
     && (room.kept === undefined || row.keptSet === room.kept)
-    && (room.ple === undefined || (row.pleSet ?? null) === room.ple);
+    && (room.ple === undefined || (row.pleSet ?? null) === room.ple)
+    && (room.drafts === undefined || (row.draftsSet ?? null) === room.drafts);
 
   // Does the server run with what the plan asked for?
   async function applied(plan, now) {
@@ -58,7 +59,9 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
     if (!row) return 'The server refused this model and kept its earlier configuration.';
     if (plan.context && row.context !== plan.context) return 'The server could not start with this context. It kept its earlier configuration.';
     if (plan.room && !sameRoom(row, plan.room)) {
-      const tiers = plan.room.kept !== undefined && row.keptSet !== plan.room.kept || plan.room.ple !== undefined && (row.pleSet ?? null) !== plan.room.ple;
+      const tiers = plan.room.kept !== undefined && row.keptSet !== plan.room.kept
+        || plan.room.ple !== undefined && (row.pleSet ?? null) !== plan.room.ple
+        || plan.room.drafts !== undefined && (row.draftsSet ?? null) !== plan.room.drafts;
       return `The server could not start with these ${tiers ? 'load settings' : 'slots and images'}. It kept its earlier configuration.`;
     }
     if (plan.formats && !sameFormats(row.formats, plan.formats)) return `The server could not start with these formats. It kept its earlier configuration.${row.formatsLost ? ' ' + row.formatsLost : ''}`;
