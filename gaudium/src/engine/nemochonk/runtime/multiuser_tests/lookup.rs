@@ -250,22 +250,24 @@ fn wide_lookup_respects_per_request_limits_and_k0() {
 
 #[test]
 fn lookup_max_rejects_a_short_stage_before_any_work() {
-    let (mut cluster, seen) = cards::cards(fast(1, true, LaneSpread::Off, CACHE_FMT_BF16), 4);
-    cluster.members[1].spec.max_step_rows = 15;
-    let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, TILE_ROWS, 4).with_builtin_mtp(3, 15);
-    let job = LaneJob {
-        id: 0,
-        prompt: vec![1, 2],
-        params: GenParams::default(),
-        images: None,
-        audio: None,
-        cancel: Arc::default(),
-        out: Box::new(|_| panic!("work started before row admission")),
-    };
-    let error = serve_pipelined(&mut cluster, &mut NullDrafter, cfg, vec![job]).unwrap_err();
-    assert!(error.contains("GAUDIUM_NEMO_LOOKUP_MAX=15"));
-    cluster.close_all().unwrap();
-    assert!(seen.order.lock().unwrap().is_empty());
+    for (rows, lookup) in [(15, 15), (0, 0)] {
+        let (mut cluster, seen) = cards::cards(fast(1, true, LaneSpread::Off, CACHE_FMT_BF16), 4);
+        cluster.members[1].spec.max_step_rows = rows;
+        let cfg = SchedulerConfig::for_cluster(1, MAX_CTX, TILE_ROWS, 4).with_builtin_mtp(3, lookup);
+        let job = LaneJob {
+            id: 0,
+            prompt: vec![1, 2],
+            params: GenParams::default(),
+            images: None,
+            audio: None,
+            cancel: Arc::default(),
+            out: Box::new(|_| panic!("work started before row admission")),
+        };
+        let error = serve_pipelined(&mut cluster, &mut NullDrafter, cfg, vec![job]).unwrap_err();
+        assert!(error.contains(&format!("GAUDIUM_NEMO_LOOKUP_MAX={lookup}")));
+        cluster.close_all().unwrap();
+        assert!(seen.order.lock().unwrap().is_empty());
+    }
 }
 
 /// Equal prompts and seeds keep all lanes at the same verify depth. Measure

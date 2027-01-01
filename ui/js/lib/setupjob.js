@@ -75,8 +75,9 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
   // again the server is asked whether it is there already. Resolves with the new server process.
   async function configure(plan) {
     let base = plan.instance, lost = false, sent = 0;
-    const change = () => (plan.undo ? api.change('undo', { id: plan.target, change: plan.change, disabled_taps: plan.disabled }) : plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled })
-      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled,
+    const views = plan.views !== undefined ? { live_views: plan.views } : {};
+    const change = () => (plan.undo ? api.change('undo', { id: plan.target, change: plan.change, disabled_taps: plan.disabled, ...views }) : plan.register ? api.change('register', { ...plan.register, disabled_taps: plan.disabled, ...views })
+      : api.change(plan.head ? 'select_head' : plan.formats ? 'set_formats' : 'set_context', { id: plan.target, disabled_taps: plan.disabled, ...views,
         ...(plan.head && { head: plan.head, create: !!plan.create }), ...(plan.context && { context: plan.context }), ...plan.room, ...(plan.formats && { formats: plan.formats }) }));
     tell({ step: 'Checking the configuration…' });
     await hold(async () => {
@@ -122,7 +123,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
       // (a record of a load that is over says nothing about the one that is wanted)
       const follow = own && own.by === 'screen' && own.model === target && (own.active || own.error || now.state === 'ready' && now.resident === target);
       if (!follow) {
-        const { status } = await hold(() => api.load(target, plan.disabled), true);
+        const { status } = await hold(() => api.load(target, plan.disabled, ...(plan.views !== undefined ? [plan.views] : [])), true);
         if (status) onEngine(status);
       }
       let away = false, quiet = 0;
@@ -169,7 +170,7 @@ export function setupJobs({ api, onChange = () => {}, onEngine = () => {}, pause
         const was = size ? `${tokens(earlier.context)} tokens` : 'its earlier settings';
         tell({ step: `This ${size ? 'size' : 'choice'} did not load. Going back to ${was}…` });
         try {
-          const old = { target: plan.target, label: plan.label, instance: plan.instance, edits: plan.edits, change: plan.change, undo: true, disabled: earlier.disabled, context: earlier.context,
+          const old = { target: plan.target, label: plan.label, instance: plan.instance, edits: plan.edits, change: plan.change, undo: true, disabled: earlier.disabled, ...(earlier.views !== undefined && { views: earlier.views }), context: earlier.context,
             formats: earlier.formats, room: earlier.room, head: plan.head ? earlier.head : undefined };
           await configure(old); await load(old, true);
           error += ` The model is back at ${was}.`;

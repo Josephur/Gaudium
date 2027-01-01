@@ -41,6 +41,7 @@ const LOOKED_AT: &[(&str, &str)] = &[
     ("moe_wave", "one build stores, another loads"),
     ("nc_wave_plan", "one build stores, another loads"),
     ("nc_wave_plan", "COUNT writes hist and the separate SUM launch reads it into a distinct prefix buffer"),
+    ("qsa_gather_split", "one build stores, another loads"),
     ("qsa_prep", "takes the keys of its pass from their source, older ones from the cache"),
     ("samp", "one build stores, another loads"),
     ("v2_act_ops", "one build stores, another loads"),

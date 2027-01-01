@@ -11,7 +11,7 @@
 //! its last program left its rows ([`StepPlanes`]).
 use super::observer::{self, lanes::LaneObserver};
 use super::source::{own_planes, Planes};
-use super::{DirectPlan, Lanes, TapSource, VerifiedArcs, View, Workspace};
+use super::{check_live_radar_caps, DirectPlan, KeyViews, Lanes, TapSource, VerifiedArcs, View, Workspace};
 use crate::nic::{
     cores::SharedLink,
     insight::InsightTap,
@@ -245,7 +245,13 @@ impl LaneTaps {
         }
         let (mut keys, own) = own_planes(&plan, source)?;
         if let Some(unit) = plan.radar_unit() {
-            keys.extend(source.staged_keys(unit)?);
+            match (source.staged_keys(unit)?, source.staged_key_steps(unit)?) {
+                (Some(rows), steps) => keys.push(KeyViews { rows, steps }),
+                (None, None) => {}
+                (None, Some(_)) => {
+                    return Err("Direct NIC staged key steps without staged key rows".into());
+                }
+            }
         }
         let mut shared = BTreeMap::new();
         for shape @ (n, each) in source.sets(count as u32) {
@@ -274,6 +280,7 @@ impl LaneTaps {
         let copies = Arc::new(AtomicU64::new(0));
         let radar = placed.radar.map(|geo| {
             let link = SharedLink::open(fd, fw::ARC_RADAR, fw::ROLE_RADAR)?;
+            check_live_radar_caps(&geo.setup.shape, link.caps())?;
             Ok::<_, String>((Radar::start(geo, link.core(), Arc::clone(&copies))?, link))
         });
         let reader = placed.probes.map(|(setup, set)| {

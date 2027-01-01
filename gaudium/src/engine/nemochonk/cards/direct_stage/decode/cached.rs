@@ -2,6 +2,10 @@
 
 use super::*;
 
+/// Above this lane count, prewarm only lane 0's steady decode/verify widths so the 32,768-page
+/// command pool leaves room for active packed groups and prompt tiles until Lane-as-Data (#1296).
+const PREWARM_ALL_LANES_MAX: usize = 4;
+
 // TODO(proof #1217): every bucket keeps lane zero's steady steps, without warming permutations of packed lanes.
 pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl Iterator<Item = (usize, u32, u32)> + '_ {
     let primary = buckets.iter().enumerate().flat_map(move |(i, &bucket)| {
@@ -13,7 +17,7 @@ pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl 
             .flat_map(move |w| (1..lanes).map(move |lane| (lane, bucket, w)))
     });
     primary.chain(others).filter(move |&(lane, _, width)| {
-        lanes <= PACKED_MAX_LANES || (lane == 0 && matches!(width, 1 | 4))
+        lanes <= PREWARM_ALL_LANES_MAX || (lane == 0 && matches!(width, 1 | 4))
     })
 }
 
@@ -21,9 +25,9 @@ pub(super) fn hot_shapes(lanes: usize, buckets: &[u32], max_width: u32) -> impl 
 fn parallel_prewarm_keeps_the_single_user_verify_and_decode_keys() {
     let buckets = [512, 2048, 8192, 16384].map(|n| ctx_bucket_for(n, 262144).unwrap());
     let one = hot_shapes(1, &buckets, 8).collect::<Vec<_>>();
-    for lanes in 2..=16 {
+    for lanes in [2usize, 3, 4, 5, 8, 16, 24, 32] {
         let keys = hot_shapes(lanes, &buckets, 16).take(DEFAULT_CACHE_CAPACITY).collect::<Vec<_>>();
-        if lanes <= PACKED_MAX_LANES {
+        if lanes <= PREWARM_ALL_LANES_MAX {
             assert!(keys.starts_with(&one));
         } else {
             assert_eq!(keys.len(), 2 * buckets.len());
@@ -152,7 +156,7 @@ impl DirectStageBackend {
                 (0u32, MtpProgramKind::Prime { rows: 2 }),
                 (0u32, MtpProgramKind::Prime { rows: 3 }),
             ];
-            let warm_lanes = if self.arena.lanes > PACKED_MAX_LANES { 1 } else { self.arena.lanes };
+            let warm_lanes = if self.arena.lanes > PREWARM_ALL_LANES_MAX { 1 } else { self.arena.lanes };
             'mtp_outer: for lane in 0..warm_lanes {
                 let extra = if lane == 0 { &buckets[1..] } else { &[] };
                 let chains = extra.iter().map(|&b| (b, mtp_specs[0].1));
@@ -174,7 +178,7 @@ impl DirectStageBackend {
                     if !free_ok {
                         break 'mtp_outer;
                     }
-                    self.ensure_mtp_program(mkey, &[], false)?;
+                    self.ensure_mtp_program(&mkey, &[], false)?;
                     mtp_compiled += 1;
                 }
             }
@@ -295,7 +299,7 @@ impl DirectStageBackend {
         let dags_n = compiled.dags.len();
         let pages = compiled.dags.iter().map(PreparedDag::command_pages).sum::<usize>();
         let nodes = compiled.total_nodes;
-        let target = if self.packed_step_enabled && self.arena.lanes > PACKED_MAX_LANES {
+        let target = if self.packed_step_enabled && self.arena.lanes > PREWARM_ALL_LANES_MAX {
             trunk_page_shares(self.arena.lanes).0
         } else { usize::MAX };
         let gone = Released::default();

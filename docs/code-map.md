@@ -845,6 +845,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `offline.rs`: The command pages of programs, counted on the host: the SDK builds them against an address map made up for it, and nothing reaches a card
 - `pairs.rs`: Two narrow products of one input run together, one on each pair of matrix engines
 - `router_card.rs`: On the card: the router's scores and the experts picked from them, in every width a step, a lane or a prompt tile has
+- `sram_gather.rs`: SRAM-resident half-split gathered sparse attention core for wide Qwen4 prompt tiles (`#687`)
 - `sum.rs`: A product in two halves of its inputs: the halves as matrices of their own (`direct_columns_halves_gaudi2.c`), and the sum of the two FP32 products, rounded to …
 - `window.rs`: The instruction windows of a step, by its launches (`direct_windows`)
 
@@ -1002,7 +1003,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `compile.rs`: Live `DagSession` compilation for packed multi-lane trunk writing programs
 - `layout.rs`: Keys, safety validation, and fixed HBM control slab for packed multi-lane writing steps
 - `mixer.rs`: Packed multi-lane mixer lowering: shared stateless projections run ONCE across all `total_rows`, while stateful GDP recurrence and Sparse MQA indexer+attention …
-- `mod.rs`: Packed multi-lane trunk decode writing step (`M in 2..=4`, `sum(row_count) <= 16`) for `B = 2..8` multi-user NemoChonk Flash-422B and Nano-95B
+- `mod.rs`: Packed multi-lane trunk decode writing step (`M >= 2`, `sum(row_count) <= PACKED_MAX_ROWS`) for arbitrary multi-user NemoChonk Flash-422B and Nano-95B
 - `plan.rs`: Whole-stage packed multi-lane WRITING planner (`M in 2..=4`, `sum(row_count) <= 16`)
 
 ### `gaudium/src/engine/nemochonk/cards/direct_stage/`
@@ -1700,6 +1701,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `qsa_flat_softmax_gaudi2.c`: gaudium_qsa_flat_softmax: the softmax of prompt rows over the first positions of the cache where they lie, in one piece
 - `qsa_flat_values_gaudi2.c`: gaudium_qsa_flat_values: the first positions of a layer's V cache with every K/V head in one piece, so that one matrix product adds a row's values over all of …
 - `qsa_gather_gaudi2.c`: gaudium_qsa_gather: gathered sparse attention core of QSA (Qwen3.8-Flash-Next), step 1 of 4: copy each query row's attended keys / values (its selected 4-token …
+- `qsa_gather_split_gaudi2.c`: Split K / V gathered sparse attention copy for QSA prompt blocks in SRAM
 - `qsa_near_gaudi2.c`: The copy of QSA's gathered attention for a step of few rows (gaudium_qsa_gather puts every row's picked blocks one behind the other, keys and values alike)
 - `qsa_pack_gaudi2.c`: gaudium_qsa_pack: where the softmax of prompt rows (gaudium_qsa_flat_softmax -DPACKED) puts the scores a row picked, so that it takes the exponential of few …
 - `qsa_prep_gaudi2.c`: gaudium_qsa_prep: QSA indexer front end (Qwen3.8-Flash-Next)

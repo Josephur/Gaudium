@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { cacheRamLine, choose, draftClash, contextLine, contextStops, features, keptHelp, losesImages, nearestStop, parseContext, plePart, profiles, setupDraftChoices, setupDraftHelp, slotContext, contextFacts, loadInfo, imagePart, restartWords, roomOf, roomRefused } from '../js/lib/setup.js';
+import { cacheRamLine, choose, draftClash, contextLine, contextStops, features, keptHelp, liveViews, losesImages, nearestStop, parseContext, plePart, profiles, setupDraftChoices, setupDraftHelp, slotContext, contextFacts, loadInfo, imagePart, restartWords, roomOf, roomRefused } from '../js/lib/setup.js';
 import { isDraft, restarting, setupJobs, stopLine, stopTime } from '../js/lib/setupjob.js';
 import { HttpError, STOPPING, UNREACHABLE, isUnreachable, persist, requestJson } from '../js/lib/net.js';
 import { ENGINE_READS, readEngine, stopping } from '../js/lib/api.js';
@@ -561,4 +561,55 @@ test('default draft tokens follow the start, adapt to slots and drafter, and tra
   s.refuse = () => ''; s.deaf = true;
   await s.jobs.start({ ...plan });
   assert.match(s.jobs.get().error, /could not start with these load settings/);
+});
+
+// ---------------------------------------------------------------------------------------------- live views & feature reasons
+test('unavailable NIC features and per-model live views stay visible with their reasons and changed state', () => {
+  const row = {
+    taps: 5,
+    disabled: 4,
+    tapWhy: [null, 'The server was started without --observatory.', null],
+    views: 5,
+    viewsOn: 4,
+    viewsStart: 0,
+    viewWhy: [null, 'This model is loaded without a drafter.', null],
+  };
+  assert.deepEqual(features(row, row.disabled, 7).map((f) => [f.label, f.available, f.on, f.why]), [
+    ['Context radar', true, true, ''],
+    ['Observatory', false, false, 'The server was started without --observatory.'],
+    ['Mind reader', true, false, ''],
+  ]);
+  assert.deepEqual(liveViews(row).map((v) => [v.label, v.available, v.on, v.changed, v.why]), [
+    ['Brain Scan X-Ray', true, false, false, ''],
+    ['Ghost drafts', false, false, false, 'This model is loaded without a drafter.'],
+    ['Interactive interfaces (A2UI)', true, true, true, ''],
+  ]);
+  assert.deepEqual(liveViews(row, 1).map((v) => [v.bit, v.on, v.changed]), [
+    [1, true, true],
+    [2, false, false],
+    [4, false, false],
+  ]);
+  assert.deepEqual(liveViews({ taps: 7 }), [], 'an older server sends no live views mask');
+});
+
+test('setupJobs forwards live_views on load, configure and undo rollback when present', async () => {
+  const s = server({ refuse: (m, ctx) => (ctx > 8192 ? 'too large' : '') });
+  const origLoad = s.api.load;
+  s.api.load = async (model, disabled, live_views) => {
+    const res = await origLoad(model, disabled);
+    if (live_views !== undefined) s.posts.at(-1).push(live_views);
+    return res;
+  };
+  await s.jobs.start({ ...planB, views: 5 });
+  assert.equal(s.jobs.get().ended, 'ok', s.jobs.get().error);
+  assert.deepEqual(s.posts, [['load', 'B', 0, 5]]);
+
+  s.posts = [];
+  await s.jobs.start({ ...planB, views: 5, context: 1048576, earlier: { context: 8192, disabled: 0, views: 4 } });
+  assert.equal(s.jobs.get().ended, 'error');
+  assert.equal(s.posts[0][0], 'set_context');
+  assert.equal(s.posts[0][1].live_views, 5);
+  const undo = s.posts.find((p) => p[0] === 'undo');
+  assert.equal(undo[1].live_views, 4);
+  assert.deepEqual(s.posts.at(-1), ['load', 'B', 0, 4]);
 });

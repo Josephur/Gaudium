@@ -16,12 +16,16 @@ pub(crate) const DEFAULT_PACKED_CACHE_CAPACITY: usize = 16;
 /// stock shared command pool so packed shape combinations cannot starve prefill/decode/MTP).
 pub(crate) const DEFAULT_PACKED_MAX_COMMAND_PAGES: usize = 8_192;
 
+/// Above this lane count, shift half of the scalar decode share to packed groups so wider
+/// multi-stage loads have command-pool room until Lane-as-Data (#1296).
+const TRUNK_WIDE_SHARE_LANES: usize = 8;
+
 /// Four time-ordered verify groups can exceed the two-group allowance.
 /// Trade one scalar-cache share for packed pages on wider loads.
 // TODO(proof #1217): the two trunk shares sum to 16,384 pages and reserve no memory.
 pub(crate) fn trunk_page_shares(lanes: usize) -> (usize, usize) {
     let share = DEFAULT_PACKED_MAX_COMMAND_PAGES;
-    let extra = if lanes > 2 * super::PACKED_MAX_LANES { share / 2 } else { 0 };
+    let extra = if lanes > TRUNK_WIDE_SHARE_LANES { share / 2 } else { 0 };
     (share - extra, share + extra)
 }
 

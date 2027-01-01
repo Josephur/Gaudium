@@ -67,8 +67,8 @@ fn unrequested_and_unsupported_taps_consume_nothing() {
     let m = example(KvK8v4);
     assert!(DirectPlan::new(m.clone(), 4096, 1, None).unwrap().is_none());
     assert!(super::super::radar_shape(&m, 4096, 1, fw::CAPS).is_err());
-    assert!(DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, None, None, false).is_err());
-    let only = DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, None, None, true).unwrap();
+    assert!(DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, 0, None, None, false).is_err());
+    let only = DirectPlan::from_selection(m.clone(), 4096, Lanes::ONE, None, 0, None, None, true).unwrap();
     assert!(only.observe);
     assert_eq!(only.workspace_hbm_bytes(), 0);
     assert_eq!(only.hbm_bytes(), only.cells_hbm_bytes());
@@ -76,7 +76,7 @@ fn unrequested_and_unsupported_taps_consume_nothing() {
     assert!(only.check_keys(&[]).is_ok());
     assert!(only.names().hidden.is_none() && only.names().query.is_none());
     let set = super::super::probes_shape(&m, Arc::new(probes())).unwrap();
-    let plan = DirectPlan::from_selection(m, 4096, Lanes::ONE, None, Some(set), None, false).unwrap();
+    let plan = DirectPlan::from_selection(m, 4096, Lanes::ONE, None, 0, Some(set), None, false).unwrap();
     assert_eq!(plan.names().hidden.as_deref(), Some("L59_out"));
     assert!(plan.names().query.is_none() && plan.names().kcache.is_none());
     assert!(plan.check_keys(&[]).is_ok());
@@ -94,7 +94,7 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
         );
         assert_eq!(super::super::core_shape(&m, 256).elem, elem as usize);
         let plan =
-            DirectPlan::from_selection(m, 131072, Lanes { count: 2, ..Lanes::ONE }, Some(radar), Some(Arc::new(probes())), None, false)
+            DirectPlan::from_selection(m, 131072, Lanes { count: 2, ..Lanes::ONE }, Some(radar), 0, Some(Arc::new(probes())), None, false)
                 .unwrap();
         assert_eq!(plan.names().query.as_deref(), Some("L51_qb"));
         assert_eq!(plan.names().kcache.as_deref(), Some("L51_kcache"));
@@ -321,7 +321,7 @@ fn the_lines_of_a_watched_load_of_several_lanes_lie_behind_everything_else() {
     let plan = |lanes, radar: bool, asks: bool, observe| {
         let radar = radar.then(|| super::super::radar_shape(&m, 32_768, lanes, 0).unwrap());
         let rows = Lanes { count: lanes, rows: lanes };
-        DirectPlan::from_selection(m.clone(), 32_768, rows, radar, asks.then(|| Arc::new(probes())), None, observe).unwrap()
+        DirectPlan::from_selection(m.clone(), 32_768, rows, radar, 0, asks.then(|| Arc::new(probes())), None, observe).unwrap()
     };
     for lanes in [2, 4, 16] {
         for (radar, asks) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -339,7 +339,7 @@ fn the_lines_of_a_watched_load_of_several_lanes_lie_behind_everything_else() {
         }
     }
     // the reader of one lane takes the rows where they are
-    let one = DirectPlan::from_selection(m.clone(), 32_768, Lanes::ONE, None, Some(Arc::new(probes())), None, true).unwrap();
+    let one = DirectPlan::from_selection(m.clone(), 32_768, Lanes::ONE, None, 0, Some(Arc::new(probes())), None, true).unwrap();
     assert!(one.layout.lines.is_none());
 }
 
@@ -432,6 +432,296 @@ fn query_and_hidden_copies_fit_without_reusing_pending_bytes() {
     );
     assert_eq!(hidden_offset(u64::MAX, u64::MAX, 1), None);
     assert_eq!(hidden_offset(u64::MAX, CACHE_LINE, u64::MAX), None);
+}
+
+#[test]
+fn wide_radar_chunks_work_across_direct_families_and_fail_closed_without_cap() {
+    // Representative Direct TapModels whose KV chunk covers 4,096 positions:
+    // Qwen3, Qwen4, Muse Glimmer, Gemma 4, Inkling 2.
+    let q3 = TapModel { kv_chunk: 4096, ..example(KvBf16) };
+    let q4 = TapModel { family: "Qwen4-MoE", kv_chunk: 4096, ..example(KvBf16) };
+    let mg = TapModel { family: "Muse Glimmer", kv_chunk: 16384, nkv: 4, gq: 8, dh: 128, ..example(KvBf16) };
+    let g4 = TapModel { family: "Gemma 4", kv_chunk: 4096, nkv: 4, gq: 4, dh: 256, ..example(KvBf16) };
+    let ik2 = TapModel { family: "Inkling 2", kv_chunk: 4096, nkv: 4, gq: 4, dh: 128, ..example(KvBf16) };
+
+    for m in [q3, q4, mg, g4, ik2] {
+        for (lanes, ctx, want_chunk) in [
+            (2u64, 1_048_576u64, 2048u64),
+            (4u64, 1_048_576u64, 4096u64),
+            (4u64, 524_288u64, 2048u64),
+        ] {
+            let step_lanes = Lanes { count: lanes, rows: lanes };
+            // Older firmware (caps = 0) MUST refuse chunks > 1,024 with a clear diagnostic.
+            let err = DirectPlan::planned_lanes_with_caps(
+                m.clone(),
+                ctx,
+                step_lanes,
+                true,
+                0,
+                false,
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("1024") || err.contains("no chunk size"),
+                "{} lanes={lanes} ctx={ctx}: {err}",
+                m.family
+            );
+
+            // LongRadar firmware (CAP_RADAR_WIDE) accepts 2,048 / 4,096 chunks and carries
+            // RC_CHUNK_POS in RadarSetup::config_words.
+            let plan = DirectPlan::planned_lanes_with_caps(
+                m.clone(),
+                ctx,
+                step_lanes,
+                true,
+                fw::CAP_RADAR_WIDE,
+                false,
+                false,
+            )
+            .unwrap();
+            let pick = plan.radar.unwrap();
+            assert_eq!(pick.chunk_tokens, want_chunk, "{} lanes={lanes} ctx={ctx}", m.family);
+            assert_eq!(plan.required_radar_caps(), fw::CAP_RADAR_WIDE);
+            let setup = RadarSetup {
+                shape: super::super::core_shape(&m, pick.chunk_tokens),
+                cap: pick.cap(),
+                sum_addr: HBM,
+            };
+            let words = setup.config_words();
+            assert_eq!(words[fw::RC_CHUNK_POS as usize], want_chunk as u32);
+            assert_eq!(words[fw::RC_PACKED as usize], 0);
+            assert!(check_live_radar_caps(&setup.shape, fw::CAP_RADAR_WIDE).is_ok());
+            assert!(check_live_radar_caps(&setup.shape, 0).is_err());
+            assert!(check_live_radar_caps(&setup.shape, fw::CAP_RADAR_PACKED).is_err());
+        }
+    }
+}
+
+#[test]
+fn packed_8bit_keys_plan_validate_and_chunk_pieces_match_with_fail_closed_caps() {
+    let mut m = example(KvBf16);
+    m.kv_chunk = 4096;
+    m.kstep_name = Some(|l| format!("L{l}_kstep"));
+
+    // Must fail closed without CAP_RADAR_PACKED (including with CAP_RADAR_WIDE only).
+    for caps in [0u32, fw::CAP_RADAR_WIDE] {
+        let err = DirectPlan::planned_lanes_with_caps(
+            m.clone(),
+            4096,
+            Lanes::ONE,
+            true,
+            caps,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(err.contains("packed 8-bit keys"), "caps={caps:#x}: {err}");
+    }
+
+    // With CAP_RADAR_PACKED (and CAP_RADAR_WIDE for 2 lanes x 1M):
+    let plan = DirectPlan::planned_lanes_with_caps(
+        m.clone(),
+        1_048_576,
+        Lanes { count: 2, rows: 2 },
+        true,
+        fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED,
+        false,
+        false,
+    )
+    .unwrap();
+    let pick = plan.radar.unwrap();
+    assert_eq!(pick.chunk_tokens, 2048);
+    assert_eq!(
+        plan.required_radar_caps(),
+        fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED
+    );
+    assert_eq!(plan.names().kstep.as_deref(), Some("L51_kstep"));
+    // Queries remain BF16 (2 * dh), while packed keys are 1 byte/element (1 * dh).
+    assert_eq!(plan.layout.query_row, m.nkv * m.gq * m.dh * 2);
+    plan.reads([
+        Blocks { count: m.nkv, row: m.dh },
+        Blocks { count: m.nkv * m.gq, row: m.dh * 2 },
+    ])
+    .unwrap();
+    assert!(plan
+        .reads([
+            Blocks { count: m.nkv, row: m.dh * 2 },
+            Blocks { count: m.nkv * m.gq, row: m.dh * 2 },
+        ])
+        .is_err());
+
+    // Packed key-span validation: rows (1 byte/elem) + steps (2 bytes/head/pos), pairwise disjoint.
+    let positions = 1_048_576u64;
+    let row_bytes = positions * m.nkv * m.dh;
+    let step_bytes = positions * m.nkv * 2;
+    let r0 = span(HBM, row_bytes);
+    let s0 = span(HBM + row_bytes, step_bytes);
+    let r1 = span(HBM + row_bytes + step_bytes, row_bytes);
+    let s1 = span(HBM + 2 * row_bytes + step_bytes, step_bytes);
+    let rs = span(HBM + 2 * (row_bytes + step_bytes), row_bytes);
+    let ss = span(HBM + 3 * row_bytes + 2 * step_bytes, step_bytes);
+    plan.check_key_spans(&[(r0, Some(s0)), (r1, Some(s1))]).unwrap();
+    plan.check_key_spans(&[(r0, Some(s0)), (r1, Some(s1)), (rs, Some(ss))])
+        .unwrap();
+    // Missing steps, wrong step size, overlapping steps/rows, or unexpected steps on unpacked plan fail.
+    assert!(plan.check_key_spans(&[(r0, None), (r1, Some(s1))]).is_err());
+    assert!(plan
+        .check_key_spans(&[(r0, Some(span(s0.address(), step_bytes - CACHE_LINE))), (r1, Some(s1))])
+        .is_err());
+    assert!(plan.check_key_spans(&[(r0, Some(s0)), (r1, Some(s0))]).is_err());
+    assert!(plan.check_key_spans(&[(r0, Some(r0)), (r1, Some(s1))]).is_err());
+    let unpacked = DirectPlan::planned_lanes_with_caps(
+        example(KvBf16),
+        4096,
+        Lanes::ONE,
+        true,
+        0,
+        false,
+        false,
+    )
+    .unwrap();
+    let u_rows = span(HBM, 4096 * m.nkv * m.dh * 2);
+    let u_steps = span(HBM + u_rows.bytes(), 4096 * m.nkv * 2);
+    assert!(unpacked.check_key_spans(&[(u_rows, Some(u_steps))]).is_err());
+
+    // RadarGeometry builds packed 7-word pieces for 2,048-position chunks and fails closed on live caps.
+    let setup = RadarSetup {
+        shape: super::super::core_shape(&m, pick.chunk_tokens),
+        cap: pick.cap(),
+        sum_addr: HBM,
+    };
+    let words = setup.config_words();
+    assert_eq!(words[fw::RC_CHUNK_POS as usize], 2048);
+    assert_eq!(words[fw::RC_PACKED as usize], 1);
+    assert!(check_live_radar_caps(&setup.shape, fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED).is_ok());
+    assert!(check_live_radar_caps(&setup.shape, fw::CAP_RADAR_WIDE).is_err());
+    assert!(check_live_radar_caps(&setup.shape, fw::CAP_RADAR_PACKED).is_err());
+    let geo = RadarGeometry {
+        layer: pick.unit,
+        setup,
+        chunk_tokens: pick.chunk_tokens,
+        kv_chunk: m.kv_chunk,
+        kcaches: vec![
+            KeyCache { rows: (r0.address(), r0.bytes()), steps: Some((s0.address(), s0.bytes())) },
+            KeyCache { rows: (r1.address(), r1.bytes()), steps: Some((s1.address(), s1.bytes())) },
+        ],
+        staging: Some(KeyCache { rows: (rs.address(), rs.bytes()), steps: Some((ss.address(), ss.bytes())) }),
+    };
+    for lane in 0..2 {
+        for chunk in [0u64, 1, pick.per_lane - 1] {
+            let pieces = geo.chunk_pieces(lane, chunk).unwrap();
+            assert!(!pieces.is_empty() && pieces.len() as u64 <= fw::MAX_PIECES);
+            assert!(pieces.iter().all(|p| p.steps.is_some()));
+        }
+    }
+}
+
+#[test]
+fn off_path_does_nothing_even_with_profile_override() {
+    let m = example(KvBf16);
+    assert!(profile::with_profile(Some(Path::new("/nonexistent/direct/nic/profile")), || {
+        DirectPlan::select(m, 1_048_576, Lanes { count: 4, rows: 4 }, None, true)
+    })
+    .unwrap()
+    .is_none());
+}
+
+#[test]
+fn serve_route_open_and_worker_launch_preserve_scoped_radar_caps() {
+    let m = TapModel { kv_chunk: 4096, ..example(KvBf16) };
+    let lanes = Lanes { count: 2, rows: 2 };
+    // Simulate parent `--serve` process without an active `with_profile` scope:
+    // `current_radar_caps()` fails closed to 0 and refuses 2x1M wide chunks.
+    assert_eq!(profile::current_radar_caps(), 0);
+    assert!(DirectPlan::planned_lanes_with_caps(
+        m.clone(),
+        1_048_576,
+        lanes,
+        true,
+        profile::current_radar_caps(),
+        false,
+        false,
+    )
+    .is_err());
+
+    // Inside the scoped profile wrapper used by both startup `routes_of` and on-demand
+    // `Route::open` / `start_with_grant` / `start_dspine` / `load_with_profile`, both phases
+    // observe identical `CAP_RADAR_WIDE | CAP_RADAR_PACKED` capabilities and produce the exact
+    // same `RadarPick` and HBM reservation.
+    let plan_startup = profile::with_radar_caps(fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED, || {
+        DirectPlan::planned_lanes_with_caps(
+            m.clone(),
+            1_048_576,
+            lanes,
+            true,
+            profile::current_radar_caps(),
+            false,
+            false,
+        )
+        .unwrap()
+    });
+    let plan_open = profile::with_radar_caps(fw::CAP_RADAR_WIDE | fw::CAP_RADAR_PACKED, || {
+        DirectPlan::planned_lanes_with_caps(
+            m.clone(),
+            1_048_576,
+            lanes,
+            true,
+            profile::current_radar_caps(),
+            false,
+            false,
+        )
+        .unwrap()
+    });
+    assert_eq!(plan_startup.radar, plan_open.radar);
+    assert_eq!(plan_startup.hbm_bytes(), plan_open.hbm_bytes());
+    assert_eq!(plan_open.radar.unwrap().chunk_tokens, 2048);
+    // And leaving the scope restores fail-closed 0.
+    assert_eq!(profile::current_radar_caps(), 0);
+
+    // Non-radar plans return Ok(()) from check_key_spans without evaluating key-span math.
+    let obs_only = DirectPlan::from_selection(
+        TapModel { kv_chunk: 4096, ..example(KvBf16) },
+        u64::MAX - 4096,
+        Lanes::ONE,
+        None,
+        0,
+        None,
+        None,
+        true,
+    )
+    .unwrap();
+    assert!(obs_only.check_key_spans(&[]).is_ok());
+    assert!(obs_only.check_key_spans(&[(span(HBM, CACHE_LINE), None)]).is_err());
+}
+
+#[test]
+fn serve_route_open_and_worker_launch_source_sites_wrap_with_profile() {
+    // Contract guard: every parent-side `--serve` route-open and worker-launch entry point that
+    // plans Direct taps must establish a `profile::with_profile*` scope so startup planning and
+    // first-request worker open never diverge on `CAP_RADAR_WIDE` / `CAP_RADAR_PACKED`.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for (rel, anchor) in [
+        ("server/direct/aliases.rs", "Self::Refused(why) => Err(why.clone()),"),
+        ("server/direct.rs", "resident_bytes: crate::nic::options::with_configured_for"),
+        ("engine/direct_worker/dspine.rs", "fn start_dspine"),
+        ("engine/qwen3/direct/batch_worker.rs", "fn start_with_grant"),
+        ("engine/qwen4/direct/batch_worker.rs", "fn start_with_grant"),
+        ("engine/muse_glimmer/direct/worker.rs", "fn start_with_grant"),
+        ("engine/gemma4/direct/worker.rs", "fn start_with_grant"),
+        ("engine/inkling2/direct/worker.rs", "fn start_with_grant"),
+        ("engine/qwen3/direct/engine.rs", "pub fn load("),
+        ("engine/qwen4/direct/decode.rs", "pub fn load_with_profile("),
+        ("engine/muse_glimmer/direct/engine.rs", "pub fn load("),
+    ] {
+        let src = std::fs::read_to_string(root.join(rel)).unwrap();
+        let pos = src.find(anchor).unwrap_or_else(|| panic!("missing {anchor} in {rel}"));
+        let tail = &src[pos..src.len().min(pos + 3200)];
+        assert!(
+            tail.contains("profile::with_profile") || tail.contains("profile::enter_profile"),
+            "{rel} ({anchor}) must wrap parent-side tap planning in insight::direct::profile::{{with,enter}}_profile*"
+        );
+    }
 }
 
 /// Beside a step a key chunk is summed up where it ends before the step does, by what the last ones took. One
