@@ -2654,6 +2654,12 @@ impl<'a, 'b> Resident<'a, 'b> {
 }
 
 impl Resident<'_, '_> {
+    /// Stamps the live record with the session's prepared SRAM peak; see
+    /// [`crate::engine::mem_report::note_sram_peak`].
+    pub(in crate::engine::qwen4::direct) fn note_sram_peak(&self) {
+        crate::engine::mem_report::note_sram_peak(self.session.live, &self.session.s);
+    }
+
     /// Joins the other cards of `group`, once every part of the load is there. Waits for all of them.
     pub(in crate::engine::qwen4::direct) fn join(&mut self, group: &crate::engine::multi_card::relay::Group) -> Result<()> {
         let s = &mut self.session;

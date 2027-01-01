@@ -116,6 +116,7 @@ impl State {
             last_write_s: -1e9,
             hbm_gb: None,
             hbm_used_bytes: None,
+            sram_mib: None,
             samples: VecDeque::new(),
             req_seq: 0,
             notes_is_status: false,
