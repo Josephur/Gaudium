@@ -151,6 +151,11 @@ impl DirectStageBackend {
                 let live = guard
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
+                #[cfg(feature = "rapid-stage")]
+                if built.is_none() && live.session.free_command_pages() < target_free {
+                    super::prefill::release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session)
+                        .map_err(|e| e.to_string())?;
+                }
                 let gone = Released::default();
                 if built.is_some() {
                     // (the optional programs go before the preparation is given up)

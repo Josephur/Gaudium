@@ -5,7 +5,8 @@
 use super::group::{self, Kind};
 use super::plan::{self, Kernel, Trial, Weights, Work};
 use super::*;
-use crate::engine::nemochonk::cards::prefill_cache::PrefillDagOrder;
+use crate::engine::nemochonk::cards::decode_cache::{DecodeProgramKey, WideMoeCacheKey};
+use crate::engine::nemochonk::cards::prefill_cache::{PrefillDagOrder, PrefillProgramKey};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -50,6 +51,14 @@ struct Binding {
     trace: Trace,
 }
 
+/// A cache entry whose kernel launches count once in the first sample of each arm.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::engine::nemochonk::cards::direct_stage) enum CacheKey {
+    Prefill(PrefillProgramKey),
+    WideMoe(WideMoeCacheKey),
+    Decode(DecodeProgramKey),
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Trace {
     pub(super) nodes: usize,
@@ -62,9 +71,39 @@ pub(super) struct Trace {
     pub(super) graphs: usize,
     pub(super) selective: bool,
     encoded: Vec<u8>,
+    credited: BTreeSet<CacheKey>,
 }
 
 impl Trace {
+    fn credit(
+        &mut self,
+        kernels: &BTreeMap<String, usize>,
+        capture: bool,
+        pin: impl Fn(&str) -> Option<[u8; 48]>,
+    ) {
+        for (file, &count) in kernels {
+            if capture {
+                *self.seen.entry(file.clone()).or_default() += count;
+            }
+            if let Some(pin) = pin(file) {
+                self.targets.entry(file.clone()).or_insert((0, pin)).0 += count;
+                self.binds += count;
+            }
+        }
+    }
+
+    fn credit_cached(
+        &mut self,
+        key: CacheKey,
+        kernels: &BTreeMap<String, usize>,
+        capture: bool,
+        pin: impl Fn(&str) -> Option<[u8; 48]>,
+    ) {
+        if self.credited.insert(key) {
+            self.credit(kernels, capture, pin);
+        }
+    }
+
     pub(super) fn signature(&self, tile: usize, depth: usize) -> String {
         let mut input = tile.to_le_bytes().to_vec();
         input.extend_from_slice(&depth.to_le_bytes());
@@ -138,49 +177,34 @@ pub(in crate::engine::nemochonk::cards) fn note_reused_kernels<'a>(
     if local.is_empty() {
         return;
     }
-    RECORD_KERNELS.with_borrow_mut(|slot| {
+    let recorded = RECORD_KERNELS.with_borrow_mut(|slot| {
         if let Some(map) = slot.as_mut() {
             for (file, &count) in &local {
                 *map.entry(file.clone()).or_default() += count;
             }
+            true
+        } else {
+            false
         }
     });
-    ACTIVE.with_borrow_mut(|b| {
-        if !b.sample0 {
-            return;
-        }
-        for (file, &count) in &local {
-            if b.capture {
-                *b.trace.seen.entry(file.clone()).or_default() += count;
+    if !recorded {
+        ACTIVE.with_borrow_mut(|b| {
+            if b.sample0 {
+                b.trace.credit(&local, b.capture, |file| b.code.get(file).map(|c| c.pin));
             }
-            if let Some(code) = b.code.get(file) {
-                b.trace
-                    .targets
-                    .entry(file.clone())
-                    .or_insert((0, code.pin))
-                    .0 += count;
-                b.trace.binds += count;
-            }
-        }
-    });
+        });
+    }
 }
 
-pub(in crate::engine::nemochonk::cards::direct_stage) fn note_retained_kernels(
+/// Record only successful cache ensures. Binds in a build populate the entry's map, including
+/// donor DAGs, so neither retries nor later hits can add the same launches again.
+pub(in crate::engine::nemochonk::cards::direct_stage) fn note_cached_kernels(
+    key: CacheKey,
     kernels: &BTreeMap<String, usize>,
 ) {
     ACTIVE.with_borrow_mut(|b| {
-        if !b.sample0 {
-            return;
-        }
-        for (file, &count) in kernels {
-            if let Some(code) = b.code.get(file) {
-                b.trace
-                    .targets
-                    .entry(file.clone())
-                    .or_insert((0, code.pin))
-                    .0 += count;
-                b.trace.binds += count;
-            }
+        if b.sample0 {
+            b.trace.credit_cached(key, kernels, b.capture, |file| b.code.get(file).map(|c| c.pin));
         }
     });
 }
@@ -204,23 +228,26 @@ pub(in crate::engine::nemochonk::cards::direct_stage) fn pinned_kernel(p: &Pinne
 /// A hit is a real table launch during a cold rebind. A warm sample must
 /// subsequently finish without compiling another command page.
 pub(in crate::engine::nemochonk::cards::direct_stage) fn bound_kernel(file: &str) -> Option<Code> {
-    RECORD_KERNELS.with_borrow_mut(|slot| {
+    let recorded = RECORD_KERNELS.with_borrow_mut(|slot| {
         if let Some(map) = slot.as_mut() {
             *map.entry(file.to_owned()).or_default() += 1;
+            true
+        } else {
+            false
         }
     });
     ACTIVE.with_borrow_mut(|b| {
-        if b.capture {
-            *b.trace.seen.entry(file.to_owned()).or_default() += 1;
+        let code = b.code.get(file);
+        if !recorded && b.sample0 {
+            if b.capture {
+                *b.trace.seen.entry(file.to_owned()).or_default() += 1;
+            }
+            if let Some(code) = code {
+                b.trace.targets.entry(file.into()).or_insert((0, code.pin)).0 += 1;
+                b.trace.binds += 1;
+            }
         }
-        let code = b.code.get(file)?;
-        b.trace
-            .targets
-            .entry(file.into())
-            .or_insert((0, code.pin))
-            .0 += 1;
-        b.trace.binds += 1;
-        Some(code.clone())
+        code.cloned()
     })
 }
 
@@ -887,12 +914,60 @@ mod text_size_tests {
         assert_ne!(reused.signature(1024, 1), sig_fresh);
         reused.targets.clear();
         assert_ne!(reused.signature(1024, 1), sig_fresh);
+    }
 
-        // record_kernels captures reused DAG kernel filenames and note_retained_kernels ignores warm samples.
-        let ((), recorded) = record_kernels(|| {
-            note_reused_kernels(["k1.o", "k2.o", "k1.o"]);
+    #[test]
+    fn a_cache_entry_counts_once_across_ahead_compile_hit_and_recheck() {
+        use super::*;
+        use crate::engine::nemochonk::cards::decode_cache::ExpertClass;
+        let key = CacheKey::Prefill(PrefillProgramKey {
+            full_only: false,
+            lane: 0,
+            sub_rows: 1024,
+            border_row_offset: 0,
+            ctx_bucket: 32_768,
+            state_parity: 0,
+            conv_slot_in: 0,
+            want_all_hidden: false,
+            want_last_row_head: false,
+            expert_class: ExpertClass::Reading,
         });
-        assert_eq!(recorded.get("k1.o"), Some(&2));
-        assert_eq!(recorded.get("k2.o"), Some(&1));
+        ACTIVE.set(Binding { capture: true, sample0: true, ..Binding::default() });
+        let ((), kernels) = record_kernels(|| {
+            assert!(bound_kernel("changed.o").is_none());
+            note_reused_kernels(["changed.o", "stock.o", "stock.o"]);
+        });
+        assert_eq!(kernels, BTreeMap::from([("changed.o".into(), 2), ("stock.o".into(), 2)]));
+        ACTIVE.with_borrow(|b| assert!(b.trace.seen.is_empty(), "a build attempt only records its entry"));
+        let pin = |file: &str| (file == "changed.o").then_some([9; 48]);
+        let mut expected = Trace::default();
+        expected.credit_cached(key, &kernels, true, pin);
+        let mut actual = Trace::default();
+        for _ in 0..4 {
+            actual.credit_cached(key, &kernels, true, pin);
+        }
+        assert_eq!(actual.seen, kernels);
+        assert_eq!(actual.targets, BTreeMap::from([("changed.o".into(), (2, [9; 48]))]));
+        assert_eq!(actual.binds, 2);
+        assert_eq!(actual.signature(1024, 32_768), expected.signature(1024, 32_768));
+
+        // Separate cache entries with the same kernels still count separately.
+        let decode = CacheKey::Decode(DecodeProgramKey {
+            lane: 0,
+            sub_rows: 1024,
+            border_row_offset: 0,
+            ctx_bucket: 32_768,
+            want_all_logits: false,
+            expert_class: ExpertClass::Reading,
+        });
+        actual.credit_cached(decode, &kernels, true, pin);
+        assert_eq!(actual.binds, 4);
+        assert_ne!(actual.signature(1024, 32_768), expected.signature(1024, 32_768));
+
+        note_cached_kernels(key, &kernels);
+        let first = finish_sample0();
+        assert_eq!(first.seen, kernels);
+        note_cached_kernels(decode, &kernels);
+        assert_eq!(finish_sample0().seen, first.seen);
     }
 }

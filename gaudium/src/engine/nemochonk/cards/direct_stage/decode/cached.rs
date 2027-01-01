@@ -232,7 +232,7 @@ impl DirectStageBackend {
         if self.decode_cache.keep(&key) {
             #[cfg(feature = "rapid-stage")]
             if let Some(km) = self.rapid_decode_kernels.get(&key) {
-                rapid::note_retained_kernels(km);
+                rapid::note_cached_kernels(rapid::CacheKey::Decode(key), km);
             }
             return Ok(());
         }
@@ -310,7 +310,10 @@ impl DirectStageBackend {
         );
         inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
         #[cfg(feature = "rapid-stage")]
-        self.rapid_decode_kernels.insert(key, rapid_recorded);
+        {
+            rapid::note_cached_kernels(rapid::CacheKey::Decode(key), &rapid_recorded);
+            self.rapid_decode_kernels.insert(key, rapid_recorded);
+        }
         self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);

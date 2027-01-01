@@ -25,7 +25,7 @@ pub(in crate::engine::nemochonk::cards) use program::{
     active_kernel_pin, has_active_replacements, note_reused_kernels,
 };
 pub(super) use program::{
-    bound_kernel, note_retained_kernels, pinned_kernel, record_kernels,
+    bound_kernel, note_cached_kernels, pinned_kernel, record_kernels, CacheKey,
 };
 use program::{hex, Pool};
 use std::cell::RefCell;
