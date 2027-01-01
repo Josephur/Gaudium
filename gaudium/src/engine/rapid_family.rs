@@ -924,10 +924,11 @@ struct Round<'a> {
     reference: Option<Vec<u32>>,
     control: Option<String>,
     graphs: Catalog,
-    // The control's free command pages, by what it ran: [0] a timed round or the whole fill of a
-    // replay, [1] its short walks (the windows or the first blocks). A load that makes its
-    // programs as a request needs them holds more of them after the whole fill.
-    pages: [Option<usize>; 2],
+    // The control's free command pages, by the stretches it walked in order (empty in a timed
+    // round). A load that makes or drops programs as a request needs them depends on the
+    // stretches and their order; wherever two control walks cover the same stretches in the same
+    // order, their counts must agree.
+    pages: BTreeMap<Vec<(usize, usize)>, Option<usize>>,
     seen: BTreeMap<String, String>,
     selected: BTreeSet<usize>,
     // The control's replay of the whole stream, and the programs of its short repeats.
@@ -1135,8 +1136,8 @@ impl Round<'_> {
             .count();
         if control {
             if let Some(free) = a.control_pages() {
-                // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches.
-                check_pages(&mut self.pages[usize::from(part != Part::Record)], free)?;
+                // TODO(proof #1217): the control's free pages are compared only between walks over the same stretches in the same order.
+                check_pages(self.pages.entry(spans).or_default(), free)?;
             }
             if part == Part::Twin {
                 if status != "ok" || self.twin.is_some() {
@@ -1395,7 +1396,7 @@ impl Round<'_> {
         }
         if control {
             if let Some(free) = a.control_pages() {
-                check_pages(&mut self.pages[0], free)?;
+                check_pages(self.pages.entry(Vec::new()).or_default(), free)?;
             }
             if status != "ok" || self.control.as_ref().is_some_and(|old| *old != sig) {
                 return Err("control changed after replay".into());
@@ -2723,7 +2724,7 @@ impl<A: Resident> group::Rounds for Loaded<'_, A> {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             seen: BTreeMap::new(),
             selected: BTreeSet::new(),
             record: None,
@@ -3346,8 +3347,10 @@ mod tests {
         walks: usize,
         kept: Vec<Option<(u64, usize)>>,
         // A load that makes one program per block as a request reaches it, and holds them until
-        // its programs are released. `lost` pages never come back.
+        // its programs are released (or, with `evict`, drops older programs as pages run short).
+        // `lost` pages never come back.
         lazy: bool,
+        evict: bool,
         made: usize,
         lost: usize,
     }
@@ -3365,6 +3368,7 @@ mod tests {
                 walks: 0,
                 kept: vec![],
                 lazy: false,
+                evict: false,
                 made: 0,
                 lost: 0,
             }
@@ -3419,7 +3423,8 @@ mod tests {
         fn extend(&mut self, ids: &[i32], pos: usize) -> Result<(), String> {
             // Every block starts on the grid and reads all rows that are not generated.
             assert!(pos == self.pos && pos % plan::BLOCK_ROWS == 0 && ids.len() == 4094);
-            self.made = self.made.max(pos / plan::BLOCK_ROWS + 1);
+            let need = pos / plan::BLOCK_ROWS + 1;
+            self.made = if self.evict { need } else { self.made.max(need) };
             self.last = ids.iter().map(|&id| self.eat(id)).collect();
             Ok(())
         }
@@ -3720,7 +3725,7 @@ mod tests {
                 reference: None,
                 control: None,
                 graphs: Default::default(),
-                pages: [None; 2],
+                pages: BTreeMap::new(),
                 selected: Default::default(),
                 seen: Default::default(),
                 record: None,
@@ -3789,7 +3794,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -3808,8 +3813,92 @@ mod tests {
             assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
             assert_eq!(toy.control_pages(), Some(998));
         }
-        assert_eq!(r.pages, [Some(997), Some(998)]);
+        assert_eq!(
+            r.pages,
+            BTreeMap::from([(vec![(0, 2)], Some(998)), (vec![(0, 3)], Some(997))])
+        );
         // A page that does not come back shows between two repeats of the same blocks.
+        toy.lost = 1;
+        let after = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(after.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+
+        // Where the whole fill and the repeat cover the same blocks, even one candidate's repeat
+        // compares directly against the fill.
+        let short = line.replace("\t12288\t", "\t8192\t");
+        let c = replay_config(&[&short]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            graphs: Default::default(),
+            pages: BTreeMap::new(),
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        toy.lost = 1;
+        let first_repeat = r.replay(&c, &mut toy, &base, Part::Anchor);
+        assert_eq!(first_repeat.unwrap_err(), "command page count changed after program release");
+        ACTIVE.take();
+        fs::remove_dir_all(c.session.root).unwrap();
+
+        // With windows, the control's deepest-first pass and its shallowest-first repeats keep
+        // separate counts so an order-dependent eviction load does not trip between them, while
+        // repeats in the same order still compare against one another.
+        let win = window_line("exact", 3);
+        let c = replay_config(&[&win]);
+        let (_, ts, _) = c.batch(1).unwrap();
+        let base = ts[0].control();
+        let mut references = References::default();
+        let mut r = Round {
+            references: &mut references,
+            samples: 1,
+            n: 1,
+            seq: 0,
+            reference: None,
+            control: None,
+            graphs: Default::default(),
+            pages: BTreeMap::new(),
+            selected: Default::default(),
+            seen: Default::default(),
+            record: None,
+            anchor: None,
+            twin: None,
+        };
+        let mut toy = Toy::new();
+        toy.lazy = true;
+        toy.evict = true;
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Record), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(988));
+        assert_eq!(r.replay(&c, &mut toy, &base, Part::Twin), ok(("ok", 0, None)));
+        assert_eq!(toy.control_pages(), Some(997));
+        assert_eq!(r.replay(&c, &mut toy, &ts[0], Part::Candidate).unwrap().0, "ok");
+        for _ in 0..2 {
+            assert_eq!(r.replay(&c, &mut toy, &base, Part::Anchor), ok(("ok", 0, None)));
+            assert_eq!(toy.control_pages(), Some(988));
+        }
+        assert_eq!(
+            r.pages,
+            BTreeMap::from([
+                (vec![(0, 3), (7, 9), (10, 12)], Some(988)),
+                (vec![(0, 12)], Some(988)),
+                (vec![(10, 12), (7, 9), (0, 3)], Some(997)),
+            ])
+        );
         toy.lost = 1;
         let after = r.replay(&c, &mut toy, &base, Part::Anchor);
         assert_eq!(after.unwrap_err(), "command page count changed after program release");
@@ -3860,7 +3949,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -3920,7 +4009,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
@@ -3970,7 +4059,7 @@ mod tests {
             reference: None,
             control: None,
             graphs: Default::default(),
-            pages: [None; 2],
+            pages: BTreeMap::new(),
             selected: Default::default(),
             seen: Default::default(),
             record: None,
