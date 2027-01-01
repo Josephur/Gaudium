@@ -420,10 +420,15 @@ impl StageFormats {
     // TODO(proof #1217): false for a load all in BF16, with FP8 mixers or FP8 K/V, with a
     // longer context, or with checkpoint saves.
     pub(crate) fn wide_tiles_measured(&self, kv_bf16: bool, load: MeasuredLoad) -> bool {
+        load.max_ctx <= WIDE_TILES_MEASURED_CTX && self.wide_formats(kv_bf16, load.checkpoints)
+    }
+
+    /// Format and checkpoint requirements shared by the single and multi-lane plans.
+    /// The caller checks the context budget for its own tile geometry.
+    pub(crate) fn wide_formats(&self, kv_bf16: bool, checkpoints: bool) -> bool {
         self.v2_experts
             && kv_bf16
-            && load.max_ctx <= WIDE_TILES_MEASURED_CTX
-            && !load.checkpoints
+            && !checkpoints
             && [self.recurrent_mixers, self.attention_mixers] == [DensePrecision::Bf16; 2]
             && !self.checked_tiles(4_096)
     }

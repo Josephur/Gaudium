@@ -17,6 +17,11 @@ pub(crate) struct Commands<T> {
 // The engine sees the context per lane after the server has divided the total.
 // TODO(proof #1217): neither overflow nor a per-slot or total context above the measured limit may enable a multi-lane plan.
 fn measured_total(cfg: &Qwen3Config, cards: usize) -> bool {
+    // A multi-lane Nano keeps 1024-row tiles. Its larger command area can hold
+    // both lanes' long-context programs without changing the prompt tile width.
+    if cards == 1 && cfg.lanes > 1 {
+        return cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= 1_048_576);
+    }
     let limit = WIDE_TILES_MEASURED_CTX.saturating_mul((cards.max(1)) as u64);
     cfg.max_ctx <= WIDE_TILES_MEASURED_CTX
         && cfg.max_ctx.checked_mul(cfg.lanes).is_some_and(|total| total <= limit)
@@ -61,7 +66,9 @@ pub(super) fn common_reason(cfg: &Qwen3Config, cards: usize) -> &'static str {
     if std::env::var_os(crate::engine::direct_owner::NEMO_WIDE).is_some() {
         "disabled by GAUDIUM_NEMO_WIDE_COMMANDS=0"
     } else if !ctx_ok {
-        if cards <= 1 {
+        if cards == 1 && cfg.lanes > 1 {
+            "total context across lanes exceeds 1048576"
+        } else if cards <= 1 {
             "total context across lanes exceeds 262144"
         } else if cfg.lanes == 1 && cards == 4 {
             "per-slot context exceeds 1048576"
@@ -237,7 +244,7 @@ pub(crate) fn plan_commands<T>(
     let measured = if lanes == 1 {
         single_lane_measured(cfg, spec, cards, formats, mtp, kv, indexer, get)?
     } else {
-        wide_tiles_measured(cfg, formats, kv)?
+        formats.wide_formats(kv == KvCacheFormat::Bf16, saves_prompt_boundaries(cfg)?)
             && lanes_measured(cfg, spec, cards, formats, mtp, indexer, get)
     };
     let choice = nemo_area(reader, cards, lanes, measured)?;
@@ -307,6 +314,8 @@ mod tests {
             assert_eq!(lanes_measured(&cfg, &nano, 1, &pair, true, None, |_| None), (2..=4).contains(&lanes));
             assert!(wide_tiles_measured(&cfg, &pair, KvCacheFormat::Bf16).unwrap());
             assert!(!wide_tiles_measured(&cfg, &pair, KvCacheFormat::Fp8Group128F32Scale).unwrap());
+            cfg.max_ctx = 1_048_576 / lanes;
+            assert_eq!(lanes_measured(&cfg, &nano, 1, &pair, true, None, |_| None), (2..=4).contains(&lanes));
             cfg.max_ctx += 1;
             assert!(!lanes_measured(&cfg, &nano, 1, &pair, true, None, |_| None));
             cfg.max_ctx = u64::MAX;

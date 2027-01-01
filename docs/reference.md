@@ -2272,7 +2272,7 @@ Generate options:
                         in the log if not. On the same conditions, loads with MTP, a full FP8 draft
                         head and an FP8 index also use the wide area with 1,024-row tiles, no mixer
                         split, slot height 32 and pool pinning off for two to four lanes on one-card
-                        Nano or (on a staged Reports or SramB profile) two or more lanes on four-card
+                        Nano (up to 1,048,576 total context) or, on Reports or SramB, two or more lanes on four-card
                         Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides
                         keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,
                         GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8

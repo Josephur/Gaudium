@@ -853,7 +853,7 @@ pub(super) fn print_tail() {
          \x20                       in the log if not. On the same conditions, loads with MTP, a full FP8 draft\n\
          \x20                       head and an FP8 index also use the wide area with 1,024-row tiles, no mixer\n\
          \x20                       split, slot height 32 and pool pinning off for two to four lanes on one-card\n\
-         \x20                       Nano or (on a staged Reports or SramB profile) two or more lanes on four-card\n\
+         \x20                       Nano (up to 1,048,576 total context) or, on Reports or SramB, two or more lanes on four-card\n\
          \x20                       Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides\n\
          \x20                       keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,\n\
          \x20                       GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8\n\
