@@ -230,11 +230,17 @@ impl DirectStageBackend {
         key: DecodeProgramKey,
     ) -> Result<(), String> {
         if self.decode_cache.keep(&key) {
+            #[cfg(feature = "rapid-stage")]
+            if let Some(km) = self.rapid_decode_kernels.get(&key) {
+                rapid::note_cached_kernels(rapid::CacheKey::Decode(key), km);
+            }
             return Ok(());
         }
         let base = self.arena_base()?;
         let bound_lane = self.bound_lane(key.lane)?;
         let t0 = Instant::now();
+        #[cfg(feature = "rapid-stage")]
+        let mut rapid_recorded = BTreeMap::new();
         let compiled = {
             let mut guard = self.shared.lock().map_err(|_| "SharedCardSession poisoned")?;
             let live = guard
@@ -247,29 +253,43 @@ impl DirectStageBackend {
                 &mut self.wide_moe_cache, &mut self.prefill_cache,
                 &mut self.decode_cache, &mut self.mtp_cache,
                 &mut self.decode_packed_cache, &[],
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
                 PrepareMode::Step { demand: key.expert_class == ExpertClass::Writing },
-                |session, admission| compile_unified_stage_writing(
-                    session, admission,
-                    &mut self.bank,
-                    self.routes.as_mut(),
-                    pair_caps,
-                    Some(sram),
-                    &self.moe_scales_normal,
-                    &self.moe_v2_plans,
-                    &self.spec,
-                    &self.arena,
-                    base,
-                    &bound_lane,
-                    self.gdp_geom,
-                    self.dsa_geom,
-                    &self.dense_cfgs,
-                    &self.moe_cfgs,
-                    &self.gdp_index_of_block,
-                    &self.sparse_index_of_block,
-                    key,
-                    self.stage_order,
-                    self.bf16_join,
-                ),
+                |session, admission| {
+                        let mut build = || compile_unified_stage_writing(
+                        session, admission,
+                        &mut self.bank,
+                        self.routes.as_mut(),
+                        pair_caps,
+                        Some(sram),
+                        &self.moe_scales_normal,
+                        &self.moe_v2_plans,
+                        &self.spec,
+                        &self.arena,
+                        base,
+                        &bound_lane,
+                        self.gdp_geom,
+                        self.dsa_geom,
+                        &self.dense_cfgs,
+                        &self.moe_cfgs,
+                        &self.gdp_index_of_block,
+                        &self.sparse_index_of_block,
+                        key,
+                        self.stage_order,
+                        self.bf16_join,
+                    );
+                    #[cfg(feature = "rapid-stage")]
+                    {
+                        let (result, kernels) = rapid::record_kernels(&mut build);
+                        if result.is_ok() {
+                            rapid_recorded = kernels;
+                        }
+                        result
+                    }
+                    #[cfg(not(feature = "rapid-stage"))]
+                    build()
+                },
             )?
         };
         self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;
@@ -291,6 +311,11 @@ impl DirectStageBackend {
             |old| gone.note(old.release(&mut live.session)),
         );
         inserted("decode_cache", kept, &gone, |p| p.release(&mut live.session))?;
+        #[cfg(feature = "rapid-stage")]
+        {
+            rapid::note_cached_kernels(rapid::CacheKey::Decode(key), &rapid_recorded);
+            self.rapid_decode_kernels.insert(key, rapid_recorded);
+        }
         self.v2_moe_selection.of_mut(key.expert_class).note_compiled_counts(v2_counts);
         if self.profile_enabled {
             let ak = key.ctx_bucket.min(self.arena.lane_state.capacity_len as u32);

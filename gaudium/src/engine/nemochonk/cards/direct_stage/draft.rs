@@ -120,7 +120,10 @@ impl DirectStageBackend {
                 live, self.arena.rank, "mtp", self.profile_enabled,
                 &mut self.wide_moe_cache, &mut self.prefill_cache,
                 &mut self.decode_cache, &mut self.mtp_cache,
-                &mut self.decode_packed_cache, beside, PrepareMode::Step { demand },
+                &mut self.decode_packed_cache, beside,
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
+                PrepareMode::Step { demand },
                 |session, admission| compile_cached_mtp_program(
                     session, admission, self.stage_order,
                     &mut self.bank,
@@ -1702,6 +1705,8 @@ impl DirectStageBackend {
                 &mut self.mtp_cache,
                 &mut self.decode_packed_cache,
                 beside,
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
                 PrepareMode::Step { demand },
                 |session, admission| {
                     compile_cached_mtp_batch_program(

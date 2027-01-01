@@ -208,6 +208,8 @@ impl DirectStageBackend {
                     &mut self.mtp_cache,
                     &mut self.decode_packed_cache,
                     &[],
+                    #[cfg(feature = "rapid-stage")]
+                    &mut self.rapid_prefill_donors,
                     PrepareMode::Step { demand: true },
                     |session, admission| {
                         compile_packed_stage_writing(

@@ -365,13 +365,10 @@ impl Rank {
                 if *id != t.id || (self.arm != 0 && self.expected.is_empty()) {
                     return Err("worker selected the wrong program".into());
                 }
-                self.pool.select_with_budget(b, t, self.control_cmd_pages)?;
-                if self.expected.is_empty() {
-                    program::capture();
-                    self.capturing = true;
-                } else if self.arm == 0 && t.replay.is_some() {
-                    // The control's later replays name their graphs too. From its pass through
-                    // the windows the coordinator learns which graphs a candidate can meet there.
+                let capturing = self.expected.is_empty() || (self.arm == 0 && t.replay.is_some());
+                self.pool
+                    .select_with_budget(b, t, self.control_cmd_pages, capturing)?;
+                if capturing {
                     program::capture();
                     self.capturing = true;
                 }
@@ -595,7 +592,10 @@ impl Rank {
         if self.sample != 1 {
             return Ok(status.into());
         }
-        let tr = program::trace();
+        let tr = program::finish_sample0();
+        if self.arm == 0 && !tr.selective && status == "ok" {
+            self.pool.record_base_topology(&tr);
+        }
         let mut data = format!(
             "{status}\n{} {} {} {} {}",
             tr.signature(t.tile, t.depth(self.cards)?),

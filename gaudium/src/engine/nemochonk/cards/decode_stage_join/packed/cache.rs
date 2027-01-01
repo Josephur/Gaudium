@@ -71,6 +71,11 @@ impl DecodePackedCache {
         self.inner.stats()
     }
 
+    #[cfg(feature = "rapid-stage")]
+    pub(crate) fn rapid_pinned_count(&self) -> usize {
+        self.inner.pinned_count()
+    }
+
     pub(crate) fn used_command_pages(&self) -> usize {
         self.used_command_pages
     }

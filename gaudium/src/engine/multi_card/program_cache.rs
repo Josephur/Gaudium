@@ -366,6 +366,46 @@ impl<K: Ord + Clone, V> PreparedProgramCache<K, V> {
         Ok(self.release_unpinned(spare, release_one))
     }
 
+    /// Releases every unpinned entry for which `should_release(key, val)` returns `true`, failing
+    /// closed when `flight` reports in-flight work. Retains all non-matching entries and their LRU
+    /// order untouched.
+    // TODO(proof #1217): releases only idle, unpinned entries matching `should_release`, each once,
+    // keeping `order.len() == entries.len()` and leaving all other entries and pins intact.
+    #[cfg(any(test, feature = "rapid-stage"))]
+    pub fn release_matching_if_idle<S>(
+        &mut self,
+        flight: &SramFlightGuard,
+        on: &mut S,
+        mut should_release: impl FnMut(&K, &V) -> bool,
+        mut release_one: impl FnMut(&mut S, V),
+    ) -> Result<usize, String> {
+        let mut to_remove = Vec::new();
+        for (k, _) in &self.order {
+            if !self.is_pinned(k) {
+                if let Some(v) = self.entries.get(k) {
+                    if should_release(k, v) {
+                        to_remove.push(k.clone());
+                    }
+                }
+            }
+        }
+        if to_remove.is_empty() {
+            return Ok(0);
+        }
+        ensure_idle_for_eviction(flight)?;
+        let remove_set: std::collections::BTreeSet<&K> = to_remove.iter().collect();
+        self.order.retain(|(k, _)| !remove_set.contains(k));
+        let mut released = 0usize;
+        for k in to_remove {
+            if let Some(v) = self.entries.remove(&k) {
+                self.evictions += 1;
+                release_one(on, v);
+                released += 1;
+            }
+        }
+        Ok(released)
+    }
+
     /// Marks `key` as most-recently-used without counting a hit; `false` when it is not resident.
     pub fn keep(&mut self, key: &K) -> bool {
         let resident = self.contains(key);
@@ -983,5 +1023,46 @@ mod tests {
         mtp.release_all(|v| released.push(v));
         assert_eq!(mtp.pinned_count(), 0);
         assert_eq!(released, [10, 10, 10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn release_matching_if_idle_evicts_only_matching_unpinned_entries_and_fails_closed_when_busy() {
+        use crate::engine::multi_card::sram_guard::SramRange;
+        let mut guard = SramFlightGuard::new();
+        let mut cache: PreparedProgramCache<Box<u32>, &'static str> = PreparedProgramCache::new(8);
+        cache.insert_miss(Box::new(1), "relu", |_| {});
+        cache.insert_miss(Box::new(2), "gdp", |_| {});
+        cache.insert_miss(Box::new(3), "relu", |_| {});
+        cache.insert_miss(Box::new(4), "dsa", |_| {});
+        cache.pin(Box::new(3));
+
+        // Busy guard refuses eviction when matching unpinned entry exists.
+        let r = SramRange::new("v2_sram_b", 0, 4096).unwrap();
+        let ticket = guard.begin_submit("busy", &[r]).unwrap();
+        let mut freed = Vec::new();
+        let err = cache
+            .release_matching_if_idle(&guard, &mut freed, |_, v| *v == "relu", |out, v| out.push(v))
+            .unwrap_err();
+        assert!(err.contains("in flight"), "{err}");
+        assert!(freed.is_empty());
+        // No matching entry -> Ok(0) even while busy.
+        assert_eq!(
+            cache
+                .release_matching_if_idle(&guard, &mut freed, |_, v| *v == "none", |out, v| out.push(v))
+                .unwrap(),
+            0
+        );
+        guard.mark_drained(ticket).unwrap();
+
+        // Idle guard evicts only unpinned key 1 ("relu"); spares pinned key 3 and non-matching 2, 4.
+        let n = cache
+            .release_matching_if_idle(&guard, &mut freed, |_, v| *v == "relu", |out, v| out.push(v))
+            .unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(freed, ["relu"]);
+        assert!(!cache.contains(&Box::new(1)));
+        assert!(cache.contains(&Box::new(2)) && cache.contains(&Box::new(3)) && cache.contains(&Box::new(4)));
+        assert_eq!(cache.stats().entries, 3);
+        assert_eq!(cache.stats().evictions, 1);
     }
 }

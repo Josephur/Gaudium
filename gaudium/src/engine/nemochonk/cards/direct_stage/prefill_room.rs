@@ -170,15 +170,20 @@ impl PoolBudget {
         )
     }
 
-    /// An unpriced donor is budgeted as a full build. If that requires eviction, give up the
-    /// borrowed references while all their programs still have a cache owner.
+    /// An unpriced donor is budgeted as a full build. Give up donor ownership before reclaim.
     // TODO(proof #1217): reclaim for a full build holds no donor pages on behalf of the build.
-    pub(super) fn target_for_build<D>(&self, donor: &mut Option<D>, built: Option<usize>, free: usize) -> usize {
+    pub(super) fn target_for_build<D>(
+        &self,
+        donor: &mut Option<D>,
+        built: Option<usize>,
+        free: usize,
+        release: impl FnOnce(Option<D>) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let target = self.target_free(built);
         if built.is_none() && free < target {
-            *donor = None;
+            release(donor.take())?;
         }
-        target
+        Ok(target)
     }
 
     /// The free pages with which one more expert block leaves the decode reserve alone.
@@ -277,6 +282,24 @@ impl DirectStageBackend {
             return Ok(None);
         }
         let wanted = PrefillFixedKey::from_program_key(key);
+        #[cfg(feature = "rapid-stage")]
+        if !self.rapid_prefill_donors.is_empty() || super::rapid::has_active_replacements() {
+            // Selective DAG reuse (#1314): offer matching same-user donors as `SameUser` (never
+            // `Exact` splice) so every DAG checks its per-DAG fingerprint (including active
+            // replacement kernel pins) before reusing any `Arc<PreparedDag>`.
+            let own: Vec<_> = self
+                .prefill_cache
+                .iter()
+                .map(|(_, program)| &program.fixed)
+                .chain(self.rapid_prefill_donors.iter())
+                .filter(|f| f.key == wanted)
+                .map(Arc::clone)
+                .collect();
+            return Ok((!own.is_empty()).then_some((
+                PrefillDonor::SameUser { own, others: Vec::new() },
+                None,
+            )));
+        }
         let resident = || self.prefill_cache.iter().map(|(_, program)| &program.fixed);
         // Two context lengths differ in the programs of the sparse mixers alone.
         let (own, others): (Vec<_>, Vec<_>) = resident()
@@ -384,15 +407,22 @@ mod tests {
         cache.try_insert_miss(1, Arc::new(100), &[], |_| unreachable!()).unwrap();
         let mut free = 20;
         // Preserve sharing when a full build already fits or only the known scan pages are needed.
-        assert_eq!(budget.target_for_build(&mut donor, None, 100), 100);
-        assert_eq!(budget.target_for_build(&mut donor, Some(10), free), 10);
+        assert_eq!(budget.target_for_build(&mut donor, None, 100, |_| unreachable!()), Ok(100));
+        assert_eq!(budget.target_for_build(&mut donor, Some(10), free, |_| unreachable!()), Ok(10));
         assert!(donor.is_some());
-        let target = budget.target_for_build(&mut donor, None, free);
+        let mut detached = vec![Arc::new(20usize)];
+        let target = budget.target_for_build(&mut donor, None, free, |local| {
+            free += local.and_then(Arc::into_inner).unwrap_or_default();
+            free += detached.drain(..).filter_map(Arc::into_inner).sum::<usize>();
+            Ok(())
+        }).unwrap();
+        assert_eq!(free, 40, "unique detached pages are free before cache reclaim");
+        assert!(detached.is_empty());
         let check = reclaim_prefill_only_for_pool_pin(
             &mut cache, &SramFlightGuard::new(), &[], |_| false, &mut free, |n| *n, target,
             |n, block| *n += Arc::into_inner(block).unwrap_or_default(),
         ).unwrap();
-        assert_eq!((check.evicted_prefill, free), (1, 100));
+        assert_eq!((check.evicted_prefill, free), (1, 120));
         assert!(cache.contains(&1) && donor.is_none());
     }
 

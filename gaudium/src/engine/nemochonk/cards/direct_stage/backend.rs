@@ -770,6 +770,8 @@ impl CardStageBackend for DirectStageBackend {
             if tainted {
                 // Drop owned handles without touching the tainted session; close() still runs below.
                 let _ = self.vision.take();
+                #[cfg(feature = "rapid-stage")]
+                self.rapid_prefill_donors.clear();
                 self.prefill_cache.release_all(|_| {});
                 self.decode_packed_cache.release_all(|_| {});
                 self.decode_cache.release_all(|_| {});
@@ -787,6 +789,10 @@ impl CardStageBackend for DirectStageBackend {
                     }
                     // Count actual owner releases so shared prompt DAGs are charged just once.
                     let before = live.session.free_command_pages();
+                    #[cfg(feature = "rapid-stage")]
+                    for donor in self.rapid_prefill_donors.drain(..) {
+                        gone.note(release_fixed_if_unique(donor, &mut live.session));
+                    }
                     self.prefill_cache
                         .release_all(|prog| gone.note(prog.release(&mut live.session)));
                     if self.profile_enabled {
