@@ -64,6 +64,11 @@ fn spare_nic_bits() -> u8 {
     SPARE_NIC_FLAGS.iter().fold(0, |bits, flag| bits | tap_bit(flag))
 }
 
+/// Bits of `live_views` / `views` in the model screen's catalog.
+pub(super) const VIEW_XRAY: u8 = 1;
+pub(super) const VIEW_GHOSTS: u8 = 2;
+pub(super) const VIEW_A2UI: u8 = 4;
+
 fn tap_bit(flag: &str) -> u8 {
     use crate::nic::options as n;
     match flag {
@@ -72,6 +77,126 @@ fn tap_bit(flag: &str) -> u8 {
         n::PROBES_FLAG => 4,
         _ => 0,
     }
+}
+
+fn sentence(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let mut out = match chars.next() {
+        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    };
+    if !out.ends_with(['.', '!', '?']) {
+        out.push('.');
+    }
+    out
+}
+
+/// Why each NIC feature (`Context radar`, `Observatory`, `Mind reader`) is unavailable on model `idx`.
+pub(super) fn tap_reasons(state: &AppState, idx: usize, taps: u8) -> [Option<String>; 3] {
+    use crate::nic::options as n;
+    let m = &state.models[idx];
+    if m.is_embedding {
+        return [
+            Some("Embeddings do not write replies.".into()),
+            Some("Embeddings do not write replies.".into()),
+            Some("Embeddings do not write replies.".into()),
+        ];
+    }
+    let o = n::configured();
+    let own = crate::nic::probes::of_when_enabled(Some(&m.id)).map(|p| p.hidden);
+    let width = crate::engine::insight::hidden_width(&m.spec);
+    let no_spare = state.comparison.as_ref().is_some_and(|c| c.no_spare_nic(&m.id));
+    let notes = state.insight_off(idx).unwrap_or_default();
+    [(1u8, n::RADAR_FLAG), (2, n::OBSERVATORY_FLAG), (4, n::PROBES_FLAG)].map(|(bit, flag)| {
+        if taps & bit != 0 {
+            return None;
+        }
+        if let Some(note) = notes.iter().find(|u| u.flag == flag) {
+            return Some(sentence(&note.why));
+        }
+        if no_spare {
+            return Some("No spare NIC engine on this multi-card link.".into());
+        }
+        match flag {
+            n::RADAR_FLAG => Some("The server was started without --context-radar.".into()),
+            n::OBSERVATORY_FLAG => Some("The server was started without --observatory.".into()),
+            _ => {
+                if o.probes_when_enabled(Some(&m.id)).is_none() {
+                    Some("The server was started without --mind-reader.".into())
+                } else if let Some(found) = own.filter(|&w| w != width) {
+                    Some(format!("Probes file has hidden width {found}, model needs {width}."))
+                } else {
+                    Some("Probes file could not be read at start.".into())
+                }
+            }
+        }
+    })
+}
+
+/// The live views (`--xray`, `--ghost-drafts`, `--a2ui`) model `idx` can offer, and why any unavailable view is off.
+pub(super) fn views_of(state: &AppState, idx: usize) -> (u8, [Option<String>; 3]) {
+    let m = &state.models[idx];
+    if m.is_embedding {
+        return (
+            0,
+            [
+                Some("Embeddings do not write replies.".into()),
+                Some("Embeddings do not write replies.".into()),
+                Some("Embeddings do not write replies.".into()),
+            ],
+        );
+    }
+    let xray_why = (!state.host_readout(idx))
+        .then(|| "This model load does not report per-token log-probabilities.".to_string());
+    let ghosts_why = if state.run_facts(idx).drafter.is_none() {
+        Some("This model is loaded without a drafter.".to_string())
+    } else {
+        match state.comparison.as_ref() {
+            Some(c) => c.ghost_drafts_off(&m.id).map(sentence),
+            None => Some("This engine does not stream speculative step drafts.".to_string()),
+        }
+    };
+    let a2ui_why: Option<String> = None;
+    let bits = if xray_why.is_none() { VIEW_XRAY } else { 0 }
+        | if ghosts_why.is_none() { VIEW_GHOSTS } else { 0 }
+        | if a2ui_why.is_none() { VIEW_A2UI } else { 0 };
+    (bits, [xray_why, ghosts_why, a2ui_why])
+}
+
+pub(super) fn views_available(state: &AppState, idx: usize) -> u8 {
+    views_of(state, idx).0
+}
+
+pub(super) fn initial_views(cfg: &ServerConfig) -> u8 {
+    (cfg.xray as u8) * VIEW_XRAY
+        | (cfg.ghost_drafts as u8) * VIEW_GHOSTS
+        | (cfg.a2ui as u8) * VIEW_A2UI
+}
+
+pub(super) fn views_on(state: &AppState, idx: usize) -> u8 {
+    let avail = views_available(state, idx);
+    let raw = state
+        .slot
+        .lock()
+        .unwrap()
+        .live_views
+        .get(&idx)
+        .copied()
+        .unwrap_or_else(|| initial_views(&state.cfg));
+    raw & avail
+}
+
+fn reasons_json(reasons: &[Option<String>; 3]) -> String {
+    format!(
+        "[{},{},{}]",
+        reasons[0].as_deref().map_or("null".into(), jq),
+        reasons[1].as_deref().map_or("null".into(), jq),
+        reasons[2].as_deref().map_or("null".into(), jq),
+    )
 }
 
 #[test]
@@ -100,6 +225,8 @@ fn a_tap_is_offered_where_the_options_give_it() {
     assert_eq!(asked(&Options::default(), "m", 64, None), 0);
     assert_eq!(["--context-radar", "--observatory", "--mind-reader", "--steer"].map(tap_bit), [1, 2, 4, 0]);
     assert_eq!(spare_nic_bits(), 7, "each of the three runs on a NIC engine");
+    assert_eq!(sentence("Direct NemoChonk drafts, but does not report its drafts yet"), "Direct NemoChonk drafts, but does not report its drafts yet.");
+    assert_eq!(sentence("already ended."), "Already ended.");
 }
 
 /// Names this server process: its first use in milliseconds since 1970. A process id would come
@@ -121,7 +248,20 @@ pub(super) fn catalog(state: &AppState) -> String {
         let cap = context::cap_of(registry::served(state), &m.id, m.n_ctx_max);
         let taps = available(state, idx);
         let disabled = disabled(state, idx);
-        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":true,"embedding":{},"fusion":{},"fusionOff":{},"taps":{},"disabled":{},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},{},{},"refused":{}}}"#,
+        let tap_why = reasons_json(&tap_reasons(state, idx, taps));
+        let (views, view_reasons) = views_of(state, idx);
+        let views_start = initial_views(&state.cfg) & views;
+        let active_views = state
+            .slot
+            .lock()
+            .unwrap()
+            .live_views
+            .get(&idx)
+            .copied()
+            .unwrap_or_else(|| initial_views(&state.cfg))
+            & views;
+        let view_why = reasons_json(&view_reasons);
+        format!(r#"{{"id":{},"path":{},"drafter":{},"draftPath":{},"direct":true,"embedding":{},"fusion":{},"fusionOff":{},"taps":{},"disabled":{},"tapWhy":{tap_why},"views":{views},"viewsOn":{active_views},"viewsStart":{views_start},"viewWhy":{view_why},"context":{},"contextMax":{cap},"modelMax":{},"slots":{},{},{},"refused":{}}}"#,
             jq(&m.id), jq(&m.dir.to_string_lossy()), jq(kind),
             jq(&path.unwrap_or_default().to_string_lossy()),
             m.is_embedding, fusion::selected(&state.cfg, &m.id), fusion::off(&state.cfg, &m.id).map_or("null".into(), jq), taps, disabled & taps, total,

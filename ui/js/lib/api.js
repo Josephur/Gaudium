@@ -36,7 +36,7 @@ export function tabId() {
 }
 // (the restarted server loads the model of the change by itself, and names this tab with it)
 export const changeEngine = (action, data = {}) => postJson('/gaudium/engine', { ...data, action, client: tabId() });
-export const loadModel = (model, disabled_taps) => postJson('/gaudium/engine', { action: 'load', model, disabled_taps, client: tabId() });
+export const loadModel = (model, disabled_taps, live_views) => postJson('/gaudium/engine', { action: 'load', model, disabled_taps, ...(live_views !== undefined && { live_views }), client: tabId() });
 export const getDFusion = () => getJson('/gaudium/dfusion');
 export const setDFusion = (action, value) => postJson('/gaudium/dfusion', { action, value });
 export const getUiInfo = () => getJson('/gaudium/ui');

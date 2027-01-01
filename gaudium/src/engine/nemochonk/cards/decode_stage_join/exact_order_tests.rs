@@ -8,8 +8,9 @@ use crate::engine::direct_abi::{host_table, Pinned};
 use crate::engine::nemochonk::cards::decode_cache::{DecodeProgramKey, ExpertClass, PinnedLauncher, StageDecodeUnit};
 use crate::engine::nemochonk::cards::pci::PciAddr;
 use crate::engine::nemochonk::cards::placement::{plan_placement, CardBudget, PlacementRequest, SpecPlacementOpts};
-use crate::engine::nemochonk::cards::stage_loader::StageArenaPlan;
+use crate::engine::nemochonk::cards::stage_loader::{StageArenaPlan, StageFormats};
 use crate::engine::nemochonk::experts::direct_kernels::{HostLauncher, KernelLauncher, DEFS, K};
+use crate::engine::nemochonk::experts::weights::DensePrecision;
 use crate::engine::nemochonk::experts::wide::joined_bf16_plan;
 use crate::engine::nemochonk::recurrent::GdpGeometry;
 use crate::engine::nemochonk::sparse::DsaGeometry;
@@ -113,8 +114,14 @@ fn forget_readers(wired: &[Node], at: usize) -> Vec<Node> {
     nodes
 }
 
-/// Every stage of `spec`, 1 to 4 rows, every context bucket up to `max_ctx`.
-fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, max_ctx: u32) {
+/// Every context bucket up to 1,048,576.
+fn every_bucket() -> Vec<u32> {
+    (9..=20).map(|k| 1 << k).collect()
+}
+
+/// Every stage of `spec` in `formats`, 1 to 4 rows, the context buckets `buckets`, whose last is the context.
+fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, buckets: &[u32], formats: &StageFormats) {
+    let max_ctx = *buckets.last().unwrap();
     let budgets = (0..cards)
         .map(|r| CardBudget::from_dram_bytes(PciAddr::parse(&format!("0000:{:02x}:00.0", 0x10 + r)).unwrap(), 96 << 30, false))
         .collect();
@@ -129,23 +136,26 @@ fn check_model(name: &str, spec: &NemoChonkSpec, cards: usize, max_ctx: u32) {
         kernel_code_bytes_per_card: 16 << 20,
         border_buffers: 2,
     };
-    let placement = plan_placement(&PlacementRequest::from_spec(spec, opts, budgets).unwrap()).unwrap();
+    let placement = plan_placement(&PlacementRequest::from_spec_with_formats(spec, opts, budgets, formats).unwrap()).unwrap();
     assert_eq!(placement.stages.len(), cards);
     let arenas: Vec<_> =
-        placement.stages.iter().map(|s| StageArenaPlan::plan(spec, &placement, s, state, 1024, 2, 4).unwrap()).collect();
+        placement.stages.iter().map(|s| StageArenaPlan::plan_with_formats(spec, &placement, s, state, 1024, 2, 4, formats).unwrap()).collect();
+    // (what a load asks of its arena before it takes this order beside an FP8 part)
+    assert!(arenas.iter().all(|a| a.mixed_join_measured(spec) == (cards == 1)));
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| loop {
                 let job = next.fetch_add(1, Ordering::Relaxed);
                 let Some(arena) = arenas.get(job % cards).filter(|_| job < 4 * cards) else { break };
-                check_stage(&format!("{name} stage {}", job % cards), spec, arena, job % cards + 1 == cards, (job / cards) as u32 + 1, max_ctx);
+                check_stage(&format!("{name} stage {}", job % cards), spec, arena, job % cards + 1 == cards, (job / cards) as u32 + 1, buckets);
             });
         }
     });
 }
 
-fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: bool, rows: u32, max_ctx: u32) {
+fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: bool, rows: u32, buckets: &[u32]) {
+    let max_ctx = *buckets.last().unwrap();
     let auth = host_table(&DEFS, None).unwrap();
     let code = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES).unwrap().backing();
     let n3_code = Arena::hbm(0x1001_60fa_0000_0000, KERNEL_BYTES).unwrap().backing();
@@ -165,7 +175,7 @@ fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: b
     let waves = joined_bf16_plan(maps.moe_cfgs.values().next().unwrap(), rows).unwrap();
     let unpacks = maps.moe_cfgs.len() * waves.total_trains() as usize;
     let mut shown = [0usize; 5];
-    for ctx_bucket in (9..=max_ctx.ilog2()).map(|k| 1u32 << k) {
+    for &ctx_bucket in buckets {
         let what = format!("{name} T={rows} ctx={ctx_bucket}");
         let key = DecodeProgramKey {
             lane: 0,
@@ -243,10 +253,72 @@ fn check_stage(name: &str, spec: &NemoChonkSpec, arena: &StageArenaPlan, last: b
 
 #[test]
 fn joined_exact_experts_of_flash_keep_their_steps_edges_and_banks_in_time_order() {
-    check_model("Flash", &flash_spec_for_tests(), 4, 1 << 20);
+    check_model("Flash", &flash_spec_for_tests(), 4, &every_bucket(), &StageFormats::BF16);
 }
 
 #[test]
 fn joined_exact_experts_of_nano_keep_their_steps_edges_and_banks_in_time_order() {
-    check_model("Nano", &nano_spec_for_tests(), 1, 1 << 20);
+    check_model("Nano", &nano_spec_for_tests(), 1, &every_bucket(), &StageFormats::BF16);
+}
+
+/// The FP8 products of a part of the joined program are ordered with the experts: the shortest and the longest
+/// bucket and two between them, two with the output layer and two without.
+#[test]
+fn joined_exact_experts_of_nano_keep_their_steps_edges_and_banks_beside_one_fp8_part() {
+    const FP8: DensePrecision = DensePrecision::Fp8;
+    for (part, formats) in [
+        ("output layer", StageFormats { target_head: FP8, ..StageFormats::BF16 }),
+        ("attention", StageFormats { attention_mixers: FP8, ..StageFormats::BF16 }),
+        ("latent", StageFormats { moe_latent: FP8, ..StageFormats::BF16 }),
+        ("dense", StageFormats { dense: FP8, ..StageFormats::BF16 }),
+        ("recurrent", StageFormats { recurrent_mixers: FP8, ..StageFormats::BF16 }),
+    ] {
+        assert!(formats.joins_beside_fp8(true), "{part}");
+        check_model(&format!("Nano, FP8 {part}"), &nano_spec_for_tests(), 1, &[512, 8_192, 65_536, 1 << 20], &formats);
+    }
+}
+
+/// A planned load of Nano with an FP8 part asks for the new join only with the caches, the slot and the drafter it
+/// was compared with. With another cache of the target or of the drafter alone, no drafter or two slots, it keeps
+/// its separate programs.
+#[test]
+fn a_planned_load_joins_beside_an_fp8_part_only_with_the_measured_caches_slot_and_drafter() {
+    use crate::engine::nemochonk::spec::{IndexerCacheFormat, KvCacheFormat, StatePlanOpts};
+    let spec = nano_spec_for_tests();
+    let formats = StageFormats { target_head: DensePrecision::Fp8, ..StageFormats::BF16 };
+    let usual = spec.default_state_opts(65_536, 1);
+    let fp8 = Some(KvCacheFormat::Fp8Group128F32Scale);
+    for (what, state, include_mtp, joined) in [
+        ("as measured", usual, true, true),
+        ("no drafter", usual, false, false),
+        ("FP8 K/V", usual.with_cache_formats(fp8, None), true, false),
+        ("FP8 K/V, no drafter", usual.with_cache_formats(fp8, None), false, false),
+        ("BF16 index", usual.with_cache_formats(None, Some(IndexerCacheFormat::Bf16)), true, false),
+        ("FP8 K/V of the drafter", StatePlanOpts { mtp_kv_format: KvCacheFormat::Fp8Group128F32Scale, ..usual }, true, false),
+        ("BF16 index of the drafter", StatePlanOpts { mtp_indexer_format: IndexerCacheFormat::Bf16, ..usual }, true, false),
+        ("two slots", spec.default_state_opts(131_072, 2), true, false),
+    ] {
+        let opts = SpecPlacementOpts {
+            state,
+            max_step_rows: 4,
+            tile_rows: 1024,
+            prefix_slots: 0,
+            include_vision: false,
+            include_mtp,
+            kernel_code_bytes_per_card: 16 << 20,
+            border_buffers: 2,
+        };
+        let budget = CardBudget::from_dram_bytes(PciAddr::parse("01:00.0").unwrap(), 96 << 30, false);
+        let placement = plan_placement(&PlacementRequest::from_spec_with_formats(&spec, opts, vec![budget], &formats).unwrap()).unwrap();
+        let arena = StageArenaPlan::plan_with_formats(&spec, &placement, &placement.stages[0], state, 1024, 2, 4, &formats).unwrap();
+        assert_eq!(arena.mtp.is_some(), include_mtp, "{what}");
+        let measured = arena.mixed_join_measured(&spec);
+        assert_eq!(measured, joined, "{what}");
+        let drafting = include_mtp.then_some((arena.world_size, arena.lanes));
+        let auto = arena.formats.auto_join(true, drafting, measured).unwrap();
+        assert_eq!(auto, joined, "{what}");
+        let order = StageOrder::Listed.or_automatic(auto, true, &arena.formats, measured);
+        assert_eq!(order, if joined { StageOrder::Bf16Burst } else { StageOrder::Listed }, "{what}");
+        assert_eq!(StageOrder::resolve(Some("bf16-burst"), true, &arena.formats, measured).is_ok(), joined, "{what}");
+    }
 }

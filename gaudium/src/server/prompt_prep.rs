@@ -783,7 +783,7 @@ pub(super) fn run_chat(
         refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", why);
         return;
     }
-    let prompt = match prepare_prompt(state.cfg.a2ui, m, val) {
+    let prompt = match prepare_prompt(state.offers_a2ui(idx), m, val) {
         Ok(p) => p,
         Err(e) => {
             refuse(api, stream, begun.as_ref(), 400, "invalid_request_error", &e);

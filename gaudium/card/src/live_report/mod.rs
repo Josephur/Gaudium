@@ -462,6 +462,11 @@ struct State {
 
     hbm_gb: Option<[f64; 5]>,
     hbm_used_bytes: Option<u64>,
+    /// Planned SRAM footprint in MiB: `[used, capacity]`, stamped from the
+    /// session's prepared programs (G2CFirm `prepared_sram_peak`). `None`
+    /// when no program was prepared in the session, so the dashboard says
+    /// "not reported" instead of showing a zero that looks measured.
+    sram_mib: Option<[f64; 2]>,
     samples: VecDeque<StepSample>,
 
     // Request lifecycle detail: prefill progress, per-launch host timing, byte model.

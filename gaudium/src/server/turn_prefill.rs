@@ -442,7 +442,7 @@ pub(super) fn offer(
         return;
     };
     let first_call = parser.tool_calls().first().map(|c| c.id.as_str());
-    let opening = next_turn_body(val, reply, first_call).and_then(|b| opening_ids(state.cfg.a2ui, m, &b, &mut media));
+    let opening = next_turn_body(val, reply, first_call).and_then(|b| opening_ids(state.offers_a2ui(idx), m, &b, &mut media));
     let Some(ids) = opening else { return };
     if tp_fits(ids.len() as u64, shares(&last, &ids) as u64, m.max_ctx) {
         state.turn.put(Ahead { media, ..Ahead::new(idx, last, ids, steer) }, m.lanes, ran);
