@@ -707,6 +707,7 @@ pub struct DirectStageBackend {
     step_profile: StageStepProfile,
     decode_cache: PreparedProgramCache<DecodeProgramKey, CachedUnifiedWritingProgram>,
     decode_packed_cache: DecodePackedCache,
+    scalar_page_target: usize,
     prefill_cache: PreparedProgramCache<PrefillProgramKey, CachedPrefillProgram>,
     wide_moe_cache: PreparedProgramCache<WideMoeCacheKey, Vec<PreparedDag>>,
     wide_moe_v2_kinds: BTreeMap<WideMoeCacheKey, V2MoeProgramKind>,

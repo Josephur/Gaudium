@@ -277,9 +277,7 @@ impl DirectStageBackend {
         let dags_n = compiled.dags.len();
         let pages = compiled.dags.iter().map(PreparedDag::command_pages).sum::<usize>();
         let nodes = compiled.total_nodes;
-        let target = if self.packed_step_enabled && self.arena.lanes > PACKED_MAX_LANES {
-            trunk_page_shares(self.arena.lanes).0
-        } else { usize::MAX };
+        let target = self.scalar_page_target;
         let gone = Released::default();
         let kept = retain_program(
             &mut self.decode_cache, &live.sram_guard, key, compiled, &[], target,

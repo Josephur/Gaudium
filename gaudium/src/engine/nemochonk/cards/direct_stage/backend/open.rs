@@ -626,7 +626,7 @@ impl DirectStageBackend {
         let default_draft_head_mode = arena.mtp.as_ref().map_or(MtpDraftHeadMode::FullBf16, |(_, mp)| MtpDraftHeadMode::of(mp, spec.vocab_size));
 
         let (_, packed_pages) = trunk_page_shares(arena.lanes);
-        let mtp_capacity = MtpProgramKey::capacity_for_lanes(arena.lanes);
+        let limits = decode::writing_limits(lanes, arena.world_size, wide_commands > 0, packed_step_enabled);
         let mut backend = Self {
             spec,
             arena,
@@ -661,7 +661,7 @@ impl DirectStageBackend {
                 DEFAULT_CACHE_CAPACITY
             }),
             decode_packed_cache: DecodePackedCache::new(
-                DEFAULT_PACKED_CACHE_CAPACITY,
+                limits.packed_entries,
                 packed_pages,
             ),
             // (shared programs stay only while each user has a place; so does what every user is
@@ -672,8 +672,9 @@ impl DirectStageBackend {
             wide_moe_cache: PreparedProgramCache::new(if prefill_buckets { 192 } else { 64 }),
             wide_moe_v2_kinds: BTreeMap::new(),
             v2_moe_selection: V2MoeStageSelection::default(),
-            mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(mtp_capacity)),
+            mtp_cache: PreparedProgramCache::new(if prefill_buckets { 48 } else { 0 }.max(limits.mtp_entries)),
             bypass_decode_cache,
+            scalar_page_target: limits.scalar_pages,
             packed_step_enabled,
             stage_order,
             prefill_chain,
