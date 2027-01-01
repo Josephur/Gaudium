@@ -168,7 +168,8 @@ async function main() {
         eq(await page.eval(`document.querySelector('.setup-path input').value`), '/missing', 'keeps edits');
         await page.eval(`document.querySelector('.setup-path button:last-child').click()`);
         await page.eval(`document.querySelectorAll('.setup nav button')[1].click()`);
-        eq(await page.eval(`document.querySelectorAll('.setup-check input:disabled').length`), 3, 'NIC controls');
+        eq(await page.eval(`document.querySelectorAll('[data-setup-taps] .setup-check input:disabled').length`), 3, 'NIC controls');
+        eq(await page.eval(`document.querySelectorAll('[data-setup-views] .setup-check input').length`), 3, 'live view controls');
         await page.eval(`document.querySelectorAll('.setup nav button')[2].click()`);
         ok(await page.eval(`document.querySelector('.setup-check input').disabled`), 'DFusion disabled');
       } finally {

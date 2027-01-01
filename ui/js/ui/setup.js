@@ -3,7 +3,7 @@ import { html } from './h.js';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import { UNREACHABLE, getDFusion, readEngine } from '../lib/api.js';
 import { persist } from '../lib/net.js';
-import { cacheRamLine, draftClash, choose, contextFacts, contextStops, features, imagePart, keptHelp, losesImages, nearestStop, parseContext, plePart, profiles, restartWords, roomOf, roomRefused, setupDraftChoices, setupDraftHelp, slotContext, tokens } from '../lib/setup.js';
+import { cacheRamLine, draftClash, choose, contextFacts, contextStops, features, imagePart, keptHelp, liveViews, losesImages, nearestStop, parseContext, plePart, profiles, restartWords, roomOf, roomRefused, setupDraftChoices, setupDraftHelp, slotContext, tokens } from '../lib/setup.js';
 import { pickOption, sameFormats } from '../lib/formats.js';
 import { restarting } from '../lib/setupjob.js';
 import { DFusionPanel } from './dfusion.js';
@@ -150,6 +150,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   const [remembered, remember] = useState({});
   const [tab, show] = useState(0);
   const [masks, setMasks] = useState(kept?.edits.masks || {});
+  const [liveMasks, setLiveMasks] = useState(kept?.edits.liveMasks || {});
   const [edit, setEdit] = useState(null);
   const pending = job && !job.ended ? job.step || 'Starting…' : '';
   const waiting = pending ? job.waiting : '';
@@ -183,7 +184,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   // the job of the button is done: its choices are what runs now
   useEffect(() => {
     if (job?.ended !== 'ok') return;
-    add(null); stage({}); setMasks({}); setSizes({}); setRooms({}); setFormats({}); setFormatNote(''); select(chosen => chosen === job.plan.target ? '' : chosen); reload(); jobs.clear();
+    add(null); stage({}); setMasks({}); setLiveMasks({}); setSizes({}); setRooms({}); setFormats({}); setFormatNote(''); select(chosen => chosen === job.plan.target ? '' : chosen); reload(); jobs.clear();
   }, [job?.ended]);
   useEffect(() => {
     if (!catalog?.management) return;
@@ -197,7 +198,11 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   const family = rows.filter(r => r.name === row.name);
   const disabled = (masks[row.id] ?? row.disabled ?? 0) & row.taps;
   const offered = features(row, disabled, catalog?.spareNic);
-  const count = offered.filter(f => f.on).length;
+  const hasViews = row.views !== undefined;
+  const viewsOn = hasViews ? ((liveMasks[row.id] ?? row.viewsOn ?? 0) & row.views) : undefined;
+  const liveOffered = liveViews(row, viewsOn);
+  const viewsDirty = hasViews && viewsOn !== ((row.viewsOn || 0) & row.views);
+  const count = offered.filter(f => f.on).length + liveOffered.filter(v => v.on).length;
   const moving = !!loading?.active || !!engine.switching_to || ['loading', 'queued', 'stopping'].includes(engine.state);
   const same = moving && loading?.model === row.id;   // the selected model is the one that loads
   const busy = pending || moving;
@@ -293,7 +298,7 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
   const needHead = enabled && !head && !row.fusion;
   const toggle = checked => update({ enabled:checked, mode:checked ? 'paused' : 'disabled',
     head: checked ? (head || (list?.heads?.find(h => h.fits !== false) || list?.heads?.[0])?.name || '') : current?.name || '' });
-  const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || changeHead || !!changeMode || needHead || changeContext || badContext || changeFormats || changeRoom || badRoom;
+  const dirty = !!adding || !!edit || !!(id && row.id !== engine.resident) || disabled !== (row.disabled || 0) || viewsDirty || changeHead || !!changeMode || needHead || changeContext || badContext || changeFormats || changeRoom || badRoom;
   // The screen can always be closed. What the button started goes on without it, so there is nothing to discard then.
   guard.current = { dirty: dirty && !pending };
   // The selected settings are what the engine runs with: there is nothing to load.
@@ -316,13 +321,13 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
     setError('');
     jobs.start(registration
       ? { target:registration.id, label:registration.id, disabled:0, instance:catalog.instance, register:registration, edits:{} }
-      : { target:row.id, label, disabled, instance:catalog.instance,
+      : { target:row.id, label, disabled, ...(hasViews && { views:viewsOn }), instance:catalog.instance,
         head:changeHead ? name : '', create:changeHead && create, context:changeContext || changeRoom ? context.value : 0,
         room:changeRoom ? room.room : null,
         formats:changeFormats ? wanted : null,
-        earlier:!(changeHead || changeContext || changeRoom || changeFormats) ? null : { context:row.context, formats:row.formats || null, head:current?.name || '', disabled:row.disabled || 0,
+        earlier:!(changeHead || changeContext || changeRoom || changeFormats) ? null : { context:row.context, formats:row.formats || null, head:current?.name || '', disabled:row.disabled || 0, ...(hasViews && { views:(row.viewsOn || 0) & row.views }),
           room:room.can ? { slots:row.slotsSet, images:row.imagesSet, ...(row.keptSet !== undefined && { kept:row.keptSet, ple:row.pleSet ?? null }), ...(row.draftsSet !== undefined && { drafts:row.draftsSet ?? null }) } : null },
-        mode:changeMode ? mode : '', edits:{ masks, sizes, rooms, plan, formats } });
+        mode:changeMode ? mode : '', edits:{ masks, liveMasks, sizes, rooms, plan, formats } });
   };
   const notices = html`${(error || job?.error) && html`<small role="alert">${error || job.error}</small>`}${pending && !waiting && html`<strong role="status">${pending}</strong>`}
     ${waiting && html`<div class="setup-wait"><strong role="status">${back && !job.stops ? `The server restarts with your settings, which takes about half a minute. ${job.plan.label} then loads by itself, also when you leave this page.` : waiting === 'server' ? `${job.stops || 'Waiting for the server.'} ${job.plan.label} loads as soon as ${job.stops ? 'the next one is up' : 'it is back'}.` :
@@ -400,13 +405,18 @@ export function ModelSetup({ engine, guard, jobs, job, info: loading, online, no
       ${!byFormats && pathField('Drafter path', 'draftPath')}
       ${(room.drafts === undefined || !row.context || row.embedding) && html`<small>Draft width: ${row.draft === 'None' ? 'off, there is no drafter' : row.greedy?.includes('-a') ? 'adaptive' : 'the server default'}.</small>`}
     </div>`}
-    ${tab === 1 && html`<div class="setup-fields">${offered.map(f => html`
+    ${tab === 1 && html`<div class="setup-fields"><div class="setup-fields" data-setup-taps="1">${offered.map(f => html`
       <label class="setup-check"><input type="checkbox" disabled=${!f.available || !!pending} checked=${f.on}
         onChange=${() => setMasks({ ...masks, [row.id]: disabled ^ f.bit })} />${f.label}
         ${f.spareNic && html`<span class="badge">Needs a spare NIC engine</span>`}
-        ${!f.available && html`<small>Unavailable for this profile</small>`}</label>`)}
+        ${!f.available && html`<small>${f.why}</small>`}</label>`)}</div>
       ${offered.some(f => f.spareNic) && html`<small>Marked features run on a network (NIC) engine that nothing else is using. A server that links several cards may have none to spare.</small>`}
-      <small>Changing features reloads the model.</small></div>`}
+      ${liveOffered.length > 0 && html`<div class="setup-fields" data-setup-views="1"><strong>Live views</strong>${liveOffered.map(v => html`
+        <label class="setup-check"><input type="checkbox" disabled=${!v.available || !!pending} checked=${v.on}
+          onChange=${() => setLiveMasks({ ...liveMasks, [row.id]: viewsOn ^ v.bit })} />${v.label}
+          ${v.changed && html`<span class="badge">Changed</span>`}
+          <small>${v.available ? v.help : v.why}</small></label>`)}</div>`}
+      <small>${liveOffered.length > 0 ? 'Changing NIC features reloads the model; live views apply without reloading the card.' : 'Changing features reloads the model.'}</small></div>`}
     ${tab === 2 && html`<div class="setup-fields">
       <label class="setup-fusion">Use DFusion<input type="checkbox" class="setup-switch" role="switch"
         disabled=${!access || !supported || !list?.heads || !!pending || (row.fusion && !info)}
