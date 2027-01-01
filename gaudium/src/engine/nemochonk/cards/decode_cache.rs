@@ -8,8 +8,8 @@
 //! 2. Preparing each stage's programs ONCE per `(lane, sub_rows, border_row_offset, ctx_bucket,
 //!    want_all_logits)` via [`PreparedProgramCache`] (model-agnostic bounded LRU container ready
 //!    to live in `engine/multi_card/`).
-//! 3. Joining adjacent sublayers (`Embed` + up to `MAX_BLOCKS_PER_JOINED_DAG` consecutive
-//!    `Mixer + FFN` blocks per `PreparedDag`) and running the whole stage in ONE
+//! 3. Joining adjacent sublayers (`Embed` + consecutive `Mixer + FFN` blocks per
+//!    `PreparedDag`, planned in `decode_stage_join`) and running the whole stage in ONE
 //!    `DagSession::run_sequence` call.
 //!
 //! Safety invariants:
@@ -23,8 +23,6 @@
 
 mod ctrl;
 mod indexer;
-#[cfg(test)]
-mod joined_plan;
 mod mixer_input;
 mod mtp;
 mod mtp_batch;
@@ -81,5 +79,3 @@ pub(crate) use mtp::MtpDecodeUnit;
 pub(crate) use mtp_batch::plan_cached_mtp_batch_program;
 #[cfg(test)]
 pub(crate) use mtp_compile::{plan_cached_mtp_program, plan_cached_mtp_program_with_v2};
-#[cfg(test)]
-pub(crate) use joined_plan::plan_joined_stage_decode;

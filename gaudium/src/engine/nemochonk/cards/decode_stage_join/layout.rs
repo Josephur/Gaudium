@@ -124,8 +124,8 @@ pub(crate) const HEAD_F32_COL_BLOCK: u32 = 4_096;
 
 /// Fixed HBM control slab for a unified stage writing program (`T = 1..=64`).
 ///
-/// For `sub_rows <= conv_side` (`gdp_chunks.len() == 1`), layout and upload size are identical to
-/// `DecodeCtrlLayout` and preserve exact two-sided drafted rollback. For wider writing batches
+/// For `sub_rows <= conv_side` (`gdp_chunks.len() == 1`), the slab uses one cursor and one
+/// conv-slot word per GDP block, preserving exact two-sided drafted rollback. For wider writing batches
 /// (`sub_rows > conv_side`, e.g. `T = 5, 8, 16, 64`), packs one cursor + per-GDP conv slot per
 /// sequential GDP sub-chunk so no `conv_side` fallback cliff exists.
 #[derive(Clone, Debug)]
