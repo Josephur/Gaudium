@@ -329,6 +329,11 @@ pub(super) fn with(cfg: &ServerConfig, id: &str, choice: &Choice) -> Result<Serv
     let mut probe = cfg.clone();
     let probe_own = options_of(&mut probe, id);
     probe_own.direct_family = probe_own.direct_family.or_else(|| direct::family_of(id));
+    // A NemoChonk checkpoint can select its built-in MTP during Direct admission, before the
+    // original server options carry own_mtp. Check the requested head against that drafter.
+    if shape.family == ModelFamily::NemoChonk && choice.drafter == Drafter::Own {
+        probe_own.own_mtp = true;
+    }
     let kind = planned_drafter_of(&probe, id).and_then(|(_, word, _)| Kind::ALL.into_iter().find(|k| k.word() == word));
     // (a drafter with one format has no option for it. FP8 stays named where it is not built: the load says why)
     let chosen = kind.and_then(|k| table::draft_format(&shape, k, true, choice.weights)).is_some_and(|s| s == Support::Built || choice.draft_fp8 == Some(true));

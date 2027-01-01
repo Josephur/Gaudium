@@ -5664,6 +5664,7 @@ mod direct_binding {
         assert_eq!(off.parts, set.parts.without_drafter());
         assert_eq!(off.draft_fp8, None);
         let draft_head = option(&part(&first, "draft"), "fp8");
+        assert_eq!(word(&draft_head, "state").as_deref(), Some("ok"), "{draft_head:?}");
         let changed = formats::parse(draft_head.get("formats").unwrap()).unwrap();
         assert_eq!((changed.parts, changed.draft_fp8, changed.head_fp8), (set.parts, Some(true), false));
         // An old choice without parts stays readable.
