@@ -24,9 +24,15 @@ if (!arg('address')) {
   process.exit(codes.some(Boolean) ? 1 : 0);
 }
 const READS = ['setup', 'management', 'heads', 'context_limits', 'load_options'];
-const profile = (id, more) => ({ id, path: `/models/${id}`, drafter: 'dflash2', draftPath: `/models/${id}-draft`, direct: true, embedding: false, fusion: false,
-  taps: 7, disabled: 0, context: 262144, contextMax: 262144, modelMax: 262144, slots: 1, slotsSet: null, imagesSet: null, keptStart: 'auto', keptSet: null, pleSet: null, draftsStart: 'auto', draftsSet: null, formats: { weights: id.includes('FP8') ? 'fp8' : 'bf16', values: 'bf16' },
-  formatsLabel: 'BF16 cache', formatsChanged: false, formatsLost: null, ...more });
+const profile = (id, more = {}) => {
+  const drafter = more.drafter !== undefined ? more.drafter : 'dflash2';
+  const views = drafter ? 7 : 5;
+  return { id, path: `/models/${id}`, drafter, draftPath: `/models/${id}-draft`, direct: true, embedding: false, fusion: false,
+    taps: 7, disabled: 0, tapWhy: [null, null, null], views, viewsOn: 0, viewsStart: 0,
+    viewWhy: [null, drafter ? null : 'This model is loaded without a drafter.', null],
+    context: 262144, contextMax: 262144, modelMax: 262144, slots: 1, slotsSet: null, imagesSet: null, keptStart: 'auto', keptSet: null, pleSet: null, draftsStart: 'auto', draftsSet: null, formats: { weights: id.includes('FP8') ? 'fp8' : 'bf16', values: 'bf16' },
+    formatsLabel: 'BF16 cache', formatsChanged: false, formatsLost: null, ...more };
+};
 const profiles = [profile('Alpha-12B-Direct'), profile('Glimmer-30B', { contextMax: 1048576, modelMax: 1048576 }),
   profile('Glimmer-30B-FP8', { contextMax: 1048576, modelMax: 1048576 }), profile('Glimmer-30B-Long', { direct: false, drafter: '', formats: null, formatsLabel: null })];
 // What a model can be loaded in, as the server describes it: weights that belong to two served names, values that can be FP8 only
@@ -145,6 +151,9 @@ const server = createServer(async (req, res) => {
   if (body.action === 'context_limits') { const p = profiles.find((x) => x.id === body.id); return json({ id: p.id, step: 4096, model: p.contextMax, stops: [65536, 262144, p.contextMax], fits: 262144, planned: true, reason: 'more needs 120 GiB of 95 GiB' }); }
   if (body.action === 'load') {
     if (s.load && s.load.active) return json({ error: { message: 'Engine busy.' } }, 409);
+    const p = profiles.find((x) => x.id === body.model);
+    if (p && body.disabled_taps !== undefined) p.disabled = body.disabled_taps & p.taps;
+    if (p && body.live_views !== undefined) p.viewsOn = body.live_views & p.views;
     begin(body.model, body.client ? 'screen' : 'program', body.client || '', loadMs);
     return json({ ok: true, message: 'loading', status: engine() });
   }

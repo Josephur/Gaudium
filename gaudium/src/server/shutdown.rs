@@ -560,6 +560,7 @@ planned_drafter_of(&cfg, &entry.id).filter(|d| {
             switches: 0,
             last_switch_s: None,
             disabled_taps: Default::default(),
+            live_views: Default::default(),
             loaded_taps_off: 0,
             loads: Default::default(),
             switching_for: None,

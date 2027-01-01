@@ -136,19 +136,33 @@ pub(in crate::server) fn handle_engine_action(state: &Arc<AppState>, req: &HttpR
         };
         Some(bits as u8)
     } else { None };
+    let live_views = if let Some(value) = val.get("live_views") {
+        let Some(bits) = value.as_u64().filter(|&b| b <= 7 && action == "load"
+            && model.and_then(|id| state.model_named(id)) == Some(idx)
+            && b as u8 & !setup::views_available(state, idx) == 0) else {
+            write_error(stream, 400, "invalid_request_error", "Invalid model or live view selection");
+            return;
+        };
+        Some(bits as u8)
+    } else { None };
 
     let result: Result<String, String> = match action.as_str() {
         "start" | "unpark" | "load" => {
             {
                 let mut s = state.slot.lock().unwrap();
-                if let Some(bits) = selection {
+                if selection.is_some() || live_views.is_some() {
                     if s.active_requests != 0 || s.switching_for.is_some()
                         || matches!(s.lifecycle, Lifecycle::Loading(_) | Lifecycle::Stopping) {
                         drop(s);
                         write_error(stream, 409, "invalid_request_error", "Engine busy. Wait for the current request or switch to finish.");
                         return;
                     }
-                    s.disabled_taps.insert(idx, bits);
+                    if let Some(bits) = selection {
+                        s.disabled_taps.insert(idx, bits);
+                    }
+                    if let Some(bits) = live_views {
+                        s.live_views.insert(idx, bits);
+                    }
                 }
                 if s.active_requests == 0 {
                     // a loaded model stays the resident one until the switch releases it: the
@@ -369,7 +383,7 @@ pub(in crate::server) fn handle_count_tokens(state: &AppState, req: &HttpRequest
     }
     let idx = state.find_model(val.get("model").and_then(|v| v.as_str()));
     let m = &state.models[idx];
-    let prompt = match prepare_prompt(state.cfg.a2ui, m, &val) {
+    let prompt = match prepare_prompt(state.offers_a2ui(idx), m, &val) {
         Ok(p) => p,
         Err(e) => {
             write_error(stream, 400, "invalid_request_error", &e);
