@@ -579,10 +579,10 @@ impl DirectPlan {
                 super::inkling2::direct::worker::own_profile(self.nic.as_deref())
             }
             DirectEngine::Qwen3 if self.spec.is_moe() => {
-                self.nic.as_deref().and_then(|_| super::direct_owner::routed_nic_root())
+                super::insight::direct::profile::routed_profile(self.nic.as_deref())
             }
             DirectEngine::NemoChonk => {
-                self.nic.as_deref().and_then(|_| super::direct_owner::routed_nic_root())
+                super::insight::direct::profile::routed_profile(self.nic.as_deref())
             }
             _ => self.nic.clone(),
         }

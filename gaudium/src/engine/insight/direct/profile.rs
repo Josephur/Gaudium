@@ -50,6 +50,11 @@ pub(crate) fn enter_profile(root: Option<&Path>) -> RadarCapsGuard {
     RadarCapsGuard(Some(prev))
 }
 
+/// The effective NIC profile for a routed load, when it requested NIC readers.
+pub(crate) fn routed_profile(requested: Option<&Path>) -> Option<PathBuf> {
+    requested.and_then(|_| crate::engine::direct_owner::routed_nic_root())
+}
+
 /// Like [`enter_profile`], resolving the profile directory lazily only when `--context-radar` is
 /// enabled so the radar-off path performs strictly zero filesystem or environment lookups.
 pub(crate) fn enter_profile_lazy(resolve: impl FnOnce() -> Option<PathBuf>) -> RadarCapsGuard {
