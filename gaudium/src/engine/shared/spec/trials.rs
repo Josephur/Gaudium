@@ -87,8 +87,6 @@ impl Trials {
     /// Steps in a row that kept all their drafts, behind which the next longer count is tried. Fewer try too often in text
     /// that keeps some drafts.
     const FULL: u32 = 3;
-    /// The same for a longer count whose programs must be prepared for the trial. That may take as long as ten steps.
-    const FULL_COLD: u32 = 6;
     /// The most that longer steps may lose against the shorter ones: as much as drafts may lose against plain steps.
     pub const PURSE: f64 = DraftBudget::START;
     /// The most that may be owed where a step is prepared: about three preparations, as many as a reply needs that begins
@@ -144,11 +142,14 @@ impl Trials {
     }
 
     /// Whether a run of full steps with `n` drafts, which make `rate` tokens a millisecond, tries `m` next: if that could
-    /// win against them, all that must be prepared included.
+    /// win against them, all that must be prepared included. What is prepared has to pay within as many tokens as the run
+    /// has made: that is what it says of how long such text goes on. Copied words at the start of a story are no reason to
+    /// prepare for the whole reply.
     pub fn longer(&self, n: u64, m: u64, left: usize, rate: f64, cost: &dyn Fn(u64, f64) -> StepCost) -> bool {
         let cold = cost(m, m as f64 + 1.0).cold > 0.0;
-        let run = self.last == n && self.full >= if cold { Self::FULL_COLD } else { Self::FULL };
-        run && (!cold || self.purse >= Self::PURSE) && self.may(m, left, cost) && Self::wins(m, left, rate, cost)
+        let run = self.last == n && self.full >= Self::FULL;
+        let over = if cold { left.min((self.full as usize).saturating_mul(n as usize + 1)) } else { left };
+        run && (!cold || self.purse >= Self::PURSE) && self.may(m, left, cost) && Self::wins(m, over, rate, cost)
     }
 
     /// Whether steps with `m` drafts could make clearly more tokens a millisecond than `rate`.
@@ -259,8 +260,8 @@ mod tests {
         // (300 ms: too dear for all that is expected of 5 drafts, though not for the best that they can do)
         let dear = |n: u64| if n == 5 { 300.0 } else { 0.0 };
         let cold = costs(250, &dear, &dear);
-        let run = Trials::FULL_COLD;
-        assert_eq!([1, run - 1, run, run + 1].map(|n| kept_two(n).choose(7, 250, &cold)), [2, 2, 5, 5]);
+        let run = 80;
+        assert_eq!([1, Trials::FULL, 20, run].map(|n| kept_two(n).choose(7, 250, &cold)), [2, 2, 2, 5]);
         assert_eq!(kept_two(run).choose(4, 250, &cold), 2);
         let other = || {
             let mut b = DraftBudget::new(&[5, 2]).unwrap();
@@ -282,6 +283,22 @@ mod tests {
         assert_eq!([Trials::PURSE.next_down(), Trials::PURSE].map(|purse| Trials { purse, ..after(run) }.longer(2, 5, 250, 0.1, &cold)), [false, true]);
         assert_eq!([Trials::OWED_LONGER.next_up(), Trials::OWED_LONGER].map(|longer| Trials { longer, ..after(run) }.may(5, 250, &cold)), [false, true]);
         assert_eq!([Trials::OWED.next_up(), Trials::OWED].map(|owed| Trials { owed, ..after(run) }.may(5, 250, &cold)), [false, true]);
+    }
+
+    /// A longer count that must be prepared has to win that back within as many tokens as the run has made, whatever is left
+    /// of the reply: twice the preparation asks for a run twice as long. One that is prepared is tried behind a short run.
+    #[test]
+    fn a_preparation_is_paid_by_as_many_tokens_as_the_run_made() {
+        let full = 3.0 / MS[2];
+        let after = |full: u32| Trials { base: 2, last: 2, full, ..Trials::default() };
+        let tries = |run: u32, left: usize, ms: f64| after(run).longer(2, 5, left, full, &costs(left, &|n| if n == 5 { ms } else { 0.0 }, &|n| if n == 5 { ms } else { 0.0 }));
+        for left in [120, 250, 100_000] {
+            assert_eq!([6, 17, 18].map(|run| tries(run, left, 60.0)), [false, false, true], "{left}");
+            assert_eq!([18, 35, 36].map(|run| tries(run, left, 120.0)), [false, false, true], "{left}");
+            assert!(tries(Trials::FULL, left, 0.0) && !tries(Trials::FULL - 1, left, 0.0));
+        }
+        // and never by more than the reply has left
+        assert!(!tries(1000, 40, 60.0) && tries(1000, 250, 60.0));
     }
 
     /// Nothing is prepared that loses against another choice even if it keeps every draft: not against the shorter step,
