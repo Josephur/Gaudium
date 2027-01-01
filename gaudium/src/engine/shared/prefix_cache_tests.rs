@@ -651,7 +651,7 @@ fn a_table_keeps_the_slots_that_could_be_prepared() {
 
 #[test]
 fn today_s_tuning_values() {
-    // pinned here, not in a law: the guard and the ladder may change with measurements
+    // Pin the current values here because the guard and the ladder may change with measurements
     assert_eq!(crate::decisions::pc_tail_guard(), 8);
     assert_eq!(pc_anchor_tiles(8 * 512 + 100, 512), 8);
     assert_eq!(pc_anchor_tiles(8 * 512 + 9, 512), 8);

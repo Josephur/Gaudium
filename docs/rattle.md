@@ -8,6 +8,28 @@ This document specifies:
 2. What each build, link, and proof mode establishes — and why they must never be conflated.
 3. What executes for an `asm fn` in the mixed-host link path versus a proved standalone verdict binary.
 
+### Checking a proof claim
+
+Gaudium removed the RustyBends build scripts and law lock in [#1227](https://github.com/Josephur/Gaudium/pull/1227).
+Plain `cargo check` type-checks Rust. To check a safety claim, locate the corresponding
+`ensures` clause under `gaudium/rattle/rt/src/`, run [the prover](#running-proofs-toolsrattleprove)
+and compare the Rust and OpenRattle implementations on boundary inputs. For example,
+`grammar/schema.rt` models trie charges and `tries_are_the_same_in_both_languages`
+compares the resulting ledgers. The theorem covers the OpenRattle function only.
+[Issue #1217](https://github.com/Josephur/Gaudium/issues/1217) tracks remaining gaps.
+
+If a diagnostic mentions the old builder, run these from the affected checkout:
+
+```sh
+git rev-parse --show-toplevel HEAD
+cargo tree --manifest-path gaudium/Cargo.toml --locked --workspace --all-features -e normal,build,dev
+cargo check --manifest-path gaudium/Cargo.toml --locked --message-format=short
+```
+
+Check the emitting package and the first warning line. Old worktrees can still
+have the optional builder. A kernel comment or a quotation in a calibration input
+does not enable a Cargo dependency. Keep those inputs byte-for-byte stable.
+
 ## 1. Required Fork and Toolchain Identity
 
 Gaudium requires the **OpenRattle** community fork (`https://github.com/openrattleorg/rattle`). `tools/rattle/cargo`, `tools/rattle/native` and `tools/rattle/prove` fail closed if:

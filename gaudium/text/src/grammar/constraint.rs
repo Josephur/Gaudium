@@ -2,9 +2,9 @@
 //! reaches (computed once, cached up to a byte cap), and the commit of each emitted token.
 //!
 //! What a request can make the host spend is bounded: the cache holds at most
-//! [`MASK_CACHE_BYTES`] (verified `gram_cache_act` / `gram_cache_held`), one mask or one commit
+//! [`MASK_CACHE_BYTES`] (`gram_cache_act` / `gram_cache_held`), one mask or one commit
 //! does at most [`MAX_WORK`] frame operations and the whole request at most
-//! [`MAX_REQUEST_WORK`] (verified `gram_budget_ok`); past either the request ends with an error.
+//! [`MAX_REQUEST_WORK`] (`gram_budget_ok`); past either the request ends with an error.
 
 use std::collections::HashMap;
 use std::sync::Arc;
