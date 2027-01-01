@@ -1585,10 +1585,11 @@ pub(crate) fn serve_lane_feed_with_vision(
     let batched = cfg.batched_draft && cfg.max_lanes > 1;
     let row_limit = cluster.members.iter().map(|m| m.spec.max_step_rows)
         .fold(PACKED_MAX_ROWS, u32::min) as usize;
+    // The anchor must fit even without lookup, so the packing limit is nonzero.
+    super::engine::validate_lookup_rows(cfg.prompt_lookup_max, row_limit as u32)?;
     let steady_rows_per_lane = 1usize
         .saturating_add(cfg.builtin_mtp_depth.max(drafter.kind().max_draft_k()));
     let packed_cap = (row_limit / steady_rows_per_lane).clamp(1, row_limit);
-    super::engine::validate_lookup_rows(cfg.prompt_lookup_max, row_limit as u32)?;
     let lookup_min = (cfg.builtin_mtp_depth > 0 && cfg.prompt_lookup_max > 0)
         .then(prompt_lookup_min).flatten();
     let lookup_vocab = match cfg.vocab_size {
