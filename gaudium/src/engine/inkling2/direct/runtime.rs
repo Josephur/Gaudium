@@ -1596,8 +1596,7 @@ impl Engine {
     fn evict(&mut self, keys: &[PromptKey], ran: usize, next: usize) -> Result<bool> {
         let stale = self.prompt.iter().filter(|(k, _)| !keys.contains(k)).map(|(_, x)| x.used).min();
         let step = self.ages().into_iter().min();
-        // (a step that ran before every tile that is over, or beside tiles that all go on)
-        let step = step.filter(|s| self.model.plan.lanes > 1 && stale.is_none_or(|used| s.0 < used));
+        let step = step.filter(|s| prompt::step_goes(self.model.plan.lanes, s.0, stale));
         if let Some(old) = step.and_then(|s| self.steps.remove(&s.1)) {
             self.programs.gone += 1;
             old.release(self.session.as_mut().expect("an open engine has a session"), &mut self.routes)?;
