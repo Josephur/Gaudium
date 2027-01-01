@@ -28,12 +28,20 @@ def digest(s):
     return hashlib.sha256(s.encode()).hexdigest()
 
 
-def make_prompt(n, lane, count):
+def make_prompt(n, lane, count, keys_only=False):
     tag = f"F1192-U{lane:02d}-{n}"
     keys = {
         key: str(100000 + int(digest(tag + key)[:8], 16) % 900000)
         for key in ("ALPHA", "BRAVO", "CHARLIE")
     }
+
+    question = (
+        "\nPrint only the three passkeys as ALPHA=digits BRAVO=digits CHARLIE=digits. "
+        "Do not summarize the log or add commentary."
+        if keys_only else
+        "\nPrint the three passkeys first as ALPHA=digits BRAVO=digits CHARLIE=digits. "
+        "Then summarize trends and propose follow-up checks in 300 words."
+    )
 
     def build(lines, pad, extra=""):
         marks = {
@@ -50,8 +58,7 @@ def make_prompt(n, lane, count):
             + log
             + " word" * pad
             + extra
-            + "\nPrint the three passkeys first as ALPHA=digits BRAVO=digits CHARLIE=digits. "
-            "Then summarize trends and propose follow-up checks in 300 words."
+            + question
         )
 
     # Monotonic binary search for largest `lines` with count(build(lines, 0)) <= n.
@@ -221,7 +228,7 @@ def aggregate(rows):
     }
 
 
-def run_batch(port, model, specs, ks, out_dir, thinking_budget=None):
+def run_batch(port, model, specs, ks, out_dir, thinking_budget=None, keys_only=False):
     """specs: list of (lane_prompt_id, prompt_len) tuples; one concurrent request per entry."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=False)
@@ -250,7 +257,7 @@ def run_batch(port, model, specs, ks, out_dir, thinking_budget=None):
         with req("gaudium/count_tokens", chat(text)) as r:
             return json.load(r)["n_prompt_tokens"]
 
-    prompts = [(pid, length, *make_prompt(length, pid, count)) for pid, length in specs]
+    prompts = [(pid, length, *make_prompt(length, pid, count, keys_only)) for pid, length in specs]
 
     batches = {}
     live_by_k = {}
@@ -324,7 +331,6 @@ def run_batch(port, model, specs, ks, out_dir, thinking_budget=None):
             for field in ("tokens", "answer", "finish", "prompt_sha256")
         )
 
-
     summary = {
         "model": model,
         "slots": slots,
@@ -332,6 +338,7 @@ def run_batch(port, model, specs, ks, out_dir, thinking_budget=None):
         "length": specs[0][1] if len({s[1] for s in specs}) == 1 else "mixed",
         "parity": parity,
         "thinking_budget_tokens": thinking_budget,
+        "keys_only": keys_only,
         "max_tokens": LIMIT,
         "aggregate": {k: aggregate(v) for k, v in batches.items()},
         "batches": batches,
@@ -352,6 +359,7 @@ def main():
     parser.add_argument("modes", choices=["0", "3", "3,0", "0,3"])
     parser.add_argument("output", type=Path)
     parser.add_argument("--thinking-budget", type=int, help="bound reasoning within the 2048-token reply")
+    parser.add_argument("--keys-only", action="store_true", help="request just the three keys, without a summary")
     args = parser.parse_args()
     try:
         specs = [tuple(map(int, pair.split(":"))) for pair in args.prompts.split(",")]
@@ -362,7 +370,7 @@ def main():
     if args.thinking_budget is not None and not 0 < args.thinking_budget < LIMIT:
         parser.error("thinking budget must leave room for an answer")
     result = run_batch(args.port, args.model, specs, list(map(int, args.modes.split(","))),
-                       args.output, args.thinking_budget)
+                       args.output, args.thinking_budget, args.keys_only)
     if result["parity"] is False or any(
         r["outcome"] != "correct" for v in result["batches"].values() for r in v
     ):

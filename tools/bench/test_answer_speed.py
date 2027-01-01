@@ -37,3 +37,14 @@ class AnswerSpeed(unittest.TestCase):
         self.assertEqual(rates["decode_window_tps"], 9/3)
         self.assertEqual(rates["prefill_window_tps"], 200/3)
         self.assertEqual(rates["wall_tps"], 11/5)
+
+    def test_exact_size_and_question(self):
+        count = lambda s: len(s.split())
+        text, keys = bench.make_prompt(8192, 1, count, True)
+        self.assertEqual(count(text), 8192)
+        self.assertIn("Print only", text)
+        for label, value in keys.items():
+            self.assertIn(f"Remember {label}={value}.", text)
+        full, expected = bench.make_prompt(8192, 1, count)
+        self.assertEqual(keys, expected)
+        self.assertIn("300 words", full)
