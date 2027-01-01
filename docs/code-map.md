@@ -1918,6 +1918,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 
 ### `tools/bench/`
 
+- `answer_speed.py`: Measure fresh concurrent chat streams and score three facts in each visible answer
 - `bench.py`: Gaudium bench client: one JSONL record per timed run, in the format of docs/bench.md
 - `compare.py`: Summarise and compare bench records (tools/bench/bench.py, docs/bench.md)
 - `direct_prefill.py`: Screen a Direct DSpine change and qualify survivors on long synthetic prompts
