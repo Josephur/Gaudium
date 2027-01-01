@@ -734,7 +734,7 @@ fn four_lanes_of_mixed_lengths_draft_in_one_program_of_an_fp8_load() {
         4,
         KvCacheFormat::Fp8Group128F32Scale,
         IndexerCacheFormat::Fp8Group128,
-        FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() },
+        FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() },
     );
     let head_mode = MtpDraftHeadMode::of(&tiles.mtp.as_ref().unwrap().1, spec.vocab_size);
     assert_eq!(head_mode, MtpDraftHeadMode::FullFp8);
@@ -906,7 +906,7 @@ fn batched_mtp_draft_uses_fp8_mme_decode_in_one_program_across_m2_to_m4() {
         4,
         KvCacheFormat::Fp8Group128F32Scale,
         IndexerCacheFormat::Fp8Group128,
-        FormatVars { fp8: Some("1"), dense: Some("fp8"), ..FormatVars::default() },
+        FormatVars { fp8: Some("1"), draft_head: Some("full-fp8"), dense: Some("fp8"), ..FormatVars::default() },
     );
     if let Some((_, mtp)) = tiles.mtp.as_mut() {
         mtp.add_every_draft_head(&spec);

@@ -1,14 +1,10 @@
 //! Model-agnostic speculative draft-tree manager.
 //!
 //! Parses static caterpillar specs (`"4"`, `"4:1-4@2"`, `"5:1-2@2-3,3-5@2"`) and device-planned
-//! specs (`"d9@4"`), validates structural bounds via `core::shapes::validate_draft_tree`, builds
-//! 32-bit ancestor bitmask tables, walks verified target paths, and runs online EMA acceptance
-//! + latency shape selection.
+//! specs (`"d9@4"`), and keeps the measured acceptance and latency that choose a draft width.
 
 use std::collections::BTreeMap;
 use std::fmt;
-
-use crate::core::shapes::{validate_draft_tree, TreeNodeSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Node {
@@ -67,45 +63,8 @@ impl TreeShape {
         d
     }
 
-    pub fn max_depth(&self) -> usize {
-        if self.dynamic {
-            self.dyn_depth
-        } else {
-            self.nodes.iter().map(|n| n.depth).max().unwrap_or(0)
-        }
-    }
-
     pub fn leaves(&self) -> usize {
         self.n_nodes().saturating_sub(1 + self.spine())
-    }
-
-    pub fn parent_tab(&self) -> Vec<i32> {
-        let mut v: Vec<i32> = self.nodes.iter().map(|n| n.parent).collect();
-        if !v.is_empty() {
-            v[0] = -1;
-        }
-        v
-    }
-
-    pub fn depth_tab(&self) -> Vec<i32> {
-        self.nodes.iter().map(|n| n.depth as i32).collect()
-    }
-
-    pub fn rank_tab(&self) -> Vec<i32> {
-        self.nodes.iter().map(|n| n.rank as i32).collect()
-    }
-
-    /// 32-bit ancestor bitmask table: bit `j` of `anc[t]` is 1 iff `j` is `t` or an ancestor of `t`.
-    pub fn anc_tab(&self) -> Vec<u32> {
-        let mut v = vec![0u32; self.nodes.len()];
-        for (t, mask) in v.iter_mut().enumerate() {
-            let mut u = t as i32;
-            while u >= 0 {
-                *mask |= 1u32 << (u as u32);
-                u = self.nodes[u as usize].parent;
-            }
-        }
-        v
     }
 
     /// Generic tree validity check (DAG ordering, <= 32 nodes, no duplicate `(parent, rank)`).
@@ -151,37 +110,6 @@ impl TreeShape {
         Ok(())
     }
 
-    /// Validates caterpillar adapter bounds with `validate_draft_tree` of the decision crate.
-    pub fn validate_caterpillar(
-        &self,
-        max_nodes: u64,
-        max_depth: u64,
-        topk: u64,
-    ) -> Result<(), TreeError> {
-        self.validate()?;
-        if self.dynamic {
-            let n = self.dyn_rows as u64;
-            let d = self.dyn_depth as u64;
-            if n > max_nodes || d > max_depth {
-                return Err(TreeError::Invalid(format!(
-                    "planned shape {} exceeds max_nodes={max_nodes} / max_depth={max_depth}",
-                    self.name
-                )));
-            }
-            return Ok(());
-        }
-        let specs: Vec<TreeNodeSpec> = self
-            .nodes
-            .iter()
-            .map(|n| TreeNodeSpec {
-                parent: if n.parent < 0 { 0 } else { n.parent as u64 },
-                depth: n.depth as u64,
-                rank: n.rank as u64,
-            })
-            .collect();
-        validate_draft_tree(&specs, self.spine() as u64, max_nodes, max_depth, topk)
-            .map_err(|e| TreeError::Invalid(format!("{e:?}")))
-    }
 }
 
 /// Builds a canonical caterpillar shape: spine `1..=spine_len` followed by leaves sorted by `(depth, rank)`.
@@ -289,33 +217,6 @@ pub fn parse_tree_spec(spec: &str) -> Result<TreeShape, TreeError> {
         }
     }
     Ok(make_shape(d, &leaves, spec))
-}
-
-/// Host reference walk matching `gaudium_accept_tree`: returns accepted node row indices starting with `0`.
-pub fn walk_tree(shape: &TreeShape, draft_ids: &[i32], target_tokens: &[i32]) -> Vec<usize> {
-    let mut path = vec![0usize];
-    let mut u = 0usize;
-    loop {
-        let mut found = None;
-        for (t, (&node, &did)) in std::iter::zip(&shape.nodes, draft_ids)
-            .enumerate()
-            .take(shape.n_nodes())
-            .skip(u + 1)
-        {
-            if node.parent == u as i32 && did == target_tokens[u] {
-                found = Some(t);
-                break;
-            }
-        }
-        match found {
-            Some(next) => {
-                u = next;
-                path.push(u);
-            }
-            None => break,
-        }
-    }
-    path
 }
 
 /// Online EMA acceptance policy tracker (`dtree::Stats`).
@@ -546,37 +447,12 @@ impl TreeCost {
     }
 }
 
-/// Selects the candidate shape maximizing expected tokens per ms.
-pub fn choose_shape(
-    stats: &TreeStats,
-    cands: &[TreeShape],
-    cost: &TreeCost,
-    filter_spine: Option<usize>,
-    keys: &[&str],
-) -> Option<usize> {
-    let mut best = None;
-    let mut best_rate = -1.0f64;
-    for (i, cand) in cands.iter().enumerate() {
-        if let Some(d) = filter_spine {
-            if cand.spine() != d {
-                continue;
-            }
-        }
-        let rate = stats.expected_tokens(cand) / cost.estimate_ms(cand, cand.spine(), keys[i]);
-        if rate > best_rate + 1e-12 {
-            best_rate = rate;
-            best = Some(i);
-        }
-    }
-    best
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn mirrors_tree_manager_test_cpp() {
+    fn shapes_parse_and_the_policy_learns_a_leafs_value() {
         let c4 = parse_tree_spec("4").unwrap();
         assert_eq!((c4.n_nodes(), c4.spine(), c4.leaves()), (5, 4, 0));
 
@@ -598,51 +474,6 @@ mod tests {
             );
         }
 
-        let anc = t.anc_tab();
-        assert_eq!(anc[4], 0x1F);
-        assert_eq!(anc[5], 1 | (1 << 5));
-        assert_eq!(anc[8], 0x0F | (1 << 8));
-        t.validate_caterpillar(16, 16, 4).unwrap();
-
-        // Walk checks
-        let ids = [0, 10, 11, 12, 13, 20, 21, 22, 23];
-        let mut tok = [99; 9];
-        tok[0] = 10;
-        tok[1] = 21;
-        assert_eq!(walk_tree(&t, &ids, &tok), vec![0, 1, 6]);
-        tok[1] = 11;
-        tok[2] = 12;
-        tok[3] = 13;
-        tok[4] = 5;
-        assert_eq!(walk_tree(&t, &ids, &tok), vec![0, 1, 2, 3, 4]);
-        tok[0] = 20;
-        assert_eq!(walk_tree(&t, &ids, &tok), vec![0, 5]);
-
-        // Adapter-style rejections (child of leaf, rank >= topk, depth > spine)
-        assert!(parse_tree_spec("3:4@2")
-            .unwrap()
-            .validate_caterpillar(16, 16, 4)
-            .is_err());
-        let mut g = make_shape(3, &[(1, 1)], "branch");
-        g.nodes.push(Node {
-            parent: 4,
-            depth: 2,
-            rank: 0,
-        });
-        assert!(g.validate_caterpillar(16, 16, 4).is_err());
-        assert!(parse_tree_spec("3:1@5")
-            .unwrap()
-            .validate_caterpillar(16, 16, 4)
-            .is_err());
-        assert!(parse_tree_spec("d9@4")
-            .unwrap()
-            .validate_caterpillar(16, 16, 4)
-            .is_ok());
-        assert!(parse_tree_spec("d20@4")
-            .unwrap()
-            .validate_caterpillar(16, 16, 4)
-            .is_err());
-
         // Online policy
         let mut st = TreeStats::new(5, 4);
         let s3 = parse_tree_spec("3:1@2").unwrap();
@@ -657,11 +488,6 @@ mod tests {
         assert!(
             e1 > ec + 0.5,
             "leaf value {e1:.2} vs chain {ec:.2} (start {e0:.2})"
-        );
-        let cost = TreeCost::default();
-        assert_eq!(
-            choose_shape(&st, &[c3, s3], &cost, Some(3), &["3/3", "3:1@2/3"]),
-            Some(1)
         );
     }
 }

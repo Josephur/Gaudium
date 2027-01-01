@@ -299,7 +299,7 @@ impl Cohorts {
                     && cfg.builtin_mtp_depth > 0
                     && cfg.prompt_lookup_max == 0
                     && (!cfg.adaptive_depth
-                        || a.job.params.spec_k.or(a.job.params.force_draft_k).is_some())
+                        || a.fixed_drafts())
                     && a.spec_enabled()
                     && a.pending_drafts.is_none()
                     && a.draft_capacity(cfg.max_ctx) > 0
@@ -410,11 +410,13 @@ impl Cohorts {
         stages: usize,
         packed_cap: usize,
     ) -> Option<Self> {
+        // Draft masks can be empty during verification. Count in-flight lanes too.
+        let ordinary = lanes.iter().flatten().all(|lane| !lane.spec_enabled());
         let prior: Vec<LaneSet> = lanes
             .iter()
             .map(|a| a.as_ref().map_or_else(LaneSet::default, |lane| lane.grouped.clone()))
             .collect();
-        Self::partition_sticky_masks(&prior, live, ready, draft, stages, packed_cap)
+        Self::partition_sticky_masks(&prior, live, ready, draft, stages, packed_cap, ordinary)
     }
 
     fn partition_sticky_masks(
@@ -424,6 +426,7 @@ impl Cohorts {
         draft: &LaneSet,
         stages: usize,
         packed_cap: usize,
+        ordinary: bool,
     ) -> Option<Self> {
         if live.len() < 2 {
             return None;
@@ -431,6 +434,7 @@ impl Cohorts {
         let max_width = packed_cap.max(1);
         let mut out = Self::empty(prior.len());
         let mut used = 0usize;
+        let mut leaders = LaneSet::default();
         let mut seen = LaneSet::default();
         for (i, mask) in prior.iter().enumerate() {
             if !live.contains(i) || seen.contains(i) {
@@ -450,11 +454,35 @@ impl Cohorts {
                 }
             });
             if agreed {
-                out.admit(mask, ready, draft);
+                if ordinary {
+                    leaders.insert(i);
+                } else {
+                    out.admit(mask, ready, draft);
+                }
                 live.difference_assign(mask);
                 seen.union_assign(mask);
                 used += 1;
             }
+        }
+        // TODO(proof #1217): combine only disjoint intact cohorts within the
+        // row budget and keep at least one wave per stage. Recheck readiness
+        // on the union so a busy lane never enters the pipeline twice.
+        while let Some(first) = leaders.pop_first() {
+            let mut mask = prior[first].clone();
+            let width = mask.len();
+            if used > stages && width <= max_width / 2 {
+                let mut next = leaders.first();
+                while let Some(peer) = next {
+                    if prior[peer].len() <= max_width - width {
+                        mask.union_assign(&prior[peer]);
+                        leaders.remove(peer);
+                        used -= 1;
+                        break;
+                    }
+                    next = leaders.first_at_or_after(peer + 1);
+                }
+            }
+            out.admit(&mask, ready, draft);
         }
         out.balance(live, ready, draft, stages.saturating_sub(used).max(1), max_width);
         Some(out)
@@ -792,7 +820,7 @@ mod tests {
             let mut live = LaneSet::from_range(n);
             let blank = vec![LaneSet::default(); n];
             let (init, prior) = collect(
-                Cohorts::partition_sticky_masks(&blank, live.clone(), &live, &empty, 4, cap).unwrap(),
+                Cohorts::partition_sticky_masks(&blank, live.clone(), &live, &empty, 4, cap, true).unwrap(),
                 n,
             );
             assert_eq!(init.len(), expected_waves);
@@ -801,7 +829,7 @@ mod tests {
             for retired in 0..(expected_waves - 1) {
                 live.difference_assign(&init[retired]);
                 let (kept, _) = collect(
-                    Cohorts::partition_sticky_masks(&prior, live.clone(), &live, &empty, 4, cap).unwrap(),
+                    Cohorts::partition_sticky_masks(&prior, live.clone(), &live, &empty, 4, cap, true).unwrap(),
                     n,
                 );
                 assert_eq!(kept, init[(retired + 1)..]);
@@ -810,13 +838,52 @@ mod tests {
             let mut partial = LaneSet::from_range(n);
             partial.remove(0);
             let (kept, _) = collect(
-                Cohorts::partition_sticky_masks(&prior, partial.clone(), &partial, &empty, 4, cap).unwrap(),
+                Cohorts::partition_sticky_masks(&prior, partial.clone(), &partial, &empty, 4, cap, true).unwrap(),
                 n,
             );
             let mut first = init[0].clone();
             first.remove(0);
             assert_eq!(kept[0], first);
             assert_eq!(&kept[1..], &init[1..]);
+        }
+    }
+
+    #[test]
+    fn staggered_pairs_join_without_reissuing_busy_lanes() {
+        let empty = LaneSet::default();
+        let mut prior = vec![empty.clone(); 16];
+        for n in 5..=16 {
+            let live = LaneSet::from_range(n);
+            let plan = Cohorts::partition_sticky_masks(&prior, live.clone(), &live, &empty, 4, 4, true).unwrap();
+            prior = plan.cohort_of;
+        }
+        let live = LaneSet::from_range(16);
+        let plan = Cohorts::partition_sticky_masks(&prior, live.clone(), &live, &empty, 4, 4, true).unwrap();
+        assert_eq!(plan.eligible.len(), 4);
+        assert!(plan.cohort_of.iter().all(|m| m.len() == 4));
+
+        // Include pairs in the extension words as well as the inline mask.
+        for n in [16, 72] {
+            let pairs: Vec<_> = (0..n).map(|i| {
+                let mut pair = LaneSet::default();
+                pair.insert(i);
+                pair.insert(i ^ 1);
+                pair
+            }).collect();
+            let live = LaneSet::from_range(n);
+            let mut ready = live.clone();
+            ready.remove(n - 4);
+            let pending = Cohorts::partition_sticky_masks(&pairs, live.clone(), &ready, &empty, 4, 4, true).unwrap();
+            assert_eq!(pending.cohort_of[n - 4].len(), 4);
+            assert!(pending.eligible.is_disjoint(&pending.cohort_of[n - 4]));
+            assert_eq!(pending.groups[4], LaneSet::from_mask(0xf0));
+            for draft in [LaneSet::default(), LaneSet::from_mask(0x30)] {
+                let verify = Cohorts::partition_sticky_masks(&pairs, live.clone(), &live, &draft, 4, 4, false).unwrap();
+                assert_eq!(verify.cohort_of, pairs);
+            }
+            let rest = LaneSet::from_range(8);
+            let drain = Cohorts::partition_sticky_masks(&pairs, rest.clone(), &rest, &empty, 4, 4, true).unwrap();
+            assert_eq!(&drain.cohort_of[..8], &pairs[..8]);
         }
     }
 

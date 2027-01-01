@@ -38,6 +38,7 @@ fn probes() -> ProbeSet {
         layer: 59,
         hidden: 5120,
         x_base: 128,
+        fingerprint: None,
         probes: vec![Probe {
             name: "fixture".into(),
             title: String::new(),
@@ -128,6 +129,163 @@ fn both_qk_precisions_match_the_live_planes_and_own_separate_lane_caches() {
             .window(span(start, plan.hbm_bytes() - CACHE_LINE))
             .is_err());
     }
+}
+
+/// A handle as the SDK's: the session it came from, and its bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Handle {
+    owner: u64,
+    whole: Span,
+}
+
+/// [`check_owner`] of key planes against session `live`, which takes its own handles alone, and the handles it was asked for.
+fn asked_of(live: u64, planes: &[(Handle, Span)], segments: &[Span]) -> (Result<(), String>, Vec<(Handle, u64, u64)>) {
+    let mut asked = Vec::new();
+    let ours = |span| segments.iter().any(|s| s.contains(span));
+    let checked = check_owner("key", planes.iter().copied(), |h| h.whole, ours, |h, offset, bytes| {
+        asked.push((h, offset, bytes));
+        if h.owner == live { Ok(()) } else { Err("foreign resident buffer handle".into()) }
+    });
+    (checked, asked)
+}
+
+/// A session that is gone leaves handles whose bytes a new session was given again. No address tells them
+/// apart, so each lane's cache and the staging, and in each the rows and the scales, need an owner of their own.
+#[test]
+fn a_stale_handle_of_reused_bytes_is_refused_in_every_lane_and_plane() {
+    let (stale, live) = (1, 2);
+    let m = example(KvFp8);
+    let rows = 8192 * m.nkv * m.dh;
+    let scales = 8192 * m.nkv * 2;
+    for lanes in [1u64, 2, 3, 16] {
+        let caches = lanes + u64::from(lanes > 1);
+        let plan = DirectPlan::planned_lanes(m.clone(), 8192, Lanes { count: lanes, ..Lanes::ONE }, true, false, false).unwrap();
+        let segments = [span(HBM, caches * rows), span(HBM + (1 << 32), caches * scales)];
+        // (the caches lie in one allocation, their scales in one of their own)
+        let row = |i: u64, owner| (Handle { owner, whole: segments[0] }, segments[0].subspan(i * rows, rows).unwrap());
+        let scale = |i: u64, owner| (Handle { owner, whole: segments[1] }, segments[1].subspan(i * scales, scales).unwrap());
+        for packed in [false, true] {
+            let planes: Vec<_> = (0..caches).flat_map(|i| [Some(row(i, live)), packed.then(|| scale(i, live))]).flatten().collect();
+            let (checked, asked) = asked_of(live, &planes, &segments);
+            checked.unwrap();
+            // each plane is asked for by its own handle, at its own first word
+            let own: Vec<_> = planes.iter().map(|&(h, s)| (h, s.address() - h.whole.address(), 4)).collect();
+            assert_eq!(asked, own);
+            for bad in 0..planes.len() {
+                let mut planes = planes.clone();
+                planes[bad].0.owner = stale;
+                // what is compared by number finds nothing
+                let keys: Vec<_> = planes.iter().filter(|p| p.0.whole == segments[0]).map(|p| p.1).collect();
+                plan.check_keys(&keys).unwrap();
+                assert!(planes.iter().all(|(h, s)| h.whole.contains(*s) && segments.iter().any(|g| g.contains(*s))));
+                let (checked, asked) = asked_of(live, &planes, &segments);
+                let why = checked.unwrap_err();
+                assert!(why.contains(&format!("key plane {bad} is not memory of this session")), "{why}");
+                assert_eq!((asked.len(), asked[bad].0), (bad + 1, planes[bad].0), "nothing is read behind it");
+            }
+        }
+    }
+}
+
+/// A plane outside its handle, or outside the session's memory, is refused before anything of it is read.
+#[test]
+fn a_key_plane_outside_its_handle_or_the_segments_is_never_read() {
+    let (a, b) = (span(HBM, 4096), span(HBM + 4096, 4096));
+    let handle = |whole| Handle { owner: 1, whole };
+    for (planes, segments) in [([(handle(a), a), (handle(a), b)], vec![a, b]), ([(handle(a), a), (handle(b), b)], vec![a])] {
+        let (checked, asked) = asked_of(1, &planes, &segments);
+        assert!(checked.unwrap_err().contains("key plane 1 is outside the owner"));
+        assert_eq!(asked, [(handle(a), 0, 4)]);
+    }
+    assert_eq!(asked_of(1, &[], &[]), (Ok(()), vec![]));
+    // the word that is read is the plane's own: a shorter one is refused, though its handle goes on behind it
+    for bytes in 1..=8 {
+        let (checked, asked) = asked_of(1, &[(handle(a), a.subspan(8, bytes).unwrap())], &[a]);
+        assert_eq!((checked.is_ok(), asked.len()), (bytes >= 4, usize::from(bytes >= 4)), "{bytes}");
+    }
+}
+
+/// The rows and the routes of a step: each handle is asked for once, and a stale one is refused in
+/// every layer, also where the session took the live handle of the same bytes before it.
+#[test]
+fn a_stale_handle_among_the_rows_or_routes_of_a_step_is_refused_in_every_layer() {
+    let (stale, live) = (1, 2);
+    // most layers in one allocation, a steered one in its own, and one more elsewhere
+    let wholes = [0, 1, 1 << 12].map(|mib| span(HBM + (mib << 20), 1 << 20));
+    let plane = |layer: u64| (Handle { owner: live, whole: wholes[[0, 1, 0, 2, 0][layer as usize]] }, layer * 8192);
+    let ask = |planes: &[(Handle, Span)]| {
+        let mut asked = Vec::new();
+        let read = |h: Handle, offset, bytes| {
+            asked.push((h, offset, bytes));
+            if h.owner == live { Ok(()) } else { Err("foreign resident buffer handle".to_string()) }
+        };
+        let checked = check_owner("tapped", planes.iter().copied(), |h| h.whole, |_| true, once(read));
+        (checked, asked)
+    };
+    // (the rows of a step of 1 or of 4 lanes, the routes of 8 experts for them)
+    for bytes in [4096, 4 * 2048, 32, 4 * 32] {
+        let planes: Vec<_> = (0..5).map(plane).map(|(h, at)| (h, h.whole.subspan(at, bytes).unwrap())).collect();
+        let (checked, asked) = ask(&planes);
+        checked.unwrap();
+        assert_eq!(asked, [0, 1, 3].map(|l| (planes[l].0, l as u64 * 8192, 4)));
+        for bad in 0..planes.len() {
+            let mut planes = planes.clone();
+            planes[bad].0.owner = stale;
+            let (checked, asked) = ask(&planes);
+            let why = checked.unwrap_err();
+            assert!(why.contains(&format!("tapped plane {bad} is not memory of this session")), "{why}");
+            assert_eq!(asked.last().unwrap().0, planes[bad].0, "nothing is asked for behind it");
+        }
+        // a plane outside a handle that was taken already
+        let mut planes = planes;
+        planes[2].1 = wholes[1].subspan(0, bytes).unwrap();
+        assert!(ask(&planes).0.unwrap_err().contains("tapped plane 2 is outside the owner"));
+    }
+}
+
+/// The SDK's part, on the card: a session that is gone leaves handles with the bytes of the next one's, and that one
+/// refuses them before it moves a byte, for each lane, the staging, rows and scales. Its own it takes, a word each.
+#[test]
+#[ignore = "needs the card"]
+fn the_session_on_the_card_refuses_the_key_handles_of_the_one_before() {
+    use crate::{engine::direct_owner, live_report::LiveReporter};
+    const LANES: u64 = 4;
+    const PLANE: u64 = 64 << 10;
+    let _grant = direct_owner::acquire(None).unwrap();
+    let live = LiveReporter::for_active_device(Path::new("radar-key-owner"));
+    live.set_phase("loading", "radar key owner test");
+    let open = || DagSession::open_stock_sram(direct_owner::stock_config(64 << 20).unwrap()).unwrap();
+    // the rows of every lane and of the staging in one allocation, their scales in another
+    let planes = |s: &mut DagSession| -> Vec<View> {
+        let two = [(); 2].map(|()| s.alloc_hbm((LANES + 1) * PLANE).unwrap());
+        (0..=LANES).flat_map(|i| two.map(|b| (b, b.subspan(i * PLANE, PLANE).unwrap()))).collect()
+    };
+    let mut first = open();
+    let old = planes(&mut first);
+    own_keys(&mut first, old.iter().copied()).unwrap();
+    first.close().unwrap();
+
+    let mut session = open();
+    let new = planes(&mut session);
+    let spans = |views: &[View]| views.iter().map(|(b, s)| (b.span(), *s)).collect::<Vec<_>>();
+    assert_eq!(spans(&old), spans(&new), "the card gave the second session other bytes, so this shows nothing");
+    let before = session.completions();
+    own_keys(&mut session, new.iter().copied()).unwrap();
+    let [compute, tx, rx] = before;
+    assert_eq!(session.completions(), [compute, tx, rx + new.len() as u64]);
+    for bad in 0..new.len() {
+        let mut views = new.clone();
+        views[bad] = old[bad];
+        let before = session.completions();
+        let why = own_keys(&mut session, views).unwrap_err();
+        assert!(why.contains(&format!("key plane {bad} is not memory of this session")), "{why}");
+        // (the planes before it were read, and neither it nor one behind it)
+        assert_eq!(session.completions(), [before[0], before[1], before[2] + bad as u64]);
+        assert!(!session.is_tainted());
+    }
+    own_keys(&mut session, new.iter().copied()).unwrap();
+    session.close().unwrap();
+    println!("{} stale handles refused before a transfer", new.len());
 }
 
 /// Keys and queries whose rows hold every head side by side have the bytes of those with a block for each
@@ -274,4 +432,17 @@ fn query_and_hidden_copies_fit_without_reusing_pending_bytes() {
     );
     assert_eq!(hidden_offset(u64::MAX, u64::MAX, 1), None);
     assert_eq!(hidden_offset(u64::MAX, CACHE_LINE, u64::MAX), None);
+}
+
+/// Beside a step a key chunk is summed up where it ends before the step does, by what the last ones took. One
+/// that never fits waits for a few steps at most, so the radar comes to see every row.
+#[test]
+fn a_waiting_key_chunk_fits_beside_a_step_or_waits_a_few() {
+    let ms = Duration::from_millis;
+    let b = Beside { rows: 0, chunk: ms(8), step: ms(10), waited: 0 };
+    assert!(fits_beside(ms(0), &b) && fits_beside(ms(2), &b) && !fits_beside(ms(3), &b));
+    // (nothing is known of the steps yet)
+    assert!(!fits_beside(ms(0), &Beside::default()));
+    assert!((0..PATIENCE).all(|waited| !fits_beside(ms(3), &Beside { waited, ..b })));
+    assert!(fits_beside(ms(3), &Beside { waited: PATIENCE, ..b }));
 }

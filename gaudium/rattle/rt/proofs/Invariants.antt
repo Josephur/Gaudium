@@ -10,6 +10,7 @@ pub mod Json
 pub mod Media
 pub mod Retention
 pub mod Safety
+pub mod Video
 
 pub from Rattle.gaudium_rt.crate.invariants.Base64 use *
 pub from Rattle.gaudium_rt.crate.invariants.DirectPrefix use *
@@ -19,3 +20,4 @@ pub from Rattle.gaudium_rt.crate.invariants.Json use *
 pub from Rattle.gaudium_rt.crate.invariants.Media use *
 pub from Rattle.gaudium_rt.crate.invariants.Retention use *
 pub from Rattle.gaudium_rt.crate.invariants.Safety use *
+pub from Rattle.gaudium_rt.crate.invariants.Video use *

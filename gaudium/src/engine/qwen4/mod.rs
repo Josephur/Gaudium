@@ -18,9 +18,8 @@ use std::collections::{BTreeMap};
 use std::path::Path;
 
 use crate::engine::fp8_graph::WeightPrecision;
-use crate::engine::fp8_pack::{act_path_of, load_act_table_kept, load_hybrid_moe_act_table, ExtPacker};
+use crate::engine::fp8_pack::{act_path_of, load_act_table_kept, load_hybrid_moe_act_table};
 use crate::engine::mme_moe;
-use crate::engine::packer::WeightPacker;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, Qwen4Ple};
 use crate::engine::shared::drafts::dflash2::{self, DFlash2};
 use crate::engine::shared::kv::KV_CHUNK;
@@ -30,7 +29,7 @@ use crate::engine::{EngineConfig, GenParams};
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
 #[cfg(test)]
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 
 pub mod graphs;
 pub mod insight;
@@ -56,6 +55,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: None,
         fixed_widths: &[("dflash2", &DIRECT_DFLASH2_WIDTHS)],
         beside_widths: None,
+        lookup: None,
     };
 
 use graphs::{
@@ -122,7 +122,7 @@ pub(in crate::engine) fn record_pick(
         // in the vocabulary. Hash only on an explicit, untimed sample check.
         if params.sample_check {
             let bytes: Vec<_> = r.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let digest = crate::synapse::recipe_cache::sha256_hex(&bytes);
+            let digest = crate::sha256::sha256_hex(&bytes);
             crate::log_behind!("[gaudium] qwen4 row sha256 @{gen_pos}: {digest}");
         }
     }
@@ -839,7 +839,6 @@ pub fn hbm_plan_report(spec: &ModelSpec) -> Result<(crate::engine::mem_report::M
 #[cfg(test)]
 pub(in crate::engine) mod tests {
     use super::*;
-    use std::collections::BTreeSet;
 
     #[test]
     fn forced_pick_keeps_the_engine_prediction_and_scores_the_emitted_id() {
@@ -1098,8 +1097,7 @@ pub(in crate::engine) mod tests {
         assert!(check_options(&optout_single).is_ok());
     }
 
-    /// Today's gather width: `4 * nblk + 4` slots rounded up to 128. The laws bound it from below
-    /// and keep it 128-aligned; how much padding it adds is tuning, so it is pinned here.
+    /// Pin the padding policy. Round at least `4 * nblk + 4` slots up to a multiple of 128.
     #[test]
     fn qsa_gather_slots_pad_to_128() {
         let slots = crate::core::qwen4::qsa_gather_slots_checked;
@@ -1112,7 +1110,7 @@ pub(in crate::engine) mod tests {
 
     #[test]
     fn attention_projection_splits_down_then_injection_columns() {
-        use crate::synapse::ffi::SynDataType;
+        use crate::graph::DataType;
 
         let spec = spec_35b();
         let hc = spec.qwen4.as_ref().unwrap();
@@ -1120,7 +1118,7 @@ pub(in crate::engine) mod tests {
         let mut gb = GraphBuilder::new("test_hc");
         gb.set_mme_wave(true);
         let rw = hc.hc_count * spec.hidden;
-        let r = gb.add_persistent_tensor("R", SynDataType::Bf16, &[rw, rows]);
+        let r = gb.add_persistent_tensor("R", DataType::Bf16, &[rw, rows]);
         let (_, inj) = graphs::append_hc_read(
             &mut gb, r, "L0_ahc_", "ahc_", spec.hidden, hc.hc_count, hc.hc_lowrank, true, rows,
         );
@@ -1183,15 +1181,12 @@ pub(in crate::engine) mod tests {
         let def = mtp::Q4MtpCfg::validate(&spec, &[], 0).unwrap();
         assert_eq!(def.widths, mtp::Q4_MTP_DEFAULT_WIDTHS.to_vec());
         assert_eq!(def.kd, 2);
-        assert_eq!(def.ckpt_slots(), 3);
         assert_eq!(def.slack_rows, 4);
-        assert!(def.has_rec());
 
         let k1 = mtp::Q4MtpCfg::validate(&spec, &[1], 98_304).unwrap();
         assert_eq!(k1.widths, vec![1]);
         assert_eq!(k1.kd, 1);
         assert_eq!(k1.slack_rows, 2);
-        assert!(!k1.has_rec());
         assert_eq!(k1.nvd, 98_304);
 
         // Full vocab normalizes to 0 (reuses trunk W_lm)
@@ -1210,37 +1205,6 @@ pub(in crate::engine) mod tests {
         let mut two_mtp = spec.clone();
         two_mtp.qwen4.as_mut().unwrap().mtp_num_hidden_layers = 2;
         assert!(mtp::Q4MtpCfg::validate(&two_mtp, &[], 0).is_err());
-    }
-
-    /// The graphs of the native MTP head build, and the names of their weights and caches are its own.
-    #[test]
-    fn mtp_graphs_name_their_weights_and_caches() {
-        let spec = spec_35b_mtp();
-        let mcfg = mtp::Q4MtpCfg::validate(&spec, &[1, 3], 98_304).unwrap();
-        let lmax = q4_kv_rows(KV_CHUNK, mcfg.slack_rows);
-        let nch = lmax / KV_CHUNK;
-        let names = |g: &GraphBuilder| -> BTreeSet<String> {
-            g.checked_node_io_views().unwrap();
-            g.persistent_tensor_specs().into_iter().map(|s| s.0).collect()
-        };
-        let step = |t| mtp::build_q4_spec_mtp_step_graph_with(&spec, lmax, nch, t, mcfg.kd, mcfg.ckpt_slots(), mcfg.nvd, true, &[]);
-        let image = names(&mtp::build_q4_mtp_ctx_graph_image(&spec, 64, lmax, nch, &[]));
-        assert!(image.contains("x0") && !image.contains("mtp_ctx_ids") && !image.contains("embed_table"));
-        let mut all = image;
-        all.extend(names(&mtp::build_q4_mtp_ctx_graph(&spec, 64, lmax, nch, &[])));
-        all.extend(names(&mtp::build_q4_mtp_first_graph(&spec, lmax, nch, mcfg.kd, mcfg.nvd, &[])));
-        all.extend([2, 4].into_iter().flat_map(|t| names(&step(t))));
-        for w in [
-            "mtp_w_e", "mtp_w_h", "mtp_W_fc_e", "mtp_W_fc_h", "mtp_F_hc_norm_w", "mtp_F_hc_W_dn", "mtp_F_hc_W_up", "mtp_W_lmd",
-            "mtp_dv_ids", "mtp_fpos", "mtp_fz_k", "mtp_fz_v", "mtp_fz_ik", "mtp_zero", "M_W_qg", "M_EW12",
-        ] {
-            assert!(all.contains(w) && mtp::is_q4_mtp_weight(w) && classify(w) == BufKind::Weight, "{w}");
-        }
-        for kv in ["M_kcache", "M_vcache", "M_ikcache", "M_ibcache"] {
-            assert!(all.contains(kv) && mtp::is_q4_mtp_kv(kv) && classify(kv) == BufKind::Kv, "{kv}");
-        }
-        // DFlash2's `zero_slot` must never be claimed as an MTP weight.
-        assert!(!mtp::is_q4_mtp_weight("zero_slot"));
     }
 
     #[test]
@@ -1520,29 +1484,6 @@ pub(in crate::engine) mod tests {
         std::fs::remove_file(&path).unwrap();
         let mut spec = spec_35b();
         assert!(resolve_q4_formats(&cfg, &mut spec).is_err());
-    }
-
-    #[test]
-    fn mtp_packer_clears_fp8_weights_for_bf16_mtp_layer() {
-        let dir = std::env::temp_dir().join(format!(
-            "gaudium_mtp_bf16_test_{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut buf = 2u64.to_le_bytes().to_vec();
-        buf.extend_from_slice(b"{}");
-        std::fs::write(dir.join("model.safetensors"), &buf).unwrap();
-        let store = crate::safetensors::SafetensorsStore::open(&dir).unwrap();
-        let mut spec = spec_35b();
-        spec.fp8_weights = true;
-        spec.fp8_moe_experts = true;
-        let packer = mtp::Q4MtpPacker::new(&store, &spec, 16_384);
-        assert!(!packer.mtp_spec.fp8_weights);
-        assert!(!packer.mtp_spec.fp8_moe_experts);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

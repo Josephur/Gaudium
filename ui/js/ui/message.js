@@ -9,8 +9,10 @@ import { methodInfo, familyAt, liveStats, finalStats, stepsFromSamples, fmtInt, 
 import { busyInfo } from '../lib/card.js';
 import { requestSections } from '../lib/model.js';
 import { parseArgs, endNotice } from '../lib/stream.js';
+import { heldCalls } from '../lib/answers.js';
 import { splitContent, hasA2ui, readUserTurn, actionLabel } from '../lib/a2ui.js';
 import { A2uiBlock, A2Icon } from './a2ui.js';
+import { draftLabel } from '../lib/drafts.js';
 import { ghostTail, injectGhost, sumGhostStats } from '../lib/ghost.js';
 import { XrayBar, XrayTokenStream, MoeOverlay } from './xray.js';
 
@@ -124,7 +126,7 @@ function ToolCard({ c, act, live }) {
   const [open, setOpen] = useState(false);
   const args = parseArgs(c.arguments);
   const st = c.status || 'done';
-  const label = { streaming: 'writing the call…', ask: 'waiting for you', running: 'running…', done: c.ms != null ? `done · ${fmtMs(c.ms)}` : 'done', error: 'failed', denied: 'declined', skipped: 'not run' }[st] || st;
+  const label = { streaming: 'writing the call…', ask: 'waiting for you', running: 'running…', done: c.ms != null ? `done · ${fmtMs(c.ms)}` : 'done', error: 'failed', denied: 'declined', skipped: 'not run', held: 'not run yet' }[st] || st;
   const showBody = open || st === 'ask' || st === 'error';
   return html`<div class=${cx('tool', st === 'error' && 'error')}>
     <div class="tool-head">
@@ -177,10 +179,14 @@ function Summary({ g, live, compacted, inTurn, auto }) {
   </details>`;
 }
 
-function StatsLine({ s, open, onToggle, info, nCtx }) {
+// the number of draft tokens a reply was made with, where one was named (the server's word)
+const draftsNamed = (seg) => { const d = seg && seg.gaudium && seg.gaudium.draft_tokens; return d && d !== 'auto' ? d : null; };
+
+function StatsLine({ s, open, onToggle, info, nCtx, drafts }) {
   if (!s || (!s.n && !s.promptN)) return null;
   return html`<div class="stats-line">
     <span><span class=${`dot ${info.maxTok === 1 ? 'none' : info.family}`} style="display:inline-block;margin-right:5px"></span>${info.short || info.label}${s.switchStep != null ? ` → MTP tree @${s.switchStep + 1}` : ''}</span>
+    ${drafts ? html`<span title="Draft tokens named for this request (off: none, at most n: the engine chose up to n)">drafts <b>${draftLabel(drafts)}</b></span>` : null}
     <span><b>${fmt1(s.tps)}</b> tok/s</span>
     ${s.ttftMs != null ? html`<span>TTFT <b>${fmtInt(s.ttftMs)}</b> ms</span>` : null}
     <span><b>${fmtInt(s.n)}</b> tokens</span>
@@ -193,7 +199,7 @@ function StatsLine({ s, open, onToggle, info, nCtx }) {
 }
 
 // the request's sampling as the readout shows it (from the server's details, else the settings it was sent with)
-// why the method differs from the one picked (docs/ui.md 3.1): the server ran a sampled request on its sampled default
+// why the method differs from the one picked (docs/ui.md 3.2): the server ran a sampled request on its sampled default
 // (gaudium.method_fallback), or the UI ran a greedy-only method greedy
 const methodNoteOf = (seg, snap) => {
   const f = seg && seg.gaudium && seg.gaudium.method_fallback;
@@ -229,6 +235,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
   const selPass = pass == null || pass >= passes.length ? passes.length - 1 : pass;
   const text = all.filter((g) => isNode || g.kind !== 'compaction').map((g) => g.content || '').join('\n\n');
   const waiting = isLive && !live.started;
+  const held = isLive ? 0 : heldCalls(m);
   return html`<div class=${cx('msg assistant', isNode && 'compaction')} data-id=${m.id}>
     ${xrayOn && !isNode && view.desc && view.desc.moe ? html`<${MoeOverlay} desc=${view.desc} sec=${isLive ? requestSections(null, live.sections) : requestSections(lastDone && lastDone.gaudium)} live=${isLive} />` : null}
     ${all.map((g, i) => {
@@ -261,7 +268,7 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
         : html`<div class="notice"><span class="dot warn pulse" style="display:inline-block;margin-right:8px"></span>Prefilling ${live.progressText || ''}</div>`;
     })() : null}
     ${isNode ? null : html`<${GhostLine} segs=${all} />`}
-    ${!isLive && lastDone ? html`<${StatsLine} s=${lastDone.stats} nCtx=${isNode ? 0 : view.nCtx} info=${methodOf(lastDone)} open=${roOpen} onToggle=${() => setOpenRo(!roOpen)} />` : null}
+    ${!isLive && lastDone ? html`<${StatsLine} s=${lastDone.stats} drafts=${draftsNamed(lastDone)} nCtx=${isNode ? 0 : view.nCtx} info=${methodOf(lastDone)} open=${roOpen} onToggle=${() => setOpenRo(!roOpen)} />` : null}
     ${!isLive && roOpen && passes.length ? (() => {
       // one readout per reply: a tool loop has one generation pass per model turn; show one at a time (the last by default)
       const g = passes[selPass];
@@ -277,6 +284,9 @@ export const AssistantMessage = memo(function AssistantMessage({ m, sib, act, li
       <button class="icon-btn" title="Copy the summary" onClick=${() => act.copy(text)}><${Icon} name="copy" /></button>
       <button class="icon-btn" title="Undo this compaction (the summary goes; every message stays)" disabled=${busy} onClick=${() => act.undoCompact(m.id)}><${Icon} name="undo" /></button>
     </div>` : null}
+    ${isLive && live.answers ? html`<div class="msg-meta"><${Branch} sib=${sib} onNav=${(d) => act.nav(m.id, d)} /><span class="notice">${live.answers.length} answers are being written. Stop ends all of them.</span></div>` : null}
+    ${!isLive && !isNode && held ? html`<div class="tool-ask held"><span>This answer asks for ${held === 1 ? 'a tool' : `${held} tools`}. Nothing has run yet.</span>
+      <button class="btn primary" disabled=${busy} onClick=${() => act.runHeld(m.id)}>Continue with this answer</button></div>` : null}
     ${!isLive && !isNode ? html`<div class="msg-meta">
       <${Branch} sib=${sib} onNav=${(d) => act.nav(m.id, d)} />
       ${m.fork ? html`<span class="xr-fork-badge" title="Branched from an X-Ray alternate token">forked at “${m.fork.altToken}”</span>` : null}
@@ -337,7 +347,7 @@ export function LiveDock({ live, m, view, collapsed, onToggle }) {
   const cover = warm ? html`<${WarmUp} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : pre ? html`<${PrefillWait} seg=${seg} text=${live.progressText} engine=${view.engine} receivedAt=${view.engineAt} now=${view.now} />` : null;
   return html`<div class="dock"><${Readout} mode="live" st=${st} info=${info} switchStep=${live.switchStep} rec=${live.rec} steps=${steps}
     sampling=${samplingOf(seg, snap)} note=${methodNoteOf(seg, snap)} precision=${view.precision} phase=${phase} themeKey=${view.themeKey} mock=${view.mock} tool=${toggle} cover=${cover}
-    desc=${view.desc} sec=${requestSections(seg.gaudium, live.sections)} wf=${view.waterfall} telemetry=${view.telemetry} /></div>`;
+    desc=${view.desc} sec=${requestSections(seg.gaudium, live.sections)} telemetry=${view.telemetry} /></div>`;
 }
 
 export { finalStats };

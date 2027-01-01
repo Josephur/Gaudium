@@ -7,7 +7,6 @@ pub mod card_check;
 pub mod dense;
 pub(crate) mod direct_kernels;
 pub mod moe;
-pub mod storage;
 pub mod weights;
 pub mod wide;
 
@@ -20,7 +19,7 @@ mod tests {
     use super::direct_kernels::{HostLauncher, DEFS};
     use super::moe::{
         emit_mtp_moe, emit_shortcut_moe, MoeBlockConfig, MoeScratchLayout, MtpMoeConfig,
-        MtpMoeScratchLayout, NemoChonkExpertsBlock,
+        MtpMoeScratchLayout,
     };
     use super::weights::{DensePrecision, HeadWeightsPlan};
     use crate::engine::direct_abi::{host_table, TableTexts};
@@ -85,31 +84,19 @@ mod tests {
                 .find(|b| matches!(b.ffn, Some(FfnSpec::Dense(_))))
                 .expect("Dense block");
 
-            // 1) BlockKindImpl memory accounting for BF16 & FP8 MoE and Dense FFN.
+            // 1) BlockKindImpl memory accounting for BF16 & FP8 Dense FFN.
             for prec in [DensePrecision::Bf16, DensePrecision::Fp8] {
-                let moe_impl =
-                    NemoChonkExpertsBlock::new_with_precision(&spec, moe_block, prec).unwrap();
                 let dense_impl =
                     NemoChonkDenseFfnBlock::new_with_precision(&spec, dense_block, prec).unwrap();
-                let req_moe = BlockPlanRequest {
-                    block_index: moe_block.block_idx,
-                    kind: SublayerKind::Experts,
+                let req_dense = BlockPlanRequest {
+                    block_index: dense_block.block_idx,
+                    kind: SublayerKind::DenseFfn,
                     max_ctx: 131_072,
                     lanes: 4,
                     max_step_rows: 16,
                     tile_rows: 512,
                     prefix_slots: 0,
                     rollback_slots_per_lane: 0,
-                };
-                let moe_bytes = moe_impl.plan_bytes(&req_moe).expect("moe plan_bytes");
-                assert_eq!(moe_impl.state_layout(&req_moe).unwrap().len(), 0);
-                assert!(moe_bytes.weights > 1 << 30);
-                assert_eq!(moe_bytes.kv_cache_per_lane, 0);
-
-                let req_dense = BlockPlanRequest {
-                    block_index: dense_block.block_idx,
-                    kind: SublayerKind::DenseFfn,
-                    ..req_moe
                 };
                 let dense_bytes = dense_impl.plan_bytes(&req_dense).expect("dense plan_bytes");
                 assert!(dense_bytes.weights > 50 << 20);

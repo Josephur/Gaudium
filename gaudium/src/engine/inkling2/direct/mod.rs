@@ -36,10 +36,10 @@ mod tests {
     use crate::engine::direct_experts::{pieces, routes::{Routes, ROUTE_ARENA}, Step};
     use crate::engine::direct_schedule::StepOrder;
     use crate::engine::inkling2::{
-        build_embed_graph_ir as build_embed_graph, build_final_graph_ir as build_final_graph,
-        build_head_graph_ir as build_head_graph, packer::IkExpertFmt, tests::mini,
-        try_build_app_graph_ir as try_build_app_graph,
-        try_build_step_graph_ir as try_build_step_graph, IkDims, IK_CHUNK,
+        build_embed_graph as build_embed_graph, build_final_graph as build_final_graph,
+        build_head_graph as build_head_graph, packer::IkExpertFmt, tests::mini,
+        try_build_app_graph as try_build_app_graph,
+        try_build_step_graph as try_build_step_graph, IkDims, IK_CHUNK,
     };
     use crate::graph::GraphBuilder;
     use g2cf_exec::{arena::Arena, packets::dag::Operation, tpc::Operand};
@@ -517,13 +517,12 @@ mod tests {
             let mut routes = Routes::new(words);
             let nch = plan::chunks(&d, max_ctx);
             let mut runs = vec![];
-            for l in [draft::block(&g, nch, g.c.block, 1).unwrap(), draft::context(&g, 8).unwrap(), draft::context(&g, 1).unwrap()] {
+            let whole = [1, 2, 4, 8].map(|rows| draft::step(&g, &d, &p, nch, rows).unwrap());
+            for l in [draft::block(&g, nch, g.c.block, 1).unwrap()].into_iter().chain(whole) {
                 let names = draft::step_names(&g, &d, &l, &bufs, 0).unwrap();
                 runs.push((l, names));
             }
-            for rows in draft::COUNTS.map(|n| n + 1) {
-                runs.push((plan::lane_lower(&d, &p, nch, rows).unwrap(), bufs.clone()));
-            }
+            runs.push((plan::lane_lower(&d, &p, nch, 1).unwrap(), bufs.clone()));
             let steps = runs.len();
             let key = PromptKey::Context(p.tile);
             let (l, _) = runtime::prompt_graph(&d, Some(&g), max_ctx, key).unwrap();

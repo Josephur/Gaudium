@@ -26,13 +26,13 @@ Bytes that need not move are not copied:
 
 ## Options
 
-All three are given first, before the mode (like `--no-comm-layer`).
+All three are given first, before the mode (like `--load-threads`).
 
 | Option | Meaning |
 |---|---|
 | `--prefix-park-gb <GiB\|id=GiB>` | Turns parking on. A ceiling for the device memory parking takes. |
 | `--prefix-park-rows <N\|id=N>` | Rows of a prompt one slot holds (default 4096). |
-| `--prefix-park-copy <d2d\|edma>` | How rows are copied on the card (default `d2d`). |
+| `--prefix-park-copy <d2d\|edma>` | Removed: the Direct engines copy parked prefixes with their own programs; leave it out. |
 
 Both size options take a plain value, for every served model, or `<model id>=<value>` for one
 model (given again for another), as `--model-ctx` and `--parallel` do; a model's own value wins
@@ -67,46 +67,6 @@ The response of a request says what parking did for it, under `gaudium.prefix.pa
 `restored`, `restore_ms`, `restore_bytes`, `restore_tokens`, `restore_skipped_tiles`, `parked`,
 `park_ms`, `park_bytes`, `copy` (`d2d`, `edma` or `none`), `submit_ms`, `wait_ms`.
 
-## Copies on the idle network engines (`--prefix-park-copy edma`)
-
-Experimental. The card has DMA engines that only the runtime's collective-communication layer
-uses. With that layer off (`--no-comm-layer`) they are idle, and a copy on them moves device
-memory several times faster than the runtime's device-to-device copy. `edma` sends parking's
-copies to them.
-
-It is used only when all of this holds, and the load log says so either way:
-
-- the communication layer is off (the engine never shares the engines with it);
-- the scheduler stream it binds is one the communication layer never opens, and nothing was
-  ever submitted on it;
-- the two sync objects it counts completion on belong to no pool of the runtime and read zero;
-- three trial copies at load (4 KiB, 64 KiB, 4 MiB) were read back and compared byte for
-  byte, with the bytes after each destination untouched, and each gave the same number of
-  completion signals.
-
-Otherwise copies go by `d2d`. A range the engines may not copy (overlapping, not whole 4-byte
-words at word-aligned addresses, smaller than the smallest trial, or with addresses that
-differ above the bits a command carries for the source) also goes by `d2d`.
-
-A copy is complete only when its sync object reads exactly the count its commands signal. A
-wait that times out, a count that goes past its target, a sync object that moves after its
-copy was complete or does not read zero after its reset, and a trial copy whose data is wrong
-or whose signal counts disagree, each end the transport for the life of the device. All of
-these are taken as evidence that a command may still be running: the request (or the load)
-fails, every later request is refused, and the engine frees no device memory and destroys no
-stream before it releases the card. The card must be released (the server restarted). Only a
-failure before anything was handed to the engines ends the transport quietly, with copies
-going by `d2d` from then on.
-
-The ranges of one copy may not overlap each other (a destination over another range), and
-every command cut from a range must itself be one the engines may copy; a copy that breaks
-either rule goes by `d2d` whole.
-
-`gaudium --no-comm-layer --probe-park-copy [GiB]` checks the transport on a card without a
-model: prefix-shaped range sets against `d2d`, odd offsets and sizes, a range larger than one
-command, and enough commands to wrap the command ring several times. Every copy is read back
-whole and compared.
-
 ## Muse Glimmer Direct
 
 Muse Glimmer's Direct engine parks too (one lane, prefix reuse on). Its full-attention K/V
@@ -128,7 +88,7 @@ would run MME work is refused. Nothing is allocated after load: the arena is par
 plan (`kv-park` in the plan report), sized from what was asked, clamped to what fits beside
 the rest of the plan in the card's HBM. The parent decides and tells the worker the same
 plan over the worker protocol; a worker that cannot rebuild it from its own layout fails its
-load. `--prefix-park-copy` does not apply: the response reports `copy: "edma"`.
+load. The response reports `copy: "edma"`.
 
 The context comes first. The kept positions (`--prefix-cache`, or the default) shrink to as many
 as fit beside it, down to none, and parking takes what is then left. The copies are prepared after
@@ -327,22 +287,8 @@ their count and rows over the worker protocol; a worker that cannot plan the sam
 its own layout fails its load. The response reports what parking did under
 `gaudium.prefix.park`, as for the other engines.
 
-### Evidence
-
-| Claim | Source |
-|---|---|
-| Command layout of a linear copy (eight words; sync-object address, element size, 32-bit size, addresses) | the runtime's public communication-library sources, `gaudi2_arc_eng_packets.h` and `gaudi2_arc_sched_packets.h` (vendor source); the words this engine writes equal the ones validated on the card (unit test) |
-| The communication layer opens streams 0 to 17 of the reduction scheduler; 18 to 31 are free | vendor source (stream layout); measured: a stream nobody bound is served |
-| A sync object counts 15 bits | vendor register headers |
-| The write index is counted in units of the submission alignment and wraps | vendor source (`scal.h`, the communication library's ring manager); measured by the probe's wrap cases |
-| Three completion signals per command | measured at load by the trial copies, never assumed |
-| Copy rate of the network engines and of `d2d` | measured, `--probe-park-copy` |
-
-The decisions (what is parked and when, slot layout, which tiles a copy skips, which entry a
-request is restored from; for the transport: whether it may open, range checks, command ring
-placement and wrap, submission size against the counter, completion, and the rule that
-nothing is freed under a copy that may still run) are in `gaudium/decisions/src/prefix_park.rs`
-and `gaudium/decisions/src/net_edma.rs`.
+The decisions (what is parked and when, slot layout, which tiles a copy skips, which entry a request is restored from)
+are in `gaudium/decisions/src/prefix_park.rs`.
 
 ## Several lanes
 

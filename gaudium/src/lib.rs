@@ -10,8 +10,8 @@
 static ALLOCATOR: heap_meter::Meter = heap_meter::Meter;
 
 pub use gaudium_base::{
-    base64, child_program, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json, log_behind,
-    own_files, prefix_park, safetensors, signals, tls, tls_cert, decisions, verified,
+    base64, child_program, fp8, fp8_names, graph, heap_meter, host_clock, hostmem, json, kernel_hash, log_behind,
+    own_files, prefix_park, safetensors, sha256, signals, tls, tls_cert, decisions, verified,
 };
 pub use gaudium_pictures::{audio, image, pdf};
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -19,7 +19,7 @@ pub use gaudium_base::panic_guard;
 #[allow(unused_imports)]
 pub(crate) use gaudium_base::{card_meter, logit_row, wide};
 pub(crate) use gaudium_base::threads;
-pub use gaudium_card::{live_profile, live_report, mme, synapse};
+pub use gaudium_card::{live_profile, live_report, preflight, profiler, scal_fw, upload, xfer};
 
 pub mod media {
     pub use gaudium_video::*;
@@ -29,7 +29,7 @@ pub mod media {
 /// When a unit test of `gaudium` runs CPU video decoding, `gaudium_video::soft::process`
 /// re-execs `/proc/self/exe --video-decoder`; in a test binary `main` is libtest, so intercept
 /// that flag before `main` and serve the sandboxed decoder loop directly.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(feature = "openrattle-native")))]
 mod video_decoder_test_entry {
     #[allow(unsafe_code)]
     extern "C" fn maybe_serve() {
@@ -41,7 +41,7 @@ mod video_decoder_test_entry {
         if cmdline.split(|&b| b == 0).any(|a| a == crate::media::soft::process::ARGUMENT.as_bytes()) {
             crate::media::soft::process::serve();
         }
-        #[cfg(all(any(feature = "rattle-trial", not(feature = "openrattle-native")), target_arch = "x86_64"))]
+        #[cfg(target_arch = "x86_64")]
         if let Some(arg) = cmdline.split(|&b| b == 0).nth(1).and_then(|a| std::str::from_utf8(a).ok()) {
             crate::server::panic_peer(arg);
         }
@@ -64,7 +64,6 @@ pub mod shared_mem;
 pub mod logprobs;
 pub mod model_spec;
 pub mod model_text;
-pub mod moe_cache;
 pub mod nic;
 pub mod observatory;
 pub mod own_card;

@@ -26,7 +26,7 @@
 
 use crate::fp8::{ActScale, FP8_MAX};
 use crate::model_spec::{ModelFamily, ModelSpec};
-use crate::graph::{DataType as SynDataType, GraphBuilder, TensorId};
+use crate::graph::{DataType, GraphBuilder, TensorId};
 use crate::decisions::{lm_head_is_fp8, lm_head_plan, lm_head_refused, LmHeadPlan};
 
 /// The BF16 readout matrix `{H, V}` of an untied model.
@@ -198,13 +198,13 @@ pub(crate) fn add_lm_head(
     }
     assert_eq!(
         gb.tensor_dtype(x),
-        SynDataType::Bf16,
+        DataType::Bf16,
         "the FP8 readout casts BF16 rows: '{}' is not BF16",
         gb.tensor_name(x)
     );
     let site = gb.tensor_name(x).to_owned();
-    let cs = gb.get_or_add_persistent_tensor(CAST_CS, SynDataType::Float, &[1]);
-    let sa = gb.get_or_add_persistent_tensor(CAST_SA, SynDataType::Float, &[1]);
+    let cs = gb.get_or_add_persistent_tensor(CAST_CS, DataType::Float, &[1]);
+    let sa = gb.get_or_add_persistent_tensor(CAST_SA, DataType::Float, &[1]);
     let xq = crate::engine::fp8_graph::cast_to_fp8(
         gb,
         x,
@@ -317,8 +317,7 @@ mod tests {
         assert!(LmHeadPrecision::Fp8.is_fp8() && LmHeadPrecision::Fp8Amax.is_fp8());
     }
 
-    /// Today's rules of the decision's body, which no law seals: the FP8 readout goes with an
-    /// FP8 trunk, and the families that build it.
+    /// Check the FP8 trunk and family requirements modeled in `safety/lm_head.rt`.
     #[test]
     fn resolve_applies_refuses_and_keeps_the_default() {
         // the default stays BF16 on every model
@@ -378,25 +377,25 @@ mod tests {
         resolve(LmHeadPrecision::Fp8, &mut s, false).unwrap();
         let (hid, vocab) = (s.hidden, s.vocab);
         let mut gb = GraphBuilder::new("t");
-        let h = gb.add_persistent_tensor("h_final", SynDataType::Bf16, &[hid, 3]);
+        let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, 3]);
         let y = add_lm_head(&mut gb, &s, h, 3, "logits", true);
         // a second reader of the same rows shares the cast
         let y2 = add_lm_head(&mut gb, &s, h, 3, "logits_b", false);
         assert_ne!(y, y2);
         let p = gb.persistent_tensor_specs();
         let all = gb.all_tensor_specs();
-        let find = |v: &[(String, SynDataType, Vec<u64>, u64)], n: &str| {
+        let find = |v: &[(String, DataType, Vec<u64>, u64)], n: &str| {
             v.iter().find(|s| s.0 == n).map(|s| (s.1, s.2.clone(), s.3))
         };
-        assert_eq!(find(&p, FP8_NAME), Some((SynDataType::Fp8_143, vec![hid, vocab], hid * vocab)));
-        assert_eq!(find(&p, FP8_SCALE), Some((SynDataType::Float, vec![vocab], vocab * 4)));
-        assert_eq!(find(&p, CAST_CS), Some((SynDataType::Float, vec![1], 4)));
-        assert_eq!(find(&p, CAST_SA), Some((SynDataType::Float, vec![1], 4)));
+        assert_eq!(find(&p, FP8_NAME), Some((DataType::Fp8_143, vec![hid, vocab], hid * vocab)));
+        assert_eq!(find(&p, FP8_SCALE), Some((DataType::Float, vec![vocab], vocab * 4)));
+        assert_eq!(find(&p, CAST_CS), Some((DataType::Float, vec![1], 4)));
+        assert_eq!(find(&p, CAST_SA), Some((DataType::Float, vec![1], 4)));
         assert_eq!(find(&p, BF16_NAME), None);
-        assert_eq!(find(&p, "logits"), Some((SynDataType::Bf16, vec![vocab, 3], vocab * 3 * 2)));
+        assert_eq!(find(&p, "logits"), Some((DataType::Bf16, vec![vocab, 3], vocab * 3 * 2)));
         assert_eq!(find(&p, "logits_b"), None);
         assert_eq!(all.iter().filter(|s| s.0 == "h_final_lmq").count(), 1);
-        assert_eq!(find(&all, "h_final_lmq"), Some((SynDataType::Fp8_143, vec![hid, 3], hid * 3)));
+        assert_eq!(find(&all, "h_final_lmq"), Some((DataType::Fp8_143, vec![hid, 3], hid * 3)));
         let views = gb.node_io_views();
         let guid = |g: &str| views.iter().filter(|n| n.guid == g).count();
         assert_eq!(guid("convert_to_fp8_bf16"), 1);
@@ -405,42 +404,39 @@ mod tests {
         // the BF16 twin: one plain GEMM over W_lm, none of the FP8 tensors
         s.lm_head = LmHeadPrecision::Bf16;
         let mut gb = GraphBuilder::new("t");
-        let h = gb.add_persistent_tensor("h_final", SynDataType::Bf16, &[hid, 3]);
+        let h = gb.add_persistent_tensor("h_final", DataType::Bf16, &[hid, 3]);
         add_lm_head(&mut gb, &s, h, 3, "logits", true);
         let p = gb.persistent_tensor_specs();
-        assert_eq!(find(&p, BF16_NAME), Some((SynDataType::Bf16, vec![hid, vocab], hid * vocab * 2)));
+        assert_eq!(find(&p, BF16_NAME), Some((DataType::Bf16, vec![hid, vocab], hid * vocab * 2)));
         assert!(p.iter().all(|s| !is_fp8_tensor(&s.0)));
     }
 
     /// Every step graph of the Qwen3 family reads the load's one matrix: under the FP8
     /// head none binds `W_lm` and each readout binds the codes, row scales and cast scales; under
-    /// the default head none binds an FP8 readout tensor. A DSpine drafter's serial tail reads
-    /// BF16 rows on the device, so it binds its own copy (`ds_W_lm`) beside the codes.
+    /// the default head none binds an FP8 readout tensor. A BF16 DSpine drafter reads BF16 rows on
+    /// the device, so it binds its own copy (`ds_W_lm`) beside the codes. An FP8 one reads the codes
+    /// themselves, for its proposals and for their base scores, and binds no copy at all.
     #[test]
     fn every_step_graph_reads_the_loads_one_matrix() {
-        use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine, mtp, tree_step};
+        use crate::engine::qwen3::spec::{build_spec_step_graph, dflash2, dflash2_step, dspine};
         use crate::engine::qwen3::build_decode_step_graph;
 
         let dsc = dspine::DSpineCfg::from_json(dspine::tests::CFG_27B).unwrap();
+        let ds8 = dspine::DSpineCfg { fp8: true, fp8_head: true, nvd: spec_of(ModelFamily::Qwen35Dense, false, true).vocab, ..dsc.clone() };
         let mut dfc = dflash2::DFlash2Cfg::from_json(dflash2::tests::CFG_27B).unwrap();
         dfc.plan_context(16384, 512, true);
         let mut dfc_dv = dfc.clone();
         dfc_dv.nvd = 4096;
-        let shape = crate::tree::parse_tree_spec("4:1-2@2").unwrap();
 
         // (label, graph, reads the full readout through the target's matrix)
-        let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::synapse::graph::GraphBuilder)> {
+        let graphs = |s: &ModelSpec| -> Vec<(&'static str, crate::graph::GraphBuilder)> {
             vec![
                 ("step", build_decode_step_graph(s, 16384, 1, &[])),
                 ("verify", build_spec_step_graph(s, 16384, 1, 8, 16, None, &[])),
                 ("dspine", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&dsc), &[])),
+                ("dspine fp8", build_spec_step_graph(s, 16384, 1, 8, 16, Some(&ds8), &[])),
                 ("dflash2", dflash2_step::build_step_graph(s, &dfc, 16384, 1, 8, 8, &[])),
                 ("dflash2 dv", dflash2_step::build_step_graph(s, &dfc_dv, 16384, 1, 8, 8, &[])),
-                ("mtp", mtp::build_chain_step_graph(s, 16384, 1, 4, 7, 0, &[])),
-                ("mtp dv", mtp::build_chain_step_graph(s, 16384, 1, 4, 7, 4096, &[])),
-                ("mtp first", mtp::build_first_graph(s, 16384, 1, 3, 0, None, &[])),
-                ("tree", tree_step::build_step_graph(s, 16384, 1, &shape, 7, None, &[])),
-                ("tree mtp", tree_step::build_step_graph(s, 16384, 1, &shape, 7, Some(0), &[])),
             ]
         };
         let names = |gb: &GraphBuilder| -> Vec<String> {
@@ -456,8 +452,20 @@ mod tests {
             for t in device_tensors(&fp8) {
                 assert!(has(&n, t), "{label}: {t} not bound");
             }
-            assert_eq!(has(&n, dspine::DS_LM), label.contains("dspine"), "{label}");
+            assert_eq!(has(&n, dspine::DS_LM), label == "dspine", "{label}");
+            assert!(!n.iter().any(|x| x.starts_with("ds_W_lmd")), "{label}: a second FP8 copy");
             let views = gb.node_io_views();
+            let readers = |guid: &str| -> Vec<Vec<String>> {
+                views.iter().filter(|v| v.guid == guid && v.name.contains("blk_")).map(|v| v.inputs.iter().map(|i| i.name.to_owned()).collect()).collect()
+            };
+            if label == "dspine fp8" {
+                let [ref product] = readers("fp8_gemm_bf16")[..] else { panic!("{label}: one product proposes") };
+                // (the cast of the drafter's own rows)
+                assert_eq!(product[1..], [FP8_NAME, "ds_D5_xin_sa", FP8_SCALE].map(str::to_owned));
+                let [ref base] = readers("gaudium_ds_base_fp8")[..] else { panic!("{label}: one node of base scores") };
+                assert_eq!(base[3..], [FP8_NAME, FP8_SCALE].map(str::to_owned));
+            }
+            assert_eq!(readers("gaudium_ds_base").len(), usize::from(label == "dspine"), "{label}");
             let casts = views.iter().filter(|v| v.name.ends_with("_lmcast")).count();
             assert!(casts >= 1, "{label}: no readout cast");
         }
@@ -468,6 +476,7 @@ mod tests {
         for (label, gb) in graphs(&bf16) {
             let n = names(&gb);
             assert!(has(&n, BF16_NAME), "{label}: W_lm not bound");
+            assert_eq!(has(&n, "ds_W_lmd_f8"), label == "dspine fp8", "{label}");
             assert!(n.iter().all(|x| !is_fp8_tensor(x) && x != dspine::DS_LM), "{label}");
             assert!(
                 gb.node_io_views().iter().all(|v| !v.name.ends_with("_lmcast")),
@@ -490,16 +499,16 @@ mod tests {
         ] {
             let p = gb.persistent_tensor_specs();
             let dims = |n: &str| p.iter().find(|t| t.0 == n).map(|t| (t.1, t.2.clone()));
-            assert_eq!(dims(FP8_NAME), Some((SynDataType::Fp8_143, vec![hid, vocab])));
-            assert_eq!(dims(FP8_SCALE), Some((SynDataType::Float, vec![vocab])));
+            assert_eq!(dims(FP8_NAME), Some((DataType::Fp8_143, vec![hid, vocab])));
+            assert_eq!(dims(FP8_SCALE), Some((DataType::Float, vec![vocab])));
             assert_eq!(dims(BF16_NAME), None);
         }
         // the traffic model reads the head's dtype from the matrix the step binds
         let d = crate::engine::qwen3_traffic::step_dtypes(&s).unwrap();
-        assert_eq!(d.head, Some(SynDataType::Fp8_143));
+        assert_eq!(d.head, Some(DataType::Fp8_143));
         s.lm_head = LmHeadPrecision::Bf16;
         let d = crate::engine::qwen3_traffic::step_dtypes(&s).unwrap();
-        assert_eq!(d.head, Some(SynDataType::Bf16));
+        assert_eq!(d.head, Some(DataType::Bf16));
     }
 
     #[test]

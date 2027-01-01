@@ -191,7 +191,7 @@ fn allocation_reuses_only_completed_blocks_even_when_start_and_end_coincide() {
 #[test]
 fn schedule_respects_single_grouped_and_data_dependencies_and_rejects_cycles() {
     let mut g = GraphBuilder::new("schedule");
-    let x = g.add_intermediate("x", SynDataType::Bf16, &[1, 1]);
+    let x = g.add_intermediate("x", DataType::Bf16, &[1, 1]);
     let a = g.add_node("a", "a", &[], &[], &[]);
     let b = g.add_node("b", "b", &[], &[x], &[]);
     let c = g.add_node("c", "c", &[x], &[], &[]);
@@ -205,7 +205,7 @@ fn schedule_respects_single_grouped_and_data_dependencies_and_rejects_cycles() {
     g.set_user_exec_order(Some(1));
     assert!(g.direct_dependencies().is_err());
     let mut bad = GraphBuilder::new("missing");
-    let y = bad.add_intermediate("y", SynDataType::Bf16, &[1]);
+    let y = bad.add_intermediate("y", DataType::Bf16, &[1]);
     bad.add_node("b", "b", &[y], &[], &[]);
     assert!(run(&bad).is_err());
 }
@@ -242,6 +242,23 @@ fn both_engine_descriptors_cover_each_planned_tile_and_reject_missing_routes() {
             assert!(t.bind(bank, Some(&ids)).is_err());
         }
     }
+}
+
+#[test]
+fn a_resident_weight_binds_in_sram_only_at_its_own_place() {
+    let p = real();
+    let mut seen = 0;
+    for t in &p.tiles {
+        let Some(own) = t.resident else { continue };
+        seen += 1;
+        assert_eq!(p.hot[&t.weight], own);
+        let bound = t.bind(own, None).unwrap().matrix_spans()[1];
+        assert_eq!(bound, (own.address(), own.bytes()));
+        let other = p.hot.values().find(|&&s| s != own && s.bytes() == own.bytes()).unwrap();
+        assert!(t.bind(*other, None).is_err());
+        assert!(t.bind(t.input, None).is_err());
+    }
+    assert_eq!(seen, 172);
 }
 
 #[test]

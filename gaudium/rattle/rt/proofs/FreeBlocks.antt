@@ -1,0 +1,203 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod FreeBlocks ⦃this_target : ThisTarget⦄ where
+-- The goals of `hostmem::free_blocks` that the default tactic leaves.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use get_elem?, length
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌, ◌⊎◌
+from std.Option use some
+from std.Path use subst, sym, ◌≡◌
+from native.Nat use pow-suc
+from native.Bits use two-pow-le-two-pow, two-pow-pos
+from Rattle.core.specs.Numbers.Decimal use AreDigits, ReadsAs
+from Rattle.core.specs.Text.Str use IsAscii
+from Rattle.core.specs.Text.Utf8 use IsUtf8
+from Rattle.core.specs.Lemmas.Text.Characters use utf8_of_ascii
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set, has_some
+from Rattle.gaudium_rt.types use hostmem-free_blocks-LIST
+from Rattle.gaudium_rt.crate.needs use
+    hostmem-free_blocks-allowed-loop-at-preserved-goal,
+    hostmem-free_blocks-allowed-word-names-requires-goal,
+    hostmem-free_blocks-nodes-loop-at-preserved-goal,
+    hostmem-free_blocks-nodes-returns-clause-zone_normal-goal,
+    hostmem-free_blocks-nodes-returns-clause-on_an_allowed_node-goal,
+    hostmem-free_blocks-nodes-returns-clause-no_normal_none-goal,
+    hostmem-free_blocks-nodes-returns-clause-none_allowed_none-goal,
+    hostmem-free_blocks-number-returns-clause-read-goal,
+    hostmem-free_blocks-number-returns-else-from_utf8-clause-refused-goal,
+    hostmem-free_blocks-order_of-loop-size-preserved-goal,
+    hostmem-free_blocks-order_of-returns-clause-only_no_size-goal,
+    hostmem-free_blocks-part-returns-then-dash-len-clause-several-goal,
+    hostmem-free_blocks-range_with-returns-clause-has_it-goal,
+    hostmem-free_blocks-range_with-returns-clause-none-goal,
+    hostmem-free_blocks-total-returns-clause-zero_only_of_zeros-goal
+
+-- lemmas
+split : (a b : ℕ) → (a ≤ b) ⊎ (b < a)
+split zero _ = inl omega
+split (suc a) zero = inr omega
+split (suc a) (suc b) = elim (split a b) [ inl le ↦ inl (omega only le) | inr lt ↦ inr (omega only lt) ]
+
+scaled : (a b c : ℕ) → b ≤ c → a * b ≤ a * c
+scaled zero _ _ _ = omega
+scaled (suc a) b c le = grind (scaled a b c le, le)
+
+-- No element of a list is `x`.
+abbrev Lacks : ℕ → List ℕ → Type 0
+Lacks _ [] = Unit {0}
+Lacks x (y ∷ rest) = (y ≢ x) × Lacks x rest
+
+lacking : (x : ℕ) (list : List ℕ) → Lacks x list → (i : ℕ) → get_elem? list i ≢ some x
+lacking _ [] _ _ = grind
+lacking _ (_ ∷ _) lacks zero = grind (lacks.0)
+lacking x (_ ∷ rest) lacks (suc i) = lacking x rest lacks.1 i
+
+-- The name of the list is on one line.
+one_line : (i : ℕ) → get_elem? hostmem-free_blocks-LIST i ≢ some 10
+one_line = lacking 10 hostmem-free_blocks-LIST (grind)
+
+digits_ascii : (text : List ℕ) → AreDigits text → IsAscii text
+digits_ascii [] _ _ _ _ found = absurd (grind only found)
+digits_ascii (_ ∷ _) are zero _ _ found = grind (are.0, found)
+digits_ascii (_ ∷ rest) are (suc i) byte below found = digits_ascii rest are.1 i byte (omega only below) found
+
+signed_ascii : (rest : List ℕ) → IsAscii rest → IsAscii (43 ∷ rest)
+signed_ascii _ _ zero _ _ found = grind found
+signed_ascii _ are (suc i) byte below found = are i byte (omega only below) found
+
+number_ascii : (text : List ℕ) (n : ℕ) → ReadsAs text n → IsAscii text
+number_ascii text _ (inl plain) = digits_ascii text plain.1
+number_ascii _ _ (inr (rest, is, plain)) = subst IsAscii (sym is) (signed_ascii rest (digits_ascii rest plain.1))
+
+pub hostmem-free_blocks-allowed-loop-at-preserved {𝓁} : hostmem-free_blocks-allowed-loop-at-preserved-goal {𝓁}
+hostmem-free_blocks-allowed-loop-at-preserved known = 
+  let all = known.len-2.ensures.value in
+  let inside = known.find-end.ensures.inside in
+  (grind (known.if-end-len, inside, all, known.len-3.ensures.value), λ at below starts same.
+    elim (split known.loop-at.at at) [
+      | inr before ↦ known.loop-at.invariant.1 at before starts same
+      | inl from_here ↦ elim (split at known.loop-at.at) [
+        | inl here ↦
+          let same_place : at ≡ known.loop-at.at = omega (here, from_here) in
+          known.stands_at.ensures.no_other known.if-stands_at.is
+            (omega (at_bound known.args.status.now (at + 17) (same 17 omega), same_place))
+            (λ i i_below. subst (λ place. get_elem? known.args.status.now (place + i) ≡ get_elem? hostmem-free_blocks-LIST i) same_place (same i i_below))
+        | inr later ↦ elim starts [
+          | inl first ↦ omega (first, later)
+          | inr behind ↦ known.find-end.ensures.first (at - 1) (omega later) (grind (below, known.if-end-len, later)) behind.1
+        ]
+      ]
+    ])
+
+pub hostmem-free_blocks-allowed-word-names-requires {𝓁} : hostmem-free_blocks-allowed-word-names-requires-goal {𝓁}
+hostmem-free_blocks-allowed-word-names-requires known = 
+  let long : known.len-then-stands_at.result ≡ 18 = known.len-then-stands_at.ensures.value in
+  let there = known.stands_at.ensures.inside known.if-stands_at.is in
+  let all = known.len-2.ensures.value in
+  let inside = known.find-end.ensures.inside in
+  let behind = known.find-end.result - known.loop-at.at in
+  (elim (split (known.loop-at.at + 18) known.find-end.result) [
+    | inl room ↦ omega (room, long)
+    | inr short ↦
+      let ends = known.find-end.ensures.there (omega (short, there, all)) in
+      let same = known.stands_at.ensures.each known.if-stands_at.is behind (omega (short, inside)) in
+      let place : known.loop-at.at + behind ≡ known.find-end.result = omega inside in
+      absurd (one_line behind (grind (ends, same, place)))
+  ], omega (inside, all))
+
+pub hostmem-free_blocks-nodes-loop-at-preserved {𝓁} : hostmem-free_blocks-nodes-loop-at-preserved-goal {𝓁}
+hostmem-free_blocks-nodes-loop-at-preserved known = 
+  let all = known.len-2.ensures.value in
+  let before = known.loop-at.invariant in
+  let same_room = known.after-if-is_word.out-keeps_length in
+  (grind (known.if-end-len, known.find-end.ensures.inside, all),
+   grind (known.after-if-is_word.branch, before.1, same_room),
+   grind (same_room, before.2),
+   λ at node below found. elim known.after-if-is_word.branch [
+     | inl written ↦ elim (at_set known.loop-at.out known.loop-at.count at _ (subst (λ list. get_elem? list at ≡ some node) written.out-is found)) [
+       | inl new ↦
+         let here = new.1 in
+         (λ i below_six. grind (known.is_word.ensures.each written.if-is_word.is i below_six, here),
+          λ some_nodes. elim written.after-if-every.branch [
+            | inl every ↦ absurd (grind (some_nodes, every.if-every.is))
+            | inr allowed ↦
+              (grind (allowed.if-range-len.is, allowed.len-else-every.ensures.value, here),
+               λ r in_ranges. grind (known.range_with-range.ensures.has_it r (grind (in_ranges, here)), here))
+          ])
+       | inr old ↦ before.3 at node (grind (below, written.count-is, written.count.is, old.0)) old.1
+     ]
+     | inr kept ↦ before.3 at node (grind (below, kept)) (grind (found, kept))
+   ])
+
+pub hostmem-free_blocks-nodes-returns-clause-zone_normal {𝓁} : hostmem-free_blocks-nodes-returns-clause-zone_normal-goal {𝓁}
+hostmem-free_blocks-nodes-returns-clause-zone_normal known = λ at node below found. (known.loop-at.invariant.3 at node below (grind (found, known.end-out))).0
+
+pub hostmem-free_blocks-nodes-returns-clause-on_an_allowed_node {𝓁} : hostmem-free_blocks-nodes-returns-clause-on_an_allowed_node-goal {𝓁}
+hostmem-free_blocks-nodes-returns-clause-on_an_allowed_node known = λ at node below found. (known.loop-at.invariant.3 at node below (grind (found, known.end-out))).1
+
+pub hostmem-free_blocks-nodes-returns-clause-no_normal_none {𝓁} : hostmem-free_blocks-nodes-returns-clause-no_normal_none-goal {𝓁}
+hostmem-free_blocks-nodes-returns-clause-no_normal_none known = λ no_normal. elim (split known.loop-at.count 0) [
+    | inl none ↦ omega
+    | inr one ↦
+      let first = has_some known.loop-at.out 0 (omega (one, known.loop-at.invariant.1)) in
+      absurd (no_normal first.0.zone (known.loop-at.invariant.3 0 first.0 one first.1).0)
+  ]
+
+pub hostmem-free_blocks-nodes-returns-clause-none_allowed_none {𝓁} : hostmem-free_blocks-nodes-returns-clause-none_allowed_none-goal {𝓁}
+hostmem-free_blocks-nodes-returns-clause-none_allowed_none known = λ some_nodes empty. elim (split known.loop-at.count 0) [
+    | inl none ↦ omega
+    | inr one ↦
+      let first = has_some known.loop-at.out 0 (omega (one, known.loop-at.invariant.1)) in
+      absurd (omega ((known.loop-at.invariant.3 0 first.0 one first.1).1 some_nodes, empty))
+  ]
+
+pub hostmem-free_blocks-number-returns-clause-read {𝓁} : hostmem-free_blocks-number-returns-clause-read-goal {𝓁}
+hostmem-free_blocks-number-returns-clause-read known = λ found.
+  let same : known.in-Ok.field-0.now ≡ known.args.text.now = grind (known.from_utf8-text.ensures, known.in-Ok.is) in
+  elim known.match-parse.branch [
+    | inl way ↦
+      let reads = ((known.parse.ensures.value way.in-Ok-parse.field-0).0 way.in-Ok-parse.is).0 in
+      subst (λ text. ReadsAs text known.match-parse.value.value) same (subst (ReadsAs known.in-Ok.field-0.now) (grind (way.value-is)) reads)
+    | inr way ↦ absurd (grind (found, way.value-is))
+  ]
+
+pub hostmem-free_blocks-number-returns-else-from_utf8-clause-refused {𝓁} : hostmem-free_blocks-number-returns-else-from_utf8-clause-refused-goal {𝓁}
+hostmem-free_blocks-number-returns-else-from_utf8-clause-refused known = λ _ n reads.
+  let bad : IsUtf8 known.args.text.now → ⊥ = grind (known.from_utf8-text.ensures, known.in-Err.is) in
+  absurd (bad (utf8_of_ascii _ (number_ascii _ n reads)))
+
+-- A page that is doubled once more was doubled less than 21 times before, as it was still too small.
+pub hostmem-free_blocks-order_of-loop-size-preserved {𝓁} : hostmem-free_blocks-order_of-loop-size-preserved-goal {𝓁}
+hostmem-free_blocks-order_of-loop-size-preserved known = let twice = pow-suc 2 known.loop-size.order in
+  let before = known.loop-size.invariant in
+  let few : known.loop-size.order < 21 =
+    grind (two-pow-le-two-pow 21 known.loop-size.order, before, known.loop-size-test.is) in
+  (before.0, grind (twice, before.1, known.order.is), grind (few, known.order.is),
+    λ less below. grind (before.3 less, before.1, known.loop-size-test.is, known.order.is, below))
+
+-- With fewer doublings the page is too small, and with more it is past the block.
+pub hostmem-free_blocks-order_of-returns-clause-only_no_size {𝓁} : hostmem-free_blocks-order_of-returns-clause-only_no_size-goal {𝓁}
+hostmem-free_blocks-order_of-returns-clause-only_no_size known = λ none other same.
+  let before = known.loop-size.invariant in
+  elim (split known.loop-size.order other) [
+    | inl more ↦ grind (scaled known.args.page _ _ (two-pow-le-two-pow known.loop-size.order other more), before.1, before.2, same, none, known.after-if-order-gt0.branch, known.loop-size-test.is)
+    | inr fewer ↦ grind (before.3 other fewer, same)
+  ]
+
+-- The search went through the whole text, so there is no dash.
+pub hostmem-free_blocks-part-returns-then-dash-len-clause-several {𝓁} : hostmem-free_blocks-part-returns-then-dash-len-clause-several-goal {𝓁}
+hostmem-free_blocks-part-returns-then-dash-len-clause-several known = λ _ dash at_dash _.
+  absurd (known.find-dash.ensures.first dash omega (grind (at_bound known.args.text.now dash at_dash, known.len.ensures, known.if-dash-len.is, known.len-2.ensures)) at_dash)
+
+-- Without one the place is behind the last.
+pub hostmem-free_blocks-range_with-returns-clause-has_it {𝓁} : hostmem-free_blocks-range_with-returns-clause-has_it-goal {𝓁}
+hostmem-free_blocks-range_with-returns-clause-has_it known = λ r found.
+  grind (at_bound known.args.ranges.now _ found, found)
+
+pub hostmem-free_blocks-range_with-returns-clause-none {𝓁} : hostmem-free_blocks-range_with-returns-clause-none-goal {𝓁}
+hostmem-free_blocks-range_with-returns-clause-none known = λ whole i r found.
+  grind (known.loop-i.invariant.1 i r, at_bound known.args.ranges.now i found, found, whole)
+
+pub hostmem-free_blocks-total-returns-clause-zero_only_of_zeros {𝓁} : hostmem-free_blocks-total-returns-clause-zero_only_of_zeros-goal {𝓁}
+hostmem-free_blocks-total-returns-clause-zero_only_of_zeros known = λ zero at node found.
+  grind (known.loop-i.invariant.1 zero at node, at_bound known.args.nodes.now at found, found)

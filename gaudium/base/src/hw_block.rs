@@ -1,7 +1,6 @@
 //! Shared `hlthunk_get_hw_block` + `mmap` helper for Gaudi 2 engine ARC DCCM mappings.
 //!
-//! Used by both `--nic-firmware` (`nic::cores`) and `--mme-firmware` (`mme::cores`) so the
-//! driver FFI and page-mapping lifecycle live in one place.
+//! Used by `nic::cores`: the driver FFI and the life of the mapping are here.
 
 use std::ffi::{c_char, c_int, c_void, CString};
 

@@ -6,15 +6,15 @@ use plan::Phase;
 
 pub(super) struct Cluster {
     pub(super) cards: CardCluster,
-    vocab: usize,
-    pids: Vec<u32>,
-    operation: u64,
+    pub(super) vocab: usize,
+    pub(super) pids: Vec<u32>,
+    pub(super) operation: u64,
     seq: u64,
 }
 
-struct Output {
-    tokens: Vec<i32>,
-    compute: Vec<f64>,
+pub(super) struct Output {
+    pub(super) tokens: Vec<i32>,
+    pub(super) compute: Vec<f64>,
 }
 
 impl Cluster {
@@ -107,7 +107,7 @@ impl Cluster {
         Ok(all)
     }
 
-    fn send(&mut self, operation: &str) -> Result<Vec<String>, String> {
+    pub(super) fn send(&mut self, operation: &str) -> Result<Vec<String>, String> {
         Ok(self
             .exchange(operation)?
             .into_iter()
@@ -116,7 +116,7 @@ impl Cluster {
     }
 
     /// Every score of the replay that just ended, from the last stage.
-    fn scores(&mut self) -> Result<Vec<f32>, String> {
+    pub(super) fn scores(&mut self) -> Result<Vec<f32>, String> {
         let mut all = self.exchange("scores")?;
         let (_, scores) = all.pop().ok_or("incomplete worker group")?;
         if all.iter().any(|(_, early)| !early.is_empty()) {
@@ -132,7 +132,7 @@ impl Cluster {
         Ok(())
     }
 
-    fn tile(&mut self, start: usize, tokens: &[i32]) -> Result<Output, String> {
+    pub(super) fn tile(&mut self, start: usize, tokens: &[i32]) -> Result<Output, String> {
         self.padded(start, tokens, tokens.len())
     }
 
@@ -178,7 +178,7 @@ impl Cluster {
     }
 
     /// The replay as serving runs it. The scores stay on the card.
-    fn replay(&mut self, t: &Trial, s: &Session) -> Result<Output, String> {
+    pub(super) fn replay(&mut self, t: &Trial, s: &Session) -> Result<Output, String> {
         let tokens = &s.tokens[t.prefix..t.prefix + t.rows];
         if t.phase == Phase::Decode {
             return self.step(t.prefix, tokens);
@@ -289,22 +289,22 @@ impl Cluster {
 }
 
 #[derive(Default)]
-struct Evidence {
-    signature: String,
-    graphs: usize,
-    nodes: usize,
-    moved: usize,
-    binds: usize,
-    times: Vec<u64>,
+pub(super) struct Evidence {
+    pub(super) signature: String,
+    pub(super) graphs: usize,
+    pub(super) nodes: usize,
+    pub(super) moved: usize,
+    pub(super) binds: usize,
+    pub(super) times: Vec<u64>,
 }
 
 #[derive(Default)]
-struct Trace {
-    stages: Vec<Evidence>,
-    targets: BTreeMap<String, (usize, String)>,
-    hits: BTreeSet<String>,
-    catalog: BTreeMap<String, (usize, String)>,
-    seen: BTreeMap<String, usize>,
+pub(super) struct Trace {
+    pub(super) stages: Vec<Evidence>,
+    pub(super) targets: BTreeMap<String, (usize, String)>,
+    pub(super) hits: BTreeSet<String>,
+    pub(super) catalog: BTreeMap<String, (usize, String)>,
+    pub(super) seen: BTreeMap<String, usize>,
 }
 
 fn size(raw: &str) -> Result<usize, String> {
@@ -312,7 +312,7 @@ fn size(raw: &str) -> Result<usize, String> {
 }
 
 impl Trace {
-    fn add(&mut self, lines: &mut std::str::Lines<'_>) -> Result<(), String> {
+    pub(super) fn add(&mut self, lines: &mut std::str::Lines<'_>) -> Result<(), String> {
         let head: Vec<_> = lines
             .next()
             .ok_or("missing trace")?
@@ -362,7 +362,7 @@ impl Trace {
         Ok(())
     }
 
-    fn save(&self, dir: &Path, n: usize) -> Result<(), String> {
+    pub(super) fn save(&self, dir: &Path, n: usize) -> Result<(), String> {
         let write = || -> std::io::Result<()> {
             let mut f = std::fs::File::create(dir.join(format!("graphs-{n:03}.tsv")))?;
             for (hash, (count, shape)) in &self.catalog {
@@ -380,7 +380,7 @@ impl Trace {
         write().map_err(|e| e.to_string())
     }
 
-    fn signature(&self) -> String {
+    pub(super) fn signature(&self) -> String {
         let bytes: Vec<u8> = self
             .stages
             .iter()

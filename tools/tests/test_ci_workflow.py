@@ -4,10 +4,12 @@ packed archive accepts. The conditions and the scripts are the workflow's own, r
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 try:
@@ -93,8 +95,9 @@ def label(step):
     return step.get("name") or step.get("uses")
 
 
-def run_steps(job, github, part=None, fails=None, cancel=None):
-    """The labels of the steps that run, in order, when the step `fails` fails or the run is cancelled in `cancel`."""
+def run_steps(job, github, part=None, fails=None, cancel=None, outputs=None):
+    """The labels of the steps that run, in order, when the step `fails` fails or the run is cancelled in `cancel`.
+    `outputs` has what a step with an id puts out when it runs."""
     status, done, outcomes = "success", [], {}
     for step in job["steps"]:
         contexts = {"github": github, "steps": outcomes, "matrix": {"part": part or {}}}
@@ -109,7 +112,7 @@ def run_steps(job, github, part=None, fails=None, cancel=None):
                 outcome = "failure"
                 status = "failure" if status == "success" else status
         if "id" in step:
-            outcomes[step["id"]] = {"outcome": outcome}
+            outcomes[step["id"]] = {"outcome": outcome, "outputs": (outputs or {}).get(step["id"], {}) if started else {}}
     return done
 
 
@@ -130,6 +133,8 @@ def run_jobs(jobs, github, fails=()):
 
 @unittest.skipIf(yaml is None, "needs PyYAML")
 class WorkflowTests(unittest.TestCase):
+    WHICH = "Which tests the changed files need"
+    TRAINING = "Drafter training tests with PyTorch for the CPU"
     VERSION_STEP = 'Version (a release tag must be "v" + the crate version, on a commit of main)'
 
     def setUp(self):
@@ -156,13 +161,15 @@ class WorkflowTests(unittest.TestCase):
             runs("contains(github.a, 1)", contexts, "success")
 
     def test_jobs_of_every_event(self):
-        full = {"warnings", "tests", "build"}
+        full = {"warnings", "tests", "rapid", "build"}
         for event, github in EVENTS.items():
             with self.subTest(event=event):
                 started = {n for n, r in run_jobs(self.jobs, github).items() if r != "skipped"}
                 # when every job is skipped, GitHub shows the whole run as skipped and not as passed
                 none = "draft" in event or "closed" in event
-                self.assertEqual(started, set() if none else full | ({"verify", "release"} if event == "tag" else set()))
+                # the project's own machines run the long Rust tests of a pull request from this repository
+                own = {"tests"} if event == "pull request" else set()
+                self.assertEqual(started, set() if none else (full - own) | ({"verify", "release"} if event == "tag" else set()))
                 self.assertEqual(run_jobs(self.quick["jobs"], github), {"quick": "success"})
 
     def test_only_documents_that_no_test_of_the_full_set_reads_go_without_it(self):
@@ -192,13 +199,16 @@ class WorkflowTests(unittest.TestCase):
                     read.setdefault(name, source.name)
         self.assertLessEqual({"docs/reference.md", "docs/outstanding-features.md", "docs/rapid.md", "AGENTS.md"}, set(read))
         in_quick = " ".join(s.get("run", "") for s in self.quick["jobs"]["quick"]["steps"])
+        for name, source in read.items():  # the short check must run the tool test that reads a changed document
+            if source.startswith("test_") and source not in in_quick and (ROOT / "tools/tests" / source).exists():
+                self.assertIn("tools", self.needed([name]), f"{source} reads {name}")
         for name, source in read.items():
             with self.subTest(name=name, source=source):
                 self.assertTrue(starts(paths, [name]) or source in in_quick)
 
     def test_release_requires_build_tests_and_archive_verification(self):
-        self.assertEqual(set(self.jobs["release"]["needs"]), {"build", "tests", "verify"})
-        for failed in ("build", "tests", "verify"):
+        self.assertEqual(set(self.jobs["release"]["needs"]), {"build", "tests", "rapid", "verify"})
+        for failed in ("build", "tests", "rapid", "verify"):
             with self.subTest(failed=failed):
                 self.assertEqual(run_jobs(self.jobs, EVENTS["tag"], {failed})["release"], "skipped")
         for event in EVENTS.keys() - {"tag"}:
@@ -206,8 +216,11 @@ class WorkflowTests(unittest.TestCase):
 
     def test_a_quick_check_runs_after_another_failed(self):
         job = self.quick["jobs"]["quick"]
-        names = [label(s) for s in job["steps"]]
-        commands = [s["run"] for s in job["steps"][1:]]
+        every = [label(s) for s in job["steps"]]
+        page_steps = ["Node for the page tests", "Page tests"]
+        self.assertEqual(every[-5:], [self.WHICH, *page_steps, "Tool tests", self.TRAINING])
+        names = every[:-5]
+        commands = [s["run"] for s in job["steps"][1:-5]]
         self.assertEqual(commands[:2], ["tools/hygiene.sh --self-test", "tools/hygiene.sh"])
         for part in ("pip\" install ./cli", "unittest discover -s cli/tests", "gaudium-chat\" --help"):
             self.assertIn(part, commands[2])
@@ -215,11 +228,83 @@ class WorkflowTests(unittest.TestCase):
                                         "tools/tests/test_project_layout.py tools/tests/test_ci_workflow.py"])
         self.assertFalse([s for s in job["steps"] if "continue-on-error" in s])
         for event, github in EVENTS.items():
+            pull = github["event_name"] == "pull_request"
             for failed in [None] + names[1:]:
                 with self.subTest(event=event, failed=failed):
-                    self.assertEqual(run_steps(job, github, fails=failed), names)
+                    self.assertEqual(run_steps(job, github, fails=failed), names + [self.WHICH] * pull)
+                    for page in (True, False):
+                        for tools, training in ((True, True), (True, False), (False, False)):
+                            outputs = {"changed": {"page": "yes" if page else "", "tools": "yes" if tools else "",
+                                                   "training": "yes" if training else ""}}
+                            more = [self.WHICH] + page_steps * page + ["Tool tests"] * tools + [self.TRAINING] * training
+                            self.assertEqual(run_steps(job, github, fails=failed, outputs=outputs), names + (more if pull else []))
             self.assertEqual(run_steps(job, github, fails=names[0]), names[:1])
             self.assertEqual(run_steps(job, github, cancel=names[1]), names[:2])
+
+    def needed(self, changed):
+        """What the short check's own script puts out for a pull request that changes these files."""
+        script = next(s["run"] for s in self.quick["jobs"]["quick"]["steps"] if label(s) == self.WHICH)
+        with tempfile.TemporaryDirectory() as folder:
+            git = Path(folder, "git")
+            git.write_text('#!/bin/sh\n[ "$*" = "diff --name-only --no-renames HEAD^1 HEAD" ] && cat "$FILES"\n')
+            git.chmod(0o755)
+            files, output = Path(folder, "files"), Path(folder, "output")
+            files.write_text("".join(f"{name}\n" for name in changed))
+            output.touch()
+            env = {"PATH": f"{folder}:{os.defpath}", "FILES": str(files), "GITHUB_OUTPUT": str(output)}
+            subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", script], env=env, check=True, timeout=30)
+            return {line.removesuffix("=yes") for line in output.read_text().splitlines()}
+
+    def test_the_short_check_tests_a_changed_page_and_changed_tools(self):
+        for changed, expected in [
+            (["ui/js/app.js"], {"page"}), (["tools/rapid"], {"tools"}), (["packaging/engine.py", "gaudium/src/main.rs"], {"tools"}),
+            ([".github/workflows/ci.yml"], {"tools"}), (["ui/index.html", "tools/steer/dimmer.py"], {"page", "tools"}),
+            (["docs/rapid.md"], {"tools"}), (["tools/draft_distill/models.py"], {"tools", "training"}),
+            (["docs/measurements/draft-distill-294/RESULTS.md"], set()), (["docs/server.md", "README.md"], set()), (["gaudium/tools/x", "cli/ui/x"], set()), ([], set()),
+        ]:
+            with self.subTest(changed=changed):
+                self.assertEqual(self.needed(changed), expected)
+        # the same tests as the full set runs, folder by folder
+        steps = {label(s): s for s in self.quick["jobs"]["quick"]["steps"]}
+        full = [s.get("run", "") for s in self.jobs["build"]["steps"]]
+        folders = {m for run in full for m in re.findall(r"unittest discover -s tools/([\w/]+) ", run)}
+        self.assertEqual(set(re.search(r"for folder in (.+); do", steps["Tool tests"]["run"])[1].split()), folders)
+        # and no folder with tests is left out: the search does not enter a folder below that is no package
+        with_tests = {p.parent.relative_to(ROOT / "tools").as_posix() for p in (ROOT / "tools").rglob("test_*.py")}
+        self.assertEqual(folders, with_tests)
+        # tests in tools/tests ask cargo about the crates with --offline
+        for script in ("\n".join(full), steps["Tool tests"]["run"]):
+            self.assertLess(script.index("cargo fetch --locked"), script.index("-s tools/tests" if "-s tools/tests" in script else "for folder in"))
+        # PyTorch is installed in that one step only, into its own environment, and is there before the tests that need it
+        training = steps[self.TRAINING]["run"].splitlines()
+        self.assertEqual(training[0], 'python3 -m venv "$RUNNER_TEMP/training"')
+        for line, part in zip(training[1:], ("/pip\" install -r tools/draft_distill/requirements-test.txt",
+                                             "/python\" -c 'import safetensors.torch, torch;",
+                                             "/python\" -B -m unittest discover -s tools/draft_distill -p 'test_*.py' -v"), strict=True):
+            self.assertTrue(line.startswith('"$RUNNER_TEMP/training/bin' + part), line)
+        self.assertFalse([n for n, s in steps.items() if n != self.TRAINING and "requirements-test" in s.get("run", "")])
+        self.assertFalse([run for run in full if "requirements-test" in run])
+        self.assertEqual((steps["Page tests"]["run"], steps["Page tests"]["working-directory"]), ("node --test test/", "ui"))
+        self.assertEqual(steps["actions/checkout@v7"]["with"], {"fetch-depth": 2})
+        pinned = self.workflow["env"]["NODE_VERSION"]
+        self.assertEqual((steps["Node for the page tests"]["uses"], steps["Node for the page tests"]["with"]),
+                         (next(s["uses"] for s in self.jobs["build"]["steps"] if "setup-node" in s.get("uses", "")), {"node-version": pinned}))
+
+    def test_the_rust_tests_that_the_own_suite_leaves_out_still_run(self):
+        """Compared on one commit of main: the suite has all tests of the job `tests` but those inside the examples."""
+        parts = [p["args"] for p in self.jobs["tests"]["strategy"]["matrix"]["part"]]
+        self.assertEqual(parts, ["--lib --bins --examples engine::nemochonk", "--lib --bins --examples -- --skip engine::nemochonk", "--test '*'"])
+        notice, examples = "Say where the other Rust tests run", "Tests inside the examples"
+        self.assertEqual(self.step("rapid", examples)["run"], "cargo test --locked --examples")
+        for event, github in EVENTS.items():
+            with self.subTest(event=event):
+                done = run_steps(self.jobs["rapid"], github)
+                skipped = run_jobs(self.jobs, github)["tests"] == "skipped" and run_jobs(self.jobs, github)["rapid"] != "skipped"
+                if skipped:  # nothing may be left out silently
+                    self.assertTrue({notice, examples} <= set(done))
+                self.assertIn("Rust tests", done)
+        self.assertFalse({notice, examples} & set(run_steps(self.jobs["rapid"], EVENTS["push to main"])))
+        self.assertFalse({notice, examples} & set(run_steps(self.jobs["rapid"], EVENTS["fork pull request"])))
 
     def test_build_steps_of_every_event(self):
         job = self.jobs["build"]
@@ -255,18 +340,21 @@ class WorkflowTests(unittest.TestCase):
 
     def test_the_archive_goes_through_the_artifact_store(self):
         steps = self.jobs["build"]["steps"]
-        upload, empty, download, verify, libraries = steps[-5:]
+        upload, download, verify, libraries = steps[-4:]
         self.assertRegex(upload["uses"], r"^actions/upload-artifact@")
-        self.assertRegex(download["uses"], r"^actions/download-artifact@")
         self.assertEqual(upload["with"]["if-no-files-found"], "error")
-        self.assertEqual(download["with"], {"name": upload["with"]["name"], "path": "${{ runner.temp }}/verify"})
-        self.assertEqual(empty["run"], 'mkdir "$RUNNER_TEMP/verify"')  # fails when it exists
+        given = "${{ steps.%s.outputs.%s }}"
+        self.assertEqual(download["env"], {"GH_TOKEN": "${{ github.token }}",
+                                           "PACKAGE_ID": given % (upload["id"], "artifact-id"),
+                                           "PACKAGE_SHA256": given % (upload["id"], "artifact-digest")})
         for step in (verify, libraries):
-            self.assertEqual(step["working-directory"], download["with"]["path"])
+            self.assertEqual(step["working-directory"], "${{ runner.temp }}/verify")
             self.assertEqual(step["env"], {"ARTIFACT": upload["with"]["name"]})
-        self.assertFalse([s for s in steps[-5:] if "if" in s or "continue-on-error" in s])
-        for step in steps[:-5]:
+        self.assertFalse([s for s in steps[-4:] if "if" in s or "continue-on-error" in s])
+        for step in steps[:-4]:
             self.assertNotIn("$RUNNER_TEMP/verify", step.get("run", ""))
+        # nothing asks for the package by name, which fails when the store does not list it yet (#1456)
+        self.assertFalse([s for job in self.jobs.values() for s in job["steps"] if "download-artifact" in s.get("uses", "")])
 
     def test_a_tag_repeats_the_same_check_on_a_fresh_runner(self):
         job = self.jobs["verify"]
@@ -274,8 +362,18 @@ class WorkflowTests(unittest.TestCase):
         download, verify = job["steps"]  # and no checkout
         artifact = "${{ needs.build.outputs.artifact }}"
         self.assertEqual(self.jobs["build"]["outputs"]["artifact"], "${{ steps.version.outputs.artifact }}")
-        self.assertEqual(download["with"], {"name": artifact, "path": "dist"})
-        self.assertEqual((verify["working-directory"], verify["env"]), ("dist", {"ARTIFACT": artifact}))
+        outputs = self.jobs["build"]["outputs"]
+        self.assertEqual({k: outputs[k] for k in ("package-id", "package-sha256")},
+                         {"package-id": "${{ steps.upload.outputs.artifact-id }}",
+                          "package-sha256": "${{ steps.upload.outputs.artifact-digest }}"})
+        for step in (download, self.jobs["release"]["steps"][0]):
+            self.assertEqual(step["run"], self.step("build", "Download the package into an empty directory")["run"])
+            self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}",
+                                           "PACKAGE_ID": "${{ needs.build.outputs.package-id }}",
+                                           "PACKAGE_SHA256": "${{ needs.build.outputs.package-sha256 }}"})
+        directory = "${{ runner.temp }}/verify"
+        self.assertEqual((verify["working-directory"], verify["env"]), (directory, {"ARTIFACT": artifact}))
+        self.assertEqual(self.jobs["release"]["steps"][1]["working-directory"], directory)
         script = self.step("build", "Checksum, contents, and the binary runs")["run"]
         self.assertEqual(verify["run"], script)
         for word in ("${{", "sudo", "GITHUB_", "RUNNER_", "../"):
@@ -297,13 +395,119 @@ class WorkflowTests(unittest.TestCase):
         for workflow in (self.workflow, self.quick):
             self.assertEqual(workflow["permissions"], {"contents": "read"})
         self.assertFalse(self.jobs.keys() & self.quick["jobs"].keys())
+        permissions = {"build": {"contents": "read", "actions": "read"}, "verify": {"actions": "read"},
+                       "release": {"contents": "write", "actions": "read"}}
         for name, job in {**self.jobs, **self.quick["jobs"]}.items():
             self.assertEqual(job["runs-on"], "ubuntu-24.04", name)
-            self.assertEqual(job.get("permissions"), {"contents": "write"} if name == "release" else None, name)
+            self.assertEqual(job.get("permissions"), permissions.get(name), name)
             self.assertNotIn("continue-on-error", job)
             for step in job["steps"]:
                 if "secrets." in str(step):
                     self.assertEqual(step.get("if"), TRUSTED_ONLY, label(step))
+
+
+@unittest.skipIf(yaml is None, "needs PyYAML")
+class PackageDownloadTests(unittest.TestCase):
+    """The script that takes the package out of the artifact store, run as the runner does, with a stand-in for curl."""
+
+    ID = "18230344080"
+    CURL = """#!/bin/bash
+printf '%s\\n' "$*" >> "$STORE/calls"
+answer=$(sed -n "$(wc -l < "$STORE/calls")p" "$STORE/answers")
+while [[ $1 != -o ]]; do shift; done
+case $answer in
+  200) cp "$STORE/package.zip" "$2" ;;
+  cut) head -c 40 "$STORE/package.zip" > "$2"; printf 200; exit 18 ;;
+  none) printf 000; exit 6 ;;
+  *) echo '{"message": "no package"}' > "$2" ;;
+esac
+printf '%s' "$answer"
+"""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.script = {label(s): s for s in load()["jobs"]["build"]["steps"]}["Download the package into an empty directory"]["run"]
+        for name, text in (("curl", self.CURL), ("sleep", '#!/bin/sh\necho "$1" >> "$STORE/pauses"\n')):
+            (self.root / name).write_text(text)
+            (self.root / name).chmod(0o755)
+        with zipfile.ZipFile(self.root / "package.zip", "w") as package:
+            package.writestr("g.tar.gz", "the archive")
+        self.digest = hashlib.sha256((self.root / "package.zip").read_bytes()).hexdigest()
+
+    def download(self, answers, **env):
+        """The exit code, the output, how often the store was asked and the pauses. Each call starts on a new runner."""
+        shutil.rmtree(self.root / "temp", ignore_errors=True)
+        (self.root / "temp").mkdir()
+        (self.root / "answers").write_text("".join(f"{a}\n" for a in answers))
+        for name in ("calls", "pauses"):
+            (self.root / name).write_text("")
+        env = {"PATH": f"{self.root}:{os.defpath}", "STORE": str(self.root), "RUNNER_TEMP": str(self.root / "temp"),
+               "GITHUB_API_URL": "https://api.example", "GITHUB_REPOSITORY": REPO, "GH_TOKEN": "secret",
+               "PACKAGE_ID": self.ID, "PACKAGE_SHA256": self.digest, **env}
+        done = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", self.script], cwd=self.root, env=env,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
+        self.assertNotIn("secret", done.stdout)
+        calls = (self.root / "calls").read_text().splitlines()
+        return done.returncode, done.stdout, len(calls), [int(p) for p in (self.root / "pauses").read_text().split()]
+
+    def files(self):
+        folder = self.root / "temp/verify"
+        return {p.name: p.read_text() for p in folder.iterdir()} if folder.exists() else {}
+
+    def test_the_exact_upload_is_asked_for_once_when_it_is_there(self):
+        code, output, calls, pauses = self.download(["200"])
+        self.assertEqual((code, calls, pauses), (0, 1, []), output)
+        self.assertEqual(self.files(), {"g.tar.gz": "the archive"})  # and nothing of the download itself
+        self.assertTrue((self.root / "calls").read_text().endswith(f" https://api.example/repos/{REPO}/actions/artifacts/{self.ID}/zip\n"))
+
+    def test_an_answer_that_can_change_is_asked_for_again(self):
+        for answers in (["404", "200"], ["404"] * 5 + ["200"], ["429", "503", "200"], ["none", "200"], ["cut", "200"]):
+            with self.subTest(answers=answers):
+                code, output, calls, _ = self.download(answers)
+                self.assertEqual((code, calls), (0, len(answers)), output)
+                self.assertEqual(self.files(), {"g.tar.gz": "the archive"})
+
+    def test_a_package_that_stays_away_fails_after_a_minute(self):
+        for answer in ("404", "500", "none", "cut"):
+            with self.subTest(answer=answer):
+                code, output, calls, pauses = self.download([answer] * 20)
+                self.assertEqual((code, calls, pauses), (1, 6, [2, 4, 8, 16, 30]), output)
+                self.assertIn(f"::error::artifact {self.ID} cannot be downloaded", output)
+                self.assertEqual(self.files(), {})
+
+    def test_a_refusal_and_an_expired_package_fail_at_once(self):
+        for answer in ("401", "403", "410", "204"):
+            with self.subTest(answer=answer):
+                code, output, calls, _ = self.download([answer, "200"])
+                self.assertEqual((code, calls), (1, 1), output)
+                self.assertEqual(self.files(), {})
+
+    def test_another_or_a_damaged_package_fails_at_once_and_is_not_unpacked(self):
+        with zipfile.ZipFile(self.root / "package.zip", "a") as package:  # a sound package, but not the uploaded one
+            package.writestr("other", "x")
+        for damage in (b"", b"!"):
+            with self.subTest(damage=damage):
+                with open(self.root / "package.zip", "ab") as file:
+                    file.write(damage)
+                code, output, calls, _ = self.download(["200", "200"])
+                self.assertEqual((code, calls), (1, 1), output)
+                self.assertIn("is not the package that was uploaded", output)
+                self.assertEqual(self.files(), {})
+
+    def test_an_upload_without_id_or_digest_is_not_asked_for(self):
+        for env in ({"PACKAGE_ID": ""}, {"PACKAGE_ID": "1/../2"}, {"PACKAGE_SHA256": ""}, {"PACKAGE_SHA256": "0" * 63}):
+            with self.subTest(env=env):
+                code, output, calls, _ = self.download(["200"], **env)
+                self.assertEqual((code, calls), (1, 0), output)
+                self.assertIn("::error::the upload gave no artifact ID and SHA-256", output)
+
+    def test_a_used_directory_fails(self):
+        self.script = 'mkdir "$RUNNER_TEMP/verify"\n' + self.script
+        code, output, calls, _ = self.download(["200"])
+        self.assertNotEqual(code, 0, output)
+        self.assertEqual(calls, 0)
 
 
 @unittest.skipIf(yaml is None, "needs PyYAML")

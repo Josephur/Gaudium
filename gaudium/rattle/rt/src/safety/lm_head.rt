@@ -1,0 +1,103 @@
+//! Which format the output layer of a load gets, or why the load is refused, and the bytes that a program takes for rows
+//! of the output layer, as `gaudium_decisions::lm_head` decides them.
+//!
+//! The four flags are what the caller says of the model and the request. That they are true of the checkpoint is not
+//! proved here, and neither is that the caller takes the bytes it is told.
+#![dialect(Rust)]
+use super::snapshot_mem::kv_row_bytes;
+use super::{num, Num};
+
+// The plans, in the order of `LmHeadPlan`.
+pub(crate) const BF16: u8 = 0;
+pub(crate) const FP8: u8 = 1;
+/// The embedding table is the output matrix.
+pub(crate) const REFUSE_TIED: u8 = 2;
+/// The engine family builds no FP8 output layer.
+pub(crate) const REFUSE_FAMILY: u8 = 3;
+/// The trunk runs BF16 weights.
+pub(crate) const REFUSE_TRUNK: u8 = 4;
+
+/// `lm_head_plan`: what a load gets that does or does not ask for the FP8 output matrix (`requested`). The first reason
+/// that holds is the one it is refused for: `tied`, then the family, then the trunk.
+pub(crate) fn plan(requested: bool, tied: bool, family_ok: bool, trunk_fp8: bool) -> u8
+    ensures a_plan { result ≤ 4 }
+    ensures not_asked_for { requested ≡ false → result ≡ 0 }
+    ensures tied_first { requested ≡ true → tied ≡ true → result ≡ 2 }
+    ensures then_the_family { requested ≡ true → tied ≡ false → family_ok ≡ false → result ≡ 3 }
+    ensures then_the_trunk { requested ≡ true → tied ≡ false → family_ok ≡ true → trunk_fp8 ≡ false → result ≡ 4 }
+    ensures whenever_it_can { requested ≡ true → tied ≡ false → family_ok ≡ true → trunk_fp8 ≡ true → result ≡ 1 }
+    ensures bf16_only_unasked { result ≡ 0 → requested ≡ false }
+    ensures fp8_only_where_it_can {
+        result ≡ 1 → (requested ≡ true) × (tied ≡ false) × (family_ok ≡ true) × (trunk_fp8 ≡ true)
+    }
+    ensures refused_for_a_reason {
+        2 ≤ result → (requested ≡ true) × ((tied ≡ true) ⊎ (family_ok ≡ false) ⊎ (trunk_fp8 ≡ false))
+    }
+{
+    if !requested {
+        return BF16;
+    }
+    if tied {
+        return REFUSE_TIED;
+    }
+    if !family_ok {
+        return REFUSE_FAMILY;
+    }
+    if trunk_fp8 { FP8 } else { REFUSE_TRUNK }
+}
+
+/// `lm_head_is_fp8`: whether the FP8 codes replace the BF16 output matrix on the card.
+pub(crate) fn is_fp8(plan: u8) -> bool
+    ensures only_fp8 { result ≡ true → plan ≡ 1 }
+    ensures fp8 { plan ≡ 1 → result ≡ true }
+{
+    plan == FP8
+}
+
+/// `lm_head_refused`: whether the load ends. A number that is no plan is refused too.
+pub(crate) fn refused(plan: u8) -> bool
+    ensures only_refusals { result ≡ true → 2 ≤ plan }
+    ensures every_refusal { 2 ≤ plan → result ≡ true }
+{
+    plan >= REFUSE_TIED
+}
+
+/// `row_scratch`: the bytes that `rows` rows of `width` elements of `element` bytes take in a program that keeps them
+/// (`needed`), and 0 in one that does not.
+pub(crate) fn row_scratch(rows: u64, width: u64, element: u64, needed: bool) -> Option<u64>
+    ensures unused { needed ≡ false → result ≡ Some 0 }
+    ensures exact { (n : ℕ) → result ≡ Some n → needed ≡ true → n ≡ rows * width * element }
+    ensures not_empty { (n : ℕ) → result ≡ Some n → needed ≡ true → 0 < n }
+    ensures none_only_when_needed { result ≡ None → needed ≡ true }
+    ensures none { result ≡ None → 0 < rows * width * element → 18446744073709551615 < rows * width * element }
+    ensures whenever_it_fits {
+        needed ≡ true → 0 < rows * width * element → rows * width * element ≤ 18446744073709551615 →
+        result ≡ Some (rows * width * element)
+    }
+{
+    if !needed {
+        return Some(0);
+    }
+    let Some(bytes) = kv_row_bytes(rows, width, element) else { return None };
+    if bytes == 0 { None } else { Some(bytes) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lm_head_plan(requested: bool, tied: bool, family_ok: bool, trunk_fp8: bool) -> u8 {
+    plan(requested, tied, family_ok, trunk_fp8)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lm_head_is_fp8(plan: u8) -> bool {
+    is_fp8(plan)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lm_head_refused(plan: u8) -> bool {
+    refused(plan)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_lm_head_row_scratch(rows: u64, width: u64, element: u64, needed: bool) -> Num {
+    num(row_scratch(rows, width, element, needed))
+}

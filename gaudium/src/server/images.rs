@@ -8,9 +8,9 @@ use crate::engine::{
 };
 use crate::json::{parse_json_bytes, quote_json, JsonValue as J};
 
-use crate::engine::qwen_image::{Observation, Prepared, ResidentSession};
+use crate::engine::qwen_image::{outcome, Observation, Prepared, ResidentSession, CANCELLED};
 use card_queue::CardQueue;
-use std::sync::mpsc;
+use std::sync::{atomic::AtomicUsize, mpsc, OnceLock};
 mod lanes;
 type Cancel = Arc<dyn Fn() -> bool + Send + Sync>;
 fn watch_client(watch: Conn) -> Cancel {
@@ -105,46 +105,350 @@ impl Worker {
         r: Request,
         p: Prepared,
         watch: Conn,
-        mut progress: impl FnMut(usize, usize, Option<Observation>) -> Result<(), String>,
+        ending: Arc<Ending>,
+        observe: impl Fn(usize, Option<Observation>) -> Result<(), String> + Send + 'static,
+        progress: impl FnMut(usize, usize) -> Result<(), String>,
     ) -> Result<Vec<u8>, String> {
-        enum Event {
-            Step(usize, usize, Option<Observation>),
-            End(Result<Vec<u8>, String>),
-        }
         let (events, rx) = mpsc::sync_channel(0);
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
+        let owner = ending.clone();
         self.jobs
             .send(Job::Single(Box::new(move |s| {
-                let result = s.render(
-                    &r,
-                    p,
-                    &|| {
-                        stop.load(Ordering::Acquire)
-                            || watch.peer_closed()
-                            || crate::signals::term_requested()
-                    },
-                    |i, n, sample| {
-                        events
-                            .send(Event::Step(i, n, sample))
-                            .map_err(|_| "image client left".to_string())
-                    },
-                );
-                let _ = events.send(Event::End(result));
+                own(&owner, || watch.peer_closed(), observe, events, |cancel, progress| {
+                    s.render(&r, p, cancel, progress)
+                })
             })))
             .map_err(|_| "image worker lost")?;
-        for event in rx {
-            match event {
-                Event::End(result) => return result,
-                Event::Step(i, n, sample) => {
-                    if let Err(e) = progress(i, n, sample) {
-                        stopped.store(true, Ordering::Release);
-                        return Err(e);
-                    }
+        follow(rx, &ending, progress)
+    }
+}
+
+enum Event {
+    Step(usize, usize),
+    End(Result<Vec<u8>, String>),
+}
+
+/// One render on the thread that owns the card, from its first look at the client to its last line.
+fn own(
+    ending: &Ending,
+    left: impl Fn() -> bool + Sync,
+    observe: impl Fn(usize, Option<Observation>) -> Result<(), String>,
+    events: mpsc::SyncSender<Event>,
+    render: impl FnOnce(
+        &(dyn Fn() -> bool + Sync),
+        &mut dyn FnMut(usize, usize, Option<Observation>) -> Result<(), String>,
+    ) -> Result<Vec<u8>, String>,
+) {
+    let result = render(&|| ending.stop.asked(&left), &mut |i, n, sample| {
+        observe(i, sample)?;
+        ending.step(i);
+        // The thread that writes the reply ended first. It recorded why.
+        events
+            .send(Event::Step(i, n))
+            .map_err(|_| CANCELLED.to_string())
+    });
+    ending.log(&result);
+    let _ = events.send(Event::End(result));
+}
+
+/// The same render on the thread that writes the reply.
+fn follow(
+    rx: mpsc::Receiver<Event>,
+    ending: &Ending,
+    mut progress: impl FnMut(usize, usize) -> Result<(), String>,
+) -> Result<Vec<u8>, String> {
+    for event in &rx {
+        match event {
+            Event::End(result) => return result,
+            Event::Step(i, n) => {
+                if let Err(e) = progress(i, n) {
+                    // Before the receiver goes, because the owner may notice that first.
+                    ending.stop.give_up();
+                    return Err(e);
                 }
             }
         }
-        Err("image worker ended without a reply".into())
+    }
+    Err("image worker ended without a reply".into())
+}
+
+/// Publishes what a watched step showed. The owner of the card calls it, so an error is the end of
+/// the request and is not taken for a client that leaves at the same time.
+fn observe(
+    sample: Option<Observation>,
+    run: &str,
+    alias: &str,
+    precision: &str,
+    step: usize,
+) -> Result<(), String> {
+    if let Some(sample) = sample {
+        crate::observatory::publish(sample.record(run, alias, precision, step)?)?;
+    }
+    Ok(())
+}
+
+/// Why a request ends early: the first reason that was seen. Nothing that happens while it cleans
+/// up changes it.
+struct Stop {
+    why: OnceLock<&'static str>,
+    shutdown: fn() -> bool,
+}
+
+impl Stop {
+    fn new(shutdown: fn() -> bool) -> Self {
+        Self {
+            why: OnceLock::new(),
+            shutdown,
+        }
+    }
+    /// Looks for a reason to stop, and from the first one on says yes.
+    // TODO(proof #1217): the recorded reason never changes, and a client is the reason only if no shutdown was asked for before it was seen to leave.
+    fn asked(&self, left: impl FnOnce() -> bool) -> bool {
+        if self.why.get().is_none() {
+            // In this order. A shutdown that is not there now came after the client left.
+            let left = left();
+            if (self.shutdown)() {
+                let _ = self.why.set("shutdown");
+            } else if left {
+                let _ = self.why.set("client-cancelled");
+            }
+        }
+        self.why.get().is_some()
+    }
+    /// Stops the request for any other reason, unless it already has one.
+    fn give_up(&self) {
+        let _ = self.why.set("stopped");
+    }
+    /// How a request with this result ended, and for a cancelled one why. A picture or a device
+    /// error stays one, whoever left.
+    fn outcome<T>(&self, result: &Result<T, String>) -> &'static str {
+        match outcome(result) {
+            "cancelled" => self.why.get().copied().unwrap_or("stopped"),
+            other => other,
+        }
+    }
+}
+
+/// How the thread that owns the card finished one request.
+struct Ending {
+    request: String,
+    done: AtomicUsize,
+    total: usize,
+    stop: Arc<Stop>,
+}
+
+#[cfg(test)]
+pub(super) static ENDINGS: Mutex<Vec<String>> = Mutex::new(vec![]);
+
+impl Ending {
+    fn new(run: &str, model: &str, request: &Request, total: usize, stop: Arc<Stop>) -> Self {
+        Self {
+            request: format!("run={run} model={} {}", quote_json(model), request.label()),
+            done: AtomicUsize::new(0),
+            total,
+            stop,
+        }
+    }
+    fn step(&self, n: usize) {
+        self.done.store(n, Ordering::Relaxed);
+    }
+    fn line(&self, result: &Result<Vec<u8>, String>) -> String {
+        format!(
+            "image request {} steps={}/{} ended={}",
+            self.request,
+            self.done.load(Ordering::Relaxed),
+            self.total,
+            self.stop.outcome(result)
+        )
+    }
+    /// The one terminal line of a request that reached the card's owner. It tells what was
+    /// recorded when the request was stopped, and does not look at the client again.
+    fn log(&self, result: &Result<Vec<u8>, String>) {
+        let line = self.line(result);
+        crate::log_behind!("{line}");
+        #[cfg(test)]
+        ENDINGS.lock().unwrap().push(line);
+    }
+}
+
+#[test]
+fn the_first_reason_to_stop_a_request_is_the_one_that_is_told() {
+    let told = |stop: &Stop| {
+        // A client that leaves does not turn a device error or a finished picture into a cancellation.
+        assert_eq!(stop.outcome::<()>(&Err("queue timeout".into())), "error");
+        assert_eq!(stop.outcome(&Ok(())), "complete");
+        stop.outcome::<()>(&Err(CANCELLED.into()))
+    };
+    let (up, down): (fn() -> bool, fn() -> bool) = (|| false, || true);
+
+    let stop = Stop::new(up);
+    assert!(!stop.asked(|| false));
+    assert_eq!(told(&stop), "stopped");
+    assert!(stop.asked(|| true));
+    // What comes later is no reason any more.
+    let stop = Stop { shutdown: down, ..stop };
+    stop.give_up();
+    assert!(stop.asked(|| false));
+    assert_eq!(told(&stop), "client-cancelled");
+
+    // The shutdown stops it, and the client leaves while it cleans up.
+    let stop = Stop::new(down);
+    assert!(stop.asked(|| false));
+    assert!(stop.asked(|| true));
+    assert_eq!(told(&stop), "shutdown");
+    // Both are there at the first look, so nothing shows that the client was first.
+    let stop = Stop::new(down);
+    assert!(stop.asked(|| true));
+    assert_eq!(told(&stop), "shutdown");
+
+    // A stalled reply ends the request, and the client leaves after that.
+    let stop = Stop::new(up);
+    stop.give_up();
+    assert!(stop.asked(|| true));
+    assert_eq!(told(&stop), "stopped");
+}
+
+/// The dashboard and the server's line tell the same end of a render on one lane, from its result.
+/// What stops the request after a failure changes neither.
+#[test]
+fn one_lane_ends_as_its_result_says_whatever_stops_it_later() {
+    use crate::engine::qwen_image::host::one_lane;
+    use std::sync::atomic::AtomicU8;
+    const CLIENT: u8 = 1;
+    const SHUTDOWN: u8 = 2;
+    static NOW: AtomicU8 = AtomicU8::new(0);
+    let is = |what: u8| NOW.load(Ordering::Acquire) == what;
+    let down: fn() -> bool = || NOW.load(Ordering::Acquire) == SHUTDOWN;
+    let request = parse(false, "", br#"{"prompt":"red","size":"256x256","seed":5}"#)
+        .unwrap()
+        .request;
+    let root = crate::engine::test_dir::TestDir::new("image_one_lane");
+    let live = crate::live_report::LiveReporter::in_dir(&*root, "engine", "test", "engine", false);
+    // What goes wrong in the render itself, if anything.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        Nothing,
+        /// The observation of step 2 cannot be published.
+        Observation,
+        /// The program of a prompt projection cannot be released.
+        Projection,
+        /// The kept programs cannot be released at the end.
+        Release,
+    }
+    use Fault::*;
+    // What happens, and when: `Prompt` before the prompt, `Dispatch` between the preparation and the
+    // start of its projection, `At(n)` at the look before step n, `Reader` while the reply writes
+    // step 2, `Late` once the render has failed or painted its last step.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum When {
+        Never,
+        Prompt,
+        Dispatch,
+        At(usize),
+        Reader,
+        Late,
+    }
+    use When::*;
+    for (case, (fault, what, when, dashboard, line)) in [
+        (Nothing, 0, Never, "complete", "3/3 ended=complete"),
+        (Observation, 0, Never, "error", "1/3 ended=error"),
+        (Observation, CLIENT, Late, "error", "1/3 ended=error"),
+        (Observation, SHUTDOWN, Late, "error", "1/3 ended=error"),
+        (Release, 0, Never, "error", "3/3 ended=error"),
+        (Release, CLIENT, Late, "error", "3/3 ended=error"),
+        (Release, SHUTDOWN, Late, "error", "3/3 ended=error"),
+        (Release, CLIENT, At(2), "error", "1/3 ended=error"),
+        (Nothing, CLIENT, At(2), "cancelled", "1/3 ended=client-cancelled"),
+        (Nothing, SHUTDOWN, At(2), "cancelled", "1/3 ended=shutdown"),
+        (Nothing, CLIENT, At(1), "cancelled", "0/3 ended=client-cancelled"),
+        // The reply ends while the owner is in step 3, which then finds that nobody listens any more.
+        (Nothing, CLIENT, Reader, "cancelled", "3/3 ended=client-cancelled"),
+        (Nothing, 0, Reader, "cancelled", "3/3 ended=stopped"),
+        // A picture that is done stays complete.
+        (Nothing, CLIENT, Late, "complete", "3/3 ended=complete"),
+        (Nothing, CLIENT, Dispatch, "cancelled", "0/3 ended=client-cancelled"),
+        (Nothing, SHUTDOWN, Dispatch, "cancelled", "0/3 ended=shutdown"),
+        (Projection, 0, Never, "error", "0/3 ended=error"),
+        (Projection, CLIENT, Dispatch, "error", "0/3 ended=error"),
+        (Projection, SHUTDOWN, Dispatch, "error", "0/3 ended=error"),
+        // A client that leaves before the prompt never comes to it.
+        (Nothing, CLIENT, Prompt, "cancelled", "0/3 ended=client-cancelled"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        NOW.store(0, Ordering::Release);
+        let run = format!("one-lane-{case}");
+        let stop = Arc::new(Stop::new(down));
+        let ending = Ending::new(&run, "quick", &request, 3, stop.clone());
+        let (events, rx) = mpsc::sync_channel(0);
+        let looks = AtomicUsize::new(0);
+        let left = || {
+            let now = match looks.fetch_add(1, Ordering::AcqRel) {
+                0 => Prompt,
+                1 => Dispatch,
+                n => At(n - 1),
+            };
+            if when == now {
+                NOW.store(what, Ordering::Release);
+            }
+            is(CLIENT)
+        };
+        let (entered, in_step) = mpsc::channel();
+        let (gone, reader) = mpsc::channel::<()>();
+        let watched = move |step, sample| {
+            if when == Reader && step == 3 {
+                entered.send(()).unwrap();
+                let _ = reader.recv_timeout(Duration::from_secs(10));
+            }
+            let result = observe(sample, "one-lane", "quick", "bf16", step);
+            if result.is_err() && when == Late {
+                NOW.store(what, Ordering::Release);
+            }
+            result
+        };
+        let result = thread::scope(|scope| {
+            let (live, ending) = (&live, &ending);
+            scope.spawn(move || {
+                own(ending, left, watched, events, |cancel, progress| {
+                    let late = |e: Result<(), String>| {
+                        // The programs are released after the last look of the render.
+                        if when == Late {
+                            NOW.store(what, Ordering::Release);
+                        }
+                        e
+                    };
+                    let invalid = (fault == Observation).then_some(2);
+                    let release = match fault {
+                        Release => Err("release: queue timeout".to_string()),
+                        _ => Ok(()),
+                    };
+                    let look = || cancel();
+                    one_lane(live, invalid, fault == Projection, || late(release), &look, progress)
+                })
+            });
+            let result = follow(rx, ending, |step, _| {
+                if when == Reader && step == 2 {
+                    in_step.recv_timeout(Duration::from_secs(10)).unwrap();
+                    NOW.store(what, Ordering::Release);
+                    stop.asked(|| is(CLIENT));
+                    return Err("broken pipe".into());
+                }
+                Ok(())
+            });
+            drop(gone);
+            result
+        });
+        let case = format!("{case}: {fault:?} {what} {when:?} {result:?}");
+        assert_eq!(result.is_ok(), dashboard == "complete", "{case}");
+        // After the late stop, as the old question would have been asked.
+        assert!(when != Late || stop.asked(|| is(CLIENT)), "{case}");
+        live.flush_for_test();
+        let text = std::fs::read_to_string(live.path().unwrap()).unwrap();
+        let record = parse_json_bytes(text.as_bytes()).unwrap();
+        assert_eq!(record.get("outcome").unwrap().as_str(), Some(dashboard), "{case}");
+        let lines = ENDINGS.lock().unwrap();
+        let mine: Vec<_> = lines.iter().filter(|l| l.contains(&format!("run={run} "))).collect();
+        assert!(mine.len() == 1 && mine[0].ends_with(line), "{case}: {mine:?}");
     }
 }
 
@@ -165,6 +469,8 @@ pub(super) struct Service {
     operation: Mutex<()>,
     loaded: Mutex<Option<String>>,
     failed: Arc<AtomicBool>,
+    /// Whether the process was asked to end.
+    shutdown: fn() -> bool,
     slot: lanes::Slots,
     pending: lanes::Pending,
     #[cfg(test)]
@@ -217,12 +523,15 @@ impl Service {
                 || opts.draft_model.is_some()
                 || opts.draft_beside.is_some()
                 || opts.draft_lookup.is_some()
+                || opts.draft_tokens.is_some()
                 || opts.draft_fp8.is_some()
+                || opts.draft_head.is_some()
                 || opts.own_mtp
                 || opts.kv_dtype.is_some()
                 || opts.kv_fp8_values.is_some()
                 || opts.kv_scales.is_some()
                 || opts.lm_head.is_some()
+                || opts.parts != Default::default()
                 || opts.max_ctx.is_some()
                 || opts.fp8_act.is_some()
                 || opts.fp8_cache.is_some()
@@ -232,6 +541,7 @@ impl Service {
                 || opts.embed_batch.is_some()
                 || opts.moe_form.is_some()
                 || opts.ple_tier.is_some()
+                || opts.prefix_cache.is_some()
                 || opts.switch_hold_secs.is_some()
                 || opts.effort_levels.is_some()
                 || opts.moe_cache_mb != 0
@@ -268,6 +578,7 @@ impl Service {
             operation: Mutex::default(),
             loaded: Mutex::default(),
             failed: Arc::default(),
+            shutdown: crate::signals::term_requested,
             slot: Default::default(),
             pending: Default::default(),
             #[cfg(test)]
@@ -675,7 +986,7 @@ impl Service {
         let _want = card.map(CardQueue::want);
         let _op = loop {
             if cancelled() {
-                return Err("image request cancelled".into());
+                return Err(CANCELLED.into());
             }
             if let Some(c) = card {
                 c.wait_turn(&cancelled)?;
@@ -689,7 +1000,7 @@ impl Service {
             }
         };
         if cancelled() {
-            return Err("image request cancelled".into());
+            return Err(CANCELLED.into());
         }
         if let Some(a) = app {
             let slot = a.slot.lock().unwrap();
@@ -714,7 +1025,7 @@ impl Service {
                 {
                     q.released_engine("image switch cancelled");
                 }
-                return Err("image request cancelled".into());
+                return Err(CANCELLED.into());
             }
             if current.as_ref().is_none_or(|w| w.id != id) {
                 self.drain(&mut current)?;
@@ -829,15 +1140,18 @@ impl Service {
         }
         let run = crate::observatory::new_id();
         let slot = self.slot.start(0, &run, id, steps);
+        let stop = Arc::new(Stop::new(self.shutdown));
+        let ending = Arc::new(Ending::new(&run, id, &request, steps, stop.clone()));
+        let (alias, precision) = (id.to_owned(), m.precision());
+        let watched = move |step, sample| observe(sample, &run, &alias, precision, step);
         let result = self.execute(app, id, &watch, |w| {
-            w.run(request, prepared, client, |step, total, observation| {
-                if let Some(sample) = observation {
-                    let frame = sample.record(&run, id, m.precision(), step)?;
-                    crate::observatory::publish(frame)?;
-                }
+            w.run(request, prepared, client, ending, watched, |step, total| {
                 slot.publish(step);
                 if stream {
-                    Self::progress(io, step, total)?;
+                    if let Err(e) = Self::progress(io, step, total) {
+                        stop.asked(|| io.peer_closed());
+                        return Err(e);
+                    }
                 }
                 Ok(())
             })
@@ -937,6 +1251,12 @@ impl Service {
     pub(super) fn contains(&self, id: &str) -> bool {
         self.models.contains_key(id)
     }
+    /// Lets a test ask one service to end without a signal to the whole process.
+    #[cfg(test)]
+    pub(super) fn shutdown_by(&mut self, shutdown: fn() -> bool) {
+        self.shutdown = shutdown;
+    }
+
     pub(super) fn resident(&self) -> bool {
         self.loaded.lock().unwrap().is_some()
     }

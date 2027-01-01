@@ -1,0 +1,77 @@
+{
+ "seed": 11,
+ "vocab": 50000,
+ "checks": [],
+ "vectors": {},
+ "long": {},
+ "rates": [
+  {
+   "clients": 1,
+   "tokens": 48,
+   "requests": 160,
+   "texts_per_s": [
+    100.8,
+    100.5,
+    100.4,
+    101.8,
+    102.0
+   ],
+   "median_texts_per_s": 100.8,
+   "median_ms": 9.8,
+   "p95_ms": 10.2
+  },
+  {
+   "clients": 4,
+   "tokens": 48,
+   "requests": 160,
+   "texts_per_s": [
+    107.2,
+    107.5,
+    107.1,
+    105.6,
+    107.4
+   ],
+   "median_texts_per_s": 107.2,
+   "median_ms": 37.2,
+   "p95_ms": 38.3
+  },
+  {
+   "clients": 16,
+   "tokens": 48,
+   "requests": 160,
+   "texts_per_s": [
+    104.7,
+    105.9,
+    105.1,
+    105.4,
+    105.0
+   ],
+   "median_texts_per_s": 105.1,
+   "median_ms": 152.0,
+   "p95_ms": 153.4
+  }
+ ],
+ "plan": {
+  "context": {
+   "total": 65536,
+   "slots": 1,
+   "per_slot": 65536
+  },
+  "precision": "fp8",
+  "on_disk": "GGUF Q8_0",
+  "formats": {
+   "weights": "FP8 matrices, BF16 embedding and readout (requantised from GGUF Q8_0 on disk)",
+   "disk": "GGUF Q8_0",
+   "kv": "BF16"
+  },
+  "hbm_gb": {
+   "weights": 8.922,
+   "kv": 9.664,
+   "state": 0.0,
+   "scratch": 4.467,
+   "workspace": 0.062
+  },
+  "build": "gaudium-rust 0.0.3 (f3f465406f2b, OpenRattle, unproved link)"
+ },
+ "passed": true
+}

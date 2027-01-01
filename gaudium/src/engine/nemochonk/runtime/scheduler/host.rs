@@ -29,7 +29,7 @@ use crate::engine::shared::prefix_cache::FileStats;
 use crate::engine::shared::tier_report::{Tier, TierFacts, TierReport};
 use crate::live_report::LiveReporter;
 use crate::prompt_store::{Config, Key, Store};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use std::sync::Arc;
 use std::time::Duration;
 

@@ -1,164 +1,19 @@
-//! Wrappers for HPU device, Synapse recipe, MoE expert slot, request,
+//! Wrappers for MoE expert slot, request,
 //! multi-lane gate, and single-resident model router lifecycles.
 //!
 //! Every transition delegates directly to `gaudium/decisions/src/lifecycle.rs`.
 
 use crate::decisions::{
-    be_is_card_released, dev_can_alloc, dev_can_dma, dev_can_launch, dev_drain, dev_step,
-    lane_can_admit, recipe_bind_shared_ws, recipe_bind_ws, recipe_can_launch, recipe_step,
+    be_is_card_released, lane_can_admit,
     req_cancel, req_is_terminal, req_step, router_can_switch, slot_begin_fill, slot_begin_retire,
     slot_is_readable, slot_is_writable, slot_mark_loaded, slot_publish, slot_quiesce,
-    slot_rollback_retire, slot_set_retire_epoch, slot_take, BackendState, DevEvent, DevState, RecipeEvent,
-    RecipeState, ReqEvent, ReqState, SlotState,
+    slot_rollback_retire, slot_set_retire_epoch, slot_take, BackendState, ReqEvent, ReqState, SlotState,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LifecycleError {
-    InvalidDeviceTransition { from: DevState, event: DevEvent },
-    DeviceAllocDisallowed(DevState),
-    DeviceDmaDisallowed(DevState),
-    DeviceLaunchDisallowed(DevState),
-    RecipeWorkspaceFailed { ws_need: u64, pool_size: u64 },
-    RecipeLaunchDisallowed(RecipeState),
     InvalidSlotTransition { from: SlotState, op: &'static str },
     InvalidRequestTransition { from: ReqState, event: ReqEvent },
-}
-
-/// Checked HPU device lifecycle guard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeviceGuard {
-    state: DevState,
-}
-
-impl Default for DeviceGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl DeviceGuard {
-    pub const fn new() -> Self {
-        Self {
-            state: DevState::DevUninit,
-        }
-    }
-
-    pub const fn state(&self) -> DevState {
-        self.state
-    }
-
-    pub fn transition(&mut self, event: DevEvent) -> Result<DevState, LifecycleError> {
-        let next = dev_step(self.state, event);
-        if next == self.state && self.state != DevState::DevClosed {
-            return Err(LifecycleError::InvalidDeviceTransition {
-                from: self.state,
-                event,
-            });
-        }
-        self.state = next;
-        Ok(next)
-    }
-
-    pub fn emergency_drain(&mut self) -> DevState {
-        self.state = dev_drain(self.state);
-        self.state
-    }
-
-    pub fn check_alloc(&self) -> Result<(), LifecycleError> {
-        if dev_can_alloc(self.state) {
-            Ok(())
-        } else {
-            Err(LifecycleError::DeviceAllocDisallowed(self.state))
-        }
-    }
-
-    pub fn check_dma(&self) -> Result<(), LifecycleError> {
-        if dev_can_dma(self.state) {
-            Ok(())
-        } else {
-            Err(LifecycleError::DeviceDmaDisallowed(self.state))
-        }
-    }
-
-    pub fn check_launch(&self) -> Result<(), LifecycleError> {
-        if dev_can_launch(self.state) {
-            Ok(())
-        } else {
-            Err(LifecycleError::DeviceLaunchDisallowed(self.state))
-        }
-    }
-}
-
-/// Checked Synapse recipe lifecycle guard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RecipeGuard {
-    state: RecipeState,
-}
-
-impl Default for RecipeGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl RecipeGuard {
-    pub const fn new() -> Self {
-        Self {
-            state: RecipeState::RecBuilding,
-        }
-    }
-
-    pub const fn state(&self) -> RecipeState {
-        self.state
-    }
-
-    pub fn compile(&mut self) -> RecipeState {
-        self.state = recipe_step(self.state, RecipeEvent::EvRecCompile);
-        self.state
-    }
-
-    pub fn bind_workspace(
-        &mut self,
-        ws_need: u64,
-        pool_size: u64,
-        alloc_sealed: bool,
-    ) -> Result<RecipeState, LifecycleError> {
-        let fits_shared = ws_need <= pool_size;
-        let next = recipe_bind_ws(self.state, fits_shared, alloc_sealed);
-        self.state = next;
-        if next == RecipeState::RecWsFailed {
-            Err(LifecycleError::RecipeWorkspaceFailed { ws_need, pool_size })
-        } else {
-            Ok(next)
-        }
-    }
-
-    pub fn bind_shared_workspace(
-        &mut self,
-        ws_need: u64,
-        pool_size: u64,
-    ) -> Result<RecipeState, LifecycleError> {
-        let next = recipe_bind_shared_ws(self.state, ws_need, pool_size);
-        self.state = next;
-        if !recipe_can_launch(next) {
-            Err(LifecycleError::RecipeWorkspaceFailed { ws_need, pool_size })
-        } else {
-            Ok(next)
-        }
-    }
-
-    pub fn destroy(&mut self) -> RecipeState {
-        self.state = recipe_step(self.state, RecipeEvent::EvRecDestroy);
-        self.state
-    }
-
-    pub fn check_launch(&self) -> Result<(), LifecycleError> {
-        if recipe_can_launch(self.state) {
-            Ok(())
-        } else {
-            Err(LifecycleError::RecipeLaunchDisallowed(self.state))
-        }
-    }
 }
 
 /// Checked MoE hybrid expert HBM cache slot.
@@ -353,78 +208,6 @@ pub fn is_backend_card_released(state: BackendState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn device_lifecycle_enforces_seal_and_drain() {
-        let mut dev = DeviceGuard::new();
-        assert!(dev.check_alloc().is_err());
-        assert!(dev.check_dma().is_err());
-        assert!(dev.check_launch().is_err());
-
-        dev.transition(DevEvent::EvSynInit).unwrap();
-        assert!(dev.check_alloc().is_err());
-
-        dev.transition(DevEvent::EvDevAcquire).unwrap();
-        assert!(dev.check_alloc().is_ok());
-        assert!(dev.check_launch().is_err());
-
-        dev.transition(DevEvent::EvStreamsCreate).unwrap();
-        assert!(dev.check_alloc().is_ok());
-        assert!(dev.check_dma().is_ok());
-        assert!(dev.check_launch().is_err());
-
-        dev.transition(DevEvent::EvSealAlloc).unwrap();
-        assert!(dev.check_alloc().is_err());
-        assert!(dev.check_dma().is_ok());
-        assert!(dev.check_launch().is_ok());
-
-        assert_eq!(dev.emergency_drain(), DevState::DevDraining);
-        assert!(dev.check_alloc().is_err());
-        assert!(dev.check_dma().is_err());
-        assert!(dev.check_launch().is_err());
-
-        dev.transition(DevEvent::EvDevClose).unwrap();
-        assert_eq!(dev.state(), DevState::DevClosed);
-        // Closed absorbs further events
-        assert_eq!(
-            dev.transition(DevEvent::EvSynInit).unwrap(),
-            DevState::DevClosed
-        );
-    }
-
-    #[test]
-    fn recipe_lifecycle_blocks_post_seal_ws_overflow() {
-        let mut rec = RecipeGuard::new();
-        assert!(rec.check_launch().is_err());
-        rec.compile();
-        assert!(rec.bind_workspace(700_000_000, 640_000_000, true).is_err());
-        assert_eq!(rec.state(), RecipeState::RecWsFailed);
-        assert!(rec.check_launch().is_err());
-
-        let mut rec_ok = RecipeGuard::new();
-        rec_ok.compile();
-        rec_ok
-            .bind_workspace(500_000_000, 640_000_000, true)
-            .unwrap();
-        assert!(rec_ok.check_launch().is_ok());
-        rec_ok.destroy();
-        assert!(rec_ok.check_launch().is_err());
-
-        let mut shared_over = RecipeGuard::new();
-        shared_over.compile();
-        assert!(shared_over
-            .bind_shared_workspace(700_000_000, 640_000_000)
-            .is_err());
-        assert_eq!(shared_over.state(), RecipeState::RecWsFailed);
-        assert!(shared_over.check_launch().is_err());
-
-        let mut shared_ok = RecipeGuard::new();
-        shared_ok.compile();
-        shared_ok
-            .bind_shared_workspace(640_000_000, 640_000_000)
-            .unwrap();
-        assert!(shared_ok.check_launch().is_ok());
-    }
 
     #[test]
     fn moe_slot_lifecycle_requires_epoch_quiescence() {

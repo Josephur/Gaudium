@@ -2,6 +2,9 @@
 //! servers here run the mock engine or stop before a load, so none of them opens a card.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::json::{parse_json, JsonValue};
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -80,7 +83,7 @@ impl Site {
 
     /// `front`: the global options.
     fn serve_behind(&self, front: &[&str], managed: bool, args: &[&str]) -> Server {
-        let mut run = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        let mut run = Command::new(bin_path::gaudium());
         // Reset inherited SIGHUP/SIGQUIT ignores so positive stop-signal tests do not depend on the caller's shell (#1168).
         #[cfg(unix)]
         #[allow(unsafe_code)]
@@ -111,7 +114,7 @@ impl Site {
 
     /// As [`Self::serve_behind`], with the server's messages written to `to`, which `log` can be read from.
     fn serve_logging(&self, front: &[&str], managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
-        self.serve_by_logging(Command::new(env!("CARGO_BIN_EXE_gaudium")), front, managed, args, log, to)
+        self.serve_by_logging(Command::new(bin_path::gaudium()), front, managed, args, log, to)
     }
 
     fn serve_by_logging(&self, mut run: Command, front: &[&str], managed: bool, args: &[&str], log: PathBuf, to: std::fs::File) -> Server {
@@ -510,7 +513,7 @@ fn a_program_started_with_a_signal_ignored_goes_on() {
     let model = format!("a={dir}");
     let args = ["--mock-engine", "--mock-speed", "10000", "--q3-direct", &h6, "--q3-direct-model", "a", "--model", &model, "--max-ctx", "8192", "--parallel", "1"];
     let mut run = Command::new("sh");
-    run.args(["-c", "trap '' HUP QUIT; exec \"$0\" \"$@\"", env!("CARGO_BIN_EXE_gaudium")]);
+    run.args(["-c", "trap '' HUP QUIT; exec \"$0\" \"$@\""]).arg(bin_path::gaudium());
     let mut server = site.serve_by(run, &[], false, &args);
     assert!(server.up(), "{}", server.log());
     let send = |signal: &str, to: u32| assert!(Command::new("kill").args([signal, &to.to_string()]).status().unwrap().success());

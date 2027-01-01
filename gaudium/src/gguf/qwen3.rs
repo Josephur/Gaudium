@@ -861,7 +861,7 @@ mod tests {
 
         // checkpoint_id works on GGUF files and changes when modified.
         let hash_of = |p: &Path| {
-            let mut h = crate::synapse::recipe_cache::Sha256::new();
+            let mut h = crate::sha256::Sha256::new();
             crate::checkpoint_id::hash_checkpoint(&mut h, p).unwrap();
             h.finalize_hex()
         };

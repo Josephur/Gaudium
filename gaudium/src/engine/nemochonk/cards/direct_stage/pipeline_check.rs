@@ -227,12 +227,14 @@ pub fn run_pipeline_check(args: &[String]) -> Result<(), String> {
         transport_kind: TransportKind::HostMemory,
         allow_network_firmware: false,
         tap_cfg,
-        live_tag_prefix: "nemochonk-pipe".into(),
+        live_tag_prefix: crate::live_report::job_tag("nemochonk-pipe"),
         kv_format: None,
         indexer_format: None,
         vision_max_patches: 0,
         settings: FormatSettings::from_env(),
         wide_profile: None,
+        preserve_sram_b: false,
+        flash_single_wide: false,
     })?;
     let world_size = cluster.world_size();
     let sched = || SchedulerConfig {

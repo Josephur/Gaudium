@@ -6,7 +6,7 @@ use super::*;
 use crate::tls::{TlsClient, TlsServer};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::process::Command;
+use crate::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A directory name that does not exist yet (the run creates it); removed with this value.

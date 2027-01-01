@@ -1664,7 +1664,7 @@ fn lane_choice(profile: commands::Profile, groups: u64, plans: Vec<batch::Plan>)
         if best.is_some() && !lanes.takes_turns() {
             break;
         }
-        match (commands::Profile { lanes: Some(lanes.commands), wide: lanes.wide, ..profile }).for_context(groups) {
+        match (commands::Profile { lanes: Some(lanes.bill()), wide: lanes.wide, ..profile }).for_context(groups) {
             Ok(choices) => {
                 let choice = choices.last().copied().ok_or("no Direct command plans")?;
                 let gone = choice.lost(full);
@@ -1799,7 +1799,7 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         .disk_format
         .as_deref()
         .map_or(String::new(), |d| format!(" (from {d} on disk)"));
-    eprintln!("[gaudium] Direct {source}: {} weights{on_disk}, K/V: {}{drafter}", word(layout.fp8), layout.numbers().name());
+    eprintln!("[gaudium] Direct {source}: {} weights{on_disk}, K/V: {}, output layer: {}{drafter}", word(layout.fp8), layout.numbers().name(), word(load.model.lm_head.is_fp8()));
     if !layout.seed && layout.long() {
         eprintln!(
             "[gaudium] Direct {source}: the drafter reads the last {} positions, the model all {}",
@@ -2194,7 +2194,13 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             steps = Some(step::whole::Steps::plan(&graphs, &layout, slab.span(), sram, &mut lib, &cfg.kernels_dir, tables, late)?);
         }
         lease.before_program()?;
+        let mark_pages = crate::engine::direct_trace::mark_pages();
         let mut short = step::pages::ShortGroups::default();
+        if wide > 0 && lanes.is_none() && routed && load.model.fp8_weights && layout.tall()
+            && layout.paged_groups() > 1 && !layout.half_attention() && step::pages::ShortGroups::enabled()
+        {
+            short.reserve(&mut s, super::clear::LONG_TILE, mark_pages)?;
+        }
         let mut long_plan = layout
             .long()
             .then(|| {
@@ -2431,7 +2437,6 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
             lease.before_program()?;
             whole_pages += lanes.fill(plan, &mut s, &kernels, loaded)?;
         }
-        let mark_pages = crate::engine::direct_trace::mark_pages();
         if let Some(steps) = &mut steps {
             let order: Vec<u32> = steps.forms.iter().map(|f| f.pages).collect();
             let left = &mut steps.left;
@@ -2481,9 +2486,9 @@ pub(super) fn run(load: Load, purpose: Work<'_>) -> Result<()> {
         choice.verify(actual)?;
         if let Some(pages) = &mut pages {
             let before = s.free_command_pages();
-            let groups = short.prepare(pages, &mut s, &kernels, &lease, mark_pages)?;
+            let (groups, replaced) = short.prepare(pages, &mut s, &kernels, &lease, mark_pages)?;
             if cfg.verbose && groups > 0 {
-                eprintln!("[gaudium] Direct {source} short BF16 attention in {groups} groups, {} spare command pages used", before - s.free_command_pages());
+                eprintln!("[gaudium] Direct {source} short BF16 attention in {groups} groups, {replaced} full programs in SRAM, {} spare command pages used", before - s.free_command_pages());
             }
         }
         if cfg.verbose {
@@ -3252,6 +3257,8 @@ impl Runner<'_> {
         let mut previous = 0;
         let mut next = vec![];
         let mut decode = None;
+        // The drafts of a step that may count.
+        let most = p.draft_tokens.most();
         let mut tested = [0u64; 15];
         let mut accepted = [0u64; 15];
 
@@ -3582,7 +3589,7 @@ impl Runner<'_> {
                         report.stopped_by_cancel = true;
                         break;
                     }
-                    if i > first && votes[i - 1] != ids[i] {
+                    if i > first && (votes[i - 1] != ids[i] || (!prefill && i > most)) {
                         break;
                     }
                     // (a row without a finite score is refused below)
@@ -3763,13 +3770,14 @@ impl Runner<'_> {
                     step_start = now;
                 } else {
                     report.launches += 1;
+                    let drafted = (w - 1).min(most);
                     self.live
-                        .step(committed as u64, w as u64 - 1, committed as u64 - 1);
+                        .step(committed as u64, drafted as u64, committed as u64 - 1);
                     if w > 1 {
                         let a = committed - 1;
-                        report.drafted += w as u64 - 1;
+                        report.drafted += drafted as u64;
                         report.draft_accepted += a as u64;
-                        for x in &mut tested[..w - 1] {
+                        for x in &mut tested[..drafted] {
                             *x += 1
                         }
                         for x in &mut accepted[..a] {
@@ -3813,9 +3821,10 @@ impl Runner<'_> {
                     Ok(vec![anchor])
                 } else {
                     // Teacher-forced prefill and host sampling can override the
-                    // graph's greedy accept. Replace the complete handoff before
-                    // running the drafter. Replay uses step parity, not position.
-                    if needs_logits || device_sample {
+                    // graph's greedy accept, and so can the number of drafts the request
+                    // takes. Replace the complete handoff before running the drafter.
+                    // Replay uses step parity, not position.
+                    if needs_logits || device_sample || p.draft_tokens.cuts(t as usize - 1) {
                         let uploading = owner.measure();
                         owner.put("tokens", &votes)?;
                         owner.put("a_out", &[previous])?;

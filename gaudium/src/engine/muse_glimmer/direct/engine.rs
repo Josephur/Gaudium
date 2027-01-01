@@ -434,6 +434,8 @@ struct Request {
     lookup_extra_tokens: Vec<i32>,
     force_tokens: Option<Vec<i32>>,
     route: Route,
+    /// The most drafts of a block that count.
+    most: usize,
     pick: super::sample::Choice,
     /// Receives the readouts of the request's steps, if it asked for any.
     tap: Option<InsightTap>,
@@ -832,7 +834,7 @@ pub fn descriptor(cfg: &EngineConfig) -> Reply<ModelSpec> {
     if !mode.has_drafter() && cfg.step.draft_fp8.is_some() {
         return Err("a drafter precision needs a drafter".into());
     }
-    if cfg.step.draft_head_fp8.is_some()
+    if cfg.step.draft_head.is_some()
         || cfg.step.draft_fp8_act.is_some()
         || cfg.step.draft_fp8_calibrate.is_some()
     {
@@ -1287,6 +1289,7 @@ fn serve_block<const CAPTURE: bool>(
         prompt_history: Some(&prompt_history),
         first,
         max_new: req.max_new,
+        most: req.most,
         stops,
         cancel: &req.stop,
     };
@@ -2224,8 +2227,9 @@ impl Engine {
         if !self.tapped && self.steer.is_some() {
             direct_steer::note_untapped_insight(p.insight.as_ref(), steer_start_resolved);
         }
-        let route = fusion::route(self.mode, p.non_speculative, p.force_tokens.is_some(), pace);
-        fusion::check_width(route, p.spec_k, p.force_draft_k)?;
+        let plain = p.non_speculative || p.draft_tokens == crate::engine::shared::spec::DraftTokens::Off;
+        let route = fusion::route(self.mode, plain, p.force_tokens.is_some(), pace);
+        fusion::check_width(route, self.mode != Mode::Plain, p.draft_tokens, p.spec_k, p.force_draft_k)?;
         let stop = Arc::new(AtomicBool::new(host.cancelled()));
         // A worker child's request arrives without the fields its parent picks with.
         let rows = super::sample::reads_rows(p) || host.picks_rows();
@@ -2241,6 +2245,7 @@ impl Engine {
             lookup_extra_tokens: p.lookup_extra_tokens.clone(),
             force_tokens: p.force_tokens.clone(),
             route,
+            most: p.draft_tokens.most(),
             pick: super::sample::Choice::new(p, rows.then(|| Picker { pick: row_pick(&reply), lists }))?,
             tap: p.insight.clone().filter(|_| self.tapped),
             shows: p.ghost.is_some(),
@@ -2391,7 +2396,7 @@ mod tests {
         let state = prompt::slots_bytes(&l, 1);
         let slot = 7 * 26 * (8 << 20) + state;
         // 100,000 rows asked: seven whole chunks a slot; two slots' bytes asked hold two.
-        let ask = crate::prefix_park::Config { bytes: 2 * slot, rows: 100_000, copy: Default::default() };
+        let ask = crate::prefix_park::Config { bytes: 2 * slot, rows: 100_000 };
         let plan = prompt::park(&l, 4, None, Some(&ask), 0, None).unwrap().unwrap();
         assert_eq!((plan.slots, plan.slot_rows(), plan.slot_bytes), (2, 7 * 16_384, slot));
         // A worker told the plan rebuilds the same one, and refuses one its layout cannot hold.
@@ -2688,7 +2693,7 @@ mod tests {
         // the full context leaves the measured card room for every position a table can hold, and
         // parking takes no more than what is left
         c.prefix_slots = crate::engine::direct_prefix::MAX_SLOTS;
-        c.park = Some(crate::prefix_park::Config { bytes: 64 << 30, rows: 16_384, copy: Default::default() });
+        c.park = Some(crate::prefix_park::Config { bytes: 64 << 30, rows: 16_384 });
         assert_eq!(kept_config(&c, false).unwrap().prefix_slots, c.prefix_slots);
         let card = crate::engine::direct_hbm::limit().unwrap();
         let parked = park_for(&c, false).unwrap().unwrap().bytes();

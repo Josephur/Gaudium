@@ -56,6 +56,7 @@ const APPLIED: &[&str] = &[
     "coupled",
     "draft_trunc",
     "gaudium_method",
+    super::draft_tokens::FIELD,
     super::fusion::ENABLE_FIELD,
     super::fusion::CATEGORY_FIELD,
     "gaudium_return_tokens",

@@ -14,7 +14,7 @@ use crate::engine::fp8_onescale::Codes;
 use crate::engine::shared::lease::Lease;
 use crate::live_report::{LiveReporter, WeightUpload};
 use crate::safetensors::{advise_dontneed, advise_sequential};
-use crate::synapse::upload::{cold_mapping, read_file_parallel};
+use crate::upload::{cold_mapping, read_file_parallel};
 use g2cf_exec::{
     arena::{Span, CACHE_LINE},
     runtime::dag::{DagSession, ResidentBuffer, UploadBuffer},
@@ -1688,7 +1688,7 @@ mod tests {
     fn configured_threads_reach_workers_and_children_without_mutating_env() {
         use std::ffi::{OsStr, OsString};
         use std::path::{Path, PathBuf};
-        use std::process::Command;
+        use gaudium_base::process::Command;
         const CASE_VAR: &str = "PACKING_LOAD_THREADS_ISOLATED_CASE";
         const TEST_NAME: &str = "engine::direct_load::packing::tests::configured_threads_reach_workers_and_children_without_mutating_env";
 
@@ -2302,7 +2302,7 @@ mod tests {
             .strip_prefix("gaudium::")
             .unwrap();
         let start = Instant::now();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", name, "--nocapture"])
             .env(CHILD, "1")
             .env(DIR, &dir)

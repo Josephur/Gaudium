@@ -6,6 +6,7 @@ name: CI
 #
 # A draft gets only the short checks (quick.yml). Here all its jobs are skipped, so GitHub shows the run as
 # skipped, not as passed. A pull request that changes only documents gets no run here at all.
+# The long Rust tests of a pull request from this repository run on the project's own machines (job `tests`).
 #
 # No job opens a Gaudi card (the runner has none) and nothing here runs on a schedule.
 #
@@ -82,9 +83,11 @@ jobs:
 
   # The whole of `cargo test --locked`, in three parts at the same time, apart from the packaging: on a runner
   # with four cores they need far longer than 45 minutes, and a run cut off there also skipped every step after the tests.
+  # Not for a pull request from a branch of this repository: the project's own machines run these tests there, and the
+  # commit status "Own full suite" on the exact commit has the result. The job `rapid` runs the few it leaves out.
   tests:
     name: Rust tests (${{ matrix.part.name }})
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name != github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -95,9 +98,6 @@ jobs:
             args: --lib --bins --examples engine::nemochonk
           - name: library, everything else
             args: --lib --bins --examples -- --skip engine::nemochonk
-          # both runners of Rapid are behind features, so no other part runs their tests
-          - name: library, Rapid runners
-            args: --features rapid-family,rapid-stage --lib rapid
           - name: integration and documentation
             args: --test '*'
             then: --doc
@@ -120,13 +120,45 @@ jobs:
         working-directory: gaudium
         run: cargo test --locked ${{ matrix.part.then }}
 
+  # Both runners of Rapid are behind features, so no other job runs their tests.
+  rapid:
+    name: Rust tests (library, Rapid runners)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Say where the other Rust tests run
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          echo '::notice title=The other Rust tests did not run here::They are skipped, not passed. The commit status "Own full suite" on this exact commit has their result.'
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update
+          rustup default "$RUST_VERSION"
+      - name: Rust tests
+        working-directory: gaudium
+        run: cargo test --locked --features rapid-family,rapid-stage --lib rapid
+      # The job `tests` runs them everywhere else.
+      - name: Tests inside the examples
+        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+        working-directory: gaudium
+        run: cargo test --locked --examples
+
   build:
     name: Build, test and package
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.action != 'closed'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read  # the download of the package from the artifact store
     outputs:
       artifact: ${{ steps.version.outputs.artifact }}
+      package-id: ${{ steps.upload.outputs.artifact-id }}
+      package-sha256: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -187,6 +219,13 @@ jobs:
       # the suite itself runs on the card, by hand (docs/quality.md); here only its tests against a fake engine
       - name: Quality suite tests (no card)
         run: python3 -m unittest discover -s tools/quality -p 'test_*.py' -v
+
+      # folders that the step above does not enter, and the drafter training and stream tools; all without a card or a server
+      - name: Lane, lookup, drafter training and NIC stream tool tests (no card)
+        run: |
+          python3 -m unittest discover -s tools/quality/sixlet -p 'test_*.py' -v
+          python3 -m unittest discover -s tools/draft_distill -p 'test_*.py' -v
+          python3 -m unittest discover -s tools/nic_insight -p 'test_*.py' -v
 
       # The release is the native OpenRattle build, and this runner has no compiler for it (issue #1153). Everything
       # below builds, packs and checks the Cargo build of the same version, which a release also carries.
@@ -288,6 +327,7 @@ jobs:
           sudo apt-get remove -y gaudium
 
       - uses: actions/upload-artifact@v7
+        id: upload
         with:
           name: ${{ steps.version.outputs.artifact }}
           path: |
@@ -303,12 +343,44 @@ jobs:
       # Take the archive back out of the artifact store, as the release job does, and check it there: on every build,
       # so that the hand-over to the release is tested before a tag exists. In this job, because one of its own waits
       # for another runner. The directory is new and outside the checkout, and nothing below reads the checkout.
-      - name: An empty directory for the downloaded archive
-        run: mkdir "$RUNNER_TEMP/verify"
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ steps.version.outputs.artifact }}
-          path: ${{ runner.temp }}/verify
+      #
+      # By the ID and the SHA-256 that the upload gave, not by name: actions/download-artifact asks once for the name and
+      # gives up when the store does not list it yet, which happened 0.3 s after an upload (#1456). Only an answer that
+      # can change is asked for again, for about a minute: not found, busy, a server error or a broken transfer. A
+      # refusal, an expired package and other contents than the uploaded ones fail at once.
+      - name: Download the package into an empty directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ steps.upload.outputs.artifact-id }}
+          PACKAGE_SHA256: ${{ steps.upload.outputs.artifact-digest }}
+        run: &download-package |
+          if ! [[ $PACKAGE_ID =~ ^[0-9]+$ && $PACKAGE_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::the upload gave no artifact ID and SHA-256: '$PACKAGE_ID', '$PACKAGE_SHA256'"
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/verify"
+          zip="$RUNNER_TEMP/package.zip"
+          for pause in 2 4 8 16 30 end; do
+            status=$(curl --proto '=https' --tlsv1.2 -sSL --connect-timeout 10 --max-time 90 \
+              -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" -o "$zip" -w '%{http_code}' \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/artifacts/$PACKAGE_ID/zip") || status="transfer error $?"
+            echo "artifact $PACKAGE_ID: $status"
+            case $status in
+              200) break ;;
+              404 | 408 | 429 | 5?? | transfer*) ;;
+              *) pause=end ;;
+            esac
+            if [[ $pause == end ]]; then
+              echo "::error::artifact $PACKAGE_ID cannot be downloaded: $status"
+              exit 1
+            fi
+            sleep "$pause"
+          done
+          if ! echo "$PACKAGE_SHA256  $zip" | sha256sum -c -; then
+            echo "::error::artifact $PACKAGE_ID is not the package that was uploaded"
+            exit 1
+          fi
+          unzip -q "$zip" -d "$RUNNER_TEMP/verify"
       - name: Checksum, contents, and the binary runs
         working-directory: ${{ runner.temp }}/verify
         env:
@@ -340,20 +412,24 @@ jobs:
             exit 1
           fi
 
-  # A release is checked once more on a machine that built nothing and has no checkout: the same script (YAML alias).
+  # A release is checked once more on a machine that built nothing and has no checkout: the same scripts (YAML aliases).
   verify:
     name: Verify the release archive on a fresh runner
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    permissions:
+      actions: read
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.build.outputs.artifact }}
-          path: dist
+      - name: Download the package into an empty directory
+        env: &built-package
+          GH_TOKEN: ${{ github.token }}
+          PACKAGE_ID: ${{ needs.build.outputs.package-id }}
+          PACKAGE_SHA256: ${{ needs.build.outputs.package-sha256 }}
+        run: *download-package
       - name: Checksum, contents, and the binary runs
-        working-directory: dist
+        working-directory: ${{ runner.temp }}/verify
         env:
           ARTIFACT: ${{ needs.build.outputs.artifact }}
         run: *verify-archive
@@ -362,18 +438,18 @@ jobs:
   release:
     name: Draft the GitHub Release
     if: github.ref_type == 'tag'
-    needs: [build, tests, verify]
+    needs: [build, tests, rapid, verify]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
+      actions: read
     steps:
-      - uses: actions/download-artifact@v8
-        with:
-          name: ${{ needs.build.outputs.artifact }}
-          path: dist
+      - name: Download the package into an empty directory
+        env: *built-package
+        run: *download-package
       - name: Create the release
-        working-directory: dist
+        working-directory: ${{ runner.temp }}/verify
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

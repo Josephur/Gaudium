@@ -17,9 +17,10 @@ import { McpClient, toOpenAiTools, mcpToolEnabled, BUILTIN, isNetworkError, conn
 import { newConversation, addChild, update, activePath, pathTo, siblings, switchSibling, removeSubtree, forkAssistant, titleFrom, toApiMessages, uid,
   insertAbove, spliceOut, compactableCount, compactionMessages, displayCut, countMessages, isCompaction, nodeSummary, usableSummary, chatDay, SUMMARY_PREFILL } from './lib/tree.js';
 import { forkPrefixForToken } from './lib/xray.js';
-import { finalStats, methodInfo, setDfName, fmtInt, contextUsed, mergeWaterfall } from './lib/stats.js';
+import { finalStats, methodInfo, setDfName, fmtInt, contextUsed } from './lib/stats.js';
 import { hasStepProfile } from './lib/profile.js';
 import { advertisedMethods, methodPlanFor, requestMethodSettings } from './lib/methods.js';
+import { draftRange, draftPlan, savedDraft, withDraft } from './lib/drafts.js';
 import { modelDesc, modelFacts, precisionShort, hasDrafter, dfFamilyName, effortLevels, effortFor, thinkingFixed, expertsSplit, engineStatus } from './lib/model.js';
 import { busyInfo } from './lib/card.js';
 import { restarting, setupJobs } from './lib/setupjob.js';
@@ -27,11 +28,13 @@ import { loadInfo } from './lib/setup.js';
 import { reserveTokens, compactPercent, projection, summaryMaxTokens, usedLive, estimateMessages, estimateText, longestText, elideMessage, setVisionLimits } from './lib/context.js';
 import { setAudioLimits } from './lib/audio.js';
 import { visionLimits } from './lib/media.js';
-import { newSegment } from './lib/stream.js';
+import { newSegment, wholeCalls } from './lib/stream.js';
+import { answersIn, answersMax, newAnswers, endAnswers, addAnswers, dropAnswers, shownAnswer, ofFirst, recordOf, holdCalls, heldCalls } from './lib/answers.js';
 import { ghostWanted, ghostSnapshot } from './lib/ghost.js';
 import { ownPage, isOld, keepForReload, takeKept, lossText } from './lib/oldpage.js';
 import { OldPageNotice } from './ui/oldpage.js';
 import { blocksOfPath, syncRuntime, wrapMessage, errorMessage, adoptCalls, callIsA2ui, RENDER_TOOL } from './lib/a2ui.js';
+import { perModel, settingsFor, withOption, resetOptions, changedOptions, idleOptions } from './lib/options.js';
 import { loadSettings, saveSettings, applyTheme, effectiveDark, loadDockCollapsed, saveDockCollapsed, loadInsightTab, saveInsightTab } from './lib/settings.js';
 
 const settings0 = loadSettings();
@@ -44,7 +47,7 @@ export const store = createStore({
   settings: settings0, props: null, propsError: null, needKey: false, keyError: '',
   convs: [], conv: fresh.conv, messages: fresh.messages, saved: false,
   streaming: null, tick: 0,
-  hello: null, engine: null, engineAt: 0, downSince: 0, job: null, telemetry: null, live: null, waterfall: null, events: 'connecting',
+  hello: null, engine: null, engineAt: 0, downSince: 0, job: null, telemetry: null, live: null, events: 'connecting',
   query: '', railOpen: window.innerWidth > 900, insightOpen: window.innerWidth > 900, insightTab: loadInsightTab(), dialog: null, confirm: null, toast: null, mcp: {},
   searchKey: 0, focusKey: 0, renaming: null, now: Date.now(), themeKey: effectiveDark() ? 'd' : 'l', dockCollapsed: loadDockCollapsed(),
   ctxBase: null,     // {convId, key, used, exact}: what the open chat's next turn occupies before the draft (the ring; docs/ui.md 10)
@@ -125,7 +128,7 @@ const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-');
 
 // ------------------------------------------------------------------------------------------------- settings
 function setSetting(k, v) {
-  const s = { ...S().settings, [k]: v };
+  const s = perModel(k) && servedModel() ? withOption(S().settings, servedModel(), k, v) : { ...S().settings, [k]: v };
   saveSettings(s);
   set({ settings: s });
   if (k === 'theme') { applyTheme(v); set({ themeKey: effectiveDark() ? 'd' : 'l' }); }
@@ -200,6 +203,9 @@ function engineInfo() {
   const s = S(); const i = (s.engine && s.engine.info) || {}; const h = s.hello || {}; const hm = h.methods || {};
   return { greedy: i.greedy || hm.greedy || '', sampled: i.sampled || hm.sampled || '', selectable: i.selectable ?? hm.selectable, greedyOnly: i.greedy_only ?? hm.greedy_only, precision: i.precision || h.precision || '' };
 }
+// The settings as the served model has them (lib/options.js).
+const chosen = () => settingsFor(S().settings, servedModel());
+function resetReply() { const s = resetOptions(S().settings, servedModel()); saveSettings(s); set({ settings: s }); }
 // The methods the loaded engine runs, or null while it has not said. A saved method the engine does not run (picked on
 // another model: DSpine on the 27B, then Flash-Next loaded) is treated as unset, so it is never listed or sent; the saved
 // choice itself stays, and comes back when a model that runs it is loaded.
@@ -212,10 +218,11 @@ function effSettings(s) {
   if (effort !== s.effort) s = { ...s, effort };
   if (s.thinking === 'off' && thinkingFixed(S().props)) s = { ...s, thinking: 'on' };   // the kept choice returns with another model
   if (!s.method || s.method === 'default') return s;
+  if (s.method === '0' && draftRange(S().engine, S().hello)) return { ...s, method: 'default' };   // the draft tokens say it now
   const l = loadedMethods(s);
   return !l?.includes(s.method) ? { ...s, method: 'default' } : s;
 }
-// A greedy-only method picked while the request would sample (docs/ui.md 3.1). The engine refuses that, so:
+// A greedy-only method picked while the request would sample (docs/ui.md 3.2). The engine refuses that, so:
 // - temperature left empty: picking the method is the choice, the request runs it greedy
 //   (temperature 0), with a "greedy" chip;
 // - an explicit temperature > 0: sampling is the choice, the UI sends the sampled default instead, with a chip naming the sampled method.
@@ -224,13 +231,24 @@ function methodPlan(s) {
   s = effSettings(s);
   return methodPlanFor(s, engineInfo(), predictedGreedy(s));
 }
+// The number of draft tokens (lib/drafts.js) of the served model, and what a request does with it.
+const servedModel = () => (S().hello && S().hello.model) || '';
+function draftNow(s = chosen()) {
+  const range = draftRange(S().engine, S().hello);
+  const plan = methodPlan(s);
+  return { range, ...draftPlan(range, savedDraft(s, servedModel()), predictedGreedy(s) || !!(plan && plan.kind === 'greedy')) };
+}
+function setDraft(value) {
+  if (chosen().method === '0') setSetting('method', 'default');
+  setSetting('draftTokens', withDraft(S().settings, servedModel(), value));
+}
 // the settings a request is built from: temperature 0 when the plan is greedy
 // (interactive interfaces are declared only to a server that offers them: it refuses the declaration otherwise)
 const a2uiOffered = () => !!(S().props && S().props.a2ui && S().props.a2ui.enabled);
 // X-ray mode only on a server started with --xray: otherwise no toggle, and no request asks for logprobs
 const xrayOffered = () => !!(S().props && S().props.xray === true);
 function sendSettings(convId = S().conv.id) {
-  let s = effSettings(S().settings);
+  let s = effSettings(chosen());
   if (s.a2ui && !a2uiOffered()) s = { ...s, a2ui: false };
   s = { ...s, ghost: ghostWanted(S().props, s) };   // ghost drafts: asked for only where the server offers them
   s = { ...s, insight: insightWanted(S().props, s) };   // the NIC-core readouts: asked for only where the server offers them
@@ -239,20 +257,22 @@ function sendSettings(convId = S().conv.id) {
   // a reply under way keeps the day it began with, however long its tools take (forTurn settled it)
   if (c) s = { ...s, day: st && st.convId === convId ? c.conv.day : chatDay(c.conv, c.messages) };
   if (s.xray && !xrayOffered()) s = { ...s, xray: false };
-  return requestMethodSettings(s, methodPlan(s));
+  return { ...requestMethodSettings(s, methodPlan(s)), draftSent: draftNow().sent, answersMax: answersMax(S().props) };
 }
 function defaultMethod(snap) {
   const e = engineInfo(); const g = snap && snap.greedy != null ? snap.greedy : predictedGreedy(snap || {});
   return g ? e.greedy : e.sampled;
 }
 function requestSnapshot() {
-  const s = effSettings(S().settings);
+  const s = effSettings(chosen());
   const snap = { temperature: s.temperature, top_k: s.top_k, top_p: s.top_p, min_p: s.min_p, seed: s.seed, max_tokens: s.max_tokens, method: s.method === 'default' ? '' : s.method, thinking: s.thinking, effort: s.effort };
   const plan = methodPlan(s);
   if (plan) snap.methodPlan = plan;
   if (plan && plan.kind === 'greedy') { snap.forcedGreedy = true; snap.temperature = 0; }
   if (plan && plan.kind === 'fallback') snap.method = plan.used;
   snap.greedy = predictedGreedy(snap);
+  const drafts = draftNow();
+  if (drafts.sent) snap.drafts = drafts.used;
   return snap;
 }
 function newAssistant() { return { id: uid('a'), role: 'assistant', segments: [], created: Date.now(), request: requestSnapshot() }; }
@@ -284,31 +304,44 @@ function finishSegment(seg, live, offered) {
   return g;
 }
 
+// The state of a segment under way after an event: `v` is the stream's state, or that of one answer of several.
+function follow(v, g, kind = null) {
+  v.seg = g; v.started = true;
+  const inR = !!g.reasoning && !g.content && !g.toolCalls.length;
+  if (v.inReasoning && !inR && g.reasoning && g.reasoningMs == null && g.firstTokenAt != null) g.reasoningMs = performance.now() - g.firstTokenAt;
+  v.inReasoning = inR;
+  v.phase = g.firstTokenAt == null ? 'prefill' : kind ? 'compacting' : g.toolCalls.length ? 'tool call' : inR ? 'thinking' : 'answering';
+  if (g.gaudium && g.gaudium.switch_step != null && g.gaudium.switch_step >= 0) v.switchStep = g.gaudium.switch_step;
+  if (g.progress && g.firstTokenAt == null) v.progressText = `${fmtInt(g.progress.processed)} of ${fmtInt(g.progress.total)} tokens${g.progress.cache ? ` (${fmtInt(g.progress.cache)} reused)` : ''}`;
+  const u = usedLive(g); if (u != null) v.ctxUsed = u;   // the ring follows the stream
+}
+function findJob(st, g) { if (!st.jobExact && g.id && jobById.has(g.id)) { st.job = jobById.get(g.id); st.jobExact = true; } }
+function beginPass(st, seg, kind = null) {
+  Object.assign(st, { seg, started: false, switchStep: null, rec: null, sections: null, job: null, jobExact: false, phase: 'sending', kind }); bump();
+}
+// an interface sent as a tool call is an interface all the same (lib/a2ui.js); `known`: the surfaces the chat has
+function adoptInterfaces(seg, known) {
+  const ad = adoptCalls(seg.content, seg.toolCalls, known);
+  if (ad.moved) { seg.content = ad.content; seg.toolCalls = ad.calls; if (!ad.calls.length && seg.finish === 'tool_calls') seg.finish = 'stop'; }
+}
+
 // One streamed completion into `targetId` (an assistant turn, or a compaction node): appends the finished segment.
 // kind 'compaction': a summary (marked on the segment; the prefill the request continued from is put back in front of it).
 async function streamPass(st, convId, targetId, body, { kind = null, compacted = 0, canCompact = true, initialSeg = null } = {}) {
   const signal = st.abort.signal;
   const mark = (g) => { if (g && kind) { g.kind = kind; g.prefill = SUMMARY_PREFILL; g.compacted = compacted; } return g; };
-  st.seg = mark(initialSeg || newSegment()); st.started = false; st.switchStep = null; st.rec = null; st.sections = null; st.job = null; st.jobExact = false; st.phase = 'sending'; st.kind = kind; bump();
+  beginPass(st, mark(initialSeg || newSegment()), kind);
   let seg = null, err = null;
   try {
     seg = await api.streamChat(body, {
       signal,
       initialSeg: st.seg,
       onUpdate: (g, res) => {
-        mark(g); st.seg = g; st.started = true;
-        if (!st.jobExact && g.id && jobById.has(g.id)) { st.job = jobById.get(g.id); st.jobExact = true; }
-        const inR = !!g.reasoning && !g.content && !g.toolCalls.length;
-        if (st.inReasoning && !inR && g.reasoning && g.reasoningMs == null && g.firstTokenAt != null) g.reasoningMs = performance.now() - g.firstTokenAt;
-        st.inReasoning = inR;
-        st.phase = g.firstTokenAt == null ? 'prefill' : kind ? 'compacting' : g.toolCalls.length ? 'tool call' : inR ? 'thinking' : 'answering';
-        if (g.gaudium && g.gaudium.switch_step != null && g.gaudium.switch_step >= 0) st.switchStep = g.gaudium.switch_step;
-        if (g.progress && g.firstTokenAt == null) st.progressText = `${fmtInt(g.progress.processed)} of ${fmtInt(g.progress.total)} tokens${g.progress.cache ? ` (${fmtInt(g.progress.cache)} reused)` : ''}`;
-        const u = usedLive(g); if (u != null) st.ctxUsed = u;   // the ring follows the stream
-        bump();
+        mark(g); findJob(st, g); follow(st, g, kind); bump();
       },
     });
   } catch (e) { err = e; seg = st.seg; }
+  if (seg) wholeCalls(seg);
   const aborted = signal.aborted;
   if (seg && !seg.finish && aborted) seg.finish = 'cancelled';
   if (err && !aborted) seg = { ...(seg || newSegment()), error: friendlyError(err, { canCompact }) };
@@ -317,20 +350,50 @@ async function streamPass(st, convId, targetId, body, { kind = null, compacted =
   const hasAny = !!(seg && (seg.content || seg.reasoning || seg.toolCalls.length || seg.error || seg.timings));
   const segIndex = (getConv(convId).messages[targetId].segments || []).length;
   if (hasAny) {
-    if (seg.toolCalls.length && !aborted) {   // an interface sent as a tool call is an interface all the same (lib/a2ui.js)
-      const ad = adoptCalls(seg.content, seg.toolCalls, new Set(a2uiRt ? a2uiRt.surfaces.keys() : []));
-      if (ad.moved) { seg.content = ad.content; seg.toolCalls = ad.calls; if (!ad.calls.length && seg.finish === 'tool_calls') seg.finish = 'stop'; }
-    }
+    if (seg.toolCalls.length && !aborted) adoptInterfaces(seg, new Set(a2uiRt ? a2uiRt.surfaces.keys() : []));
     if (seg.toolCalls.length) for (const c of seg.toolCalls) c.status = aborted ? 'skipped' : 'pending';
     const fin = finishSegment(seg, st, insightOffered(S().props));
     if (kind && fin.content) fin.content = SUMMARY_PREFILL + fin.content;
     delete fin.prefill;
     mutate(convId, (c, m) => ({ messages: update(m, targetId, (n) => ({ segments: [...(n.segments || []), fin] })) }));
   }
-  if (hasAny && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgId: targetId, seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
+  if (hasAny && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgIds: [targetId], seg: segIndex, job: st.job, until: Date.now() + 6000 };   // the engine's final record may land after the reply
   if (seg && seg.firstTokenAt != null) st.prevSeg = seg;   // the docked readout keeps this turn's numbers while tools run
   st.seg = newSegment(); st.kind = null;
   return { seg, aborted, segIndex, hasAny, overflow: !!(seg && seg.error && seg.error.overflow) };
+}
+
+// The first request of a reply that asks for `n` answers: the first goes into `aid`, the others become branches beside it as soon as
+// the server took the request (lib/answers.js). Each ends by itself; no tool runs here.
+async function answersPass(st, convId, aid, body, n, { canCompact = true } = {}) {
+  const signal = st.abort.signal, segs = newAnswers(n), offered = insightOffered(S().props);
+  beginPass(st, segs[0]);
+  let err = null;
+  try {
+    await api.streamAnswers(body, segs, {
+      signal,
+      onOpen: () => {
+        const nodes = segs.slice(1).map(() => ({ ...newAssistant(), request: getConv(convId).messages[aid].request }));
+        mutate(convId, (c, m) => ({ messages: addAnswers(m, aid, nodes) }));
+        st.answers = [aid, ...nodes.map((x) => x.id)].map((id, i) => ({ id, seg: segs[i], started: false, inReasoning: false, phase: 'sending', progressText: '', ctxUsed: st.ctxUsed }));
+      },
+      onUpdate: (i) => { findJob(st, segs[i]); follow(st.answers[i], segs[i]); bump(); },
+    });
+  } catch (e) { err = e; }
+  const aborted = signal.aborted;
+  const several = endAnswers(segs, { aborted, error: err && !aborted ? friendlyError(err, { canCompact }) : null });
+  const ids = st.answers ? st.answers.map((a) => a.id) : [aid];
+  if (!several && ids.length > 1) mutate(convId, (c, m) => ({ messages: dropAnswers(m, aid, ids.slice(1)) }));   // it failed as a whole, or was stopped before any began
+  const kept = several ? ids : ids.slice(0, 1);
+  kept.forEach((id, i) => {
+    const seg = segs[i], x = getConv(convId); if (!x || !x.messages[id]) return;
+    if (seg.toolCalls.length && !aborted) adoptInterfaces(seg, new Set(syncRuntime(null, blocksOfPath(pathTo(x.messages, id), { id, seg })).surfaces.keys()));
+    holdCalls(seg);
+    const fin = finishSegment(seg, { rec: recordOf(seg, i, st.rec) }, offered);
+    mutate(convId, (c, m) => ({ messages: update(m, id, { segments: [fin] }) }));
+  });
+  if (several && (st.job != null || !hasStepProfile(st.rec))) pendingLive = { convId, msgIds: kept.filter((_, i) => ofFirst(segs[i], i)), seg: 0, job: st.job, until: Date.now() + 6000 };
+  return { seg: segs[0], aborted, segIndex: 0, hasAny: true, overflow: !several && !!(segs[0].error && segs[0].error.overflow) };
 }
 
 function newStreamState(convId, msgId, ctl, snap) {
@@ -340,18 +403,25 @@ function newStreamState(convId, msgId, ctl, snap) {
 }
 // the stream ended: the ring keeps the last live number until the next count of the new state arrives (no flash back)
 function endStream(convId, st) {
-  set({ streaming: null, ...(S().conv.id === convId && st.ctxUsed != null ? { ctxBase: { convId, key: 'pending', used: st.ctxUsed, exact: false } } : {}) });
+  const used = S().conv.id === convId ? shownAnswer(st, activePath(S().messages, S().conv.root)).ctxUsed : null;
+  set({ streaming: null, ...(used != null ? { ctxBase: { convId, key: 'pending', used, exact: false } } : {}) });
   scheduleSave(convId, 0); scheduleCtx(0);
 }
 
-async function run(convId, aid, { compactFirst = false } = {}) {
+// `held`: the reply is one of several answers and waits with tool calls that have not run: they run first (lib/answers.js).
+async function run(convId, aid, { compactFirst = false, held = false } = {}) {
   const ctl = new AbortController();
   const snap = (getConv(convId).messages[aid] || {}).request || requestSnapshot();
   const st = newStreamState(convId, aid, ctl, snap);
   set({ streaming: st });
-  const s = S().settings;
+  const s = chosen();
   let retried = false;
   try {
+    if (held) {
+      st.phase = 'running tools'; st.started = true; bump();
+      await runTools(convId, aid, getConv(convId).messages[aid].segments.length - 1, collectTools().map, ctl.signal);
+      if (ctl.signal.aborted) return;
+    }
     for (let turn = 0; turn < Math.max(1, s.maxToolTurns); turn++) {
       // room for this pass: compact first when the projection passes the threshold (or "Compact and retry" asked for it)
       const room = await ensureRoom(st, convId, aid, { force: compactFirst });
@@ -384,14 +454,17 @@ async function run(convId, aid, { compactFirst = false } = {}) {
       const body = api.buildBody(apiMsgs, sendSettings(convId), tools.defs, {
         supportsLogprobs: supportsLp,
         continueFinal: !!fork,
+        answers: !fork && !(curNode.segments || []).length,
       });
       const can = !fork && canCompactFor(convId, aid);
-      const r = await streamPass(st, convId, aid, body, { canCompact: can, initialSeg });
+      const n = answersIn(body);
+      const r = n > 1 ? await answersPass(st, convId, aid, body, n, { canCompact: can }) : await streamPass(st, convId, aid, body, { canCompact: can, initialSeg });
       if (r.overflow && !r.aborted && !retried && can && S().settings.autoCompact) {   // the server said there is no room: compact once, send again
         retried = true; compactFirst = true;
         if (r.hasAny) mutate(convId, (c, m) => ({ messages: update(m, aid, (n) => ({ segments: n.segments.filter((_, i) => i !== r.segIndex) })) }));
         turn--; continue;
       }
+      if (n > 1) break;
       const seg = r.seg;
       if (r.aborted || !seg || seg.error || seg.finish !== 'tool_calls' || !seg.toolCalls.length) break;
       st.phase = 'running tools'; st.started = true; bump();
@@ -431,7 +504,7 @@ function canCompactFor(convId, aid) { const x = getConv(convId); return !!x && c
 
 // Before a pass: 'ok' (room, or nothing to compact) | 'aborted'. force: compact whatever the projection says.
 async function ensureRoom(st, convId, aid, { force = false } = {}) {
-  const s = S().settings; const nCtx = nCtxNow();
+  const s = chosen(); const nCtx = nCtxNow();
   if (!force && (!s.autoCompact || !nCtx)) return 'ok';
   const { messages } = getConv(convId);
   const { inTurn, target } = compactionTarget(messages, aid);
@@ -473,7 +546,7 @@ async function summarize(st, convId, targetId, srcPath, { focus = '', compacted 
   const cont = { continue_final_message: true, add_generation_prompt: false };
   const msgs = await fitForSummary(compactionMessages(srcPath, { ...apiOpts(), focus }), tools.defs, nCtx ? nCtx - maxT : Infinity, cont, st.abort.signal, convId);
   if (st.abort.signal.aborted) { markStopped(convId, targetId); return { aborted: true }; }
-  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false });
+  const body = api.buildBody(msgs, sendSettings(convId), tools.defs, { logprobs: false, plain: true });
   Object.assign(body, cont, { max_tokens: maxT, gaudium_turn_prefill: false });   // its own turn is never reused: no background prefill
   return streamPass(st, convId, targetId, body, { kind: 'compaction', compacted, canCompact: false });
 }
@@ -520,7 +593,7 @@ const ctxCache = new Map();
 let ctxTimer = 0, ctxSeq = 0;
 const hashStr = (t) => { let h = 0; for (let i = 0; i < t.length; i++) h = (h * 31 + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36); };
 function ctxKeyOf(conv, path) {
-  const leaf = path[path.length - 1]; const s = S().settings;
+  const leaf = path[path.length - 1]; const s = chosen();
   return [conv.id, leaf ? leaf.id : '-', leaf ? (leaf.segments || []).length : 0, hashStr(apiOpts().system), s.thinking, s.effort, s.sendReasoning ? 1 : 0, s.a2ui && a2uiOffered() ? 1 : 0,
     collectTools().defs.map((t) => t.function && t.function.name).join(',')].join('|');
 }
@@ -633,6 +706,13 @@ const act = {
     if (S().streaming) return;
     const { conv, messages } = forTurn(); const n = messages[aid]; if (!n) return;
     const a = newAssistant(); commit(conv, addChild(messages, n.parent, a)); run(conv.id, a.id);
+  },
+  // go on with one of several answers that asks for tools: only now do they run, under the rules of every tool call
+  runHeld: (aid) => {
+    if (S().streaming) return;
+    const { conv, messages } = forTurn(); if (!heldCalls(messages[aid])) return;
+    commit(conv, messages, { save: false, now: false });
+    run(conv.id, aid, { held: true });
   },
   forkToken: (aid, segIndex, tokIdx, alt) => {
     if (S().streaming || !xrayOffered()) return;
@@ -774,14 +854,12 @@ function onEvent(ev) {
       else if (pendingLive && hasStepProfile(ev.record) && (pendingLive.job == null || ev.job === pendingLive.job) && Date.now() < pendingLive.until) {   // the engine's final record arrived after [DONE]
         const p = pendingLive;
         if (ev.final || !hasStepProfile(st && st.rec)) pendingLive = null;
-        mutate(p.convId, (c, m) => ({ messages: update(m, p.msgId, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasStepProfile(g.live)) ? { ...g, live: ev.record } : g)) })) }), { now: false });
+        mutate(p.convId, (c, m) => ({ messages: p.msgIds.reduce((all, id) => update(all, id, (n) => ({ segments: n.segments.map((g, i) => (i === p.seg && (ev.final || !hasStepProfile(g.live)) ? { ...g, live: ev.record } : g)) })), m) }), { now: false });
       }
       break;
     case 'switch': if (st && (st.job == null || ev.job === st.job)) { st.switchStep = ev.step; bump(); } break;
     // running totals of the request's optional sections (moe, ple, qsa; docs/server.md 7.8): the readout's model panel follows them
     case 'sections': if (st && (st.job == null || ev.job === st.job)) { st.sections = ev; bump(); } break;
-    // the launch waterfall's new frames (docs/flight-recorder.md): kept with the ones before, newest last
-    case 'waterfall': set({ waterfall: mergeWaterfall(S().waterfall, ev) }); break;
     case 'request':
       if (ev.id && ev.job != null) {
         jobById.set(ev.id, ev.job);
@@ -895,15 +973,18 @@ export function App() {
   const s = S();
   const scroller = useRef(null);
   const path = activePath(s.messages, s.conv.root);
-  const st = s.streaming && s.streaming.convId === s.conv.id ? s.streaming : null;
+  const st = s.streaming && s.streaming.convId === s.conv.id ? shownAnswer(s.streaming, path) : null;   // (of several answers, the one on the screen)
   const busy = !!s.streaming;
   const down = serverDown(s) || !!(s.job && !s.job.ended && s.job.waiting === 'server'), loading = loadInfo(s.engine, api.tabId(), s.engineAt, Math.max(s.now || 0, s.engineAt || 0));
   const ei = engineInfo();
   const desc = useMemo(() => modelDesc(s.hello, s.engine), [s.hello, s.engine && s.engine.info]);
   setDfName(dfFamilyName(desc));   // the df family's name in every method label below (DFlash or DFlash2: the drafter this engine loaded)
   const precision = precisionShort(desc, ei.precision);
-  const methods = loadedMethods(s.settings) || [];
-  const effSet = effSettings(s.settings);
+  const mine = chosen(), changed = changedOptions(s.settings, servedModel());
+  const drafts = draftNow(mine);
+  // (with the draft tokens there is a control that turns drafts off: the methods are the ways to draft)
+  const methods = (loadedMethods(mine) || []).filter((m, _, all) => m !== '0' || !drafts.range || !drafts.range.max || all.length === 1);
+  const effSet = effSettings(mine);
   const efforts = useMemo(() => effortLevels(s.props), [s.props]);
   const vision = !s.props || !s.props.modalities || s.props.modalities.vision !== false;
   const audio = !!(s.props && s.props.modalities && s.props.modalities.audio);   // only when the server advertises audio support
@@ -911,7 +992,7 @@ export function App() {
   const limits = useMemo(() => { setVisionLimits(s.props); setAudioLimits(s.props); return visionLimits(s.props); }, [s.props]);
   const a2ui = a2uiFor(path, st);
   const view = useMemo(() => ({ settings: s.settings, precision, desc, themeKey: s.themeKey + (s.libs || 0), mock: s.hello && s.hello.backend === 'mock', defaultMethod, nCtx: s.hello ? s.hello.n_ctx : 0, a2ui, xray: xrayOffered() }), [s.settings, s.hello, s.props, s.themeKey, s.libs, precision, desc, a2ui]);
-  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !!(s.hello ? s.hello.supports_inject : true), waterfall: s.waterfall, telemetry: s.telemetry } : view;
+  const liveView = st ? { ...view, engine: s.engine, engineAt: s.engineAt, now: s.now, engineReady: !s.engine || s.engine.state === 'ready', canSkip: !st.answers && !!(s.hello ? s.hello.supports_inject : true), telemetry: s.telemetry } : view;
   // the chat follows the stream while the reader is at the bottom (a new chat or a new turn starts there)
   const streamedHere = useRef(false);   // the open chat had a stream in the last render
   const glide = streamedHere.current && !st; streamedHere.current = !!st;
@@ -1006,8 +1087,8 @@ export function App() {
       </div>
       ${st && s.settings.telemetry ? html`<${LiveDock} live=${{ ...st }} m=${s.messages[st.msgId]} view=${liveView} collapsed=${s.dockCollapsed}
         onToggle=${() => { saveDockCollapsed(!s.dockCollapsed); set({ dockCollapsed: !s.dockCollapsed }); }} />` : null}
-      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
-        greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(s.settings)} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
+      <${Composer} settings=${effSet} thinkingWhy=${thinkingFixed(s.props)} drafts=${drafts} onDrafts=${setDraft} defaultMethodName=${defaultMethod(effSet)} setSetting=${setSetting} busy=${busy} onSend=${send} onStop=${stop} methods=${methods} efforts=${efforts} vision=${vision} audio=${audio} video=${video} limits=${limits}
+        greedyOnlyList=${ei.greedyOnly} methodPlan=${methodPlan(mine)} changed=${changed.filter((o) => !o.here)} openReplies=${() => set({ dialog: 'settings', settingsTab: 'replies' })} docked=${!!(st && s.settings.telemetry && !s.dockCollapsed)}
         steer=${steerChip} onToggleSteer=${() => setChatSteer(s.conv.id, { enabled: !steerChip.on })}
         toolCount=${toolCount} notify=${toast} onFiles=${(n) => { attached = n; }} focusKey=${s.focusKey} draftKey=${s.conv.id} modelName=${desc.name} engineStatus=${engineStatus(s.engine, s.hello, desc.name, s.engine ? (s.engine.state_for_s || 0) + Math.max(0, (s.now - (s.engineAt || s.now)) / 1000) : 0)}
         ring=${ring} countDraft=${countDraft} onCompact=${() => compactNow()} openContextSettings=${() => set({ dialog: 'settings', settingsTab: 'context' })} />
@@ -1024,12 +1105,11 @@ export function App() {
           steer=${steerShown.st} steerInfo=${steerShown.info} onSteer=${setSteer} chatSteer=${s.conv.steer} onChatSteer=${(change) => setChatSteer(s.conv.id, change)} steerBusy=${!!s.steerBusy} steerError=${s.steerError} steerMap=${s.steerMap} onSteerMap=${(v) => set({ steerMap: v })} />` : null}
       </div>` : null}
     </div>
-    ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props} methods=${methods} efforts=${efforts}
-        greedyMethod=${ei.greedy} sampledMethod=${ei.sampled}
-        greedyOnlyList=${ei.greedyOnly}
+    ${s.dialog === 'settings' ? html`<${SettingsDialog} tab0=${s.settingsTab} settings=${effSet} vision=${vision} video=${video} set=${setSetting} onClose=${() => set({ dialog: null, settingsTab: null })} props=${s.props}
+        reply=${{ tools: toolCount, greedy: predictedGreedy(mine) || (methodPlan(mine) || {}).kind === 'greedy', ghost: ghostWanted(s.props, mine), insight: insightWanted(s.props, mine), model: desc.name || servedModel(), changed, idle: idleOptions(s.settings, servedModel()), onReset: resetReply, methods, efforts, drafts, onDrafts: setDraft, greedyMethod: ei.greedy, sampledMethod: ei.sampled, greedyOnlyList: ei.greedyOnly }}
         mcp=${s.mcp} proxyEnabled=${!!(s.props && s.props.cors_proxy_enabled)}
         mcpAct=${{ connect: mcpConnect, deleteAll: () => set({ confirm: { title: 'Delete all chats?', body: 'Every chat in this browser is removed. Export them first to keep a copy.', confirm: 'Delete all', danger: true, onConfirm: async () => { await db.deleteAll(); cache.clear(); newChat(); refreshList(); } } }) }} />` : null}
-    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} waterfall=${s.waterfall} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}
+    ${s.dialog === 'card' ? html`<${CardDialog} engine=${s.engine} telemetry=${s.telemetry || (s.engine && s.engine.telemetry)} hello=${s.hello} live=${s.live} now=${s.now} engineAt=${s.engineAt} desc=${desc} props=${s.props} onClose=${() => { set({ dialog: null }); jobs.clear(); }}
         jobs=${jobs} job=${s.job} loading=${loading} online=${!down}
         onAction=${async (a) => { try { const r = await api.engineAction(a); toast(r.message || a); } catch (e) { toast(e.message); } }} />` : null}
     ${s.dialog === 'shortcuts' ? html`<${ShortcutsDialog} onClose=${() => set({ dialog: null })} />` : null}

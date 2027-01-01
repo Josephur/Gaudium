@@ -54,7 +54,7 @@ pub enum Validity {
 
 /// `asked`: the days the operator asked for; `ca_left`: whole days the authority that signs the
 /// certificate is still valid. Whether a certificate is made, and for how many days, is read
-/// through the accessors the laws are stated with; the refusal's kind only picks its message.
+/// through the decision's accessors. The refusal kind only selects the message.
 pub fn validity(asked: u64, ca_left: u64) -> Validity {
     let v = cg_validity(asked, ca_left);
     if !cg_valid_refused(v) {

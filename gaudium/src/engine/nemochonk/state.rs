@@ -774,42 +774,40 @@ impl BoundLaneState {
     /// Note: byte lengths are `prefix_len * row_bytes` (aligned to 128B when `prefix_len % 32 == 0`,
     /// or 4B-aligned for every `prefix_len % 16 == 0` since `idx_k_scale_row_bytes == 4`).
     pub fn append_only_prefix_spans(&self, prefix_len: u32) -> Result<Vec<(usize, bool, Span)>> {
-        let n = u64::from(prefix_len);
+        self.append_only_range_spans(0, prefix_len)
+    }
+
+    /// Returns the exact `[start, start + count)` append-only spans (KV + KV scales + `Full`
+    /// indexer keys + indexer scales) for one tile or step slice behind a resident prefix.
+    pub fn append_only_range_spans(
+        &self,
+        start: u32,
+        count: u32,
+    ) -> Result<Vec<(usize, bool, Span)>> {
         let mut out = Vec::new();
-        if n == 0 {
+        if count == 0 {
             return Ok(out);
         }
+        let slice = |buf: Span, row_bytes: u64| -> Result<Span> {
+            let (off, len) =
+                crate::decisions::kv_rows_span(start.into(), count.into(), row_bytes, buf.bytes())?;
+            buf.subspan(off, len).map_err(Into::into)
+        };
         for s in self.sparse.iter().chain(&self.mtp) {
             let o = &s.offsets;
-            out.push((
-                s.block_idx,
-                s.is_mtp,
-                s.cache.k_cache.subspan(0, n * o.k_row_bytes)?,
-            ));
-            out.push((
-                s.block_idx,
-                s.is_mtp,
-                s.cache.v_cache.subspan(0, n * o.v_row_bytes)?,
-            ));
+            out.push((s.block_idx, s.is_mtp, slice(s.cache.k_cache, o.k_row_bytes)?));
+            out.push((s.block_idx, s.is_mtp, slice(s.cache.v_cache, o.v_row_bytes)?));
             if let Some(sc) = s.cache.kv_scale {
-                out.push((
-                    s.block_idx,
-                    s.is_mtp,
-                    sc.subspan(0, n * o.kv_scale_row_bytes)?,
-                ));
+                out.push((s.block_idx, s.is_mtp, slice(sc, o.kv_scale_row_bytes)?));
             }
             if let Some(ik) = s.cache.idx_k_cache {
-                out.push((
-                    s.block_idx,
-                    s.is_mtp,
-                    ik.subspan(0, n * o.idx_k_row_bytes)?,
-                ));
+                out.push((s.block_idx, s.is_mtp, slice(ik, o.idx_k_row_bytes)?));
             }
             if let Some(iks) = s.cache.idx_k_scale {
                 out.push((
                     s.block_idx,
                     s.is_mtp,
-                    iks.subspan(0, n * o.idx_k_scale_row_bytes)?,
+                    slice(iks, o.idx_k_scale_row_bytes)?,
                 ));
             }
         }
@@ -1483,5 +1481,17 @@ mod tests {
         bf16_cfg.block_range = 39..flash.num_blocks;
         let bf16_plan = LaneStatePlan::plan(&flash, &bf16_cfg).unwrap();
         assert!(PrefixSnapshot::from_bytes(&bytes, &bf16_plan).is_err());
+
+        // Range spans behind a non-zero prefix stay contiguous, disjoint, and bounded by max_ctx.
+        let head = l0.append_only_range_spans(0, 32).unwrap();
+        let tail = l0.append_only_range_spans(32, 32).unwrap();
+        let both = l0.append_only_prefix_spans(64).unwrap();
+        assert_eq!(head.len(), tail.len());
+        for ((h, t), b) in head.iter().zip(&tail).zip(&both) {
+            assert_eq!(h.2.address() + h.2.bytes(), t.2.address());
+            assert_eq!(h.2.bytes() + t.2.bytes(), b.2.bytes());
+        }
+        assert!(l0.append_only_range_spans(256, 1).is_err());
+        assert!(l0.append_only_range_spans(u32::MAX, 1).is_err());
     }
 }

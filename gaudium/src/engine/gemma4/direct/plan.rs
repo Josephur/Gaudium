@@ -1505,7 +1505,7 @@ mod tests {
             let l = LaneLayout::build(&one, 4, LaneKeep::default(), one.end.next_multiple_of(4096), u64::MAX).unwrap();
             let step = |r: &Round| format!("{:?}", (&r.step.step, &r.acts, &r.drafting, [r.step.fin, r.step.logits, r.step.capped, r.picks]));
             let all: String = [&l.plain, l.drafted.as_ref().unwrap()].map(step).concat();
-            (crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16].to_string(), one.end, l.bytes)
+            (crate::sha256::sha256_hex(all.as_bytes())[..16].to_string(), one.end, l.bytes)
         };
         let kept = [(e4b(), false), (b12(), true), (b31(), false)].map(|(spec, fp8)| {
             let [plain, seen] = [false, true].map(|watched| digest(&spec, fp8, watched));

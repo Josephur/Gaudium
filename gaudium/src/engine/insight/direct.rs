@@ -12,6 +12,7 @@ pub(crate) mod lanes;
 pub(crate) mod link;
 pub(crate) mod observer;
 pub(crate) mod profile;
+pub mod selftest;
 pub(crate) mod source;
 pub(crate) use profile::VerifiedArcs;
 pub(crate) use source::{workspace_bytes, Blocks, OneLane, Step, TapSource, Taps};
@@ -22,7 +23,7 @@ use crate::nic::{
     cores::DirectLink,
     insight::{InsightTap, Item, ProbeFrame, RadarFrame},
     radar::RadarGeometry,
-    selftest,
+    selftest::CORE_HZ,
     wire::{self, ProbeSetup, RadarSetup},
 };
 use g2cf_exec::{
@@ -32,7 +33,11 @@ use g2cf_exec::{
 use std::{
     os::raw::c_int,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
 };
 
 pub(crate) type View = (ResidentBuffer, Span);
@@ -210,7 +215,7 @@ impl DirectPlan {
         model: TapModel, max_ctx: u64, lanes: Lanes, probes_file: Option<&Path>, captures: bool,
     ) -> Result<Option<Self>, String> {
         let o = options::get();
-        if o.recorder || (!captures && o.capture_dir.is_some()) {
+        if !captures && o.capture_dir.is_some() {
             return Err(
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
@@ -469,25 +474,23 @@ impl DirectPlan {
         Ok(())
     }
 
-    /// The readers of this plan are the ones discovery verified, and every
-    /// lane's keys are memory of `session`. Returns the open accelerator.
+    /// The readers of this plan are the ones discovery verified, and the keys
+    /// of every lane and of the staging are memory of `session`, by address
+    /// and by owner. Returns the open accelerator.
     fn admit(
         &self,
-        session: &DagSession,
+        session: &mut DagSession,
         verified: &VerifiedArcs,
         keys: &[View],
         observes: bool,
     ) -> Result<c_int, String> {
         verified.take(self.radar.is_some(), self.probes.is_some(), observes)?;
         self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
-        let segments = session.hbm_segments();
-        for &(allocation, span) in keys {
-            if !allocation.span().contains(span) || !segments.iter().any(|s| s.contains(span)) {
-                return Err("Direct NIC key cache is outside the owner".into());
-            }
-        }
-        crate::synapse::flight_recorder::find_device_fd()
-            .ok_or_else(|| "Direct NIC taps require exactly one open accelerator".into())
+        // (a bind that this refuses reads nothing)
+        let fd = crate::nic::cores::find_device_fd()
+            .ok_or("Direct NIC taps require exactly one open accelerator")?;
+        own_keys(session, keys.iter().copied())?;
+        Ok(fd)
     }
 
     /// Allocates the workspace and uploads the probes' weights.
@@ -594,6 +597,7 @@ impl DirectPlan {
             max_ctx: self.max_ctx,
             failed: false,
             held: None,
+            beside: None,
         };
         if self.layout.bytes == 0 {
             return Ok(active);
@@ -792,13 +796,44 @@ pub(crate) struct DirectTaps {
     /// The last staged step of an owner that publishes beside its next
     /// program ([`DirectTaps::stage_held`]).
     held: Option<(usize, Staged)>,
+    /// For an owner that has the keys summed up beside its programs alone ([`DirectTaps::beside_programs`]).
+    beside: Option<Beside>,
+}
+
+/// How the key chunks of one lane are summed up while the card runs a program.
+#[derive(Clone, Copy, Debug)]
+struct Beside {
+    /// Rows of the lane whose keys are final.
+    rows: u64,
+    /// What a chunk and the last step took.
+    chunk: Duration,
+    step: Duration,
+    /// Steps since a chunk was summed up, where one waits.
+    waited: u32,
+}
+
+impl Default for Beside {
+    fn default() -> Self {
+        Self { rows: 0, chunk: Duration::from_millis(8), step: Duration::ZERO, waited: 0 }
+    }
+}
+
+/// Steps after which a waiting key chunk is summed up though the step may end before it.
+const PATIENCE: u32 = 8;
+
+/// Whether to sum up one more key chunk beside a step that runs for `elapsed`: where a chunk ends before the
+/// step does, by what the last ones took, or one has waited long enough. (Few contexts are so long that no
+/// chunk fits behind the scores of a step.)
+// TODO(proof #1217): a waiting chunk is summed up within PATIENCE steps.
+fn fits_beside(elapsed: Duration, b: &Beside) -> bool {
+    b.waited >= PATIENCE || elapsed + b.chunk <= b.step
 }
 
 fn core_us(cycles: u32) -> Result<f32, String> {
     if cycles == 0 {
         return Err("Direct NIC returned zero elapsed cycles".into());
     }
-    Ok((f64::from(cycles) / selftest::CORE_HZ * 1e6) as f32)
+    Ok((f64::from(cycles) / CORE_HZ * 1e6) as f32)
 }
 
 // TODO(proof #1217): Only committed rows from this step are read,
@@ -821,6 +856,62 @@ fn validate_rows(
         return Err("invalid Direct NIC rows or committed KV prefix".into());
     }
     Ok(())
+}
+
+/// Refuses memory that the open session does not own, before a core or a program gets an address of it. `planes`:
+/// what is read, each plane with its own handle (`held`: the bytes a handle names). `ours`: whether a plane may lie
+/// where it does. A handle of a session that is gone may name the same bytes as a live one, and only the SDK sees
+/// its owner, so `read` asks it for the first word of each plane. Nothing is read behind the first that fails.
+// TODO(proof #1217): `Ok` only if every plane passed. (Proved: `rd_key_word`. Assumed: the SDK refuses a foreign
+// handle before a byte moves.)
+fn check_owner<B: Copy>(
+    what: &str,
+    planes: impl IntoIterator<Item = (B, Span)>,
+    held: impl Fn(B) -> Span,
+    ours: impl Fn(Span) -> bool,
+    mut read: impl FnMut(B, u64, u64) -> Result<(), String>,
+) -> Result<(), String> {
+    for (i, (handle, span)) in planes.into_iter().enumerate() {
+        let whole = held(handle);
+        let offset = v::rd_key_word(whole.address(), whole.bytes(), span.address(), span.bytes())
+            .filter(|_| ours(span))
+            .ok_or_else(|| format!("Direct NIC {what} plane {i} is outside the owner"))?;
+        read(handle, offset, v::RD_KEY_WORD)
+            .map_err(|why| format!("Direct NIC {what} plane {i} is not memory of this session: {why}"))?;
+    }
+    Ok(())
+}
+
+/// `read` for the first plane of each handle alone: its answer holds for every plane inside that handle.
+// TODO(proof #1217): a handle is taken for accepted only after `read` accepted it, and two handles of the same
+// bytes with different owners are two.
+fn once<B: Copy + PartialEq>(mut read: impl FnMut(B, u64, u64) -> Result<(), String>) -> impl FnMut(B, u64, u64) -> Result<(), String> {
+    let mut accepted = Vec::new();
+    move |handle, offset, bytes| {
+        if !accepted.contains(&handle) {
+            read(handle, offset, bytes)?;
+            accepted.push(handle);
+        }
+        Ok(())
+    }
+}
+
+/// Asks `session` for `bytes` bytes of `handle`. It refuses a handle that is not its own before a byte moves.
+fn ask(session: &mut DagSession, handle: ResidentBuffer, offset: u64, bytes: u64) -> Result<(), String> {
+    session.download_range(handle, offset, bytes).map(drop).map_err(|e| e.to_string())
+}
+
+/// [`check_owner`] of key planes against `session` itself.
+fn own_keys(session: &mut DagSession, planes: impl IntoIterator<Item = View>) -> Result<(), String> {
+    let segments = session.hbm_segments();
+    let ours = |span| segments.iter().any(|s| s.contains(span));
+    check_owner("key", planes, ResidentBuffer::span, ours, |handle, offset, bytes| ask(session, handle, offset, bytes))
+}
+
+/// The same for the rows and routes of a step that the observatory copies, one question for each handle. (They may
+/// lie outside the HBM segments, in SRAM or beside the routes of the compact programs: the SDK looks where.)
+fn own_rows(session: &mut DagSession, planes: impl IntoIterator<Item = View>) -> Result<(), String> {
+    check_owner("tapped", planes, ResidentBuffer::span, |_| true, once(|handle, offset, bytes| ask(session, handle, offset, bytes)))
 }
 
 fn check_plane(
@@ -947,6 +1038,77 @@ impl DirectTaps {
             Ok(())
         }))
     }
+
+    /// From now on the keys are summed up beside the owner's programs alone ([`Self::keys_beside`]), so no
+    /// step waits for them: a query is compared with the chunks summed up so far.
+    pub(crate) fn beside_programs(&mut self) {
+        self.beside = Some(Beside::default());
+    }
+
+    /// Whether key chunks of the lane wait to be summed up beside a program: beside a prompt tile, which hides
+    /// them, also those of a request that asks for no readout, for one that goes on from its rows.
+    pub(crate) fn keys_wait(&self, tile: bool) -> bool {
+        let (Some(b), Some((_, geo)), Some(lane)) = (&self.beside, &self.radar, self.lanes.first()) else { return false };
+        (tile || lane.tap.is_some()) && !self.failed && v::rd_ready(b.rows, geo.chunk_tokens) > lane.summarised
+    }
+
+    /// The first `rows` rows of the lane hold their final keys, and a prompt `tile` or a step is next.
+    // TODO(proof #1217): no chunk with a row that a program may still write is summed up.
+    pub(crate) fn keys_read(&mut self, session: &mut DagSession, rows: u64, tile: bool) -> Result<(), String> {
+        if rows > self.max_ctx {
+            return Err("invalid Direct NIC prefix".into());
+        }
+        let Some(b) = &mut self.beside else { return Ok(()) };
+        b.rows = rows;
+        if self.keys_wait(tile) && self.lanes[0].summarised == 0 {
+            // (the SDK checks the session of the whole handle before a core gets its addresses)
+            let (buffer, span) = self.keys[0];
+            session.download_range(buffer, span.address() - buffer.address(), 4).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Sums up waiting key chunks until `over` says that the program is over: beside a prompt tile as many as
+    /// that allows, beside a step (`since`: it runs from then on) those that end with it.
+    pub(crate) fn keys_beside(&mut self, since: Option<Instant>, over: &AtomicBool) -> Result<(), String> {
+        let mut some = false;
+        while self.keys_wait(since.is_none()) && !over.load(Ordering::Acquire) {
+            let (Some(b), Some((link, geo))) = (&mut self.beside, &mut self.radar) else { break };
+            if since.is_some_and(|t| !fits_beside(t.elapsed(), b)) {
+                break;
+            }
+            let (at, t) = (self.lanes[0].summarised, Instant::now());
+            if let Err(why) = summarize(link, geo, 0, at..at + 1) {
+                return Err(self.retire(0, why));
+            }
+            self.lanes[0].summarised = at + 1;
+            (b.chunk, b.waited, some) = (t.elapsed(), 0, true);
+        }
+        if let Some(b) = self.beside.as_mut().filter(|_| since.is_some() && !some) {
+            b.waited = b.waited.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    /// The step before the next one took `took`.
+    pub(crate) fn step_took(&mut self, took: Duration) {
+        if let Some(b) = &mut self.beside {
+            b.step = took;
+        }
+    }
+
+    /// The request reads its prompt again behind the rows `kept` in place.
+    pub(crate) fn keep_keys(&mut self, lane: usize, kept: InPlace) -> Result<(), String> {
+        let state = self.lanes.get_mut(lane).ok_or("invalid Direct NIC lane")?;
+        if let Some((_, geo)) = &self.radar {
+            state.summarised = retained_chunks(state.summarised, kept.rows(), geo.chunk_tokens, geo.per_lane())?;
+        }
+        if let Some(b) = &mut self.beside {
+            b.rows = 0;
+        }
+        Ok(())
+    }
+
     /// Call even on an opt-out. The first `reused` rows of this lane are
     /// still the ones of the request before (none for a fresh one). Keep their
     /// key summaries. A new job always owns fresh scores, query rows,
@@ -979,6 +1141,9 @@ impl DirectTaps {
             summarised,
             ..Lane::default()
         };
+        if let Some(b) = &mut self.beside {
+            (b.rows, b.waited) = (0, 0);
+        }
         Ok(())
     }
 
@@ -1089,11 +1254,13 @@ impl DirectTaps {
         };
         let mut hidden_at = 0;
         if let (Some((link, geo)), Some(query)) = (&mut self.radar, s.query) {
-            let need = v::rd_ready(s.valid, geo.chunk_tokens);
+            let ready = v::rd_ready(s.valid, geo.chunk_tokens);
             let per = geo.per_lane();
-            if need > per {
+            if ready > per {
                 return Err("short Direct NIC summary table".into());
             }
+            // TODO(proof #1217): a query is compared only with chunks that are summed up.
+            let need = if self.beside.is_some() { ready.min(lane.summarised) } else { ready };
             if need > 0 {
                 let workspace = self
                     .workspace
@@ -1108,9 +1275,11 @@ impl DirectTaps {
                         .download_range(buffer, span.address() - buffer.address(), 4)
                         .map_err(|e| e.to_string())?;
                 }
-                let range = completed_range(lane.summarised, s.valid, geo.chunk_tokens, per)?;
-                summarize(link, geo, s.lane, range)?;
-                lane.summarised = need;
+                if self.beside.is_none() {
+                    let range = completed_range(lane.summarised, s.valid, geo.chunk_tokens, per)?;
+                    summarize(link, geo, s.lane, range)?;
+                    lane.summarised = need;
+                }
                 let first = v::rd_lane_chunk(s.lane as u64, per, 0);
                 let task = Query {
                     address: addr,

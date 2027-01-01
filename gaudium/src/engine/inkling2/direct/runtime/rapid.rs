@@ -257,6 +257,9 @@ impl rapid_family::Resident for Adapter {
     fn end_sample(&self, status: &str) {
         self.e.owner.live.end_request_with(status);
     }
+    fn heartbeat(&self, detail: &str) {
+        self.e.owner.live.set_phase("ready", detail);
+    }
     fn scores(&mut self) -> Result<Vec<f32>> {
         Ok(self
             .e

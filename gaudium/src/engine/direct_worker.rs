@@ -57,7 +57,7 @@ use std::{
 
 pub(crate) use owner::Remote;
 pub use owner::{serve_dspine_worker, serve_worker};
-const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERK");
+const VERSION: u64 = u64::from_le_bytes(*b"G4OWNERL");
 const H6: &str = "/proc/self/fd/1";
 
 pub(crate) fn command(profile: Option<&Path>) -> Result<Command, String> {
@@ -165,7 +165,7 @@ fn settings_from(mut command: Command, profile: Option<&Path>, get: impl Fn(&str
         // Unused host prompt-cache budget passed to Direct workers.
         crate::engine::qwen4::ple_storage::DIRECT_CACHE_RAM_ENV,
         crate::engine::direct_steer::VERIFY_ENV,
-        crate::synapse::upload::DIRECT_ENV,
+        crate::upload::DIRECT_ENV,
     ] {
         if let Some(value) = get(key) {
             command.env(key, value);

@@ -132,13 +132,14 @@ class Client:
         return self._get_json(path)
 
     def stream(self, messages, *, model=None, ghost=False, insight=False, method=None, tools=None,
-               max_tokens=None, temperature=None, thinking=None, seed=None):
+               max_tokens=None, temperature=None, thinking=None, seed=None, draft_tokens=None):
         """Yield each chat chunk, including telemetry-only and tool-call chunks."""
         body = {
             'messages': messages, 'stream': True, 'timings_per_token': True, 'return_progress': True,
             'reasoning_format': 'auto', 'cache_prompt': True,
         }
-        for key, value in [('model', model), ('gaudium_method', method), ('max_tokens', max_tokens),
+        for key, value in [('model', model), ('gaudium_method', method),
+                           ('gaudium_draft_tokens', draft_tokens), ('max_tokens', max_tokens),
                            ('temperature', temperature), ('seed', seed)]:
             if value is not None:
                 body[key] = value

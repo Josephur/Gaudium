@@ -13,7 +13,7 @@ use std::cell::Cell;
 use std::error::Error;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReclaimMode {
+pub(in crate::engine::nemochonk) enum ReclaimMode {
     /// Idle prompt tiles and experts of a width only one prompt length has, until `usize` command
     /// pages are free.
     Tails(usize),
@@ -35,6 +35,14 @@ pub(super) enum ReclaimMode {
     Full,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::engine::nemochonk) enum ReclaimTarget {
+    CommandPages(ReclaimMode),
+    CompactTables {
+        mode: ReclaimMode,
+        before: (usize, usize),
+    },
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
     Single,
@@ -42,7 +50,7 @@ pub(super) enum Admission {
 }
 
 #[derive(Debug)]
-pub(super) enum PrepareError {
+pub(in crate::engine::nemochonk) enum PrepareError {
     /// Discovery only. No kernels staged, routes taken or programs prepared by this attempt.
     Multi,
     Full(String),
@@ -73,9 +81,13 @@ impl PrepareError {
     /// Older multi-program compilers return a contextual string after releasing
     /// partial DAGs. This conversion is never used for single-window binders.
     // TODO(proof #1217): a released sequence can retry only the final SDK space error, never an arbitrary validation failure.
-    pub(super) fn released(message: String) -> Self {
+    pub(in crate::engine::nemochonk) fn released(message: String) -> Self {
         let cause = message.rsplit_once(": ").map_or(message.as_str(), |(_, cause)| cause);
-        if !left_something(&message) && !message.starts_with("stage kernel ") && cause == PacketError::CommandSpace.to_string() {
+        if !left_something(&message)
+            && !message.starts_with("stage kernel ")
+            && (cause == PacketError::CommandSpace.to_string()
+                || cause == PacketError::CompactTableSpace.to_string())
+        {
             Self::Full(message)
         } else {
             Self::from(message)
@@ -112,7 +124,7 @@ impl PrepareError {
 }
 
 /// `why` a step failed, behind the release of what it had prepared.
-pub(super) fn undone(why: String, undo: Result<(), Box<dyn Error>>) -> String {
+pub(in crate::engine::nemochonk) fn undone(why: String, undo: Result<(), Box<dyn Error>>) -> String {
     preparation_failed(why, undo).to_string()
 }
 
@@ -184,12 +196,27 @@ impl Admission {
     // TODO(proof #1217): a binder error, even one of the same type, never permits a retry.
     pub(super) fn refused(self, bound: bool, error: Box<dyn Error>, context: &str) -> PrepareError {
         let message = format!("{context}: {error}");
-        if bound && error.downcast_ref() == Some(&PacketError::CommandSpace) {
+        if bound
+            && matches!(
+                error.downcast_ref(),
+                Some(PacketError::CommandSpace | PacketError::CompactTableSpace)
+            )
+        {
             PrepareError::Full(message)
         } else {
             PrepareError::Failed(message)
         }
     }
+}
+
+/// True iff `message` is a clean (fully rolled-back) owner Compact run-table space refusal.
+pub(super) fn is_compact_table_refusal(message: &str) -> bool {
+    !left_something(message)
+        && !message.starts_with("stage kernel ")
+        && message
+            .rsplit_once(": ")
+            .map_or(message, |(_, cause)| cause)
+            == PacketError::CompactTableSpace.to_string()
 }
 
 /// A fragmented pool can refuse a program even above the usual watermark.
@@ -235,12 +262,52 @@ pub(super) fn try_single<S, T>(
 // TODO(proof #1217): only a pre-upload code refusal or recoverable command-space or pre-upload code collision escalates from
 // tier to tier, with at most nine binds, an idle guard and a strict free-page increase before every
 // retry. No tier before the last two frees a common writing program or a draft program.
+fn tier_mode(tier: usize, goal: usize) -> ReclaimMode {
+    match tier {
+        0 => ReclaimMode::Tails(goal),
+        1 => ReclaimMode::TailsAll,
+        2 => ReclaimMode::Optional,
+        3 => ReclaimMode::Reading(goal),
+        4 => ReclaimMode::ReadingAll,
+        5 => ReclaimMode::Cold,
+        6 => ReclaimMode::Incremental(goal),
+        _ => ReclaimMode::Full,
+    }
+}
+
 pub(super) fn try_single_or_flush<S, T>(
     session: &mut S,
     guard: impl Fn(&S) -> &SramFlightGuard,
     free: impl Fn(&S) -> usize,
-    mut prepare: impl FnMut(&mut S) -> Result<T, PrepareError>,
+    prepare: impl FnMut(&mut S) -> Result<T, PrepareError>,
     mut reclaim: impl FnMut(&mut S, ReclaimMode) -> Result<bool, String>,
+) -> Result<Option<T>, String> {
+    try_single_or_flush_with_tables(
+        session,
+        guard,
+        free,
+        |_| (0, 0),
+        prepare,
+        |s, target| match target {
+            ReclaimTarget::CommandPages(mode) => reclaim(s, mode),
+            ReclaimTarget::CompactTables { .. } => Ok(false),
+        },
+    )
+}
+
+/// Like [`try_single_or_flush`], additionally routing clean [`PacketError::CompactTableSpace`]
+/// refusals through [`ReclaimTarget::CompactTables`] and requiring a strict increase in
+/// `(free_compact_table_runs, largest_compact_table_runs)` before retrying `prepare`.
+// TODO(proof #1217): CompactTableSpace retries only after an idle guard and a strict increase in
+// free or largest contiguous Compact table runs; CommandSpace/code-window refusals keep the exact
+// free-page progression invariant.
+pub(in crate::engine::nemochonk) fn try_single_or_flush_with_tables<S, T>(
+    session: &mut S,
+    guard: impl Fn(&S) -> &SramFlightGuard,
+    free: impl Fn(&S) -> usize,
+    free_tables: impl Fn(&S) -> (usize, usize),
+    mut prepare: impl FnMut(&mut S) -> Result<T, PrepareError>,
+    mut reclaim: impl FnMut(&mut S, ReclaimTarget) -> Result<bool, String>,
 ) -> Result<Option<T>, String> {
     ensure_idle_for_eviction(guard(session))?;
     let mut refusal = match prepare(session) {
@@ -251,20 +318,26 @@ pub(super) fn try_single_or_flush<S, T>(
     };
     for tier in 0..8 {
         ensure_idle_for_eviction(guard(session))?;
-        let before = free(session);
-        let goal = target(before)?;
-        let _ = reclaim(session, match tier {
-            0 => ReclaimMode::Tails(goal),
-            1 => ReclaimMode::TailsAll,
-            2 => ReclaimMode::Optional,
-            3 => ReclaimMode::Reading(goal),
-            4 => ReclaimMode::ReadingAll,
-            5 => ReclaimMode::Cold,
-            6 => ReclaimMode::Incremental(goal),
-            _ => ReclaimMode::Full,
-        })?;
-        if free(session) <= before {
-            continue;
+        if is_compact_table_refusal(&refusal) {
+            let before = free_tables(session);
+            let _ = reclaim(
+                session,
+                ReclaimTarget::CompactTables {
+                    mode: tier_mode(tier, 0),
+                    before,
+                },
+            )?;
+            let after = free_tables(session);
+            if after.0 <= before.0 && after.1 <= before.1 {
+                continue;
+            }
+        } else {
+            let before = free(session);
+            let goal = target(before)?;
+            let _ = reclaim(session, ReclaimTarget::CommandPages(tier_mode(tier, goal)))?;
+            if free(session) <= before {
+                continue;
+            }
         }
         ensure_idle_for_eviction(guard(session))?;
         match prepare(session) {
@@ -382,16 +455,110 @@ mod tests {
 
     #[test]
     fn released_sequences_recognize_only_owner_space_or_code_reservations() {
-        let room = PacketError::CommandSpace;
-        for message in [
-            format!("compile_cached_prefill_program dag[0/8]: {room}"),
-            format!("WideMoe blk 1 T=4096 p=0/1: {room}"),
-            format!("stage kernel idx.o: {}", CODE_WINDOW_REFUSALS[0]),
-        ] {
-            assert!(matches!(PrepareError::released(message), PrepareError::Full(_)));
+        for room in [PacketError::CommandSpace, PacketError::CompactTableSpace] {
+            for message in [
+                format!("compile_cached_prefill_program dag[0/8]: {room}"),
+                format!("WideMoe blk 5 T=1024 p=2/9: prepare mixed WideMoe sub-program 2: {room}"),
+            ] {
+                assert!(matches!(PrepareError::released(message.clone()), PrepareError::Full(_)));
+                assert_eq!(
+                    is_compact_table_refusal(&message),
+                    room == PacketError::CompactTableSpace
+                );
+            }
+            assert!(matches!(Admission::Conservative.refused(true, Box::new(room), "mtp"), PrepareError::Full(_)));
+            assert!(matches!(Admission::Conservative.refused(false, Box::new(room), "mtp"), PrepareError::Failed(_)));
+            let dirty = undone(
+                format!("WideMoe blk 5 T=1024 p=2/9: {room}"),
+                Err("table slot still busy".into()),
+            );
+            assert!(matches!(PrepareError::released(dirty.clone()), PrepareError::Failed(_)));
+            assert!(!is_compact_table_refusal(&dirty));
         }
-        assert!(matches!(Admission::Conservative.refused(true, Box::new(room), "mtp"), PrepareError::Full(_)));
-        assert!(matches!(Admission::Conservative.refused(false, Box::new(room), "mtp"), PrepareError::Failed(_)));
+        let code_msg = format!("stage kernel idx.o: {}", CODE_WINDOW_REFUSALS[0]);
+        assert!(matches!(PrepareError::released(code_msg.clone()), PrepareError::Full(_)));
+        assert!(!is_compact_table_refusal(&code_msg));
+    }
+
+    #[test]
+    fn compact_table_refusal_reclaims_only_table_holders_and_coalesces_fragmentation() {
+        struct TablePool {
+            guard: SramFlightGuard,
+            free_pages: usize,
+            holes: Vec<usize>,
+            binds: usize,
+        }
+        impl TablePool {
+            fn table_room(&self) -> (usize, usize) {
+                let sum = self.holes.iter().sum();
+                let max = self.holes.iter().copied().max().unwrap_or(0).min(512);
+                (sum, max)
+            }
+            fn alloc(&mut self, need: usize) -> Result<usize, PrepareError> {
+                self.binds += 1;
+                if let Some(h) = self.holes.iter_mut().filter(|&&mut h| h >= need).min_by_key(|&&mut h| h) {
+                    *h -= need;
+                    Ok(need)
+                } else {
+                    Err(PrepareError::released(format!(
+                        "WideMoe blk 5 T=1024 p=2/9: prepare mixed WideMoe sub-program 2: {}",
+                        PacketError::CompactTableSpace
+                    )))
+                }
+            }
+        }
+
+        // Plenty of command pages (21,947), but Compact table holes are fragmented ([200, 200] < 432).
+        // Tier 0..1 have no one-off tails; Tier 2 (Optional) frees an inactive width (+180 -> [380, 200] < 432);
+        // Tier 3..4 (Reading/ReadingAll) coalesces unpinned reading table holders -> [812] >= 432!
+        let mut pool = TablePool {
+            guard: SramFlightGuard::default(),
+            free_pages: 21_947,
+            holes: vec![200, 200],
+            binds: 0,
+        };
+        let mut saw_page_reclaim = false;
+        let mut table_tiers = Vec::new();
+        let got = try_single_or_flush_with_tables(
+            &mut pool,
+            |s| &s.guard,
+            |s| s.free_pages,
+            TablePool::table_room,
+            |s| s.alloc(432),
+            |s, target| match target {
+                ReclaimTarget::CommandPages(_) => {
+                    saw_page_reclaim = true;
+                    Ok(false)
+                }
+                ReclaimTarget::CompactTables { mode, .. } => {
+                    table_tiers.push(mode);
+                    match mode {
+                        ReclaimMode::Optional => {
+                            s.holes[0] += 180; // still 380 < 432
+                        }
+                        ReclaimMode::ReadingAll => {
+                            let total: usize = s.holes.iter().sum::<usize>() + 232;
+                            s.holes = vec![total]; // coalesced 812 >= 432
+                        }
+                        _ => {}
+                    }
+                    Ok(true)
+                }
+            },
+        );
+        assert_eq!(got, Ok(Some(432)));
+        assert!(!saw_page_reclaim, "CompactTableSpace must never trigger command-page eviction");
+        assert_eq!(pool.binds, 3);
+        assert_eq!(
+            table_tiers,
+            vec![
+                ReclaimMode::Tails(0),
+                ReclaimMode::TailsAll,
+                ReclaimMode::Optional,
+                ReclaimMode::Reading(0),
+                ReclaimMode::ReadingAll,
+            ]
+        );
     }
 
     #[test]

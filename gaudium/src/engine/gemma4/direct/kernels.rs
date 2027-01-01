@@ -192,7 +192,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     TableKernel {
         // kernel mode: attn_softmax_chunk_gaudi2.c: nvalid = (mode == 0 ? cur + t + 1 : cur) - base
         file: "attn_softmax_chunkx_gaudi2.o",
-        pin: pin("b6ba598921e917a7cff9da93f7aa86927833eada1935a775d27f1080256d5099236345119537f7517f2bedf77d450bfb"),
+        pin: pin("917e9fb751a1ea4441bfffa917101054d0956934c79f0ad697f2b5a6d2c36804f479a1174371469ed0ed2e0b3e9e23a8"),
         operands: &[Input(F32), Input(I32), Output(Bf16), Output(F32)],
         scalars: 6,
         validate: soft_chunk,
@@ -228,7 +228,7 @@ pub(crate) static KERNELS: [TableKernel; 45] = [
     },
     TableKernel {
         file: "direct_chscale_gaudi2.o",
-        pin: pin("a0b08a7521498eb5716d4b5bbbab5c177ba5403e349026a33b014f6bd1b0e4f2ff27cd127f139f525197cc6aca79c2db"),
+        pin: pin("6df7a0fa3f98c4385a6362e36b6ad82c9601c293a6ae22ff65f0cf3ca2513e1f4f076918f841ebf9dcbba4acdae43303"),
         operands: &[Input(Bf16), Input(Bf16), Output(Bf16)],
         scalars: 1,
         validate: chscale,
