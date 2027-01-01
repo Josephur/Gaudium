@@ -42,6 +42,7 @@ void main(tensor x, tensor res, tensor w, tensor sum, tensor y, int T)
 {
     const int5 idx = get_index_space_offset();
     const int5 isz = get_index_space_size();
+    if (idx[0] >= T) return;                          // a box past the rows: the core only keeps up with the launches
     const uchar256 lid8 = read_lane_id_1b_b();
     const uchar256 l16 = (lid8 >> 2) & 15;
     const uchar256 P8 = xor_pat(l16, 8), P4 = xor_pat(l16, 4), P2 = xor_pat(l16, 2), P1 = xor_pat(l16, 1);

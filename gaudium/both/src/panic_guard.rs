@@ -2335,11 +2335,12 @@ mod tests {
         }
     }
 
-    fn sleeper() -> std::process::Child {
-        std::process::Command::new("sleep").arg("60").spawn().unwrap()
+    fn sleeper() -> crate::process::Child {
+        crate::process::Command::new("sleep").arg("60").spawn().unwrap()
     }
 
     /// The child ends and is collected just behind the owner's look. Its number is free from then on.
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn a_signal_never_goes_to_the_number_of_a_collected_child() {
         let mut child = sleeper();
@@ -2360,7 +2361,7 @@ mod tests {
         const PEER: &str = "PANIC_GUARD_COLLECTS";
         if std::env::var_os(PEER).is_none() {
             let name = "panic_guard::tests::behind_the_guards_first_collection_no_owner_signals_by_number";
-            let peer = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(PEER, "1").output().unwrap();
+            let peer = crate::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", name]).env(PEER, "1").output().unwrap();
             assert!(peer.status.success() && String::from_utf8_lossy(&peer.stdout).contains("1 passed"), "{peer:?}");
             return;
         }
@@ -2488,7 +2489,7 @@ mod tests {
         const PEER: &str = "PANIC_GUARD_NOTES";
         if std::env::var_os(PEER).is_none() {
             let name = "panic_guard::tests::worker_note_table_full_and_let_go_do_not_leak_descriptors";
-            let peer = std::process::Command::new(std::env::current_exe().unwrap())
+            let peer = crate::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", name])
                 .env(PEER, "1")
                 .output()

@@ -25,7 +25,7 @@ use super::{
     sides, Result,
 };
 use super::{geometry::Geometry, CastShape, DRAFT_PREFIX};
-use crate::engine::{direct_fp8, direct_gdn::{self, graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8}}, direct_pages::joint};
+use crate::engine::{direct_fp8, direct_gdn::{self, graph::{GDN_ONE, GDN_ONE_FP8, GDN_ONE_SIDES, GDN_ONE_SIDES_FP8, GDN_ONE_SIDES_FP8_SCALED}}, direct_pages::joint};
 use crate::graph::{DataType as Ty, GraphBuilder, NodeId, NodeIoView, TensorId, TensorView};
 use g2cf_exec::{
     arena::Span,
@@ -331,12 +331,47 @@ struct Lower<'a> {
     v: Views<'a>,
     split: z_split::Bindings,
     calls: Vec<Call>,
+    /// The FP8 products whose reader applies their scale, by the number of their result, and those that are lowered:
+    /// the raw product and the scale of each channel.
+    folds: BTreeSet<usize>,
+    folded: BTreeMap<usize, (Span, Span)>,
     /// Dependencies of the calls that neither the graph nor the SDK states, and the places in SRAM
     /// for the scores and probabilities of a whole step's attention, which wait for them.
     edges: Vec<(usize, usize)>,
     slots: Option<joint::Slots>,
     /// The expert passes of the program, whose calls wait for their section's route words.
     experts: Vec<experts::Waiting>,
+}
+/// The FP8 products of a step of a few rows whose scale per channel the kernels behind them apply themselves, by their result:
+/// those that only a sum with its FP8 norm reads, and the projections that only a recurrent layer reads, queries to gate: its one
+/// launch, or of more rows the convolution and the output norm. It saves a launch behind each of these products, and all of them
+/// multiply in BF16 before anything else. The sum of the steered layer runs twice (`steered_add_norm`) and keeps its plain product.
+fn folds(nodes: &[NodeIoView<'_>], counts: &BTreeMap<usize, usize>, v: &Views<'_>, split: &z_split::Bindings) -> BTreeSet<usize> {
+    if v.t > 16 || v.local.is_some() {
+        return BTreeSet::new();
+    }
+    let steered = v.layout.steer_layer.map(|l| format!("L{l}_out"));
+    let products = nodes.iter().enumerate().filter(|(_, n)| n.guid == "fp8_gemm_bf16");
+    let folded = products.filter_map(|(i, n)| {
+        let y = n.outputs.first()?;
+        let j = i + 1 + nodes[i + 1..].iter().position(|r| r.inputs.iter().any(|x| x.id == y.id))?;
+        let reader = &nodes[j];
+        let reads = reader.inputs.iter().filter(|x| x.id == y.id && x.dims == y.dims).count();
+        let at = |i: usize| reader.inputs.get(i).is_some_and(|x| x.id == y.id);
+        let projection = at(0) && y.dims.first() == Some(&16384) && v.whole.is_some() && !split.ids.contains(&y.id);
+        let fp8 = |j: usize| nodes.get(j + 1).is_some_and(|c| c.guid == "convert_to_fp8_bf16");
+        let one = projection && reader.guid == GDN_ONE && reads == 2 && fp8(j);
+        let norm = || Some(j + 1 + nodes[j + 1..].iter().position(|r| r.inputs.iter().any(|x| x.id == y.id))?);
+        let two = projection
+            && reader.guid == "gaudium_gdn_prep"
+            && reads == 1
+            && counts.get(&y.id) == Some(&2)
+            && norm().is_some_and(|p| nodes[p].guid == "gaudium_gdn_post" && nodes[p].inputs.get(1).is_some_and(|x| x.id == y.id && x.dims == y.dims) && fp8(p));
+        // (the residual comes first)
+        let sum = reader.guid == "gaudium_fused_add_norm_fp8" && at(1) && reads == 1 && reader.outputs.first().map(|o| o.name) != steered.as_deref();
+        (two || counts.get(&y.id) == Some(&reads) && (one || sum)).then_some(y.id)
+    });
+    folded.collect()
 }
 impl Lower<'_> {
     // TODO(proof #1217): a fused quantizer only consumes the two
@@ -655,21 +690,42 @@ impl Lower<'_> {
             return if packed { self.packed_prep(n.guid, args) } else { self.front(n.name, args) };
         }
         self.split.view(n, &mut args, self.v.t)?;
+        // The scale of an FP8 product that this node applies itself, on the raw product.
+        // TODO(proof #1217): every reader of a folded product applies its scale once (`folds`).
+        let mut scale = None;
+        if let Some((x, &(raw, table))) = n.inputs.iter().take(2).find_map(|x| Some((x, self.folded.get(&x.id)?))) {
+            for (a, v) in args.iter_mut().zip(&n.inputs).filter(|(_, v)| v.id == x.id) {
+                if a.span.bytes() != raw.bytes() {
+                    return Err(format!("{} reads a part of a folded product", v.name).into());
+                }
+                a.span = raw;
+            }
+            let arg = Arg { elem: Operand::Input(Element::Bf16), dims: vec![(table.bytes() / 2).try_into()?], span: table, name: "scales" };
+            if n.guid == "gaudium_fused_add_norm_fp8" {
+                args.insert(4, arg);
+                return self.kernel("gaudium_fused_add_norm_fp8_scaled", params, &args);
+            }
+            if n.guid == "gaudium_gdn_post_fp8" {
+                args.insert(4, arg);
+                return self.kernel("gaudium_gdn_post_fp8_scaled", params, &args);
+            }
+            scale = Some(arg);
+        }
         if matches!(n.guid, "gaudium_gdn_prep" | GDN_ONE | GDN_ONE_FP8) && self.v.whole.is_some() {
-            return self.either_side(n, params, args);
+            return self.either_side(n, params, args, scale);
         }
         // The target input norm consumes the pre-rounded coefficient (an offset weight) or the
         // weight itself. Drafter RMS norms consume their original, unbiased weights.
-        if n.guid == "rms_norm_fwd_bf16" && (n.name == "L0_h_norm" || params.last() == Some(&256)) {
-            if n.name != "L0_h_norm"
+        if n.guid == "rms_norm_fwd_bf16"
+            && (n.name == "L0_h_norm" || params.last() == Some(&256))
+            && (n.name != "L0_h_norm"
                 || !matches!(params, [1, eps, 0, 0, 0, 0, 0, 0, 0 | 256] if *eps == 1e-6f32.to_bits())
                 || args.len() != 3
                 || args[1].name != "L0_w_in"
                 || args[0].name != "x0"
-                || args[2].name != "L0_h"
-            {
-                return Err("unqualified input RMS norm".into());
-            }
+                || args[2].name != "L0_h")
+        {
+            return Err("unqualified input RMS norm".into());
         }
         if self.v.shortlist && n.guid == "gaudium_df_topk1" {
             // TODO(proof #1217): the top-k reader and its only producer
@@ -753,7 +809,7 @@ impl Lower<'_> {
     /// side written. The step is then the same program in either direction.
     // TODO(proof #1217): the operand is exactly the side the step would read and the one it
     // would write, and no other call of the program has a byte of it.
-    fn either_side(&mut self, n: &NodeIoView<'_>, params: &[u32], mut args: Vec<Arg<'_>>) -> Result<()> {
+    fn either_side<'n>(&mut self, n: &NodeIoView<'_>, params: &[u32], mut args: Vec<Arg<'n>>, scale: Option<Arg<'n>>) -> Result<()> {
         let name = n.name;
         let layer = super::layout::layer(name).ok_or("a convolution without a layer")?;
         let (both, rows) = sides::span(self.v.layout, self.v.slab, layer)?;
@@ -777,12 +833,22 @@ impl Lower<'_> {
             let at = args.len() - 5;
             args[at] = kept;
             args.splice(2..4, [word]);
+            if let Some(scale) = scale {
+                if guid != GDN_ONE_SIDES_FP8 {
+                    return Err(format!("{name} takes no scale").into());
+                }
+                args.insert(args.len() - 5, scale);
+                return self.kernel(GDN_ONE_SIDES_FP8_SCALED, &[], &args);
+            }
             return self.kernel(guid, &[], &args);
         }
         let Ok([z, conv, _, _, _, q, k, v, _, _]) = <[Arg<'_>; 10]>::try_from(args) else {
             return Err(format!("invalid operands of {name}").into());
         };
-        self.kernel(guid, &[], &[z, conv, word, q, k, v, kept])
+        match scale {
+            Some(scale) => self.kernel("gaudium_gdn_prep_sides_scaled", &[], &[z, conv, word, scale, q, k, v, kept]),
+            None => self.kernel(guid, &[], &[z, conv, word, q, k, v, kept]),
+        }
     }
     /// The front end of a target layer's attention over K/V rows that hold every head: the queries of
     /// the tile's products, in the numbers and the unit of the load's attention, and the keys and
@@ -1066,10 +1132,10 @@ impl Lower<'_> {
         let small = self.v.shortlist && y.name == "blk_logits";
         let (cols, b, raw, c) = if small {
             let rows = self.v.layout.geom.draft_rows;
-            // (DSpine keeps FP8 rows of its own, DFlash2 reads the head of the load)
+            // (DSpine reads an FP8 head of the load, or keeps rows of its own: FP8 ones, and BF16 ones beside an FP8 head. DFlash2 reads the head of the load)
             if (m, u64::from(k), cols, batches) != (rows, self.v.layout.geom.hidden, self.v.layout.vocab(), 1)
-                || (quant && (n.name != "blk_logits_gemm8" || !matches!(w.name, "ds_W_lmd_f8" | crate::engine::lm_head::FP8_NAME)))
-                || (!quant && (n.name != "blk_logits_gemm" || w.name != "W_lm"))
+                || (quant && (!matches!((n.name, w.name), ("blk_logits_gemm8", "ds_W_lmd_f8" | crate::engine::lm_head::FP8_NAME) | ("blk_logits_gemm", crate::engine::lm_head::FP8_NAME))))
+                || (!quant && (n.name != "blk_logits_gemm" || !matches!(w.name, "W_lm" | crate::engine::shared::drafts::dspine::DS_LM)))
             {
                 return Err(format!("unexpected draft head {:?} {:?}", w.name, y.name).into());
             }
@@ -1110,7 +1176,7 @@ impl Lower<'_> {
             {
                 return Err("invalid scale dtype".into());
             }
-            let table = self.v.resolve(&direct_fp8::table_name(w.name))?;
+            let table = self.v.resolve(&direct_fp8::product_table(w.name, scales[0].name))?;
             let rows = 2 * 256 * u64::from(cols);
             if c.bytes() != 2 * rows {
                 return Err(format!("unexpected split projection output {}", y.name).into());
@@ -1170,12 +1236,16 @@ impl Lower<'_> {
                 return Err("invalid scale dtype".into());
             }
             use Element::Bf16;
-            let table = self.v.resolve(&direct_fp8::table_name(w.name))?;
+            let table = self.v.resolve(&direct_fp8::product_table(w.name, scales[0].name))?;
             let table = if small {
                 table.subspan(0, 2 * u64::from(DRAFT_PREFIX))?
             } else {
                 table
             };
+            if self.folds.contains(&y.id) {
+                self.folded.insert(y.id, (raw, table));
+                return Ok(());
+            }
             self.kernel(
                 "scale",
                 &[],
@@ -1452,6 +1522,10 @@ impl Section {
     pub(super) fn routed(&self) -> u32 {
         self.calls.iter().map(Call::routed).sum()
     }
+    /// Whether it converts rows to FP8, as every program with FP8 weights does.
+    pub(super) fn converts(&self) -> bool {
+        self.calls.iter().any(|c| matches!(c, Call::Cast(..)))
+    }
     /// Its products that route.
     pub(super) fn routed_products(&self) -> usize {
         self.calls.iter().filter(|c| c.routed() > 0).count()
@@ -1641,6 +1715,8 @@ pub(super) fn lower(
         v,
         split: z_split::Bindings::default(),
         calls: vec![],
+        folds: BTreeSet::new(),
+        folded: BTreeMap::new(),
         edges: vec![],
         slots: v.whole.and(v.slots).map(|area| pages::slots(&v, area)).transpose()?,
         experts: vec![],
@@ -1670,6 +1746,7 @@ pub(super) fn lower(
     let target = v.own.is_none() && nodes.first().is_some_and(|n| !super::sampler::reads_out(n.guid));
     if target {
         l.split = z_split::Bindings::checked(&nodes, v.t, &counts, &v.layout.geom)?;
+        l.folds = folds(&nodes, &counts, &v, &l.split);
     }
     if v.shortlist {
         let mut writers = nodes
@@ -1742,19 +1819,16 @@ pub(super) fn lower(
         let attention = paged
             && (pages::layer(n.name).is_some()
                 || n.name.starts_with('L') && n.name.ends_with("_attn_post"));
-        // The ring's probability tensor has a dense writer and two
-        // strided readers. The SDK only accepts a single matching layout
-        // within one program. Complete the writer before either slice.
-        let ring_pv = v.layout.geom.split_ring() && n.name.starts_with('D') && n.name.ends_with("_pv_ctx");
-        let cut = ring_pv
-            || attention
+        let cut = attention
             || l.other_pipeline(n)
             || is_readout
             || boundary
             || full
             || (visual && j == 1)
             || n.name == "ctx_concat"
-            || (v.t == 1 && n.name == "logits_gemm")
+            // TODO(proof #1217): replaying the one-row readout after prefill or
+            // prefix reuse must cast the selected final row before projecting it.
+            || (v.t == 1 && (n.name == "h_final_lmcast" || (n.name == "logits_gemm" && n.guid == "gemm")))
             || ((v.t == v.layout.geom.draft_rows || v.own.is_some()) && n.name == "df_ids");
         if cut && !l.calls.is_empty() {
             parts.push(cut_off(&mut l, nodes[first].name.into()));
@@ -1956,7 +2030,6 @@ pub(super) fn lower(
         }
     }
     // TODO(proof #1217): the block starts at df_ids in the program of its own width.
-    // The cuts of split rings occur strictly after the start of the block.
     // TODO(proof #1217): a seed program holds target sections only.
     if target && v.layout.seed {
         if parts
@@ -2039,9 +2112,6 @@ pub(super) fn draft_sections(geom: &Geometry, t: u32) -> Vec<String> {
         if t == geom.draft_rows {
             out.push("df_ids".into());
         }
-        if t < 64 && geom.split_ring() {
-            out.extend((0..geom.draft_layers).map(|i| format!("D{i}_pv_ctx")));
-        }
     }
     out
 }
@@ -2083,6 +2153,37 @@ mod command_identity {
             assert!(std::ptr::eq(p.sig.dims, e.program.sig.dims), "{}", e.guid);
         }
         assert!(extents > 0);
+        Ok(())
+    }
+
+    /// A step of any width and parity steers its layer once: from the plain sum, which a call before wrote, into the rows that the
+    /// layers behind read.
+    #[test]
+    fn a_step_steers_its_layer_once() -> Result<()> {
+        use crate::engine::qwen3::direct::{graphs_at, layout::STEER_OUT, tests::model, KV_CHUNK};
+        for (fp8, at) in [(true, 20), (true, 23), (false, 20)] {
+            let (s, d) = model(fp8);
+            let gs = graphs_at(&s, &d, KV_CHUNK);
+            let l = super::super::layout::Layout::plan_ctx_steered(&gs, true, KV_CHUNK, false, Some(at))?;
+            let slab = Arena::hbm(0x1001_6000_8000_0000, l.bytes)?.backing();
+            let mut lib = Library::unread();
+            for ((t, g), odd) in gs.iter().filter(|(t, _)| *t <= 16).flat_map(|x| [(x, false), (x, true)]) {
+                let v = l.bind(slab, *t, odd)?;
+                let after = v.part(STEER_OUT, l.geom.hidden as u64 * u64::from(*t) * 2)?;
+                let parts = lower(g, v, &mut lib, Path::new(""), false)?;
+                let calls: Vec<_> = parts.iter().flat_map(|p| &p.calls).collect();
+                let steers: Vec<_> = calls.iter().enumerate().filter_map(|(i, c)| match c {
+                    Call::Kernel(slot, io) if lib.texts.programs[*slot].file == crate::engine::direct_steer::STEER_KERNEL.file => Some((i, io)),
+                    _ => None,
+                }).collect();
+                let [(i, io)] = steers[..] else { return Err(format!("fp8={fp8} T{t}: {} steering calls", steers.len()).into()) };
+                assert_eq!(io.last().map(|x| x.buffer), Some(after), "fp8={fp8} T{t}");
+                let touches = |c: &Call, b: Span| matches!(c, Call::Kernel(_, io) if io.iter().any(|x| x.buffer == b));
+                assert!(calls[..i].iter().any(|c| touches(c, io[0].buffer)), "fp8={fp8} T{t}: the sum");
+                assert!(!calls[..i].iter().any(|c| touches(c, after)), "fp8={fp8} T{t}: old rows");
+                assert!(calls[i + 1..].iter().filter(|c| touches(c, after)).count() >= 2, "fp8={fp8} T{t}: the norm and the next layer");
+            }
+        }
         Ok(())
     }
 

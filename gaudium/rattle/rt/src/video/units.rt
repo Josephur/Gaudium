@@ -1,0 +1,72 @@
+//! Which units of an H.264 or HEVC stream say themselves that they are damaged, as `gaudium_video::native::bits`
+//! decides it before a unit goes to a decoder core. The first bit of a unit's first byte (`forbidden_zero_bit`)
+//! has to be 0 in both codecs (ITU-T H.264, clause 7.4.1; H.265, clause 7.4.2.2).
+//!
+//! In an Annex B packet a unit begins behind every `0 0 1`, wherever that is. Bytes before the first one belong to
+//! no unit. Nothing is assumed of where a unit ends, or of the bytes in it: a `0 0 1` inside what the sender took for
+//! one unit begins another one here, as it does for a core. A unit without a byte says nothing.
+#![dialect(Rust)]
+
+ghost { from native.List use get_elem? };
+
+/// Whether a unit with this first byte is damaged.
+fn head_is_set(head: u8) -> bool
+    ensures set { result ≡ true → 128 ≤ head }
+    ensures clear { result ≡ false → head < 128 }
+{
+    head >= 0x80
+}
+
+/// Whether a unit, given by itself, is damaged.
+pub(crate) fn unit_is_marked(unit: &[u8]) -> bool
+    ensures has_a_byte { result ≡ true → 0 < length unit.now }
+    ensures set { result ≡ true → (head : ℕ) → get_elem? unit.now 0 ≡ Some head → 128 ≤ head }
+    ensures clear { result ≡ false → (head : ℕ) → get_elem? unit.now 0 ≡ Some head → head < 128 }
+{
+    if unit.is_empty() {
+        return false;
+    }
+    head_is_set(unit[0])
+}
+
+/// A damaged unit in a packet: whether there is one, and where its start code is.
+#[derive(Clone, Copy)]
+pub struct Marked {
+    pub(crate) found: bool,
+    pub(crate) at: usize,
+}
+
+/// The first damaged unit of an Annex B packet.
+pub(crate) fn first_marked(packet: &[u8]) -> Marked
+    ensures inside { result.found ≡ true → result.at + 3 < length packet.now }
+    ensures start_code {
+        result.found ≡ true →
+        (get_elem? packet.now result.at ≡ Some 0) × (get_elem? packet.now (result.at + 1) ≡ Some 0) ×
+        (get_elem? packet.now (result.at + 2) ≡ Some 1)
+    }
+    ensures set { result.found ≡ true → (head : ℕ) → get_elem? packet.now (result.at + 3) ≡ Some head → 128 ≤ head }
+    ensures none_left_out {
+        result.found ≡ false → (at : ℕ) → (head : ℕ) →
+        get_elem? packet.now at ≡ Some 0 → get_elem? packet.now (at + 1) ≡ Some 0 → get_elem? packet.now (at + 2) ≡ Some 1 →
+        get_elem? packet.now (at + 3) ≡ Some head → head < 128
+    }
+{
+    let mut i = 0;
+    while i < packet.len() && packet.len() - i > 3 {
+        if packet[i] == 0 && packet[i + 1] == 0 && packet[i + 2] == 1 && head_is_set(packet[i + 3]) {
+            return Marked { found: true, at: i };
+        }
+        i += 1;
+    }
+    Marked { found: false, at: 0 }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_video_unit_marked(unit: &[u8]) -> u8 {
+    unit_is_marked(unit) as u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_video_packet_marked(packet: &[u8]) -> u8 {
+    first_marked(packet).found as u8
+}

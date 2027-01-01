@@ -93,7 +93,7 @@ pub fn serve(root: &Path) -> Result<(), String> {
 /// The checks on the open card. Every core is stopped again before this returns, also behind an error.
 fn on_cores(session: &mut DagSession, lease: &Lease, arcs: &VerifiedArcs, bytes: u64) -> Result<(), String> {
     let scans = arcs.take_with_watchdog()?;
-    let fd = crate::synapse::flight_recorder::find_device_fd().ok_or("the self-test needs exactly one open accelerator")?;
+    let fd = crate::nic::cores::find_device_fd().ok_or("the self-test needs exactly one open accelerator")?;
     let buffer = session.alloc_hbm_aligned(bytes, ALIGN).map_err(|e| e.to_string())?;
     let (at, _) = place(buffer.address(), &buffers(scans)).ok_or("the test's buffers overflow")?;
     // (an open sends a ping; a link that is open stops its core when it is dropped)

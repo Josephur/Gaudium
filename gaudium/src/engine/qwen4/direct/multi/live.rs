@@ -25,6 +25,7 @@ use super::super::planner::{Commit, RING, WIDTHS};
 use super::batch::WidePrompt;
 use super::*;
 use crate::engine::{direct_close::{both, Failed}, direct_experts::reports, shared::lease::STOPPED_BETWEEN_PROGRAMS};
+use crate::{decisions, engine::direct_refusal::{left_something, CODE_WINDOW_REFUSALS}};
 use crate::engine::{direct_trace, direct_vit::{qwen_vl::{Early, Site}, room::{Room, Running}}};
 use crate::engine::insight::direct::{observer::Reports, DirectPlan};
 use crate::{
@@ -473,13 +474,16 @@ impl<'a> Pair<'a> {
     }
 
     /// Prepares the step once more for the first `until` positions of the context, in both
-    /// parities, and returns whether there were command pages for it.
+    /// parities, and returns whether there was room for its commands and the code of its kernels.
     // TODO(proof #1217): a front is added whole or not at all, computes what the step of
     // the whole context does for every tile that ends inside it, and publishes its routes into
     // words of its own, which its own observer reads where the load has a `watch`.
     #[allow(clippy::too_many_arguments)]
     fn add_front(&mut self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, watch: Option<&taps::Observation>, steer: Option<SteerBind>) -> Result<bool> {
-        let Some(Made { programs, words, published }) = self.step_to(s, code, lease, buf, lib, reach, steer)? else { return Ok(false) };
+        // ([`Self::serve_all`] cannot do without the same programs, so the want of a code window is only
+        // passed over here)
+        let made = if_room(self.step_to(s, code, lease, buf, lib, reach, steer, None))?.flatten();
+        let Some(Made { programs, words, published }) = made else { return Ok(false) };
         match watch.map(|w| w.program(s, self.plan.rows, 1 + self.fronts.len(), words, &published)).transpose() {
             Ok(observer) => {
                 self.fronts.push(Front { reach, programs, observer });
@@ -496,7 +500,8 @@ impl<'a> Pair<'a> {
     }
 
     /// Prepares the programs of the whole context again, in the pages of the ones there are, so that
-    /// they serve every position.
+    /// they serve every position. They write into the route words of those: the arena of the words gives nothing
+    /// back, and what the front that found no room took may have been the last of it.
     // TODO(proof #1217): afterwards the pair serves every step inside the context, and its
     // observer reads the words these programs write, or the load fails.
     #[allow(clippy::too_many_arguments)]
@@ -508,7 +513,7 @@ impl<'a> Pair<'a> {
         let old = std::mem::take(&mut self.programs);
         let lens = old.each_ref().map(Vec::len);
         super::cleanup::release_all(old.into_iter().flatten().map(|part| part.program).chain(self.observer.take()), |p| s.release(p))?;
-        let made = self.step_to(s, code, lease, buf, lib, reach, steer)?.ok_or("no command pages for the reply steps of the whole context")?;
+        let made = self.step_to(s, code, lease, buf, lib, reach, steer, Some(self.storage))?.ok_or("no command pages for the reply steps of the whole context")?;
         (self.programs, self.storage, self.published) = (made.programs, made.words, made.published);
         self.observer = watch.map(|w| w.program(s, self.plan.rows, 0, self.storage, &self.published)).transpose()?;
         if self.programs.each_ref().map(Vec::len) != lens {
@@ -518,15 +523,17 @@ impl<'a> Pair<'a> {
         Ok(())
     }
 
-    /// The programs of [`Self::add_front`] (`None`: no command pages for them).
+    /// The programs of [`Self::add_front`] (`None`: no command pages or route words for them). `own`: the
+    /// route words of a step that is prepared again.
     #[allow(clippy::too_many_arguments)]
-    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>) -> Result<Option<Made>> {
+    fn step_to(&self, s: &mut DagSession, code: &mut Code, lease: &Lease, buf: Buffers, lib: &Library, reach: Reach, steer: Option<SteerBind>, own: Option<ResidentBuffer>) -> Result<Option<Made>> {
         let p = self.plan;
         if self.cores.contains(&true) || !self.forms.is_empty() || p.prompt_only {
             return Err("a front belongs to a step in whole programs of both parities".into());
         }
         // (an arena without room for the route words refuses and stays as it is)
-        let Ok(storage) = s.alloc_compact_routes(reach_route_bytes(p, reach)?) else { return Ok(None) };
+        let words = route_words(own, |b| b.bytes(), reach_route_bytes(p, reach)?, |bytes| s.alloc_compact_routes(bytes))?;
+        let Some(storage) = words else { return Ok(None) };
         let clear = vec![0; storage.bytes() as usize];
         s.upload(storage, &clear)?;
         if s.download(storage)? != clear {
@@ -653,18 +660,24 @@ fn own_span(buf: Buffers, p: &RowsPlan) -> Result<Span> {
 }
 
 /// The instruction windows a session holds, by their bytes. Each takes 16 command pages for as long
-/// as the session lives, and the forms of a step launch the same kernels.
-#[derive(Default)]
-struct Code(Vec<(Vec<u8>, StagedKernel)>);
+/// as the session lives, and the forms of a step launch the same kernels. The windows a part had before it
+/// found no room stay here too, for the parts behind it.
+struct Code<W = StagedKernel>(Vec<(Vec<u8>, W)>);
 
 impl Code {
-    // TODO(proof #1217): two kernels share a window exactly when their bytes are equal.
     fn stage(&mut self, s: &mut DagSession, k: &Authenticated<'_>) -> Result<StagedKernel> {
-        let image = k.image();
+        self.window(k.image(), || s.stage_kernel(k))
+    }
+}
+
+impl<W: Copy> Code<W> {
+    /// The window that holds `image`: the one there is, or the one that `stage` makes.
+    // TODO(proof #1217): two kernels share a window exactly when their bytes are equal.
+    fn window(&mut self, image: Vec<u8>, stage: impl FnOnce() -> Result<W>) -> Result<W> {
         if let Some((_, held)) = self.0.iter().find(|(bytes, _)| *bytes == image) {
             return Ok(*held);
         }
-        let staged = s.stage_kernel(k)?;
+        let staged = stage()?;
         self.0.push((image, staged));
         Ok(staged)
     }
@@ -1865,7 +1878,7 @@ impl Setup {
         };
         // The verify widths first: the prompt widths join after every program the load needs
         // ([`Resident::add_prompt_widths`]).
-        let (mut pairs, mut code) = (vec![], Code::default());
+        let (mut pairs, mut code) = (vec![], Code(vec![]));
         // (lanes that decode apart have verify widths of their own)
         for (p, lib) in self.plans.iter().zip(&self.libraries).filter(|(p, _)| self.lanes.is_none() && !prompt_only(p.rows)) {
             let auth = lib.authenticate(rows::Rows::new(p.rows.min(8).try_into()?)?)?;
@@ -2340,6 +2353,42 @@ const NO_PAGES: &str = "insufficient free shared HBM command pages";
 fn short_of_pages(e: &str) -> bool {
     !e.contains(super::cleanup::ALSO) && crate::engine::direct_prefix::short_of_pages(e)
 }
+/// Whether programs found no room beside all others: neither their commands, nor the code of their
+/// kernels, which goes to the top of the command pages.
+/// The session says both before it changes anything. An upload, a check or a release that failed ends the load
+/// ([`decisions::part_left_out`], proved in `safety/load_parts.rt`).
+fn no_room(e: &str) -> bool {
+    let window = CODE_WINDOW_REFUSALS.iter().any(|why| e.contains(why));
+    decisions::part_left_out(short_of_pages(e), window, left_something(e))
+}
+/// What was made of a part that a load can do without, `None` where it found no room ([`no_room`]). For
+/// such parts only: a load that lacks the code of a program it needs is refused.
+fn if_room<T>(made: Result<T>) -> Result<Option<T>> {
+    match made {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if no_room(&e.to_string()) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The prompt block of a load, as [`block::Block::prepare`] `made` it: `None` where its route words, its commands
+/// or the code of its kernels found no room. Every prompt is then read tile by tile.
+fn block_if_room<T>(rows: u64, made: Result<Option<T>>) -> Result<Option<T>> {
+    let made = if_room(made).map_err(|e| format!("Direct prompt block of {rows} rows: {e}"))?;
+    Ok(made.flatten())
+}
+
+/// The route words of a step that needs `needed` bytes of them: its `own`, where it is prepared again, or those
+/// that `take` gets from the arena (`None`: the arena is full). [`decisions::route_words_to_take`], proved in
+/// `safety/load_parts.rt`.
+fn route_words<W>(own: Option<W>, bytes: impl Fn(&W) -> u64, needed: u64, take: impl FnOnce(u64) -> Result<W>) -> Result<Option<W>> {
+    let more = decisions::route_words_to_take(own.as_ref().map_or(0, bytes), needed, own.is_some());
+    let more = more.ok_or("the route words of a step do not hold it a second time")?;
+    match own {
+        Some(own) => Ok(Some(own)),
+        None => block::optional_routes(take(more)),
+    }
+}
 
 impl<'a, 'b> Resident<'a, 'b> {
     /// Adds the parts of [`order::order`] behind every other program of a load of one lane, each as far as
@@ -2529,8 +2578,9 @@ impl<'a, 'b> Resident<'a, 'b> {
         Ok(all)
     }
 
-    /// The prompt block, behind everything else: a load without the command pages for it reads its
-    /// prompts tile by tile.
+    /// The prompt block, behind every program a load needs: a load without room for its commands or the code
+    /// of its kernels reads its prompts tile by tile. Its programs are gone then. The route words and the windows
+    /// it had by then stay taken, no more of either than a block that loads takes.
     fn add_block(&mut self, setup: &Setup, loaded: &[u64]) -> Result<()> {
         let Some(own) = &setup.block else { return Ok(()) };
         let Some(tile) = own.tile(&setup.plans, loaded) else {
@@ -2541,22 +2591,21 @@ impl<'a, 'b> Resident<'a, 'b> {
         s.lease.verify()?;
         let before = s.s.free_command_pages();
         let rows = own.rows();
-        match block::Block::prepare(s, tile, own, matches!(self.draft, Proposer::Flash(_))) {
-            Ok(block) => {
-                s.block = Some(block);
-                let free = s.s.free_command_pages();
-                eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: {} command pages, {free} free", before.saturating_sub(free));
-            }
-            Err(e) if short_of_pages(&e.to_string()) => {
-                eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room in the command pages ({before} free), left out");
-            }
-            Err(e) => return Err(format!("Direct prompt block of {rows} rows: {e}").into()),
+        let made = block::Block::prepare(s, tile, own, matches!(self.draft, Proposer::Flash(_)));
+        s.block = block_if_room(rows, made)?;
+        let free = s.s.free_command_pages();
+        let taken = before.saturating_sub(free);
+        if s.block.is_some() {
+            eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: {taken} command pages, {free} free");
+        } else {
+            eprintln!("[gaudium] Qwen4 Direct prompt block of {rows} rows: no room in the command pages ({before} free), left out ({taken} pages hold code of its kernels)");
         }
         Ok(())
     }
 
     /// The forms of the widest tile that leave out the chunks a step does not reach yet, last of all and
-    /// only into command pages nothing else took.
+    /// only into command pages nothing else took. Where the code of their kernels has no room either, the
+    /// load goes on without them.
     // TODO(proof #1217): every step has a form without them.
     fn add_short_forms(&mut self, setup: &Setup) -> Result<()> {
         let s = &mut self.session;
@@ -2567,7 +2616,8 @@ impl<'a, 'b> Resident<'a, 'b> {
             return Ok(());
         }
         let before = s.s.free_command_pages();
-        let n = pair.add_forms(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], &short)?;
+        // (the kernels are staged before the first form, so without room for one there is no form)
+        let n = if_room(pair.add_forms(s.s, &mut s.code, s.lease, s.buf, &setup.libraries[at], &short))?.unwrap_or(0);
         let list = short[..n].iter().map(|r| r.until.to_string()).collect::<Vec<_>>().join(", ");
         let free = s.s.free_command_pages();
         eprintln!("[gaudium] Qwen4 Direct prompt attention: {n} of {} shorter wide-tile programs ({list}): {} command pages, {free} free", short.len(), before.saturating_sub(free));
@@ -2902,6 +2952,132 @@ mod setup_tests {
             assert_eq!(short_of_pages(&e.to_string()), short, "{e}");
         }
         assert!([1, 2, 4, 8].iter().all(|&t| !prompt_only(t)) && prompt_only(32) && prompt_only(64));
+    }
+
+    /// The programs a load can do without stay away where the session has no room for their commands or
+    /// for the code of their kernels, and only there.
+    #[test]
+    fn an_optional_part_stays_away_only_where_it_finds_no_room() {
+        let full = [CODE_WINDOW_REFUSALS[0], CODE_WINDOW_REFUSALS[1], NO_PAGES];
+        for why in full {
+            assert!(if_room::<()>(Err(why.into())).unwrap().is_none(), "{why}");
+            assert!(if_room::<()>(Err(format!("T8 front 262144: {why}").into())).unwrap().is_none(), "{why}");
+            // a want of room behind which something was not given back ends the load with both reasons
+            let undone = |undo| if_room(super::super::cleanup::finish::<()>(Err(why.into()), "release incomplete front", undo));
+            assert!(undone(Ok(())).unwrap().is_none());
+            let lost = undone(Err("a program is lost".into())).unwrap_err().to_string();
+            assert!(lost.starts_with(why) && lost.contains("a program is lost"), "{lost}");
+            assert!(if_room::<()>(Err(format!("{why} (close: the card is lost)").into())).is_err());
+        }
+        let broken = [
+            "TPC kernel code readback mismatch",
+            "stale kernel code reservation",
+            "shared pool code underflow",
+            "DAG session tainted by previous hardware or transfer error",
+            "upload kernel code: DMA timed out",
+            "invalid packet length or count",
+            "parity changes the schedule",
+            STOPPED_BETWEEN_PROGRAMS,
+        ];
+        for why in broken {
+            assert_eq!(if_room::<()>(Err(why.into())).unwrap_err().to_string(), why);
+        }
+        assert_eq!(if_room(Ok(3)).unwrap(), Some(3));
+        // (the programs a load needs have no such way out: the refusal reaches the load, and gives the card back)
+        for why in CODE_WINDOW_REFUSALS {
+            assert!(!short_of_pages(why) && !short_of_pages(&format!("Direct prompt width T64: {why}")), "{why}");
+        }
+    }
+
+    /// A prompt block that finds room for some of its kernels only: the load goes on without it, the windows it
+    /// had by then serve the parts behind it, and nothing is staged twice. A block that fails for any other
+    /// reason, or leaves something behind, ends the load.
+    #[test]
+    fn a_prompt_block_without_room_for_its_code_is_left_out() {
+        // a session with `room` windows left, which refuses the next one before it changes anything
+        struct Pool { room: usize, made: usize }
+        impl Pool {
+            fn stage(&mut self, code: &mut Code<usize>, kernels: &[u8], why: &str) -> Result<Vec<usize>> {
+                let windows = kernels.iter().map(|&k| code.window(vec![k], || {
+                    self.room = self.room.checked_sub(1).ok_or(why)?;
+                    self.made += 1;
+                    Ok(self.made)
+                }));
+                windows.collect()
+            }
+        }
+        const TILE: [u8; 2] = [1, 2];
+        const BLOCK: [u8; 4] = [2, 3, 4, 5];
+        for why in CODE_WINDOW_REFUSALS {
+            for room in 0..=3 {
+                let (mut pool, mut code) = (Pool { room: 2 + room, made: 0 }, Code(vec![]));
+                let tile = pool.stage(&mut code, &TILE, why).unwrap();
+                let block = block_if_room(2048, pool.stage(&mut code, &BLOCK, why).map(Some)).unwrap();
+                assert_eq!(block.is_some(), room == 3, "{room} windows");
+                // what it had stays, and no more than a block that loads takes
+                assert_eq!((pool.room, pool.made, code.0.len()), (0, 2 + room, 2 + room));
+                // the tiles have their code, and a part behind it takes none for what is there
+                assert_eq!(pool.stage(&mut code, &TILE, why).unwrap(), tile);
+                assert_eq!(pool.stage(&mut code, &BLOCK[..1 + room], why).unwrap().len(), 1 + room);
+                assert_eq!(pool.made, 2 + room);
+            }
+        }
+        assert_eq!(block_if_room::<()>(2048, Ok(None)).unwrap(), None);
+        assert_eq!(block_if_room::<()>(2048, Err(format!("prepare block: {NO_PAGES}").into())).unwrap(), None);
+        for why in [
+            "TPC kernel code readback mismatch",
+            "route words of a prompt block differ",
+            "a prompt block without its workspace or its state copies",
+            "block of 2048 rows, launch 3: unexpected completion plan: []",
+            "DAG session tainted by previous hardware or transfer error",
+            "kernel digest mismatch",
+            STOPPED_BETWEEN_PROGRAMS,
+        ] {
+            let e = block_if_room::<()>(2048, Err(why.into())).unwrap_err().to_string();
+            assert_eq!(e, format!("Direct prompt block of 2048 rows: {why}"));
+        }
+        for why in CODE_WINDOW_REFUSALS.into_iter().chain([NO_PAGES]) {
+            let lost = super::super::cleanup::finish(Err(why.into()), "release a prompt block", Err("a program is lost".into()));
+            let e = block_if_room::<()>(2048, lost).unwrap_err().to_string();
+            assert!(e.contains(why) && e.contains("a program is lost"), "{e}");
+        }
+    }
+
+    /// The front that the steps of the whole context stand behind took the last route words and found no room
+    /// for its code. Those steps are prepared again over the whole context, in the words they have.
+    #[test]
+    fn steps_prepared_again_need_no_words_beside_those_a_lost_front_took() -> Result<()> {
+        let ctx = 1 << 20;
+        for spec in [crate::engine::qwen4::tests::spec_35b(), super::super::super::decode::resolved_fp8_spec(true)] {
+            for rows in [1, 2, 4, 8] {
+                let mut p = RowsPlan::build_replay_ctx(&spec, rows, ctx)?;
+                p.group(in_place::positions(ctx))?;
+                let p = &p;
+                assert!(behind(p).is_some(), "T{rows} needs a front");
+                let front = Reach { until: step_fronts(ctx).last().unwrap(), ..Reach::whole(p) };
+                let [table, short, whole] = [route_bytes(p)?, reach_route_bytes(p, front)?, reach_route_bytes(p, Reach::whole(p))?];
+                let [model, scratch, id_lines, space] = step_spans(p, ROUTE_ARENA)?;
+                let mut arena = Arena::hbm(space.address(), table + short)?;
+                let mut take = |bytes| Ok(arena.persistent(bytes, CACHE_LINE)?);
+                let own = route_words(None, |s: &Span| s.bytes(), table, &mut take)?.unwrap();
+                let lost = route_words(None, |s: &Span| s.bytes(), short, &mut take)?.unwrap();
+                assert!(!own.overlaps(lost));
+                // nothing is left, so a second table for the whole context finds no place
+                assert!(route_words(None, |s: &Span| s.bytes(), whole, &mut take)?.is_none(), "T{rows}");
+                let again = route_words(Some(own), |s| s.bytes(), whole, |_| Err("a step prepared again took words".into()))?;
+                assert_eq!(again, Some(own));
+                for odd in [false, true] {
+                    let step = Bound { p, b: p.bind(model, scratch)?, odd, id_lines, prefill_commit: true }.lower_paired(own, Reach::whole(p))?;
+                    let words: u64 = step.ops.iter().map(|op| u64::from(op.wds())).sum();
+                    assert!(4 * words <= own.bytes(), "T{rows} odd={odd}");
+                }
+                assert!(route_words(Some(own), |_| whole - CACHE_LINE, whole, |_| unreachable!()).is_err());
+            }
+        }
+        // any other failure of the arena ends the load
+        let broken = route_words::<()>(None, |_| 0, 128, |_| Err("DAG session tainted by previous hardware or transfer error".into()));
+        assert!(broken.is_err());
+        Ok(())
     }
 
     #[test]

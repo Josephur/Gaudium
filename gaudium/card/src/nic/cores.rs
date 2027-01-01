@@ -1,15 +1,14 @@
 //! The engine's link to the NIC cores that run its firmware: each core's data memory mapped into
 //! the process, the one-request mailbox in it, and the core's session state.
 //!
-//! The driver exposes every engine core's data memory as a block a process may map (the runtime
-//! maps them the same way). The engine maps the blocks of the cores that have a role, checks
+//! The driver exposes every engine core's data memory as a block a process may map. The engine maps the blocks of the cores that have a role, checks
 //! that its firmware runs there (magic, interface version, state, role, start acknowledgement,
 //! a moving heartbeat and an answered ping), and from then on talks to a core only through the
 //! mailbox: it writes parameter words and a request, the core writes result words and an
 //! acknowledgement. The engine never waits on a core from a decode loop: requests are sent by
 //! the feature threads of `nic::insight`.
 //!
-//! Which word of a mapped block may be read or written is the verified `fr_obj_readable` /
+//! Which word of a mapped block may be read or written is decided by `fr_obj_readable` /
 //! `fr_obj_offset` (one word of a device block); a core's session (`nc_core_step`,
 //! `nc_may_work`) decides whether it is sent anything.
 
@@ -18,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::layout::{self as fw, block};
-use crate::synapse::hw_block::{map_hw_block, unmap_hw_block};
+use crate::hw_block::{map_hw_block, unmap_hw_block};
 use crate::decisions as v;
 
 /// The device block of NIC port 0's core; port `n`'s is at `+ (n / 2) * 0x80000 + (n % 2) *
@@ -287,7 +286,7 @@ fn ask_of(kind: u32) -> Option<v::NcAsk> {
 impl CoreLink {
     /// Releases the mapping of the core's data memory. Afterwards no word is readable
     /// (`word_at` sees an empty block): reads give 0, writes are dropped and a request times out,
-    /// so a clone of [`NicCores`] that outlives the device holds no mapping of it.
+    /// so a link that outlives the device holds no mapping of it.
     // TODO(proof #1217): after unmap, bytes == 0 and no rd / wr touches base
     fn unmap(&mut self) {
         if self.bytes > 0 {
@@ -310,51 +309,28 @@ impl Drop for CoreLink {
 /// core; a core that neither answers nor halts in this time is not running its request loop.
 const QUIET_WAIT: Duration = Duration::from_secs(2);
 
-/// The cores with a role, shared between the open device (which stops them when it closes) and
-/// the feature threads.
-#[derive(Clone)]
-pub struct NicCores {
-    pub radar: Option<Arc<Mutex<CoreLink>>>,
-    pub probes: Option<Arc<Mutex<CoreLink>>>,
-    /// The scan for NaNs and infinities, which only `--nic-selftest` asks.
-    pub watchdog: Option<Arc<Mutex<CoreLink>>>,
-    /// The flight recorder's core (`--flight-recorder-nic`), and its thread once started.
-    pub recorder: Option<Arc<Mutex<CoreLink>>>,
-    pub recorder_thread: Option<Arc<super::recorder::RecorderThread>>,
-    /// The steering patcher. Steering (`--steer`) runs in a kernel of the step and asks it nothing.
-    pub patcher: Option<Arc<Mutex<CoreLink>>>,
+/// Is `link` (a `/proc/self/fd` target) the card's compute device file `/dev/accel/accel<N>`?
+pub fn is_accel_device(link: &str) -> bool {
+    link.strip_prefix("/dev/accel/accel")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
-impl NicCores {
-    /// Stops the cores: they put their windows back and are sent nothing more. Called when the
-    /// device closes, after the streams are drained and before any device memory is freed.
-    /// Returns whether every core is known to read no device memory any more; a core with a
-    /// request still unanswered after `QUIET_WAIT` is not, and neither is one whose link another
-    /// thread left poisoned.
-    #[must_use]
-    pub fn stop(&self) -> bool {
-        // the recorder's thread first: it sends its core nothing after this
-        if let Some(t) = &self.recorder_thread {
-            t.stop();
-        }
-        let mut quiet = true;
-        for c in [&self.radar, &self.probes, &self.watchdog, &self.recorder, &self.patcher].into_iter().flatten() {
-            // the device's mapping goes with the session, whoever still holds a clone of the link
-            // (the core reads device memory, never this host mapping)
-            match c.lock() {
-                Ok(mut c) => {
-                    quiet &= c.stop(QUIET_WAIT);
-                    c.unmap();
-                }
-                // a link another thread left poisoned is not known quiet; its mapping still goes
-                Err(p) => {
-                    quiet = false;
-                    p.into_inner().unmap();
-                }
+/// The open file descriptor of the card's device file, if exactly one is open.
+pub fn find_device_fd() -> Option<c_int> {
+    let mut found = None;
+    for e in std::fs::read_dir("/proc/self/fd").ok()?.flatten() {
+        let Ok(target) = std::fs::read_link(e.path()) else {
+            continue;
+        };
+        if is_accel_device(&target.to_string_lossy()) {
+            let fd: c_int = e.file_name().to_string_lossy().parse().ok()?;
+            if found.is_some() {
+                return None;
             }
+            found = Some(fd);
         }
-        quiet
     }
+    found
 }
 
 fn map_block(fd: c_int, addr: u64) -> Result<(*mut u32, u64), String> {
@@ -367,12 +343,6 @@ fn map_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
     let mut c = CoreLink { base, bytes, seq: 0, state: v::NcCore::NcOff, arc, role, trouble: None };
     // the mailbox may hold the sequence number of an earlier session of this process
     c.seq = c.blk(block::ACK_SEQ);
-    Ok(c)
-}
-
-fn open_core(fd: c_int, arc: u32, role: u32) -> Result<CoreLink, String> {
-    let mut c = map_core(fd, arc, role)?;
-    c.verify(role)?;
     Ok(c)
 }
 
@@ -491,51 +461,17 @@ impl Drop for SharedLink {
     }
 }
 
-/// Finds the engine's firmware on the cores with a role, for a device just opened, when
-/// `--nic-firmware` was given. Runs on the thread that opened the device. A core that does not
-/// check out is logged and left alone; the features built on it then stay off.
-pub fn start_for_device() -> Option<NicCores> {
-    super::start::started()?;
-    let Some(fd) = crate::synapse::flight_recorder::find_device_fd() else {
-        eprintln!("[gaudium] NIC cores off: no single open device file");
-        return None;
-    };
-    let open = |arc: u32, role: u32, what: &str| match open_core(fd, arc, role) {
-        Ok(c) => Some(Arc::new(Mutex::new(c))),
-        Err(e) => {
-            eprintln!("[gaudium] NIC core {arc} ({what}) off: {e}");
-            None
-        }
-    };
-    let mut cores = NicCores {
-        radar: open(fw::ARC_RADAR, fw::ROLE_RADAR, "context radar"),
-        probes: open(fw::ARC_PROBES, fw::ROLE_PROBES, "mind reader"),
-        watchdog: open(fw::ARC_WATCHDOG, fw::ROLE_WATCHDOG, "watchdog"),
-        recorder: open(fw::ARC_RECORDER, fw::ROLE_RECORDER, "flight recorder"),
-        recorder_thread: None,
-        patcher: open(fw::ARC_PATCHER, fw::ROLE_PATCHER, "steering"),
-    };
-    let n = [&cores.radar, &cores.probes, &cores.watchdog, &cores.recorder, &cores.patcher].iter().filter(|c| c.is_some()).count();
-    eprintln!(
-        "[gaudium] NIC cores: the engine's firmware answers on {n} of 5 cores with a role (ARC {}, {}, {}, {} and {}); the other 19 only acknowledged the start",
-        fw::ARC_RADAR,
-        fw::ARC_PROBES,
-        fw::ARC_RECORDER,
-        fw::ARC_PATCHER,
-        fw::ARC_WATCHDOG
-    );
-    if super::options::get().recorder {
-        match &cores.recorder {
-            Some(c) => cores.recorder_thread = super::recorder::RecorderThread::start(Arc::clone(c)).map(Arc::new),
-            None => eprintln!("[gaudium] {}: off, the recorder's core (ARC {}) does not answer", super::options::RECORDER_FLAG, fw::ARC_RECORDER),
-        }
-    }
-    (n > 0).then_some(cores)
-}
-
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn only_compute_device_files_are_the_card() {
+        assert!(is_accel_device("/dev/accel/accel0") && is_accel_device("/dev/accel/accel12"));
+        for other in ["/dev/accel/accel_controlD0", "/dev/accel/accel", "/dev/null"] {
+            assert!(!is_accel_device(other), "{other}");
+        }
+    }
 
     #[test]
     fn data_memory_blocks_follow_the_register_map() {

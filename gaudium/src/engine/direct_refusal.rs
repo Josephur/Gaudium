@@ -76,6 +76,13 @@ fn mark(why: &str) -> Option<&'static str> {
     sdk([PacketError::Length, PacketError::Completion]).then_some(REFUSED_PROGRAM)
 }
 
+/// Whether `e`, the error of a preparation, is one that the SDK makes while it plans a program, before it stages or
+/// submits anything. A driver call that failed is none, whatever the session says of itself.
+// TODO(proof #1217): no error of an upload or of a driver call counts as one of planning.
+pub(crate) fn of_planning(e: &Boxed) -> bool {
+    e.is::<PacketError>() || mark(&e.to_string()).is_some()
+}
+
 fn marked(why: &str) -> bool {
     [REFUSED, REFUSED_PROGRAM].iter().any(|m| why.contains(m))
 }

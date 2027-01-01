@@ -106,27 +106,29 @@ fn exercise(ranks: usize, lanes: usize) {
     assert_eq!(trace.encoded().len(), 4);
     let text = reply(&h, &[], &prompt, 0).0;
 
+    // Hold the first stream until all peers have queued, then hold the whole
+    // group while the clients read. A buffered chunk can outlive its lane.
+    let first = h.state.lanes.pause_streams(0, 1);
     let mut departing = send_raw(&h.state, CHAT, &body(&images, &prompt, true, 512, 3));
     read_until_count(&mut departing, &mut vec![], "\"content\"", 3);
+    let first = first.recv_timeout(WAIT).unwrap();
     let mut peers = Vec::new();
     for i in 1..lanes {
         let urls = if i % 2 == 0 { &reversed[..] } else { &[] };
         let socket = send_raw(&h.state, CHAT, &body(urls, &prompt, true, 96, 3));
         peers.push((socket, vec![], if urls.is_empty() { &text } else { &other }));
     }
+    wait_until("all image and text peers queued", || h.state.lanes.queued(0) == lanes - 1);
+    let group = h.state.lanes.pause_streams(0, lanes as u64);
+    drop(first);
+    let group = group.recv_timeout(WAIT).unwrap();
     for (socket, raw, _) in &mut peers {
         read_until_count(socket, raw, "\"content\"", 2);
     }
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let view = h.state.lanes.view(0);
-        if view.len() == lanes && view.iter().all(|s| s.busy) {
-            break;
-        }
-        assert!(Instant::now() < deadline, "lanes {view:?}");
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    let view = h.state.lanes.view(0);
+    assert!(view.len() == lanes && view.iter().all(|s| s.busy), "lanes {view:?}");
     drop(departing);
+    drop(group);
     let replacement = send_raw(&h.state, CHAT, &body(&images, &prompt, true, 16, 3));
     assert_eq!(finish(replacement, vec![], 16), baseline);
     for (socket, raw, expected) in peers {

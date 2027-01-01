@@ -1,7 +1,8 @@
 // The server API: OpenAI-compatible endpoints and Gaudium extensions.
 import { readSSE, newSegment, applyChunk } from './stream.js';
+import { applyAnswers, answersIn } from './answers.js';
 import { gaudiumA2ui } from './a2ui.js';
-import { replyFields } from './options.js';
+import { replyFields, xrayTop } from './options.js';
 import { request, requestJson } from './net.js';
 export { HttpError, isUnreachable, UNREACHABLE } from './net.js';
 
@@ -67,15 +68,18 @@ export function buildBody(messages, s, tools, opts = {}) {
   if (s.draftSent) b.gaudium_draft_tokens = s.draftSent;   // lib/drafts.js draftPlan
   if (tools && tools.length) b.tools = tools;
   const last = messages[messages.length - 1];
-  Object.assign(b, replyFields(s, { tools: (tools || []).length, after: last && last.role, plain: opts.plain }));
+  Object.assign(b, replyFields(s, { tools: (tools || []).length, after: last && last.role, plain: opts.plain, answers: opts.answers }));
   if (s.day) b.gaudium_date = s.day;   // for a template that writes the date into the prompt (lib/tree.js chatDay)
   if (s.a2ui) b.gaudium_a2ui = gaudiumA2ui();   // this page draws A2UI surfaces: the server adds the model's instructions
   if (s.insight === true) b.gaudium_insight = true;   // the readouts of the NIC-core features ride on the reply's chunks (lib/insight.js)
   if (s.ghost === true) b.gaudium_ghost = true;   // the drafts of each speculative step ride on the reply's chunks (lib/ghost.js)
   if (s.steer && typeof s.steer === 'object') b.gaudium_steer = s.steer;   // per-chat activation steering (lib/steer.js)
-  if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = 5; }
+  if (s.xray && opts.logprobs !== false && opts.supportsLogprobs !== false) { b.logprobs = true; b.top_logprobs = xrayTop(s); }
   if (opts.continueFinal) { b.continue_final_message = true; b.add_generation_prompt = false; }
   if (s.custom && s.custom.trim()) { try { Object.assign(b, JSON.parse(s.custom)); } catch { /* shown as invalid in settings */ } }
+  // only the first request of a reply asks for several answers: a tool loop, a fork and a summary go on with one
+  if (!opts.answers) delete b.n;
+  if (answersIn(b) > 1) delete b.gaudium_ghost;   // the server shows the drafts of a reply with one answer only
   return b;
 }
 
@@ -90,6 +94,16 @@ export async function streamChat(body, { signal, onUpdate, onOpen, initialSeg = 
     if (onUpdate) onUpdate(seg, res);
   }, signal);
   return seg;
+}
+
+// Stream the answers of a request with `n` into `segs`, one segment each. onOpen once the server took the request, onUpdate(i) for
+// every answer an event changed.
+export async function streamAnswers(body, segs, { signal, onUpdate, onOpen } = {}) {
+  const sentAt = performance.now();
+  for (const g of segs) g.sentAt = sentAt;
+  const r = await request('/v1/chat/completions', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body), signal });
+  onOpen();
+  await readSSE(r, (data) => { for (const i of applyAnswers(segs, data, performance.now())) onUpdate(i); }, signal);
 }
 
 // The Gaudium event stream (one EventSource; reconnects by itself; closed while the tab is hidden)

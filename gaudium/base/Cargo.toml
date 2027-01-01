@@ -20,8 +20,6 @@ gaudium-both = { path = "../both" }
 gaudium-files = { path = "../files" }
 gaudium-decisions = { path = "../decisions" }
 gaudium-rattle = { path = "../rattle", optional = true }
-g2cf-proto.workspace = true
-g2cf-mme-desc.workspace = true
 g2cf-exec.workspace = true
 
 [dev-dependencies]

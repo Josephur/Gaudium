@@ -5,12 +5,26 @@ use super::*;
 /// The host-RAM tier's store of a server with this configuration (`None`: off): its budget
 /// from `--cache-ram`, or the default share of the host memory available now, checked against
 /// what the host and its control groups can give beside what a loaded engine takes for its
-/// copies (the pinned transfer ring, the buffers it keeps between two copies, and the buffer of
-/// its first copies at each load), on every card of a model that is loaded on several. A budget
-/// that was asked for and cannot be honoured is an error with the numbers. This is the plan; the
-/// ring, the first copies and the store are asked for again when they are made (`hostmem::Admitted`).
+/// copies (the buffers it keeps between two copies, and the buffer of its first copies at each
+/// load), on every card of a model that is loaded on several. A budget that was asked for and
+/// cannot be honoured is an error with the numbers. This is the plan; the first copies and the
+/// store are asked for again when they are made (`hostmem::Admitted`).
+/// Effective `(prefix_slots, prefix_cache_asked)` for model `id`.
+pub(super) fn prefix_cache_of(cfg: &ServerConfig, id: &str) -> (u64, bool) {
+    cfg.per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, o)| o.prefix_cache)
+        .unwrap_or((cfg.prefix_slots, cfg.prefix_cache_asked))
+}
+
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
-    if cfg.prefix_slots == 0 {
+    let any_keeps = if cfg.models.is_empty() {
+        cfg.prefix_slots > 0
+    } else {
+        cfg.models.iter().any(|m| prefix_cache_of(cfg, &m.id).0 > 0)
+    };
+    if !any_keeps {
         if cfg.cache_ram_bytes.is_some_and(|b| b > 0) {
             eprintln!("[server] cache-ram: off (--prefix-cache 0: no engine keeps a position to resume a prefill from)");
         }
@@ -19,30 +33,28 @@ pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cach
     let copies = CopyMemory::of(cfg);
     let mem = crate::hostmem::HostMemory::read();
     let (budget, how) = crate::cache_ram::resolve_budget(cfg.cache_ram_bytes, copies.bytes(), &mem)?;
-    let CopyMemory { ring, kept, first_copies, cards } = copies;
+    let CopyMemory { kept, first_copies, cards } = copies;
     let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
     if budget == 0 {
         eprintln!("[server] cache-ram: {how}");
         return Ok(None);
     }
     eprintln!(
-        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of pinned transfer buffers and {} MiB of ordinary ones while a model is loaded and {} MiB for the first copies at each load{}",
+        "[server] cache-ram: {:.2} GiB of host memory for prefixes the card no longer holds ({how}); taken as prefixes are saved, plus {} MiB of transfer buffers while a model is loaded and {} MiB for the first copies at each load{}",
         gib(budget),
-        ring >> 20,
         kept >> 20,
         first_copies >> 20,
         if cards > 1 { format!(", each on {cards} cards") } else { String::new() },
     );
     // a budget the operator named stays theirs when a limit stops being readable later
     Ok(Some(Arc::new(
-        crate::cache_ram::SharedCache::new(budget, ring, cfg.verbose, true)
+        crate::cache_ram::SharedCache::new(budget, 0, cfg.verbose, true)
             .budget_named(cfg.cache_ram_bytes.is_some()),
     )))
 }
 
 /// Host memory that a loaded engine takes for its copies, beside the budget: bytes on each card, and the cards.
 pub(super) struct CopyMemory {
-    ring: u64,
     kept: u64,
     first_copies: u64,
     cards: u64,
@@ -50,9 +62,7 @@ pub(super) struct CopyMemory {
 
 impl CopyMemory {
     pub(super) fn of(cfg: &ServerConfig) -> Self {
-        use crate::synapse::xfer::{XferRing, RING_BUFS, RING_BUF_BYTES};
         Self {
-            ring: XferRing::planned_bytes(RING_BUFS, RING_BUF_BYTES),
             kept: crate::engine::direct_host::KEPT_BYTES,
             first_copies: crate::engine::qwen3::host_tier::first_copies_bytes(),
             cards: copying_cards(cfg),
@@ -61,7 +71,7 @@ impl CopyMemory {
 
     // TODO(proof #1217): covers every buffer of the copies, on every card.
     pub(super) fn bytes(&self) -> u64 {
-        (self.ring + self.kept + self.first_copies) * self.cards
+        (self.kept + self.first_copies) * self.cards
     }
 }
 
@@ -224,12 +234,12 @@ pub(super) fn check_draft_format_of(cfg: &ServerConfig, only: &str) -> Result<()
             Some((Some(_), "mtp", _)) => family == Some(ModelFamily::Gemma4),
             Some((None, "mtp", _)) => dir
                 .and_then(|d| ModelText::open(d).and_then(|t| t.spec()).ok())
-                .is_some_and(|s| s.family == ModelFamily::Inkling2),
+                .is_some_and(|s| matches!(s.family, ModelFamily::Inkling2 | ModelFamily::NemoChonk)),
             _ => false,
         };
         if !ok {
             return Err(format!(
-                "--draft-fp8 {id}: only the Inkling 2 MTP head, the DFlash2 drafter of a Muse Glimmer or Qwen3 model, the DSpine drafter of a Qwen3 or Qwen3.8 model and the assistant of a Gemma 4 model have a choice of format"
+                "--draft-fp8 {id}: only the MTP head of an Inkling 2 or NemoChonk model, the DFlash2 drafter of a Muse Glimmer or Qwen3 model, the DSpine drafter of a Qwen3 or Qwen3.8 model and the assistant of a Gemma 4 model have a choice of format"
             ));
         }
     }
@@ -621,10 +631,10 @@ pub(super) fn served_max_ctx(cfg: &ServerConfig, id: &str, dir: &Path) -> u64 {
 
 /// The lanes model `id` is served with: the one resolution that admission, the memory plan, the
 /// worker start and the advertised context share. A Direct alias gets the lanes asked for (its
-/// route refuses a lane count it cannot run, it never falls back); a Synapse model the lanes
+/// route refuses a lane count it cannot run, it never falls back); any other model the lanes
 /// [`served_lanes`] grants, one when its engine or drafter has no batched steps.
 // TODO(proof #1217): 1 <= resolved_lanes <= asked lanes, and == served_lanes(..).0 for
-// a Synapse model whose checkpoint reads.
+// a model without a Direct alias whose checkpoint reads.
 pub(super) fn resolved_lanes(cfg: &ServerConfig, id: &str) -> u64 {
     let own = cfg.per_model.iter().find(|(k, _)| k == id).map(|(_, o)| o);
     let asked = own.and_then(|o| o.parallel).unwrap_or(cfg.parallel).max(1);
@@ -872,8 +882,7 @@ pub(super) fn engine_config_of(
     qcfg.no_cache = cfg.no_cache;
     qcfg.verbose = cfg.verbose;
     qcfg.step.profile = cfg.profile.clone();
-    qcfg.prefix_slots = cfg.prefix_slots;
-    qcfg.prefix_cache_asked = cfg.prefix_cache_asked;
+    (qcfg.prefix_slots, qcfg.prefix_cache_asked) = prefix_cache_of(cfg, id);
     qcfg.prefix_ram_reservation = cfg.cache_ram_bytes;
     qcfg.ple_tier = cfg
         .per_model
@@ -920,6 +929,9 @@ pub(super) fn engine_config_of(
         if opts.draft_fp8.is_some() {
             qcfg.step.draft_fp8 = opts.draft_fp8;
         }
+        if opts.draft_head.is_some() {
+            qcfg.step.draft_head = opts.draft_head;
+        }
         let form = opts.moe_form.unwrap_or(crate::decisions::IkMoeForm::IkMoeAuto);
         qcfg.moe_form = form;
         qcfg.moe_routed = spec
@@ -945,8 +957,9 @@ pub(super) fn engine_config_of(
         if let Some(p) = opts.precision {
             qcfg.precision = p;
         }
+        qcfg.parts = opts.parts;
         if let Some(p) = opts.lm_head {
-            qcfg.lm_head = p;
+            (qcfg.lm_head, qcfg.lm_head_named) = (p, true);
         }
         qcfg.cards = crate::engine::multi_card::pci::named_cards(opts.cards.as_deref());
         if let Some(tr) = opts.nemochonk_transport {

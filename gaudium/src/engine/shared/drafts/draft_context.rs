@@ -1,20 +1,20 @@
 //! Shared context cache writes and graph inputs for block drafters.
 //! Projection storage and the order of the projection nodes stay with each drafter.
-use crate::graph::{DataType as SynDataType, GraphBuilder as NeutralGraph, TensorId};
+use crate::graph::{DataType, GraphBuilder, TensorId};
 use super::dspine::CtxSlot;
 
 pub const ROPE_PAD: u64 = 256;
-pub(super) fn rope_tables(gb: &mut NeutralGraph, lmax: u64) -> (TensorId, TensorId) {
+pub(super) fn rope_tables(gb: &mut GraphBuilder, lmax: u64) -> (TensorId, TensorId) {
     let n = lmax + ROPE_PAD;
     (
-        gb.get_or_add_persistent_tensor("rope128_c", SynDataType::Float, &[128, n]),
-        gb.get_or_add_persistent_tensor("rope128_s", SynDataType::Float, &[128, n]),
+        gb.get_or_add_persistent_tensor("rope128_c", DataType::Float, &[128, n]),
+        gb.get_or_add_persistent_tensor("rope128_s", DataType::Float, &[128, n]),
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn write_slots(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     slots: &[CtxSlot],
     lp: &str,
     kcs: &[TensorId],
@@ -32,12 +32,12 @@ pub(super) fn write_slots(
         let pfx = &s.pfx;
         let kcache = gb.get_or_add_persistent_tensor(
             format!("{pfx}{lp}kcache"),
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[head_dim, rows, nkv],
         );
         let vcache = gb.get_or_add_persistent_tensor(
             format!("{pfx}{lp}vcache"),
-            SynDataType::Bf16,
+            DataType::Bf16,
             &[head_dim, rows, nkv],
         );
         // the context write fills the rows at the cursor; the earlier rows are context

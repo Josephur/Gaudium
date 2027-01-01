@@ -39,22 +39,6 @@ pub fn ikl_lanes_admit(asked: bool, fp8_calibrate: bool, draft_fp8_calibrate: bo
     ikl_lanes_ok(asked, ikl_single_stream_only(fp8_calibrate, draft_fp8_calibrate, step_prefill, verify_check, dump_on, mtp_dump_on), ikl_has_drafter(has_kind, d), ikl_drafter_lane_safe(has_kind, draft_kind, d))
 }
 
-/// Whether `HpuDevice::drop` may free HBM allocations and destroy stream handles before releasing
-/// and destroying the Synapse device context: only when every stream drained cleanly, no upper
-/// layer flagged undrained state, and no EDMA transfer may still be active.
-#[inline]
-pub fn ikl_device_may_free(drained: bool, undrained: bool, edma_active: bool) -> bool {
-    ((drained) && ((((!(undrained))) && ((!(edma_active))))))
-}
-
-/// Whether device teardown completed cleanly enough to hand back the card for reuse without
-/// operator intervention: memory/streams were safe to free, NIC cores quiesced cleanly, and both
-/// `synDeviceRelease` and `synDestroy` succeeded.
-#[inline]
-pub fn ikl_card_handoff_ok(drained: bool, undrained: bool, cores_quiet: bool, edma_active: bool, release_ok: bool, destroy_ok: bool) -> bool {
-    ((ikl_device_may_free(drained, undrained, edma_active)) && (((cores_quiet) && (((release_ok) && (destroy_ok))))))
-}
-
 /// Effective device-free gate for card-queue unlock and stuck recheck: a recorded teardown failure
 /// refuses automatic unlock even when the device probe reports free.
 #[inline]

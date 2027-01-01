@@ -538,7 +538,7 @@ pub struct Q3Source(String);
 impl Q3Source {
     /// Bump the layout version if the cast sites or their scale convention change.
     pub fn of(dir: &Path) -> std::io::Result<Self> {
-        let mut h = crate::synapse::recipe_cache::Sha256::new();
+        let mut h = crate::sha256::Sha256::new();
         h.update_str("qwen3-direct-bf16-to-fp8-sites-v1");
         crate::checkpoint_id::hash_checkpoint(&mut h, dir)?;
         Ok(Self(h.finalize_hex()))
@@ -2504,6 +2504,35 @@ mod tests {
     }
 
     /// A readout row of weights near 1e-37, and one row that holds an infinity or a NaN.
+    /// A DSpine drafter in FP8 reads the target's codes instead of its own (`dspine::reads_target_head`): both
+    /// conversions give the same bytes, for rows of every size, of zeros and of weights too small to count.
+    #[test]
+    fn the_drafters_fp8_readout_is_the_targets() {
+        use crate::engine::{lm_head::{LmHeadPrecision, FP8_NAME, FP8_SCALE}, shared::drafts::dspine};
+        let mut spec = tiny_moe_spec();
+        (spec.fp8_weights, spec.lm_head) = (true, LmHeadPrecision::Fp8);
+        let (v, h) = (spec.vocab as usize, spec.hidden as usize);
+        let mut seed = 1317u32;
+        let wb: Vec<u8> = (0..v * h)
+            .flat_map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let bits = (seed >> 16) as u16;
+                // sign and mantissa of any kind, an exponent within 12 of the row's own
+                let row = [127, 120, 131, 100, 30][i / h % 5];
+                let x = bits & 0x807F | (row - (bits >> 7 & 0xFF) % 12) << 7;
+                (if i / h == 7 { bits & 0x8000 } else { x }).to_le_bytes()
+            })
+            .collect();
+        let (_dir, store) = write_store("lmshared", &[("lm_head.weight".to_string(), "BF16", vec![v as u64, h as u64], wb.clone())]);
+        let p = ExtPacker::new(&store, &spec, BTreeMap::new(), None);
+        let codes = p.pack(FP8_NAME, true).unwrap().unwrap();
+        let scales = p.pack(FP8_SCALE, true).unwrap().unwrap();
+        let (own, own_scales, _) = dspine::fp8_through_cache(None, "ds_W_lmd", &wb, v, h, None).unwrap();
+        assert_eq!(own.as_bytes(), &codes[..]);
+        assert_eq!(own_scales.iter().flat_map(|s| s.to_le_bytes()).collect::<Vec<_>>(), &scales[..]);
+        assert!(own_scales.contains(&1.0) && own_scales.iter().any(|&s| s < 1e-3));
+    }
+
     #[test]
     fn dead_rows_load_and_bad_rows_are_refused_by_name() {
         use crate::engine::lm_head::{LmHeadPrecision, FP8_NAME, FP8_SCALE};

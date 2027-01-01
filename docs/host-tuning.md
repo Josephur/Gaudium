@@ -6,8 +6,8 @@ sysctl/storage/network settings for running Gaudium reliably on Intel Gaudi 2 (H
 Verify your host at any time without opening the card:
 
 ```bash
-gaudium --doctor                    # full check (default comm layer enabled)
-gaudium --no-comm-layer --doctor    # single-card mode without HCCL/RDMA verbs
+gaudium --doctor                    # full check, with the links between cards
+gaudium --no-comm-layer --doctor    # one card: leave the links and RDMA verbs out
 ```
 
 `gaudium --doctor` exits `0` when all checks pass, `2` when advisory warnings are reported, and
@@ -107,22 +107,13 @@ Only one process may open `/dev/accel/accel0` at a time. When stopping Gaudium, 
 
 ### RDMA Verbs (`/dev/infiniband/uverbs*`) in Containers and Bare Metal
 
-By default, SynapseAI sets `GCFG_INIT_HCCL_ON_ACQUIRE=true` (`synapse/src/runtime/scal/common/device_scal.cpp`,
-Tier B; `hcl/src/hccl/hccl_context.cpp`, Tier B), which invokes `hcclInitDevice(0)` and opens
-InfiniBand/RDMA user verbs (`/dev/infiniband/uverbs*`) during `synDeviceAcquire` even for
-single-card inference.
+A model on several cards that exchange over their network links opens InfiniBand/RDMA user verbs
+(`/dev/infiniband/uverbs*`): load `habanalabs_ib` and `ib_uverbs` on the host, give the service user read/write
+permission on them, and pass `/dev/infiniband` to a container (via `habana-container-runtime` or
+`--device /dev/infiniband`).
 
-- **With the default communication layer enabled:** ensure `habanalabs_ib` and `ib_uverbs` are
-  loaded on the host, the service user has read/write permission on `/dev/infiniband/uverbs*`, and
-  containers pass `/dev/infiniband` (via `habana-container-runtime` or
-  `--device /dev/infiniband`). Missing or inaccessible `uverbs*` devices cause
-  `synDeviceAcquire` to fail.
-- **Inference** does not start that layer: the Direct engines open the card without SynapseAI's runtime, and
-  a start with `--no-comm-layer` and one model is refused. Leave the option out.
-- **Card tests and `--doctor` without RDMA/HCCL:** pass `gaudium --no-comm-layer ...` before the mode
-  flag (which sets `ENABLE_EXPERIMENTAL_FLAGS=true` and `INIT_HCCL_ON_ACQUIRE=false`). This skips
-  HCCL device initialization, removes the `/dev/infiniband/uverbs*` dependency, and frees
-  communication-layer HBM.
+A model on one card needs none of it. `gaudium --no-comm-layer --doctor` leaves these checks out. On `--serve` and
+`--generate` the option has no effect and says so.
 
 ### Scale-Out NIC Link Stability (`pcs_link_toggles`)
 
@@ -136,8 +127,7 @@ In `habanalabs_cn` (`hbl_cn_get_port_toggle_cnt`, Tier B kernel driver), the ini
 toggle is subtracted, so a healthy steady link reports `0`. Nonzero values indicate link flapping
 on active scale-out links (cabling, optics, or switch port negotiation).
 
-- `gaudium --doctor` (and post-failure diagnostics if `synDeviceAcquire` fails with the
-  communication layer enabled) inspects `pcs_link_toggles` across all `hbl_*` ports.
+- `gaudium --doctor` inspects `pcs_link_toggles` across all `hbl_*` ports.
 - Normal startup skips `pcs_link_toggles` polling because each sysfs counter read queries the NIC
   firmware (~100 ms per port wave), keeping normal startup latency unaffected.
 - With `--no-comm-layer`, both `/dev/infiniband/uverbs*` and `pcs_link_toggles` checks are
@@ -147,24 +137,41 @@ on active scale-out links (cabling, optics, or switch port negotiation).
 
 ## 4. Recommended Production Host Settings
 
-These settings improve memory-pinning stability (`synHostMap`), checkpoint load throughput, and
+These settings improve memory-pinning stability, checkpoint load throughput, and
 HTTP/SSE serving latency on dedicated Gaudi 2 Linux hosts.
 
 ### Memory, HugePages, and Pinning
 
 | Setting | Recommended Value | Why |
 |---|---|---|
-| `LimitMEMLOCK` / `ulimit -l` | `unlimited` (`infinity`) | Required for `synHostMap` long-term DMA page pins and HCCL buffers (already set in `gaudium.service`). |
+| `LimitMEMLOCK` / `ulimit -l` | `unlimited` (`infinity`) | Required for long-term DMA page pins (already set in `gaudium.service`). |
 | `LimitNOFILE` | `>= 65536` | Supports concurrent HTTP/SSE connections, model shards, and cached recipes (already set in `gaudium.service`). |
 | `vm.swappiness` | `1` | Discourages swapping resident weights, host KV prefix caches, and pinned-staging buffers while retaining emergency reclaim. |
 | `vm.max_map_count` | `262144` (or higher) | Prevents `ENOMEM` when memory-mapping multi-shard checkpoints, recipe caches, and segmented 1 GiB host-pinned extents. |
 | `vm.nr_hugepages` / `vm.nr_overcommit_hugepages` | Size to workload (e.g. `vm.nr_hugepages=40000` per Intel's Gaudi guide for static 2 MiB pools, or `vm.nr_overcommit_hugepages=<N>` to permit dynamic surplus huge pages without permanently locking RAM) | Intel's Gaudi installation guide (Tier B) recommends huge pages for SynapseAI/HCCL host pools to reduce TLB misses and fragmentation. On single-card Gaudium hosts where memory is shared with host KV caches or host vision, `vm.nr_overcommit_hugepages` lets huge-page allocations grow on demand up to a cap instead of pre-reserving tens of GiB permanently. |
 | Transparent Huge Pages (`enabled` / `defrag`) | `enabled=always` (or `madvise`), `defrag=defer+madvise` | Reduces TLB pressure on large anonymous host buffers without causing synchronous allocation compaction stalls (`defer+madvise` delegates background defrag to `khugepaged`). |
 
-> **Note on `synHostMap` migration stalls:** Gaudium pins host memory in ~1 GiB extents and runs
-> a pin stall watchdog (`GAUDIUM_PIN_STALL_S`, default 60 s/GiB). Keeping `vm.swappiness=1` and
+> **Note on stalls while pinning:** keeping `vm.swappiness=1` and
 > avoiding severe host memory pressure prevents long-term pins from stalling while migrating pages
 > out of movable/CMA pageblocks.
+
+### A free 2 MiB block for each open of the card
+
+Each time the card opens, the driver allocates 2 MiB of host memory in one piece for its command buffer pool. A host with
+plenty of free memory can have none in one piece, most often after a large checkpoint filled the page cache. The open then
+fails with `Cannot allocate memory`, and the kernel log says `page allocation failure: order:9` and `Failed to create
+context -12`. The engines try such an open again a few times. This is not a shortage of the card's HBM.
+
+`gaudium --doctor` and the log line `free host blocks of 2 MiB or more before the card opens` show the free blocks per
+memory node, and warn when none is listed:
+
+- They count the kernel's free lists (`/proc/buddyinfo`) from the order that holds 2 MiB: 9 with 4 KiB pages, 5 with
+  64 KiB pages.
+- They count the memory nodes this process may use (`Mems_allowed_list`), and there only the zone `Normal`. The kernel
+  keeps a reserve of `DMA` and `DMA32` back, so large blocks listed there may be out of reach.
+- It is a snapshot and stops nothing. With no block listed an open can still succeed, as the kernel may free one in time
+  or take one from a lower zone. With blocks listed it can still fail, as another process may take them. If the lists
+  cannot be read, the report says `not known` and does not warn.
 
 ### CPU Governor, NVMe Storage, and HTTP/SSE Networking
 

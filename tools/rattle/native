@@ -26,7 +26,6 @@ FILES = ("gaudium_files", "files/src/lib.rs")
 BOTH = ("gaudium_both", "both/src/lib.rs")
 PROCESS_ASM = "both/src/process/spawn_x86_64.S"
 PANIC_PARK_ASM = "both/src/panic_park_x86_64.S"
-STREAM_ASM = "card/src/synapse/xfer/stream_x86_64.s"
 TEXT = ("gaudium_text", "text/src/lib.rs")
 PICTURES = ("gaudium_pictures", "pictures/src/lib.rs")
 VIDEO = ("gaudium_video", "video/src/lib.rs")
@@ -53,8 +52,6 @@ PROCESSOR_CHECK = "src/cli/processor_x86_64.c"
 # source digest and manifest all derive their assembly from this table.
 ASSEMBLY = {
     BOTH[0]: (PROCESS_ASM, PANIC_PARK_ASM),
-    "gaudium_card": (STREAM_ASM,),
-    "gaudium_stream": (STREAM_ASM,),
     ENGINE_LIB: (
         "src/prompt_store/crc_x86_64.S",
         "src/engine/fp8_pack/encode_x86_64.S",
@@ -84,10 +81,6 @@ PROGRAMS = {
     "rapid-family": [*ENGINE_CRATES, (RAPID_FAMILY, "src/bin/rapid-family.rs")],
     "process-check": [BOTH, ("gaudium_process_check", "both/tests/process_contract.rs")],
     "panic-check": [BOTH, (PANIC_CHECK, "both/tests/panic_contract.rs")],
-    "stream-check": [
-        ("gaudium_stream", "card/src/synapse/xfer/stream.rs"),
-        ("gaudium_stream_check", "card/tests/stream_contract.rs"),
-    ],
     "checkpoint": [
         DECISIONS,
         FILES,
@@ -121,7 +114,7 @@ def module_files(directory):
 
 def crate_files(name, entry):
     root = ENGINE / entry
-    if name in {"gaudium_tokens", "gaudium_stream"} or root.parent.name in {"tests", "bin"}:
+    if name == "gaudium_tokens" or root.parent.name in {"tests", "bin"}:
         yield root
     else:
         for path in module_files(root.parent):
@@ -270,7 +263,13 @@ def assembly_inputs(crates):
     return [path for name, _ in crates for path in ASSEMBLY.get(name, ())]
 
 
-def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, features=None, cc="cc"):
+def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, features=None, cc="cc",
+                    tested=None, log=None):
+    """Compile the crates in order and link the last one as the program.
+
+    `tested` names a crate to compile with its tests. It also writes their list to
+    `work/tests.list`. `log` takes what the steps print, instead of the caller's own streams.
+    """
     compiler = tool["RATTLE_COMPILER"]
     if BOTH in crates:
         check_process_abi(cc)
@@ -287,7 +286,8 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         exports.append(path.with_suffix(".rtg"))
 
     def run(*command, env=None):
-        subprocess.run(command, cwd=root, env=env, check=True)
+        streams = {} if log is None else {"stdout": log, "stderr": log}
+        subprocess.run(command, cwd=root, env=env, check=True, **streams)
 
     def rattle(step, *command):
         # The key covers every option. Keep the caller's environment out. A
@@ -297,7 +297,7 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
     for name in tool["RATTLE_STD_CRATES"].split():
         include(Path(tool["RATTLE_LIBRARY"]) / name / name)
     sdk_identity = None
-    for name, entry in crates:
+    for name, entry_path in crates:
         stage_sources(inputs[name], root)
         if sdk is not None and name == BOTH[0]:
             sdk_identity = (native_sdk.SOURCE, native_sdk.ARTIFACTS)
@@ -307,8 +307,8 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         # Keep the explicit ./ prefix. The frontend checks it against the
         # source folder as written, and embeds input paths in the object.
         args.extend(["--source-folder", f"{name}/."])
-        entry = f"./gaudium/{entry}"
-        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", "gaudium_stream", ENGINE_LIB, *ENGINE_BINS, PANIC_CHECK}:
+        entry = f"./gaudium/{entry_path}"
+        if name in {"gaudium_base", "gaudium_both", "gaudium_video", "gaudium_card", ENGINE_LIB, *ENGINE_BINS, PANIC_CHECK}:
             args.extend(["--feature", f"{name}/openrattle-native"])
         # The library and the executables are one Cargo package.
         package = ENGINE_LIB if name in ENGINE_BINS else name.replace("_", "-")
@@ -324,7 +324,10 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
         if sdk is not None or name == "gaudium_base":
             version = native_features.read_manifest(ENGINE / "Cargo.toml")["package"]["version"]
             args.extend(["--env", f"{name}/CARGO_PKG_VERSION={version}"])
-        if sdk is not None:
+        if name == tested:
+            # Tests open their data files by this path, as they do under Cargo.
+            args.extend(["--tests", "--env", f"{name}/CARGO_MANIFEST_DIR={(ENGINE / entry_path).parents[1]}"])
+        elif sdk is not None:
             args.extend(["--env", f"{name}/CARGO_MANIFEST_DIR=./gaudium"])
         if name in ENGINE_BINS and os.environ.get("GAUDIUM_BUILD_COMMIT"):
             args.extend(["--env", f"{name}/GAUDIUM_BUILD_COMMIT={os.environ['GAUDIUM_BUILD_COMMIT']}"])
@@ -340,6 +343,8 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
                "--output", base.with_suffix(".rti"), entry)
         rattle("bodies", *args, "--export-output", base.with_suffix(".rtg"),
                "--output", base.with_suffix(".rtb"), entry)
+        if name == tested:
+            rattle("test-list", *args, "--output", work / "tests.list", entry)
         rattle("object", "--crate-name", name, *interfaces, "-O3",
                "--output", base.with_suffix(".rto"), base.with_suffix(".rtb"), *exports)
         include(base)
@@ -367,10 +372,19 @@ def compile_program(crates, tool, work, binary, inputs, sdk=None, cache=None, fe
 
 
 def main():
+    if sys.argv[1:2] == ["test"]:
+        # Another program, so that a change to it leaves the recipe of the release as it is.
+        os.execv(sys.executable, [sys.executable, "-B", DRIVER.with_name("native_units.py"), *sys.argv[2:]])
+    if sys.argv[1:2] == ["lint"]:
+        os.execv(sys.executable, [sys.executable, "-B", DRIVER.with_name("native_lint.py"), *sys.argv[2:]])
     processor = identity.load_pin()["default_processor"]
     requirement = (f"Build and run native OpenRattle programs on Linux {processor} with the full "
                    "CPU feature level and OS support for AVX/YMM state.")
-    parser = argparse.ArgumentParser(description=__doc__, epilog=requirement)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog=f"`native test` runs the unit tests of the inner crates and `native lint` checks every crate and "
+               f"contract with `rattle lint`; see `native test --help` and `native lint --help`. {requirement}",
+    )
     parser.add_argument("program", choices=PROGRAMS)
     parser.add_argument("--sdk", type=Path, help="directory produced by the G2CFirm OpenRattle SDK build")
     choice = parser.add_mutually_exclusive_group()

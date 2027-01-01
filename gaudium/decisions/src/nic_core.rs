@@ -1,27 +1,5 @@
-//! Work on the network cores: when their firmware starts and which addresses, lengths and rows a core gets.
-//!
-//! Work on the card's idle NIC cores (`--nic-firmware`): what the engine decides before it hands a
-//! core an address, a length or a row number.
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NcStart {
-    NcRun,
-    NcCommLayerOn,
-    NcBadImage,
-}
-
-/// Whether the engine's NIC firmware is started, for a process that was given an image. The
-/// runtime's communication layer sends a command to every NIC core at device acquire and waits
-/// for the stock firmware's answer without limit, so the layer must be off; and only an image
-/// that carries this engine's tag is loaded.
-#[inline]
-pub fn nc_start(comm_off: bool, image_ok: bool) -> NcStart {
-    match (comm_off, image_ok) {
-        (false, _) => NcStart::NcCommLayerOn,
-        (true, false) => NcStart::NcBadImage,
-        (true, true) => NcStart::NcRun,
-    }
-}
+//! Work on the card's idle network cores: what the engine decides before it hands a core an address, a length or a row
+//! number.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NcFeature {

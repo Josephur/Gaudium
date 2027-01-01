@@ -1,11 +1,11 @@
 //! Wrappers for Gemma 4 deinterleaved channel layouts, attention/multimodal
-//! dimension guards, RoPE tables, and atomic chunked host-memory pinning.
+//! dimension guards and RoPE tables.
 //!
-//! All dimension predicates and host-pinning transitions delegate to `gaudium/decisions/src/gemma4_bounds.rs`.
+//! All dimension predicates delegate to `gaudium/decisions/src/gemma4_bounds.rs`.
 
 use crate::decisions::{
     g4_audio_ctx_valid, g4_heads_valid, g4_kv_share_valid, g4_lane, g4_nat, g4_ple_valid,
-    g4_vision_heads_valid, pin_add_extent, pin_is_usable, pin_mapped_count, pin_rollback, PinState,
+    g4_vision_heads_valid,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,7 +35,6 @@ pub enum Gemma4Error {
         v_head_dim: u64,
         v_hidden: u64,
     },
-    InvalidHostPinState(PinState),
 }
 
 /// Position of channel `c` inside its 128-channel block (`g4l::lane`).
@@ -197,53 +196,6 @@ pub fn validate_gemma4_vision_heads(
     }
 }
 
-/// Atomic chunked host-pinning guard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HostPinGuard {
-    state: PinState,
-}
-
-impl Default for HostPinGuard {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl HostPinGuard {
-    pub const fn new() -> Self {
-        Self {
-            state: PinState::PinUnmapped,
-        }
-    }
-
-    pub const fn state(&self) -> PinState {
-        self.state
-    }
-
-    pub fn mapped_extents(&self) -> u64 {
-        pin_mapped_count(self.state)
-    }
-
-    pub fn is_usable(&self) -> bool {
-        pin_is_usable(self.state)
-    }
-
-    pub fn record_extent(&mut self, is_last: bool) -> Result<PinState, Gemma4Error> {
-        let prev = self.state;
-        let next = pin_add_extent(prev, is_last);
-        if next == prev {
-            return Err(Gemma4Error::InvalidHostPinState(prev));
-        }
-        self.state = next;
-        Ok(next)
-    }
-
-    pub fn rollback(&mut self) -> PinState {
-        self.state = pin_rollback(self.state);
-        self.state
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,30 +253,5 @@ mod tests {
         assert_eq!(s.len(), 256);
         assert!(c[..128].iter().all(|&x| (x - 1.0).abs() < 1e-6));
         assert!(s[..128].iter().all(|&x| x.abs() < 1e-6));
-    }
-
-    #[test]
-    fn host_pin_guard_enforces_atomic_rollback() {
-        let mut pin = HostPinGuard::new();
-        assert!(!pin.is_usable());
-        assert_eq!(pin.mapped_extents(), 0);
-
-        pin.record_extent(false).unwrap();
-        pin.record_extent(false).unwrap();
-        assert_eq!(pin.mapped_extents(), 2);
-        assert!(!pin.is_usable()); // partial is never usable
-
-        // Rollback clears mapped count to 0 and absorbs further adds
-        pin.rollback();
-        assert_eq!(pin.mapped_extents(), 0);
-        assert!(!pin.is_usable());
-        assert!(pin.record_extent(true).is_err());
-
-        // Full mapping succeeds cleanly
-        let mut ok = HostPinGuard::new();
-        ok.record_extent(false).unwrap();
-        ok.record_extent(true).unwrap();
-        assert!(ok.is_usable());
-        assert_eq!(ok.mapped_extents(), 2);
     }
 }

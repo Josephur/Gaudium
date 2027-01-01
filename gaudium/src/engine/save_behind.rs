@@ -49,7 +49,7 @@ pub(super) struct Behind {
     again: u64,
     waited_s: f64,
     /// Its copies as one: they tell the rate of the next ones.
-    pub(super) moved: crate::synapse::xfer::XferStats,
+    pub(super) moved: crate::xfer::XferStats,
 }
 
 /// What a copy is for.
@@ -75,7 +75,7 @@ pub(crate) struct Share {
 }
 
 /// One more copy among those of `all`.
-fn note(all: &mut crate::synapse::xfer::XferStats, st: &crate::synapse::xfer::XferStats) {
+fn note(all: &mut crate::xfer::XferStats, st: &crate::xfer::XferStats) {
     (all.bytes, all.commands) = (all.bytes + st.bytes, all.commands + st.commands);
     (all.wall_s, all.sum_s) = (all.wall_s + st.wall_s, all.sum_s + st.sum_s);
 }

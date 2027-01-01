@@ -31,13 +31,11 @@
 //!   the slot gate, then the numbering and the expansion; the prefill stages the codes of the
 //!   experts in no slot and expands slots and staging together (`gaudium_moe_expand2`).
 
-use crate::engine::qwen3::{MoeCacheTier, Qwen3Config};
+use crate::engine::qwen3::MoeCacheTier;
 use crate::model_spec::ModelSpec;
 use crate::decisions::{
-    mp_bytes, mp_cache_batches, mp_code_budget, mp_cols_ok, mp_entries, mp_expert_bf16,
-    mp_expert_packed, mp_expert_scales, mp_hot_bytes, mp_hot_plan, mp_layer_packed, mp_layers,
-    mp_mat_codes, mp_pass_ok, mp_plan, mp_reserve, mp_reserve_ok, mp_slots_lanes_ok,
-    mp_stage_count, MpHot, MpPlan, MpTier,
+    mp_bytes, mp_cache_batches, mp_cols_ok, mp_expert_bf16, mp_expert_packed, mp_hot_bytes,
+    mp_layer_packed, mp_layers, mp_mat_codes, mp_pass_ok, mp_plan, mp_stage_count, MpPlan, MpTier,
 };
 
 /// Scale vectors the expansion kernel keeps per row (`MAXB` of `moe_expand_gaudi2.c`).
@@ -49,24 +47,12 @@ pub const COL_BLOCK_STEP: u64 = 8;
 pub const MAX_PASS_IDS: u64 = 128;
 /// Experts the hot slot table holds, and as many slots (`moe_hot_gaudi2.c`).
 pub const MAX_HOT_TABLE: u64 = 256;
+/// Name of the identity table the prefill's whole-layer expansion reads (i32 `{E}`).
+pub const SRC_ALL: &str = "moe_src_all";
 /// i32 elements of a layer's hot slot table (`<wpfx>HSTATE`): the slot of each expert, the expert
 /// of each slot (both -1: none), the hand and the reference bits.
 pub const HOT_STATE_ELEMS: u64 = 576;
-/// Hot slots per packed layer a layout asks for before it packs no further layer (a layer fewer
-/// in BF16 makes room for them). Measured; which experts are expanded decides no result.
-const HOT_SLOTS_GOAL: u64 = 64;
-/// Kernels of the hot slots.
-pub const HOT_ELFS: [&str; 2] = ["GAUDIUM_MOEEXPANDD_ELF", "GAUDIUM_MOEHOT_ELF"];
 
-/// The hot slot table of a load: no expert in any slot.
-pub fn hot_state_init() -> Vec<u8> {
-    (0..HOT_STATE_ELEMS as usize)
-        .flat_map(|i| (if i < 512 { -1i32 } else { 0 }).to_le_bytes())
-        .collect()
-}
-
-/// Kernels of the packed tier.
-pub const PACK_ELFS: [&str; 3] = ["GAUDIUM_MOEEXPAND_ELF", "GAUDIUM_MOEEXPAND2_ELF", "GAUDIUM_MOEPACKIDS_ELF"];
 /// The code tensors of one expert (`EQ12`, `EQ3`) and the BF16 ones it is expanded to.
 pub fn code_bytes(spec: &ModelSpec) -> Result<(u64, u64), String> {
     let (h, f) = (spec.hidden, spec.moe_intermediate);
@@ -75,9 +61,6 @@ pub fn code_bytes(spec: &ModelSpec) -> Result<(u64, u64), String> {
         .zip(mp_mat_codes(f, h))
         .ok_or_else(|| "moe cache: the expert sizes overflow".into())
 }
-
-/// Name of the identity table the prefill's whole-layer expansion reads (i32 `{E}`).
-pub const SRC_ALL: &str = "moe_src_all";
 
 /// A packed matrix pair of one layer: suffix of the BF16 stacked tensor, of its codes and of its
 /// scales.
@@ -122,21 +105,6 @@ pub struct PackPlan {
 }
 
 impl PackPlan {
-    /// The layout with hot slots for passes of `rows` rows of `k` experts: the fewest packed layers, at least
-    /// those of the plan, that leave the goal of slots, or every layer packed with the slots that
-    /// are left. Unchanged when not even that holds one pass's experts.
-    fn with_hot(self, k: u64, budget: u64, rows: u64) -> Self {
-        let Some(need) = mp_entries(k, rows) else { return self };
-        if mp_pass_ok(k, rows, MAX_PASS_IDS) != Some(true) {
-            return self;
-        }
-        let plan = mp_hot_plan(self.n, self.ne, self.eb, self.pb, budget, need, MAX_HOT_TABLE, HOT_SLOTS_GOAL, self.layers());
-        match plan {
-            None => self,
-            Some(MpHot::MpHot(lp, s)) => Self { plan: MpPlan::MpPacked(lp), hot: s, hot_rows: rows, ..self },
-        }
-    }
-
     /// The packed layout for a cap of `budget` bytes: `Ok(None)` when every expert fits in BF16,
     /// an error that says what is missing when the tier cannot serve the cap.
     pub fn new(spec: &ModelSpec, budget: u64) -> Result<Option<Self>, String> {
@@ -162,57 +130,6 @@ impl PackPlan {
         Ok(Some(p))
     }
 
-    /// The packed slots for a cap of `budget` bytes and `host` bytes of host memory: every layer
-    /// packed, and the slot plan of the codes under what the cap leaves them.
-    fn for_slots(
-        spec: &ModelSpec,
-        budget: u64,
-        host: u64,
-        rows: u64,
-    ) -> Result<(Option<crate::engine::moe_slots::SlotPlan>, Self), String> {
-        if let Some(why) = unfit(spec) {
-            return Err(why);
-        }
-        let (eb, pb) = expert_bytes(spec)?;
-        let (c12, c3) = code_bytes(spec)?;
-        let (n, ne) = (spec.n_layers, spec.n_experts);
-        let reserve = slots_reserve(spec)?;
-        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        if !mp_reserve_ok(budget, reserve) {
-            return Err(format!(
-                "{:.2} GiB does not hold one layer expanded and the experts' scales ({:.2} GiB)",
-                gib(budget),
-                gib(reserve)
-            ));
-        }
-        // the slot plan sees only the codes' share of the cap: say where the rest went
-        let s = crate::engine::moe_slots::SlotPlan::sized(
-            spec,
-            (c12, c3),
-            mp_code_budget(budget, reserve),
-            host,
-            rows,
-        )
-        .map_err(|e| {
-            format!(
-                "{e} (the HBM figure is the codes' share: {:.2} GiB of the {:.2} GiB cap hold one layer expanded and every expert's scales)",
-                gib(reserve),
-                gib(budget)
-            )
-        })?;
-        let spills = s.plan != crate::decisions::MsPlan::MsAll;
-        let pack = Self {
-            plan: MpPlan::MpPacked(n),
-            n,
-            ne,
-            eb,
-            pb,
-            hot: 0,
-            hot_rows: 0,
-        };
-        Ok((spills.then_some(s), pack))
-    }
-
     /// Layers kept packed.
     pub fn layers(&self) -> u64 {
         mp_layers(self.plan)
@@ -222,13 +139,6 @@ impl PackPlan {
     pub fn device_bytes(&self) -> u64 {
         mp_hot_bytes(self.n, self.ne, self.eb, self.pb, self.layers(), self.hot).unwrap_or(u64::MAX)
     }
-}
-
-/// HBM the packed slots keep beside the codes: one layer expanded and every expert's scales.
-fn slots_reserve(spec: &ModelSpec) -> Result<u64, String> {
-    let (eb, _) = expert_bytes(spec)?;
-    let sc = mp_expert_scales(spec.hidden, spec.moe_intermediate).ok_or("the expert sizes overflow")?;
-    mp_reserve(spec.n_layers, spec.n_experts, eb, sc).ok_or_else(|| "the expert sizes overflow".to_string())
 }
 
 /// Whether trunk layer `l` is packed.
@@ -244,13 +154,6 @@ pub fn packs(spec: &ModelSpec) -> bool {
 /// Experts of the staging tensors of a load that packs (`0`: none).
 pub fn stage_count(spec: &ModelSpec) -> u64 {
     mp_stage_count(mp_layers(spec.moe_slots.pack), spec.n_experts)
-}
-
-/// How a load keeps the routed experts under its cap.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CachePlan {
-    pub slots: Option<crate::engine::moe_slots::SlotPlan>,
-    pub pack: Option<PackPlan>,
 }
 
 /// Maps the CLI/server expert cache tier enum to the decision crate's [`MpTier`].
@@ -275,155 +178,16 @@ pub fn tier_batches(spec: &ModelSpec, tier: MoeCacheTier, cache_mb: u64) -> bool
     mp_cache_batches(cached, to_mp_tier(tier), pack_ok)
 }
 
-impl CachePlan {
-    /// The cache form of the cap: the first of packed, packed slots and BF16 slots that
-    /// `cfg.moe_cache_tier` allows and that can serve it. `rows` = rows of the widest decode pass.
-    pub fn new(cfg: &Qwen3Config, spec: &ModelSpec, rows: u64, lanes: usize) -> Result<Self, String> {
-        use crate::engine::moe_slots::SlotPlan;
-        let budget = cfg.moe_cache_mb.saturating_mul(1 << 20);
-        let host = match cfg.moe_cache_host_mb {
-            0 => u64::MAX,
-            mb => mb.saturating_mul(1 << 20),
-        };
-        let tier = cfg.moe_cache_tier;
-        // the forms the tier allows, best first; each refusal is kept for the message
-        let mut why = Vec::new();
-        let packed_only = matches!(tier, MoeCacheTier::Packed | MoeCacheTier::Hot);
-        if tier == MoeCacheTier::Auto || packed_only {
-            match PackPlan::new(spec, budget) {
-                Ok(pack) => {
-                    // every lane's rows may share one pass
-                    let pass = crate::decisions::mp_batched_pass(lanes as u64, rows)
-                        .ok_or_else(|| "moe cache: the batched pass rows overflow".to_string())?;
-                    let hot = |p: PackPlan| if tier == MoeCacheTier::Packed { p } else { p.with_hot(spec.experts_per_tok, budget, pass) };
-                    return Ok(Self { slots: None, pack: pack.map(hot) });
-                }
-                Err(e) => why.push(format!("packed: {e}")),
-            }
-        }
-        if !packed_only && !mp_slots_lanes_ok(lanes as u64, to_mp_tier(tier), false) {
-            why.push("slots serve one lane (the slot gates serve one step at a time)".into());
-        } else if !packed_only {
-            if matches!(tier, MoeCacheTier::Auto | MoeCacheTier::PackedSlots) {
-                match PackPlan::for_slots(spec, budget, host, rows) {
-                    Ok((s, pack)) => return Ok(Self { slots: s, pack: Some(pack) }),
-                    Err(e) => why.push(format!("packed slots: {e}")),
-                }
-            }
-            // BF16 slots: asked for, or for a checkpoint the packed forms cannot hold
-            if tier == MoeCacheTier::Slots || (tier == MoeCacheTier::Auto && unfit(spec).is_some()) {
-                match SlotPlan::new(spec, budget, host, rows) {
-                    Ok(p) => {
-                        return Ok(Self {
-                            slots: (p.plan != crate::decisions::MsPlan::MsAll).then_some(p),
-                            pack: None,
-                        })
-                    }
-                    Err(e) => why.push(format!("slots: {e}")),
-                }
-            }
-        }
-        Err(format!("--moe-cache-mb {}: {}", cfg.moe_cache_mb, why.join("; ")))
-    }
-
-    /// Writes the plan into the load's spec and names the kernels it adds.
-    pub fn apply(&self, spec: &mut ModelSpec, elfs: &mut Vec<&'static str>) {
-        if let Some(p) = &self.slots {
-            spec.moe_slots = p.moe_slots();
-            elfs.push("GAUDIUM_MOESGATE_ELF");
-        }
-        if let Some(p) = &self.pack {
-            spec.moe_slots.pack = p.plan; // beside the slots' plan when both are there
-            elfs.extend_from_slice(&PACK_ELFS);
-            (spec.moe_slots.hot, spec.moe_slots.hot_rows) = (p.hot, p.hot_rows);
-            if p.hot > 0 {
-                elfs.extend_from_slice(&HOT_ELFS);
-            }
-        }
-    }
-
-    /// The cache options this plan leaves without effect, one line each for the load log, so
-    /// that none is dropped without a word: a host store cap when no expert is kept in host
-    /// memory, and asked hot slots the cap leaves no room for (packed without them, as the help
-    /// says).
-    // TODO(proof #1217): an asked option the plan does not use always yields a line
-    pub fn unused_asks(&self, cfg: &Qwen3Config) -> Vec<String> {
-        let mut v = Vec::new();
-        if cfg.moe_cache_host_mb > 0 && self.slots.is_none() {
-            v.push(format!(
-                "--moe-cache-host-mb {} has no effect: the chosen form keeps every routed expert on the card",
-                cfg.moe_cache_host_mb
-            ));
-        }
-        if cfg.moe_cache_tier == MoeCacheTier::Hot && self.slots.is_none() && self.pack.is_some_and(|p| p.hot == 0) {
-            v.push(format!(
-                "--moe-cache-tier hot: --moe-cache-mb {} leaves no room for one pass's hot slots; the layers run packed without them",
-                cfg.moe_cache_mb
-            ));
-        }
-        v
-    }
-
-    /// One line for the log.
-    pub fn describe(&self, spec: &ModelSpec) -> Option<String> {
-        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
-        if let Some(p) = &self.slots {
-            let (s, _) = spec.moe_slots.spill(spec.n_experts).unwrap_or((spec.n_experts, 0));
-            // packed slots: the codes' slots, plus one layer expanded and every expert's scales
-            let reserve = if self.pack.is_some() { slots_reserve(spec).unwrap_or(0) } else { 0 };
-            return Some(format!(
-                "moe cache: {} of {} layers keep {s} of {} experts on the card{}: {:.2} GiB of experts in HBM, {:.2} GiB in host memory (one pass needs {} experts)",
-                p.spilled_layers().len(),
-                spec.n_layers,
-                spec.n_experts,
-                if self.pack.is_some() { " as FP8 codes" } else { "" },
-                gib(p.device_bytes().saturating_add(reserve)),
-                gib(p.host_bytes()),
-                p.need
-            ));
-        }
-        self.pack.as_ref().map(|p| {
-            format!(
-                "moe cache: {} of {} layers keep their {} experts packed (FP8 codes, expanded as a pass routes to them){}: {:.2} GiB of experts in HBM",
-                p.layers(),
-                spec.n_layers,
-                spec.n_experts,
-                if p.hot > 0 { format!(", {} of them expanded at a time", p.hot) } else { String::new() },
-                gib(p.device_bytes())
-            )
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decisions::{mp_code_budget, mp_reserve, mp_reserve_ok};
 
     const N: u64 = 40;
     const NE: u64 = 256;
     const EB: u64 = 6 << 20;
     const PB: u64 = (3 << 20) + 384;
     const GIB: u64 = 1 << 30;
-
-    #[test]
-    fn options_a_plan_leaves_unused_are_named() {
-        let pack = |hot| PackPlan { plan: MpPlan::MpPacked(N), n: N, ne: NE, eb: EB, pb: PB, hot, hot_rows: 0 };
-        let mut cfg = Qwen3Config::new(std::path::PathBuf::new(), std::path::PathBuf::new());
-        cfg.moe_cache_mb = 40 * 1024;
-        let packed = CachePlan { slots: None, pack: Some(pack(0)) };
-        assert!(packed.unused_asks(&cfg).is_empty());
-        cfg.moe_cache_host_mb = 8192;
-        let notes = packed.unused_asks(&cfg);
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].contains("--moe-cache-host-mb 8192"), "{notes:?}");
-        cfg.moe_cache_host_mb = 0;
-        cfg.moe_cache_tier = MoeCacheTier::Hot;
-        assert!(packed.unused_asks(&cfg)[0].contains("no room"));
-        let hot = CachePlan { slots: None, pack: Some(pack(64)) };
-        assert!(hot.unused_asks(&cfg).is_empty());
-        // nothing packed: no hot slots to miss
-        assert!(CachePlan::default().unused_asks(&cfg).is_empty());
-    }
 
     #[test]
     fn the_packed_layout_at_the_caps_the_card_runs() {
@@ -441,36 +205,6 @@ mod tests {
         assert_eq!(mp_plan(N, NE, EB, PB, 31 * GIB), Some(MpPlan::MpRefused));
         // sizes past u64 are refused, not wrapped
         assert_eq!(mp_plan(u64::MAX, NE, EB, PB, GIB), None);
-    }
-
-    #[test]
-    fn hot_slots_at_the_caps_the_card_runs() {
-        let plan = |cap: u64, rows| {
-            let p = PackPlan {
-                plan: mp_plan(N, NE, EB, PB, cap * GIB).unwrap(),
-                n: N,
-                ne: NE,
-                eb: EB,
-                pb: PB,
-                hot: 0,
-                hot_rows: 0,
-            };
-            let h = p.with_hot(8, cap * GIB, rows);
-            assert!(h.device_bytes() <= cap * GIB);
-            assert!(h.hot == 0 || h.hot >= 8 * rows);
-            (h.layers(), h.hot)
-        };
-        assert_eq!(plan(54, 4), (21, 67));
-        assert_eq!(plan(45, 4), (40, 57));
-        assert_eq!(plan(40, 4), (40, 36));
-        // not one pass's experts: the plain layout, as small as it gets
-        assert_eq!(plan(38, 4), (32, 0));
-        assert_eq!(plan(38, 1), (40, 27));
-        // a pass wider than the kernel's table
-        assert_eq!(plan(54, 17), (11, 0));
-        let init = hot_state_init();
-        assert_eq!(init.len() as u64, 4 * HOT_STATE_ELEMS);
-        assert!(init[..2048].iter().all(|&b| b == 0xff) && init[2048..].iter().all(|&b| b == 0));
     }
 
     #[test]
@@ -502,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn tier_batches_and_cache_plan_enforce_parallel_rules() {
+    fn tier_batches_follows_the_tier_and_the_cap() {
         let mut spec = crate::engine::moe::tests::qwen36_moe_spec();
         spec.fp8_quantized = true;
         spec.fp8_weights = true;
@@ -538,40 +272,5 @@ mod tests {
         let mut bf16_spec = spec.clone();
         bf16_spec.fp8_quantized = false;
         assert!(!tier_batches(&bf16_spec, MoeCacheTier::Auto, large_mb));
-
-        // CachePlan::new accepts Packed and Hot across parallel lanes; refuses host-spilled tiers at lanes > 1.
-        let mut cfg = Qwen3Config::new(std::path::PathBuf::new(), std::path::PathBuf::new());
-        cfg.moe_cache_mb = large_mb;
-        cfg.moe_cache_tier = MoeCacheTier::Hot;
-        let hot = CachePlan::new(&cfg, &spec, 1, 4).unwrap();
-        assert!(hot.slots.is_none());
-        let p = hot.pack.unwrap();
-        assert!(p.hot >= spec.experts_per_tok * 4);
-        assert_eq!(p.hot_rows, 4);
-
-        // When batched rows * k > MAX_PASS_IDS (e.g. 4 rows * 8 lanes * 8 experts = 256 > 128),
-        // Hot gracefully falls back to plain Packed (hot = 0) instead of failing or overflowing table.
-        let wide_hot = CachePlan::new(&cfg, &spec, 4, 8).unwrap();
-        assert!(wide_hot.slots.is_none());
-        assert_eq!(wide_hot.pack.unwrap().hot, 0);
-
-        cfg.moe_cache_tier = MoeCacheTier::Packed;
-        let packed = CachePlan::new(&cfg, &spec, 4, 4).unwrap();
-        assert!(packed.slots.is_none());
-        assert_eq!(packed.pack.unwrap().hot, 0);
-
-        for tier in [MoeCacheTier::Slots, MoeCacheTier::PackedSlots] {
-            cfg.moe_cache_tier = tier;
-            let err = CachePlan::new(&cfg, &spec, 1, 4).unwrap_err();
-            assert!(err.contains("slots serve one lane"), "{tier:?}: {err}");
-            assert!(CachePlan::new(&cfg, &spec, 1, 1).is_ok(), "{tier:?}");
-        }
-
-        // Auto falling back past an un-fitting packed plan also refuses >1 lanes and allows 1 lane.
-        cfg.moe_cache_mb = 8 * 1024;
-        cfg.moe_cache_tier = MoeCacheTier::Auto;
-        let err = CachePlan::new(&cfg, &spec, 1, 4).unwrap_err();
-        assert!(err.contains("slots serve one lane"), "Auto fallback: {err}");
-        assert!(CachePlan::new(&cfg, &spec, 1, 1).is_ok(), "Auto fallback");
     }
 }

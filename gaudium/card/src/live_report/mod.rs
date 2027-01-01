@@ -23,10 +23,10 @@
 //! line. A record is the process's own only when it was read cleanly and names the owner the
 //! process was given (`GAUDI_CARD_OWNER`; the verified `live_holder_mine`). The reporter only
 //! rewrites the record's `note` and `progress` lines, under the tool's meta lock, while the record
-//! is its own and not STUCK (`live_holder_may_note`). [`card_lock_refusal`] keeps an engine off the
-//! device while a record exists that is not its own or is STUCK (`live_lock_may_open`). Both use
-//! one lock directory ([`card_lock_dir_in`]), found from the named live directory even when the
-//! records are off. A card-queue member leaves the lock's files alone.
+//! is its own and not STUCK (`live_holder_may_note`). [`lock_refusal_in`] keeps an engine off the
+//! device while a record exists that is not its own or is STUCK (`live_lock_may_open`). The lock
+//! directory ([`card_lock_dir_in`]) is found from the named live directory even when the records
+//! are off. A card-queue member leaves the lock's files alone.
 //!
 //! Every operation is infallible and becomes a zero-cost no-op when reporting is disabled or the
 //! target directory does not exist.
@@ -63,6 +63,11 @@
 //!   engine reports prefill progress. While such an engine prefills, `context_pos` is the prefill
 //!   cursor instead of `prompt_tokens + gen_tokens`.
 //! - `outcome`: how the last request ended, while the phase is `idle`.
+//! - `published`: the phases this process has already published, each with the `ts`, `request_seq`
+//!   and `gen_tokens` of its newest record: `{"decode":{"ts":...,"request_seq":4,"gen_tokens":256}}`.
+//!   `phase` is only the state of this moment, so a reader that looks every few seconds never sees
+//!   a decode that starts and ends between two looks. It finds that decode here. An entry is made
+//!   after the record's file was replaced, never for a write that failed.
 //! - `progress_at`: wall-clock seconds of the process's last unit of real work: a status change
 //!   an engine reported (phase, request, prefill tile, launch, HBM figures) or the end of an
 //!   operation marked with [`busy`]. The 1-second heartbeat refreshes `ts` but never this field,
@@ -119,9 +124,7 @@ impl LaneView {
 }
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-#[cfg(test)]
 use std::env;
-#[cfg(test)]
 use std::ffi::OsString;
 #[cfg(test)]
 use std::fs;
@@ -146,16 +149,17 @@ mod lifecycle;
 mod lock;
 mod request;
 mod state;
+mod timing;
 mod writer;
 
 #[cfg(test)]
 mod tests;
 
-pub use lock::{card_lock_refusal, lock_refusal_in};
+pub use lock::lock_refusal_in;
 pub use request::ProfileHandle;
 
 #[cfg(test)]
-use lock::{card_lock_dir_in, card_lock_refusal_in, live_dir_from_env, live_dir_in};
+use lock::{card_lock_dir_in, live_dir_from_env, live_dir_in, owner_in};
 #[cfg(test)]
 use state::PREFILL_KEY_BIT;
 
@@ -529,4 +533,20 @@ impl WeightUpload<'_> {
             self.live.set_phase("loading", format!("uploaded {gib} GiB of weights"));
         }
     }
+}
+
+/// The name this process's job gave its live records (`GAUDI_LIVE_TAG`), or `fallback` when there is
+/// none. A process that starts card workers builds their record names from it, so whoever watches
+/// the job finds every record of it.
+// TODO(proof #1217): a nonempty job tag is never replaced by a tool's own name.
+pub fn job_tag(fallback: &str) -> String {
+    job_tag_in(&|k| env::var_os(k), fallback)
+}
+
+/// [`job_tag`] in the environment `get` reads.
+pub fn job_tag_in(get: &dyn Fn(&str) -> Option<OsString>, fallback: &str) -> String {
+    get("GAUDI_LIVE_TAG")
+        .and_then(|t| t.into_string().ok())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }

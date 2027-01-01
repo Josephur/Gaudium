@@ -34,6 +34,14 @@ test('a model loaded without a feature the server runs for others says why, and 
   assert.equal(both.radar, true);
   assert.equal(both.mind, null);
   assert.deepEqual(both.unavailable, [{ feature: 'Mind reader', why: '--mind-reader: the probes are for another model' }]);
+  // per-model mind reader turned off at start or on the model page shows its reason without asking for readouts
+  for (const why of ['turned off for this model (--mind-reader <model id>=off)', 'turned off for this model']) {
+    const offProps = { insight: { request_field: 'gaudium_insight', decided: false, radar: { enabled: false }, mind_reader: { enabled: false, unavailable: why }, steer: { enabled: false } } };
+    const offOffered = insightOffered(offProps);
+    assert.equal(anyInsight(offOffered), false);
+    assert.equal(insightWanted(offProps, {}), false);
+    assert.deepEqual(offOffered.unavailable, [{ feature: 'Mind reader', why }]);
+  }
   // multi-card Rule 8 options_off surfaces Observatory and other disabled NIC-core flags with their reason
   const multi = {
     insight: {
@@ -45,7 +53,7 @@ test('a model loaded without a feature the server runs for others says why, and 
     },
     options_off: [
       { flag: '--observatory', why: '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models' },
-      { flag: '--flight-recorder-nic', why: '--flight-recorder-nic uses ARC 47, reserved for inter-card exchanges on 4-card models' },
+      { flag: '--direct-nic', why: '--direct-nic uses ARC 47, reserved for inter-card exchanges on 4-card models' },
     ],
   };
   assert.equal(observatoryUnavailable(multi), '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models');

@@ -75,7 +75,7 @@ see [Features that are still missing](docs/outstanding-features.md) and [Upgradi
 | Qwen4 MoE | Qwen4-35B-A3B | BF16, FP8 (also the model's own FP8 release) | DFlash2, for greedy and sampled requests | yes | yes: text and images, without a drafter or with DFlash2 |
 | Muse Glimmer | Muse-Glimmer-1.5-30B | BF16 or FP8 dense weights (`--precision fp8`, batched FP8 experimental) | DFlash2 assistant or DFusion seed on one lane | on the card or the host | text and images at K = 0, including DFusion teacher mode |
 | Qwen3 (dense) | Qwen3-8B, Qwen3-VL-Embedding-8B (text embeddings, Safetensors or GGUF) | BF16, FP8 (explicit `--precision` required for quantised GGUF; GGUF vision projector and other GGUF targets **incomplete**, #783) | DSpine (chat) | Safetensors embeddings only (GGUF vision projector **incomplete**, #783) | yes (chat lanes; embedding `--parallel N` splits context across slots) |
-| Gemma 4 | E2B, E4B, 12B, 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
+| Gemma 4 | E2B, E4B, 12B (can miss facts in prompts above 131,072 tokens, [details](docs/quality.md#gemma-4-12b-facts-in-long-prompts)), 31B | BF16, FP8 | matching `-assistant` drafter or `DFlashDraftModel` via `--spec dflash2` (one lane) | yes, and video, and audio on E2B / E4B / 12B | yes: text, images, video and audio, without a drafter or with `-assistant`, with prefix reuse in every lane |
 | Inkling 2 | Inkling-2-Mini | BF16, or FP8 experts (`--precision hybrid-moe-fp8`) | own block drafter (`--draft-model <id>=mtp`) | yes | yes: text and images, without a drafter or with its own, with prefix reuse in every lane |
 
 Notes:
@@ -91,6 +91,10 @@ Notes:
   or without a drafter (`--model-ctx <id>=<N>`): the block selection ranks up to 2,490,368
   positions. A context the card cannot hold is refused when the server starts, with the memory
   figures.
+- **Gemma 4 12B with long prompts.** It accepts prompts up to its full context of 262,144 tokens,
+  including the reply. In our retrieval test it found every fact in prompts of up to 131,072 tokens.
+  In longer ones it can miss facts. At 163,840 tokens the original model, run on a CPU, missed the
+  same one. [What was measured](docs/quality.md#gemma-4-12b-facts-in-long-prompts).
 - **Images with a drafter.** DSpine, the Qwen models' DFlash2 drafters,
   Inkling 2's own drafter and Gemma 4's `-assistant` drafter all run with image input. A model
   with any other drafter is served text only.
@@ -167,7 +171,7 @@ processor it needs, see the [native OpenRattle build and host prerequisites](doc
 gaudium --help-all                  # every flag and environment variable
 gaudium --version                   # the version
 gaudium                             # self-check of the decision functions
-gaudium --hpu-smoke                 # small live test on the card
+gaudium --own-card-lock --doctor --on-card <kernel_build_dir>   # host checks and a small calculation on the card
 gaudium --serve --model <model_dir> --kernels <kernel_build_dir> --ui-dir ui \
         --h6 <h6_file> --max-ctx 32768   # API + Web UI on port 8090
 gaudium --make-cert <dir> --cert-names <host>,<address>   # a certificate for HTTPS (below)

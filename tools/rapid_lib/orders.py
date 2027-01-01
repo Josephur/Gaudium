@@ -17,7 +17,7 @@ def sha(data):
 
 
 def graphs(path):
-    meta, body = captures.unpack(path)
+    meta, body = captures.unpack(Path(path))
     if meta:
         captures.check(meta,"graphs",{})
     result = {}

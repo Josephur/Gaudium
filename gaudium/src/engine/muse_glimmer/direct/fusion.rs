@@ -56,8 +56,8 @@ impl Mode {
                 tree: None,
                 drafter_matrix: match drafter {
                     Drafter::Absent => None,
-                    Drafter::Bf16 => Some(crate::synapse::ffi::SynDataType::Bf16),
-                    Drafter::Fp8 => Some(crate::synapse::ffi::SynDataType::Fp8_143),
+                    Drafter::Bf16 => Some(crate::graph::DataType::Bf16),
+                    Drafter::Fp8 => Some(crate::graph::DataType::Fp8_143),
                 },
             })
     }

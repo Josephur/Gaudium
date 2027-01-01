@@ -271,10 +271,6 @@ pub(super) fn row_runtime(
 /// The process of one row. It inherits this process's load thread setting.
 pub(crate) fn row_process(exe: &Path, args: &[String]) -> Command {
     let mut cmd = Command::new(exe);
-    // Undo the parent's patches in reverse order. Each child validates
-    // its own images and composes each requested override exactly once.
-    crate::mme::start::restore_for_child(&mut cmd);
-    crate::nic::start::restore_for_child(&mut cmd);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     cmd.envs(crate::engine::direct_load::packing::child_env());
     cmd.args(args);

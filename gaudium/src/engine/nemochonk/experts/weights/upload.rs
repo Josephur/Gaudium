@@ -120,26 +120,6 @@ pub(crate) fn upload_bf16_tensor(
     })
 }
 
-/// Uploads either an F32 vector (widening BF16 on disk if `slice.bytes == 2 * raw_bytes`) or a
-/// BF16 tensor directly from `store` into `buf`.
-pub(crate) fn upload_tensor_raw(
-    session: &mut DagSession,
-    buf: ResidentBuffer,
-    base_offset: u64,
-    slice: SpanSlice,
-    store: &SafetensorsStore,
-    tensor: &TensorSpec,
-) -> Result<(), String> {
-    let meta = store
-        .get(&tensor.name)
-        .map_err(|e| format!("lookup '{}': {e}", tensor.name))?;
-    if meta.dtype == "F32" || (meta.dtype == "BF16" && slice.bytes == (meta.nbytes as u64).saturating_mul(2)) {
-        upload_f32_vector(session, buf, base_offset, slice, store, tensor)
-    } else {
-        upload_bf16_tensor(session, buf, base_offset, slice, store, tensor)
-    }
-}
-
 pub(crate) fn upload_linear_bf16(
     session: &mut DagSession,
     buf: ResidentBuffer,

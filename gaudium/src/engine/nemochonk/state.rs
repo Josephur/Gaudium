@@ -779,8 +779,6 @@ impl BoundLaneState {
 
     /// Returns the exact `[start, start + count)` append-only spans (KV + KV scales + `Full`
     /// indexer keys + indexer scales) for one tile or step slice behind a resident prefix.
-    // TODO(proof #1217): every returned subspan lies within its backing cache buffer with
-    // zero offset/length overflow for all valid `start + count <= max_ctx`.
     pub fn append_only_range_spans(
         &self,
         start: u32,
@@ -790,17 +788,9 @@ impl BoundLaneState {
         if count == 0 {
             return Ok(out);
         }
-        let s0 = u64::from(start);
-        let n = u64::from(count);
         let slice = |buf: Span, row_bytes: u64| -> Result<Span> {
-            let off = s0
-                .checked_mul(row_bytes)
-                .ok_or("append-only slice offset overflow")?;
-            let len = n
-                .checked_mul(row_bytes)
-                .ok_or("append-only slice length overflow")?;
-            gaudium_base::rattle_bounds::checked_aligned_window(off, len, 1, buf.bytes())
-                .ok_or("append-only slice exceeds cache buffer")?;
+            let (off, len) =
+                crate::decisions::kv_rows_span(start.into(), count.into(), row_bytes, buf.bytes())?;
             buf.subspan(off, len).map_err(Into::into)
         };
         for s in self.sparse.iter().chain(&self.mtp) {

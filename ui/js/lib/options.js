@@ -1,6 +1,7 @@
 // The settings of a reply, as the panel shows them (Settings, Replies): one entry per setting with its group, plain words and the
 // range the server takes. Values are kept per model (settings.byModel), because defaults, ranges and tastes differ between models.
 import { DEFAULTS } from './settings.js';
+import { MAX_ANSWERS } from './answers.js';
 
 export const GROUPS = [
   { id: 'sampling', name: 'Sampling', help: 'How the next token is picked. An empty field uses the model\'s own default.' },
@@ -27,6 +28,7 @@ export const OPTIONS = [
   { key: 'schema', group: 'output', label: 'JSON schema', kind: 'json', help: 'The reply follows this schema.', placeholder: '{"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}', only: (s) => s.format === 'schema' },
   { key: 'stop', group: 'output', label: 'Stop texts', kind: 'lines', help: 'One per line. The reply ends before the first of them. \\n stands for a new line.' },
   { key: 'max_tokens', group: 'output', label: 'Longest reply', help: 'In tokens. Empty goes on until the context is full.', min: 1, step: 1, whole: true, empty: 'no limit' },
+  { key: 'answers', group: 'output', label: 'Answers', help: 'How many answers one message gets. Each is a branch: the arrows under an answer switch between them.', min: 1, max: MAX_ANSWERS, step: 1, whole: true, empty: 'default: 1' },
   { key: 'thinking', group: 'thinking', label: 'Thinking', here: true },
   { key: 'effort', group: 'thinking', label: 'Effort', here: true },
   { key: 'thinking_budget', group: 'thinking', label: 'Longest thinking', help: 'In tokens. Then the model has to answer.', min: 1, step: 1, whole: true, empty: 'no limit' },
@@ -41,6 +43,7 @@ export const OPTIONS = [
   { key: 'bias', group: 'rare', label: 'Token bias', kind: 'bias', help: 'One per line: a token number and a value from -100 (never) to 100 (always).', placeholder: '1234 -100' },
   { key: 'coupled', group: 'rare', label: 'Drafts share the random numbers', choices: ON_OFF, help: 'With a temperature above 0, more drafts are right when they use the random numbers of the reply. Changes the speed only.' },
   { key: 'draftTrunc', group: 'rare', label: 'Drafts follow top-k and top-p', choices: ON_OFF, help: 'Drafts keep to the tokens the reply may use. Changes the speed only.' },
+  { key: 'xrayTop', group: 'rare', label: 'X-Ray: likeliest tokens', help: 'How many of the likeliest tokens X-Ray shows at each place.', min: 1, max: 20, step: 1, whole: true, empty: 'default: 5', only: (s) => !!s.xray },
   { key: 'ignoreEos', group: 'rare', label: 'Write past the end', choices: ON_OFF, help: 'Goes on after the model has finished, up to the longest reply. For speed tests.' },
 ];
 const KEPT = OPTIONS.map((o) => o.key).filter((k) => k !== 'draftTokens');   // (the draft tokens have their own map, lib/drafts.js)
@@ -79,12 +82,15 @@ export function resetOptions(settings, model) {
   return { ...keep(settings, model, own), draftTokens };
 }
 
+const num = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
 // Why a setting does not count for a request now ('' = it does). It keeps its value and is not sent. `tools`: how many are offered.
 export function blocked(key, s, { tools = 0 } = {}) {
+  if (key === 'answers' && s.answersMax === 1) return 'This server gives one answer to a message (--max-choices 1).';
   if (key === 'thinking_budget') {
     if (s.thinking === 'off') return 'Thinking is off.';
     if (s.format !== 'text') return 'Not together with JSON output.';
   }
+  if (key === 'answers' && num(s.thinking_budget) != null && !blocked('thinking_budget', s)) return 'Not together with “Longest thinking”: the server can end the thinking of one answer only. Clear that field first.';
   if (key === 'ignoreEos') {
     if (s.format !== 'text') return 'Not together with JSON output.';
     if (tools) return 'Not while tools are offered to the model.';
@@ -120,11 +126,18 @@ export function wrongValue(o, value) {
   return o.kind || o.choices ? '' : wrongNumber(o, value);
 }
 
+// What comes with several answers, said before they are asked for. `greedy`: the request takes the likeliest tokens.
+export function answersNote(s, { tools = 0, greedy = false } = {}) {
+  if (!(num(s.answers) > 1) || blocked('answers', s)) return '';
+  return [greedy ? 'At temperature 0 all answers are the same.' : '', tools ? 'A tool that an answer asks for runs only after you continue with that answer.' : '',
+    s.ghost ? 'Ghost drafts are not shown.' : '', s.insight ? 'The live model insights follow the first answer.' : ''].filter(Boolean).join(' ');
+}
+
 // The request fields of these settings; nothing for a value at its default. `after`: the role of the last message.
+// `answers`: the first request of a reply, the only one that may ask for several.
 // `plain`: a request of the page's own (a summary), which the wishes for the reply's text must not shape.
-export function replyFields(s, { tools = 0, after = '', plain = false } = {}) {
+export function replyFields(s, { tools = 0, after = '', plain = false, answers = false } = {}) {
   const b = {};
-  const num = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   if (s.promptCache === 'off') b.cache_prompt = false;
   if (s.coupled === 'off') b.coupled = false;
   if (s.draftTrunc === 'off') b.draft_trunc = false;
@@ -134,6 +147,7 @@ export function replyFields(s, { tools = 0, after = '', plain = false } = {}) {
   if (s.format === 'schema') { const { schema } = readSchema(s.schema); b.response_format = schema ? { type: 'json_schema', json_schema: { name: 'reply', strict: true, schema } } : { type: 'json_object' }; }
   const stop = readStops(s.stop); if (stop.length) b.stop = stop;
   const { bias } = readBias(s.bias); if (bias && Object.keys(bias).length) b.logit_bias = bias;
+  const n = num(s.answers); if (answers && n != null && n !== 1 && !blocked('answers', s)) b.n = n;
   const budget = num(s.thinking_budget); if (budget != null && !blocked('thinking_budget', s)) b.thinking_budget_tokens = budget;
   if (s.loopGuard === 'off') b.gaudium_loop_guard = false;
   if (s.loopGuard === 'own') {
@@ -147,6 +161,12 @@ export function replyFields(s, { tools = 0, after = '', plain = false } = {}) {
   }
   if (s.ignoreEos === 'on' && !blocked('ignoreEos', s, { tools })) b.ignore_eos = true;
   return b;
+}
+
+// The likeliest tokens asked for with X-Ray: the number typed, or 5.
+export function xrayTop(s) {
+  const o = OPTIONS.find((x) => x.key === 'xrayTop');
+  return s.xrayTop === '' || s.xrayTop == null || wrongNumber(o, s.xrayTop) ? 5 : Number(s.xrayTop);
 }
 
 // What is wrong with a typed number, naming the range ('' = nothing). The server refuses the same values.

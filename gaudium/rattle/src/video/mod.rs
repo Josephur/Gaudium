@@ -3,6 +3,7 @@
 
 pub mod mp4;
 pub mod probe;
+pub mod units;
 pub mod webm;
 
 pub const STATUS_OK: u8 = 0;

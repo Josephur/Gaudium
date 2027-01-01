@@ -1,6 +1,9 @@
 //! A server checks the files, the cards and the queue options of its Direct families before anything
 //! takes effect: no global option, no calibration in a child process, no file. Nothing here opens a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -102,7 +105,7 @@ impl Root {
     }
 
     fn run_in(&self, args: &[&str], env: &[(&str, Option<&str>)]) -> (Option<i32>, String) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+        let mut command = Command::new(bin_path::gaudium());
         for name in [
             "GAUDIUM_MODEL", "GAUDIUM_MODEL_REGISTRY", "GAUDIUM_KERNELS", "GAUDIUM_H6", "GAUDIUM_FP8_ACT",
             "GAUDIUM_FP8_CACHE", "GAUDI_CARDLOCK_DIR", "GAUDI_CARD_OWNER", "GAUDIUM_QUEUE_CONFIG", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT",

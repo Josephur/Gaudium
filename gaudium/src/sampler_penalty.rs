@@ -241,8 +241,7 @@ impl PenaltyState {
                 p.vocab
             ));
         }
-        // Only `tok`'s entry changes: `pen_count_add` leaves every other id's count as it was
-        // (laws `pen_count_lower_unchanged`, `pen_count_higher_unchanged`).
+        // Update only this token's entry. Counts for both lower and higher IDs stay unchanged.
         let key = id as u32;
         let next = decisions::pen_count_add(self.count(key), id, id);
         self.counts.insert(key, next);

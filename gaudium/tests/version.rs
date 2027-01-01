@@ -1,9 +1,12 @@
 //! `gaudium --version` names the crate version, which is the version a release tag must carry.
 
-use std::process::Command;
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
+use gaudium_base::process::Command;
 
 fn version_output(flag: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .arg(flag)
         .output()
         .expect("gaudium runs");

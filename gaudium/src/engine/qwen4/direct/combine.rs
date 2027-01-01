@@ -6,7 +6,7 @@ use super::{
     experts::{tpc_page, Page, ONE},
     finite, EXPERTS, PAGE, POISON,
 };
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 use g2cf_exec::{
     arena::{Arena, Span, CACHE_LINE, SRAM_BYTES},
     packets::PacketError,
@@ -16,17 +16,17 @@ type Result<T> = std::result::Result<T, String>;
 pub(super) const SPACE: u64 = 16 << 10;
 const INPUTS: usize = 3;
 const FIELDS: usize = INPUTS + 1;
-pub(super) const DATA: [(&str, SynDataType, [u64; 2]); FIELDS] = [
-    ("L0_mw_pos", SynDataType::Int32, [8, 1]),
-    ("L0_rw", SynDataType::Float, [8, 1]),
-    ("L0_mo", SynDataType::Bf16, [2048, 1]),
-    ("L0_mlp_sr", SynDataType::Bf16, [2048, 1]),
+pub(super) const DATA: [(&str, DataType, [u64; 2]); FIELDS] = [
+    ("L0_mw_pos", DataType::Int32, [8, 1]),
+    ("L0_rw", DataType::Float, [8, 1]),
+    ("L0_mo", DataType::Bf16, [2048, 1]),
+    ("L0_mlp_sr", DataType::Bf16, [2048, 1]),
 ];
 
 pub(super) const fn bytes(i: usize) -> usize {
     let (_, ty, [x, y]) = DATA[i];
     (x * y) as usize
-        * if matches!(ty, SynDataType::Bf16) {
+        * if matches!(ty, DataType::Bf16) {
             2
         } else {
             4

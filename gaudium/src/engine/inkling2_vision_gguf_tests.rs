@@ -277,7 +277,7 @@ fn patch_rows_undo_the_kernel_layout() {
 
 #[test]
 fn precision_ranks_of_today() {
-    // the preference (a choice pinned here; the laws bound how it is used)
+    // Pin the current preference.
     let r = |p| mmp_rank(p);
     assert!(r(MmpPrecision::MmpBf16) < r(MmpPrecision::MmpF32));
     assert!(r(MmpPrecision::MmpF32) < r(MmpPrecision::MmpF16));

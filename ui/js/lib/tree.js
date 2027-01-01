@@ -251,7 +251,7 @@ export function toApiMessages(path, { system = '', sendReasoning = true } = {}) 
 }
 
 export function toolResultText(c) {
-  if (c.result == null) return c.error ? `Error: ${c.error}` : (c.status === 'denied' ? 'The user declined to run this tool.' : '');
+  if (c.result == null) return c.error ? `Error: ${c.error}` : ({ denied: 'The user declined to run this tool.', held: 'This tool was not run.' }[c.status] || '');
   return typeof c.result === 'string' ? c.result : JSON.stringify(c.result);
 }
 

@@ -1,0 +1,274 @@
+//! Positions and bounds of saved prompt tiles in card and host memory, as decided by `gaudium_decisions::host_cache`.
+//!
+//! Where the Rust function ends the process over a number that does not fit 64 bits, these answer that there is none.
+#![dialect(Rust)]
+use super::{num, product, sum, Num};
+
+pub(crate) const NO: u8 = 0;
+pub(crate) const YES: u8 = 1;
+/// A number on the way does not fit 64 bits.
+pub(crate) const NO_NUMBER: u8 = 2;
+
+fn yes(it: bool) -> u8
+    ensures { (it ≡ true → result ≡ 1) × (it ≡ false → result ≡ 0) }
+{
+    if it { YES } else { NO }
+}
+
+/// `at + i * each`: a place in part `i` of `parts` parts of `each` bytes, for `len` bytes from `at` on in one part.
+#[inline(always)]
+fn nest(at: u64, len: u64, i: u64, parts: u64, each: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ at + i * each }
+    ensures inside { (r : ℕ) → result ≡ Some r → at + len ≤ each → i < parts → r + len ≤ parts * each }
+    ensures none { result ≡ None → 18446744073709551615 < at + i * each }
+    ensures none_that_is_inside { result ≡ None → at + len ≤ each → i < parts → 18446744073709551615 < parts * each }
+{
+    let Some(before) = product(i, each) else { return None };
+    sum(at, before)
+}
+
+/// `n * each`, if it fits. What it does not fit, no multiple of it does.
+#[inline(always)]
+fn times(n: u64, each: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ n * each }
+    ensures none { result ≡ None → 18446744073709551615 < n * each }
+    ensures nor_a_multiple { (m : ℕ) → result ≡ None → 0 < m → 18446744073709551615 < m * (n * each) }
+{
+    product(n, each)
+}
+
+/// The sizes of a cache of K/V rows that is copied tile by tile.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub(crate) chunks: u64,
+    pub(crate) heads: u64,
+    pub(crate) tiles: u64,
+    pub(crate) tile: u64,
+    pub(crate) row: u64,
+}
+
+/// `hc_piece_len`: the bytes of one tile's rows of one head.
+pub(crate) fn piece_bytes(tile: u64, row: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ tile * row }
+    ensures none { result ≡ None → 18446744073709551615 < tile * row }
+{
+    times(tile, row)
+}
+
+/// The bytes of a piece, of one head's rows in a chunk, and of a chunk.
+struct Sizes {
+    piece: u64,
+    head: u64,
+    chunk: u64,
+}
+
+fn sizes(l: Layout) -> Option<Sizes>
+    ensures exact {
+        (r : _) → result ≡ Some r →
+        (r.piece ≡ l.tile * l.row) × (r.head ≡ l.tiles * (l.tile * l.row)) × (r.chunk ≡ l.heads * (l.tiles * (l.tile * l.row)))
+    }
+    ensures none { result ≡ None → 0 < l.heads → 0 < l.tiles → 18446744073709551615 < l.heads * (l.tiles * (l.tile * l.row)) }
+{
+    let Some(piece) = times(l.tile, l.row) else {
+        prove! { 0 < l.tiles → 18446744073709551615 < l.tiles * (l.tile * l.row) };
+        return None;
+    };
+    let Some(head) = times(l.tiles, piece) else { return None };
+    let Some(chunk) = times(l.heads, head) else { return None };
+    Some(Sizes { piece, head, chunk })
+}
+
+/// `hc_cache_span`: the bytes of a cache.
+pub(crate) fn cache_span(l: Layout) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ l.chunks * (l.heads * (l.tiles * (l.tile * l.row))) }
+    ensures none {
+        result ≡ None → 0 < l.chunks → 0 < l.heads → 0 < l.tiles →
+        18446744073709551615 < l.chunks * (l.heads * (l.tiles * (l.tile * l.row)))
+    }
+{
+    let Some(s) = sizes(l) else { return None };
+    times(l.chunks, s.chunk)
+}
+
+/// `hc_piece_dev_off`: where in its cache the piece of tile place `slot`, head `head` and chunk `chunk` begins.
+pub(crate) fn device_off(chunk: u64, slot: u64, head: u64, l: Layout) -> Option<u64>
+    ensures exact {
+        (r : ℕ) → result ≡ Some r →
+        r ≡ slot * (l.tile * l.row) + head * (l.tiles * (l.tile * l.row)) + chunk * (l.heads * (l.tiles * (l.tile * l.row)))
+    }
+    ensures inside_the_cache {
+        (r : ℕ) → result ≡ Some r → chunk < l.chunks → slot < l.tiles → head < l.heads →
+        r + l.tile * l.row ≤ l.chunks * (l.heads * (l.tiles * (l.tile * l.row)))
+    }
+    ensures none {
+        result ≡ None → chunk < l.chunks → slot < l.tiles → head < l.heads →
+        18446744073709551615 < l.chunks * (l.heads * (l.tiles * (l.tile * l.row)))
+    }
+{
+    let Some(s) = sizes(l) else {
+        prove! {
+            0 < l.chunks → 0 < l.heads → 0 < l.tiles → 18446744073709551615 < l.chunks * (l.heads * (l.tiles * (l.tile * l.row)))
+        };
+        return None;
+    };
+    let Some(before) = nest(0, s.piece, slot, l.tiles, s.piece) else {
+        prove! { slot < l.tiles → 18446744073709551615 < s.head };
+        return None;
+    };
+    prove! { slot < l.tiles → before + s.piece ≤ s.head };
+    let Some(in_chunk) = nest(before, s.piece, head, l.heads, s.head) else {
+        prove! { slot < l.tiles → head < l.heads → 18446744073709551615 < s.chunk };
+        return None;
+    };
+    prove! { slot < l.tiles → head < l.heads → in_chunk + s.piece ≤ s.chunk };
+    nest(in_chunk, s.piece, chunk, l.chunks, s.chunk)
+}
+
+/// `hc_tile_bytes`: the bytes of a tile's segment in host memory, over all caches.
+pub(crate) fn segment_bytes(caches: u64, heads: u64, tile: u64, row: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ caches * (heads * (tile * row)) }
+    ensures none { result ≡ None → 0 < caches → 0 < heads → 18446744073709551615 < caches * (heads * (tile * row)) }
+{
+    let Some(piece) = times(tile, row) else { return None };
+    let Some(all) = times(heads, piece) else { return None };
+    times(caches, all)
+}
+
+/// `hc_piece_host_off`: where in that segment the piece of cache `cache` and head `head` begins.
+pub(crate) fn host_off(cache: u64, caches: u64, head: u64, heads: u64, tile: u64, row: u64) -> Option<u64>
+    ensures exact { (r : ℕ) → result ≡ Some r → r ≡ head * (tile * row) + cache * (heads * (tile * row)) }
+    ensures inside_the_segment {
+        (r : ℕ) → result ≡ Some r → cache < caches → head < heads → r + tile * row ≤ caches * (heads * (tile * row))
+    }
+    ensures none {
+        result ≡ None → cache < caches → head < heads → 18446744073709551615 < caches * (heads * (tile * row))
+    }
+{
+    let Some(piece) = times(tile, row) else {
+        prove! { 0 < heads → 18446744073709551615 < heads * (tile * row) };
+        return None;
+    };
+    let Some(all) = times(heads, piece) else { return None };
+    let Some(before) = nest(0, piece, head, heads, piece) else {
+        prove! { head < heads → 18446744073709551615 < all };
+        return None;
+    };
+    prove! { head < heads → before + piece ≤ all };
+    nest(before, piece, cache, caches, all)
+}
+
+/// `hc_piece_inside`: whether this is the piece of tile `t`, at a place that the layout has.
+pub(crate) fn piece_inside(t: u64, chunk: u64, slot: u64, head: u64, l: Layout, cache: u64, caches: u64) -> u8
+    ensures its_place { result ≡ 1 → slot + chunk * l.tiles ≡ t }
+    ensures inside { result ≡ 1 → (chunk < l.chunks) × (slot < l.tiles) × (head < l.heads) × (cache < caches) }
+    ensures each {
+        slot + chunk * l.tiles ≡ t → chunk < l.chunks → slot < l.tiles → head < l.heads → cache < caches → result ≡ 1
+    }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < slot + chunk * l.tiles }
+    ensures flag { result ≤ 2 }
+{
+    let Some(at) = nest(slot, 1, chunk, l.chunks, l.tiles) else { return NO_NUMBER };
+    yes(at == t && chunk < l.chunks && slot < l.tiles && head < l.heads && cache < caches)
+}
+
+pub(crate) const FITS: u8 = 0;
+pub(crate) const EMPTY: u8 = 1;
+pub(crate) const NO_TILE: u8 = 2;
+pub(crate) const OTHER_SIZE: u8 = 3;
+pub(crate) const PAST_64_BITS: u8 = 255;
+
+/// `hc_layout`: whether `caches` caches of `bytes` bytes may be copied tile by tile, for chunks of `rows` rows that are
+/// written in blocks of `block`.
+pub(crate) fn layout(caches: u64, chunks: u64, rows: u64, heads: u64, row: u64, tile: u64, block: u64, bytes: u64) -> u8
+    ensures some { result ≡ 0 → (0 < caches) × (0 < tile) × (0 < chunks) × (0 < heads) × (0 < row) }
+    ensures whole { result ≡ 0 → (rows % tile ≡ 0) × (0 < block → tile % block ≡ 0) × (0 < block) }
+    ensures exact { result ≡ 0 → bytes ≡ chunks * heads * rows * row }
+    ensures tiles_fill_the_cache { result ≡ 0 → chunks * heads * ((rows / tile) * tile) * row ≡ bytes }
+    ensures each {
+        0 < caches → 0 < tile → 0 < chunks → 0 < heads → 0 < row → rows % tile ≡ 0 → 0 < block → tile % block ≡ 0 →
+        bytes ≡ chunks * heads * rows * row → bytes ≤ 18446744073709551615 → 0 < rows → result ≡ 0
+    }
+{
+    let Some(a) = times(chunks, heads) else {
+        prove! { 0 < rows → 0 < row → 18446744073709551615 < (rows * row) * (chunks * heads) };
+        return PAST_64_BITS;
+    };
+    let Some(b) = times(a, rows) else { return PAST_64_BITS };
+    let Some(size) = times(b, row) else { return PAST_64_BITS };
+    if caches == 0 || tile == 0 || chunks == 0 || heads == 0 || row == 0 {
+        return EMPTY;
+    }
+    if rows % tile != 0 || block == 0 || tile % block != 0 {
+        return NO_TILE;
+    }
+    if bytes == size { FITS } else { OTHER_SIZE }
+}
+
+/// `hc_tile_copied`: whether tile `index` of a batch is whole, with `done` pieces copied at `each` a tile.
+pub(crate) fn tile_copied(index: u64, each: u64, done: u64) -> u8
+    ensures its_last_piece { result ≡ 1 → (index + 1) * each ≤ done }
+    ensures not_yet { result ≡ 0 → done < (index + 1) * each }
+    ensures no_number { result ≡ 2 → (18446744073709551615 < (index + 1) * each) ⊎ (index ≡ 18446744073709551615) }
+    ensures flag { result ≤ 2 }
+{
+    let Some(tiles) = sum(1, index) else { return NO_NUMBER };
+    let Some(pieces) = product(tiles, each) else { return NO_NUMBER };
+    yes(pieces <= done)
+}
+
+/// `hc_range_inside`: whether `bytes` bytes from `off` on lie in a segment of `all` bytes.
+pub(crate) fn range_inside(off: u64, bytes: u64, all: u64) -> u8
+    ensures inside { result ≡ 1 → off + bytes ≤ all }
+    ensures outside { result ≡ 0 → all < off + bytes }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < off + bytes }
+    ensures flag { result ≤ 2 }
+{
+    let Some(end) = sum(off, bytes) else { return NO_NUMBER };
+    yes(end <= all)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_piece_bytes(tile: u64, row: u64) -> Num {
+    num(piece_bytes(tile, row))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_cache_span(l: &Layout) -> Num {
+    num(cache_span(*l))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_device_off(chunk: u64, slot: u64, head: u64, l: &Layout) -> Num {
+    num(device_off(chunk, slot, head, *l))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_segment_bytes(caches: u64, heads: u64, tile: u64, row: u64) -> Num {
+    num(segment_bytes(caches, heads, tile, row))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_host_off(cache: u64, caches: u64, head: u64, heads: u64, tile: u64, row: u64) -> Num {
+    num(host_off(cache, caches, head, heads, tile, row))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_piece_inside(t: u64, chunk: u64, slot: u64, head: u64, l: &Layout, cache: u64, caches: u64) -> u8 {
+    piece_inside(t, chunk, slot, head, *l, cache, caches)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_layout(caches: u64, chunks: u64, rows: u64, heads: u64, row: u64, tile: u64, block: u64, bytes: u64) -> u8 {
+    layout(caches, chunks, rows, heads, row, tile, block, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_tile_copied(index: u64, each: u64, done: u64) -> u8 {
+    tile_copied(index, each, done)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_pieces_range_inside(off: u64, bytes: u64, all: u64) -> u8 {
+    range_inside(off, bytes, all)
+}

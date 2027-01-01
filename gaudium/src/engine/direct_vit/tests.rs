@@ -3,7 +3,7 @@
 use super::*;
 use crate::engine::direct_graph::{tests::{told, Launches}, COPY_BYTES};
 use crate::fp8::f32_to_bf16_rne;
-use crate::synapse::recipe_cache::sha256_hex;
+use crate::sha256::sha256_hex;
 use g2cf_exec::{arena::Arena, tpc::Tensor};
 use std::cell::RefCell;
 

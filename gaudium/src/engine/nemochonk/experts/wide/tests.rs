@@ -2009,7 +2009,9 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
         );
         assert!(p_short < p_std, "Rows::Short must strictly reduce command pages");
 
-        // 3. Exact `tile_count` on today's V2 MoE H=64 (M=128) shapes in pinned 0f2c3c29:
+        // 3. Actual `Rows::Short` (`tile_count == 1`, `tile_shape == [128, n]`) on today's V2 MoE
+        //    H=64 (M=128) shapes (`N > 512` in multiples of 128) plus explicit `.without_short_rows()`
+        //    reference `Rows::Standard` 64-row tile counts:
         let shapes = [
             ("Nano w1", 128u32, 2_688u32, 4_096u32, 8u32),
             ("Nano w2", 128, 4_096, 2_688, 6),
@@ -2018,7 +2020,7 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
             ("Flash w1 (5120)", 128, 4_096, 5_120, 10),
             ("Flash w2 (5120)", 128, 5_120, 4_096, 8),
         ];
-        for (name, m, k, n, expect_tiles) in shapes {
+        for (name, m, k, n, expect_std_tiles) in shapes {
             let g = Fp32Gemm::fp8_143(
                 m,
                 k,
@@ -2029,22 +2031,45 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
                 Fp32Matrix::new(c_span.address(), u64::from(m) * u64::from(n) * 4, n),
             )
             .unwrap();
-            assert!(
-                !g.is_short_rows(),
-                "{name} unexpectedly matched Rows::Short in pinned 0f2c3c29"
+            assert!(g.is_short_rows(), "{name} expected Rows::Short at M=128 N={n}");
+            assert_eq!(g.tile_count(), 1, "{name} short_rows tile_count mismatch");
+            assert_eq!(g.tile_shape(), [128, n], "{name} short_rows tile_shape mismatch");
+            let std = g.without_short_rows();
+            assert!(!std.is_short_rows(), "{name} without_short_rows must clear Rows::Short");
+            assert_eq!(
+                std.tile_count(),
+                expect_std_tiles,
+                "{name} without_short_rows reference tile_count mismatch"
             );
-            assert_eq!(g.tile_count(), expect_tiles, "{name} tile_count mismatch");
         }
+        // N <= 512 (e.g. heavily pruned d_exp_live == 512) stays Rows::Standard (2 row tiles).
+        let narrow_512 = Fp32Gemm::fp8_143(
+            128,
+            4_096,
+            512,
+            BLayout::Kn,
+            Fp8Matrix::new(a_span.address(), 128 * 4_096, 4_096, 7),
+            Fp8Matrix::new(b_sram.address(), 4_096 * 512, 512, 7),
+            Fp32Matrix::new(c_span.address(), 128 * 512 * 4, 512),
+        )
+        .unwrap();
+        assert!(!narrow_512.is_short_rows());
+        assert_eq!(narrow_512.tile_count(), 2);
 
-        // 4. Ready-to-wire `or_short_rows` admission seam (`plan_v2::v2_fp8_128_short_rows_active`
-        //    & `estimate_v2_moe_block_pages`):
-        //    - On pinned 0f2c3c29, returns false for both Nano and Flash (zero change today).
-        //    - Once G2CFirm-SDK extends `or_short_rows`, `short_rows_128 = true` drops Flash r=2
-        //      (10 MoE blocks, 892 waves at T=8,192 H=64) from 46,230 -> 12,170 est pages
-        //      (fitting 32,766 across 8K..1M with > 12,000 pages headroom!).
+        // 4. `or_short_rows` admission seams:
+        //    - `v2_fp8_128_short_rows_active` preserves pre-qualified static `stage_pages` /
+        //      `arena_tile_choice` scheduling (no candidate-only alternate tile widening).
+        //    - `v2_fp8_compact_128_short_rows_active` reflects `CompactTrain::fp32_with_layout`
+        //      at `H = 64` (`M = 128`, active across Nano & Flash `> 512`, inactive at `<= 512`).
         assert!(!v2_fp8_128_short_rows_active(2_688, 4_096));
         assert!(!v2_fp8_128_short_rows_active(4_096, 7_168));
         assert!(!v2_fp8_128_short_rows_active(4_096, 5_120));
+        assert!(!v2_fp8_128_short_rows_active(4_096, 2_048));
+        assert!(v2_fp8_compact_128_short_rows_active(2_688, 4_096));
+        assert!(v2_fp8_compact_128_short_rows_active(4_096, 7_168));
+        assert!(v2_fp8_compact_128_short_rows_active(4_096, 5_120));
+        assert!(v2_fp8_compact_128_short_rows_active(4_096, 2_048));
+        assert!(!v2_fp8_compact_128_short_rows_active(4_096, 512));
         let flash_std_10 = 10 * estimate_v2_moe_block_pages(892, 4_096, 7_168, 64, false);
         let flash_short_10 = 10 * estimate_v2_moe_block_pages(892, 4_096, 7_168, 64, true);
         let nano_short_28 = 28 * estimate_v2_moe_block_pages(298, 2_688, 4_096, 64, true);
@@ -2055,4 +2080,1286 @@ fn mme_fp8_128_row_short_rows_vs_standard_tiled_window_pages_audit() {
         assert!(flash_std_10 > 32_766);
         assert!(flash_short_10 + 6_065 + 2_048 <= 32_766);
         assert!(nano_short_28 + 12_703 + 2_048 <= 32_766);
+}
+
+#[test]
+fn v2_routed_compact_fp32_compiles_across_nano_and_flash_and_falls_back_cleanly() {
+    let dir = std::env::var_os("GAUDIUM_KERNELS").map(std::path::PathBuf::from);
+    let read = dir.as_ref().map(|d| TableTexts::load(&DEFS, d).expect("load real kernels"));
+    let auth = host_table(&DEFS, read.as_ref()).expect("host_table");
+
+    let code = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
+    let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
+    let words_buf = control.persistent(ROUTE_ARENA, 4096).unwrap();
+    let table_buf = control.persistent(512 << 10, 4096).unwrap();
+    let staged: Vec<_> = auth
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+        .collect();
+    let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24).unwrap();
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+
+    // 0. Fail-closed `GAUDIUM_NEMO_V2_COMPACT_MME` parser & observable stage route labels
+    //    (including asymmetric controller capabilities and missing `CAP_COMPACT_ROWS_128`):
+    for raw in [None, Some(""), Some("  "), Some("0"), Some(" 0 ")] {
+        let enabled = parse_v2_compact_mme_env(raw).unwrap();
+        assert!(!enabled, "{raw:?} must keep static products");
+        for rows in [32, 64] {
+            assert_eq!(
+                v2_compact_route_reason(true, enabled, [sram_b_caps; 2], rows),
+                "static_env_off"
+            );
+        }
+    }
+    for raw in ["1", " 1 "] {
+        assert_eq!(parse_v2_compact_mme_env(Some(raw)), Ok(true));
+    }
+    for bad in ["2", "true", "false", "auto", "-1"] {
+        assert!(parse_v2_compact_mme_env(Some(bad)).is_err(), "{bad} must fail closed");
+    }
+    let no_128 = sram_b_caps & !CAP_COMPACT_ROWS_128;
+    assert_eq!(v2_compact_route_reason(true, false, [sram_b_caps, sram_b_caps], 32), "static_env_off");
+    assert_eq!(v2_compact_route_reason(false, true, [0, 0], 32), "static_stock_session");
+    assert_eq!(v2_compact_route_reason(true, true, [CAP_ALL, CAP_ALL], 32), "static_missing_sram_b");
+    assert_eq!(v2_compact_route_reason(true, true, [no_128, no_128], 32), "routed");
+    assert_eq!(v2_compact_route_reason(true, true, [no_128, no_128], 64), "static_missing_rows_128");
+    assert_eq!(v2_compact_route_reason(true, true, [sram_b_caps, no_128], 64), "static_asymmetric_caps");
+    assert_eq!(v2_compact_route_reason(true, true, [no_128, sram_b_caps], 64), "static_asymmetric_caps");
+    assert_eq!(v2_compact_route_reason(true, true, [sram_b_caps, CAP_ALL], 32), "static_asymmetric_caps");
+    assert_eq!(v2_compact_route_reason(true, true, [sram_b_caps, sram_b_caps], 64), "routed");
+
+    for (label, spec, d_lives) in [
+        ("Nano", nano_spec_for_tests(), &[512u32, 1024, 4096][..]),
+        ("Flash", flash_spec_for_tests(), &[1024u32, 2048, 5120, 5888, 7168][..]),
+    ] {
+        let moe_block = spec
+            .blocks
+            .iter()
+            .find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+            .expect("MoE block");
+        let sram_arena = Arena::sram(SRAM_SIZE)
+            .unwrap()
+            .backing()
+            .subspan(0, 46 << 20)
+            .unwrap();
+
+        for prec in [DensePrecision::Bf16, DensePrecision::Fp8] {
+            let cfg = MoeBlockConfig::from_block_with_precision(&spec, moe_block, prec).unwrap();
+            let mut arena = Arena::hbm(0x1001_6008_0000_0000, 24 << 30).unwrap();
+            let w_span = arena.persistent(cfg.weights_plan.total_bytes, CACHE_LINE).unwrap();
+            let w_spans = cfg.weights_plan.bind(w_span).unwrap();
+            let st_bytes = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+            let r_bi = arena.persistent(st_bytes, CACHE_LINE).unwrap();
+            let r_pm = arena.persistent(st_bytes, CACHE_LINE).unwrap();
+            let r_out = arena.persistent(st_bytes, CACHE_LINE).unwrap();
+            let mut routes = Routes::new(words_buf);
+
+            for &d_exp_live in d_lives {
+                let mut v2_arena = Arena::hbm(0x1001_6008_0000_0000 + (24 << 30), 16 << 30).unwrap();
+                let v2_spans = v2_weights(&mut v2_arena, &cfg, d_exp_live, false);
+                let chain_sc_bytes = super::chain::chained_scratch(&cfg, 1024, 64)
+                    .unwrap()
+                    .max(super::chain::chained_scratch(&cfg, 1024, 32).unwrap());
+                let v2_sc_span = v2_arena.persistent(chain_sc_bytes, CACHE_LINE).unwrap();
+                let data_buffers = [arena.backing(), v2_arena.backing(), sram_arena, words_buf];
+                let launch_buffers = [arena.backing(), v2_arena.backing(), sram_arena, words_buf, code];
+                let host = HostLauncher { buffers: &launch_buffers, code_base: code, auth: &auth };
+                let opts = WideMoeOptions {
+                    storage: BankStorage::SramBDoubleBuffer { sram_arena },
+                    scales_normal: [true, true],
+                };
+
+                // 1. Automatic static Fp32Gemm fallback on T <= 8 (single-chunk whole-stage join),
+                //    when routes is None (0x7ff Reports image), or when H=64 with d_exp_live <= 512.
+                for &t_short in &[1u32, 4, 8] {
+                    let s_short = WideMoeSchedule::for_writing(
+                        &cfg,
+                        v2_sc_span,
+                        Some(&mut routes),
+                        t_short,
+                        opts,
+                        WideMoeBackend::V2Fp8(v2_spans),
+                    )
+                    .unwrap();
+                    assert!(s_short.v2_compact.is_none());
+                    assert!(s_short.v2_is_single_chunk());
+                }
+                let s_no_routes = WideMoeSchedule::for_reading_with_slot_h(
+                    &cfg,
+                    v2_sc_span,
+                    None,
+                    1024,
+                    opts,
+                    WideMoeBackend::V2Fp8(v2_spans),
+                    32,
+                )
+                .unwrap();
+                assert!(s_no_routes.v2_compact.is_none());
+
+                let s_h64 = WideMoeSchedule::for_reading_with_slot_h(
+                    &cfg,
+                    v2_sc_span,
+                    Some(&mut routes),
+                    1024,
+                    opts,
+                    WideMoeBackend::V2Fp8(v2_spans),
+                    64,
+                )
+                .unwrap();
+                assert_eq!(
+                    s_h64.v2_compact.is_some(),
+                    v2_fp8_compact_128_short_rows_active(cfg.latent_dim, d_exp_live)
+                );
+                if let Some(vc64) = s_h64.v2_compact {
+                    // At H=64 (M=128) with Rows::Short, both w1 and w2 collapse to 1 column tile,
+                    // and compilation requires CAP_COMPACT_ROWS_128.
+                    assert_eq!([vc64.w1_cols, vc64.w2_cols], [1, 1]);
+                    let compact_pi = (0..s_h64.program_count())
+                        .find(|&pi| s_h64.is_v2_compact_program(pi))
+                        .expect("H=64 schedule must emit at least one Compact MME sub-program");
+                    let reuse = s_h64.reuse_spans(compact_pi);
+                    let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+                    let nodes = s_h64
+                        .emit_program(
+                            compact_pi,
+                            &host,
+                            &cfg,
+                            &w_spans,
+                            r_bi.subspan(0, row_b).unwrap(),
+                            r_pm.subspan(0, row_b).unwrap(),
+                            r_out.subspan(0, row_b).unwrap(),
+                        )
+                        .unwrap();
+                    let wired = Dag::with_tiled_reuse(nodes, &data_buffers, reuse).unwrap();
+                    let dag64 = Dag::new_tiled_mixed_routed_reusing(
+                        &wired,
+                        &data_buffers,
+                        reuse,
+                        commands,
+                        &staged,
+                        &pool,
+                        CompactOwner { table: table_buf, depth: 128, caps: sram_b_caps },
+                    )
+                    .unwrap();
+                    assert!(dag64.window_increments().iter().all(|&n| (1..128).contains(&n)));
+                    assert!(
+                        Dag::new_tiled_mixed_routed_reusing(
+                            &wired,
+                            &data_buffers,
+                            reuse,
+                            commands,
+                            &staged,
+                            &pool,
+                            CompactOwner { table: table_buf, depth: 128, caps: CAP_ALL },
+                        )
+                        .is_err(),
+                        "SRAM-B H=64 DAG must fail closed on reports-only CompactOwner"
+                    );
+                    let no_128_caps = sram_b_caps & !CAP_COMPACT_ROWS_128;
+                    if d_exp_live == 1024 {
+                        // A pitched 128-row CompactTrain::with_layout (ldc > n, n == 1024)
+                        // succeeds with CAP_COMPACT_ROWS_128 and fails closed without it.
+                        let p_a = v2_sc_span.subspan(0, 128 * 1024).unwrap();
+                        let p_c_bytes = ((127 * 1152) + 1024) * 2;
+                        let p_c = v2_sc_span.subspan(1 << 20, p_c_bytes).unwrap();
+                        let p_r = words_buf.subspan(0, 4).unwrap();
+                        let p_b = sram_arena.subspan(0, 1024 * 1024).unwrap();
+                        let p_train = g2cf_exec::packets::dag::CompactTrain::with_layout(
+                            1024,
+                            1024,
+                            128,
+                            1,
+                            &[(1, g2cf_mme_desc::Input::Fp8_143 { bias_a: 7, bias_b: 7 })],
+                            p_a,
+                            p_b,
+                            1,
+                            1024 * 1024,
+                            p_c,
+                            p_r,
+                            g2cf_mme_desc::BLayout::Kn,
+                            [1024, 1024, 1152],
+                        )
+                        .unwrap();
+                        let p_nodes = vec![g2cf_exec::packets::dag::Node {
+                            op: Operation::CompactMme(p_train),
+                            after: vec![],
+                        }];
+                        assert!(
+                            Dag::new_tiled_mixed_routed_reusing(
+                                &p_nodes,
+                                &data_buffers,
+                                &[],
+                                commands,
+                                &staged,
+                                &pool,
+                                CompactOwner { table: table_buf, depth: 128, caps: sram_b_caps },
+                            )
+                            .is_ok()
+                        );
+                        assert!(
+                            Dag::new_tiled_mixed_routed_reusing(
+                                &p_nodes,
+                                &data_buffers,
+                                &[],
+                                commands,
+                                &staged,
+                                &pool,
+                                CompactOwner { table: table_buf, depth: 128, caps: no_128_caps },
+                            )
+                            .is_err(),
+                            "pitched 128-row CompactTrain must fail closed without CAP_COMPACT_ROWS_128"
+                        );
+                    }
+
+                    // Schedule-planning gate (`for_reading_with_caps_and_slot_h` / `v2_moe_pair_supports_compact`):
+                    // must select static `Operation::Fp32` BEFORE compilation whenever EITHER MME controller
+                    // lacks `CAP_COMPACT_ROWS_128` on H=64 (T=1024), or lacks `SRAM_B | PITCHES` on H=32/H=64,
+                    // including asymmetric controller pairs!
+                    for &(pair, h, t_probe, want_routed) in &[
+                        // Reports-only (0x7ff): static on both H=32 and H=64
+                        ([CAP_ALL, CAP_ALL], 32u32, 1024u32, false),
+                        ([CAP_ALL, CAP_ALL], 64, 1024, false),
+                        // Legacy SRAM_B + PITCHES without ROWS_128: routed on H=32 and on short T=32 (slot_rows=32),
+                        // static on H=64 T=1024 (slot_rows=64 -> M=128)!
+                        ([no_128_caps, no_128_caps], 32, 1024, true),
+                        ([no_128_caps, no_128_caps], 64, 32, true),
+                        ([no_128_caps, no_128_caps], 64, 1024, false),
+                        // Asymmetric ROWS_128 (only one controller has ROWS_128): routed on H=32, static on H=64!
+                        ([sram_b_caps, no_128_caps], 32, 1024, true),
+                        ([no_128_caps, sram_b_caps], 32, 1024, true),
+                        ([sram_b_caps, no_128_caps], 64, 1024, false),
+                        ([no_128_caps, sram_b_caps], 64, 1024, false),
+                        // Asymmetric SRAM_B / PITCHES: static on both H=32 and H=64!
+                        ([sram_b_caps, CAP_ALL], 32, 1024, false),
+                        ([CAP_ALL, sram_b_caps], 32, 1024, false),
+                        (
+                            [CAP_ALL | CAP_COMPACT_SRAM_B, CAP_ALL | CAP_COMPACT_PITCHES],
+                            32,
+                            1024,
+                            false,
+                        ),
+                        // Full symmetric SramB (0x7fff): routed on both H=32 and H=64!
+                        ([sram_b_caps, sram_b_caps], 32, 1024, true),
+                        ([sram_b_caps, sram_b_caps], 64, 1024, true),
+                    ] {
+                        let s_gated = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+                            &cfg,
+                            v2_sc_span,
+                            Some(&mut routes),
+                            pair,
+                            t_probe,
+                            opts,
+                            WideMoeBackend::V2Fp8(v2_spans),
+                            h,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            s_gated.v2_compact.is_some(),
+                            want_routed,
+                            "{label} pair={pair:#x?} H={h} T={t_probe} want_routed={want_routed}"
+                        );
+                        if !want_routed {
+                            // Verify emitted static fallback nodes contain zero CompactMme ops and compile cleanly!
+                            let rb =
+                                u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(t_probe) * 2;
+                            let fb_nodes = s_gated
+                                .emit_program(
+                                    0,
+                                    &host,
+                                    &cfg,
+                                    &w_spans,
+                                    r_bi.subspan(0, rb).unwrap(),
+                                    r_pm.subspan(0, rb).unwrap(),
+                                    r_out.subspan(0, rb).unwrap(),
+                                )
+                                .unwrap();
+                            assert!(fb_nodes.iter().all(|n| !matches!(n.op, Operation::CompactMme(_))));
+                            let fb_reuse = s_gated.reuse_spans(0);
+                            let fb_wired =
+                                Dag::with_tiled_reuse(fb_nodes, &data_buffers, fb_reuse).unwrap();
+                            assert!(Dag::tiled_window_pages(&fb_wired, fb_reuse, 128).is_ok());
+                        }
+                    }
+                }
+
+                // 2. Routed V2 CompactTrain::fp32_with_layout across T = 16, 64, 192, 300, 1024
+                //    (covering single-tile d_exp_live <= 1024, multi-tile + narrower tail 5888,
+                //    full chunks, and partial final chunks where n_waves % c_waves != 0)
+                //    for BOTH unchained and chained prefill groups.
+                let mut saw_partial_chunk = false;
+                for &t in &[16u32, 64, 192, 300, 1024] {
+                    let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(t) * 2;
+                    let streams = [
+                        r_bi.subspan(0, row_b).unwrap(),
+                        r_pm.subspan(0, row_b).unwrap(),
+                        r_out.subspan(0, row_b).unwrap(),
+                    ];
+                    let sched = WideMoeSchedule::for_reading_with_slot_h(
+                        &cfg,
+                        v2_sc_span,
+                        Some(&mut routes),
+                        t,
+                        opts,
+                        WideMoeBackend::V2Fp8(v2_spans),
+                        32,
+                    )
+                    .unwrap_or_else(|e| panic!("{label} {prec:?} live={d_exp_live} T={t}: {e}"));
+                    let vp_cur = sched.v2.unwrap().0;
+                    let vc = sched.v2_compact.expect("H=32 routed V2 compact plan");
+                    let expect_cols = super::plan_v2::v2_fp8_compact_col_tiles(
+                        vp_cur.slot_rows,
+                        vp_cur.w_exp,
+                        cfg.latent_dim,
+                        d_exp_live,
+                        vp_cur.bank_in_sram,
+                    )
+                    .unwrap();
+                    assert_eq!([vc.w1_cols, vc.w2_cols], expect_cols);
+                    if sched.v2.unwrap().0.n_waves % vc.c_waves != 0 {
+                        saw_partial_chunk = true;
+                    }
+                    assert!(sched.v2_posts_alone());
+                    let n_p = sched.program_count();
+                    assert!(n_p >= 2);
+                    if vc.staged_routes.is_some() {
+                        assert!(!sched.is_v2_compact_program(0));
+                        assert!(sched.is_v2_edma_program(1));
+                        assert!(sched.is_v2_compact_program(2));
+                    } else {
+                        assert!(sched.is_v2_compact_program(0));
+                    }
+                    assert!(!sched.is_v2_compact_program(n_p - 1));
+
+                    for chain in [false, true] {
+                        let groups: Vec<_> = sched.prefill_groups(chain).collect();
+                        assert!(groups.iter().cloned().flatten().eq(0..n_p));
+                        assert_eq!(groups.last(), Some(&((n_p - 1)..n_p)));
+                        let mut routed_pages = 0usize;
+                        let mut checked_reports_reject = false;
+                        for group in &groups {
+                            let reuse = sched.reuse_spans(group.start);
+                            let nodes = if group.len() > 1 {
+                                sched
+                                    .emit_prefill_chain(group.clone(), &host, &cfg, &w_spans, streams)
+                                    .unwrap()
+                            } else {
+                                sched
+                                    .emit_program(
+                                        group.start,
+                                        &host,
+                                        &cfg,
+                                        &w_spans,
+                                        streams[0],
+                                        streams[1],
+                                        streams[2],
+                                    )
+                                    .unwrap()
+                            };
+                            let wired = Dag::with_tiled_reuse(nodes, &data_buffers, reuse)
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} {prec:?} live={d_exp_live} T={t} chain={chain} {group:?} with_tiled_reuse: {e:?}"
+                                    )
+                                });
+                            if sched.is_v2_edma_program(group.start) {
+                                assert_eq!(group.len(), 1);
+                                let edma_dag = Dag::new(
+                                    &wired,
+                                    &data_buffers,
+                                    commands,
+                                    &staged,
+                                    &pool,
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} {prec:?} live={d_exp_live} T={t} {group:?} edma compile: {e:?}"
+                                    )
+                                });
+                                assert_eq!(edma_dag.compact_records(), None);
+                                routed_pages += edma_dag.command_pages();
+                            } else if sched.is_v2_compact_program(group.start) {
+                                let owner = CompactOwner {
+                                    table: table_buf,
+                                    depth: 128,
+                                    caps: sram_b_caps,
+                                };
+                                let dag = Dag::new_tiled_mixed_routed_reusing(
+                                    &wired,
+                                    &data_buffers,
+                                    reuse,
+                                    commands,
+                                    &staged,
+                                    &pool,
+                                    owner,
+                                )
+                                .unwrap_or_else(|e| {
+                                    panic!(
+                                        "{label} {prec:?} live={d_exp_live} T={t} chain={chain} {group:?} compile: {e:?}"
+                                    )
+                                });
+                                assert!(
+                                    dag.window_increments().iter().all(|&n| (1..128).contains(&n)),
+                                    "{label} {prec:?} live={d_exp_live} T={t}: bad window_increments {:?}",
+                                    dag.window_increments()
+                                );
+                                routed_pages += dag.command_pages();
+                                if !checked_reports_reject && t == 1024 && !chain {
+                                    checked_reports_reject = true;
+                                    // Reports-only (0x7ff without CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES)
+                                    // must fail closed on SRAM-B FP32 CompactTrain!
+                                    let reports_only = CompactOwner {
+                                        table: table_buf,
+                                        depth: 128,
+                                        caps: CAP_ALL,
+                                    };
+                                    assert!(
+                                        Dag::new_tiled_mixed_routed_reusing(
+                                            &wired,
+                                            &data_buffers,
+                                            reuse,
+                                            commands,
+                                            &staged,
+                                            &pool,
+                                            reports_only,
+                                        )
+                                        .is_err()
+                                    );
+                                }
+                            } else {
+                                assert!(wired.iter().all(|n| !matches!(n.op, Operation::CompactMme(_))));
+                                routed_pages +=
+                                    Dag::tiled_window_pages(&wired, reuse, 128).unwrap();
+                            }
+                        }
+                        assert!(
+                            routed_pages > 0 && routed_pages < 4096,
+                            "{label} {prec:?} live={d_exp_live} T={t} chain={chain}: bad routed_pages {routed_pages}"
+                        );
+                    }
+                }
+                assert!(
+                    saw_partial_chunk,
+                    "{label} {prec:?} live={d_exp_live}: expected at least one partial-chunk test case"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn v2_compact_ragged_sweep_preserves_route_arena_and_falls_back_when_full() {
+    use crate::engine::direct_experts::routes::RouteUser;
+
+    let spec = flash_spec_for_tests();
+    let moe_block = spec
+        .blocks
+        .iter()
+        .find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+        .expect("Flash MoE block");
+    let cfg = MoeBlockConfig::from_block_with_precision(&spec, moe_block, DensePrecision::Fp8).unwrap();
+    let sram_arena = Arena::sram(SRAM_SIZE)
+        .unwrap()
+        .backing()
+        .subspan(0, 46 << 20)
+        .unwrap();
+    let opts = WideMoeOptions {
+        storage: BankStorage::SramBDoubleBuffer { sram_arena },
+        scales_normal: [true, true],
+    };
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+
+    let mut v2_arena = Arena::hbm(0x1001_6020_0000_0000, 32 << 30).unwrap();
+    let max_sc = super::chain::chained_scratch(&cfg, 4096, 32).unwrap();
+    let sc_span = v2_arena.persistent(max_sc, CACHE_LINE).unwrap();
+    let spans_by_live: Vec<(u32, V2Fp8WeightSpans)> = [7168u32, 5888, 5120]
+        .into_iter()
+        .map(|d_live| (d_live, v2_weights(&mut v2_arena, &cfg, d_live, false)))
+        .collect();
+
+    let words_buf = Arena::hbm(0x1001_60f0_0000_0000, ROUTE_ARENA).unwrap().backing();
+    let mut routes = Routes::new(words_buf);
+
+    // T = 1..=15 always stay single-chunk static regardless of route arena state.
+    for t in 1u32..V2_COMPACT_MIN_ROWS {
+        let s = WideMoeSchedule::for_writing(
+            &cfg,
+            sc_span,
+            Some(&mut routes),
+            t,
+            opts,
+            WideMoeBackend::V2Fp8(spans_by_live[0].1),
+        )
+        .unwrap();
+        assert!(!s.has_v2_compact(), "T={t} must stay static");
+    }
+    assert_eq!(routes.taken_bytes(), 0);
+
+    // Exact reproducer for S1's ragged sweep: Flash H=32, D_lat=1536, D_live in {7168, 5888, 5120}
+    // across EVERY width T = 16..=1024 (including T = 772, 804, 999) plus 1025..=4096 step 31,
+    // plus interleaved RouteUser::Between writing widths T = 16..=64 on ONE 1 MiB route arena.
+    for &(d_live, v2_spans) in &spans_by_live {
+        for t in (V2_COMPACT_MIN_ROWS..=1024).chain((1025..=4096).step_by(31)) {
+            let sched = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+                &cfg,
+                sc_span,
+                Some(&mut routes),
+                [sram_b_caps, sram_b_caps],
+                t,
+                opts,
+                WideMoeBackend::V2Fp8(v2_spans),
+                32,
+            )
+            .unwrap_or_else(|e| panic!("D_live={d_live} T={t}: {e}"));
+            assert!(
+                sched.has_v2_compact(),
+                "D_live={d_live} T={t} unexpectedly lost routed V2 compact path"
+            );
+        }
+    }
+    let taken_whole = routes.taken_bytes();
+    assert!(
+        taken_whole <= 192 * 1024,
+        "ragged 16..=4096 sweep across 7168/5888/5120 used {taken_whole} B (expected <= 192 KiB of 1 MiB)"
+    );
+
+    routes.hand_to(RouteUser::Between);
+    for t in V2_COMPACT_MIN_ROWS..=64 {
+        let sched = WideMoeSchedule::for_batched_writing_with_caps(
+            &cfg,
+            sc_span,
+            Some(&mut routes),
+            [sram_b_caps, sram_b_caps],
+            t,
+            opts,
+            WideMoeBackend::V2Fp8(spans_by_live[0].1),
+        )
+        .unwrap();
+        assert!(sched.has_v2_compact(), "Between T={t} must use routed V2 compact");
+    }
+    assert!(routes.taken_bytes() <= 256 * 1024);
+
+    // If the route arena is deliberately too small to hold the routed words, WideMoeSchedule
+    // falls back cleanly to static Operation::Fp32 instead of failing mid-request compilation.
+    let tiny_buf = Arena::hbm(0x1001_60f4_0000_0000, 4096).unwrap().backing();
+    let mut tiny_routes = Routes::new(tiny_buf);
+    let fallback = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+        &cfg,
+        sc_span,
+        Some(&mut tiny_routes),
+        [sram_b_caps, sram_b_caps],
+        1024,
+        opts,
+        WideMoeBackend::V2Fp8(spans_by_live[0].1),
+        32,
+    )
+    .unwrap();
+    assert!(!fallback.has_v2_compact(), "exhausted route arena must fall back cleanly to static V2");
+}
+
+/// Regression for #1584: reproduces Flash Stage 0 (`9` MoE blocks with 9 distinct `d_exp_live`
+/// widths up to `7,168` at `T = 1,024`) against a faithful 128-byte-line best-fit + refcounted
+/// `share_identical_tables` model of the SDK's `512 KiB` (`4,096`-line / `8,192`-run) Compact MME
+/// table pool, AND exercises constrained-pool mid-block rollback, idle table-only reclamation, and
+/// fragmentation coalescing without evicting pinned live work or zero-table programs.
+#[test]
+fn flash_stage0_v2_routed_prefill_fits_and_reclaims_compact_table_pool_1584() {
+    use super::pieces::SubProg;
+    use crate::engine::multi_card::{
+        program_cache::PreparedProgramCache, sram_guard::SramFlightGuard,
+    };
+    use crate::engine::nemochonk::cards::{
+        decode_cache::{
+            DecodeProgramKey, ExpertClass, MtpDraftHeadMode, MtpProgramKey, MtpProgramKind,
+            WideMoeCacheKey,
+        },
+        direct_stage::reclaim_for_tests::compact_tables_across_caches,
+        prefill_cache::PrefillProgramKey,
+        window_fit_for_tests::{
+            try_single_or_flush_with_tables, undone, PrepareError, ReclaimTarget,
+        },
+    };
+    use g2cf_exec::packets::{dag::CompactOwner, PacketError, SyncPool};
+    use std::ops::Range;
+
+    /// Per-train descriptor & run-record determinants feeding `CompactTableSlot::matches`
+    /// (`G2cfMmeCompactRun` bank bases/counts/strides/geometry/pitches + route slice offset).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TrainSig {
+        b_addr: u64,
+        b_bytes: u64,
+        routes_addr: u64,
+        routes_bytes: u64,
+        k: u32,
+        n: u32,
+        rows: u32,
+        slots: u32,
+        row_strides: [u32; 3],
+        b_layout_is_kn: bool,
+        count: u32,
+        stride_bytes: u32,
+        run_records: usize,
+        col_tiles: u32,
+        logical_slots: u32,
+        stores_fp32: bool,
+    }
+
+    /// Full offline table-matching signature for `SimCompactTablePool` (offline best-fit pool
+    /// model; actual `DagSession` owner residency runs on card).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct TableSig {
+        d_exp_live: u32,
+        records: u32,
+        route_base: u64,
+        w_cnt: u32,
+        with_pre: bool,
+        counters: [u32; 2],
+        edma_counters: [u32; 2],
+        window_increments: Vec<u32>,
+        trains: Vec<TrainSig>,
+    }
+
+    struct SimTableSlot {
+        id: u64,
+        lines: Range<usize>,
+        sig: TableSig,
+        refcount: usize,
+    }
+
+    struct SimSession {
+        guard: SramFlightGuard,
+        pool: SimCompactTablePool,
+    }
+
+    struct SimCompactTablePool {
+        owner: Vec<u64>,
+        slots: Vec<SimTableSlot>,
+        next_id: u64,
+        free_cmd_pages: usize,
+    }
+
+    impl SimCompactTablePool {
+        fn new(total_runs: usize) -> Self {
+            assert_eq!(total_runs % 2, 0);
+            Self {
+                owner: vec![0; total_runs / 2],
+                slots: Vec::new(),
+                next_id: 1,
+                free_cmd_pages: 21_947,
+            }
+        }
+
+        fn holes(&self) -> Vec<Range<usize>> {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < self.owner.len() {
+                if self.owner[i] == 0 {
+                    let start = i;
+                    while i < self.owner.len() && self.owner[i] == 0 {
+                        i += 1;
+                    }
+                    out.push(start..i);
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        }
+
+        fn free_runs(&self) -> usize {
+            self.holes().iter().map(Range::len).sum::<usize>() * 2
+        }
+
+        fn largest_runs(&self) -> usize {
+            let lines = self.holes().iter().map(Range::len).max().unwrap_or(0);
+            (lines * 2).min(512)
+        }
+
+        fn alloc(&mut self, sig: TableSig) -> Result<u64, PacketError> {
+            if let Some(slot) = self
+                .slots
+                .iter_mut()
+                .find(|s| s.refcount > 0 && s.sig == sig)
+            {
+                slot.refcount += 1;
+                return Ok(slot.id);
+            }
+            let need_lines = (sig.records as usize).div_ceil(2);
+            let hole = self
+                .holes()
+                .into_iter()
+                .filter(|h| h.len() >= need_lines)
+                .min_by_key(Range::len)
+                .ok_or(PacketError::CompactTableSpace)?;
+            let id = self.next_id;
+            self.next_id += 1;
+            let lines = hole.start..hole.start + need_lines;
+            self.owner[lines.clone()].fill(id);
+            self.slots.push(SimTableSlot {
+                id,
+                lines,
+                sig,
+                refcount: 1,
+            });
+            Ok(id)
+        }
+
+        fn release_handle(&mut self, id: Option<u64>) -> Result<(), Box<dyn std::error::Error>> {
+            let Some(id) = id else {
+                return Ok(());
+            };
+            let pos = self
+                .slots
+                .iter()
+                .position(|s| s.id == id && s.refcount > 0)
+                .ok_or("double or unknown Compact table release")?;
+            self.slots[pos].refcount -= 1;
+            if self.slots[pos].refcount == 0 {
+                let lines = self.slots[pos].lines.clone();
+                self.owner[lines].fill(0);
+                self.slots.remove(pos);
+            }
+            Ok(())
+        }
+
+        fn release_bundle(
+            &mut self,
+            handles: Vec<Option<u64>>,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            for h in handles {
+                self.release_handle(h)?;
+            }
+            Ok(())
+        }
+    }
+
+    let spec = flash_spec_for_tests();
+    let moe_block = spec
+        .blocks
+        .iter()
+        .find(|b| matches!(b.ffn, Some(FfnSpec::ShortcutMoe(_))))
+        .expect("Flash MoE block");
+    let cfg = MoeBlockConfig::from_block_with_precision(&spec, moe_block, DensePrecision::Bf16).unwrap();
+    let sram_arena = Arena::sram(SRAM_SIZE)
+        .unwrap()
+        .backing()
+        .subspan(0, 46 << 20)
+        .unwrap();
+    let opts = WideMoeOptions {
+        storage: BankStorage::SramBDoubleBuffer { sram_arena },
+        scales_normal: [true, true],
+    };
+    let sram_b_caps = CAP_ALL | CAP_COMPACT_SRAM_B | CAP_COMPACT_PITCHES | CAP_COMPACT_ROWS_128;
+
+    let auth = host_table(&DEFS, None).unwrap();
+    let code = Arena::hbm(0x1001_60f8_0000_0000, auth.len() as u64 * KERNEL_BYTES)
+        .unwrap()
+        .backing();
+    let staged: Vec<_> = auth
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (code.subspan(i as u64 * KERNEL_BYTES, KERNEL_BYTES).unwrap(), k))
+        .collect();
+    let commands = Arena::hbm(0x1001_60fc_5000_0000, 64 << 20).unwrap().backing();
+    let mut control = Arena::hbm(0x1001_60f0_0000_0000, 64 << 20).unwrap();
+    let words_buf = control.persistent(ROUTE_ARENA, 4096).unwrap();
+    let table_buf = control.persistent(512 << 10, 4096).unwrap();
+    let pool = SyncPool::new(0x1000_007f_fc10_0000, 512, 8, 640, 24).unwrap();
+
+    let mut data = Arena::hbm(0x1001_6020_0000_0000, 128 << 30).unwrap();
+    let max_sc = super::chain::chained_scratch(&cfg, 1024, 32).unwrap();
+    let sc_span = data.persistent(max_sc, CACHE_LINE).unwrap();
+    let row_max = u64::from(cfg.dim) * u64::from(cfg.num_streams) * 1024 * 2;
+    let r_bi = data.persistent(row_max, CACHE_LINE).unwrap();
+    let r_pm = data.persistent(row_max, CACHE_LINE).unwrap();
+    let r_out = data.persistent(row_max, CACHE_LINE).unwrap();
+    let w_span = data
+        .persistent(cfg.weights_plan.total_bytes, CACHE_LINE)
+        .unwrap();
+    let w_spans = cfg.weights_plan.bind(w_span).unwrap();
+
+    // 9 distinct Stage-0 `d_exp_live` widths (worst-case distinctness across all 9 Stage-0 blocks).
+    let stage0_blocks: [(usize, u32); 9] = [
+        (0, 7168),
+        (2, 6144),
+        (5, 6656),
+        (7, 6912),
+        (9, 6400),
+        (10, 5888),
+        (11, 5632),
+        (12, 5376),
+        (13, 5120),
+    ];
+    let block_v2: Vec<(usize, u32, V2Fp8WeightSpans)> = stage0_blocks
+        .into_iter()
+        .map(|(blk, d_live)| (blk, d_live, v2_weights(&mut data, &cfg, d_live, false)))
+        .collect();
+    let data_buffers = [data.backing(), sram_arena, words_buf];
+    let launch_buffers = [data.backing(), sram_arena, words_buf, code];
+    let host = HostLauncher {
+        buffers: &launch_buffers,
+        code_base: code,
+        auth: &auth,
+    };
+
+    // Build and compile every sub-program of `(blk, d_live, rows)` through the real SDK offline
+    // builders, returning the exact sequence of `Option<TableSig>` per sub-program.
+    let mut routes = Routes::new(words_buf);
+    let compile_sigs = |routes: &mut Routes, d_live: u32, v2s: V2Fp8WeightSpans, rows: u32| -> Vec<Option<TableSig>> {
+        let sched = WideMoeSchedule::for_reading_with_caps_and_slot_h(
+            &cfg,
+            sc_span,
+            Some(routes),
+            [sram_b_caps, sram_b_caps],
+            rows,
+            opts,
+            WideMoeBackend::V2Fp8(v2s),
+            32,
+        )
+        .unwrap();
+        assert!(sched.has_v2_compact());
+        let row_b = u64::from(cfg.dim) * u64::from(cfg.num_streams) * u64::from(rows) * 2;
+        let streams = [
+            r_bi.subspan(0, row_b).unwrap(),
+            r_pm.subspan(0, row_b).unwrap(),
+            r_out.subspan(0, row_b).unwrap(),
+        ];
+        let owner = CompactOwner {
+            table: table_buf,
+            depth: 128,
+            caps: sram_b_caps,
+        };
+        let mut sigs = Vec::with_capacity(sched.program_count());
+        for pi in 0..sched.program_count() {
+            let reuse = sched.reuse_spans(pi);
+            let nodes = sched
+                .emit_program(pi, &host, &cfg, &w_spans, streams[0], streams[1], streams[2])
+                .unwrap();
+            let wired = Dag::with_tiled_reuse(nodes, &data_buffers, reuse).unwrap();
+            if sched.is_v2_edma_program(pi) {
+                let dag = Dag::new(&wired, &data_buffers, commands, &staged, &pool).unwrap();
+                assert_eq!(dag.compact_records(), None);
+                sigs.push(None);
+            } else if sched.is_v2_compact_program(pi) {
+                // `V2Chunk` sub-programs must contain zero stock MME/Fp32 nodes so
+                // `passthrough_wds == 0` and `passthrough_zero_spans` is empty in
+                // `CompactTableSlot::matches`.
+                let mut trains = Vec::new();
+                for node in &wired {
+                    match &node.op {
+                        Operation::CompactMme(t) => trains.push(TrainSig {
+                            b_addr: t.b().address(),
+                            b_bytes: t.b().bytes(),
+                            routes_addr: t.routes().address(),
+                            routes_bytes: t.routes().bytes(),
+                            k: t.k(),
+                            n: t.n(),
+                            rows: t.rows(),
+                            slots: t.slots(),
+                            row_strides: t.row_strides(),
+                            b_layout_is_kn: matches!(t.b_layout(), g2cf_mme_desc::BLayout::Kn),
+                            count: t.count(),
+                            stride_bytes: t.stride_bytes(),
+                            run_records: t.run_records(),
+                            col_tiles: t.col_tiles(),
+                            logical_slots: t.logical_slots(),
+                            stores_fp32: t.stores_fp32(),
+                        }),
+                        Operation::Tpc(_) => {}
+                        other => panic!(
+                            "unexpected stock/passthrough op in V2Chunk p={pi}: {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    }
+                }
+                assert!(!trains.is_empty());
+                let dag = Dag::new_tiled_mixed_routed_reusing(
+                    &wired,
+                    &data_buffers,
+                    reuse,
+                    commands,
+                    &staged,
+                    &pool,
+                    owner,
+                )
+                .unwrap();
+                let records = dag.compact_records().expect("Compact records");
+                let SubProg::V2Chunk(chunk) = sched.subprogs[pi] else {
+                    panic!("expected V2Chunk");
+                };
+                sigs.push(Some(TableSig {
+                    d_exp_live: d_live,
+                    records,
+                    route_base: sched.routed_span.address(),
+                    w_cnt: chunk.w_cnt,
+                    with_pre: chunk.with_pre,
+                    counters: dag.counters(),
+                    edma_counters: dag.edma_counters(),
+                    window_increments: dag.window_increments(),
+                    trains,
+                }));
+            } else {
+                let _ = Dag::tiled_window_pages(&wired, reuse, 128).unwrap();
+                sigs.push(None);
+            }
+        }
+        sigs
+    };
+
+    // 1. Precompute authentic SDK-compiled table signatures for all 9 Stage-0 blocks at T=1024
+    //    plus tail widths T=512 and T=256.
+    let sigs_1024: Vec<(usize, Vec<Option<TableSig>>)> = block_v2
+        .iter()
+        .map(|&(blk, d_live, v2s)| (blk, compile_sigs(&mut routes, d_live, v2s, 1024)))
+        .collect();
+    let sigs_512: Vec<(usize, Vec<Option<TableSig>>)> = block_v2[..4]
+        .iter()
+        .map(|&(blk, d_live, v2s)| (blk, compile_sigs(&mut routes, d_live, v2s, 512)))
+        .collect();
+    let sigs_256: Vec<(usize, Vec<Option<TableSig>>)> = block_v2[..4]
+        .iter()
+        .map(|&(blk, d_live, v2s)| (blk, compile_sigs(&mut routes, d_live, v2s, 256)))
+        .collect();
+    assert!(
+        routes.taken_bytes() <= 128 * 1024,
+        "staged multi-chunk routes used {} B (expected <= 128 KiB)",
+        routes.taken_bytes()
+    );
+
+    // 2. Verify every full chunk (`0..n_full`) of each block produces an identical full
+    //    `TableSig` (all `CompactTrain` bank/route/stride/pitch determinants, `counters`,
+    //    `window_increments`, and zero passthrough MME ops), and that all 9 distinct Stage-0
+    //    blocks at T=1024 fit inside the offline 8,192-run (512 KiB) best-fit pool model
+    //    (approximate offline occupancy check; live `DagSession` owner residency runs on card).
+    for (blk, sigs) in &sigs_1024 {
+        let compact_sigs: Vec<&TableSig> = sigs.iter().filter_map(Option::as_ref).collect();
+        assert!(compact_sigs.len() >= 2, "blk {blk} expected multi-chunk Compact schedule");
+        let full_w = compact_sigs[0].w_cnt;
+        let full_chunks: Vec<&&TableSig> =
+            compact_sigs.iter().filter(|s| s.w_cnt == full_w).collect();
+        assert!(full_chunks.len() >= 2, "blk {blk} expected >= 2 full chunks");
+        for other in &full_chunks[1..] {
+            assert_eq!(
+                *other, full_chunks[0],
+                "blk {blk} full chunks must match across every CompactTrain & DAG field"
+            );
+        }
+    }
+    {
+        let mut full_pool = SimCompactTablePool::new(8_192);
+        let mut all_handles = Vec::new();
+        for (blk, sigs) in &sigs_1024 {
+            let mut handles = Vec::with_capacity(sigs.len());
+            for (pi, sig) in sigs.iter().enumerate() {
+                let h = match sig {
+                    Some(s) => Some(
+                        full_pool
+                            .alloc(s.clone())
+                            .unwrap_or_else(|e| panic!("8,192-run pool failed at blk {blk} p={pi}: {e}")),
+                    ),
+                    None => None,
+                };
+                handles.push(h);
+            }
+            all_handles.push(handles);
+        }
+        let used_runs = 8_192 - full_pool.free_runs();
+        assert!(
+            used_runs <= 6_400,
+            "9 distinct Stage-0 blocks at T=1024 used {used_runs} runs (expected <= 6,400 of 8,192)"
+        );
+        for h in all_handles {
+            full_pool.release_bundle(h).unwrap();
+        }
+        assert_eq!(full_pool.free_runs(), 8_192);
+    }
+
+    // 3. Constrained-pool stress (2,048 runs = 1/4 of SDK pool): forces genuine mid-block
+    //    `PacketError::CompactTableSpace` after partial sub-programs have already allocated lines,
+    //    verifying clean rollback of partial sub-programs, zero eviction of pinned or zero-table
+    //    caches, and clean fragmentation coalescing across T=1024 -> T=512 -> T=256 -> T=1024.
+    let mut tight_session = SimSession {
+        guard: SramFlightGuard::default(),
+        pool: SimCompactTablePool::new(2_048),
+    };
+    let mut wide_cache: PreparedProgramCache<WideMoeCacheKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(32);
+    let mut prompt_cache: PreparedProgramCache<PrefillProgramKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(16);
+    let mut decode_cache: PreparedProgramCache<DecodeProgramKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(32);
+    let mut mtp_cache: PreparedProgramCache<MtpProgramKey, Vec<Option<u64>>> =
+        PreparedProgramCache::new(16);
+
+    // Populate zero-table prompt, hot writing decode, and MTP entries: none of these may be evicted!
+    let p_key_1024 = PrefillProgramKey {
+        full_only: false,
+        lane: 0,
+        sub_rows: 1024,
+        border_row_offset: 0,
+        ctx_bucket: 8192,
+        state_parity: 0,
+        conv_slot_in: 0,
+        want_all_hidden: false,
+        want_last_row_head: false,
+        expert_class: ExpertClass::Reading,
+    };
+    prompt_cache.insert_miss(p_key_1024, vec![None], |_| {});
+    prompt_cache.pin(p_key_1024);
+    for sub_rows in [1u32, 3, 4] {
+        decode_cache.insert_miss(
+            DecodeProgramKey {
+                lane: 0,
+                sub_rows,
+                border_row_offset: 0,
+                ctx_bucket: 8192,
+                want_all_logits: false,
+                expert_class: ExpertClass::Writing,
+            },
+            vec![None],
+            |_| {},
+        );
+    }
+    mtp_cache.insert_miss(
+        MtpProgramKey {
+            lane: 0,
+            ctx_bucket: 8192,
+            kind: MtpProgramKind::DraftChain {
+                depth: 3,
+                head_mode: MtpDraftHeadMode::FullFp8,
+                searched: false,
+            },
+        },
+        vec![None],
+        |_| {},
+    );
+
+    let mut partial_rollbacks = 0usize;
+    let run_pass = |sess: &mut SimSession,
+                    wide: &mut PreparedProgramCache<WideMoeCacheKey, Vec<Option<u64>>>,
+                    prompt: &mut PreparedProgramCache<PrefillProgramKey, Vec<Option<u64>>>,
+                    decode: &mut PreparedProgramCache<DecodeProgramKey, Vec<Option<u64>>>,
+                    mtp: &mut PreparedProgramCache<MtpProgramKey, Vec<Option<u64>>>,
+                    sub_rows: u32,
+                    blocks: &[(usize, Vec<Option<TableSig>>)],
+                    rollbacks: &mut usize| {
+        for (blk, sigs) in blocks {
+            let key = WideMoeCacheKey {
+                block_idx: *blk,
+                sub_rows,
+                expert_class: ExpertClass::Reading,
+                r_block_in_addr: r_bi.address(),
+                r_post_mixer_addr: r_pm.address(),
+                r_out_addr: r_out.address(),
+                scratch_addr: sc_span.address(),
+            };
+            if !wide.contains(&key) {
+                let handles = try_single_or_flush_with_tables(
+                    sess,
+                    |s| &s.guard,
+                    |s| s.pool.free_cmd_pages,
+                    |s| (s.pool.free_runs(), s.pool.largest_runs()),
+                    |s| {
+                        let free_before = s.pool.free_runs();
+                        let mut built = Vec::with_capacity(sigs.len());
+                        for (pi, sig) in sigs.iter().enumerate() {
+                            match sig {
+                                Some(ts) => match s.pool.alloc(ts.clone()) {
+                                    Ok(id) => built.push(Some(id)),
+                                    Err(e) => {
+                                        let had_partial = built.iter().any(Option::is_some);
+                                        let msg = undone(
+                                            format!(
+                                                "WideMoe blk {blk} T={sub_rows} p={pi}/{}: prepare mixed WideMoe sub-program {pi}: {e}",
+                                                sigs.len()
+                                            ),
+                                            s.pool.release_bundle(built),
+                                        );
+                                        if had_partial {
+                                            *rollbacks += 1;
+                                            assert_eq!(
+                                                s.pool.free_runs(),
+                                                free_before,
+                                                "partial sub-program rollback leaked Compact table runs"
+                                            );
+                                        }
+                                        return Err(PrepareError::released(msg));
+                                    }
+                                },
+                                None => built.push(None),
+                            }
+                        }
+                        Ok(built)
+                    },
+                    |s, target| match target {
+                        ReclaimTarget::CommandPages(_) => {
+                            panic!("unexpected command-page reclaim during CompactTableSpace")
+                        }
+                        ReclaimTarget::CompactTables { mode, before } => {
+                            compact_tables_across_caches(
+                                mode,
+                                before,
+                                &s.guard,
+                                &mut s.pool,
+                                |p| (p.free_runs(), p.largest_runs()),
+                                wide,
+                                prompt,
+                                decode,
+                                mtp,
+                                &[],
+                                &[],
+                                |v| v.iter().any(Option::is_some),
+                                |v| v.iter().any(Option::is_some),
+                                |v| v.iter().any(Option::is_some),
+                                |v| v.iter().any(Option::is_some),
+                                |p, old| p.release_bundle(old),
+                                |p, old| p.release_bundle(old),
+                                |p, old| p.release_bundle(old),
+                                |p, old| p.release_bundle(old),
+                                |_: &Vec<Option<u64>>| false,
+                                |_, _, _, _, _| Ok(false),
+                                |p, old| p.release_bundle(old),
+                            )
+                        }
+                    },
+                )
+                .unwrap_or_else(|e| panic!("constrained pool failed at blk {blk} T={sub_rows}: {e}"))
+                .unwrap();
+                wide.try_insert_miss(key, handles, &[], |old| {
+                    tight_pool_unreachable(old);
+                })
+                .unwrap();
+            }
+            // Pin while "executing" so live work cannot be evicted, then unpin after execution.
+            wide.pin(key);
+            assert!(wide.get_hit(&key).is_some());
+            wide.unpin(key);
+        }
+    };
+    fn tight_pool_unreachable(_: Vec<Option<u64>>) {
+        panic!("wide_cache capacity 32 exceeded unexpectedly");
+    }
+
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        1024,
+        &sigs_1024,
+        &mut partial_rollbacks,
+    );
+    prompt_cache.unpin(p_key_1024);
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        512,
+        &sigs_512,
+        &mut partial_rollbacks,
+    );
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        256,
+        &sigs_256,
+        &mut partial_rollbacks,
+    );
+    prompt_cache.pin(p_key_1024);
+    run_pass(
+        &mut tight_session,
+        &mut wide_cache,
+        &mut prompt_cache,
+        &mut decode_cache,
+        &mut mtp_cache,
+        1024,
+        &sigs_1024,
+        &mut partial_rollbacks,
+    );
+    prompt_cache.unpin(p_key_1024);
+
+    assert!(
+        partial_rollbacks > 0,
+        "expected constrained 2,048-run pool to exercise mid-block partial rollback"
+    );
+    assert!(wide_cache.stats().evictions > 0);
+    assert_eq!(prompt_cache.stats().evictions, 0, "zero-table prompt_cache must never be evicted");
+    assert_eq!(decode_cache.stats().evictions, 0, "zero-table decode_cache must never be evicted");
+    assert_eq!(mtp_cache.stats().evictions, 0, "zero-table mtp_cache must never be evicted");
+
+    // 4. Exhausted-pool contract: when all resident table holders are pinned (no legal eviction
+    //    victims remain) and remaining contiguous space cannot satisfy a new block, preparation
+    //    surfaces `CompactTableSpace` cleanly while keeping every pinned entry intact.
+    let pinned_keys: Vec<_> = wide_cache.iter().map(|(&k, _)| k).collect();
+    for &k in &pinned_keys {
+        wide_cache.pin(k);
+    }
+    let exhausted_err = try_single_or_flush_with_tables::<_, ()>(
+        &mut tight_session,
+        |s| &s.guard,
+        |s| s.pool.free_cmd_pages,
+        |s| (s.pool.free_runs(), s.pool.largest_runs()),
+        |s| {
+            // Request a fresh distinct table signature when all existing holders are pinned.
+            let mut probe = sigs_512[3].1.iter().find_map(Clone::clone).unwrap();
+            probe.d_exp_live = 7_680;
+            match s.pool.alloc(probe) {
+                Ok(id) => {
+                    s.pool.release_handle(Some(id)).unwrap();
+                    Ok(())
+                }
+                Err(e) => Err(PrepareError::released(format!(
+                    "WideMoe exhausted pool: {e}"
+                ))),
+            }
+        },
+        |s, target| match target {
+            ReclaimTarget::CommandPages(_) => unreachable!(),
+            ReclaimTarget::CompactTables { mode, before } => compact_tables_across_caches(
+                mode,
+                before,
+                &s.guard,
+                &mut s.pool,
+                |p| (p.free_runs(), p.largest_runs()),
+                &mut wide_cache,
+                &mut prompt_cache,
+                &mut decode_cache,
+                &mut mtp_cache,
+                &[],
+                &[],
+                |v| v.iter().any(Option::is_some),
+                |v| v.iter().any(Option::is_some),
+                |v| v.iter().any(Option::is_some),
+                |v| v.iter().any(Option::is_some),
+                |p, old| p.release_bundle(old),
+                |p, old| p.release_bundle(old),
+                |p, old| p.release_bundle(old),
+                |p, old| p.release_bundle(old),
+                |_: &Vec<Option<u64>>| false,
+                |_, _, _, _, _| Ok(false),
+                |p, old| p.release_bundle(old),
+            ),
+        },
+    )
+    .expect_err("exhausted pool with all table holders pinned must return CompactTableSpace");
+    assert!(
+        exhausted_err.contains(&PacketError::CompactTableSpace.to_string()),
+        "unexpected exhausted-pool error: {exhausted_err}"
+    );
+    for &k in &pinned_keys {
+        assert!(wide_cache.contains(&k), "pinned entry must survive exhausted-pool refusal");
+        wide_cache.unpin(k);
+    }
+
+    wide_cache.release_all(|old| tight_session.pool.release_bundle(old).unwrap());
+    assert_eq!(tight_session.pool.free_runs(), 2_048);
 }

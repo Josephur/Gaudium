@@ -1785,7 +1785,7 @@ mod tests {
         assert!(seed.samples && seed.drafter_matrix.is_none());
         assert_eq!(seed.draft_k, [15]);
         let fp8 = Mode::Assistant.info(Drafter::Fp8).unwrap();
-        assert_eq!((fp8.method, fp8.drafter_matrix), ("dflash2", Some(crate::synapse::ffi::SynDataType::Fp8_143)));
+        assert_eq!((fp8.method, fp8.drafter_matrix), ("dflash2", Some(crate::graph::DataType::Fp8_143)));
     }
 
     fn pair() -> (Link, Link) {

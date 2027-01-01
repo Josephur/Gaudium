@@ -34,6 +34,8 @@ turns the thinking block off). `--prompts <file>` takes another file of the same
 
 The [Qwen4 native-context retrieval measurement](measurements/qwen4-needle-317/README.md)
 records the million-token needle grid and its reproduction commands.
+`tools/bench/fact_depths.py` hides one fact at 12 depths of one long prompt and pairs two weight formats
+([Gemma 4 12B at 250,000 tokens](measurements/gemma4-12b-fact-depths/README.md)).
 
 ## Driving a server
 
@@ -83,7 +85,7 @@ keeps the engine's stderr. Paths in the recorded engine options are cut to their
 The harness plans the requests, so engine options that change how many requests a prompt
 gives (`--repeat`, `--sampling`, `--sweep-draft-k`, `--width-sweep`, `--parallel`, more prompt
 files, `--max-new`) are refused; global options (those before `--generate`, such as
-`--no-comm-layer`) can not be passed, so use their environment form where one exists. When the
+`--load-threads`) can not be passed, so use their environment form where one exists. When the
 engine's log holds another number of requests than planned, no record is written.
 
 Both modes take the card: run them under the card lock of your site, never beside another
