@@ -204,12 +204,16 @@ impl Cohorts {
         stages: usize,
     ) -> Option<Self> {
         let mut prior = [0u16; u16::BITS as usize];
+        // Include in-flight and pending-draft lanes. The ready draft mask alone
+        // can be empty during verification. Wider verifies cost more preparation.
+        let mut ordinary = true;
         for (i, a) in lanes.iter().enumerate() {
             if let Some(a) = a {
+                ordinary &= !a.spec_enabled();
                 prior[i] = a.grouped;
             }
         }
-        Self::partition_sticky_masks(&prior, live, ready, draft, stages)
+        Self::partition_sticky_masks(&prior, live, ready, draft, stages, ordinary)
     }
 
     fn partition_sticky_masks(
@@ -218,6 +222,7 @@ impl Cohorts {
         ready: u16,
         draft: u16,
         stages: usize,
+        ordinary: bool,
     ) -> Option<Self> {
         if live.count_ones() < 2 {
             return None;
@@ -245,7 +250,11 @@ impl Cohorts {
                 m &= m - 1;
             }
             if agreed {
-                leaders |= bit;
+                if ordinary {
+                    leaders |= bit;
+                } else {
+                    out.admit(mask, ready, draft);
+                }
                 live &= !mask;
                 seen |= mask;
                 used += 1;
@@ -571,18 +580,18 @@ mod tests {
         };
         for (n, width) in [(8usize, 2usize), (16, 4)] {
             let mut live = ((1u32 << n) - 1) as u16;
-            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 4).unwrap());
+            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 4, true).unwrap());
             assert_eq!(init.len(), 4);
             assert!(init.iter().all(|m| m.count_ones() as usize == width));
             // Retire waves one by one: remaining intact waves never split.
             for retired in 0..3 {
                 live &= !init[retired];
-                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 4).unwrap());
+                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 4, true).unwrap());
                 assert_eq!(kept, init[(retired + 1)..]);
             }
             // Retiring one member of wave 0 preserves waves 1..3 intact.
             let partial = (((1u32 << n) - 1) as u16) ^ 1;
-            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 4).unwrap());
+            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 4, true).unwrap());
             assert_eq!(kept[0], init[0] ^ 1);
             assert_eq!(&kept[1..], &init[1..]);
         }
@@ -593,20 +602,24 @@ mod tests {
         let mut prior = [0; 16];
         for n in 5..=16 {
             let live = ((1u32 << n) - 1) as u16;
-            let plan = Cohorts::partition_sticky_masks(&prior, live, live, 0, 4).unwrap();
+            let plan = Cohorts::partition_sticky_masks(&prior, live, live, 0, 4, true).unwrap();
             prior = plan.cohort_of;
         }
-        let plan = Cohorts::partition_sticky_masks(&prior, u16::MAX, u16::MAX, 0, 4).unwrap();
+        let plan = Cohorts::partition_sticky_masks(&prior, u16::MAX, u16::MAX, 0, 4, true).unwrap();
         assert_eq!(plan.eligible.count_ones(), 4);
         assert!(plan.cohort_of.iter().all(|m| m.count_ones() == 4));
 
         let pairs = std::array::from_fn(|i| 3u16 << (i & !1));
-        let pending = Cohorts::partition_sticky_masks(&pairs, 0xffff, 0xfffe, 0x30, 4).unwrap();
+        let pending = Cohorts::partition_sticky_masks(&pairs, 0xffff, 0xfffe, 0, 4, true).unwrap();
         assert_eq!(pending.cohort_of[0], 0xf);
         assert_eq!(pending.eligible & 0xf, 0);
-        assert_eq!(pending.groups[4], 0x30);
+        assert_eq!(pending.groups[4], 0xf0);
+        for draft in [0, 0x30] {
+            let verify = Cohorts::partition_sticky_masks(&pairs, 0xffff, 0xffff, draft, 4, false).unwrap();
+            assert_eq!(verify.cohort_of, pairs);
+        }
         assert_eq!(pending.cohort_of[4], 0xf0);
-        let drain = Cohorts::partition_sticky_masks(&pairs, 0xff, 0xff, 0, 4).unwrap();
+        let drain = Cohorts::partition_sticky_masks(&pairs, 0xff, 0xff, 0, 4, true).unwrap();
         assert_eq!(&drain.cohort_of[..8], &pairs[..8]);
     }
 
