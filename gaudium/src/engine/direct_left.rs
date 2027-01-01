@@ -827,7 +827,7 @@ fn outlive_until(mut here: impl FnMut() -> Vec<u32>, end: Instant, again: Durati
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
-    use std::process::Command;
+    use gaudium_base::process::Command;
 
     const SHORT: Duration = Duration::from_millis(100);
     const LONG: Duration = Duration::from_secs(60);
@@ -838,7 +838,7 @@ mod tests {
 
     /// A listed worker that ends with `code` once its input does, which is with its owner at the latest.
     fn waits_for_its_owner(code: i32) -> Launched {
-        let child = Command::new("bash").args(["-c", &format!("read -r _; exit {code}")]).stdin(std::process::Stdio::piped()).spawn().unwrap();
+        let child = Command::new("bash").args(["-c", &format!("read -r _; exit {code}")]).stdin(gaudium_base::process::Stdio::piped()).spawn().unwrap();
         let (line, _far) = std::os::unix::net::UnixStream::pair().unwrap();
         started(child, line.as_fd())
     }
@@ -961,7 +961,7 @@ mod tests {
     fn peer_socket_waits_for_healthy_slow_worker_and_fails_promptly_on_fault_or_exit() {
         use std::io::Read;
         use std::os::fd::OwnedFd;
-        use std::process::Stdio;
+        use gaudium_base::process::Stdio;
 
         // 1. Healthy slow worker (>250 ms, well past the 50 ms poll slice): read succeeds cleanly.
         let (parent, child_sock) = UnixStream::pair().unwrap();
@@ -1151,9 +1151,9 @@ mod tests {
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", peer_test_name(), "--quiet"])
             .env(PEER_WORKER, format!("stream|{}|{drain_ms}|{drained_arg}", ready.display()))
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(far)))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(gaudium_base::process::Stdio::from(std::os::fd::OwnedFd::from(far)))
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         wait_for_file(&ready, &mut child, Duration::from_secs(10));
@@ -1177,9 +1177,9 @@ mod tests {
                 PEER_WORKER,
                 format!("listener|{}|{}|{drain_ms}|{drained_arg}", sock_path.display(), ready.display()),
             )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(gaudium_base::process::Stdio::null())
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         wait_for_file(&ready, &mut child, Duration::from_secs(10));
@@ -1201,9 +1201,9 @@ mod tests {
                 PEER_WORKER,
                 format!("listener-delayed|{}|{}|{}", sock_path.display(), ready.display(), go.display()),
             )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stdin(gaudium_base::process::Stdio::null())
+            .stdout(gaudium_base::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         wait_for_file(&ready, &mut child, Duration::from_secs(10));
