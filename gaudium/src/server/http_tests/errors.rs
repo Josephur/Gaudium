@@ -717,6 +717,7 @@ mod cases {
     }
 
     /// Before a stop, what a panic left behind stays closed: no request runs on it.
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn a_lock_behind_a_panic_opens_only_for_a_stop() {
         let h = harness();

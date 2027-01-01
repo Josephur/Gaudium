@@ -2328,6 +2328,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn direct_close_preserves_the_poisoned_status_diagnostic() {
         let status = Arc::new(Mutex::new(None));

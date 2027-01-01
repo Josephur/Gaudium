@@ -161,18 +161,24 @@ mod fenced {
 
 #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn wide_row_rejects_one_byte_short_of_the_last_load() {
+fn wide_row_accepts_the_exact_reach() {
     if !cpu::has_avx2() {
         return;
     }
     let windows = resize::wide::Quads::of(&make_weights(17, 4), 17);
     let pixels = vec![42; windows.reach];
-    // SAFETY: the processor supports AVX2. Quads::row must validate the input
-    // length before handing a slice to the unchecked assembly implementation.
+    // SAFETY: the processor supports AVX2, and `pixels` has `windows.reach` bytes.
     unsafe { windows.row(&pixels, &mut [0; 12]) };
-    let short = &pixels[..windows.reach - 1];
-    let result = std::panic::catch_unwind(|| unsafe { windows.row(short, &mut [0; 12]) });
-    assert!(result.is_err());
+}
+
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+#[test]
+#[should_panic(expected = "row.len() >= self.reach")]
+fn wide_row_rejects_one_byte_short_of_the_last_load() {
+    let windows = resize::wide::Quads::of(&make_weights(17, 4), 17);
+    let short = vec![42; windows.reach - 1];
+    // SAFETY: Quads::row checks `row.len() >= self.reach` before entering the AVX2 routine.
+    unsafe { windows.row(&short, &mut [0; 12]) };
 }
 
 /// The passes for AVX2 load and store nothing outside their slices: every slice lies against a page
