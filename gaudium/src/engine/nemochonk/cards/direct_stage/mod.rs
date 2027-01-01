@@ -1114,27 +1114,55 @@ fn prepare_stage_program<T>(
     mtp: &mut PreparedProgramCache<MtpProgramKey, CachedMtpProgram>,
     packed: &mut DecodePackedCache,
     beside: &[MtpProgramKey],
+    #[cfg(feature = "rapid-stage")] detached: &mut Vec<Arc<CachedPrefillFixed>>,
     mode: PrepareMode,
     mut compile: impl FnMut(&mut DagSession, Admission) -> Result<T, PrepareError>,
 ) -> Result<T, String> {
     // (ahead of a prompt, prompt programs stay and the wide ones go; the pool pin gives up prompts first)
-    let mut reclaim = |live: &mut LiveCardSession, target: ReclaimTarget| match target {
-        ReclaimTarget::CommandPages(request) => {
-            let gone = Released::default();
-            if matches!(
-                (&request, &mode),
-                (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true })
-            ) && gone.behind(prefill.release_unpinned_if_idle(
-                &live.sram_guard,
-                &[],
-                |old| gone.note(old.release(&mut live.session)),
-            ))? > 0
-            {
-                return Ok(true);
+    let mut reclaim = |live: &mut LiveCardSession, target: ReclaimTarget| {
+        // The retry loop samples the resource before arriving here. Releasing a
+        // donor during compilation would hide that gain and could lose the retry.
+        #[cfg(feature = "rapid-stage")]
+        if !detached.is_empty() && super::window_fit::reclaim_detached(
+            &mut live.session, target, DagSession::free_command_pages,
+            |s| (s.free_compact_table_runs(), s.largest_compact_table_runs()),
+            |s| prefill::release_detached_donors(detached, s).map_err(|e| e.to_string()),
+        )? {
+            return Ok(true);
+        }
+        match target {
+            ReclaimTarget::CommandPages(request) => {
+                let gone = Released::default();
+                if matches!(
+                    (&request, &mode),
+                    (ReclaimMode::Reading(_), PrepareMode::PinnedPrompt { all: true })
+                ) && gone.behind(prefill.release_unpinned_if_idle(
+                    &live.sram_guard,
+                    &[],
+                    |old| gone.note(old.release(&mut live.session)),
+                ))? > 0
+                {
+                    return Ok(true);
+                }
+                reclaim_step_pages(
+                    live,
+                    request,
+                    rank,
+                    reason,
+                    profile_enabled,
+                    wide,
+                    prefill,
+                    decode,
+                    mtp,
+                    packed,
+                    beside,
+                    !matches!(mode, PrepareMode::Prompt),
+                )
             }
-            reclaim_step_pages(
+            ReclaimTarget::CompactTables { mode: request, before } => reclaim_step_compact_tables(
                 live,
                 request,
+                before,
                 rank,
                 reason,
                 profile_enabled,
@@ -1144,23 +1172,8 @@ fn prepare_stage_program<T>(
                 mtp,
                 packed,
                 beside,
-                !matches!(mode, PrepareMode::Prompt),
-            )
+            ),
         }
-        ReclaimTarget::CompactTables { mode: request, before } => reclaim_step_compact_tables(
-            live,
-            request,
-            before,
-            rank,
-            reason,
-            profile_enabled,
-            wide,
-            prefill,
-            decode,
-            mtp,
-            packed,
-            beside,
-        ),
     };
     if matches!(mode, PrepareMode::Step { demand: true }) {
         if let Some(program) = try_single_or_flush_with_tables(

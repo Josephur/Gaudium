@@ -152,7 +152,10 @@ impl DirectStageBackend {
                     .as_mut()
                     .ok_or_else(|| "DirectStageBackend already closed".to_string())?;
                 #[cfg(feature = "rapid-stage")]
-                if built.is_none() && live.session.free_command_pages() < target_free {
+                if built.is_none() && live.session.free_command_pages() < target_free
+                    && !self.rapid_prefill_donors.is_empty()
+                {
+                    crate::engine::multi_card::program_cache::ensure_idle_for_eviction(&live.sram_guard)?;
                     super::prefill::release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session)
                         .map_err(|e| e.to_string())?;
                 }

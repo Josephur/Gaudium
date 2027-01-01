@@ -220,25 +220,6 @@ fn a_failed_attempt_gives_its_donor_back_before_room_is_made() {
 }
 
 #[test]
-fn a_failed_attempt_without_a_match_releases_detached_donors_before_retrying() {
-    let mut donor: Option<()> = None;
-    let shared = Arc::new(40usize);
-    let mut detached = vec![Arc::clone(&shared), Arc::new(20usize)];
-    let mut free = 0;
-    let built: Result<(), ()> = one_attempt(&mut donor, &mut free, |_, donor| {
-        assert!(donor.is_none());
-        Err(())
-    }, |local, free| {
-        assert!(local.is_none());
-        *free += detached.drain(..).filter_map(Arc::into_inner).sum::<usize>();
-    });
-    assert_eq!(built, Err(()));
-    assert_eq!(free, 20);
-    assert!(detached.is_empty());
-    assert_eq!(Arc::strong_count(&shared), 1, "the resident program still owns its pages");
-}
-
-#[test]
 fn a_later_lane_is_prepared_only_with_room_to_spare() {
     let (floor, keep) = (MIN_FREE_CMD_PAGES_FOR_COMPILE + 4096, MIN_FREE_CMD_PAGES_FOR_COMPILE + OTHER_LANE_RESERVE_PAGES);
     assert!(prewarm_fits(0, floor, floor, None) && !prewarm_fits(0, floor - 1, floor, Some(0)));
@@ -1145,6 +1126,12 @@ impl DirectStageBackend {
         // Experts of a second width only take room that other prompt programs give up.
         // TODO(proof #1217): `Beside` releases no expert and no decode program.
         if keep == Keep::Beside {
+            #[cfg(feature = "rapid-stage")]
+            if !self.rapid_prefill_donors.is_empty() && live.session.free_command_pages() < beside {
+                ensure_idle_for_eviction(&live.sram_guard)?;
+                release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session)
+                    .map_err(|e| e.to_string())?;
+            }
             let gone = Released::default();
             let made = gone.behind(reclaim_prefill_only_for_pool_pin(
                 &mut self.prefill_cache,
@@ -1171,6 +1158,8 @@ impl DirectStageBackend {
                     live, self.arena.rank, "wide_moe", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                    #[cfg(feature = "rapid-stage")]
+                    &mut self.rapid_prefill_donors,
                     PrepareMode::of_prompt(self.prefill_options.tiles, false),
                     |session, _| {
                         #[cfg(feature = "rapid-stage")]
@@ -1245,6 +1234,8 @@ impl DirectStageBackend {
             live, self.arena.rank, "wide_moe_uncached", self.profile_enabled,
             &mut self.wide_moe_cache, &mut self.prefill_cache,
             &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+            #[cfg(feature = "rapid-stage")]
+            &mut self.rapid_prefill_donors,
             PrepareMode::of_prompt(self.prefill_options.tiles, false),
             |session, _| compile_dags(session, self.routes.as_mut()).map_err(PrepareError::released),
         )?;
@@ -1341,6 +1332,7 @@ impl DirectStageBackend {
                     let target_free = budget.target_for_build(
                         &mut donor, built_pages.flatten(), live.session.free_command_pages(),
                         |local| {
+                            ensure_idle_for_eviction(&live.sram_guard)?;
                             let returned = local.map_or(Ok(()), |d| d.release_if_unique(&mut live.session));
                             #[cfg(feature = "rapid-stage")]
                             let returned = both(returned, release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session));
@@ -1377,6 +1369,8 @@ impl DirectStageBackend {
                     live, self.arena.rank, "prefill", self.profile_enabled,
                     &mut self.wide_moe_cache, &mut self.prefill_cache,
                     &mut self.decode_cache, &mut self.mtp_cache, &mut self.decode_packed_cache, &[],
+                    #[cfg(feature = "rapid-stage")]
+                    &mut self.rapid_prefill_donors,
                     PrepareMode::of_prompt(self.prefill_options.tiles, true),
                     |session, _| {
                         let mut returned = Ok(());
@@ -1432,15 +1426,18 @@ impl DirectStageBackend {
                                 donor,
                             )
                         }, |gone, session| {
-                            let released = gone.map_or(Ok(()), |d| d.release_if_unique(session));
-                            #[cfg(feature = "rapid-stage")]
-                            let released = both(released, release_detached_donors(&mut self.rapid_prefill_donors, session));
-                            returned = released;
+                            returned = gone.map_or(Ok(()), |d| d.release_if_unique(session));
                         });
                         built.map_err(|e| PrepareError::released(e).rolled_back(returned))
                     },
                 );
                 let returned = donor.map_or(Ok(()), |donor| donor.release_if_unique(&mut live.session));
+                #[cfg(feature = "rapid-stage")]
+                let returned = if compiled.is_err() && live.sram_guard.is_idle() {
+                    both(returned, release_detached_donors(&mut self.rapid_prefill_donors, &mut live.session))
+                } else {
+                    returned
+                };
                 settled(compiled, returned, |p| p.map_or(Ok(()), |p| p.release(&mut live.session)))?
             };
             self.step_profile.prepare_us += t0.elapsed().as_secs_f64() * 1e6;

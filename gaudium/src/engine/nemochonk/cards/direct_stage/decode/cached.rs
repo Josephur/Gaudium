@@ -253,6 +253,8 @@ impl DirectStageBackend {
                 &mut self.wide_moe_cache, &mut self.prefill_cache,
                 &mut self.decode_cache, &mut self.mtp_cache,
                 &mut self.decode_packed_cache, &[],
+                #[cfg(feature = "rapid-stage")]
+                &mut self.rapid_prefill_donors,
                 PrepareMode::Step { demand: key.expert_class == ExpertClass::Writing },
                 |session, admission| {
                         let mut build = || compile_unified_stage_writing(
