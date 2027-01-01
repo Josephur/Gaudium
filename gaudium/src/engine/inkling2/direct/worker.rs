@@ -870,7 +870,8 @@ pub(crate) fn start_with_grant(cfg: &EngineConfig, h6: &Path, nic: Option<&Path>
         crate::prompt_store::Store::check_dir(store)?;
     }
     direct_owner::check_routed_images()?;
-    let Admitted { options, model, kept, counts, report, total } = admit(cfg, h6, nic.is_some(), None)?;
+    let Admitted { options, model, kept, counts, report, total } =
+        crate::engine::insight::direct::profile::with_profile(nic, || admit(cfg, h6, nic.is_some(), None))?;
     let ask = Ask::selected(model.taps.as_ref(), cfg.probes_file.as_deref())
         .and_then(Ask::with_decode_capture).map_err(|e| e.to_string())?;
     let ask = (ask != Ask::default()).then_some(ask);

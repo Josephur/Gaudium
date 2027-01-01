@@ -365,7 +365,9 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         resident_bytes: crate::nic::options::with_configured_for(&model.id, || {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
-            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())
+            crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
+                options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())
+            })
         })?,
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -595,7 +597,8 @@ pub fn run_dspine_server(
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
         let resident_bytes=crate::nic::options::with_configured_for(&model.id, || {
-            crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())
+            let _profile = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
+            crate::engine::qwen3::direct::serving_bytes(&qcfg, nic.is_some())
         })?;
         super::run_server_with(cfg,Some(Comparison::DSpine{h6,nic,resident_bytes}))
     }

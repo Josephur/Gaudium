@@ -22,8 +22,9 @@ use crate::engine::direct_close::both;
 use crate::nic::{
     cores::DirectLink,
     insight::{InsightTap, Item, ProbeFrame, RadarFrame},
-    radar::RadarGeometry,
+    radar::{KeyCache, RadarGeometry},
     selftest::CORE_HZ,
+    twin::RadarShape,
     wire::{self, ProbeSetup, RadarSetup},
 };
 use g2cf_exec::{
@@ -42,10 +43,19 @@ use std::{
 
 pub(crate) type View = (ResidentBuffer, Span);
 
+/// One lane's (or the prompt staging's) bound key cache views: key rows, plus per-row BF16 step
+/// scales when keys are packed 8-bit (`TapModel::kstep_name.is_some()`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyViews {
+    pub(crate) rows: View,
+    pub(crate) steps: Option<View>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TapNames {
     pub(crate) query: Option<String>,
     pub(crate) kcache: Option<String>,
+    pub(crate) kstep: Option<String>,
     pub(crate) hidden: Option<String>,
 }
 
@@ -116,13 +126,14 @@ impl Layout {
     fn new(
         model: &TapModel,
         radar: Option<RadarPick>,
+        radar_caps: u32,
         // probes and the values of each: a file's, or the most a calibration may write
         probes: Option<(u64, u64)>,
         lanes: Lanes,
         observe: bool,
     ) -> Result<Self, String> {
         let (summary, query_row) = if let Some(pick) = radar {
-            super::radar_reads(model, 0)?;
+            super::radar_reads(model, radar_caps)?;
             let row = v::rd_row_bytes(model.nkv, model.dh, fw::EXP_PAD);
             (
                 pick.cap() * row,
@@ -220,9 +231,30 @@ impl DirectPlan {
                 "Direct NIC taps support only context radar, mind reader and observatory".into(),
             );
         }
-        let observe = o.observatory;
         // Manual steering runs on the TPC kernel without requiring a NIC core; only radar,
         // probes and observatory open Direct NIC taps here.
+        if !o.radar && !o.asks_probes() && !o.observatory {
+            return Ok(None);
+        }
+        let radar_caps = if o.radar { profile::current_radar_caps() } else { 0 };
+        Self::select_with_caps(model, max_ctx, lanes, probes_file, captures, radar_caps)
+    }
+
+    pub(crate) fn select_with_caps(
+        model: TapModel,
+        max_ctx: u64,
+        lanes: Lanes,
+        probes_file: Option<&Path>,
+        captures: bool,
+        radar_caps: u32,
+    ) -> Result<Option<Self>, String> {
+        let o = options::get();
+        if !captures && o.capture_dir.is_some() {
+            return Err(
+                "Direct NIC taps support only context radar, mind reader and observatory".into(),
+            );
+        }
+        let observe = o.observatory;
         if !o.radar && !o.asks_probes() && !observe {
             return Ok(None);
         }
@@ -237,10 +269,8 @@ impl DirectPlan {
             Some(path) if probe_files::pending(path) => ProbeAsk::Calibrate,
             file => ProbeAsk::File(file),
         };
-        // the radar of every image this backend accepts: no long summaries, no packed keys
-        let caps = 0;
         let (radar, probes, unit) =
-            match super::want(o, &model, max_ctx, lanes.count, caps, ask)? {
+            match super::want(o, &model, max_ctx, lanes.count, radar_caps, ask)? {
                 Some(w) => (w.radar, w.probes, w.calibrate),
                 None if observe => (None, None, None),
                 None => return Ok(None),
@@ -251,15 +281,17 @@ impl DirectPlan {
                 .filter(|p| probe_files::capture_request(p))
                 .map(Path::to_path_buf),
         });
-        Self::from_selection(model, max_ctx, lanes, radar, probes, calibration, observe)
+        Self::from_selection(model, max_ctx, lanes, radar, radar_caps, probes, calibration, observe)
             .map(Some)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_selection(
         model: TapModel,
         max_ctx: u64,
         lanes: Lanes,
         radar: Option<RadarPick>,
+        radar_caps: u32,
         probes: Option<Arc<ProbeSet>>,
         calibration: Option<Calibration>,
         observe: bool,
@@ -274,6 +306,7 @@ impl DirectPlan {
         let names = TapNames {
             query: radar.map(|r| (model.query_name)(r.unit)),
             kcache: radar.map(|r| (model.kcache_name)(r.unit)),
+            kstep: radar.and_then(|r| model.kstep_name.map(|f| f(r.unit))),
             hidden: unit.map(|u| (model.hidden_name)(u)),
         };
         // TODO(proof #1217): a calibrating load reserves at least
@@ -285,7 +318,7 @@ impl DirectPlan {
         let layout = if lanes.count == 1 && observe && radar.is_none() && shape.is_none() {
             Layout::default() // The observer of one lane reads retained planes in place.
         } else {
-            Layout::new(&model, radar, shape, lanes, observe)?
+            Layout::new(&model, radar, radar_caps, shape, lanes, observe)?
         };
         // TODO(proof #1217): every byte allocated by the observer staging buffer is
         // counted in `DirectPlan::hbm_bytes()` before launch and never allocated during decode.
@@ -331,14 +364,43 @@ impl DirectPlan {
         hidden: bool,
         observe: bool,
     ) -> Result<Self, String> {
+        Self::planned_lanes_with_caps(model, max_ctx, lanes, radar, 0, hidden, observe)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_lanes_with_caps(
+        model: TapModel,
+        max_ctx: u64,
+        lanes: Lanes,
+        radar: bool,
+        radar_caps: u32,
+        hidden: bool,
+        observe: bool,
+    ) -> Result<Self, String> {
         let radar = radar
-            .then(|| super::radar_shape(&model, max_ctx, lanes.count, 0))
+            .then(|| super::radar_shape(&model, max_ctx, lanes.count, radar_caps))
             .transpose()?;
         let calibration = hidden.then(|| Calibration {
             unit: super::calibration_unit(model.units),
             file: None,
         });
-        Self::from_selection(model, max_ctx, lanes, radar, None, calibration, observe)
+        Self::from_selection(model, max_ctx, lanes, radar, radar_caps, None, calibration, observe)
+    }
+
+    /// Radar firmware capabilities (`fw::CAP_RADAR_*`) required by this plan's chosen chunk size
+    /// and key cache layout.
+    pub(crate) fn required_radar_caps(&self) -> u32 {
+        let Some(pick) = self.radar else {
+            return 0;
+        };
+        let mut caps = 0;
+        if pick.chunk_tokens > fw::DEF_CHUNK_POS {
+            caps |= fw::CAP_RADAR_WIDE;
+        }
+        if self.model.kstep_name.is_some() {
+            caps |= fw::CAP_RADAR_PACKED;
+        }
+        caps
     }
 
     pub(crate) fn observes(&self) -> bool {
@@ -451,24 +513,57 @@ impl DirectPlan {
     /// ones their prompts are read in, if there are any.
     // TODO(proof #1217): Each lane owns a complete, disjoint
     // cache for this layer, including the padding of its last KV chunk.
+    #[cfg(test)]
     pub(crate) fn check_keys(&self, keys: &[Span]) -> Result<(), String> {
+        let pairs: Vec<(Span, Option<Span>)> = keys.iter().map(|&s| (s, None)).collect();
+        self.check_key_spans(&pairs)
+    }
+
+    /// Like [`Self::check_keys`], carrying the optional per-row BF16 step scale span for packed
+    /// 8-bit key rows (`TapModel::kstep_name.is_some()`).
+    // TODO(proof #1217): Every key-row span and packed step-scale span is 4-byte aligned,
+    // inside device range, sized for the chunk-rounded context, and pairwise disjoint.
+    pub(crate) fn check_key_spans(&self, keys: &[(Span, Option<Span>)]) -> Result<(), String> {
         let count = if self.radar.is_some() { self.lanes } else { 0 };
         let staging = u64::from(count > 1);
         if !(count..=count + staging).contains(&(keys.len() as u64)) {
             return Err("wrong Direct NIC key-cache count".into());
         }
-        for (i, &key) in keys.iter().enumerate() {
-            let m = &self.model;
-            let bytes = self.max_ctx.next_multiple_of(m.kv_chunk)
-                * m.nkv
-                * m.dh
-                * kv_cache::elem_bytes(m.kv_dtype);
-            if !wire::in_device_range(key.address(), key.bytes())
-                || key.bytes() != bytes
-                || !key.address().is_multiple_of(4)
-                || keys[..i].iter().any(|&other| other.overlaps(key))
+        if count == 0 {
+            return Ok(());
+        }
+        let m = &self.model;
+        let packed = m.kstep_name.is_some();
+        let positions = self.max_ctx.div_ceil(m.kv_chunk).checked_mul(m.kv_chunk)
+            .ok_or("Direct NIC key cache position overflow")?;
+        let key_elem = if packed { 1 } else { kv_cache::elem_bytes(m.kv_dtype) };
+        let slices = positions.checked_mul(m.nkv).ok_or("Direct NIC key cache row count overflow")?;
+        let row_bytes = slices.checked_mul(m.dh).and_then(|n| n.checked_mul(key_elem))
+            .ok_or("Direct NIC key cache size overflow")?;
+        let step_bytes = slices.checked_mul(2).ok_or("Direct NIC key step cache size overflow")?;
+        let mut seen: Vec<Span> = Vec::with_capacity(keys.len() * if packed { 2 } else { 1 });
+        let mut check_span = |span: Span, want: u64, what: &str, i: usize| -> Result<(), String> {
+            if !wire::in_device_range(span.address(), span.bytes())
+                || span.bytes() != want
+                || !span.address().is_multiple_of(4)
+                || seen.iter().any(|&other| other.overlaps(span))
             {
-                return Err(format!("invalid Direct NIC key cache {i} of {count} lanes"));
+                return Err(format!("invalid Direct NIC {what} {i} of {count} lanes"));
+            }
+            seen.push(span);
+            Ok(())
+        };
+        for (i, &(rows, steps)) in keys.iter().enumerate() {
+            check_span(rows, row_bytes, "key cache", i)?;
+            match (packed, steps) {
+                (true, Some(step_span)) => check_span(step_span, step_bytes, "key step cache", i)?,
+                (true, None) => {
+                    return Err(format!("missing Direct NIC packed key steps {i} of {count} lanes"));
+                }
+                (false, Some(_)) => {
+                    return Err(format!("unexpected Direct NIC packed key steps {i} of {count} lanes"));
+                }
+                (false, None) => {}
             }
         }
         Ok(())
@@ -481,29 +576,44 @@ impl DirectPlan {
         &self,
         session: &mut DagSession,
         verified: &VerifiedArcs,
-        keys: &[View],
+        keys: &[KeyViews],
         observes: bool,
     ) -> Result<c_int, String> {
-        verified.take(self.radar.is_some(), self.probes.is_some(), observes)?;
-        self.check_keys(&keys.iter().map(|v| v.1).collect::<Vec<_>>())?;
+        verified.take(
+            self.radar.is_some(),
+            self.required_radar_caps(),
+            self.probes.is_some(),
+            observes,
+        )?;
+        let spans: Vec<(Span, Option<Span>)> = keys
+            .iter()
+            .map(|k| (k.rows.1, k.steps.map(|s| s.1)))
+            .collect();
+        self.check_key_spans(&spans)?;
         // (a bind that this refuses reads nothing)
         let fd = crate::nic::cores::find_device_fd()
             .ok_or("Direct NIC taps require exactly one open accelerator")?;
-        own_keys(session, keys.iter().copied())?;
+        own_keys(session, keys.iter().flat_map(|k| key_planes(*k)))?;
         Ok(fd)
     }
 
     /// Allocates the workspace and uploads the probes' weights.
-    fn place(&self, session: &mut DagSession, keys: &[View]) -> Result<Placed, String> {
+    fn place(&self, session: &mut DagSession, keys: &[KeyViews]) -> Result<Placed, String> {
         let buffer = session
             .alloc_hbm(self.workspace_hbm_bytes())
             .map_err(|e| e.to_string())?;
         let window = self.layout.window(buffer.span())?;
-        if keys.iter().any(|k| k.1.overlaps(buffer.span())) {
+        if keys.iter().any(|k| {
+            k.rows.1.overlaps(buffer.span())
+                || k.steps.is_some_and(|s| s.1.overlaps(buffer.span()))
+        }) {
             return Err("Direct NIC key cache aliases workspace".into());
         }
         let offset = window.address() - buffer.address();
-        let mut caches = keys.iter().map(|(_, s)| (s.address(), s.bytes()).into());
+        let mut caches = keys.iter().map(|k| KeyCache {
+            rows: (k.rows.1.address(), k.rows.1.bytes()),
+            steps: k.steps.map(|(_, s)| (s.address(), s.bytes())),
+        });
         let kcaches = caches.by_ref().take(self.lanes as usize).collect();
         let radar = self.radar.map(|pick| RadarGeometry {
             layer: pick.unit,
@@ -566,7 +676,7 @@ impl DirectPlan {
         self,
         session: &mut DagSession,
         verified: &VerifiedArcs,
-        keys: &[View],
+        keys: &[KeyViews],
         source: Option<observer::Source>,
     ) -> Result<DirectTaps, String> {
         if source.is_some() != self.observe {
@@ -605,6 +715,7 @@ impl DirectPlan {
         let placed = self.place(session, keys)?;
         if let Some(geo) = placed.radar {
             let mut link = DirectLink::open(fd, fw::ARC_RADAR, fw::ROLE_RADAR)?;
+            check_live_radar_caps(&geo.setup.shape, link.0.caps())?;
             geo.setup.configure(&mut link.0)?;
             active.radar = Some((link, geo));
         }
@@ -617,6 +728,35 @@ impl DirectPlan {
         active.workspace = Some(placed.workspace);
         Ok(active)
     }
+}
+
+/// Capabilities (`fw::CAP_RADAR_*`) required on the live radar core for `shape`.
+pub(super) fn shape_radar_caps(shape: &RadarShape) -> u32 {
+    let mut caps = 0;
+    if shape.pos > fw::DEF_CHUNK_POS {
+        caps |= fw::CAP_RADAR_WIDE;
+    }
+    if shape.packed {
+        caps |= fw::CAP_RADAR_PACKED;
+    }
+    caps
+}
+
+/// Verifies that the live radar core's `block::CAPS` advertises every capability required by
+/// `shape`, failing closed before sending `REQ_RADAR_CONFIG`.
+// TODO(proof #1217): no `REQ_RADAR_CONFIG` with `pos > DEF_CHUNK_POS` or `packed` is sent
+// to a live ARC whose `block::CAPS` lacks the corresponding `CAP_RADAR_*` bit.
+pub(super) fn check_live_radar_caps(shape: &RadarShape, live_caps: u32) -> Result<(), String> {
+    let need = shape_radar_caps(shape);
+    if live_caps & need != need {
+        return Err(format!(
+            "Direct NIC ARC {} reports radar capabilities {live_caps:#x}, below required {need:#x} (chunk={}, packed={})",
+            fw::ARC_RADAR,
+            shape.pos,
+            shape.packed,
+        ));
+    }
+    Ok(())
 }
 
 /// What the readers of a load work with, in place.
@@ -790,7 +930,7 @@ pub(crate) struct DirectTaps {
     workspace: Option<Workspace>,
     layout: Layout,
     lanes: Vec<Lane>,
-    keys: Vec<View>,
+    keys: Vec<KeyViews>,
     max_ctx: u64,
     failed: bool,
     /// The last staged step of an owner that publishes beside its next
@@ -827,6 +967,11 @@ const PATIENCE: u32 = 8;
 // TODO(proof #1217): a waiting chunk is summed up within PATIENCE steps.
 fn fits_beside(elapsed: Duration, b: &Beside) -> bool {
     b.waited >= PATIENCE || elapsed + b.chunk <= b.step
+}
+
+/// The radar reads both planes when a packed cache includes step scales.
+fn key_planes(key: KeyViews) -> impl Iterator<Item = View> {
+    std::iter::once(key.rows).chain(key.steps)
 }
 
 fn core_us(cycles: u32) -> Result<f32, String> {
@@ -918,14 +1063,17 @@ fn check_plane(
     plane: Option<View>,
     row_bytes: u64,
     trows: u64,
-    keys: &[View],
+    keys: &[KeyViews],
 ) -> Result<(), String> {
     match plane {
         None if row_bytes == 0 => Ok(()),
         Some((buffer, span))
             if span.bytes() == row_bytes * trows
                 && buffer.span().contains(span)
-                && keys.iter().all(|k| !span.overlaps(k.1)) =>
+                && keys.iter().all(|k| {
+                    !span.overlaps(k.rows.1)
+                        && !k.steps.is_some_and(|s| span.overlaps(s.1))
+                }) =>
         {
             Ok(())
         }
@@ -1023,10 +1171,7 @@ impl DirectTaps {
             return Ok(None);
         }
         if range.start == 0 {
-            let (buffer, span) = self.keys[lane];
-            session
-                .download_range(buffer, span.address() - buffer.address(), 4)
-                .map_err(|e| e.to_string())?;
+            own_keys(session, key_planes(self.keys[lane]))?;
         }
         Ok(Some(move || {
             let (link, geo) = self.radar.as_mut().ok_or("missing Direct radar link")?;
@@ -1062,8 +1207,7 @@ impl DirectTaps {
         b.rows = rows;
         if self.keys_wait(tile) && self.lanes[0].summarised == 0 {
             // (the SDK checks the session of the whole handle before a core gets its addresses)
-            let (buffer, span) = self.keys[0];
-            session.download_range(buffer, span.address() - buffer.address(), 4).map_err(|e| e.to_string())?;
+            own_keys(session, key_planes(self.keys[0]))?;
         }
         Ok(())
     }
@@ -1270,10 +1414,7 @@ impl DirectTaps {
                 if lane.summarised == 0 {
                     // Let the SDK verify the session ID of the complete HBM
                     // handle before giving the NIC any of its key addresses.
-                    let (buffer, span) = self.keys[s.lane];
-                    session
-                        .download_range(buffer, span.address() - buffer.address(), 4)
-                        .map_err(|e| e.to_string())?;
+                    own_keys(session, key_planes(self.keys[s.lane]))?;
                 }
                 if self.beside.is_none() {
                     let range = completed_range(lane.summarised, s.valid, geo.chunk_tokens, per)?;
