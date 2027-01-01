@@ -434,7 +434,7 @@ fn refuse_front(front: &DirectFront) -> ! {
 /// Single-model Direct loads with NIC taps require the engine's parsed profile flag before
 /// global setup or model loading.
 pub fn check_tap_profile(engine: DirectEngine, front: &DirectFront, q4_profile: bool, stock_profile: bool) {
-    if front.taps() {
+    if front.asks_taps() {
         let (profile, needs) = if engine == DirectEngine::Qwen4 {
             (q4_profile, "--q4-direct-nic <dir> and --q4-direct-plan token")
         } else {

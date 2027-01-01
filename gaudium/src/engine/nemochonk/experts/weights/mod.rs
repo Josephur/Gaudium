@@ -60,12 +60,9 @@ pub use upload::{
 };
 pub(crate) use upload::{
     upload_bf16_tensor, upload_f32_vector, upload_linear_bf16, upload_linear_fp8,
-    upload_tensor_raw, widen_bf16_to_f32_bytes,
+    widen_bf16_to_f32_bytes,
 };
-pub use upload_v2::{
-    upload_moe_block_weights_v2, upload_mtp_moe_weights, upload_mtp_moe_weights_checked,
-    upload_mtp_moe_weights_v2,
-};
+pub use upload_v2::upload_moe_block_weights_v2;
 pub(crate) use upload_v2::upload_mxfp4_pool;
 pub use enqueue::{upload_dense_ffn_weights, upload_head_weights};
 #[allow(unused_imports)]

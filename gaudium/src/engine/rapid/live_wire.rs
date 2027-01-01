@@ -8,6 +8,20 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Live controls and trials may override the workload count for one arm.
+pub(super) fn request_samples(req: &JsonValue, default: usize) -> Result<usize, String> {
+    match req.get("samples") {
+        Some(v) => {
+            let n = v.as_u64().ok_or("samples must be an integer")?;
+            if !(2..=20).contains(&n) {
+                return Err("samples must be in 2..=20".into());
+            }
+            Ok(n as usize)
+        }
+        None => Ok(default),
+    }
+}
+
 /// Queue return code signalling a clean yield to a waiting higher-priority job.
 pub(super) const QUEUE_YIELD: i32 = 75;
 /// Maximum JSON request line accepted on the live Unix socket (64 KiB).

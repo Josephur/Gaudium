@@ -421,7 +421,7 @@ mod tests {
         }
     }
 
-    // today's values of the idle rules (the laws bound them; these pin the chosen formula)
+    // Pin the current formula for idle time.
     #[test]
     fn idle_rules_today() {
         let l = IdleLimits {

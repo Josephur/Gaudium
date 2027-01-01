@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn a_worker_without_a_card_lends_nothing_and_is_taken_back() {
-        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut child = gaudium_both::process::Command::new("sleep").arg("30").spawn().unwrap();
         offer(child.id());
         let e = borrow(1).err().unwrap();
         assert!(e.contains("no card open"), "{e}");

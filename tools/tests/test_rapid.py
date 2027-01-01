@@ -963,6 +963,9 @@ sys.stdin.readline()
         shown = run("report",path)
         self.assertIn("Engine settings: "+line.replace("\t",", ")+"\n",shown)
         self.assertIn("Control: the engine's own program.",shown)
+        flash = "RAPID\tformats\texperts=fp8-v2\tkv=bf16\tserved=flash-mtp-wide-tiles\n"
+        path.write_text(told.replace("RAPID\tmemory",flash+"RAPID\tmemory"))
+        self.assert_flash_round_control(run("report",path))
         path.write_text(log())  # an older runner names neither
         shown = run("report",path)
         self.assertNotIn("Engine settings",shown)
@@ -979,6 +982,15 @@ sys.stdin.readline()
         for other in (line.replace("chain=1","chain=0"),line+"\tmoe-sram=1"):
             for args in ((other,None),(None,other)):
                 with self.assertRaisesRegex(ValueError,"other engine settings"):captures.same_settings({"settings":line},*args)
+
+    def assert_flash_round_control(self, shown):
+        # Check the round itself, independently of the preflight banner.
+        notes = [s for s in shown.splitlines() if s.startswith("  The Rapid control omits MTP")]
+        self.assertEqual(len(notes),1,shown)
+        note = notes[0]
+        self.assertIn("128 MiB common area",note)
+        self.assertIn("Four-card serving keeps MTP resident",note)
+        self.assertIn("from 1,024 to 4,096 rows above 65,536 unread tokens",note)
 
     def test_a_candidate_equal_to_the_control_is_named_and_not_timed(self):
         raw = log().replace("256\t1\n","256\t2\n")
@@ -1196,6 +1208,20 @@ sys.stdin.readline()
         self.assertIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
         self.assertIn("GAUDIUM_NEMO_WIDE_COMMANDS=0",shown)
         self.assertIn("Formats of this load, as the engine resolved them: weights bf16, kv bf16.",shown)
+        # Four-card Flash: distinguish Rapid's trunk-only run omitting MTP, served MTP-disabled Flash
+        # with resident last-rank MTP in the 128 MiB common area, and eligible active-MTP Flash choosing
+        # the 224 MiB wide area at load time (with K=0 requests using the same plan as K=3).
+        path.write_text(raw.replace("\tkv=bf16\n","\tkv=bf16\tserved=flash-mtp-wide-tiles\n"))
+        shown = run("report",path)
+        self.assertIn("RAPID OMITTED THE MTP BLOCK AND RAN TRUNK-ONLY IN THE 128 MIB COMMON COMMAND AREA (1,024-ROW TILES).",shown)
+        self.assertIn("always keeps the MTP block resident on the last rank (different last-rank memory and placement inputs)",shown)
+        self.assertIn("a K=0 request on that active-MTP load uses the very same plan as K=3",shown)
+        self.assert_flash_round_control(shown)
+        self.assertNotIn("THE CONTROL IS NOT THE PROGRAM THE ENGINE SERVES BY ITSELF.",shown)
+        flash_plan = run("plan","prefill","--model","flash","--count","2")
+        self.assertIn("Flash in Rapid omits the MTP block and runs trunk-only in the 128 MiB common command area",flash_plan)
+        self.assertIn("keeps MTP resident on the last rank (different last-rank memory and placement inputs)",flash_plan)
+        self.assertIn("a K=0 request on that active-MTP load uses the very same plan as K=3",flash_plan)
         # Programs of a candidate that took turns on the card: its time includes preparing them again, so no speed is printed.
         path.write_text(raw.replace("RAPID\tcomplete","RAPID\tnote\ttook-turns\t3\nRAPID\tcomplete"))
         shown = run("report",path)
@@ -1732,8 +1758,10 @@ sys.stdin.readline()
         self.assertIn("[G2-001]", full)
         recent = run("facts", "--recent", "3")
         self.assertEqual(len(recent.strip().splitlines()), 3)
-        verified = json.loads(run("facts", "--state", "verified", "--json"))
-        self.assertEqual(len(verified), len(entries))
+        for state in facts.STATES:
+            with self.subTest(state=state):
+                filtered = json.loads(run("facts", "--state", state, "--json"))
+                self.assertEqual(filtered, [e for e in entries if e["state"] == state])
         banner = facts.startup_banner(doc, recent=3)
         self.assertIn(str(doc), banner)
         self.assertIn(entries[-1]["id"], banner)
@@ -1804,6 +1832,14 @@ sys.stdin.readline()
         parsed = facts.load_entries(scratch)
         self.assertEqual(len(parsed), 26)
         self.assertEqual([e["num"] for e in parsed], list(range(1, 27)))
+        # Exercise every filter even when the tracked guide has only verified entries.
+        run("facts", "add", "--path", scratch, "--title", "Rejected hypothesis", "--fact", "Guess",
+            "--guidance", "Keep the control", "--numbers", "none", "--evidence", "D",
+            "--source", "counterexample", "--state", "disproved")
+        for state, expected in (("suspected", [1]), ("verified", list(range(2, 27))), ("disproved", [27])):
+            with self.subTest(scratch_state=state):
+                filtered = json.loads(run("facts", "--path", scratch, "--state", state, "--json"))
+                self.assertEqual([e["num"] for e in filtered], expected)
         self.assertEqual(list(self.temp.glob("*.tmp")), [])
 
     def test_live_kernel_provenance_recorded_in_reply_and_ledger(self):
@@ -3873,6 +3909,72 @@ sys.stdin.readline()
         self.assertEqual(len(qwen4_items), 20)
         err_base = run("init", "prefill", "--model", "gemma4", "--baseline", '{"prefill":{"chain":true}}', success=False)
         self.assertIn("Remove --baseline", err_base)
+
+    def test_cli_ergonomics_orders_str_control_samples_and_try_flags(self):
+        import socket
+        import threading
+
+        # 1. orders.graphs() and captures.unpack() accept str paths as well as Path (#1408).
+        body = "M10;V20,0"
+        key = orders.sha(body.encode())
+        gfile = self.temp / "graphs.tsv"
+        gfile.write_text(f"{key}\t1\t{body}\n")
+        self.assertIn(key, orders.graphs(str(gfile)))
+        self.assertEqual(captures.unpack(str(gfile))[1], f"{key}\t1\t{body}\n")
+
+        # 2. parse_kernel_arg accepts TARGET=PATH and TARGET:PATH.
+        obj = self.temp / "sample.o"
+        obj.write_bytes(elf(code=b"K" * 64))
+        self.assertEqual(live.parse_kernel_arg(f"nc_relu2_gaudi2.o={obj}"), ("nc_relu2_gaudi2.o", obj.resolve()))
+        self.assertEqual(live.parse_kernel_arg(f"nc_relu2_gaudi2.o:{obj}"), ("nc_relu2_gaudi2.o", obj.resolve()))
+
+        # 3. live try with --phase/--prefix/--rows prints actionable hint pointing to live workload.
+        for bad_flag in (["--phase", "prefill"], ["--prefix", "65536"], ["--rows", "1024"]):
+            err = run("live", "try", self.temp / "unused.sock", "cand-1", *bad_flag, success=False)
+            self.assertIn("live workload", err)
+
+        # 4. live control --samples N and live try positional ID + -k TARGET=PATH work over socket.
+        sock_path = self.temp / "ergo.sock"
+        seen = []
+        def serve():
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(5.0)
+            try:
+                for _ in range(2):
+                    conn, _ = srv.accept()
+                    with conn:
+                        req = json.loads(conn.recv(65536).decode("utf-8").strip())
+                        seen.append(req)
+                        if req.get("cmd") == "control":
+                            rep = {"ok": True, "cmd": "control", "exact": True, "samples": req.get("samples", 5)}
+                        else:
+                            rep = {"ok": True, "cmd": "try", "id": req["id"], "status": "ok", "exact": True}
+                        conn.sendall((json.dumps(rep) + "\n").encode("utf-8"))
+            finally:
+                srv.close()
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        for _ in range(50):
+            if sock_path.exists():
+                break
+            time.sleep(0.02)
+        ctrl = json.loads(run("live", "control", sock_path, "--samples", "7"))
+        self.assertEqual((ctrl["ok"], ctrl["samples"]), (True, 7))
+        self.assertEqual(seen[0], {"cmd": "control", "samples": 7})
+
+        tried = json.loads(run("live", "try", sock_path, "pos-id-1", "-k", f"nc_relu2_gaudi2.o={obj}"))
+        t.join(timeout=3.0)
+        self.assertEqual((tried["ok"], tried["id"]), (True, "pos-id-1"))
+        self.assertEqual(seen[1]["id"], "pos-id-1")
+        self.assertEqual(seen[1]["kernels"][0]["target"], "nc_relu2_gaudi2.o")
+
+        # Out-of-range --samples on live control is refused locally.
+        self.assertIn("samples", run("live", "control", sock_path, "--samples", "1", success=False))
+        # Conflicting positional and --id is refused.
+        self.assertIn("conflicting", run("live", "try", sock_path, "a", "--id", "b", success=False))
 
 
 if __name__ == "__main__":

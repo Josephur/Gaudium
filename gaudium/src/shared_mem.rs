@@ -297,7 +297,7 @@ mod tests {
         let (path, fd, _) = parts(&place).unwrap();
         let read = |path: &str, passed: bool| {
             let mut c = Command::new("head");
-            c.args(["-c", "4", path]).stderr(std::process::Stdio::null());
+            c.args(["-c", "4", path]).stderr(gaudium_base::process::Stdio::null());
             if passed {
                 pass(&mut c, &place);
             }

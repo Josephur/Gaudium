@@ -97,9 +97,9 @@ Rules:
 - **Evidence:** A
 - **Date:** 2026-12-30
 - **Fact:** Gaudi 2 provides 48 MiB (50,331,648 B) of shared software-managed on-die SRAM accessible by MME, TPC, eDMA, and NICs, with no hardware-coherent L1/L2 data cache across engines. Each TPC core has only private local memories (SLM/VLM) and a private non-coherent L0 cache, with 256 B global vector access granularity (~1 vector every 4 cycles avg per TPC). Placing the TPC barrier kernel in HBM (`full-sram.json`) exposes the entire 48 MiB (instead of losing the top 2 KiB reserved by stock SCAL). On HL-225, single-use HBM→SRAM eDMA staging loses to direct HBM reads, while double-buffered SRAM reuse of repeated tiles wins substantially.
-- **What to do:** Read weights directly from HBM when used once per step; stage weights, conv halos, attention panels, diffusion latents, or audio frames in the 48 MiB SRAM with double-buffered eDMA banks only when each staged tile is reused multiple times across MME/TPC passes.
-- **Numbers:** 48 MiB (50,331,648 B) full usable SRAM; 2,450 GB/s HBM2e spec vs >10 TB/s SRAM whitepaper spec; 256 B TPC global access granularity (1 vector / 4 cycles avg); HL-225 card measurements: single-use eDMA staging loses to direct HBM, while 17–19× reused weights in two-bank SRAM save 10.71–11.75% including copy time.
-- **Source:** Intel Gaudi 2 Whitepaper; `habana-docs` v1.24.0 `Processor_Architectural_Overview.html` (B); G2CFirm `docs/DIRECT_SCAL_SRAM_PLACEMENT.md` and `docs/STOCK_PARITY.md` #76 (A).
+- **What to do:** Check the SRAM size reported by the runtime before laying out buffers. Use the returned limit once, since it already accounts for the barrier. Read weights directly from HBM when used once per step; stage weights, conv halos, attention panels, diffusion latents, or audio frames in the 48 MiB SRAM with double-buffered eDMA banks only when each staged tile is reused multiple times across MME/TPC passes.
+- **Numbers:** With a 48 MiB physical pool, the runtime reports 50,331,648 B with the barrier in HBM or 50,329,600 B with it in SRAM. 2,450 GB/s HBM2e spec vs >10 TB/s SRAM whitepaper spec; 256 B TPC global access granularity (1 vector / 4 cycles avg); HL-225 card measurements: single-use eDMA staging loses to direct HBM, while 17–19× reused weights in two-bank SRAM save 10.71–11.75% including copy time.
+- **Source:** Gaudi 2 SCAL at `6de1f66a`, `scal/include/scal.h` (`SCAL_RESERVED_SRAM_SIZE_H6`) and `scal/src/platform/gaudi2/scal_init_gaudi2.cpp` (`getSRAMSize`, `loadTPCNopKernel`) (B). Intel Gaudi 2 Whitepaper; `habana-docs` v1.24.0 `Processor_Architectural_Overview.html` (B); G2CFirm `docs/DIRECT_SCAL_SRAM_PLACEMENT.md` and `docs/STOCK_PARITY.md` #76 (A).
 
 ### [G2-010] eDMA (5 compute + 3 network) vs PDMA (2 PCIe): 5D strided copy, transpose, and memset
 - **Category:** memory
@@ -376,3 +376,57 @@ Rules:
 - **What to do:** Audit packed-decode cohort histograms (`lanes=2` vs `lanes=4`) under staggered multi-slot prefill rather than assuming steady-state max width is reached. As a candidate scheduler design (inference (D), not yet measured against a matched 4-lane cohort run), preserve intact cohorts during steady state and retirement (`cohort_count <= S`) to avoid cold recompile churn while coalescing under-sized sticky groups (`width < min(max_width, ceil(live / S))`) when `live` grows and under-sized groups push total cohorts above pipeline depth `S`; verify any throughput or memory-traffic gain with matched card counters.
 - **Numbers:** Four HL-225 cards (NemoChonk Flash `e7659f5a5bb9`, `S = 4`, `max_width = 4`, `8,192`-token prompts, `96` generated tokens/slot) (A): at 16 concurrent slots, staggered prefill (`~189 ms` per 1,024-token Stage-0 tile) produced `1,896` Stage-0 `lanes=2` packed decode launches across `K=3` and `K=0` (`1,395` `R=2` + `1` `R=5` + `11` `R=6` + `489` `R=8` = `1,896`), `2` `lanes=3` launches (`1` `R=9` + `1` `R=12`), `0` `lanes=4` launches, and `493` Stage-3 `M=2` (`0` `M=4`) batched MTP launches. Aggregate warm writing throughput at 16 slots was `71.1 tok/s` (median `335.75 ms/step`, `K=3`) vs `117.6 tok/s` (median `106.69 ms/step`, `-39.5%`) at 8 slots, and `99.6 tok/s` (`K=0`) vs `127.4 tok/s` (`-21.8%`) at 8 slots.
 - **Source:** Four-card HL-225 NemoChonk Flash (`e7659f5a5bb9`) Direct-SCAL measurements (A), [issue #1507](https://github.com/Josephur/Gaudium/issues/1507).
+
+
+### [G2-037] BF16 readouts and the last vector of a vocabulary
+- **Category:** tpc-isa
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-31
+- **Fact:** A TPC `bfloat128` holds 128 BF16 elements. A kernel that processes `width / 128` whole vectors skips the final `width % 128` elements unless it handles them separately.
+- **What to do:** At bring-up, divide the vocabulary and hidden widths by 128 and check each remainder. Round the output of `Gemm::bf16_long_nk` up with checked arithmetic. Keep the true token count through argmax, sampling, candidate lists and host reads. A zero score in a padded column beats every negative score. Test with the winner in the last valid lane and larger values in the padding. `ga_argmax_gaudi2.c` masks the remainder. Check the whole-vector loops in `samp_gaudi2.c` and `direct_row_list_gaudi2.c` separately.
+- **Numbers:** 256 bytes per vector. A row of 129 scores needs two vectors and has 127 padding positions.
+- **Source:** Intel [TPC C supported data types](https://docs.habana.ai/en/latest/TPC/TPC_C_Language_Spec/Supported_Data_Types.html), built-in vectors (B). Consumers in `kernels/tpc/` and `packed_columns` in G2CFirm-SDK `0b5d0ef` (`crates/g2cf-mme-desc/src/geometry.rs`).
+
+
+### [G2-038] Tensor bounds and mask destinations
+- **Category:** memory
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-31
+- **Fact:** The descriptor determines the bounds of a tensor load (G2-013). Padding inside those bounds is ordinary data. A reader that supports a row pitch can see only the valid prefix of each row without copying the scores. The kernel must honor the logical width and handle the final partial vector.
+- **What to do:** For `r > 1` rows of `n` valid elements stored `p >= n` elements apart, use size `[n, r]` and stride `[1, p]` where the launch contract allows it. Use stride zero for a singleton outer dimension. Check the span and reject overflow. Mask invalid lanes before a reduction even if the configured padding is zero. If a separate masking pass is necessary, write to a distinct output. The SDK forbids overwriting data read by that operation. To reuse earlier views, declare the span and fully overwrite each overlapping view. Its producer must be an ancestor in the graph.
+- **Numbers:** Two rows of 129 scores at pitch 256 span `(2 - 1) × 256 + 129 = 385` elements. Row two starts at element 256. A dense reshape to width 129 would read the 127 padded elements of row one as data.
+- **Source:** Intel [TPC programming model](https://docs.habana.ai/en/latest/TPC/TPC_User_Guide/TPC_Programming_Model.html), tensor access (B). G2CFirm-SDK `0b5d0ef`, `crates/g2cf-exec/src/tpc/launch.rs` (`footprint`) and `crates/g2cf-exec/src/packets/dag/validate.rs` (`check_reuse`). See `kernels/tpc/ga_argmax_gaudi2.c` for a reader using `get_dim_size`. This describes a layout contract. Verify each reader on the card.
+
+
+### [G2-039] Adding negative zero can change valid BF16 scores
+- **Category:** correctness
+- **State:** verified
+- **Evidence:** A
+- **Date:** 2026-12-31
+- **Fact:** A Gaudi 2 TPC pass that loaded BF16 values, added negative zero and stored BF16 changed every tested subnormal. For example, `0x0001` became `0x0000`. Normal values, both signed zeros and infinities kept their bits. NaNs stayed NaN. The test did not isolate the load, arithmetic or store, or cover FP32.
+- **What to do:** When valid logits must retain their bits, bound each reader to the valid width (G2-037 and G2-038) or test a bit-preserving copy or selection. Check raw bits including subnormals and signed zeros. Measure any extra pass on the actual shape, even when the padding is small.
+- **Numbers:** One card, 248,192 BF16 elements per row. With one row, 1,016 of 1,016 subnormals changed and 246,248 normals matched. With 16 rows, 15,494 of 15,494 subnormals changed and 3,939,584 normals matched. The extra pass took 127 µs and 137 µs respectively, measured from the difference between sequences of 40 and 8 passes divided by 32 (best of three for each sequence). These timings include the kernel work.
+- **Source:** [Card comparison in #1587](https://github.com/Josephur/Gaudium/issues/1587), `direct_df_add_gaudi2.c` with `0x8000` on valid entries. Test at `430cf6b99`, `gaudium/src/engine/qwen3/direct/tail_card.rs`, timing helper in `gaudium/src/engine/direct_vit/card_tests.rs`.
+
+
+### [G2-040] Rejected assumption about padding with a finite negative score
+- **Category:** correctness
+- **State:** disproved
+- **Evidence:** D
+- **Date:** 2026-12-31
+- **Fact:** The assumption that a finite negative score alone excludes a padded token at every accepted temperature fails even with just one real token. At high temperature the scaled scores can be closer than the sampling noise. At low temperature a finite inverse temperature can still overflow an FP32 product.
+- **What to do:** Exclude padded indices from the candidate set before normalization, ranking and sampling. Test the largest and smallest accepted temperatures with filters disabled, and verify that token IDs and reported probabilities cover only real tokens.
+- **Numbers:** For a real score of zero, BF16 `0xf14a` (about −1.00026 × 10³⁰) divided by 10³⁵ gives about −10⁻⁵. A noise advantage of 0.01 lets the padded position win if both positions remain eligible. Dividing the same BF16 value by 10⁻¹⁰ exceeds the finite FP32 range.
+- **Source:** Host arithmetic counterexample for `(logit - max) * invT` in `kernels/tpc/samp_gaudi2.c` and `temperature_taken` in `gaudium/src/server/sampling_fields.rs` (#1569).
+
+### [G2-041] An ARC table must fit its HBM window
+- **Category:** memory
+- **State:** verified
+- **Evidence:** B
+- **Date:** 2026-12-31
+- **Fact:** An engine descriptor can hold a 64-bit device address. A Gaudi 2 ARC uses a 32-bit address with a four-bit region number. The MME indirection table reader maps one 256 MiB HBM window through region 6 (`0x6000_0000`). A valid allocation in HBM can cross that window and fail validation.
+- **What to do:** Check the address prefix, entry count and alignment with the SDK validator. For the window check, compute `offset = address & 0x0fff_ffff` and the byte length of the entire table with checked arithmetic. Require `length <= 0x1000_0000 - offset`. If it crosses the end, move the table to an aligned span that fits. Keep its window mapping stable until the ARC finishes reading it. Apply this limit only to objects read through this window.
+- **Numbers:** At offset `0x0fff_ffe0`, a single 32-byte entry ends exactly at the boundary and fits. Two such entries would cross the boundary by 32 bytes.
+- **Source:** [Gaudi 2 ARC region definitions](https://codebrowser.dev/linux/linux/drivers/accel/habanalabs/include/gaudi2/arc/gaudi2_arc_common_packets.h.html#139) (`arc_regions_t`, B). G2CFirm-SDK `0b5d0ef`, `crates/g2cf-proto/src/mme_indirect.rs`, `validate_hbm_table_window` and `validate_hbm_table_window_bounds_and_prefix`.

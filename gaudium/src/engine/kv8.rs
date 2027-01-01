@@ -260,7 +260,7 @@ mod tests {
         }
     }
 
-    /// The rows of a prefill tile, pinned here (the law only bounds an FP8 tile by a BF16 one).
+    /// Pin the prefill row count and keep the FP8 tile within the BF16 tile size.
     #[test]
     fn a_tile_has_the_same_rows_for_either_cache() {
         const MAX: u64 = 512;
@@ -305,7 +305,7 @@ mod tests {
         for p in ["M_", "D0_", "L3", "Lx_", "G_", ""] {
             assert!(!is_trunk_prefix(p), "{p}");
         }
-        // today the trunk takes the configured dtype (a policy, pinned here, not a sealed law)
+        // today the trunk takes the configured dtype
         let f = spec_27b(KvDtype::KvFp8);
         assert_eq!(trunk_dtype(&f), KvDtype::KvFp8);
         assert_eq!(cache_dtype(&f, "L3_"), KvDtype::KvFp8);

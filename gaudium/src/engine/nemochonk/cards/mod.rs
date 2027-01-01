@@ -70,3 +70,9 @@ pub mod worker;
 pub mod wres_fused;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod window_fit;
+#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+pub(in crate::engine::nemochonk) mod window_fit_for_tests {
+    pub(in crate::engine::nemochonk) use super::window_fit::{
+        try_single_or_flush_with_tables, undone, PrepareError, ReclaimTarget,
+    };
+}

@@ -13,6 +13,7 @@ pub mod draft_head;
 pub mod draft_tokens;
 pub mod heap_table;
 pub mod lanes;
+pub mod lm_head;
 pub mod load_parts;
 pub mod nic_core;
 pub mod prefix_park;
@@ -21,6 +22,7 @@ pub mod radar;
 pub mod slabs;
 pub mod snapshot_mem;
 pub mod snapshot_slots;
+pub mod v2_moe_sram;
 
 /// A number, or that there is none, as `safety.rt` has it.
 #[repr(C)]

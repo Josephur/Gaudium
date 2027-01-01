@@ -15,6 +15,7 @@ pub(crate) mod draft_head;
 pub(crate) mod draft_tokens;
 pub(crate) mod heap_table;
 pub(crate) mod lanes;
+pub(crate) mod lm_head;
 pub(crate) mod load_parts;
 pub(crate) mod nic_core;
 pub(crate) mod prefix_park;
@@ -23,6 +24,7 @@ pub(crate) mod radar;
 pub(crate) mod slabs;
 pub(crate) mod snapshot_mem;
 pub(crate) mod snapshot_slots;
+pub(crate) mod v2_moe_sram;
 
 /// A number, or that there is none.
 #[repr(C)]

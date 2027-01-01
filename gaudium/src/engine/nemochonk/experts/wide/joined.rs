@@ -142,6 +142,7 @@ impl WideMoeSchedule {
             exec_class: MoeExecClass::Writing,
             live: None,
             v2: None,
+            v2_compact: None,
             route_table_offset: 0,
             routed_span: words,
             banks: resolve_banks(opts.storage, &plan, None)?,

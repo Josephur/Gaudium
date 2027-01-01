@@ -20,9 +20,9 @@ gaudium --mind-reader probes.json --generate --model <dir> --direct-nic <profile
 |---|---|
 | `--mind-reader <probes file>` | turn the mind reader on with this file's probes for every model it was made for (needs `--direct-nic`, or `--q4-direct-nic` for Qwen4); taken before the mode |
 | `--mind-reader <model id>=<probes file>` | give the model `<model id>` probes of its own (repeatable, once per id); a model with no file of its own takes the plain file, and with neither it has the mind reader off and `/props` says why |
-| `--mind-reader` or `--mind-reader auto` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below) |
-| `--mind-reader <model id>=auto` | the same for one model (repeatable; other models may name files) |
-| `--mind-reader <model id>=off` | leave the mind reader off for `<model id>` even when a plain file or `auto` is set |
+| `--mind-reader`, `--mind-reader auto`, or `--mind-reader on` | no file: every Direct-SCAL model makes its own probes at its first load and keeps them beside the model ("Automatic probes" below); `--mind-reader off` leaves the mind reader off by default so `<model id>=on` can select single models |
+| `--mind-reader <model id>=on` or `--mind-reader <model id>=auto` | turn the mind reader on for `<model id>` (with `on`, using the plain file when one fits and making its own probes otherwise; repeatable) |
+| `--mind-reader <model id>=off` | leave the mind reader off at start for `<model id>` even when a plain file, `on`, or `auto` is set; the **Features** tab on the model page can switch the mind reader on or off per model at any time |
 
 Probes belong to one checkpoint: a file's rows are as long as one model's hidden state, read after one of its
 layers. In a server of several models the plain file therefore serves the models it was made for, and the
@@ -268,9 +268,11 @@ same rows" scores an older file on the held-out rows of the calibration above it
 
 Nothing changes for a client that does not ask, also on a server with the mind reader on.
 
-- `/props` carries, inside `"insight"`, `"mind_reader": {"enabled": true, "layer": 59, "probes": [{"name":
-  "code", "title": "Code", "applies_to": "token", "what": "...", "held_out": {"rows": 5685, "accuracy": 0.9975,
-  "baseline": 0.7307, "auc": 1.0}}, ...]}`.
+- `/props` (and `/props?model=<id>`) carries each model's own state inside `"insight"`: when enabled,
+  `"mind_reader": {"enabled": true, "layer": 59, "probes": [{"name": "code", "title": "Code", "applies_to":
+  "token", "what": "...", "held_out": {"rows": 5685, "accuracy": 0.9975, "baseline": 0.7307, "auc": 1.0}}, ...]}`;
+  when turned off for that model at start or on the model page, `"mind_reader": {"enabled": false,
+  "unavailable": "<why>"}`.
 - A streamed chat request with `"gaudium_insight": true` gets, beside `timings`:
 
   ```json

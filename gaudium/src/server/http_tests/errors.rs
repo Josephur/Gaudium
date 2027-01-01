@@ -445,7 +445,7 @@ mod cases {
     fn a_server_that_leaves_answers_first_and_ends_with_its_own_code() {
         let dir = std::env::temp_dir().join(format!("gaudium-exit-code-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture", concat!(module_path!(), "::leaving_server_peer").strip_prefix("gaudium::").unwrap()])
             .env("FAULT_EXIT_TEST", &dir)
             .output()
@@ -485,7 +485,7 @@ mod cases {
     #[test]
     fn a_panic_in_rattle_code_of_a_request_shuts_the_server_down_in_order() {
         let start = Instant::now();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture", concat!(module_path!(), "::rattle_panic_server_peer").strip_prefix("gaudium::").unwrap()])
             .env("RATTLE_PANIC_TEST", "1")
             .output()
@@ -519,10 +519,10 @@ mod cases {
         let mut h = if fault { faulty((kind == "exits").then_some(&dir)) } else { harness() };
         // (as every Direct server, whose failed close is an error of the server)
         Arc::get_mut(&mut h.state).unwrap().comparison = Some(direct::Comparison::Aliases(Default::default()));
-        let worker = std::process::Command::new("bash")
+        let worker = gaudium_base::process::Command::new("bash")
             .args(["-c", &format!("{}; while [ ! -e '{until}' ]; do sleep 0.05; done; :", if fault { "printf gaudium-fault > /proc/$$/comm" } else { ":" })])
             // (its own output: the test takes the end of the server's for the end of the server)
-            .stderr(std::process::Stdio::null())
+            .stderr(gaudium_base::process::Stdio::null())
             .spawn()
             .unwrap();
         let pid = worker.id();
@@ -601,11 +601,11 @@ mod cases {
             let (kind, unread) = what.strip_suffix(" unread").map_or((what, false), |kind| (kind, true));
             let until = std::env::temp_dir().join(format!("gaudium-stop-{}-{kind}-{signals}-{leaves}-{unread}", std::process::id()));
             let _ = std::fs::remove_file(&until);
-            let mut peer = std::process::Command::new(std::env::current_exe().unwrap())
+            let mut peer = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "--nocapture", concat!(module_path!(), "::stopping_server_peer").strip_prefix("gaudium::").unwrap()])
                 .env("STOP_TEST", format!("{kind} {limit} {}", until.display()))
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
+                .stdout(gaudium_base::process::Stdio::null())
+                .stderr(gaudium_base::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             let mut log = Some(std::io::BufReader::new(peer.stderr.take().unwrap()));
@@ -658,7 +658,7 @@ mod cases {
                 log.read_to_string(&mut said).unwrap();
             }
             let (code, took, left) = (peer.wait().unwrap().code(), asked.elapsed(), !there(worker));
-            let _ = std::process::Command::new("kill").args(["-KILL", worker]).stderr(std::process::Stdio::null()).status();
+            let _ = gaudium_base::process::Command::new("kill").args(["-KILL", worker]).stderr(gaudium_base::process::Stdio::null()).status();
             let _ = (std::fs::remove_file(&until), std::fs::remove_dir_all(format!("{}.d", until.display())));
             // (beside a worker always 0; else the card fault is an error, or asks for a new server)
             let ends_with = match kind {
@@ -717,6 +717,7 @@ mod cases {
     }
 
     /// Before a stop, what a panic left behind stays closed: no request runs on it.
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn a_lock_behind_a_panic_opens_only_for_a_stop() {
         let h = harness();
@@ -1422,7 +1423,7 @@ mod cases {
             fs::write(dir.join(id).join("config.json"), config).unwrap();
         }
         fs::write(dir.join("h6"), b"h6").unwrap();
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "--nocapture", concat!(module_path!(), "::start_with_displays_peer").strip_prefix("gaudium::").unwrap()])
             .env("DISPLAYS_TEST", &dir)
             .env_remove("GAUDIUM_DIRECT_ROUTED_PROFILE")

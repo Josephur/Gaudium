@@ -158,6 +158,28 @@ impl DecodePackedCache {
         )
     }
 
+    pub(crate) fn make_room_matching_if_idle<C>(
+        &mut self,
+        flight: &SramFlightGuard,
+        matches: impl Fn(&CachedPackedWritingProgram) -> bool,
+        ctx: &mut C,
+        has_room: impl Fn(&C) -> bool,
+        mut release_one: impl FnMut(&mut C, CachedPackedWritingProgram),
+    ) -> Result<bool, String> {
+        let used = &mut self.used_command_pages;
+        self.inner.make_room_matching_if_idle(
+            flight,
+            &[],
+            |_, v| matches(v),
+            ctx,
+            has_room,
+            |c, old| {
+                *used = used.saturating_sub(old.command_pages);
+                release_one(c, old);
+            },
+        )
+    }
+
     pub(crate) fn release_all(&mut self, mut release_one: impl FnMut(CachedPackedWritingProgram)) {
         self.used_command_pages = 0;
         self.inner.release_all(|old| release_one(old));

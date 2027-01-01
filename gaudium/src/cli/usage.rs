@@ -337,7 +337,7 @@ pub(super) fn print_operator_reference() {
          \x20                       The full-attention layer whose keys and queries the radar reads\n\
          \x20                       (on Inkling 2: a global application of the looped trunk;\n\
          \x20                       default: the one nearest to four fifths of the depth)\n\
-         \x20 --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]\n\
+         \x20 --mind-reader [on | auto | off | <probes file> | <model id>=on|auto|off|<probes file>]\n\
          \x20                       Off by default. Needs a staged NIC profile:\n\
          \x20                       --direct-nic or --q4-direct-nic. One NIC core runs\n\
          \x20                       the file's linear probes on the hidden state of every generated\n\
@@ -351,11 +351,14 @@ pub(super) fn print_operator_reference() {
          \x20                       are not for, is handled the same way; graphs as for\n\
          \x20                       --context-radar), tokens and speed stay as they are. A plain file is\n\
          \x20                       for every model it was made for; <model id>=<file>\n\
-         \x20                       (repeatable, one per id) gives a model probes of its own, and a\n\
-         \x20                       model with neither has the mind reader off (/props says why).\n\
+         \x20                       (repeatable, one per id) gives a model probes of its own,\n\
+         \x20                       <model id>=on turns it on for that model (taking the plain file\n\
+         \x20                       when one fits, else auto), <model id>=off leaves it off at start,\n\
+         \x20                       and the model page can switch it on or off per model (/props\n\
+         \x20                       reports each model's state).\n\
          \x20                       A one-lane Direct model that the plain file does not fit, or\n\
          \x20                       that it was not calibrated for, runs as with auto. With no file, or with\n\
-         \x20                       auto, a Direct model makes its own probes the first time\n\
+         \x20                       on or auto, a Direct model makes its own probes the first time\n\
          \x20                       gaudium --serve loads it (at most 160 built-in prompts and\n\
          \x20                       300 s, before the load is ready; never inside a request) and\n\
          \x20                       keeps them in <model dir>-gaudium-pc/probes.json, keyed on the\n\
@@ -516,7 +519,8 @@ pub(super) fn print_operator_reference() {
          \x20 --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total\n\
          \x20                       of a model's --parallel slots, each of which gets an equal\n\
          \x20                       share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:\n\
-         \x20                       262144 per slot); an embedding model's input limit is not split\n\
+         \x20                       262144 per slot). A slot's share is also the longest input\n\
+         \x20                       of an embedding model\n\
          \x20 --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)\n\
          \x20                       and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is\n\
          \x20                       retired: it named the folder of compiled recipes.\n\
@@ -613,8 +617,10 @@ pub(super) fn print_operator_reference() {
          \x20                       Needs GAUDIUM_CARD_LAUNCH, and does not go with the card\n\
          \x20                       queue, embeddings or DFusion\n\
          \x20 --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for\n\
-         \x20                       generation, up to 64 for embedding models and on the Direct\n\
-         \x20                       engine; pass <id>=<N> for a\n\
+         \x20                       generation, up to 64 on the Direct engine; an embedding\n\
+         \x20                       model takes any number that the context and the card\n\
+         \x20                       memory allow, and joins the short texts of up to N\n\
+         \x20                       requests; pass <id>=<N> for a\n\
          \x20                       single model on mixed servers): each in a\n\
          \x20                       lane of its own (its own K/V rows, recurrent state and prefix\n\
          \x20                       reuse), the decoding lanes in each compatible group\n\
@@ -701,7 +707,7 @@ pub(super) fn print_operator_reference() {
          \x20                       one behind the turn before; then that whole conversation.\n\
          \x20                       /props counts both. A budget that does\n\
          \x20                       not fit in what is available is refused at start with the\n\
-         \x20                       numbers. While a model is loaded, 256 MiB of pinned transfer\n\
+         \x20                       numbers. While a model is loaded, 90 MiB of transfer\n\
          \x20                       buffers come on top, and 128 MiB for a moment at each load;\n\
          \x20                       all of it is asked for against what the host has left at that\n\
          \x20                       moment, and an engine that cannot have it serves without the\n\

@@ -25,7 +25,7 @@ use crate::{
     live_report::ProfileHandle,
     model_spec::ModelSpec,
     safetensors::SafetensorsStore,
-    synapse::profiler::ProfileWindow,
+    profiler::ProfileWindow,
     vision::{PreparedImage, VisionSpec, VisionReport},
 };
 use crate::engine::direct_vit::qwen_vl::{self, Early, Site};
@@ -1006,6 +1006,10 @@ impl super::Options {
     /// ([`Self::kept_config`]).
     pub(crate) fn verifier_bytes(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
         self.verifier_bytes_for(spec, cfg, profile, true)
+    }
+
+    pub(crate) fn kept_slots(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+        Ok(self.kept_plan_for(spec, cfg, profile, true)?.0.prefix_slots)
     }
 
     pub(super) fn verifier_bytes_for(

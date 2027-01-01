@@ -47,7 +47,7 @@ tools/rapid run both --model gemma4 --count 2 --prepare-only
 ```
 
 - `plan` checks candidate lists offline. `--prepare-only` checks the actual checkpoint, kernels, prompt length, per-card HBM, resolved formats, and recommended `--minutes` without requesting a card.
-- **Read the preflight warnings before queuing.** On 1-card `nano` up to 262,144 context, Rapid prints in capitals that the control runs the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles), not the wider prompt tiles the engine serves by itself (#745).
+- **Read the preflight warnings before queuing.** On 1-card `nano` (up to 262,144 context), Rapid prints in capitals that the control runs the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles), not the wider prompt tiles the engine serves by itself (#745). On 4-card `flash`, Rapid omits the MTP block and runs trunk-only in the 128 MiB common command area (1,024-row tiles), whereas served 4-card Flash always keeps MTP resident on the last rank (different last-rank memory and placement inputs) and chooses its command area at load time: MTP-disabled loads (`--draft-model <id>=off`) keep the 128 MiB common area, while eligible one-lane loads with active built-in MTP and `--draft-head fp8` (up to 1,048,576 context) choose the 224 MiB wide command area at load time (selecting 1,024-row tiles up to 65,536 unread tokens and 4,096-row tiles above 65,536 within that area; a `K=0` request on that active-MTP load uses the very same plan as `K=3`, #1245).
 - **No queue permission?** Stop after `--prepare-only` and hand the queue owner your command, variant files, and preflight summary. Never borrow another identity.
 
 ### Run on a card (queue owner only)
@@ -108,7 +108,7 @@ Rapid sandwiches every candidate between control runs (`C - V - C`), checks logi
 
 **Reporting checklist (never skip):**
 1. Name the `--model`, card count, resolved formats (`Formats of this load`), session ID, and site review file.
-2. State whether the control was the served program (on 1-card `nano` <= 262,144, explicitly note `GAUDIUM_NEMO_WIDE_COMMANDS=0`, #745).
+2. State whether the control was the served program (on 1-card `nano` <= 262,144, explicitly note `GAUDIUM_NEMO_WIDE_COMMANDS=0`, #745; on 4-card `flash`, distinguish Rapid's trunk-only load omitting MTP in the 128 MiB common area, served MTP-disabled Flash with resident last-rank MTP in the 128 MiB common area, and served active-MTP Flash with `--draft-head fp8` choosing the 224 MiB wide area at load time — where the 65,536-token cutoff selects tile width within that area and a `K=0` request uses the very same plan as `K=3`, #1245).
 3. Count **distinct exact** programs; never double-count duplicates.
 4. Never report a stage screen as a serving speed, and never report a lead before reversed-order held-out confirmation + `AGENTS.md §5` end-to-end runs.
 5. For `--replay`, always report the read token count, generated token count (and %), and mode (quick windows vs `--full`), and state that `REPLAY EXACT` is a screen, not a generation result.
@@ -182,6 +182,11 @@ Keep generated `build` records intact. Sources are single `.c` or `.s` files und
 - The compiler keeps the distance in instructions between a result and its use, the assembler does not. No check here finds a use that comes too early, and the [simulator](kernel-sim.md) models the numerics, not the timing. Rapid finds only a read of `S0` right behind a load-unit move into it, for C and assembly alike, and the engine checks scalar addresses again at load. The card's exact output check decides.
 - `live promote` copies a `.s` winner over a `.s` kernel. It refuses to change a kernel's language and names the steps: add the file, change its rule in `kernels.mk`, update the pin.
 
+**Kernel-screening rules before promoting edits (lessons from #1416):**
+1. **Screen every consumer phase for shared kernels:** when an edited kernel runs in more than one path, screen **prefill, decode, and MTP verification** — not prefill alone.
+2. **Audit static caps against both served tile widths:** verify static buffer, loop, and grid caps against **both `1,024`-row and `4,096`-row served tiles** (1-card Nano Rapid screens at `1,024` rows under #745, while serving uses `4,096`-row tiles up to 262,144 context).
+3. **Isolate kernel attribution:** test **one kernel per trial** or run a **leave-one-out comparison** before combining edits into one PR so regressions or no-ops cannot hide inside a multi-kernel bundle.
+
 ### Commands and key options
 
 | Command | Purpose |
@@ -234,17 +239,19 @@ tools/rapid live check v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c [--save-asm /tmp
 ```
 
 **4. Send one try** (switch, priority weights, checked `.order`, or edited TPC `.c`/`.s`/`.o` kernel — combinable):
+Use a positional candidate ID or `--id`. Both `-k TARGET=PATH` and `--kernel TARGET:PATH` work.
 ```bash
-tools/rapid live try <SID> --id pri-m128 --priority '{"matrix":128,"depth":32}'
+tools/rapid live try <SID> pri-m128 --priority '{"matrix":128,"depth":32}'
 tools/rapid live try <SID> --id ord-1 --order path/to/plan.order
-tools/rapid live try <SID> --id k-1 --kernel v2_mxfp4_deq_fp8_gaudi2.o:path/to/edit.c
+tools/rapid live try <SID> k-1 -k v2_mxfp4_deq_fp8_gaudi2.o=path/to/edit.c
 ```
+To pull a single capture file (e.g. `graphs-001.tsv` or `kernels-001.tsv`) from a remote card host, pass a destination **directory** (such as `.` or `$work/`) rather than a renamed filename so the file lands directly inside that directory.
 
 **5. Read the answer:** every command returns one JSON line with `ok`, `exact`, `status`, `change`, `med_ms`, `control_ms`, `delta_pct`, `compute_delta_pct`, `drift_pct`, `signature` (program hash), `code_slots_left`, `yield_after`, and `effective_tries_per_hour` (which includes load and prefix-fill time). Kernel tries also record a structured `kernels` provenance array (`target`, `source`, `source_sha256`, `object`, `object_sha256`, `text_sha384`, `text_bytes`, and any `-D` `defines`) on the reply and in `client-ledger.jsonl`, and order tries record `order` (`path`, `sha384`). Wrong or refused candidates cost only that try; the runner restores state behind the prefix and re-verifies bit-exact control output immediately (`control_verified_after_wrong`). The site adapter renews a live Top-20 Markdown table after every try (`top20` field in the JSON reply).
 
 **6. Explicit control check, status, clean stop, and promoting winners to `main`:**
 ```bash
-tools/rapid live control <SID>
+tools/rapid live control <SID> --samples 5
 tools/rapid live status <SID>
 tools/rapid live stop <SID>
 # Export winning .o + source + SHA256SUMS + MANIFEST.md from a verified exact try:
@@ -278,7 +285,7 @@ Work that Rapid cannot express is measured directly under AGENTS.md §5. That wo
 - **Replay timing and checks.** Single-run read/generate figures are indicative only (control fill and `--full`; quick mode prints no candidate speed). Compares tokens and score digests at checked positions, not K/V rows or (on single-card families) state between blocks.
 - **Quick mode** (models nano, flash, qwen3, qwen3.6, qwen3.8, holo4-27b, holo4-35b, qwen4). Control fills the context once; candidates replay only windows at both ends and around 8K, 32K, 64K, 128K, 250K, and 512K from the control's rows. Faults outside the windows or needing candidate-built history are missed; `--full` checks every block.
 - **Gemma 4, Inkling 2, Muse, Qwen3/3.6/3.8, Holo4, Qwen4.** One card, BF16 weights and K/V, one lane, K=0, operation order only (no kernel edits, tile/chain/pipeline switches, or `--baseline`). Models without quick mode fill the whole context per candidate.
-- **NemoChonk wide command area (#745).** Rapid runs every NemoChonk load in the common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles by default; the preflight and report print in capitals when the control is not the served program. Four-card Flash and contexts above 262,144 are not affected.
+- **NemoChonk wide command area (#745, #1245).** Rapid omits the MTP block and runs every NemoChonk load trunk-only in the 128 MiB common command area (`GAUDIUM_NEMO_WIDE_COMMANDS=0`, 1,024-row tiles). One-card Nano up to 262,144 context serves wider tiles even without MTP, so preflight and `report` print in capitals that Rapid's control is `GAUDIUM_NEMO_WIDE_COMMANDS=0` (one-card Nano above 262,144 is not affected). Served four-card Flash keeps the MTP block resident on the last rank (giving different last-rank memory and placement inputs from Rapid's trunk-only load) and chooses its command area at load time: MTP-disabled loads (`--draft-model <id>=off`) keep the 128 MiB common area (1,024-row tiles), while eligible one-lane loads with active built-in MTP and `--draft-head fp8` (up to 1,048,576 context) choose the 224 MiB wide command area with co-resident 1,024- and 4,096-row tiles (the 65,536-token unread cutoff selects the tile width within that area, and a K=0 request on that active-MTP load uses the very same plan as K=3). `plan` and `report` state all three configurations explicitly.
 - **Formats, command memory, multi-card, and time.** The engine resolves weight formats (printed in preflight and every report; name them with every number). Full command memory reuses the control's spare programs and refuses candidates that run different programs. Multi-card is NemoChonk only (1–8 workers in both batch and `live` modes; 1-card Nano and 4-card Flash batch card-qualified; multi-card `live` and non-NemoChonk `live` are host-tested pending on-card qualification). Leases are 12–25 min (up to 90 min with `--replay`); rounds that will not fit are not started. Untested replay lengths print a warning before any card is taken.
 
 **Not good at. It runs, but the answer is weak. Use the named tool.**

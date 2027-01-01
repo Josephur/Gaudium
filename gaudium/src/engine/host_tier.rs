@@ -45,7 +45,7 @@ use super::*;
 use save_behind::Behind;
 pub(crate) use save_behind::{Goal, Share};
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
-use crate::synapse::xfer::{Piece, XferStats};
+use crate::xfer::{Piece, XferStats};
 use crate::decisions::{
     hc_cache_span, hc_cache_tiles, hc_calibrate_bytes, hc_clean_hi, hc_clean_join_hi,
     hc_clean_join_lo, hc_clean_lo, hc_copy_wins, hc_layout, hc_loses_unsaved, hc_must_flush,
@@ -295,8 +295,7 @@ impl RowLayout {
             }
         }
         // The offsets of a piece count whole tiles of a chunk, so the tiles must fill a chunk
-        // exactly (a tile that divides the chunk does); the laws that keep every piece inside
-        // its cache are stated for such chunks.
+        // exactly. Reject a partial tile before computing any piece offsets.
         let tiles_per_chunk = hc_tiles_per_chunk(chunk_rows, tile);
         if !hc_tiles_fill_chunk(tiles_per_chunk, tile, chunk_rows) {
             return Err(format!(
@@ -358,10 +357,9 @@ impl RowLayout {
     }
 
     /// The device ranges `(address, bytes)` of tile `t`: per cache, per head, the tile's rows of
-    /// that head. Where a range starts in its cache and how long it is are `hc_piece_dev_off` and
-    /// `hc_piece_len`; a range is used only when `hc_piece_inside` says that the place is the
-    /// tile's and one the layout has (its laws then keep the range inside the cache). An error
-    /// names a tile the caches have no place for.
+    /// that head. `hc_piece_inside` checks the tile and cache indices. For a validated
+    /// layout those indices keep `hc_piece_dev_off` plus `hc_piece_len` within the cache
+    /// (see `inside_the_cache` in `safety/cache_pieces.rt`).
     pub(crate) fn tile_ranges(&self, t: u64) -> Result<Vec<(u64, u64)>, String> {
         let (chunk, slot) = (
             hc_tile_chunk(t, self.tiles_per_chunk),
@@ -530,7 +528,7 @@ impl RowSet {
     /// Appends the pieces of tile `t`, whose segment of [`Self::tile_bytes`] is at `host`. An
     /// error names a tile some cache has no place for; nothing was appended for it.
     // TODO(proof #1217): the parts' pieces fill the segment, each byte once: part `i`
-    // writes `[sum of the parts before it, + its tile_bytes)`, which its own laws fill.
+    // writes `[sum of the parts before it, + its tile_bytes)`, with no gaps or overlaps.
     pub(crate) fn tile_pieces(
         &self,
         t: u64,
@@ -4123,7 +4121,7 @@ mod tests {
 
     #[test]
     fn today_s_tuning_values() {
-        // pinned here, not in a law: each may change with measurements
+        // Pin the current values here because each may change with measurements
         assert_eq!(IDLE_GRACE, std::time::Duration::from_millis(30));
         assert_eq!(
             (ROUND_TILES, RATE_MIN_BYTES, CALIBRATE_BYTES),

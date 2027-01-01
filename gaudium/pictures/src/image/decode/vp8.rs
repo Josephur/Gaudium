@@ -1875,77 +1875,71 @@ const AC_QLOOKUP: [u16; 128] = [
 mod tests {
     use super::*;
 
-    macro_rules! fixture {
-        ($name:literal) => {
-            include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../tests/data/vision/webp/",
-                $name
-            ))
-        };
+    fn fixture(name: &str) -> Vec<u8> {
+        super::super::vision_fixture("webp", name)
     }
 
     /// Simple lossy fixtures with the FNV-1a 64 hash of the RGB bytes the reference image
     /// library returns (from `tests/data/vision/webp/make_fixtures.py`).
-    const FIXTURES: &[(&str, &[u8], u64)] = &[
+    const FIXTURES: &[(&str, &str, u64)] = &[
         (
             "lossy_1x1",
-            fixture!("lossy_1x1.webp"),
+            "lossy_1x1.webp",
             0xd2db_0e18_6909_4082,
         ),
         (
             "lossy_1x16",
-            fixture!("lossy_1x16.webp"),
+            "lossy_1x16.webp",
             0x1f6b_0d9c_4c1a_4df7,
         ),
         (
             "lossy_2x3",
-            fixture!("lossy_2x3.webp"),
+            "lossy_2x3.webp",
             0x70c0_5110_b37b_0bca,
         ),
         (
             "lossy_9x1",
-            fixture!("lossy_9x1.webp"),
+            "lossy_9x1.webp",
             0x86f2_5ea4_8483_8cd3,
         ),
         (
             "lossy_filter_deltas_48x40",
-            fixture!("lossy_filter_deltas_48x40.webp"),
+            "lossy_filter_deltas_48x40.webp",
             0xf6e1_826a_dbab_8bf9,
         ),
         (
             "lossy_q100_edges_16x16",
-            fixture!("lossy_q100_edges_16x16.webp"),
+            "lossy_q100_edges_16x16.webp",
             0xb218_4895_a558_964a,
         ),
         (
             "lossy_q20_17x17",
-            fixture!("lossy_q20_17x17.webp"),
+            "lossy_q20_17x17.webp",
             0x4818_64c7_ef84_2293,
         ),
         (
             "lossy_q75_33x47",
-            fixture!("lossy_q75_33x47.webp"),
+            "lossy_q75_33x47.webp",
             0xa54e_d9f2_2074_77ce,
         ),
         (
             "lossy_sharp7_50x50",
-            fixture!("lossy_sharp7_50x50.webp"),
+            "lossy_sharp7_50x50.webp",
             0x8bbc_ba3a_b3e6_833d,
         ),
         (
             "lossy_simple_filter_64x48",
-            fixture!("lossy_simple_filter_64x48.webp"),
+            "lossy_simple_filter_64x48.webp",
             0x1595_389e_d27b_c2b9,
         ),
         (
             "lossy_synth_a",
-            fixture!("lossy_synth_a.webp"),
+            "lossy_synth_a.webp",
             0x1cbb_6685_61dc_e8cf,
         ),
         (
             "lossy_synth_b",
-            fixture!("lossy_synth_b.webp"),
+            "lossy_synth_b.webp",
             0xcdc5_b959_2573_ecfa,
         ),
     ];
@@ -1975,7 +1969,8 @@ mod tests {
     #[test]
     fn key_frames_decode_to_the_reference_pixels() {
         for &(name, file, hash) in FIXTURES {
-            let frame = decode(bitstream(file), &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let raw = fixture(file);
+            let frame = decode(bitstream(&raw), &LIMITS).unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(fnv1a(&rgb(&frame)), hash, "{name}");
             // four bytes per pixel: the same colours, the fourth byte left alone
             let mut wide = vec![7u8; frame.width * frame.height * 4];
@@ -1991,7 +1986,8 @@ mod tests {
 
     #[test]
     fn frame_header_is_checked() {
-        let good = bitstream(FIXTURES[7].1);
+        let raw = fixture(FIXTURES[7].1);
+        let good = bitstream(&raw);
         assert_eq!(read_header(good, good.len()), Some((33, 47)));
         let patched = |at: usize, value: u8| {
             let mut d = good.to_vec();
@@ -2039,7 +2035,8 @@ mod tests {
 
     #[test]
     fn frame_over_the_limit_is_refused() {
-        let good = bitstream(FIXTURES[7].1);
+        let raw = fixture(FIXTURES[7].1);
+        let good = bitstream(&raw);
         let tight = DecodeLimits {
             max_pixels: 33 * 47 - 1,
         };
@@ -2054,7 +2051,8 @@ mod tests {
     #[test]
     fn truncated_frames_are_refused_or_decoded_without_panic() {
         for &(name, file, _) in FIXTURES {
-            let data = bitstream(file);
+            let raw = fixture(file);
+            let data = bitstream(&raw);
             let first =
                 (data[0] as usize | (data[1] as usize) << 8 | (data[2] as usize) << 16) >> 5;
             for cut in 0..data.len() {
@@ -2080,8 +2078,9 @@ mod tests {
             max_pixels: 1 << 16,
         };
         for &(_, file, _) in FIXTURES {
+            let raw = fixture(file);
             for round in 0..600 {
-                let mut data = bitstream(file).to_vec();
+                let mut data = bitstream(&raw).to_vec();
                 for _ in 0..1 + round % 4 {
                     let at = next() % data.len();
                     data[at] = if round % 2 == 0 {

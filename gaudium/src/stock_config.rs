@@ -61,7 +61,7 @@ mod tests {
     fn the_sdk_takes_the_file_that_is_written() {
         const ALONE: &str = "GAUDIUM_TEST_STOCK_CONFIG";
         if std::env::var_os(ALONE).is_none() {
-            let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+            let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
             run.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1").env("LD_LIBRARY_PATH", "/nonexistent");
             for name in CHOSEN {
                 run.env_remove(name);

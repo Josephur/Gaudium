@@ -242,6 +242,11 @@ pub fn serving_bytes(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
     Ok(admit(cfg, Path::new(""), nic, None)?.total)
 }
 
+pub(crate) fn kept_slots(cfg: &EngineConfig, nic: bool) -> Reply<u64> {
+    let load = admit(cfg, Path::new(""), nic, None)?;
+    Ok(if load.options.lanes > 1 { load.options.keep.slots } else { load.kept.slots })
+}
+
 /// Like [`serving_bytes`], sizing offline against an explicit card HBM capacity (`card_dram_bytes`)
 /// instead of probing a local control node.
 pub(crate) fn serving_bytes_for_dram(cfg: &EngineConfig, nic: bool, card_dram_bytes: u64) -> Reply<u64> {
