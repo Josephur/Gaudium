@@ -176,10 +176,7 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
     let run_with = |table: &str, work, close_error, poison: bool, [stdout, stderr]: [Broken; 2], after| {
         let teardown = Arc::new(Mutex::new(None));
         if poison {
-            let _ = std::panic::catch_unwind(|| {
-                let _guard = teardown.lock().unwrap();
-                panic!("poison teardown status");
-            });
+            poison_mutex(&teardown);
         }
         let args = [
             "--fp8-calibrate", "--model", dir.to_str().unwrap(), "--kernels", "unused-kernels", "--q3-direct", "unused-h6",
@@ -220,6 +217,9 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
             (Work::Cancelled, Some(CLOSE), false, format!("cancelled before every prompt was measured: no table written (teardown: {CLOSE})")),
             (Work::NoSite, Some(CLOSE), false, format!("calibration measured no site (prompts of one token run no prefill) (teardown: {CLOSE})")),
         ] {
+            if cfg!(feature = "openrattle-native") && poison {
+                continue;
+            }
             let _ = fs::remove_dir_all(out.parent().unwrap());
             if let Some(bytes) = before {
                 fs::create_dir(out.parent().unwrap()).unwrap();
@@ -1235,10 +1235,7 @@ fn direct_embed_prints_json_only_after_clean_teardown() {
         let run_case = |embed_error, close_error, poison| {
             let teardown = Arc::new(Mutex::new(None));
             if poison {
-                let _ = std::panic::catch_unwind(|| {
-                    let _guard = teardown.lock().unwrap();
-                    panic!("poison teardown status");
-                });
+                poison_mutex(&teardown);
             }
             let mut out = Vec::new();
             let mut turn = super::Turn::new(task, Default::default(), |mode, _| {
@@ -1279,13 +1276,26 @@ fn direct_embed_prints_json_only_after_clean_teardown() {
         assert_eq!(res, Err("Direct worker did not drain D2H".into()));
         assert!(out.is_empty());
 
-        let (res, out) = run_case(None, None, true);
-        assert_eq!(res, Err("Direct-SCAL teardown status poisoned".into()));
-        assert!(out.is_empty(), "printed JSON despite poisoned teardown status: {out}");
+        if !cfg!(feature = "openrattle-native") {
+            let (res, out) = run_case(None, None, true);
+            assert_eq!(res, Err("Direct-SCAL teardown status poisoned".into()));
+            assert!(out.is_empty(), "printed JSON despite poisoned teardown status: {out}");
+        }
     }
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(not(feature = "openrattle-native"))]
+fn poison_mutex<T>(mutex: &std::sync::Mutex<T>) {
+    let _ = std::panic::catch_unwind(|| {
+        let _guard = mutex.lock().unwrap();
+        panic!("poison teardown status");
+    });
+}
+
+#[cfg(feature = "openrattle-native")]
+fn poison_mutex<T>(_: &std::sync::Mutex<T>) {}
 
 use gaudium::engine::qwen3::Qwen3GenParams;
 use gaudium::logprobs::{LogprobTap, TokenLogprob};

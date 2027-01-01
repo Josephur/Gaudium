@@ -193,8 +193,11 @@ fn the_table_of_formats_is_what_a_server_start_takes() {
                     .ok()
                     .and_then(|cfg| formats::current(&cfg, &m.id))
                     .is_some_and(|(got, _)| got.draft_fp8 == c.draft_fp8));
+        #[cfg(not(feature = "openrattle-native"))]
         let start = std::panic::catch_unwind(|| formats::admit(&site.cfg, &m.id, c, None))
             .unwrap_or_else(|_| Err(direct::Refusal::Other("a panic, see above".into())));
+        #[cfg(feature = "openrattle-native")]
+        let start = formats::admit(&site.cfg, &m.id, c, None);
         // A start of Inkling 2, or of one slot of Qwen4, reads weights or kernel files, which these checkpoints
         // do not have, before or behind the check of its formats: that check is then asked by itself. Of the
         // drafters of Qwen4 it says nothing.

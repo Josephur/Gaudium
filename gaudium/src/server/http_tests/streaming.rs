@@ -1394,6 +1394,7 @@ mod cases {
         assert!(shape(whole).len() >= 4, "{:?}", shape(whole));
     }
 
+    #[cfg(not(feature = "openrattle-native"))]
     #[test]
     fn a_panic_in_the_chat_path_releases_the_in_flight_response() {
         let store = response_store::ResponseStore::new(response_store::StoreLimits::default());

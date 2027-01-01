@@ -1005,12 +1005,36 @@ fn every_answer_keeps_the_bounds_the_native_program_proves() {
     assert!(tiles > 20_000 && lists > 20_000 && orders > 2_000, "{tiles} tiles, {lists} lists, {orders} orders");
 }
 
+const _: [(); 5] = [(); IMPOSSIBLE_LOADS.len()];
+
 #[test]
-fn an_impossible_load_ends_the_program_with_the_planners_words() {
-    for request in IMPOSSIBLE_LOADS {
-        let end = std::panic::catch_unwind(|| protocol::answer(request)).expect_err(request);
-        assert_eq!(end.downcast_ref::<&str>(), Some(&IMPOSSIBLE), "{request}");
-    }
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_0() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[0]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_1() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[1]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_2() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[2]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_3() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[3]);
+}
+
+#[test]
+#[should_panic(expected = "assertion failed: width > 0 && width <= capacity")]
+fn an_impossible_load_ends_the_program_with_the_planners_words_4() {
+    let _ = protocol::answer(IMPOSSIBLE_LOADS[4]);
 }
 
 /// The address space the program gets, in KiB: the 256 MiB that an OpenRattle program reserves at

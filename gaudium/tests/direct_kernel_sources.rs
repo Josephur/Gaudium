@@ -301,12 +301,22 @@ fn checkout_directory_named_direct_does_not_pull_in_non_direct_kernels() {
 }
 
 #[test]
+#[should_panic(
+    expected = "unpinned objects:\nz_bad_sqz_gaudi2.o: Kernel::elf rejected .text: TPC kernel text contains unsupported ST_TNSR_SQZ (store opcode 0x16)"
+)]
 fn checked_rejects_an_object_that_kernel_elf_refuses_by_name() {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
     let base = std::env::temp_dir().join(format!(
         "gaudium-direct-kernel-elf-gate-{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&base);
+    let _cleanup = Cleanup(base.clone());
     let kernels_dir = base.join("kernels");
     let src_dir = base.join("src");
     fs::create_dir_all(&kernels_dir).unwrap();
@@ -398,36 +408,21 @@ fn checked_rejects_an_object_that_kernel_elf_refuses_by_name() {
     );
 
     // 2. Prohibited ST_TNSR_SQZ (opcode 0x16) is rejected by name even when partialStore == 0.
+    // Name the bad object after `ok_partial_gaudi2.o` in BTreeSet order so `unpinned objects:\nz_bad_sqz...`
+    // matches only when `ok_partial_gaudi2.o` passed with no entry ahead of it.
     let sqz_text = [
         &bundle(alu_nop, st_tnsr_sqz_mem)[..],
         &bundle(halt_lo, mem_nop)[..],
     ]
     .concat();
-    fs::write(kernels_dir.join("bad_sqz_gaudi2.o"), make_elf(&sqz_text, 0x0000)).unwrap();
+    fs::write(kernels_dir.join("z_bad_sqz_gaudi2.o"), make_elf(&sqz_text, 0x0000)).unwrap();
     let sqz_pin: String = sha384(&sqz_text).iter().map(|b| format!("{b:02x}")).collect();
     let objects = BTreeSet::from([
         "ok_partial_gaudi2.o".to_string(),
-        "bad_sqz_gaudi2.o".to_string(),
+        "z_bad_sqz_gaudi2.o".to_string(),
     ]);
     let pins = BTreeSet::from([ok_pin, sqz_pin]);
-
-    let panicked = std::panic::catch_unwind(|| {
-        let _ = checked(&kernels_dir, &src_dir, &objects, &pins);
-    });
-    let _ = fs::remove_dir_all(&base);
-    let err = panicked.expect_err("checked() must fail when Kernel::elf detects ST_TNSR_SQZ");
-    let msg = err
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| err.downcast_ref::<&str>().copied())
-        .unwrap_or("");
-    assert!(
-        msg.contains("bad_sqz_gaudi2.o")
-            && !msg.contains("ok_partial_gaudi2.o")
-            && msg.contains("ST_TNSR_SQZ")
-            && msg.contains("0x16"),
-        "expected named ST_TNSR_SQZ (0x16) rejection, got: {msg}"
-    );
+    let _ = checked(&kernels_dir, &src_dir, &objects, &pins);
 }
 
 #[test]
