@@ -878,7 +878,7 @@ fn handle_control(
         Ok(n) => n,
         Err(e) => {
             return Ok((
-                refused_json("control", "control", "refused", &e, st.budget.code_slots_left),
+                refused_json("control", "control", "refused", &e, Some(st.budget.code_slots_left)),
                 false,
             ));
         }
