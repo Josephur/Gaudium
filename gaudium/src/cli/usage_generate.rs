@@ -162,8 +162,9 @@ pub(super) fn print_tail() {
          \x20                       are not counted). On a --q4-direct-model: the same of the\n\
          \x20                       steps that write, with the time of each kind of operation.\n\
          \x20                       On exact NemoChonk, count cached decode and MTP submissions\n\
-         \x20                       together. Report MME and TPC queue coverage and time outside\n\
-         \x20                       both queues. Marked calls include trace costs. Set\n\
+         \x20                       together. V2 experts also count packed decode and cached\n\
+         \x20                       prompt expert submissions. Report MME and TPC queue coverage\n\
+         \x20                       and time outside both queues. Marked calls include trace costs. Set\n\
          \x20                       GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps\n\
          \x20                       between calls on a rank and mean accepted drafts in --generate.\n\
          \x20                       Several windows: first,count;first,count.\n\
