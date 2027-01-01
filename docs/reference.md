@@ -1581,8 +1581,9 @@ Engine environment variables:
                         are not counted). On a --q4-direct-model: the same of the
                         steps that write, with the time of each kind of operation.
                         On exact NemoChonk, count cached decode and MTP submissions
-                        together. Report MME and TPC queue coverage and time outside
-                        both queues. Marked calls include trace costs. Set
+                        together. V2 experts also count packed decode and cached
+                        prompt expert submissions. Report MME and TPC queue coverage
+                        and time outside both queues. Marked calls include trace costs. Set
                         GAUDIUM_NEMO_PROFILE=1 for stage and draft times, host gaps
                         between calls on a rank and mean accepted drafts in --generate.
                         Several windows: first,count;first,count.

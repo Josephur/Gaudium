@@ -574,12 +574,12 @@ impl DirectStageBackend {
         let border_banks_base = border_banks_buf.map(|b| b.span());
         let sram_base = sram_buf.span();
         let exact = !formats.fp8_mode && !formats.v2_experts;
-        let marks = exact && crate::engine::direct_trace::mark_pages() != 0;
+        let marks = (exact || formats.v2_experts) && crate::engine::direct_trace::mark_pages() != 0;
         let profile_enabled = marks || std::env::var("GAUDIUM_NEMO_PROFILE")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let shared = Arc::new(Mutex::new(Some(LiveCardSession {
-            timing: (profile_enabled && exact).then_some(super::super::session::SequenceTiming {
-                rank: arena.rank, marks, last_return: None,
+            timing: (marks || (profile_enabled && exact)).then_some(super::super::session::SequenceTiming {
+                rank: arena.rank, marks, v2: formats.v2_experts, last_return: None,
             }),
             session,
             arena_buf,
