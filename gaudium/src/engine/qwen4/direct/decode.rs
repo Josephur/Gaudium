@@ -1008,6 +1008,10 @@ impl super::Options {
         self.verifier_bytes_for(spec, cfg, profile, true)
     }
 
+    pub(crate) fn kept_slots(self, spec: &ModelSpec, cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+        Ok(self.kept_plan_for(spec, cfg, profile, true)?.0.prefix_slots)
+    }
+
     pub(super) fn verifier_bytes_for(
         self,
         spec: &ModelSpec,

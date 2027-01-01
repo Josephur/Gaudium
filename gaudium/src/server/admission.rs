@@ -9,8 +9,22 @@ use super::*;
 /// load), on every card of a model that is loaded on several. A budget that was asked for and
 /// cannot be honoured is an error with the numbers. This is the plan; the first copies and the
 /// store are asked for again when they are made (`hostmem::Admitted`).
+/// Effective `(prefix_slots, prefix_cache_asked)` for model `id`.
+pub(super) fn prefix_cache_of(cfg: &ServerConfig, id: &str) -> (u64, bool) {
+    cfg.per_model
+        .iter()
+        .find(|(k, _)| k == id)
+        .and_then(|(_, o)| o.prefix_cache)
+        .unwrap_or((cfg.prefix_slots, cfg.prefix_cache_asked))
+}
+
 pub(super) fn host_cache_of(cfg: &ServerConfig) -> Result<Option<Arc<crate::cache_ram::SharedCache>>, String> {
-    if cfg.prefix_slots == 0 {
+    let any_keeps = if cfg.models.is_empty() {
+        cfg.prefix_slots > 0
+    } else {
+        cfg.models.iter().any(|m| prefix_cache_of(cfg, &m.id).0 > 0)
+    };
+    if !any_keeps {
         if cfg.cache_ram_bytes.is_some_and(|b| b > 0) {
             eprintln!("[server] cache-ram: off (--prefix-cache 0: no engine keeps a position to resume a prefill from)");
         }
@@ -868,8 +882,7 @@ pub(super) fn engine_config_of(
     qcfg.no_cache = cfg.no_cache;
     qcfg.verbose = cfg.verbose;
     qcfg.step.profile = cfg.profile.clone();
-    qcfg.prefix_slots = cfg.prefix_slots;
-    qcfg.prefix_cache_asked = cfg.prefix_cache_asked;
+    (qcfg.prefix_slots, qcfg.prefix_cache_asked) = prefix_cache_of(cfg, id);
     qcfg.prefix_ram_reservation = cfg.cache_ram_bytes;
     qcfg.ple_tier = cfg
         .per_model

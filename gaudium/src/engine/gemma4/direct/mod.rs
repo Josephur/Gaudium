@@ -37,7 +37,7 @@ pub use calibrate::calibrate;
 pub(crate) use calibrate::{admit_calibration, calibration_bytes};
 pub use check::check;
 pub use engine::serving_bytes;
-pub(crate) use engine::{admit_load, admitted_spec, serving_lanes};
+pub(crate) use engine::{admit_load, admitted_spec, kept_slots, serving_lanes};
 pub use worker::{load, serve_worker};
 
 /// Standalone text batches use the same one-lane and multi-lane owners as the worker.

@@ -737,15 +737,21 @@ repeats itself ends at `--max-new`.
   Only the server assigns IDs. It ignores a `change` sent with a new edit. Undo works once, even after an identical
   save, and only until the next edit of any model. If a load fails, the page asks for undo only when it received
   the ID. If the restart lost that reply, the page asks you to check the current settings.
-- Slots and images go beside the context: `set_context`, `set_formats` and `select_head` take `slots` (any number that fits, the
-  parallel slots that share the context) and `images` (`on`: on the card, `host`: on the server's processor, `off`).
-  With one of them `context` must be there too, because all three are planned from the same memory. Left out keeps
-  what was chosen before, `null` goes back to `--parallel` and `--model-vision` of the start. They never change a format:
-  a choice that does not fit is refused with the reason, and images that were asked for are never left out silently.
-  `context_limits` and `load_options` take both and answer for them. `load_options` adds `slots` (`value`: chosen, or null;
-  `start`; `most` that the context can be split into; `fits`, the largest number that passes the checks; `reason` for the next
-  one) and `vision` (null for a model without images, else `value`, `start` and the `options`, each with the reason it is
-  `refused` for, or null). A profile of `setup` has the choices as `slotsSet` and `imagesSet`.
+- Slots, images, kept prompt positions and Qwen4's lookup table go beside the context: `set_context`, `set_formats` and
+  `select_head` take `slots` (any number that fits, the parallel slots that share the context), `images` (`on`: on the card,
+  `host`: on the server's processor, `off`), `kept` (`"auto"`, `"off"` or a whole number of kept prompt positions on the card,
+  replacing `--prefix-cache` for that model) and `ple` (`"auto"`, `"ram"`, `"nvme"` or `"hbm"` for `--ple-tier` on a model that
+  has a Qwen4 per-layer lookup table). With any of them `context` must be there too, because they are planned from the same
+  memory. Left out keeps what was chosen before, `null` goes back to `--parallel`, `--model-vision`, `--prefix-cache` and
+  `--ple-tier` / `--model-ple-tier` of the start. They never change a format: a choice that does not fit is refused with the
+  reason, and images or an explicit kept-position count asked for on the screen are never left out silently. `context_limits`
+  and `load_options` take all four and answer for them. `load_options` adds `slots` (`value`: chosen, or null; `start`; `most`
+  that the context can be split into; `fits`, the largest number that passes the checks; `reason` for the next one), `vision`
+  (null for a model without images, else `value`, `start` and the `options`, each with the reason it is `refused` for, or null),
+  `kept` (`value`, `start`, `default`, `most`, `fits`, `auto`), `ple` (null for a model without the lookup table, else `value`,
+  `start`, `bytes` and `options`, where `"hbm"` is refused on Direct with its reason) and `cacheRam` (read-only `budget`, `used`,
+  `entries` and `named` for the server-wide `--cache-ram` store). A profile of `setup` has the choices as `slotsSet`,
+  `imagesSet`, `keptStart`, `keptSet` and `pleSet`.
 - The restart of `set_formats`, `set_context`, `select_head` or `register` loads the model of the change by itself, once,
   also when the page that asked is gone. `disabled_taps` and `client` mean what they mean for `load`.
 - With a model registry, every other start loads the model that a person loaded last with the button of the page, with

@@ -541,6 +541,7 @@ impl Service {
                 || opts.embed_batch.is_some()
                 || opts.moe_form.is_some()
                 || opts.ple_tier.is_some()
+                || opts.prefix_cache.is_some()
                 || opts.switch_hold_secs.is_some()
                 || opts.effort_levels.is_some()
                 || opts.moe_cache_mb != 0

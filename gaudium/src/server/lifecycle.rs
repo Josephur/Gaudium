@@ -304,7 +304,7 @@ impl AppState {
         qcfg.host_cache = self.host_cache.clone();
         qcfg.cache_ram_asked = self.cfg.cache_ram_bytes.is_some();
         // Direct PLE comes first before default --cache-ram; reserve only an explicitly named --cache-ram budget.
-        qcfg.ple_prefix_reserve = Some(if self.cfg.cache_ram_bytes.is_some() {
+        qcfg.ple_prefix_reserve = Some(if qcfg.prefix_slots > 0 && self.cfg.cache_ram_bytes.is_some() {
             match &self.host_cache {
                 Some(c) => {
                     let st = c.stats();

@@ -211,6 +211,7 @@ mod rotate;
 pub(crate) use runtime::rapid;
 mod runtime;
 mod sides;
+pub(crate) const LANE_KEPT: u64 = batch::KEPT;
 pub(crate) use engine::serving_lanes;
 pub use engine::{load, seed_width, serving_bytes};
 pub(crate) use engine::{admit_load, admitted_formats, qualify as qualify_target};

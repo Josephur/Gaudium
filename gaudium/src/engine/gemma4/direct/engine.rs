@@ -330,6 +330,10 @@ pub fn serving_bytes(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
     Ok(admit(cfg, card_bytes(cfg)?, profile)?.total)
 }
 
+pub(crate) fn kept_slots(cfg: &EngineConfig, profile: bool) -> Reply<u64> {
+    Ok(admit(cfg, card_bytes(cfg)?, profile)?.kept.slots)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::draft::tests::assist;
