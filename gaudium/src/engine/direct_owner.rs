@@ -1318,7 +1318,7 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let child = Command::new("bash")
             .args(["-c", script])
-            .stdin(std::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+            .stdin(gaudium_base::process::Stdio::from(std::os::fd::OwnedFd::from(theirs)))
             .spawn()
             .unwrap();
         (child, ours)

@@ -292,7 +292,7 @@ fn a_calibration_writes_and_reports_only_after_a_clean_close() {
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn a_calibration_goes_on_behind_a_broken_stderr() {
-    use std::process::{Command, Stdio};
+    use gaudium_base::process::{Command, Stdio};
     let (log, reader) = std::os::unix::net::UnixStream::pair().unwrap();
     drop(reader);
     let whole = "cli::tests::a_calibration_writes_and_reports_only_after_a_clean_close";
@@ -1389,7 +1389,7 @@ fn force_tokens_file_refuses_negative_and_oversized_ids() {
 #[test]
 fn standalone_generate_rejects_in_process_pci_before_fp8_calibration() {
     if std::env::var_os("TEST_STANDALONE_GEN_PCI_ALONE").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .env("TEST_STANDALONE_GEN_PCI_ALONE", "1")
             .env("GAUDIUM_CARDS", "02:00.0")
             .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
@@ -1476,7 +1476,7 @@ fn standalone_generate_rejects_in_process_pci_before_fp8_calibration() {
 #[test]
 fn standalone_generate_rejects_multi_card_gemma4_before_fp8_calibration() {
     if std::env::var_os("TEST_STANDALONE_G4_MULTI_PCI_ALONE").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .env("TEST_STANDALONE_G4_MULTI_PCI_ALONE", "1")
             .env("GAUDIUM_CARDS", "01:00.0,02:00.0")
             .env("GAUDIUM_CARD_LAUNCH", "true --only {pci} --")
@@ -2007,7 +2007,7 @@ fn qwen4_direct_refuses_repeat_with_force_tokens_before_loading() {
 fn parse_front_defers_load_threads_until_setup_and_keeps_last_value() {
     use gaudium::engine::direct_load::packing;
     use std::ffi::OsString;
-    use std::process::Command;
+    use gaudium_base::process::Command;
     const CASE_VAR: &str = "CLI_LOAD_THREADS_ISOLATED_CASE";
     const TEST_NAME: &str = "cli::tests::parse_front_defers_load_threads_until_setup_and_keeps_last_value";
 

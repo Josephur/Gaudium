@@ -691,7 +691,7 @@ fn load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card(
     use crate::engine::multi_card::pci::PciAddr;
     // Isolate `GAUDIUM_CARD_LAUNCH` in a child process so parallel tests never see it.
     if std::env::var_os("TEST_FORMATS_ALONE").is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "server::http_tests::formats_tests::load_options_uses_redirected_alias_capacity_and_fails_closed_on_missing_card",

@@ -23,7 +23,7 @@ fn the_fingerprint_holds_the_table_an_fp8_load_reads_wherever_it_is() {
     // Exercise default resolution without changing the environment of concurrent tests or
     // writing to a caller's table. The child must actually run this test.
     if std::env::var_os("GAUDIUM_FP8_ACT").is_some() {
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
+        let child = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .env_remove("GAUDIUM_FP8_ACT")
             .args(["--exact", std::thread::current().name().unwrap()])
             .output().unwrap();

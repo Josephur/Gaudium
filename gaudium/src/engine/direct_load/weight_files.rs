@@ -27,7 +27,7 @@ impl WeightFiles {
 #[cfg(test)]
 pub(crate) mod up_to_the_grant {
     use std::path::Path;
-    use std::process::Command;
+    use gaudium_base::process::Command;
 
     const DIR: &str = "GAUDIUM_TEST_UP_TO_THE_GRANT";
     /// What a [`Lease`](crate::engine::shared::lease::Lease) says without an owner in the environment.

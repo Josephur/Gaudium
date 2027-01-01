@@ -351,7 +351,7 @@ fn exercise(h: &Harness, idx: usize, trace: HttpTrace) {
 pub(super) fn in_interleave_child() -> bool {
     const CHILD: &str = "NEMO_HTTP_INSIGHT_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),

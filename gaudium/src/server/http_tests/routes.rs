@@ -1036,7 +1036,7 @@ pub(super) mod cases {
             .is_err());
 
         // another program's TLS client, when there is one
-        let curl = std::process::Command::new("curl")
+        let curl = gaudium_base::process::Command::new("curl")
             .args(["--silent", "--show-error", "--max-time", "10", "--cacert"])
             .arg(&tc.cert)
             .arg(format!("https://localhost:{}/health", addr.port()))
@@ -1084,7 +1084,7 @@ pub(super) mod cases {
             assert_eq!(at(&props, &["cors_proxy_enabled"]).as_bool(), Some(true), "{name}");
         }
         // curl with only the authority as its trust store, when curl is here
-        let curl = std::process::Command::new("curl")
+        let curl = gaudium_base::process::Command::new("curl")
             .args(["--silent", "--show-error", "--max-time", "10", "--cacert"])
             .arg(dir.join(CA_CERT))
             .arg(format!("https://localhost:{}/health", addr.port()))

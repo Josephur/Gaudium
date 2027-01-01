@@ -1249,7 +1249,7 @@ fn scales_are_measured_on_the_images_of_the_worker() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
             .env_remove("GAUDIUM_FP8_ACT")
@@ -1380,7 +1380,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
     use std::os::unix::fs::PermissionsExt;
     const ALONE: &str = "TEST_CALIBRATION_STRIPS_DRAFTER_ENV";
     if std::env::var_os(ALONE).is_none() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("GAUDIUM_DRAFT_FP8", "0")
@@ -1491,7 +1491,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
 fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic_hbm() {
     const ALONE: &str = "TEST_PREPARE_GATES_SYNTHETIC_HBM";
     if std::env::var_os(ALONE).is_none() {
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("HABANA_VISIBLE_DEVICES", "");
@@ -1617,7 +1617,7 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1");
         for name in NAMES.into_iter().chain(["GAUDIUM_FP8_ACT", "GAUDIUM_CARDS", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT"]) {
             run.env_remove(name);

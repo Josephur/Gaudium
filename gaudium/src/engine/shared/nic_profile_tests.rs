@@ -49,7 +49,7 @@ fn a_plain_copy_holds_the_images_and_the_wide_patch_its_worker_is_started_on() -
     }
     assert_eq!(std::fs::read_link(root.join("images/a.bin"))?, stock.join("a.bin"));
     // The worker started on the copy finds the 96 MiB more by the two names it is given.
-    let mut cmd = std::process::Command::new("worker");
+    let mut cmd = gaudium_base::process::Command::new("worker");
     wide_environment(&mut cmd, &root);
     let named = |name: &str| cmd.get_envs().find(|(k, _)| *k == name).and_then(|(_, v)| v).map(PathBuf::from);
     let (config, bin) = (named("SCAL_CFG_OVERRIDE_PATH"), named("HABANA_SCAL_BIN_PATH"));

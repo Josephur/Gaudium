@@ -275,6 +275,7 @@ impl Command {
     }
 }
 
+#[derive(Debug)]
 pub struct Output {
     pub status: ExitStatus,
     pub stdout: Vec<u8>,
