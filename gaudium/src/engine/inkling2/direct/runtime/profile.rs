@@ -87,13 +87,15 @@ struct Part {
     spans: Vec<Span>,
     edges: Vec<Vec<usize>>,
     stored: Stored,
+    /// The pages its attention reads and the SRAM their units take in turn, where it attends by [`pages`].
+    pages: Option<(u64, Span)>,
 }
 
 impl Part {
     fn new(what: String, l: Lowered, names: &BTreeMap<String, Span>, scratch: Span) -> Result<Self> {
         let spans = bind::spans(&l, names, scratch)?;
         let (edges, stored) = (bind::edges(&l, &spans)?, Stored::new(&l, &spans)?);
-        Ok(Self { what, l, spans, edges, stored })
+        Ok(Self { what, l, spans, edges, stored, pages: None })
     }
 
     fn nodes(&self, op: usize) -> Result<usize> {
@@ -103,6 +105,26 @@ impl Part {
     fn program(&self, ops: Range<usize>) -> Result<program::Program> {
         let nodes = ops.clone().map(|i| self.nodes(i)).sum::<Result<usize>>()?;
         Ok(program::Program { ops, nodes })
+    }
+
+    /// The first page of each program that `p` runs as: groups of pages, or itself alone (none).
+    // TODO(proof #1217): the groups of a program of pages are those a served tile runs, each once.
+    fn groups(&self, p: &program::Program) -> Result<Vec<Option<u64>>> {
+        match (&self.l.ops[p.ops.start].work, self.pages) {
+            (lower::Work::Pages(_), Some((count, _))) => Ok(pages::Part::all(count)
+                .filter_map(|part| if let pages::Part::Pages(first) = part { Some(Some(first)) } else { None })
+                .collect()),
+            (lower::Work::Pages(_), None) => Err(format!("{}: pages without their SRAM", self.what)),
+            _ => Ok(vec![None]),
+        }
+    }
+
+    /// The pieces of the pages from `first` on, their order and their SRAM.
+    fn group(&self, p: &program::Program, first: u64) -> Result<(Vec<pages::Piece>, Vec<(usize, usize)>, Span)> {
+        let op = &self.l.ops[p.ops.start];
+        let (lower::Work::Pages(paged), Some((_, sram))) = (&op.work, self.pages) else { return Err(format!("{}: no pages", op.node)) };
+        let (pieces, order) = paged.group(op, &self.spans, first, sram)?;
+        Ok((pieces, order, sram))
     }
 
     /// The programs that compute what the operations `ops` read from the scratch: none where it is there,
@@ -331,12 +353,16 @@ impl Engine {
             missing.extend(why.map(|why| format!("{file}.tsv: {why}")));
         }
         let mut why = no_tile(&self.last_keys);
-        for key in self.last_keys.clone() {
+        for key in tile_graphs(&self.last_keys) {
             let (d, g) = (&self.model.d, self.model.drafter.as_ref());
             let (l, what) = prompt_graph(d, g, max_ctx, key)?;
             let names = prompt_names(&self.rows, &self.bufs, d, g, self.model.plan.steer_app, key, &l)?;
             let mut part = Part::new(what, l, &names, self.scratch)?;
-            if !matches!(key, PromptKey::App(a, ..) if !typical.contains(&Some(a))) {
+            if let PromptKey::Part(a, t, pages::Part::Merge(nch)) = key {
+                part.what = format!("application {a} T={t} C={nch} by pages");
+                part.pages = Some((nch, self.pages_sram.ok_or("no SRAM for the pages of a prompt tile")?));
+                sheets.add("chain", &format!("# {}: attends page by page, its operations are in prompt.tsv\n", part.what))?;
+            } else if !matches!(key, PromptKey::App(a, ..) if !typical.contains(&Some(a))) {
                 self.chained(&mut part, sheets, &mut gaps)?;
             }
             why = self.traced(&mut part, "prompt", sheets)?;
@@ -376,9 +402,20 @@ impl Engine {
     }
 
     /// Prepares the first `keep` nodes of program `p` of `part`, for a queue trace (`plain`) or as a step
-    /// runs them, hands them to `run` and releases them ([`piece`]).
-    fn with<T>(&mut self, part: &Part, p: &program::Program, keep: usize, plain: bool, run: impl FnOnce(&mut DagSession, &PreparedDag, &program::Census) -> Tried<T>) -> Tried<T> {
+    /// runs them, hands them to `run` and releases them ([`piece`]). Of a program of pages the group from
+    /// page `group` on, whole and in the one form it has.
+    fn with<T>(&mut self, part: &Part, p: &program::Program, group: Option<u64>, keep: usize, plain: bool, run: impl FnOnce(&mut DagSession, &PreparedDag, &program::Census) -> Tried<T>) -> Tried<T> {
         self.owner.lease.before_program().map_err(sent)?;
+        if let Some(first) = group {
+            let (pieces, order, sram) = part.group(p, first)?;
+            let (kernels, session) = (&self.kernels, self.session.as_mut().expect("an open engine has a session"));
+            return piece(
+                session,
+                |session| prepare_pages(session, kernels, pieces, order, sram),
+                |session, ready| run(session, &ready.dag, &ready.census),
+                |session, ready| session.release(ready.dag),
+            );
+        }
         let (census, words) = program::place(&part.l, &part.spans, p, &mut self.routes)?;
         let (kernels, routes, session) = (&self.kernels, &mut self.routes, self.session.as_mut().expect("an open engine has a session"));
         let bind = |b: &DagBinder<'_>| {
@@ -401,12 +438,14 @@ impl Engine {
     /// Computes what the operations `ops` read from the scratch, unless it is there.
     fn inputs(&mut self, part: &mut Part, ops: &Range<usize>) -> Tried<()> {
         for p in part.before(ops)? {
-            self.with(part, &p, usize::MAX, false, |session, dag, census| {
-                for r in direct_trace::run_reported(session, &[dag], false, "ik2 profile inputs").map_err(sent)? {
-                    census.check(r.mme_patched, r.mme_skipped, r.mme_passthrough).map_err(|e| sent(Failed::step_refused(e)))?;
-                }
-                Ok(())
-            })?;
+            for group in part.groups(&p)? {
+                self.with(part, &p, group, usize::MAX, false, |session, dag, census| {
+                    for r in direct_trace::run_reported(session, &[dag], false, "ik2 profile inputs").map_err(sent)? {
+                        census.check(r.mme_patched, r.mme_skipped, r.mme_passthrough).map_err(|e| sent(Failed::step_refused(e)))?;
+                    }
+                    Ok(())
+                })?;
+            }
             part.stored.ran(p.ops, true);
         }
         if part.stored.ready(ops) { Ok(()) } else { Err(format!("the inputs of {} do not lie in the scratch together", part.l.ops[ops.start].node).into()) }
@@ -420,7 +459,7 @@ impl Engine {
         }
         self.inputs(part, &ops)?;
         let p = part.program(ops.clone())?;
-        let us = self.with(part, &p, keep, false, |session, dag, _| times(session, dag, RUNS, "ik2 chain"));
+        let us = self.with(part, &p, None, keep, false, |session, dag, _| times(session, dag, RUNS, "ik2 chain"));
         part.stored.ran(ops, us.is_ok() && keep >= p.nodes);
         us
     }
@@ -488,37 +527,46 @@ impl Engine {
         let programs = program::plain(&part.l, &part.spans)?;
         program::own_bytes(&part.l, &part.spans, &programs)?;
         for (i, p) in programs.iter().enumerate() {
-            let labels = program::labels(&part.l, &part.spans, p)?;
             let refused = |why: String| format!("{what} program {i}: {why}");
             match self.inputs(part, &p.ops) {
                 Err(Miss::Refused(why)) => return Ok(Some(refused(why))),
                 other => other?,
             }
-            let text = match self.with(part, p, usize::MAX, true, |session, dag, _| trace(session, dag)) {
-                Ok((split, steps)) => {
-                    let mut text = format!("# {what} program {i}: {split}\n");
-                    for d in steps {
-                        let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
-                        names.dedup();
-                        text += &format!(
-                            "{what}/{i}\t{}\t{:.2}\t{:.2}\t{}\t{}\n",
-                            d.engine, d.start as f64 / 50.0, d.end as f64 / 50.0, d.nodes.len(), names.join(",")
-                        );
+            let mut text = String::new();
+            for group in part.groups(p)? {
+                let (at, labels) = match group {
+                    Some(first) => {
+                        let node = &part.l.ops[p.ops.start].node;
+                        (format!("{i} pages from {first}"), part.group(p, first)?.0.iter().map(|piece| format!("{node} {}", piece.name())).collect())
                     }
-                    text
-                }
-                // Too many dispatches for a trace: the program's own time, launch and drain included.
-                Err(Miss::Refused(why)) => match self.with(part, p, usize::MAX, false, |session, dag, _| times(session, dag, 5, "ik2 profile")) {
-                    Ok(us) => {
-                        let mut names = labels;
-                        names.dedup();
-                        format!("{what}/{i}\trun\t0.00\t{us:.2}\t{}\t{}\n", p.nodes, names.join(","))
+                    None => (i.to_string(), program::labels(&part.l, &part.spans, p)?),
+                };
+                text += &match self.with(part, p, group, usize::MAX, true, |session, dag, _| trace(session, dag)) {
+                    Ok((split, steps)) => {
+                        let mut text = format!("# {what} program {at}: {split}\n");
+                        for d in steps {
+                            let mut names: Vec<&str> = d.nodes.iter().filter_map(|&n| labels.get(n)).map(String::as_str).collect();
+                            names.dedup();
+                            text += &format!(
+                                "{what}/{at}\t{}\t{:.2}\t{:.2}\t{}\t{}\n",
+                                d.engine, d.start as f64 / 50.0, d.end as f64 / 50.0, d.nodes.len(), names.join(",")
+                            );
+                        }
+                        text
                     }
-                    Err(Miss::Refused(e)) => return Ok(Some(refused(format!("neither traced ({why}) nor timed ({e})")))),
-                    Err(e) => return Err(Failed::from(e).at(format_args!("{what} program {i}"))),
-                },
-                Err(e) => return Err(Failed::from(e).at(format_args!("{what} program {i}"))),
-            };
+                    // Too many dispatches for a trace: the program's own time, launch and drain included.
+                    Err(Miss::Refused(why)) => match self.with(part, p, group, usize::MAX, false, |session, dag, _| times(session, dag, 5, "ik2 profile")) {
+                        Ok(us) => {
+                            let (nodes, mut names) = (if group.is_some() { labels.len() } else { p.nodes }, labels);
+                            names.dedup();
+                            format!("{what}/{at}\trun\t0.00\t{us:.2}\t{nodes}\t{}\n", names.join(","))
+                        }
+                        Err(Miss::Refused(e)) => return Ok(Some(refused(format!("neither traced ({why}) nor timed ({e})")))),
+                        Err(e) => return Err(Failed::from(e).at(format_args!("{what} program {at}"))),
+                    },
+                    Err(e) => return Err(Failed::from(e).at(format_args!("{what} program {at}"))),
+                };
+            }
             part.stored.ran(p.ops.clone(), true);
             sheets.add(file, &text)?;
         }
@@ -532,6 +580,13 @@ impl Engine {
 fn emptied<A, B, P>(steps: &mut BTreeMap<A, P>, prompt: &mut BTreeMap<B, P>, release: impl FnMut(P) -> Result<()>) -> (usize, std::result::Result<(), Boxed>) {
     let of: Vec<P> = std::mem::take(steps).into_values().chain(std::mem::take(prompt).into_values()).collect();
     (of.len(), all(of.into_iter().map(release)))
+}
+
+/// The graphs of a tile to measure: an application that attends by pages is one, named by its merge, which
+/// says how many pages the tile reads.
+// TODO(proof #1217): every application of the tile is in it once.
+fn tile_graphs(keys: &[PromptKey]) -> Vec<PromptKey> {
+    keys.iter().copied().filter(|key| !matches!(key, PromptKey::Part(_, _, part) if !matches!(part, pages::Part::Merge(_)))).collect()
 }
 
 /// Why there is no prompt tile to measure, if the engine read none (`last_keys`).
@@ -833,6 +888,42 @@ mod tests {
             assert_eq!(released.err().map(|e| e.to_string()), fails.map(|_| "a release failed".to_string()));
         }
         assert_eq!(no_tile(&keys), None, "the tile's graphs are named apart from their programs");
+    }
+
+    /// An application that attends by pages is measured once, with every group of a served tile once.
+    #[test]
+    fn an_application_by_pages_is_one_graph() {
+        let mut d = draft::tests::drafting(true);
+        let max_ctx = 262_144;
+        d.paged = pages::Paged::tiles(&d, 1024, max_ctx);
+        assert_eq!(d.paged, 1024, "this model attends by pages");
+        let a = d.apps.iter().rposition(|a| !a.sliding).unwrap();
+        for nch in [8, 13, 64] {
+            let keys: Vec<_> = [PromptKey::Embed(1024)].into_iter().chain(pages::Part::all(nch).map(|p| PromptKey::Part(a, 1024, p))).chain([PromptKey::Final(1024)]).collect();
+            let one = PromptKey::Part(a, 1024, pages::Part::Merge(nch));
+            assert_eq!(tile_graphs(&keys), [PromptKey::Embed(1024), one, PromptKey::Final(1024)]);
+            let mut part = part("pages", prompt_graph(&d, None, max_ctx, one).unwrap().0);
+            let programs = program::plain(&part.l, &part.spans).unwrap();
+            let paged: Vec<_> = programs.iter().filter(|p| matches!(part.l.ops[p.ops.start].work, lower::Work::Pages(_))).collect();
+            assert_eq!((paged.len(), paged[0].ops.len()), (1, 1), "a program of its own");
+            assert!(part.groups(paged[0]).is_err(), "no SRAM named");
+            let sram = Arena::sram(g2cf_exec::arena::SRAM_BYTES).unwrap().persistent(pages::Paged::sram(), bind::ALIGN).unwrap();
+            part.pages = Some((nch, sram));
+            let mut ran = 0;
+            for p in &programs {
+                let groups = part.groups(p).unwrap();
+                if std::ptr::eq(p, paged[0]) {
+                    assert_eq!(groups, (0..nch).step_by(pages::GROUP as usize).map(Some).collect::<Vec<_>>());
+                    for first in groups {
+                        assert!(!part.group(p, first.unwrap()).unwrap().0.is_empty());
+                    }
+                    ran += 1;
+                } else {
+                    assert_eq!(groups, [None]);
+                }
+            }
+            assert_eq!(ran, 1);
+        }
     }
 
     /// `--step-prompt` without `--time-at` runs no tile, so there is none to measure.

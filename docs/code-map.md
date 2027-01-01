@@ -658,6 +658,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `lower.rs`: An Inkling 2 graph lowered to Direct operations
 - `mod.rs`: Direct-SCAL engine for the Inkling 2 decoders (#425)
 - `pace.rs`: What the steps of a load take, and how many drafts a step checks by that
+- `pages.rs`: The global attention of a wide prompt tile, one page of the caches after the other
 - `plan.rs`: The device memory of a Direct Inkling 2 load, from the graphs it runs, before any allocation
 - `program.rs`: The Direct programs of a bound graph: its operations cut, in order, into programs the DAG constructor takes, and the nodes of each with their waits
 - `prompt.rs`: Prompt tiles on Direct: the family's tile graphs (embedding, one graph per application kind, final mix, one-row head), each bound per use
@@ -2466,6 +2467,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `moe_pack.rs`: The packed tier of routed experts: which layers are packed and how a pass expands them
 - `moe_slots.rs`: The slot cache of routed experts: which layers give up slots and where a pass finds an expert
 - `nic_core.rs`: Work on the card's idle network cores: what the engine decides before it hands a core an address, a length or a row number
+- `paged_attention.rs`: Attention that goes through the K/V caches page by page: whether every launch reaches its elements with the signed 32-bit offsets a kernel has
 - `pdf_bounds.rs`: Every offset, length, count, depth and byte budget that the PDF reader takes from a document
 - `prefix_park.rs`: Prompts parked in device memory: where a slot lies, which position is kept, and the life of a slot
 - `prefix_reuse.rs`: Reusing the rows of an earlier prompt: how far two prompts agree, which slot is taken and which is dropped

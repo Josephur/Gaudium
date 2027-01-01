@@ -5,7 +5,7 @@
 //! - The sliding applications' rings and every short convolution's history are overwritten by later
 //!   rows: a kept position holds a copy of all of them.
 //! - Positions are a widest prompt tile apart. The next tile depends on its position and the rows
-//!   left alone (`plan::tile_rows`, `plan::tile_at`), so a resumed prompt runs the tiles a cold one
+//!   left alone (`plan::next_tile`), so a resumed prompt runs the tiles a cold one
 //!   runs from there.
 //!
 //! Which buffers those are, and how large, is the load's own plan's: no count, width or tile is
@@ -161,9 +161,8 @@ mod tests {
                     let plan = PrefixCache::new(s.every, 3, 0, true, max_ctx).plan(&prompt, &[], reuse, false);
                     let (mut pos, mut ends, mut widest_read) = (0, Vec::new(), 0);
                     while pos < len {
-                        let widest = plan::tile_rows(&d, p.tile, max_ctx, pos, &bucket);
                         let end = tile_end(&plan, s.every, pos, len);
-                        let rows = plan::tile_at(end - pos, widest, max_ctx - pos).0;
+                        let rows = plan::next_tile(&d, p.tile, max_ctx, pos, end - pos, &bucket).0;
                         (pos, widest_read) = (pos + rows, widest_read.max(rows));
                         ends.push(pos);
                     }
@@ -186,8 +185,7 @@ mod tests {
             let ends = |mut pos: u64, len: u64| {
                 let mut out = vec![pos];
                 while pos < len {
-                    let widest = plan::tile_rows(&d, p.tile, max_ctx, pos, &bucket);
-                    pos += plan::tile_at(len - pos, widest, max_ctx - pos).0;
+                    pos += plan::next_tile(&d, p.tile, max_ctx, pos, len - pos, &bucket).0;
                     out.push(pos);
                 }
                 out

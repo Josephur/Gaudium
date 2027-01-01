@@ -77,6 +77,8 @@ impl Size {
                 let ops = products(op, spans)?;
                 Self { nodes: ops.len(), plain: ops.iter().map(lower::tiles).sum(), ..Self::default() }
             }
+            // (built by its own rules: what counts here is that it stands alone)
+            Work::Pages(p) => Self { nodes: p.nodes(), ..Self::default() },
             Work::Experts(e) => Self { nodes: e.pass.steps(), plain: 0, routed: e.pass.descriptors(), trains: e.pass.trains() },
         })
     }
@@ -294,9 +296,17 @@ fn whole(l: &Lowered) -> Vec<bool> {
     may
 }
 
+/// Which operations of `l` are programs of their own: an attention of pages and the merge of them
+/// ([`super::pages`]), which later uses of the application run without the rest.
+fn alone(l: &Lowered) -> Vec<bool> {
+    let pages: Vec<usize> = (0..l.ops.len()).filter(|&i| matches!(l.ops[i].work, Work::Pages(_))).collect();
+    let reads = |op: &Op| pages.iter().any(|&p| l.ops[p].outputs.iter().any(|o| op.inputs.iter().any(|v| v.meets(o))));
+    l.ops.iter().enumerate().map(|(i, op)| pages.contains(&i) || reads(op)).collect()
+}
+
 /// The operations of `l` in order, in few programs of at most `limit` of `cost` each (an operation
 /// that alone has more is one) and at most [`MAX_RECORDS`] records, cut before an operation that writes
-/// bytes the program touched before, and where [`whole`] allows it.
+/// bytes the program touched before, and where [`whole`] allows it. What stands [`alone`] is a program.
 // TODO(proof #1217): the ranges partition 0..l.ops.len() in order, no operation of a
 // program writes a byte an earlier operation of the program read or wrote, and the run table of
 // every program holds its records.
@@ -307,7 +317,7 @@ fn cut(l: &Lowered, sizes: &[Size], limit: usize, cost: impl Fn(&Op, Size) -> us
     if let Some((op, size)) = l.ops.iter().zip(sizes).find(|(_, size)| size.trains > MAX_RECORDS) {
         return Err(format!("{}: {} routed products exceed one program", op.node, size.trains));
     }
-    let may = whole(l);
+    let (may, alone) = (whole(l), alone(l));
     let mut out: Vec<Program> = Vec::new();
     let mut touched: Vec<Vec<&lower::Operand>> = vec![Vec::new(); l.buffers.len()];
     let mut start = 0;
@@ -318,6 +328,9 @@ fn cut(l: &Lowered, sizes: &[Size], limit: usize, cost: impl Fn(&Op, Size) -> us
             spent += cost(op, sizes[end]);
             records.add(sizes[end]);
             let rewrites = op.outputs.iter().any(|v| touched[v.buffer].iter().any(|o| o.meets(v)));
+            if end > start && (alone[end] || alone[end - 1]) {
+                break;
+            }
             if end > start && (spent > limit || records.taken > MAX_RECORDS || rewrites) {
                 end = (start + 1..=end).rev().find(|&at| may[at]).unwrap_or(end);
                 break;
@@ -409,6 +422,7 @@ pub(crate) fn nodes(l: &Lowered, spans: &[Span], edges: &[Vec<usize>], p: &Progr
                     nodes.push(Node { op: o, after });
                 }
             }
+            Work::Pages(_) => return Err(format!("{}: pages are programs of their own", op.node)),
             Work::Experts(e) => {
                 let w = words.ok_or_else(|| format!("{}: experts without route words", op.node))?;
                 for (step, after) in e.steps(op, spans, w.storage, w.table + 4 * before)? {
