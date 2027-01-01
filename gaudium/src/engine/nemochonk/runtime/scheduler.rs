@@ -2630,8 +2630,8 @@ pub(crate) fn serve_lane_feed_with_vision(
             while pending_vision_job.is_none() {
                 // Wave packing still paces individual lanes when spread is off.
                 // TODO(proof #1217): a cohort waits only when spread is enabled.
-                let pace = entry_pace.as_ref().filter(|_| groups.is_none() || cfg.spread_lanes);
-                let now_us = if pace.is_some() { pace_now() } else { 0 };
+                let decode_pace = entry_pace.as_ref().filter(|_| groups.is_none() || cfg.spread_lanes);
+                let now_us = if decode_pace.is_some() { pace_now() } else { 0 };
                 let pick_decode = || {
                     #[cfg(test)]
                     if cfg.synchronize_first_decode && stats.total_decode_steps == 0
@@ -2640,7 +2640,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         return (None, None);
                     }
                     if let Some(g) = &groups {
-                        return g.next_paced(next_decode_rr, pace, now_us);
+                        return g.next_paced(next_decode_rr, decode_pace, now_us);
                     }
                     let ready = (0..cfg.max_lanes).filter_map(|off| {
                         let idx = (next_decode_rr + off) % cfg.max_lanes;
@@ -2648,7 +2648,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         lane.ready_for_decode_inject()
                             .then_some((idx, lane.has_pending_drafts()))
                     });
-                    waves::next_step(ready, pace, now_us)
+                    waves::next_step(ready, decode_pace, now_us)
                 };
                 let short_prompt_cap = (cfg.tile_rows as usize / 4).max(64);
                 let pick_tile = || -> Option<usize> {
