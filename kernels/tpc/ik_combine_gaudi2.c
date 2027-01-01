@@ -11,6 +11,8 @@
 //  in3 sink    bf16 {NH, T};  -DHEADS: channels [soff, soff + NH) of the rows, one more scalar; soff a multiple of 128
 //  out0 core   bf16 {128 NH, T}, the checkpoint's order
 //  index space {NH};  -DHEADS (Direct): {NH T}, the heads' rows.   scalars: T, nch, GQ, goff
+//  -DPAGES: with the loop that takes four rows of several pages together, for prompt tiles. The bytes are the same. A decode step has
+//  too few rows for it and is quicker with the shorter program.
 #include "ik_common.h"
 #include "mg_sigmoid.h"
 #include "ik_parts.h"
@@ -29,6 +31,7 @@
     const bfloat128 _g = v_bf16_ld_tnsr_b(_gc, qx); const float128 _s = mg_sigmoid(_g, v_convert_bf16_to_f32_all_b(_g)); \
     float128 _o = MUL2(o_, _i, _i); _o = MUL2(_o, _s.v1, _s.v2); STB2(128 * h, (t_), core, _o) }
 
+#ifdef PAGES
 // Row t + k of four, its coordinates from those of row t and page ch (`at`).
 #define FOUR(F_) F_(0) F_(1) F_(2) F_(3)
 #define M_AT(k_, dch_, c0_, c1_) ({ int5 _c = at; _c[0] = (c0_); _c[1] = (c1_); _c[2] += (k_); if (dch_) _c[3] += G; _c; })
@@ -48,6 +51,7 @@
 #define M_LAST(k_) { const float128 st = M_PAIR(k_, 0, stats); float128 d; d.v1 = M_DROP(st.v1, k_); d.v2 = d.v1; \
     const float128 e = mg_exp(d); S##k_ = MAC1(e.v1, st.v2, S##k_); o##k_ = MAC2(M_PART(k_, 0), e.v1, e.v1, o##k_); }
 #define M_OUT(k_) OUT(o##k_, S##k_, t + k_)
+#endif
 
 #ifdef KV8
 void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int T, int nch, int GQ, int goff, int spv_bits)
@@ -85,6 +89,7 @@ void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int
                 }
             }
         }
+#ifdef PAGES
         // Several pages, a product a head: four rows together and two pages an exponential, so that no load and no sum waits for the
         // page before it. A row's own operations and their order are those of the rows below, and so are its bits.
         if (nch > 1 && !_halved) {
@@ -114,6 +119,7 @@ void main(tensor ao_part, tensor stats, tensor qx, tensor sink, tensor core, int
                 FOUR(M_OUT)
             }
         }
+#endif
 #pragma nounroll
         for (; t < t1; ++t) {
             SINK(t)

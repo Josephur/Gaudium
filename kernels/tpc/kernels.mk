@@ -420,7 +420,7 @@ KERNEL_OBJS += $(KDIR)/steer_gaudi2.o
 # position rings, clipped / position-scaled queries, biased softmax with a sink, sigmoid router, soft-capped expert activation.
 IK_KERNELS := ik_mix:ik_mix_gaudi2.c: ik_mixf:ik_mix_gaudi2.c:-DPF32 ik_gin:ik_gin_gaudi2.c: ik_mgate:ik_mgate_gaudi2.c: ik_mgatef:ik_mgate_gaudi2.c:-DFG_F32 \
   ik_norm:ik_norm_gaudi2.c: ik_save:ik_save_gaudi2.c: ik_conva:ik_conv_gaudi2.c: ik_convm:ik_conv_gaudi2.c:-DMLP \
-  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_softmaxh:ik_softmax_gaudi2.c:-DHEADS ik_qpreph:ik_qprep_gaudi2.c:-DHEADS ik_kvpreph:ik_kvprep_gaudi2.c:-DHEADS ik_combineh:ik_combine_gaudi2.c:-DHEADS ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: \
+  ik_kvprep:ik_kvprep_gaudi2.c: ik_softmax:ik_softmax_gaudi2.c: ik_softmaxh:ik_softmax_gaudi2.c:-DHEADS ik_qpreph:ik_qprep_gaudi2.c:-DHEADS ik_kvpreph:ik_kvprep_gaudi2.c:-DHEADS ik_combineh:ik_combine_gaudi2.c:-DHEADS ik_combinehp:ik_combine_gaudi2.c:-DHEADS+-DPAGES ik_route:ik_route_gaudi2.c: ik_moe_act:ik_moe_act_gaudi2.c: \
   ik_argmax:ik_argmax_gaudi2.c: \
   ik_mixn:ik_mix_gaudi2.c:-DNORM ik_mixfn:ik_mix_gaudi2.c:-DPF32+-DNORM ik_convas:ik_conv_gaudi2.c:-DSAVE ik_convms:ik_conv_gaudi2.c:-DMLP+-DSAVE \
   ik_kvpreps:ik_kvprep_gaudi2.c:-DSAVE+-DHEADS ik_mgatefn:ik_mgate_gaudi2.c:-DFG_F32+-DNORM

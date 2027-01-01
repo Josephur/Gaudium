@@ -1996,6 +1996,13 @@ static std::string case_ik_rows(Glue& g) {
         for (size_t i = 0; i < stats.count(); i += 128) { const float m = i % 640 == 0 && nch > 1 ? -1.0e30f : dist(rng) * 4, s = m < -1e29f ? 0.0f : 1.0f + std::abs(dist(rng)) * 30; for (size_t l = 0; l < 64; ++l) { stats.f32()[i + l] = m; stats.f32()[i + 64 + l] = s; } }
         std::string e = simulate(g, "ik_combineh", {&ao, &stats, &qx, &qx}, {&core}, {T, nch, GQ, goff, soff}, nullptr, false, NH * T); if (!e.empty()) return e;
         cycles(J > 1 ? "ik_combineh of shared products" : nch == 64 ? "ik_combineh of 64 pages" : "ik_combineh", T);
+        if (J == 1 && nch > 1) {
+            // (the program of prompt tiles, which takes four rows together)
+            Buf wide = core; std::fill(wide.bytes.begin(), wide.bytes.end(), 0);
+            e = simulate(g, "ik_combinehp", {&ao, &stats, &qx, &qx}, {&wide}, {T, nch, GQ, goff, soff}, nullptr, false, NH * T); if (!e.empty()) return e;
+            if (nch == 64) cycles("ik_combinehp of 64 pages", T);
+            if (wide.bytes != core.bytes) return "ik_combinehp differs from ik_combineh";
+        }
         for (uint32_t t = 0; t < T; ++t) {
             Buf a = parts(GQ), st(DATA_F32, {64, 2, GQ, NKV * nch}), x = row_of(qx, t, 1), o(DATA_BF16, {128 * NH, 1});
             for (uint32_t b = 0; b < NKV * nch; ++b) for (uint32_t r = 0; r < GQ; ++r) {
