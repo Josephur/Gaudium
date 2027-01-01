@@ -934,6 +934,9 @@ refusal and judge rates, which still count every reply that has text.
 
 ## What remains
 
-1. Applying the projection on Qwen 3 MoE and NemoChonk (`steer::apply_status_for`).
-2. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
+1. Extend per-token readouts beyond one-lane Gemma 4 Direct with BF16 weights and KV and
+   capture of the trigger layer. #1109 tracks capture-free readouts, other formats, multiple
+   lanes and other families under the same zero-extra-transfer and HBM requirements.
+2. Applying the projection on Qwen 3 MoE and NemoChonk (`steer::apply_status_for`).
+3. A dose that follows the reply token by token (the rule's ramp, hold and release), as a fixed function of
    the request.
