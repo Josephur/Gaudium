@@ -100,10 +100,10 @@ pub(super) fn bank_pipe(nodes: Vec<Node>) -> Result<Vec<Node>, String> {
         };
         let (Some(b), Some(&writer)) = (bank(i), node.after.first()) else { continue };
         // Even a fixed writer must bound the next fill's lookahead.
-        if matches!(nodes[writer].op, Operation::Tpc(_)) {
-            if fills[writer].replace(b).is_some_and(|last| last != b) {
-                return Err("packed producer spans two banks".into());
-            }
+        if matches!(nodes[writer].op, Operation::Tpc(_))
+            && fills[writer].replace(b).is_some_and(|last| last != b)
+        {
+            return Err("packed producer spans two banks".into());
         }
     }
     let order = bank_order(&fills, &sizes, |i| &nodes[i].after, |i| {

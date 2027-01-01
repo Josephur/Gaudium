@@ -2296,6 +2296,7 @@ The lines are the first sentence each file says of itself. Never edit them here:
 - `native`: Build a host program from source with OpenRattle, without running Cargo
 - `native_cache.py`: Local, checked OpenRattle intermediates
 - `native_features.py`: Cargo feature resolution for the crates of a native OpenRattle build
+- `native_lint.py`: Lint Gaudium's crates, binaries and host contracts with the pinned OpenRattle compiler, without Cargo
 - `native_sdk.py`: Validate a separately built G2CFirm SDK before compiling a native client
 - `native_source.py`: Catch uses of Rust's Unix child-launch extensions in shared production code
 - `native_units.py`: Compile the unit tests of the inner crates with the pinned OpenRattle compiler and run them, without Cargo
