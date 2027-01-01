@@ -93,7 +93,7 @@ fn places(l: &Lowered) -> Result<[usize; 2], String> {
     let (Some(at), None) = (at.next(), at.next()) else { return Err("an application without one attention of pages".into()) };
     let mut readers = (at + 1..l.ops.len()).filter(|&i| l.ops[at].outputs.iter().any(|o| l.ops[i].inputs.iter().any(|v| v.meets(o))));
     match (readers.next(), readers.next()) {
-        (Some(merge), None) if matches!(&l.ops[merge].work, Work::Tpc(c) if c.kernel == K::Combine) => Ok([at, merge]),
+        (Some(merge), None) if matches!(&l.ops[merge].work, Work::Tpc(c) if matches!(c.kernel, K::Combine | K::CombineP)) => Ok([at, merge]),
         _ => Err(format!("{}: pages without their merge", l.ops[at].node)),
     }
 }

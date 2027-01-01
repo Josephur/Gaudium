@@ -478,7 +478,7 @@ pub(crate) fn lower_with(g: &GraphBuilder, transient: &dyn Fn(&str) -> bool) -> 
         };
         let mut inputs: Vec<Operand> = n.inputs.iter().map(&mut operand).collect();
         let outputs: Vec<Operand> = n.outputs.iter().map(&mut operand).collect();
-        if let Work::Tpc(Call { kernel: kernels::K::Combine | kernels::K::Dcomb, .. }) = &work {
+        if let Work::Tpc(Call { kernel: kernels::K::Combine | kernels::K::CombineP | kernels::K::Dcomb, .. }) = &work {
             inputs[0].dims = kernels::parts(&inputs[0].dims);
         }
         if let Work::Tpc(c) = &work {
