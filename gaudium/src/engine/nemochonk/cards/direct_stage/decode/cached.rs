@@ -251,8 +251,7 @@ impl DirectStageBackend {
                 &mut self.decode_packed_cache, &[],
                 PrepareMode::Step { demand: key.expert_class == ExpertClass::Writing },
                 |session, admission| {
-                    #[allow(unused_mut)]
-                    let mut build = || compile_unified_stage_writing(
+                        let mut build = || compile_unified_stage_writing(
                         session, admission,
                         &mut self.bank,
                         self.routes.as_mut(),
@@ -276,7 +275,7 @@ impl DirectStageBackend {
                     );
                     #[cfg(feature = "rapid-stage")]
                     {
-                        let (result, kernels) = rapid::record_kernels(build);
+                        let (result, kernels) = rapid::record_kernels(&mut build);
                         if result.is_ok() {
                             rapid_recorded = kernels;
                         }

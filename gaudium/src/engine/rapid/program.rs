@@ -570,6 +570,12 @@ impl Pool {
         if !live.sram_guard.is_idle() {
             return Err("cannot switch a busy stage".into());
         }
+        if b.prefill_cache.pinned_count() != 0 || b.wide_moe_cache.pinned_count() != 0
+            || b.decode_cache.pinned_count() != 0 || b.mtp_cache.pinned_count() != 0
+            || b.decode_packed_cache.rapid_pinned_count() != 0
+        {
+            return Err("pinned program would survive switch. Refusing stale code".into());
+        }
         let engine = *self.engine.get_or_insert(group::Resolved {
             chain: b.prefill_chain,
             orders: (b.stage_order, b.prefill_options.dag_order),
@@ -590,6 +596,16 @@ impl Pool {
             dag_order: program.orders.1,
             weights: trial.weights,
             orders: trial.orders.clone(),
+        };
+        let orders = match &trial.orders {
+            Some(key) => Some(
+                self.schedules
+                    .get(key)
+                    .ok_or("missing external schedule in pool")?
+                    .0
+                    .clone(),
+            ),
+            None => None,
         };
         let mut code = BTreeMap::new();
         let mut next_pins = BTreeMap::new();
@@ -715,16 +731,6 @@ impl Pool {
         self.last_pins = next_pins;
         (b.stage_order, b.prefill_options.dag_order) = program.orders;
         b.prefill_chain = program.chain;
-        let orders = match &trial.orders {
-            Some(key) => Some(
-                self.schedules
-                    .get(key)
-                    .ok_or("missing external schedule in pool")?
-                    .0
-                    .clone(),
-            ),
-            None => None,
-        };
         ACTIVE.set(Binding {
             weights: trial.weights,
             capture: false,
