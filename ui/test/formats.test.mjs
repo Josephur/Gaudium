@@ -76,3 +76,16 @@ test('an output-only change reaches the model restart with every other choice in
   assert.deepEqual(s.posts, [['set_formats', { id:'M', formats:{ ...before, head:'fp8' }, disabled_taps:0 }]]);
   assert.equal(s.jobs.get().ended, 'ok');
 });
+
+test('a change to one part reaches restart with the remaining parts intact', async () => {
+  const before = { weights:'bf16', head:'bf16', experts:'file', dense:'bf16', recurrent:'bf16' };
+  const formats = { ...before, dense:'fp8' };
+  const choice = pickOption({ value:'fp8', state:'ok', entry:'M', formats, also:[] });
+  assert.equal(choice.note, '');
+  assert.ok(!sameFormats(before, choice.formats));
+  const s = server();
+  s.formats = before;
+  await s.jobs.start({ ...plan, earlier:{ ...plan.earlier, formats:before }, formats:choice.formats });
+  assert.deepEqual(s.posts, [['set_formats', { id:'M', formats, disabled_taps:0 }]]);
+  assert.equal(s.jobs.get().ended, 'ok');
+});

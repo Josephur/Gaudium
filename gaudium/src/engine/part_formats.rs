@@ -43,6 +43,52 @@ pub struct PartFormats {
     pub draft_experts: Option<PartFormat>,
 }
 
+/// What a load runs its single parts in, as the model screen offers them. All empty for a family whose engine
+/// has one format for the matrices of its layers: `--precision` is the choice there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoadedParts {
+    pub formats: PartFormats,
+    /// The drafter layers, independent of its output layer (`--draft-fp8`).
+    pub draft_layers: Option<PartFormat>,
+}
+
+/// The parts of [`LoadedParts`]: the key of each on the model screen, and its name there.
+pub const SCREEN: [(&str, &str); 7] = [
+    ("experts", "Experts"),
+    ("dense", "Dense blocks and shared experts"),
+    ("recurrent", "Recurrent mixers"),
+    ("attention", "Attention"),
+    ("latent", "Projections of the experts"),
+    ("draftExperts", "Drafter experts"),
+    ("draftLayers", "Drafter layers"),
+];
+
+impl LoadedParts {
+    /// The format of each part, in the order of [`SCREEN`].
+    pub const fn all(self) -> [Option<PartFormat>; 7] {
+        let PartFormats { experts, dense, recurrent, attention, latent, draft_experts } = self.formats;
+        [experts, dense, recurrent, attention, latent, draft_experts, self.draft_layers]
+    }
+
+    // TODO(proof #1217): `Self::of(p.all()) == p`, so a click on one part changes that part alone.
+    pub const fn of(all: [Option<PartFormat>; 7]) -> Self {
+        let [experts, dense, recurrent, attention, latent, draft_experts, draft_layers] = all;
+        Self { formats: PartFormats { experts, dense, recurrent, attention, latent, draft_experts }, draft_layers }
+    }
+
+    /// These parts with part `i` of [`SCREEN`] in `format`.
+    pub const fn with(self, i: usize, format: PartFormat) -> Self {
+        let mut all = self.all();
+        all[i] = Some(format);
+        Self::of(all)
+    }
+
+    /// The parts of the drafter follow a drafter: none is named without one.
+    pub const fn without_drafter(self) -> Self {
+        Self { formats: PartFormats { draft_experts: None, ..self.formats }, draft_layers: None }
+    }
+}
+
 /// The options, in the order of [`PartFormats::named`].
 pub const OPTIONS: [&str; 6] = ["--experts", "--dense", "--recurrent", "--attention", "--latent", "--draft-experts"];
 
@@ -154,6 +200,19 @@ mod tests {
         let mut p = PartFormats::default();
         all.iter().for_each(|(option, word)| p.set(option, word).unwrap());
         p
+    }
+
+    #[test]
+    fn a_click_on_a_part_changes_that_part_alone() {
+        let start = LoadedParts::of([Some(PartFormat::Bf16); 7]);
+        for i in 0..SCREEN.len() {
+            let next = start.with(i, PartFormat::Fp8);
+            let moved: Vec<usize> = (0..SCREEN.len()).filter(|&k| next.all()[k] != start.all()[k]).collect();
+            assert_eq!((moved, LoadedParts::of(next.all())), (vec![i], next));
+        }
+        let alone = start.without_drafter();
+        assert_eq!((alone.formats.draft_experts, alone.draft_layers, alone.formats.latent), (None, None, Some(PartFormat::Bf16)));
+        assert_eq!(LoadedParts::default().all(), [None; 7]);
     }
 
     #[test]
