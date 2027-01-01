@@ -234,6 +234,15 @@ impl Step {
         if model.kind == Kind::Routed {
             write!(out, ",\"experts\":{}", model.experts).unwrap();
         }
+        if let Some(sram) = model.sram.filter(|s| s.capacity_bytes() > 0) {
+            write!(
+                out,
+                ",\"sram_used\":{},\"sram_capacity\":{}",
+                sram.used_bytes(),
+                sram.capacity_bytes()
+            )
+            .unwrap();
+        }
         // DSpine's next draft belongs to the step that consumes it.
         // Sum before rounding so short host operations retain their weight.
         if self.step != 0 {
@@ -331,6 +340,20 @@ mod tests {
         let layers = f.get("routes").unwrap().as_array().unwrap();
         assert_eq!(layers.len(), 40);
         assert_eq!(layers[39].dump(), "[0,1,255,3,4,5,6,7]");
+    }
+
+    #[test]
+    fn frame_names_sram_footprint_only_when_one_was_stamped() {
+        // No program prepared in the session: no footprint, no fields, so the
+        // Observatory keeps saying SRAM occupancy is not in the capture.
+        let model = &Model::routed("Qwen4-35B-A3B", "BF16", 40);
+        let f = parse_json(&test_step(1).json(model, Sample::checked(model, 1, vec![0x03ff_0100, 0x0706_0504].repeat(40), 0))).unwrap();
+        assert!(f.get("sram_used").is_none() && f.get("sram_capacity").is_none());
+        // A zero-capacity default footprint is not a measurement either.
+        let mut model = Model::routed("Qwen4-35B-A3B", "BF16", 40);
+        model.sram = Some(g2cf_exec::runtime::dag::SramFootprint::default());
+        let f = parse_json(&test_step(1).json(&model, Sample::checked(&model, 1, vec![0x03ff_0100, 0x0706_0504].repeat(40), 0))).unwrap();
+        assert!(f.get("sram_used").is_none() && f.get("sram_capacity").is_none());
     }
 
     #[test]
