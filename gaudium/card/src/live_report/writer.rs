@@ -745,6 +745,13 @@ fn flush(
                 j.push_str(&st.hbm_kinds);
             }
         }
+        if let Some(s) = st.sram_mib {
+            j.push_str(&format!(
+                ",\"sram\":{{\"used_mib\":{},\"capacity_mib\":{}}}",
+                json_opt_f64(Some(s[0]), 1),
+                json_opt_f64(Some(s[1]), 1),
+            ));
+        }
         if !st.sources.is_empty() {
             j.push_str(",\"sources\":");
             j.push_str(&st.sources);

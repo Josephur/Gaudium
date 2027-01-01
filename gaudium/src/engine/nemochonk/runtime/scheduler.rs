@@ -35,7 +35,7 @@ use crate::engine::direct_row_list;
 use crate::engine::host_pick::{takes_lists, Picker};
 use crate::engine::multi_card::lane_spread::EntryPace;
 use crate::engine::nemochonk::block::{LaneStepSlice, TileArgs};
-use crate::engine::nemochonk::cards::decode_stage_join::packed::{PACKED_MAX_LANES, PACKED_MAX_ROWS};
+use crate::engine::nemochonk::cards::decode_stage_join::packed::PACKED_MAX_ROWS;
 use crate::engine::nemochonk::cards::prefill_cache::TileOptions;
 use crate::engine::nemochonk::cards::transport::HopTiming;
 use crate::engine::nemochonk::cards::worker::{
@@ -945,7 +945,7 @@ struct ActiveLane {
     /// Number of tiles/steps for this lane currently traveling through stages `0..N`.
     in_flight: usize,
     /// Keep a draining packed group together until its original requests leave.
-    grouped: u16,
+    grouped: waves::LaneSet,
     /// True while a local card `N - 1` `MtpDraft` request is in flight for this lane.
     draft_in_flight: bool,
     /// Wall clock when the in-flight `MtpDraft` started so `LanePace` measures full draft+verify.
@@ -1563,9 +1563,7 @@ pub(crate) fn serve_lane_feed_with_vision(
     }
 
     // TODO(proof #1217): every lane index is inside the planned capacity on every worker.
-    if cfg.max_lanes > super::engine::NEMOCHONK_MAX_LANES
-        || cluster.members.iter().any(|m| cfg.max_lanes > m.spec.lanes)
-    {
+    if cluster.members.iter().any(|m| cfg.max_lanes > m.spec.lanes) {
         return Err(format!("NemoChonk scheduler: {} lanes exceed the admitted worker capacity", cfg.max_lanes));
     }
 
@@ -1587,7 +1585,11 @@ pub(crate) fn serve_lane_feed_with_vision(
     let batched = cfg.batched_draft && cfg.max_lanes > 1;
     let row_limit = cluster.members.iter().map(|m| m.spec.max_step_rows)
         .fold(PACKED_MAX_ROWS, u32::min) as usize;
+    // The anchor must fit even without lookup, so the packing limit is nonzero.
     super::engine::validate_lookup_rows(cfg.prompt_lookup_max, row_limit as u32)?;
+    let steady_rows_per_lane = 1usize
+        .saturating_add(cfg.builtin_mtp_depth.max(drafter.kind().max_draft_k()));
+    let packed_cap = (row_limit / steady_rows_per_lane).clamp(1, row_limit);
     let lookup_min = (cfg.builtin_mtp_depth > 0 && cfg.prompt_lookup_max > 0)
         .then(prompt_lookup_min).flatten();
     let lookup_vocab = match cfg.vocab_size {
@@ -1993,7 +1995,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                             draft_in_flight: false,
                             draft_started_at: None,
                             unread: None,
-                            grouped: 0,
+                            grouped: waves::LaneSet::default(),
                             pending_drafts: None,
                             committed_pos: reused as u64,
                             committed_tokens,
@@ -2350,7 +2352,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         draft_in_flight: false,
                         draft_started_at: None,
                         unread: None,
-                        grouped: 0,
+                        grouped: waves::LaneSet::default(),
                         pending_drafts: None,
                         committed_pos: reused as u64,
                         committed_tokens,
@@ -2613,9 +2615,9 @@ pub(crate) fn serve_lane_feed_with_vision(
             // with explicit `wave_pack = false` keeps the existing width-4 slot grouping.
             // TODO(proof #1217): grouping only restricts ready choices, never the ring limits.
             let stage_waves = if cfg.wave_pack && n_stages > 1 { n_stages } else { 1 };
-            let cohort_threshold = if stage_waves > 1 { stage_waves } else { PACKED_MAX_LANES };
+            let cohort_threshold = if stage_waves > 1 { stage_waves } else { packed_cap };
             let mut groups = if packed && (interleave || cfg.max_lanes > cohort_threshold) {
-                waves::Cohorts::decoding(&lanes, &cfg, stage_waves)
+                waves::Cohorts::decoding(&lanes, &cfg, stage_waves, packed_cap)
             } else { None };
             let mut ready = batching::Ready::default();
             let mut drafted_entry = None;
@@ -2710,13 +2712,13 @@ pub(crate) fn serve_lane_feed_with_vision(
                     true
                 } else if let Some(idx) = decode_cand.filter(|_| wave_pack && packed && ready.len() > 0) {
                     let cap = if groups.is_some() {
-                        PACKED_MAX_LANES
+                        packed_cap
                     } else {
                         let eligible = lanes.iter().enumerate().filter(|(idx, lane)| lane.as_ref().is_some_and(|a|
                             a.ready_for_decode_inject() && (a.pending_drafts.is_none()
                                 || entry_pace.as_ref().and_then(|p| p.wait_us(*idx, now_us)).is_none())
                         )).count();
-                        waves::wave_cap(ready.len() + eligible, step_limit - occupied)
+                        waves::wave_cap(ready.len() + eligible, step_limit - occupied, packed_cap)
                     };
                     let next = lanes[idx].as_ref().unwrap();
                     let width = next.pending_drafts.as_ref().map_or_else(
@@ -2727,7 +2729,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     );
                     ready.len() >= cap || ready.rows().saturating_add(1).saturating_add(width) > row_limit
                 } else {
-                    ready.len() == PACKED_MAX_LANES
+                    ready.len() == packed_cap
                 };
                 // Flush before any tile. A group enters as one physical step for lane pacing.
                 if decode_cand.is_none() || flush {
@@ -2885,7 +2887,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                     stats.peak_pipeline_depth = stats.peak_pipeline_depth.max(in_flight_total);
                 } else {
                     let lane_idx = decode_cand.unwrap();
-                    let cohort = groups.as_mut().map_or(0, |g| g.take(lane_idx));
+                    let cohort = groups.as_mut().map_or_else(waves::LaneSet::default, |g| g.take(lane_idx));
                     next_decode_rr = (lane_idx + 1) % cfg.max_lanes;
 
                     let active = lanes[lane_idx].as_mut().unwrap();
@@ -3009,7 +3011,7 @@ pub(crate) fn serve_lane_feed_with_vision(
                         drafts,
                         scores,
                     };
-                    if packed && ready.can_add(&item, row_limit) {
+                    if packed && ready.can_add(&item, row_limit, packed_cap) {
                         ready.push(item.clone());
                     } else {
                         if let Some(step) = ready.take_step() {

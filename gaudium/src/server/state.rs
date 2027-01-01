@@ -485,6 +485,7 @@ pub(super) struct EngineSlot {
     /// The model a switch is for, from the release of the old model until the new one is ready
     /// or the switch ends (reported as `switching_to`; decides nothing).
     pub(super) disabled_taps: std::collections::BTreeMap<usize, u8>,
+    pub(super) live_views: std::collections::BTreeMap<usize, u8>,
     pub(super) loaded_taps_off: u8,
     /// The load that runs or ran last, and who asked for it (decides nothing).
     pub(super) loads: load_origin::Loads,

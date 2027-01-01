@@ -64,8 +64,9 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Minimum concurrent lanes handled by batched `MtpDraft` (single-lane stays on `MtpProgramKind::DraftChain`).
 pub(crate) const MTP_BATCH_MIN_LANES: usize = 2;
-/// Maximum concurrent lanes packed into one batched Stage-3 `DraftChain(depth)` DAG.
-pub(crate) const MTP_BATCH_MAX_LANES: usize = 4;
+/// Maximum concurrent lanes packed into one batched Stage-3 `DraftChain(depth)` DAG, matching
+/// the hardware single-chunk ceiling of `WideMtpSchedule::emit_v2_fp8_inline` (`1..=16` rows).
+pub(crate) const MTP_BATCH_MAX_ROWS: usize = 16;
 
 /// Per-lane static descriptor inside a cached [`MtpBatchKey`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,29 +76,34 @@ pub(crate) struct MtpBatchLaneKey {
     pub searched: bool,
 }
 
-/// Cache key for one compiled batched Stage-3 `DraftChain(depth)` program (`M ∈ 2..=4`).
+/// Cache key for one compiled batched Stage-3 `DraftChain(depth)` program (`M >= 2`, up to
+/// [`MTP_BATCH_MAX_ROWS`]).
+///
+/// Inline fixed storage sized by the per-program hardware row bound [`MTP_BATCH_MAX_ROWS`] keeps
+/// cache lookups (`keep`, `get_hit`, `pin`) `Copy` and allocation-free without capping the
+/// scheduler's concurrent slot count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct MtpBatchKey {
-    pub count: u8,
     pub depth: u32,
     pub head_mode: MtpDraftHeadMode,
-    pub lanes: [MtpBatchLaneKey; MTP_BATCH_MAX_LANES],
+    pub count: u8,
+    pub lanes: [MtpBatchLaneKey; MTP_BATCH_MAX_ROWS],
 }
 
 impl MtpBatchKey {
-    /// Validates and canonicalizes a batched MTP cache key (`2..=4` strictly distinct lanes,
-    /// `depth` in `1..=3`, non-zero per-lane `ctx_bucket`).
-    // TODO(proof #1217): prove MtpBatchKey::new enforces count in 2..=4, depth in 1..=3,
-    // strictly distinct lane indices, positive ctx_bucket for active lanes, and zeroed tail slots.
+    /// Validates and constructs a batched MTP cache key (`2..=MTP_BATCH_MAX_ROWS` strictly
+    /// distinct lanes, `depth` in `1..=3`, non-zero per-lane `ctx_bucket`).
+    // TODO(proof #1217): prove MtpBatchKey::new enforces count in 2..=MTP_BATCH_MAX_ROWS,
+    // depth in 1..=3, strictly distinct lane indices, and positive ctx_bucket for active lanes.
     pub(crate) fn new(
         active_lanes: &[MtpBatchLaneKey],
         depth: u32,
         head_mode: MtpDraftHeadMode,
     ) -> Result<Self, String> {
         let count = active_lanes.len();
-        if !(MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_LANES).contains(&count) {
+        if !(MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_ROWS).contains(&count) {
             return Err(format!(
-                "MtpBatchKey lane count {count} outside {MTP_BATCH_MIN_LANES}..={MTP_BATCH_MAX_LANES}"
+                "MtpBatchKey lane count {count} outside {MTP_BATCH_MIN_LANES}..={MTP_BATCH_MAX_ROWS}"
             ));
         }
         if depth == 0 || depth > MTP_CACHE_MAX_DEPTH {
@@ -105,7 +111,7 @@ impl MtpBatchKey {
                 "MtpBatchKey depth {depth} outside 1..={MTP_CACHE_MAX_DEPTH}"
             ));
         }
-        let mut lanes = [MtpBatchLaneKey::default(); MTP_BATCH_MAX_LANES];
+        let mut lanes = [MtpBatchLaneKey::default(); MTP_BATCH_MAX_ROWS];
         for (i, &entry) in active_lanes.iter().enumerate() {
             if entry.ctx_bucket == 0 {
                 return Err(format!("MtpBatchKey lane[{}]={} has ctx_bucket=0", i, entry.lane));
@@ -119,14 +125,14 @@ impl MtpBatchKey {
             lanes[i] = entry;
         }
         Ok(Self {
-            count: count as u8,
             depth,
             head_mode,
+            count: count as u8,
             lanes,
         })
     }
 
-    pub(crate) const fn count(&self) -> usize {
+    pub(crate) fn count(&self) -> usize {
         self.count as usize
     }
 
@@ -145,7 +151,8 @@ pub(crate) struct MtpBatchDraftInput<'a> {
     pub recent: &'a groups::RecentTiles,
 }
 
-/// Fixed HBM control, carry, and token-output layout for a batched `M ∈ 2..=4` `DraftChain(depth)`.
+/// Fixed HBM control, carry, and token-output layout for a batched `M ∈ 2..=MTP_BATCH_MAX_ROWS`
+/// `DraftChain(depth)`.
 #[derive(Clone, Debug)]
 pub(crate) struct MtpBatchCtrlLayout {
     pub count: usize,
@@ -154,23 +161,23 @@ pub(crate) struct MtpBatchCtrlLayout {
     /// Single contiguous host->device upload slab:
     /// `[s_draft_tok0 | s_draft_cur_4[d][m] | s_draft_samp_ctrl[m] | s_draft_h0 | s_draft_recent[m]]`.
     pub draft_slab: Span,
-    pub draft_cur_off: [[usize; MTP_BATCH_MAX_LANES]; MTP_CACHE_MAX_DEPTH as usize],
-    pub draft_samp_ctrl_off: [usize; MTP_BATCH_MAX_LANES],
+    pub draft_cur_off: [Vec<usize>; MTP_CACHE_MAX_DEPTH as usize],
+    pub draft_samp_ctrl_off: Vec<usize>,
     pub draft_h0_off: usize,
-    pub draft_recent_off: [usize; MTP_BATCH_MAX_LANES],
+    pub draft_recent_off: Vec<usize>,
     /// Contiguous `[M]` `I32` anchor tokens for depth-0 shared `K::Embed`.
     pub s_draft_tok0: Span,
     /// Per-depth, per-lane 4-byte sequence position cursors (each on its own 128 B cache line).
-    pub s_draft_cur_4: [[Span; MTP_BATCH_MAX_LANES]; MTP_CACHE_MAX_DEPTH as usize],
+    pub s_draft_cur_4: [Vec<Span>; MTP_CACHE_MAX_DEPTH as usize],
     /// Per-lane 128-byte sampler control lines (`DevSampleParams + base_seq_pos`).
-    pub s_draft_samp_ctrl: [Span; MTP_BATCH_MAX_LANES],
+    pub s_draft_samp_ctrl: Vec<Span>,
     /// Packed `[dim, M]` BF16 depth-0 anchor hidden states (row `m` is 256-byte aligned).
     pub s_draft_h0: Span,
     /// Per-lane `RecentTiles` buffers for `MtpDraftHeadMode::Grouped`.
-    pub s_draft_recent: [Span; MTP_BATCH_MAX_LANES],
+    pub s_draft_recent: Vec<Span>,
     /// Single contiguous device->host download slab holding `depth * count` 128-byte-spaced tokens.
     pub draft_tok_out_slab: Span,
-    pub s_draft_tok_out: [[Span; MTP_BATCH_MAX_LANES]; MTP_CACHE_MAX_DEPTH as usize],
+    pub s_draft_tok_out: [Vec<Span>; MTP_CACHE_MAX_DEPTH as usize],
     /// Disjoint packed `[dim, M]` BF16 normalized carry hidden states across depths `0..depth`.
     pub s_h_carry: [Span; MTP_CACHE_MAX_DEPTH as usize],
     /// Remaining disjoint transient work region after all control/carry/output slabs.
@@ -179,7 +186,7 @@ pub(crate) struct MtpBatchCtrlLayout {
 
 impl MtpBatchCtrlLayout {
     /// Allocates pairwise-disjoint, 128-byte-aligned control, carry, and token-output slabs from
-    /// `scratch_base` for `count ∈ 2..=4` lanes and `depth ∈ 1..=3` draft steps.
+    /// `scratch_base` for `count ∈ 2..=MTP_BATCH_MAX_ROWS` lanes and `depth ∈ 1..=3` draft steps.
     // TODO(proof #1217): prove every span in MtpBatchCtrlLayout is 128-byte aligned,
     // strictly inside scratch_base, and pairwise disjoint across all active lanes and depths.
     pub(crate) fn allocate(
@@ -188,9 +195,9 @@ impl MtpBatchCtrlLayout {
         count: usize,
         depth: u32,
     ) -> Result<Self, String> {
-        if !(MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_LANES).contains(&count) {
+        if !(MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_ROWS).contains(&count) {
             return Err(format!(
-                "MtpBatchCtrlLayout count {count} outside {MTP_BATCH_MIN_LANES}..={MTP_BATCH_MAX_LANES}"
+                "MtpBatchCtrlLayout count {count} outside {MTP_BATCH_MIN_LANES}..={MTP_BATCH_MAX_ROWS}"
             ));
         }
         if depth == 0 || depth > MTP_CACHE_MAX_DEPTH {
@@ -207,22 +214,22 @@ impl MtpBatchCtrlLayout {
         let mut sc = ScratchBump::new(scratch_base);
 
         // Upload slab layout:
-        // [0..line): s_draft_tok0 ([count] i32 contiguous)
-        // [line .. line + depth*count*line): s_draft_cur_4[d][m]
+        // [0..aligned(count*4)): s_draft_tok0 ([count] i32 contiguous)
+        // [.. + depth*count*line): s_draft_cur_4[d][m]
         // [.. + count*samp_stride): s_draft_samp_ctrl[m]
         // [.. + aligned(count*dim*2)): s_draft_h0
         // [.. + count*recent_stride): s_draft_recent[m]
-        let mut off = line;
-        let mut draft_cur_off = [[0usize; MTP_BATCH_MAX_LANES]; MTP_CACHE_MAX_DEPTH as usize];
+        let mut off = (count * 4).max(4).next_multiple_of(line);
+        let mut draft_cur_off = std::array::from_fn(|_| vec![0usize; count]);
         for row in draft_cur_off.iter_mut().take(depth as usize) {
-            for slot in row.iter_mut().take(count) {
+            for slot in row.iter_mut() {
                 *slot = off;
                 off += line;
             }
         }
         let samp_stride = (DRAFT_SAMP_CTRL_BYTES as usize).next_multiple_of(line);
-        let mut draft_samp_ctrl_off = [0usize; MTP_BATCH_MAX_LANES];
-        for slot in draft_samp_ctrl_off.iter_mut().take(count) {
+        let mut draft_samp_ctrl_off = vec![0usize; count];
+        for slot in &mut draft_samp_ctrl_off {
             *slot = off;
             off += samp_stride;
         }
@@ -234,8 +241,8 @@ impl MtpBatchCtrlLayout {
         off += h0_bytes.next_multiple_of(line);
         let recent_bytes = groups::GroupShape::DEFAULT.recent / groups::TILE * 4;
         let recent_stride = recent_bytes.next_multiple_of(line);
-        let mut draft_recent_off = [0usize; MTP_BATCH_MAX_LANES];
-        for slot in draft_recent_off.iter_mut().take(count) {
+        let mut draft_recent_off = vec![0usize; count];
+        for slot in &mut draft_recent_off {
             *slot = off;
             off += recent_stride;
         }
@@ -245,7 +252,7 @@ impl MtpBatchCtrlLayout {
             .subspan(0, (count * 4) as u64)
             .map_err(|e| format!("mtp_batch s_draft_tok0: {e}"))?;
         let placeholder = s_draft_tok0;
-        let mut s_draft_cur_4 = [[placeholder; MTP_BATCH_MAX_LANES]; MTP_CACHE_MAX_DEPTH as usize];
+        let mut s_draft_cur_4 = std::array::from_fn(|_| vec![placeholder; count]);
         for d in 0..(depth as usize) {
             for m in 0..count {
                 s_draft_cur_4[d][m] = draft_slab
@@ -253,7 +260,7 @@ impl MtpBatchCtrlLayout {
                     .map_err(|e| format!("mtp_batch cur[{d}][{m}]: {e}"))?;
             }
         }
-        let mut s_draft_samp_ctrl = [placeholder; MTP_BATCH_MAX_LANES];
+        let mut s_draft_samp_ctrl = vec![placeholder; count];
         for m in 0..count {
             s_draft_samp_ctrl[m] = draft_slab
                 .subspan(draft_samp_ctrl_off[m] as u64, DRAFT_SAMP_CTRL_BYTES)
@@ -262,7 +269,7 @@ impl MtpBatchCtrlLayout {
         let s_draft_h0 = draft_slab
             .subspan(draft_h0_off as u64, h0_bytes as u64)
             .map_err(|e| format!("mtp_batch s_draft_h0: {e}"))?;
-        let mut s_draft_recent = [placeholder; MTP_BATCH_MAX_LANES];
+        let mut s_draft_recent = vec![placeholder; count];
         for m in 0..count {
             s_draft_recent[m] = draft_slab
                 .subspan(draft_recent_off[m] as u64, recent_bytes as u64)
@@ -274,7 +281,7 @@ impl MtpBatchCtrlLayout {
             .and_then(|n| n.checked_mul(line))
             .ok_or("MtpBatchCtrlLayout tok_out size overflow")?;
         let draft_tok_out_slab = sc.alloc(tok_out_bytes as u64)?;
-        let mut s_draft_tok_out = [[placeholder; MTP_BATCH_MAX_LANES]; MTP_CACHE_MAX_DEPTH as usize];
+        let mut s_draft_tok_out = std::array::from_fn(|_| vec![placeholder; count]);
         for d in 0..(depth as usize) {
             for m in 0..count {
                 let tok_off = ((d * count + m) * line) as u64;
@@ -501,9 +508,9 @@ fn emit_batched_bf16_sram_mtp_moe_inline(
         return Err("batched bf16-sram mtp moe requires disjoint x_post_attn and x_out".into());
     }
     let m_rows = rows as usize;
-    if !(MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_LANES).contains(&m_rows) {
+    if !(MTP_BATCH_MIN_LANES..=MTP_BATCH_MAX_ROWS).contains(&m_rows) {
         return Err(format!(
-            "batched bf16-sram mtp moe rows {rows} outside {MTP_BATCH_MIN_LANES}..={MTP_BATCH_MAX_LANES}"
+            "batched bf16-sram mtp moe rows {rows} outside {MTP_BATCH_MIN_LANES}..={MTP_BATCH_MAX_ROWS}"
         ));
     }
     let (d, e, kr, d_lat, d_exp, d_sh) = (
@@ -953,18 +960,18 @@ fn emit_batched_mtp_step_into<L: PinnedLauncher>(
     mtp_geom: DsaGeometry,
     mtp_moe_cfgs: &[MtpMoeConfig],
     mtp_v2_weights: &[(MtpMoeWeightSpans, V2Fp8WeightSpans)],
-    key: MtpBatchKey,
+    key: &MtpBatchKey,
     ctrl: &MtpBatchCtrlLayout,
     step_d: usize,
     step_work: Span,
-    prev_tok_tails: [Option<usize>; MTP_BATCH_MAX_LANES],
+    prev_tok_tails: &[Option<usize>],
     prev_h_tail: Option<usize>,
     is_identity_map: bool,
     nodes: &mut Vec<Node>,
     reuse: &mut Vec<Span>,
     seen: &mut BTreeSet<(u64, u64)>,
     on_pinned: &mut impl FnMut(&Pinned) -> Result<(), String>,
-) -> Result<([Option<usize>; MTP_BATCH_MAX_LANES], Option<usize>), String> {
+) -> Result<(Vec<Option<usize>>, Option<usize>), String> {
     let count = key.count();
     let rows = count as u32;
     let (msl, mp) = arena
@@ -1413,7 +1420,7 @@ fn emit_batched_mtp_step_into<L: PinnedLauncher>(
             }
         }
     };
-    let mut tok_tails = [None; MTP_BATCH_MAX_LANES];
+    let mut tok_tails = vec![None; count];
     let h_tail = match key.head_mode {
         MtpDraftHeadMode::Grouped => {
             let head = mw
@@ -1644,7 +1651,7 @@ pub(crate) fn plan_cached_mtp_batch_program<L: PinnedLauncher>(
     mtp_geom: DsaGeometry,
     mtp_moe_cfgs: &[MtpMoeConfig],
     mtp_v2_weights: &[(MtpMoeWeightSpans, V2Fp8WeightSpans)],
-    key: MtpBatchKey,
+    key: &MtpBatchKey,
     is_identity_map: bool,
     mut on_pinned: impl FnMut(&Pinned) -> Result<(), String>,
 ) -> Result<PlannedMtpBatchProgram, String> {
@@ -1672,7 +1679,7 @@ pub(crate) fn plan_cached_mtp_batch_program<L: PinnedLauncher>(
         let mut nodes: Vec<Node> = Vec::new();
         let mut reuse: Vec<Span> = Vec::new();
         let mut seen: BTreeSet<(u64, u64)> = BTreeSet::new();
-        let mut prev_tok_tails = [None; MTP_BATCH_MAX_LANES];
+        let mut prev_tok_tails = vec![None; count];
         let mut prev_h_tail: Option<usize> = None;
         for step_d in 0..(key.depth as usize) {
             let step_work = ctrl
@@ -1694,7 +1701,7 @@ pub(crate) fn plan_cached_mtp_batch_program<L: PinnedLauncher>(
                 &ctrl,
                 step_d,
                 step_work,
-                prev_tok_tails,
+                &prev_tok_tails,
                 prev_h_tail,
                 is_identity_map,
                 &mut nodes,
@@ -1732,6 +1739,7 @@ pub(crate) fn plan_cached_mtp_batch_program<L: PinnedLauncher>(
     // Attempt 2 (tight scratch or >MAX_BATCH_DAG_NODES fallback): one independent `Plain` DAG per
     // depth reusing the full `ctrl.work_base`, with carry hidden states & tokens kept on-card.
     let mut units: Vec<MtpDecodeUnit> = Vec::with_capacity(key.depth as usize);
+    let empty_tok_tails = vec![None; count];
     for step_d in 0..(key.depth as usize) {
         let mut nodes: Vec<Node> = Vec::new();
         let mut reuse: Vec<Span> = Vec::new();
@@ -1751,7 +1759,7 @@ pub(crate) fn plan_cached_mtp_batch_program<L: PinnedLauncher>(
             &ctrl,
             step_d,
             ctrl.work_base,
-            [None; MTP_BATCH_MAX_LANES],
+            &empty_tok_tails,
             None,
             is_identity_map,
             &mut nodes,
@@ -1786,7 +1794,7 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
     mtp_geom: DsaGeometry,
     mtp_moe_cfgs: &[MtpMoeConfig],
     mtp_v2_plans: &[V2Fp8MtpWeightsPlan],
-    key: MtpBatchKey,
+    key: &MtpBatchKey,
     is_identity_map: bool,
 ) -> Result<CachedMtpProgram, PrepareError> {
     let mtp_v2_weights = bind_mtp_v2(arena, arena_base, mtp_v2_plans)?;
@@ -1887,19 +1895,20 @@ pub(in crate::engine::nemochonk::cards) fn compile_cached_mtp_batch_program(
     })
 }
 
-/// Splits `total` ready lanes into balanced batched chunk sizes in `2..=4` (never leaving a
-/// singleton tail when `total >= 2`: e.g. `5 -> [3, 2]`, `6 -> [4, 2]`, `7 -> [4, 3]`, `8 -> [4, 4]`).
-pub(crate) fn batch_chunk_sizes(total: usize) -> Vec<usize> {
+/// Splits `total` ready lanes into balanced batched chunk sizes in `2..=max_batch` (never leaving
+/// a singleton tail when `total >= 2`: e.g. at `max_batch = 16`, `17 -> [15, 2]`, `18 -> [16, 2]`).
+pub(crate) fn batch_chunk_sizes(total: usize, max_batch: usize) -> Vec<usize> {
+    let max_batch = max_batch.max(MTP_BATCH_MIN_LANES);
     let mut out = Vec::new();
     let mut rem = total;
     while rem > 0 {
-        let take = if rem <= MTP_BATCH_MAX_LANES {
+        let take = if rem <= max_batch {
             rem
-        } else if rem == MTP_BATCH_MAX_LANES + 1 {
-            // 5 -> 3 + 2 instead of 4 + 1 so both batches amortize fixed weights.
-            3
+        } else if rem == max_batch + 1 {
+            // Avoid a singleton tail so both batches amortize fixed weights.
+            rem - MTP_BATCH_MIN_LANES
         } else {
-            MTP_BATCH_MAX_LANES
+            max_batch
         };
         out.push(take);
         rem -= take;

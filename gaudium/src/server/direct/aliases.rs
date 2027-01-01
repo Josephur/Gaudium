@@ -304,6 +304,7 @@ impl Route {
                         return Err("Direct vision settings changed after preflight".into());
                     }
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen4::direct::worker::start_dspine(
                         cfg, h6, profile.as_deref(), lease, *images,
                     )
@@ -323,6 +324,7 @@ impl Route {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     let lease = grant.map(|g| (g.owner.as_str(), g.dir.as_path()));
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen4::direct::worker::start(cfg, h6, profile.as_deref(), lease)
                 }
                 #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -335,6 +337,7 @@ impl Route {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen3::direct::batch_worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -349,6 +352,7 @@ impl Route {
                 let _ = grant;
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::qwen4::direct::batch_worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -364,6 +368,7 @@ impl Route {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
                     crate::engine::muse_glimmer::direct::descriptor(cfg)?;
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::muse_glimmer::direct::worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -377,6 +382,7 @@ impl Route {
             Self::Gemma4 { h6, profile, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::gemma4::direct::worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -390,6 +396,7 @@ impl Route {
             Self::Inkling2 { h6, profile, .. } => {
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 {
+                    let _radar_caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                     crate::engine::inkling2::direct::worker::start_with_grant(
                         cfg, h6, profile.as_deref(), grant.map(|g| (g.owner.as_str(), g.dir.as_path())),
                     )
@@ -1376,9 +1383,8 @@ pub(in crate::server) fn prepare(cfg: &mut ServerConfig, owners: PerFamily<Optio
                 continue;
             }
             if family == ModelFamily::NemoChonk {
-                let max_lanes = crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_LANES as u64;
-                if !(1..=max_lanes).contains(&parallel) {
-                    return Err(format!("Direct alias {id} serves 1 to {max_lanes} lanes (--parallel <id>=<n>)"));
+                if parallel == 0 {
+                    return Err(format!("Direct alias {id} requires at least 1 lane (--parallel <id>=<n>)"));
                 }
                 if selected || own.ple_tier.is_some() || own.pooling.is_some() || own.embed_batch.is_some() {
                     return Err(format!("Direct alias {id} takes no DFusion seed, PLE, or embedding options"));
@@ -1944,6 +1950,9 @@ pub(in crate::server) fn routes_of(
                 if routed {
                     crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
                 }
+                let _caps = crate::engine::insight::direct::profile::enter_profile_lazy(|| {
+                    if routed { profile.as_deref().and_then(|_| crate::engine::direct_owner::routed_nic_root()) } else { profile.clone() }
+                });
                 if plan.lanes > 1 && !plan.embed_mode {
                     let plan = crate::engine::qwen3::direct::serving_lanes(&plan, profile.is_some());
                     routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Q3Batch { h6: h6.clone(), profile, bytes, beside: Some(beside) })?);
@@ -1983,6 +1992,7 @@ pub(in crate::server) fn routes_of(
                 let (plan, mut spec) = q4_config(cfg, id, &entry.dir)?;
                 direct::resolve_formats(&plan, &mut spec).map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let profile = profile.clone();
+                let _caps = crate::engine::insight::direct::profile::enter_profile(profile.as_deref());
                 if plan.lanes > 1 {
                     routes.insert(
                         id.clone(),
@@ -2027,6 +2037,7 @@ pub(in crate::server) fn routes_of(
                     .ok_or("missing Direct alias")?;
                 let qcfg = mg_config(cfg, id, &entry.dir)?;
                 use crate::engine::muse_glimmer::direct::{serving_bytes_for, serving_lanes};
+                let _caps = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
                 let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes_for(&qcfg, nic.is_some()).map(|n| (n, None)) };
                 routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Glimmer { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
                 Ok(())
@@ -2046,6 +2057,7 @@ pub(in crate::server) fn routes_of(
                 let ctx = served_max_ctx(cfg, id, &entry.dir);
                 let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
                 use crate::engine::gemma4::direct::{serving_bytes, serving_lanes};
+                let _caps = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
                 let plan = if qcfg.lanes > 1 { serving_lanes(&qcfg, nic.is_some()).map(|(n, b)| (n, Some(b))) } else { serving_bytes(&qcfg, nic.is_some()).map(|n| (n, None)) };
                 routes.insert(id.clone(), Route::planned(id, plan, |(bytes, beside)| Route::Gemma4 { h6: h6.clone(), profile: nic.clone(), bytes, beside })?);
                 Ok(())
@@ -2066,6 +2078,9 @@ pub(in crate::server) fn routes_of(
                 let (qcfg, _) = engine_config_of(cfg, id, &entry.dir, ctx);
                 crate::engine::direct_owner::check_routed_images().map_err(|e| format!("Direct alias {id}: {e}"))?;
                 let nic = nic_profile_of(cfg, id, profile.clone());
+                let _caps = crate::engine::insight::direct::profile::enter_profile_lazy(|| {
+                    crate::engine::inkling2::direct::worker::own_profile(nic.as_deref())
+                });
                 let bytes = crate::engine::inkling2::direct::worker::serving_bytes(&qcfg, nic.is_some());
                 routes.insert(id.clone(), Route::planned(id, bytes, |bytes| Route::Inkling2 { h6: h6.clone(), profile: nic, bytes })?);
                 Ok(())

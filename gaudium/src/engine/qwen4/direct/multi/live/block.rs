@@ -386,7 +386,7 @@ fn last_layer(seq: &Sequence) -> Result<Section<'_>> {
     }
     Ok(Section {
         ops, labels, pairs: pairs::within(&seq.pairs, start..end), layers: 1,
-        beside: seq.beside, core: false, reuse: vec![],
+        beside: seq.beside, core: false, reuse: vec![], explicit: vec![],
     })
 }
 

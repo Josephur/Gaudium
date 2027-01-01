@@ -31,8 +31,29 @@ const FEATURES = [[1, 'Context radar'], [2, 'Observatory'], [4, 'Mind reader']];
 // One row per feature. `spareNic` is the server's mask of the features that run only on a NIC
 // engine the machine leaves free (a server that links its cards may have none to spare).
 export function features(row, disabled = 0, spareNic = 0) {
-  return FEATURES.map(([bit, label]) => ({ bit, label, available: !!(row.taps & bit),
-    on: !!(row.taps & bit & ~disabled), spareNic: !!(spareNic & bit) }));
+  return FEATURES.map(([bit, label], i) => {
+    const available = !!(row.taps & bit);
+    return { bit, label, available, on: !!(row.taps & bit & ~disabled), spareNic: !!(spareNic & bit),
+      why: available ? '' : (row.tapWhy?.[i] || 'Unavailable for this profile.') };
+  });
+}
+
+// Per-model live views (`--xray`, `--ghost-drafts`, `--a2ui`), by their bit in a profile's `views`.
+const LIVE_VIEWS = [
+  [1, 'Brain Scan X-Ray', 'Per-token log-probabilities, entropy shading and alternate branches.'],
+  [2, 'Ghost drafts', 'Speculative step drafts streamed in grey ahead of the reply.'],
+  [4, 'Interactive interfaces (A2UI)', 'Forms, cards and buttons drawn in the chat when a request asks.'],
+];
+export function liveViews(row, chosen) {
+  if (row.views === undefined) return [];
+  const avail = row.views || 0;
+  const onMask = (chosen ?? row.viewsOn ?? 0) & avail;
+  const startMask = (row.viewsStart ?? row.viewsOn ?? 0) & avail;
+  return LIVE_VIEWS.map(([bit, label, help], i) => {
+    const available = !!(avail & bit), on = !!(onMask & bit);
+    return { bit, label, help, available, on, changed: available && on !== !!(startMask & bit),
+      why: available ? '' : (row.viewWhy?.[i] || 'Unavailable for this profile.') };
+  });
 }
 
 export const tokens = n => Number(n).toLocaleString('en-US');

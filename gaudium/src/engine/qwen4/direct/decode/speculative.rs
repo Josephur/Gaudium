@@ -400,6 +400,7 @@ pub(super) fn run(
             .taps
             .map(|plan| owner.bind_taps(plan, &verified, &load.kernels, &load.model))
             .transpose()?;
+        owner.note_sram_peak();
         let mut capture = load.capture.map(|p| owner.bind_capture(p)).transpose()?;
         let loaded = owner.add_prompt_widths(&setup)?;
         if let Some(t) = load.batch.and_then(|b| b.rows()) {

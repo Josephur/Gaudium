@@ -14,7 +14,7 @@ use super::*;
 /// pinned launch. The session remains the hard limit for every allocation.
 // TODO(proof #1217): charge each resident DAG once, and release only idle, unpinned, unspared victims.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn retain_program<K: Copy + Ord, V>(
+pub(super) fn retain_program<K: Clone + Ord, V>(
     cache: &mut PreparedProgramCache<K, V>,
     flight: &SramFlightGuard,
     key: K,

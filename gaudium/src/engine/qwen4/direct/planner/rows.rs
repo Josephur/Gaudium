@@ -973,6 +973,21 @@ fn wide_sums<'a>(nodes: &[NodeIoView<'a>]) -> Vec<RawProduct<'a>> {
     nodes.iter().filter(wide).map(|n| (n.outputs[0].name, RowsPlan::fp8_raw(n.outputs[0].name), [n.outputs[0].bytes, 2 * n.outputs[0].bytes], sequence(n))).collect()
 }
 
+/// Cumulative block-rank counts written beside each layer's `qbm` bitmap by `qsa_selectr`/`rs`
+/// for SRAM-resident split QSA gather (`#687`). Shares `qbm`'s exact size and lifetime.
+// TODO(proof #1217): every layer's rank table lives alongside its `qbm` bitmap and is
+// disjoint from `iss`, `qsel`, `qbm`, `scores`, `ao_part`, `stats`, and `ao`.
+fn wide_ranks<'a>(nodes: &[NodeIoView<'a>]) -> Vec<RawProduct<'a>> {
+    nodes
+        .iter()
+        .filter(|n| split_layer(n.name).is_some_and(|(_, field)| field == "qsa_select"))
+        .filter_map(|n| {
+            let qbm = n.outputs.get(1)?;
+            Some((qbm.name, RowsPlan::fp8_raw(qbm.name), [qbm.bytes, qbm.bytes], true))
+        })
+        .collect()
+}
+
 /// Gives the raw sums of each such product a block of their own that lives as long as the
 /// product's output, so drained sections reuse it. Returns the bytes of the sequence products.
 // TODO(proof #1217): the raw sums and the output of a product are live together and
@@ -1292,6 +1307,9 @@ impl RowsPlan {
         };
         let mut raws = raw_products(&g, &nodes)?;
         raws.extend(wide_sums(&nodes));
+        if rows >= super::super::multi::sram_gather::MIN_ROWS {
+            raws.extend(wide_ranks(&nodes));
+        }
         sequence_bytes += stage_raw(&mut kept, &raws)?;
         // The drafter reads its residual taps after the whole step.
         for b in &mut kept {
@@ -2668,18 +2686,26 @@ impl RowsPlan {
         self.chip.iter().map(|c| c.to + c.block.bytes.next_multiple_of(CACHE_LINE)).max().unwrap_or(0)
     }
 
-    /// [`Self::bind`] with the blocks that have a place there in the on-chip memory `sram`.
+    /// [`Self::bind`] with the blocks that have a place there in the on-chip memory `sram`
+    /// (decode scratch for narrow steps, or the SRAM gather arena for wide prompt tiles).
     // TODO(proof #1217): a tensor has one place, on the chip or in the slab, the same for
     // both parities.
     pub(in super::super) fn bind_on_chip(&self, model: Span, scratch: Span, sram: Option<Span>) -> Result<RowsBindings<'_>> {
         let b = self.bind(model, scratch)?;
-        let Some(sram) = sram.filter(|_| !self.chip.is_empty()) else {
+        let need = if !self.chip.is_empty() {
+            Some(self.chip_bytes())
+        } else if super::super::multi::sram_gather::admits(self) {
+            sram.and_then(|s| super::super::multi::sram_gather::budget(s.bytes(), 0))
+        } else {
+            None
+        };
+        let (Some(sram), Some(need)) = (sram, need) else {
             return Ok(b);
         };
         if !sram.address().is_multiple_of(CACHE_LINE) || sram.overlaps(model) || sram.overlaps(scratch) {
             return Err("invalid on-chip scratch".into());
         }
-        let sram = sram.subspan(0, self.chip_bytes()).map_err(|e| e.to_string())?;
+        let sram = sram.subspan(0, need).map_err(|e| e.to_string())?;
         Ok(RowsBindings { sram: Some(sram), ..b })
     }
 }
@@ -2706,6 +2732,10 @@ impl<'a> RowsBindings<'a> {
 }
 
 impl RowsBindings<'_> {
+    /// On-chip SRAM span bound to this step, if any.
+    pub(in super::super) fn sram(&self) -> Option<Span> {
+        self.sram
+    }
     /// Whether these are of a step that lanes share.
     pub(in super::super) fn paired(&self) -> bool {
         self.lanes.is_some()

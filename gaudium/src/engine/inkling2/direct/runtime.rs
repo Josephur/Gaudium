@@ -29,7 +29,7 @@ use crate::engine::direct_schedule::{StepFormat, StepLoad, StepOrder};
 use crate::engine::direct_trace;
 use crate::engine::direct_vit::{room::Room, DirectVit, Hold, Workspace};
 use crate::engine::lane_media::Fault;
-use super::pace::Pace;
+use super::pace::{Alone, Pace};
 use super::image::{CardVision, Images};
 use super::prompt::{self, Programs, Slot};
 use super::reuse;
@@ -496,6 +496,16 @@ impl StepKey {
             Self::Check(nch, rows) => Some((nch, 1, rows)),
             Self::Lanes(nch, rows, set) => Some((nch, set.count_ones() as usize, rows)),
             Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => None,
+        }
+    }
+
+    /// It took `ms` to prepare: that counts for `pace` as the preparation of a request without drafts, if it is a step
+    /// that such a request prepares, for itself or with others.
+    fn prepared_plain(self, pace: &mut Pace, ms: f64) {
+        match self {
+            Self::One(nch) => pace.prepared_one(nch, ms),
+            Self::Lanes(nch, 1, set) => pace.joined(set.count_ones() as usize, nch, ms),
+            Self::Kept(_) | Self::Check(..) | Self::Lanes(..) | Self::Block(..) | Self::Blocks(..) | Self::Taps(..) => {}
         }
     }
 }
@@ -1076,6 +1086,15 @@ impl Engine {
         self.hbm
     }
 
+    /// Stamps the live record with the session's prepared SRAM peak; see
+    /// [`crate::engine::mem_report::note_sram_peak`]. No-op before any
+    /// program is prepared, so call sites need no session-state checks.
+    pub(super) fn note_sram_peak(&self) {
+        if let Some(session) = self.session.as_ref() {
+            crate::engine::mem_report::note_sram_peak(&self.owner.live, session);
+        }
+    }
+
     /// The session and the grant to ask before each use of it, for [`Prompts`].
     pub(super) fn card(&mut self) -> (&mut DagSession, &Lease) {
         (self.session.as_mut().expect("an open engine has a session"), &self.owner.lease)
@@ -1453,6 +1472,7 @@ impl Engine {
                     session.free_command_pages()
                 );
             }
+            key.prepared_plain(&mut self.pace, t.elapsed().as_secs_f64() * 1e3);
             self.steps.insert(at, step);
             if let Some((nch, 1, rows)) = key.wanted() {
                 self.pace.prepared(nch, rows, t.elapsed().as_secs_f64() * 1e3);
@@ -1885,8 +1905,7 @@ impl Engine {
         let nch = self.step_chunks(pos);
         // (a request without drafts takes the step that is there: the drafter's context costs it less than a
         // preparation)
-        let there = |k: StepKey| self.steps.contains_key(&(self.lane, k));
-        let follow = self.follow || !there(StepKey::One(nch)) && there(StepKey::Kept(nch));
+        let follow = self.follow || self.alone(self.lane, pos).context;
         let one = Self::plain(follow && self.model.drafter.is_some(), nch);
         let mut keys = vec![one];
         let words = if n == 0 {
@@ -1906,6 +1925,7 @@ impl Engine {
         let (picks, ids) = self.tokens(1, if n == 0 { 0 } else { n as usize + 1 })?;
         if n == 0 {
             self.took(1, [nch; 2], 1, t);
+            self.pace.ran(1, nch, matches!(one, StepKey::Kept(_)), self.step_ms);
         } else {
             (self.width, self.step_ms) = (1, t.elapsed().as_secs_f64() * 1e3);
             self.price = StepTook::beside(self.step_ms, self.pace.spent(1, [nch; 2]).plain);
@@ -2118,6 +2138,13 @@ impl Engine {
         (if n == 0 { [StepKey::Kept(nch), StepKey::One(nch)].iter().any(ready) } else { Self::drafting(nch, rows).iter().all(ready) }, nch)
     }
 
+    /// The step at `pos` that a request without drafts takes alone.
+    pub(super) fn alone(&self, lane: Option<Place>, pos: u64) -> Alone {
+        let nch = self.step_chunks(pos);
+        let [one, kept] = [StepKey::One(nch), StepKey::Kept(nch)].map(|k| self.steps.contains_key(&(lane, k)));
+        Alone::of(one, kept, nch)
+    }
+
     /// One step of `rows` rows of each of `turns`, in the order of their lanes: what each lane's rows
     /// read behind its last token, and the picks behind all of them. Row `r` of lane `turns[i]` is row
     /// `i * rows + r` of the step ([`Self::logits_of`]).
@@ -2166,6 +2193,9 @@ impl Engine {
         let out = out.collect::<Result<Vec<_>>>()?;
         if let Some(StepKey::Lanes(nch, ..)) = uses.iter().map(|u| u.1).find(|k| matches!(k, StepKey::Lanes(..))) {
             self.took(turns.len(), [nch; 2], rows, t0);
+            if rows == 1 {
+                self.pace.ran(turns.len(), nch, uses.iter().any(|u| matches!(u.1, StepKey::Taps(..))), self.step_ms);
+            }
         }
         Ok(out)
     }
@@ -2426,6 +2456,24 @@ mod tests {
             }
         }
         assert_eq!([tokens_before(0, |_| true), tokens_before(1 << 20, |_| false)], [usize::MAX; 2]);
+    }
+
+    /// Of all that a load prepares, two kinds price what requests without drafts prepare: the plain step of one lane
+    /// and the plain one that lanes share. Those with drafts or for the drafter's context change neither price.
+    #[test]
+    fn only_plain_steps_price_the_preparation_of_plain_ones() {
+        let prices = |p: &Pace| (p.alone(Alone::of(false, false, 4), 64.0), p.join((2, 4), 64, [Alone::of(false, false, 4); 2].into_iter(), 64.0).unwrap());
+        let mut p = Pace::default();
+        let before = prices(&p);
+        let others = [StepKey::Kept(4), StepKey::Check(4, 2), StepKey::Check(4, 8), StepKey::Lanes(4, 2, 3), StepKey::Lanes(4, 8, 15), StepKey::Block(4, 4), StepKey::Blocks(4, 4, 3), StepKey::Taps(1, 0)];
+        others.into_iter().for_each(|key| key.prepared_plain(&mut p, 900.0));
+        assert_eq!(prices(&p), before);
+        StepKey::One(2).prepared_plain(&mut p, 100.0);
+        let one = prices(&p);
+        assert!(one.0 > before.0 && one.1 == before.1);
+        StepKey::Lanes(2, 1, 3).prepared_plain(&mut p, 100.0);
+        let both = prices(&p);
+        assert!(both.0 == one.0 && both.1 > before.1);
     }
 
     #[test]

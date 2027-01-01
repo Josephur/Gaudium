@@ -80,18 +80,37 @@ impl Comparison {
     // A worker that drafts hands over the drafts of each step, on one lane and on several
     // (`LaneOut::Drafts`): ahead of the pass that verifies them, or on Gemma 4 and Inkling 2, whose
     // drafts and pass are one submission, ahead of its tokens.
-    pub(super) fn preview_worker(&self, id: &str) -> bool {
+    pub(super) fn ghost_drafts_off(&self, id: &str) -> Option<&'static str> {
         use aliases::Route;
-        matches!(self, Self::Aliases(routes) if routes.get(id).is_some_and(|route| match route {
-            Route::DSpine { .. } | Route::Qwen4 { .. } | Route::Q3Batch { .. } | Route::Q4Batch { .. } | Route::Glimmer { .. } | Route::Gemma4 { .. } | Route::Inkling2 { .. } => true,
-            Route::NemoChonk { .. } => {
-                use crate::engine::option_support::{direct_honours, DirectEngine, LoadOption};
-                direct_honours(DirectEngine::NemoChonk, LoadOption::GhostDrafts).is_ok()
-            }
-            // (no request reaches it)
-            Route::Refused(_) => false,
-        }))
+        match self {
+            Self::Aliases(routes) => match routes.get(id) {
+                Some(
+                    Route::DSpine { .. }
+                    | Route::Qwen4 { .. }
+                    | Route::Q3Batch { .. }
+                    | Route::Q4Batch { .. }
+                    | Route::Glimmer { .. }
+                    | Route::Gemma4 { .. }
+                    | Route::Inkling2 { .. },
+                ) => None,
+                Some(Route::NemoChonk { .. }) => {
+                    use crate::engine::option_support::{direct_honours, DirectEngine, LoadOption};
+                    direct_honours(DirectEngine::NemoChonk, LoadOption::GhostDrafts).err()
+                }
+                // (no request reaches it)
+                Some(Route::Refused(_)) | None => {
+                    Some("This engine does not stream speculative step drafts.")
+                }
+            },
+            _ => Some("This engine does not stream speculative step drafts."),
+        }
     }
+
+    #[cfg(test)]
+    pub(super) fn preview_worker(&self, id: &str) -> bool {
+        self.ghost_drafts_off(id).is_none()
+    }
+
 
     // A Direct lane verifies a drafted block against the actual target picks, row by row and
     // in order: the request's own picker applies its penalties, bias and grammar to each row
@@ -346,7 +365,9 @@ pub fn run_direct_server(
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         resident_bytes: crate::nic::options::with_configured_for(&model.id, || {
             let probes = crate::nic::options::get().probes_for(Some(&model.id));
-            options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())
+            crate::engine::insight::direct::profile::with_profile(nic.as_deref(), || {
+                options.serving_bytes(&spec, slots, probes.as_deref(), nic.is_some())
+            })
         })?,
         nic,
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
@@ -576,7 +597,8 @@ pub fn run_dspine_server(
     #[cfg(all(target_os="linux",target_arch="x86_64"))]
     {
         let resident_bytes=crate::nic::options::with_configured_for(&model.id, || {
-            crate::engine::qwen3::direct::serving_bytes(&qcfg,nic.is_some())
+            let _profile = crate::engine::insight::direct::profile::enter_profile(nic.as_deref());
+            crate::engine::qwen3::direct::serving_bytes(&qcfg, nic.is_some())
         })?;
         super::run_server_with(cfg,Some(Comparison::DSpine{h6,nic,resident_bytes}))
     }

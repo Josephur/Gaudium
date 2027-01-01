@@ -224,7 +224,7 @@ pub(in crate::engine::nemochonk::cards) fn check(
     att.even_batches = std::env::var(FINE_SCAN_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
     use super::super::decode_stage_join::{STAGE_ORDER_ENV, StageOrder};
     let raw_order = std::env::var_os(STAGE_ORDER_ENV);
-    let order = StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), join, &a.formats)?;
+    let order = StageOrder::resolve(raw_order.as_ref().map(|v| v.to_string_lossy()).as_deref(), join, &a.formats, a.mixed_join_measured(spec))?;
     let ctx_bucket = u32::try_from(a.lane_state.capacity_len).map_err(|_| "trunk context")?;
     #[cfg(test)]
     let ledger = std::cell::RefCell::new(Vec::new());

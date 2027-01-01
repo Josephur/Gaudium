@@ -2255,6 +2255,7 @@ impl BatchEngine {
         if let Err(e) = done {
             return Err(engine.ends(e).into());
         }
+        crate::engine::mem_report::note_sram_peak(&engine.owner.live, &engine.session);
         engine.owner.live.set_phase("idle", "ready");
         Ok(engine)
     }
@@ -2265,6 +2266,7 @@ impl BatchEngine {
             self.owner.lease.before_program()?;
             let before = self.session.free_command_pages();
             self.taps = Some(taps::bind_lanes(plan, &self.layout, self.hbm, &mut self.session, &arcs, model_dir)?);
+            crate::engine::mem_report::note_sram_peak(&self.owner.live, &self.session);
             let free = self.session.free_command_pages();
             eprintln!("[mg-batch] readers ready ({} command pages, {free} free)", before.saturating_sub(free));
         }

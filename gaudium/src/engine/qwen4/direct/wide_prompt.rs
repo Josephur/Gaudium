@@ -100,10 +100,65 @@ const WIDE_BUILDS: &[Build] = &[
     ),
 ];
 
+/// Pure tile-range decision for `qsa_sp_softmaxp_gaudi2.o`: either a full `r`-row HBM-gather
+/// launch (`coff = 0`) or an SRAM-tiled `tile`-row launch (`coff` a multiple of `tile`,
+/// `[coff, coff + t) ⊆ [0, r)`), with `nblk = 512`.
+// TODO(proof #1217): when true, either (t == r && coff == 0) or (t == tile && coff % tile == 0 && coff + t <= r) and nblk == 512.
+pub(super) const fn wide_softmax_slice_valid(t: u32, coff: u32, nblk: u32, r: u32, tile: u32) -> bool {
+    if nblk != 512 || tile == 0 {
+        return false;
+    }
+    if t == r && coff == 0 {
+        return true;
+    }
+    if t != tile || !coff.is_multiple_of(tile) {
+        return false;
+    }
+    match coff.checked_add(t) {
+        Some(end) => end <= r,
+        None => false,
+    }
+}
+
+/// Validates `qsa_sp_softmaxp_gaudi2.o` for either a full `R`-row HBM-gather launch (`coff = 0`)
+/// or an SRAM-tiled `B = 8`-row launch (`coff` a multiple of 8 with `coff + 8 <= R`).
+fn validate_wide_softmax<const R: u32>(
+    a: &[Tensor],
+    s: &[u32],
+    g: &g2cf_exec::tpc::IndexSpace,
+) -> Result<(), PacketError> {
+    let &[t, coff, nblk] = s else {
+        return Err(PacketError::Job);
+    };
+    let tile = super::multi::sram_gather::TILE_ROWS as u32;
+    if !wide_softmax_slice_valid(t, coff, nblk, R, tile) {
+        return Err(PacketError::Job);
+    }
+    let rows = 16 * t;
+    let expected_space = split([rows, 1], [rows.div_ceil(super::replay::CORES), 1]);
+    if *g != expected_space {
+        return Err(PacketError::Job);
+    }
+    const OPS: &[g2cf_exec::tpc::Operand] = &[Input(F32), Input(I32), Output(Bf16), Output(F32)];
+    super::abi::check_views(a, OPS, &[&[2176, 8, 2 * t], &[1], &[2176, 8, 2 * t], &[64, 2, 8, 2 * t]])
+}
+
 /// `p` as a tile of `rows` rows launches it.
 // TODO(proof #1217): a wide build is launched only at a width of WIDE_ROWS.
 fn wide_build(p: Program, rows: u64) -> Program {
-    if is_wide_rows(rows) { p.rebuilt(WIDE_BUILDS) } else { p }
+    if !is_wide_rows(rows) {
+        return p;
+    }
+    let mut p = p.rebuilt(WIDE_BUILDS);
+    if p.file == "qsa_sp_softmaxp_gaudi2.o" {
+        p.spec.validate = match rows {
+            128 => validate_wide_softmax::<128>,
+            256 => validate_wide_softmax::<256>,
+            512 => validate_wide_softmax::<512>,
+            _ => p.spec.validate,
+        };
+    }
+    p
 }
 
 #[cfg(test)]

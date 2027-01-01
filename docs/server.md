@@ -754,8 +754,12 @@ repeats itself ends at `--max-new`.
   lookup table, else `value`, `start`, `bytes` and `options`, where `"hbm"` is refused on Direct with its reason) and `cacheRam`
   (read-only `budget`, `used`, `entries` and `named` for the server-wide `--cache-ram` store). A profile of `setup` has the
   choices as `slotsSet`, `imagesSet`, `keptStart`, `keptSet`, `pleSet`, `draftsStart` and `draftsSet`.
+- Each profile of `setup` also carries `tapWhy` (why each unavailable NIC feature is off, or null) and the per-model live
+  views (`views`, `viewsOn`, `viewsStart`, `viewWhy`: 1 for Brain Scan X-Ray `--xray`, 2 for Ghost drafts `--ghost-drafts`
+  and 4 for Interactive interfaces `--a2ui`). `load`, `set_formats`, `set_context`, `select_head`, `register` and `undo`
+  accept optional `live_views` (`0..=7`, masked to what the model supports) alongside `disabled_taps`.
 - The restart of `set_formats`, `set_context`, `select_head` or `register` loads the model of the change by itself, once,
-  also when the page that asked is gone. `disabled_taps` and `client` mean what they mean for `load`.
+  also when the page that asked is gone. `disabled_taps`, `live_views` and `client` mean what they mean for `load`.
 - With a model registry, every other start loads the model that a person loaded last with the button of the page, with
   its features. Until there is one, or when it is not served or does not load any more, that is the first `--model`.
   Only a load that succeeded counts, and only one that a browser sent from the server's own page: requests, chats and

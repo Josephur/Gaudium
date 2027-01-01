@@ -336,10 +336,11 @@ fn handle_request(state: Arc<AppState>, mut stream: Conn, loopback: bool) {
             write_json(&mut stream, 200, &body);
         }
         ("GET", "/gaudium/a2ui") => {
+            let idx = state.find_model(req.query.get("model").map(|s| s.as_str()));
             write_json(
                 &mut stream,
                 200,
-                &a2ui::capabilities_json(state.cfg.a2ui, true),
+                &a2ui::capabilities_json(state.offers_a2ui(idx), true),
             );
         }
         ("GET", "/gaudium/insight/passage") => handle_insight_passage(&state, &req, &mut stream),
