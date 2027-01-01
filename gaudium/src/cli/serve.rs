@@ -92,6 +92,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut http_head = gaudium::server::HeadLimits::default();
     let mut per_model: Vec<(String, ModelRunOptions)> = Vec::new();
     let mut draft_k: Vec<u64> = Vec::new();
+    let mut draft_tokens = None;
     let mut vision = true;
     let mut vision_max_patches = gaudium::server::DEFAULT_VISION_MAX_PATCHES;
     let mut vision_max_tokens = gaudium::server::DEFAULT_VISION_MAX_TOKENS;
@@ -114,7 +115,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut exit_on_card_fault = None;
     let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
-    let mut profile: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     // `<id>=<path>` options are collected per served model id.
     fn model_opt<'a>(
         per_model: &'a mut Vec<(String, ModelRunOptions)>,
@@ -233,6 +234,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                 let (opts, v) = model_opt(&mut per_model, &raw, "--draft-fp8")?;
                 opts.draft_fp8 = Some(parse_switch(&v.to_string_lossy(), "--draft-fp8 <model id>=")?);
             }
+            "--draft-head" => {
+                let raw = options.scoped_value()?;
+                let (opts, v) = model_opt(&mut per_model, &raw, "--draft-head")?;
+                opts.draft_head = Some(gaudium::engine::step_opts::DraftHead::parse(&v.to_string_lossy())
+                    .ok_or("--draft-head expects <model id>=bf16|fp8|fp8-groups")?);
+            }
             "--moe-lanes" => {
                 let raw = options.scoped_value()?;
                 let (opts, v) = model_opt(&mut per_model, &raw, "--moe-lanes")?;
@@ -263,12 +270,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             "--precision" => {
                 let raw = options.scoped_value()?;
                 let (opts, p) = model_opt(&mut per_model, &raw, "--precision")?;
-                opts.precision =
-                    Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
-                        format!(
-                            "--precision expects <model id>=auto|bf16|fp8|fp8-all|hybrid-moe-fp8|lbf16, got '{raw}'"
-                        )
-                    })?);
+                opts.precision = Some(WeightPrecision::named(&p.to_string_lossy()).map_err(|e| format!("{raw}: {e}"))?);
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                let raw = options.scoped_value()?;
+                let (opts, word) = model_opt(&mut per_model, &raw, option)?;
+                opts.parts.set(option, &word.to_string_lossy())?;
             }
             "--lm-head" => {
                 let raw = options.scoped_value()?;
@@ -277,7 +284,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     p.to_str()
                         .and_then(gaudium::engine::lm_head::LmHeadPrecision::parse)
                         .ok_or_else(|| {
-                            format!("--lm-head expects <model id>=bf16|fp8|fp8-amax, got '{raw}'")
+                            format!("--lm-head expects <model id>=bf16|fp8, got '{raw}'")
                         })?,
                 );
             }
@@ -482,6 +489,18 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|_| "invalid --draft-k".to_string())?;
             }
+            // the default number of draft tokens, of one model or of all
+            "--draft-tokens" => {
+                use gaudium::engine::shared::spec::DraftTokens;
+                let raw = options.scoped_value()?;
+                let read = |s: &str| DraftTokens::parse(s).map_err(|e| format!("--draft-tokens: {e}"));
+                if raw.contains('=') {
+                    let (opts, n) = model_opt(&mut per_model, &raw, "--draft-tokens")?;
+                    opts.draft_tokens = Some(read(&n.to_string_lossy())?);
+                } else {
+                    draft_tokens = Some(read(&raw)?);
+                }
+            }
             // one model's own lookup rows
             "--draft-lookup" if options.peek_value().is_some_and(|v| v.contains('=')) => {
                 let raw = options.scoped_value()?;
@@ -533,7 +552,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&options.value()?)?)
+                profile.push(gaudium::profiler::ProfileWindow::parse(&options.value()?)?)
             }
             "--lazy" => lazy = true,
             "--turn-prefill" => turn_prefill = true,
@@ -1253,6 +1272,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         xray,
         per_model,
         draft_k,
+        draft_tokens,
         draft_step,
         vision,
         vision_max_patches,
@@ -1314,6 +1334,11 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         if image_only && !managed_registry {
             return gaudium::server::images::serve(cfg, &serve_flags);
+        }
+    }
+    if !managed_registry {
+        for (id, _) in &gaudium::nic::options::configured().probes_by_model {
+            gaudium::server::require_model_alias(&cfg.models, id)?;
         }
     }
     // Live managed starts check the installed patches once the registry has bound every owner.

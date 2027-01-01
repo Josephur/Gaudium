@@ -33,7 +33,7 @@ use crate::nic::insight::InsightTap;
 use crate::nic::probe_train::{self as train, Outcome, Part, Reply};
 use crate::nic::probes::{self, ProbeSet};
 use crate::nic::{layout as fw, options, twin};
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use crate::tokenizer::Tokenizer;
 
 /// File name of a model's own probes in its `<model_dir>-gaudium-pc` directory.
@@ -753,10 +753,54 @@ fn calibrate(cfg: &EngineConfig, chat: &Chat<'_>, open: Load<'_>, cache: &Path, 
 /// calibration that fails leaves the model without the mind reader, and says why: the reason is
 /// the load's, as for any feature a model cannot take, and it is not tried again in this process.
 /// A calibration that was stopped is `Err`: it leaves no file and no recorded failure.
+/// Checks a named probes file (`--mind-reader <file>` or `--mind-reader <id>=<file>`) against
+/// `cfg`'s checkpoint fingerprint (#1283):
+/// - Matching fingerprint: kept as-is.
+/// - Mismatched fingerprint: refused with an unavailable note so the model still loads without the
+///   mind reader.
+/// - No fingerprint (older/hand-built file): accepted, logging that its origin is unknown.
+// TODO(proof #1217): a named probes file with a mismatched checkpoint fingerprint is never kept,
+// and an un-fingerprinted file is accepted with unknown origin.
+pub fn check_named_probes(cfg: &EngineConfig) -> EngineConfig {
+    let mut resolved = cfg.clone();
+    let Some(path) = cfg.probes_file.as_deref() else {
+        return resolved;
+    };
+    if options::probes_auto(path)
+        || options::probes_off(path)
+        || probes::capture_request(path)
+        || probes::failure_recorded(path)
+    {
+        return resolved;
+    }
+    let Ok(set) = probes::load(path) else {
+        return resolved;
+    };
+    match set.fingerprint.as_deref() {
+        Some(made_for) => {
+            if fingerprint(cfg).ok().as_deref() != Some(made_for) {
+                let why = format!(
+                    "{} was calibrated for another checkpoint or precision",
+                    path.display()
+                );
+                options::note_unavailable(options::PROBES_FLAG, why);
+                resolved.probes_file = None;
+            }
+        }
+        None => {
+            eprintln!(
+                "[gaudium] mind reader: {} has no checkpoint fingerprint; origin is unknown",
+                path.display()
+            );
+        }
+    }
+    resolved
+}
+
 fn settle(id: Option<&str>, cfg: &EngineConfig, make: impl FnOnce(&Path, &str) -> Result<(), Miss>) -> Result<EngineConfig, String> {
     let mut resolved = cfg.clone();
     if !cfg.probes_file.as_deref().is_some_and(options::probes_auto) {
-        return Ok(resolved);
+        return Ok(check_named_probes(&resolved));
     }
     let cache = cache_path(&cfg.model_dir);
     let failed = cache.with_file_name(probes::FAILED_NAME);

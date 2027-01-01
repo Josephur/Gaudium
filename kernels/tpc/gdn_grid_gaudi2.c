@@ -322,6 +322,9 @@ void main(tensor q, tensor k, tensor v, tensor eg, tensor beta, tensor cursor, t
 #endif
 {
     const int5 idx = get_index_space_offset();
+#ifdef GDN_EVERY_CORE
+    if (idx[0] >= GDN_HK) return;          // a box past the heads: the core only keeps up with the launches
+#endif
     const int5 isz = get_index_space_size();
 #ifdef WIDE
     const tensor KP = S, P = S;            // (nothing uses them)

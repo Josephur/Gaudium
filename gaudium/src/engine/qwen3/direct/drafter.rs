@@ -121,8 +121,8 @@ impl Drafter {
     /// The step that verifies `rows` rows and proposes the next block.
     pub fn step(&self, s: &ModelSpec, ctx: u64, rows: u64, slots: u64, kernels: &[(String, String)]) -> GraphBuilder {
         match self {
-            Self::DSpine(d) => spec::build_spec_step_graph_ir(s, ctx, 1, rows, slots, Some(d), kernels),
-            Self::DFlash2(d) => spec::dflash2_step::build_step_graph_ir(s, d, ctx, 1, rows, slots, kernels),
+            Self::DSpine(d) => spec::build_spec_step_graph(s, ctx, 1, rows, slots, Some(d), kernels),
+            Self::DFlash2(d) => spec::dflash2_step::build_step_graph(s, d, ctx, 1, rows, slots, kernels),
         }
     }
 

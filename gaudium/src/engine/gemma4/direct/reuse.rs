@@ -281,7 +281,7 @@ mod tests {
     fn a_worker_plans_the_parking_its_parent_did() {
         let l = Layout::plan(&dims(&b12()).unwrap(), 12_288, &Extra::default()).unwrap();
         let mut c = cfg(2);
-        c.park = Some(crate::prefix_park::Config { bytes: 4 * GIB, rows: 5000, copy: Default::default() });
+        c.park = Some(crate::prefix_park::Config { bytes: 4 * GIB, rows: 5000 });
         let parent = plan_kept(&c, &l, 30 * GIB, Some(90 * GIB)).unwrap();
         let p = parent.park.unwrap();
         // whole chunks of the global caches

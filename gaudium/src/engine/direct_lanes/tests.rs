@@ -132,6 +132,8 @@ struct MockCard {
     turn: usize,
     /// The rows each lane's last verify step read.
     verified: Vec<Vec<i32>>,
+    /// What the scores behind each of those rows are made from, as `picks` is for the last step.
+    seeds: Vec<Vec<u32>>,
     /// Lanes whose drafter has not run behind their last step.
     behind: usize,
     /// The picks of the last step, or of the last tile of a prompt, may still be read.
@@ -208,18 +210,18 @@ impl MockCard {
         changed
     }
 
-    /// The scores behind the first `rows` rows of lane `lane`, padded. Of the varied ones every fourth
-    /// row has more equal largest scores in one place than a list holds.
-    fn row_of(&self, lane: usize, rows: usize) -> Vec<u16> {
+    /// The scores behind the first `rows` rows of lane `lane`, made from their hash `seed`, padded. Of the
+    /// varied ones every fourth row has more equal largest scores in one place than a list holds.
+    fn row_of(&self, lane: usize, rows: usize, seed: u32) -> Vec<u16> {
         let of = crate::fp8::f32_to_bf16_rne;
         let [stride, vocab] = self.vocab();
-        let mut h = self.picks[lane];
+        let mut h = seed;
         let mut next = || {
             h = crate::sampler::fmix32(h ^ 0x9E37);
             of((h % 4096) as f32 / 128.0 - 20.0)
         };
         let mut row: Vec<u16> = (0..vocab).map(|t| if self.varied { next() } else { of(f32::from(t == 5) * 1024.0) }).collect();
-        if self.varied && self.picks[lane].is_multiple_of(4) {
+        if self.varied && seed.is_multiple_of(4) {
             (0..10).for_each(|i| row[5 + 128 * i] = of(30.0));
         }
         if self.broken[lane].is_some_and(|from| rows >= from) {
@@ -229,14 +231,19 @@ impl MockCard {
         row
     }
 
-    /// The card's own choice `pick` behind the first `rows` rows of lane `lane`.
-    fn own(&self, lane: usize, rows: usize, pick: u32) -> u32 {
-        if self.blind && self.broken[lane].is_some_and(|from| rows >= from) { NO_PICK as u32 } else { pick }
+    /// The card's own choice behind the first `rows` rows of lane `lane`, whose hash is `seed`: the largest
+    /// of its scores, or the hash where it has none or does not look at them. A step of one row a lane and
+    /// one with drafts both choose by it.
+    fn own(&self, lane: usize, rows: usize, seed: u32) -> u32 {
+        if self.scores > 0 && !self.blind {
+            return crate::logit_row::largest(&self.row_of(lane, rows, seed)[..self.scores]);
+        }
+        if self.blind && self.broken[lane].is_some_and(|from| rows >= from) { NO_PICK as u32 } else { seed }
     }
 
     /// The rows behind the last step, one a lane.
     fn score_rows(&self) -> impl Iterator<Item = Vec<u16>> + '_ {
-        (0..self.lanes).map(|lane| self.row_of(lane, self.readers.rows[lane].len()))
+        (0..self.lanes).map(|lane| self.row_of(lane, self.readers.rows[lane].len(), self.picks[lane]))
     }
 
     /// The scheduler takes this card's time for that of each step and tile, so that what runs next
@@ -276,6 +283,7 @@ impl MockCard {
             mixed: 0,
             turn: 0,
             verified: vec![Vec::new(); lanes],
+            seeds: vec![Vec::new(); lanes],
             behind: 0,
             unread: false,
             together: 0,
@@ -328,15 +336,17 @@ impl MockCard {
     /// One lane of [`LaneEngine::verify`].
     fn verify_lane(&mut self, &Ask { lane, last, pos, left, params, .. }: &Ask<'_>) -> Verified {
         let k = if params.spec_k == Some(0) || left == 1 { 0 } else { self.drafts.min(self.max_ctx - pos - 1) };
-        let (mut input, mut greedy) = (vec![last], Vec::new());
+        let (mut input, mut greedy, mut seeds) = (vec![last], Vec::new(), Vec::new());
         for row in 0..=k {
             self.caches[lane][pos + row] = input[row] as u32;
-            greedy.push(self.own(lane, pos + row + 1, Self::read(&self.caches[lane][..=pos + row])) as i32);
+            seeds.push(Self::read(&self.caches[lane][..=pos + row]));
+            greedy.push(self.own(lane, pos + row + 1, seeds[row]) as i32);
             if row < k {
                 input.push(greedy[row] + i32::from((pos + row).is_multiple_of(5)));
             }
         }
         self.verified[lane].clone_from(&input);
+        self.seeds[lane] = seeds;
         Verified { input, greedy }
     }
 
@@ -427,6 +437,7 @@ impl LaneEngine for MockCard {
         assert!(!self.unread && self.behind == 0, "an encoder between a step and what is read of it");
         self.picks.fill(UNWRITTEN);
         self.verified.iter_mut().for_each(Vec::clear);
+        self.seeds.iter_mut().for_each(Vec::clear);
         self.tell_time();
         self.log.push('E');
         let row = self.images[lane].remove(i);
@@ -619,8 +630,7 @@ impl LaneEngine for MockCard {
         if self.lists {
             return Err("a card that lists the best scores".into());
         }
-        let n = self.scores;
-        Ok(if n == 0 || self.blind { (0..self.lanes).map(|lane| self.own(lane, self.readers.rows[lane].len(), self.picks[lane])).collect() } else { self.score_rows().map(|row| crate::logit_row::largest(&row[..n])).collect() })
+        Ok((0..self.lanes).map(|lane| self.own(lane, self.readers.rows[lane].len(), self.picks[lane])).collect())
     }
     fn names_largest(&self) -> bool {
         !self.lists
@@ -679,10 +689,10 @@ impl LaneEngine for MockCard {
         Ok(self.score_rows().flatten().flat_map(u16::to_le_bytes).collect())
     }
     fn verified_row(&mut self, lane: usize, row: usize) -> Result<Vec<u8>> {
-        Ok(self.row_of(lane, self.readers.rows[lane].len() + row + 1).into_iter().flat_map(u16::to_le_bytes).collect())
+        Ok(self.row_of(lane, self.readers.rows[lane].len() + row + 1, self.seeds[lane][row]).into_iter().flat_map(u16::to_le_bytes).collect())
     }
     fn verified_list(&mut self, lane: usize, row: usize) -> Result<Option<Vec<u8>>> {
-        Ok(self.lists.then(|| crate::engine::direct_row_list::list_of(&self.row_of(lane, self.readers.rows[lane].len() + row + 1))))
+        Ok(self.lists.then(|| crate::engine::direct_row_list::list_of(&self.row_of(lane, self.readers.rows[lane].len() + row + 1, self.seeds[lane][row]))))
     }
     fn progress(&mut self) -> LaneProgress<'_> {
         (&mut self.views, &self.live)
@@ -1255,6 +1265,94 @@ fn a_refused_request_ends_alone() {
     assert_eq!((card.tiles_of[1], lanes.busy()), (2, 0));
 }
 
+/// A request that ends at its first pick, behind its prompt or in the first step of its reply (row 0 of a
+/// verify step), because it is cancelled or the parent refuses the pick: it writes nothing more, the other
+/// lane goes on, and the rows the lanes hold are counted as before. Its lane is free and replies to the next
+/// request, or to the same one, as a card of its own.
+#[test]
+fn a_request_that_ends_at_its_first_pick_leaves_its_lane_to_the_next() {
+    use crate::engine::{direct_batch_pick::ROW, direct_wire::Link};
+    // (more scores than any token of the prompts)
+    const SCORES: usize = 5_120;
+    let ids = |len, salt| prompt_of(len, salt).into_iter().map(|t| t as i32).collect::<Vec<i32>>();
+    let plain = |lane, prompt: &[i32], n| {
+        let mut a = ask(lane, prompt, n, true);
+        a.params.stop_on_eos = false;
+        a
+    };
+    let (beside, first, next) = (ids(40, 9), ids(1300, 1), ids(700, 2));
+    let [of_beside, of_first, of_next] = [(&beside, 900), (&first, 20), (&next, 20)].map(|(prompt, n)| {
+        let mut card = MockCard { whole: true, scores: SCORES, varied: true, ..MockCard::new(1, 4096, true) };
+        reply_of(&mut LaneLoop::new(&card), &mut card, plain(0, prompt, n)).generated_tokens
+    });
+    assert!(of_beside.len() == 900 && of_first.len() == 20 && of_next.len() == 20 && of_first != of_next);
+    for (drafts, together) in [(0, 0), (3, 1), (3, 2)] {
+        // (a request with its prompt read to the end has its first pick in the same call: no cancel comes between)
+        for (whole, at, refused) in [(true, 0, true), (true, 1, true), (true, 1, false), (false, 0, true), (false, 0, false), (false, 1, true), (false, 1, false)] {
+            // (rows of the first request that its lane still holds for the same one, and none for another)
+            for follow_ups in [[(&first, &of_first, 1024), (&next, &of_next, 0)], [(&next, &of_next, 0), (&first, &of_first, 0)]] {
+                let case = format!("{drafts} drafts, {together} together, whole {whole}, at pick {at}, refused {refused}");
+                let mut card = MockCard { kept: 3, scores: SCORES, varied: true, whole, drafts, together, ..MockCard::new(2, 4096, true) };
+                let mut lanes = LaneLoop::new(&card);
+                let (parent, child) = std::os::unix::net::UnixStream::pair().unwrap();
+                let mut child = Link::new(child).unwrap();
+                let host = std::thread::spawn(move || {
+                    let mut link = Link::new(parent).unwrap();
+                    for pick in 0..if refused { at + 1 } else { 0 } {
+                        assert_eq!((link.code().unwrap(), link.recv_u64().unwrap()), (ROW, 1));
+                        let n = link.recv_u64().unwrap() as usize;
+                        link.recv_bf16(n).unwrap();
+                        link.send_i32(if pick == at { -1 } else { 77 }).and_then(|()| link.flush()).unwrap();
+                    }
+                });
+                lanes.step(&mut card, vec![plain(0, &beside, 900)], &[], Default::default()).unwrap();
+                let (mut asks, mut told, mut ended) = (vec![plain(1, &first, 20)], vec![], vec![]);
+                for _ in 0..1000 {
+                    let now = !refused && lanes.slots[1].as_ref().is_some_and(|st| st.generated.len() == at);
+                    let host = HostRows { mask: if refused { 2 } else { 0 }, link: Some(&mut child), ..HostRows::default() };
+                    let r = lanes.step(&mut card, std::mem::take(&mut asks), if now { &[1] } else { &[] }, host).unwrap();
+                    told.extend(r.tokens.iter().filter(|t| t.0 == 1).map(|t| t.1));
+                    assert!(r.refused.is_empty(), "{case}");
+                    ended = r.dones;
+                    if !ended.is_empty() {
+                        break;
+                    }
+                }
+                drop(child);
+                host.join().unwrap();
+                assert_eq!(ended.len(), 1, "{case}");
+                let (lane, report) = ended.remove(0);
+                assert!(lane == 1 && report.stopped_by_cancel && !report.stopped_by_eos, "{case}");
+                assert_eq!((&report.generated_tokens, told.len(), lanes.busy()), (&told, at, 1), "{case}");
+                assert_eq!(told, if refused { vec![77; at] } else { of_first[..at].to_vec() }, "{case}");
+                assert!(lanes.slots[1].is_none() && !card.readers.reading[1] && card.staged == Staging::default(), "{case}");
+                // no row is told of but those of the prompt and of the tokens it was given
+                let given: Vec<u32> = first.iter().chain(&told).map(|&t| t as u32).collect();
+                let rows = &card.readers.rows[1];
+                assert!(rows.len() >= card.tiled_rows(first.len()) && given.starts_with(rows), "{case}");
+                // the lanes hold what they read of the two prompts, and the positions behind two whole tiles
+                let held = |lanes: &LaneLoop| {
+                    let reuse = lanes.tiles.as_ref().unwrap().reuse.as_ref().unwrap();
+                    let s = reuse.stats();
+                    ([reuse.held(0), reuse.held(1)], [s.held_rows, s.held_positions, s.slots, s.requests, s.hits, s.reused_rows])
+                };
+                let [b, f] = [beside.len(), first.len()].map(|n| card.tiled_rows(n));
+                assert_eq!(held(&lanes), ([b, f], [(b + f) as u64, 2, 6, 2, 0, 0]), "{case}");
+                for (prompt, want, reused) in follow_ups {
+                    let before = held(&lanes).1;
+                    let done = reply_of(&mut lanes, &mut card, plain(1, prompt, 20));
+                    assert_eq!((&done.generated_tokens, done.reused_tokens), (want, reused), "{case}");
+                    let n = card.tiled_rows(prompt.len());
+                    let hits = before[4] + u64::from(reused > 0);
+                    assert_eq!(held(&lanes), ([b, n], [(b + n) as u64, n as u64 / TILE as u64, 6, before[3] + 1, hits, before[5] + reused]), "{case}");
+                }
+                let written = &lanes.slots[0].as_ref().unwrap().generated;
+                assert!(written.len() > 20 && of_beside.starts_with(written), "{case}");
+            }
+        }
+    }
+}
+
 /// Scores that are not finite end the request they are of, at its first token or later, with one row a
 /// step, with drafts and with lists of the best scores: the other lane replies as before, and the lane
 /// keeps nothing of the request.
@@ -1554,10 +1652,14 @@ fn finish(lanes: &mut LaneLoop, card: &mut MockCard, lane: usize) -> crate::engi
 /// between two kept positions.
 fn alone(apart: usize, prompt: &[i32], n: u64) -> Vec<i32> {
     let mut card = MockCard { apart, whole: true, ..MockCard::new(1, 40_960, true) };
-    let mut lanes = LaneLoop::new(&card);
-    // (a short one may end in the call that brings it)
-    let ended = lanes.step(&mut card, vec![ask(0, prompt, n, false)], &[], Default::default()).unwrap().dones.pop();
-    ended.map_or_else(|| finish(&mut lanes, &mut card, 0), |d| d.1).generated_tokens
+    reply_of(&mut LaneLoop::new(&card), &mut card, ask(0, prompt, n, false)).generated_tokens
+}
+
+/// The report of the request `ask`, which may end in the call that brings it.
+fn reply_of(lanes: &mut LaneLoop, card: &mut MockCard, ask: BatchLaneAdmit) -> crate::engine::GenReport {
+    let lane = ask.lane;
+    let ended = lanes.step(card, vec![ask], &[], Default::default()).unwrap().dones.into_iter().find(|d| d.0 == lane);
+    ended.map_or_else(|| finish(lanes, card, lane), |d| d.1)
 }
 
 #[test]
@@ -2161,6 +2263,68 @@ fn drafting_lanes_reply_as_lanes_without_drafts() {
     assert_eq!(a.launches + a.draft_accepted + 1, a.generated_tokens.len() as u64);
     assert!(a.draft_accepted > 0 && a.draft_accepted < a.drafted && a.accept_per_pos.len() == 3);
     assert_eq!(lanes.busy(), 0);
+}
+
+/// The same on a card with scores, where it chooses the largest and where the request draws from them: a row
+/// has one choice and one set of scores, whether a step of one row reads it or one with drafts.
+#[test]
+fn drafting_lanes_choose_from_scores_as_lanes_without_drafts() {
+    for temperature in [0.0, 0.8] {
+        let run = |drafts, together| {
+            let mut card = MockCard { whole: true, scores: 5_120, varied: true, drafts, together, ..MockCard::new(2, 4096, true) };
+            let asks = [(40, 2), (700, 1)].into_iter().enumerate().map(|(lane, (len, salt))| {
+                let mut a = admit(lane, len, salt, 60);
+                (a.params.temperature, a.params.top_p, a.params.seed, a.params.stop_on_eos) = (temperature, 0.95, 7, false);
+                a
+            });
+            let mut lanes = LaneLoop::new(&card);
+            let first = lanes.step(&mut card, asks.collect(), &[], Default::default()).unwrap();
+            assert!(first.dones.is_empty());
+            let ended = ends(&mut lanes, &mut card, 2);
+            let accepted: u64 = ended.iter().map(|e| e.1.draft_accepted).sum();
+            (ended.into_iter().map(|e| e.1.generated_tokens).collect::<Vec<_>>(), accepted)
+        };
+        let (want, none) = run(0, 0);
+        assert!(none == 0 && want.iter().all(|reply| reply.len() == 60));
+        for (drafts, together) in [(1, 1), (3, 1), (3, 2), (7, 2)] {
+            let (got, accepted) = run(drafts, together);
+            assert_eq!(got, want, "{drafts} drafts, {together} together, temperature {temperature}");
+            assert!(temperature > 0.0 || accepted > 0, "drafts are used");
+        }
+    }
+}
+
+/// Each lane takes the number of drafts its own request names, whatever the step verifies and whatever the
+/// lanes beside it name, and its reply is the one without drafts.
+#[test]
+fn lanes_of_one_step_take_each_its_own_number_of_drafts() {
+    use crate::engine::shared::spec::DraftTokens::{Auto, Fixed, Off, UpTo};
+    for (wide, together, mixed) in [(7, 1, 0), (3, 2, 0), (7, 4, 0), (3, 2, 3), (15, 4, 0)] {
+        for wishes in [[Fixed(1), Fixed(2), Fixed(3), Auto], [Off, UpTo(1), Fixed(3), UpTo(3)], [Fixed(2); 4], [Fixed(3), Off, Auto, Fixed(1)]] {
+            let mut card = MockCard { whole: true, drafts: wide, together, mixed, ..MockCard::new(4, 4096, true) };
+            let mut lanes = LaneLoop::new(&card);
+            let asks = (0..4).map(|i| {
+                let mut a = admit(i, 40 + 600 * i, 2 + i as u32, 60);
+                a.params.draft_tokens = wishes[i];
+                a
+            });
+            let want: Vec<_> = asks.clone().map(|a| alone(1, &a.prompt, 60)).collect();
+            let mut reports = lanes.step(&mut card, asks.collect(), &[], Default::default()).unwrap().dones;
+            while reports.len() < 4 {
+                reports.extend(lanes.step(&mut card, vec![], &[], Default::default()).unwrap().dones);
+            }
+            reports.sort_by_key(|r| r.0);
+            for ((i, r), want) in reports.iter().zip(&want) {
+                assert_eq!(r.generated_tokens, *want, "{} of {wide} drafts, lane {i} of {wishes:?}", wishes[*i as usize]);
+                let most = wishes[*i as usize].most() as u64;
+                assert!(r.draft_accepted <= r.launches.saturating_mul(most) && r.drafted <= r.launches.saturating_mul(most), "lane {i} of {wishes:?}");
+                assert!(r.accept_per_pos.len() <= wishes[*i as usize].most());
+                if matches!(wishes[*i as usize], Fixed(_)) && mixed == 0 {
+                    assert!(r.draft_accepted > 0, "lane {i} of {wishes:?} never drafted");
+                }
+            }
+        }
+    }
 }
 
 /// The same end ID in two requests sharing a step only stops the one that opted in.

@@ -353,8 +353,8 @@ impl MtpGeom {
 // Graph builders (host-testable without the card)
 // ============================================================================
 
-pub(super) fn rope(gb: &mut NeutralGraph, g: &MtpGeom) -> (TensorId, TensorId) {
-    let f = SynDataType::Float;
+pub(super) fn rope(gb: &mut GraphBuilder, g: &MtpGeom) -> (TensorId, TensorId) {
+    let f = DataType::Float;
     (
         gb.get_or_add_persistent_tensor("mtw_rope_hi", f, &[DH, 2, g.rope_hi]),
         gb.get_or_add_persistent_tensor("mtw_rope_lo", f, &[DH, 2, ROPE_LO]),
@@ -362,7 +362,7 @@ pub(super) fn rope(gb: &mut NeutralGraph, g: &MtpGeom) -> (TensorId, TensorId) {
 }
 
 /// A layer's context keys / values (of the stream `place`): a ring of `ring` slots, or the cache's first `nch` chunks.
-fn state(gb: &mut NeutralGraph, g: &MtpGeom, l: usize, nch: u64, place: &str) -> (TensorId, TensorId, u64, u64) {
+fn state(gb: &mut GraphBuilder, g: &MtpGeom, l: usize, nch: u64, place: &str) -> (TensorId, TensorId, u64, u64) {
     let (c, b, nx) = if g.c.local[l] {
         (g.ring, g.c.nkv, 1)
     } else {
@@ -371,15 +371,15 @@ fn state(gb: &mut NeutralGraph, g: &MtpGeom, l: usize, nch: u64, place: &str) ->
     let dims = [DH, c, b];
     let values = if g.heads_in_a_row(c) { [DH * g.c.nkv, c, nx] } else { dims };
     (
-        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_k"), SynDataType::Bf16, &dims),
-        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_v"), SynDataType::Bf16, &values),
+        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_k"), DataType::Bf16, &dims),
+        gb.get_or_add_persistent_tensor(format!("{place}mts_L{l}_v"), DataType::Bf16, &values),
         c,
         nx,
     )
 }
 
 pub(super) fn rms_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w: &str,
     y: &str,
@@ -388,11 +388,11 @@ pub(super) fn rms_as(
     eps: f32,
     persistent: bool,
 ) -> TensorId {
-    let w = gb.get_or_add_persistent_tensor(w, SynDataType::Bf16, &[hid]);
+    let w = gb.get_or_add_persistent_tensor(w, DataType::Bf16, &[hid]);
     let out = if persistent {
-        gb.add_persistent_tensor(y, SynDataType::Bf16, &[hid, t])
+        gb.add_persistent_tensor(y, DataType::Bf16, &[hid, t])
     } else {
-        gb.add_intermediate(y, SynDataType::Bf16, &[hid, t])
+        gb.add_intermediate(y, DataType::Bf16, &[hid, t])
     };
     gb.add_node(
         "gaudium_ga_rmsnorm",
@@ -405,7 +405,7 @@ pub(super) fn rms_as(
 }
 
 fn rms(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     x: TensorId,
     w: &str,
     y: &str,
@@ -418,7 +418,7 @@ fn rms(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn mtp_linear_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     use_fp8: bool,
     x: TensorId,
     w_name: &str,
@@ -439,7 +439,7 @@ pub(super) fn mtp_linear_as(
 }
 
 fn mtp_linear(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     use_fp8: bool,
     x: TensorId,
     w_name: &str,
@@ -453,7 +453,7 @@ fn mtp_linear(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn layer_linear_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     g: &MtpGeom,
     x: TensorId,
     w_name: &str,
@@ -468,7 +468,7 @@ pub(super) fn layer_linear_as(
 
 /// The linear of a layer's weight `w` over `t` rows, in the drafter layers' precision.
 fn layer_linear(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     g: &MtpGeom,
     x: TensorId,
     w_name: &str,
@@ -479,11 +479,12 @@ fn layer_linear(
     layer_linear_as(gb, g, x, w_name, w, t, y_name, true)
 }
 
-/// Neutral context graph `g_ikd_ctx_T{t}`.
-pub(crate) fn build_ctx_graph_ir(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> NeutralGraph {
+/// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
+/// `mti_ccur + row` -> every layer's context keys / values, and the Markov head's mixes `mt_c3`.
+pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
     let c = &g.c;
-    let bf = SynDataType::Bf16;
-    let mut gb = ik_graph_ir(
+    let bf = DataType::Bf16;
+    let mut gb = ik_graph(
         format!(
             "g_ikd_ctx{}_T{t}_C{}_R{}",
             if g.fp8_layers { "_F8" } else { "" },
@@ -497,9 +498,9 @@ pub(crate) fn build_ctx_graph_ir(g: &MtpGeom, t: u64, elf_hashes: &[(String, Str
     let taps: Vec<TensorId> = (0..4)
         .map(|j| gb.add_persistent_tensor(format!("mti_tap{j}"), bf, &[c.hid, t]))
         .collect();
-    let cur = gb.add_persistent_tensor("mti_ccur", SynDataType::Int32, &[1]);
+    let cur = gb.add_persistent_tensor("mti_ccur", DataType::Int32, &[1]);
     let w = gb.get_or_add_persistent_tensor("mtw_wmix", bf, &[c.hid, 4]);
-    let alpha = gb.get_or_add_persistent_tensor("mtw_alpha", SynDataType::Float, &[16]);
+    let alpha = gb.get_or_add_persistent_tensor("mtw_alpha", DataType::Float, &[16]);
     let mixes: Vec<TensorId> = (0..4)
         .map(|l| gb.add_persistent_tensor(format!("mt_c{l}"), bf, &[c.hid, t]))
         .collect();
@@ -534,18 +535,12 @@ pub(crate) fn build_ctx_graph_ir(g: &MtpGeom, t: u64, elf_hashes: &[(String, Str
     gb
 }
 
-/// Context recipe `g_ikd_ctx_T{t}`: the four taps `mti_tap0..3 {hid, t}` of rows at positions
-/// `mti_ccur + row` -> every layer's context keys / values, and the Markov head's mixes `mt_c3`.
-pub fn build_ctx_graph(g: &MtpGeom, t: u64, elf_hashes: &[(String, String)]) -> GraphBuilder {
-    build_ctx_graph_ir(g, t, elf_hashes).into()
-}
-
 /// The attention of lane `j` of `lanes`: the `block` rows of its queries `q` and keys and values `kv`
 /// over its context and themselves -> `{heads, block}`.
 #[allow(clippy::too_many_arguments)]
-fn append_attention(gb: &mut NeutralGraph, g: &MtpGeom, q: TensorId, kv: TensorId, l: usize, nch: u64, ctl: TensorId, lanes: usize, j: usize) -> TensorId {
+fn append_attention(gb: &mut GraphBuilder, g: &MtpGeom, q: TensorId, kv: TensorId, l: usize, nch: u64, ctl: TensorId, lanes: usize, j: usize) -> TensorId {
     let c = &g.c;
-    let (bf, f32t) = (SynDataType::Bf16, SynDataType::Float);
+    let (bf, f32t) = (DataType::Bf16, DataType::Float);
     let t = c.block;
     let p = ik_lane_pfx(lanes, j, &format!("mt_L{l}_"));
     let (hi, lo) = rope(gb, g);
@@ -607,7 +602,7 @@ fn append_attention(gb: &mut NeutralGraph, g: &MtpGeom, q: TensorId, kv: TensorI
 
 /// One drafter layer over the block rows at positions `ctl[0] + row`.
 fn append_layer(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     g: &MtpGeom,
     x: TensorId,
     l: usize,
@@ -615,7 +610,7 @@ fn append_layer(
     ctls: &[TensorId],
 ) -> TensorId {
     let c = &g.c;
-    let bf = SynDataType::Bf16;
+    let bf = DataType::Bf16;
     let lanes = ctls.len();
     // the rows of a block, and of all lanes
     let (own, t) = (c.block, c.block * lanes as u64);
@@ -718,14 +713,14 @@ pub fn build_short_block_graph(
     nch: u64,
     drafts_made: u64,
     lanes: usize,
-) -> NeutralGraph {
+) -> GraphBuilder {
     let c = &g.c;
-    let (bf, i32t) = (SynDataType::Bf16, SynDataType::Int32);
+    let (bf, i32t) = (DataType::Bf16, DataType::Int32);
     let b = c.block;
     // the rows of all lanes
     let all = b * lanes as u64;
     let pfx = |j: usize, name: &str| ik_lane_pfx(lanes, j, name);
-    let mut gb = ik_graph_ir(
+    let mut gb = ik_graph(
         format!(
             "g_ikd_blk{}_B{b}_C{nch}_R{}_X{}{}",
             match (g.fp8_layers, g.fp8_head) {
@@ -746,7 +741,7 @@ pub fn build_short_block_graph(
     // stream scores the anchor's row too.)
     let made = drafts_made.min(b - 1);
     let (skip, used) = if lanes == 1 && made == b - 1 { (0, b) } else { (1, made) };
-    let host = |gb: &mut NeutralGraph, name: &str, n: u64| -> Vec<TensorId> { (0..lanes).map(|j| gb.add_persistent_tensor(pfx(j, name), i32t, &[n])).collect() };
+    let host = |gb: &mut GraphBuilder, name: &str, n: u64| -> Vec<TensorId> { (0..lanes).map(|j| gb.add_persistent_tensor(pfx(j, name), i32t, &[n])).collect() };
     let anchors = host(&mut gb, "mt_anchor", 1);
     let fidx = host(&mut gb, "mt_fidx", used);
     let ctls = host(&mut gb, "mt_ctl", 8);
@@ -802,7 +797,7 @@ pub fn build_short_block_graph(
     gb.op_concat("mt_zf_cat", &[z, fb], zf, 0);
     let rk = c.rank;
     let ctxp = ik_linear_f32(&mut gb, zf, "mtw_Wzf", 2 * c.hid, 3 * rk, scored, "mt_ctxp");
-    let rb = gb.get_or_add_persistent_tensor("mtw_rnnb", SynDataType::Float, &[3 * rk]);
+    let rb = gb.get_or_add_persistent_tensor("mtw_rnnb", DataType::Float, &[3 * rk]);
     let w1 = gb.get_or_add_persistent_tensor("mtw_w1", bf, &[rk, g.vocab_in]);
     let bfold = gb.get_or_add_persistent_tensor("mtw_bf", bf, &[g.vocab_pad]);
     let zero = gb.get_or_add_persistent_tensor("mtw_zero", bf, &[rk, 1]);
@@ -820,7 +815,7 @@ pub fn build_short_block_graph(
         }
         let sw = ik_lanes_joined(&mut gb, &sws, bf, 2 * rk, n, &format!("mt_sw{i}"));
         let swp = ik_linear_f32(&mut gb, sw, "mtw_Wsw", 2 * rk, 3 * rk, n, &format!("mt_swp{i}"));
-        let swps = ik_lane_rows(&mut gb, swp, SynDataType::Float, 3 * rk, 1, lanes, &format!("mt_swp{i}"));
+        let swps = ik_lane_rows(&mut gb, swp, DataType::Float, 3 * rk, 1, lanes, &format!("mt_swp{i}"));
         let mut lats = Vec::with_capacity(lanes);
         for j in 0..lanes {
             let sn = gb.add_persistent_tensor(pfx(j, &format!("mt_s{i}")), bf, &[rk, 1]);
@@ -1374,21 +1369,21 @@ pub(super) mod tests {
         let mut blk_flip = block(&g_layers);
         blk_flip.set_noreuse(false);
         assert!(blk_h16.fp8_weights() && blk_h16.fingerprint("d") != blk_flip.fingerprint("d"));
-        let specs_h16: BTreeMap<String, SynDataType> = blk_h16
+        let specs_h16: BTreeMap<String, DataType> = blk_h16
             .persistent_tensor_specs()
             .into_iter()
             .map(|(n, dt, _, _)| (n, dt))
             .collect();
-        assert_eq!(specs_h16["mtw_L0_Wq"], SynDataType::Fp8_143);
-        assert_eq!(specs_h16["W_head"], SynDataType::Bf16);
+        assert_eq!(specs_h16["mtw_L0_Wq"], DataType::Fp8_143);
+        assert_eq!(specs_h16["W_head"], DataType::Bf16);
         assert!(!specs_h16.contains_key("mtw_W_head"));
 
         let blk_h8 = block(&g_both);
-        let specs_h8: BTreeMap<String, SynDataType> = blk_h8
+        let specs_h8: BTreeMap<String, DataType> = blk_h8
             .persistent_tensor_specs()
             .into_iter()
             .map(|(n, dt, _, _)| (n, dt))
             .collect();
-        assert_eq!(specs_h8["mtw_W_head"], SynDataType::Fp8_143);
+        assert_eq!(specs_h8["mtw_W_head"], DataType::Fp8_143);
     }
 }

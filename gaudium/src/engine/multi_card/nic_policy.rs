@@ -12,8 +12,8 @@
 //!   - A NIC-core feature enabled only via a server-wide default (in a multi-model server) is
 //!     disabled for this model and recorded in [`NicPolicyDecision::options_off`]
 //!     (`Vec<crate::nic::options::Unavailable>`) for logs, `/props`, and the Web UI — never silent.
-//!   - Host/TPC-only counterparts (host `--flight-recorder`, TPC-only steering without ARC 48
-//!     readout, and `--prefix-park-copy d2d`) remain allowed.
+//!   - Host/TPC-only counterparts (TPC-only steering without ARC 48
+//!     readout, and prefix parking) remain allowed.
 
 use super::transport::TransportKind;
 use crate::nic::options::Unavailable;
@@ -27,31 +27,19 @@ pub enum NicCoreFeature {
     ContextRadarNic,
     /// `--observatory` (ARC 49).
     Observatory,
-    /// `--flight-recorder-nic` (ARC 47; plain host `--flight-recorder` stays allowed).
-    FlightRecorderNic,
     /// `--steer` when using ARC 48 NIC readout/control (TPC-only steering stays allowed).
     SteeringNic,
-    /// `--nic-firmware <image>`.
-    NicFirmware,
-    /// `--nic-selftest`.
-    NicSelftest,
     /// `--direct-nic` / `--q4-direct-nic` staged NIC tap profile.
     DirectNic,
-    /// `--prefix-park-copy edma` (`synapse/net_edma.rs`, network eDMAs reserved on `>= 2` cards).
-    PrefixParkEdma,
 }
 
 impl NicCoreFeature {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 5] = [
         Self::MindReader,
         Self::ContextRadarNic,
         Self::Observatory,
-        Self::FlightRecorderNic,
         Self::SteeringNic,
-        Self::NicFirmware,
-        Self::NicSelftest,
         Self::DirectNic,
-        Self::PrefixParkEdma,
     ];
 
     /// Canonical CLI flag shown in error messages, logs, `/props`, and the UI.
@@ -60,12 +48,8 @@ impl NicCoreFeature {
             Self::MindReader => "--mind-reader",
             Self::ContextRadarNic => "--context-radar",
             Self::Observatory => "--observatory",
-            Self::FlightRecorderNic => "--flight-recorder-nic",
             Self::SteeringNic => "--steer",
-            Self::NicFirmware => "--nic-firmware",
-            Self::NicSelftest => "--nic-selftest",
             Self::DirectNic => "--direct-nic",
-            Self::PrefixParkEdma => "--prefix-park-copy edma",
         }
     }
 
@@ -75,12 +59,8 @@ impl NicCoreFeature {
             Self::MindReader => "NIC readout core",
             Self::ContextRadarNic => "NIC context-radar core",
             Self::Observatory => "NIC observatory core (ARC 49)",
-            Self::FlightRecorderNic => "NIC flight-recorder core (ARC 47)",
             Self::SteeringNic => "NIC steering core (ARC 48)",
-            Self::NicFirmware => "scale-up NIC firmware image",
-            Self::NicSelftest => "scale-up NIC firmware image",
             Self::DirectNic => "Direct NIC tap firmware image",
-            Self::PrefixParkEdma => "network eDMA engines",
         }
     }
 }
@@ -105,14 +85,9 @@ pub struct NicCoreFeatureRequest {
     pub mind_reader: FeatureAsk,
     pub context_radar_nic: FeatureAsk,
     pub observatory: FeatureAsk,
-    pub flight_recorder_nic: FeatureAsk,
     pub steering_nic: FeatureAsk,
-    pub nic_firmware: FeatureAsk,
-    pub nic_selftest: FeatureAsk,
     pub direct_nic: FeatureAsk,
-    pub prefix_park_edma: FeatureAsk,
     // Non-NIC counterparts tracked explicitly so callers and tests verify they remain allowed:
-    pub flight_recorder_host: bool,
     pub steering_tpc_only: bool,
     pub prefix_park_d2d: bool,
 }
@@ -124,12 +99,8 @@ impl NicCoreFeatureRequest {
             NicCoreFeature::MindReader => self.mind_reader,
             NicCoreFeature::ContextRadarNic => self.context_radar_nic,
             NicCoreFeature::Observatory => self.observatory,
-            NicCoreFeature::FlightRecorderNic => self.flight_recorder_nic,
             NicCoreFeature::SteeringNic => self.steering_nic,
-            NicCoreFeature::NicFirmware => self.nic_firmware,
-            NicCoreFeature::NicSelftest => self.nic_selftest,
             NicCoreFeature::DirectNic => self.direct_nic,
-            NicCoreFeature::PrefixParkEdma => self.prefix_park_edma,
         }
     }
 
@@ -139,12 +110,8 @@ impl NicCoreFeatureRequest {
             NicCoreFeature::MindReader => self.mind_reader = ask,
             NicCoreFeature::ContextRadarNic => self.context_radar_nic = ask,
             NicCoreFeature::Observatory => self.observatory = ask,
-            NicCoreFeature::FlightRecorderNic => self.flight_recorder_nic = ask,
             NicCoreFeature::SteeringNic => self.steering_nic = ask,
-            NicCoreFeature::NicFirmware => self.nic_firmware = ask,
-            NicCoreFeature::NicSelftest => self.nic_selftest = ask,
             NicCoreFeature::DirectNic => self.direct_nic = ask,
-            NicCoreFeature::PrefixParkEdma => self.prefix_park_edma = ask,
         }
         self
     }
@@ -157,12 +124,8 @@ impl NicCoreFeatureRequest {
         mind_reader: bool,
         context_radar_nic: bool,
         observatory: bool,
-        flight_recorder_nic: bool,
         steering_nic: bool,
-        nic_firmware: bool,
-        nic_selftest: bool,
         direct_nic: bool,
-        prefix_park_edma: bool,
     ) -> Self {
         let ask = |on: bool| {
             if !on {
@@ -177,12 +140,8 @@ impl NicCoreFeatureRequest {
             mind_reader: ask(mind_reader),
             context_radar_nic: ask(context_radar_nic),
             observatory: ask(observatory),
-            flight_recorder_nic: ask(flight_recorder_nic),
             steering_nic: ask(steering_nic),
-            nic_firmware: ask(nic_firmware),
-            nic_selftest: ask(nic_selftest),
             direct_nic: ask(direct_nic),
-            prefix_park_edma: ask(prefix_park_edma),
             ..Self::default()
         }
     }
@@ -204,7 +163,7 @@ pub struct NicPolicyDecision {
 /// - For multiple cards with a network transport:
 ///   - Any [`FeatureAsk::ExplicitForModel`] feature returns `Err` naming the feature and reason.
 ///   - Any [`FeatureAsk::ServerDefault`] feature is disabled and listed in `options_off`.
-///   - Non-NIC counterparts (`flight_recorder_host`, `steering_tpc_only`,
+///   - Non-NIC counterparts (`steering_tpc_only`,
 ///     `prefix_park_d2d`) are unaffected.
 // TODO(proof #1217): on network hops, no NIC-core or network-eDMA feature is
 // silently enabled or silently dropped; explicit asks fail closed before any card open, and
@@ -273,8 +232,6 @@ pub fn check_and_note_process_nic_policy(
     transport: TransportKind,
     model_id: &str,
     direct_nic_configured: bool,
-    nic_firmware_configured: bool,
-    nic_selftest: bool,
 ) -> Result<NicPolicyDecision, String> {
     let opts = crate::nic::options::get();
     let several = crate::nic::options::several_models();
@@ -287,31 +244,20 @@ pub fn check_and_note_process_nic_policy(
             FeatureAsk::ExplicitForModel
         }
     };
-    let probes_explicit = opts.probes_by_model.iter().any(|(m, _)| m == model_id);
-    let mind_reader = if probes_explicit {
-        FeatureAsk::ExplicitForModel
-    } else {
-        ask_global(opts.probes_file.is_some())
-    };
+    let mind_reader = mind_reader_ask(opts, crate::nic::options::configured(), model_id, several);
     let steer_explicit = opts.steer_by_model.iter().any(|(m, _)| m == model_id);
     let steering_nic = if steer_explicit {
         FeatureAsk::ExplicitForModel
     } else {
         ask_global(opts.steer_file.is_some())
     };
-    let park_edma = crate::prefix_park::config_for(Some(model_id))
-        .is_some_and(|c| c.copy == crate::prefix_park::CopyPath::Edma);
 
     let req = NicCoreFeatureRequest {
         mind_reader,
         context_radar_nic: ask_global(opts.radar),
         observatory: ask_global(opts.observatory),
-        flight_recorder_nic: ask_global(opts.recorder),
         steering_nic,
-        nic_firmware: ask_global(nic_firmware_configured),
-        nic_selftest: ask_global(nic_selftest),
         direct_nic: ask_global(direct_nic_configured),
-        prefix_park_edma: ask_global(park_edma),
         ..NicCoreFeatureRequest::default()
     };
     let decision = check_nic_core_features(world_size, transport, model_id, &req)?;
@@ -319,6 +265,27 @@ pub fn check_and_note_process_nic_policy(
         crate::nic::options::note_off(u.flag, u.why.clone());
     }
     Ok(decision)
+}
+
+fn mind_reader_ask(
+    active: &crate::nic::options::Options,
+    configured: &crate::nic::options::Options,
+    model_id: &str,
+    several: bool,
+) -> FeatureAsk {
+    if active.probes_for(Some(model_id)).is_none() {
+        FeatureAsk::Off
+    } else if configured
+        .probes_by_model
+        .iter()
+        .any(|(m, p)| m == model_id && !crate::nic::options::probes_off(p))
+    {
+        FeatureAsk::ExplicitForModel
+    } else if several {
+        FeatureAsk::ServerDefault
+    } else {
+        FeatureAsk::ExplicitForModel
+    }
 }
 
 #[cfg(test)]
@@ -344,7 +311,6 @@ mod tests {
     #[test]
     fn single_card_keeps_every_nic_core_feature_unchanged() {
         let mut all_explicit = NicCoreFeatureRequest {
-            flight_recorder_host: true,
             steering_tpc_only: true,
             prefix_park_d2d: true,
             ..NicCoreFeatureRequest::default()
@@ -388,7 +354,6 @@ mod tests {
     #[test]
     fn non_nic_counterparts_remain_allowed_on_multi_card_models() {
         let req = NicCoreFeatureRequest {
-            flight_recorder_host: true,
             steering_tpc_only: true,
             prefix_park_d2d: true,
             ..NicCoreFeatureRequest::default()
@@ -398,5 +363,30 @@ mod tests {
             assert!(!dec.nic_cores_available_for_tools);
             assert!(dec.options_off.is_empty());
         }
+    }
+
+    #[test]
+    fn per_model_mind_reader_off_and_on_map_to_expected_rule8_feature_asks() {
+        use crate::nic::options::{for_disabled, Options, PROBES_AUTO, PROBES_OFF, PROBES_ON};
+        let cfg = Options {
+            probes_file: Some(PROBES_AUTO.into()),
+            probes_by_model: vec![
+                ("flash".into(), PROBES_OFF.into()),
+                ("pinned".into(), PROBES_ON.into()),
+            ],
+            ..Options::default()
+        };
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "flash", true), FeatureAsk::Off);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "flash", false), FeatureAsk::Off);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "nano", true), FeatureAsk::ServerDefault);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "nano", false), FeatureAsk::ExplicitForModel);
+        assert_eq!(mind_reader_ask(&cfg, &cfg, "pinned", true), FeatureAsk::ExplicitForModel);
+
+        let global_off = Options {
+            probes_file: Some(PROBES_OFF.into()),
+            ..Options::default()
+        };
+        assert_eq!(mind_reader_ask(&global_off, &global_off, "flash", false), FeatureAsk::Off);
+        assert_eq!(mind_reader_ask(for_disabled(4), &cfg, "pinned", true), FeatureAsk::Off);
     }
 }

@@ -2,7 +2,7 @@
 import re
 
 PRECISIONS = ("auto", "bf16", "hybrid-moe-fp8", "fp8", "fp8-all", "lbf16")
-EXPERTS = ("file", "bf16", "fp8-v2")
+EXPERTS = ("file", "fp8", "fp8-v2")
 DENSE = ("bf16", "fp8")
 LBF16_HEAD = ("0", "1")
 LBF16_TRUNK = ("0", "1", "speed")
@@ -11,7 +11,7 @@ V2_HBM = ("off", "compact", "speed", "decode-speed")
 STAGES = ("blocks", "reads", "decode", "decode-k0", "fullfp8")
 
 FORMAT_ATTRS = (
-    "precision", "experts", "dense", "mixers", "mixers_bf16", "full_fp8",
+    "precision", "experts", "dense", "mixers", "attention", "latent", "mixers_bf16", "full_fp8",
     "target_head", "index", "lbf16_head", "lbf16_trunk", "bf16_join",
     "v2_hbm", "stages",
     "draft_head", "drafter_layers", "drafter_experts", "lbf16_drafter",
@@ -23,7 +23,7 @@ DRAFTER_ATTRS = (
     ("lbf16_drafter", "--lbf16-drafter"),
 )
 WEIGHT_ATTRS = (
-    "precision", "experts", "dense", "mixers", "mixers_bf16", "full_fp8",
+    "precision", "experts", "dense", "mixers", "attention", "latent", "mixers_bf16", "full_fp8",
     "target_head", "lbf16_head", "v2_hbm",
 )
 
@@ -32,23 +32,25 @@ def add_args(parser, *, live=False):
     """Attach per-part weight and cache format flags matching the engine's surface."""
     p_help = (
         "weight precision preset (live default: bf16, so experts load in checkpoint file/BF16 format; "
-        "use hybrid-moe-fp8, fp8, fp8-all, or auto for FP8 V2 experts)"
+        "use hybrid-moe-fp8, fp8 or fp8-all for FP8 V2 experts)"
         if live else
-        "weight precision preset (auto uses the engine's layout default; bf16 forces pure BF16 / file experts)"
+        "weight precision preset (auto uses the checkpoint defaults)"
     )
     parser.add_argument("--precision", type=str.lower, choices=PRECISIONS, help=p_help)
     parser.add_argument(
         "--experts", type=str.lower, choices=EXPERTS,
-        help="routed MoE expert format: file or bf16 (checkpoint format -> BF16 MME), or fp8-v2 (V2 FP8-143 living rows)",
+        help="routed MoE expert format: file (checkpoint format) or fp8 (V2 FP8-143)",
     )
     parser.add_argument("--dense", type=str.lower, choices=DENSE, help="dense FFN and MoE shared-expert format")
-    parser.add_argument("--mixers", type=str.lower, choices=DENSE, help="recurrent mixer wide-projection format")
+    parser.add_argument("--recurrent", "--mixers", dest="mixers", type=str.lower, choices=DENSE, help="recurrent mixer wide-projection format")
+    parser.add_argument("--attention", type=str.lower, choices=DENSE, help="attention projection format")
+    parser.add_argument("--latent", type=str.lower, choices=DENSE, help="expert latent projection format")
     parser.add_argument("--mixers-bf16", metavar="BLOCKS", help="comma-separated block indices kept in BF16 when mixers are FP8")
     parser.add_argument("--full-fp8", dest="full_fp8", action="store_true", default=None,
                         help="run all target trunk blocks (experts, dense, recurrent, attention, latent) in FP8 unless overridden")
     parser.add_argument("--no-full-fp8", dest="full_fp8", action="store_false",
                         help="explicitly disable full-FP8 mode")
-    parser.add_argument("--target-head", type=str.lower, choices=DENSE, help="target LM head (output.weight) format")
+    parser.add_argument("--lm-head", "--target-head", dest="target_head", type=str.lower, choices=DENSE, help="target LM head (output.weight) format")
     parser.add_argument("--index", type=str.lower, choices=DENSE, help="DSA sparse indexer cache format (default: engine default fp8)")
     parser.add_argument("--lbf16-head", choices=LBF16_HEAD, help="lossless compressed BF16 target LM head (0 or 1)")
     parser.add_argument("--lbf16-trunk", type=str.lower, choices=LBF16_TRUNK,
@@ -79,6 +81,8 @@ def extract(args, model, *, direct_models=(), live=False):
     experts = getattr(args, "experts", None)
     dense = getattr(args, "dense", None)
     mixers = getattr(args, "mixers", None)
+    attention = getattr(args, "attention", None)
+    latent = getattr(args, "latent", None)
     mixers_bf16 = getattr(args, "mixers_bf16", None)
     full_fp8 = getattr(args, "full_fp8", None)
     target_head = getattr(args, "target_head", None)
@@ -105,7 +109,8 @@ def extract(args, model, *, direct_models=(), live=False):
         if precision not in (None, "bf16", "auto"):
             bad.append(f"--precision {precision}")
         for attr, flag in (
-            ("experts", "--experts"), ("dense", "--dense"), ("mixers", "--mixers"),
+            ("experts", "--experts"), ("dense", "--dense"), ("mixers", "--recurrent"),
+            ("attention", "--attention"), ("latent", "--latent"),
             ("mixers_bf16", "--mixers-bf16"), ("full_fp8", "--full-fp8"),
             ("target_head", "--target-head"), ("index", "--index"),
             ("lbf16_head", "--lbf16-head"), ("lbf16_trunk", "--lbf16-trunk"),
@@ -141,11 +146,15 @@ def extract(args, model, *, direct_models=(), live=False):
     if precision is not None:
         spec["precision"] = precision
     if experts is not None:
-        spec["experts"] = "file" if experts in ("file", "bf16") else "fp8-v2"
+        spec["experts"] = "file" if experts == "file" else "fp8-v2"
     if dense is not None:
         spec["dense"] = dense
     if mixers is not None:
-        spec["mixers"] = mixers
+        spec["recurrent"] = mixers
+    if attention is not None:
+        spec["attention"] = attention
+    if latent is not None:
+        spec["latent"] = latent
     if mixers_bf16 is not None:
         spec["mixers-bf16"] = mixers_bf16
     if full_fp8 is not None:
@@ -178,20 +187,11 @@ def _validate_consistency(spec):
     stages = spec.get("stages")
     join = spec.get("bf16-join")
 
-    if p == "bf16":
-        if exp == "fp8-v2" or full or spec.get("dense") == "fp8" or spec.get("mixers") == "fp8" or spec.get("target-head") == "fp8" or v2_hbm:
-            raise ValueError("--precision bf16 contradicts the requested FP8 part option(s); drop --precision bf16 or the FP8 flag")
-    if p == "hybrid-moe-fp8":
-        if exp == "file" or full or spec.get("dense") == "fp8" or spec.get("mixers") == "fp8" or spec.get("target-head") == "fp8":
-            raise ValueError("--precision hybrid-moe-fp8 keeps dense, mixers and target-head in BF16 with experts=fp8-v2; drop --precision hybrid-moe-fp8 for a custom mix")
-    if p in ("fp8", "fp8-all"):
-        if exp == "file" or spec.get("dense") == "bf16" or spec.get("mixers") == "bf16":
-            raise ValueError(f"--precision {p} requires fp8 experts, dense and recurrent mixers; drop --precision {p} for a custom mix")
     if v2_hbm and exp == "file":
         raise ValueError(f"--v2-hbm {v2_hbm} requires V2 FP8 experts (--experts fp8-v2)")
     if v2_hbm and stages and stages != "blocks":
         raise ValueError(f"--v2-hbm {v2_hbm} and --stages {stages} both select the stage cut; set only one")
-    if spec.get("mixers-bf16") and not (full or spec.get("mixers") == "fp8" or p in ("fp8", "fp8-all")):
+    if spec.get("mixers-bf16") and not (full or spec.get("recurrent") == "fp8" or p in ("fp8", "fp8-all")):
         raise ValueError("--mixers-bf16 requires --mixers fp8, --full-fp8, or --precision fp8")
 
     uses_v2 = (
@@ -201,7 +201,8 @@ def _validate_consistency(spec):
     if join == "1" and uses_v2:
         raise ValueError("--bf16-join 1 requires file/BF16 experts (--experts file or --precision bf16)")
     if spec.get("lbf16-head") == "1" and (
-        uses_v2 or full or spec.get("dense") == "fp8" or spec.get("mixers") == "fp8" or spec.get("target-head") == "fp8"
+        uses_v2 or full or spec.get("dense") == "fp8" or spec.get("recurrent") == "fp8" or spec.get("target-head") == "fp8"
+        or spec.get("attention") == "fp8" or spec.get("latent") == "fp8"
     ):
         raise ValueError("--lbf16-head 1 requires pure BF16 execution (no FP8 parts)")
 
@@ -210,16 +211,11 @@ def allows_chain(spec):
     """False when requested formats explicitly exclude V2 FP8 experts (chaining requires V2 FP8)."""
     if not spec:
         return True
-    if spec.get("experts") == "file" or spec.get("precision") == "bf16":
-        return False
-    if spec.get("precision") == "auto":
-        return True
-    if spec.get("experts") == "fp8-v2" or spec.get("full-fp8") == "1" or spec.get("v2-hbm"):
-        return True
-    if spec.get("precision") in ("hybrid-moe-fp8", "fp8", "fp8-all"):
-        return True
-    # Custom per-part mix without V2 experts runs file experts.
-    return False
+    expert = spec.get("experts")
+    if expert is not None:
+        return expert == "fp8-v2"
+    return bool(spec.get("full-fp8") == "1" or spec.get("v2-hbm")
+                or spec.get("precision") in ("hybrid-moe-fp8", "fp8", "fp8-all"))
 
 
 def render(spec):

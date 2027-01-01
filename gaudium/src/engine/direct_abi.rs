@@ -46,6 +46,54 @@ pub(crate) const fn pin(hex: &str) -> [u8; 48] {
     v
 }
 
+/// Checks the text of the kernel object `file` against `spec`, with the slot words it writes if it
+/// publishes routes. Every kernel read from the `--kernels` directory is admitted here.
+///
+/// The SDK alone decides. It answers a text of another digest with the same error as a contract it
+/// cannot launch, and looks at the slot words before the digest. So after such a refusal the digest is
+/// taken again, and a mismatch is told beside the SDK's reason, never in its place: both can be wrong.
+pub(crate) fn admit<'a>(
+    file: &str,
+    spec: KernelSpec<'a>,
+    kernel: Kernel<'a>,
+    words: Option<U32Slice>,
+) -> std::result::Result<Authenticated<'a>, String> {
+    let (text, pinned) = (kernel.text(), spec.text_sha384);
+    match words {
+        Some(words) => spec.authenticate_u32_slice(kernel, words),
+        None => spec.authenticate(kernel),
+    }
+    .map_err(|e| {
+        let found = g2cf_proto::crypto::sha384(text);
+        if !matches!(e, PacketError::Job) || found == pinned {
+            return format!("authenticate {file}: {e}");
+        }
+        let hex = |digest: [u8; 48]| digest.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        format!(
+            "authenticate {file}: the .text of this kernel object does not match the pin compiled into this \
+             engine (.text SHA-384 {}, pinned {}). The SDK refused it with: {e}. The engine and its kernels must come from the same source: \
+             run `make -C kernels` with the supported Gaudi SDK in the source tree of this engine and pass its \
+             output as --kernels. For a changed kernel, first update its pin in that source, then build both \
+             the engine and the kernels again. If the SDK still refuses a kernel that matches its pin, \
+             check the launch contract and whether the SDK excludes that instruction text",
+            hex(found),
+            hex(pinned),
+        )
+    })
+}
+
+/// [`admit`] for the bytes of an object file.
+pub(crate) fn admit_object<'a>(
+    file: &str,
+    spec: KernelSpec<'a>,
+    object: &'a [u8],
+    words: Option<U32Slice>,
+) -> std::result::Result<Authenticated<'a>, String> {
+    let kernel = Kernel::elf(object, ".text")
+        .map_err(|e| format!("authenticate {file}: not a kernel object with one usable .text section: {e}"))?;
+    admit(file, spec, kernel, words)
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Sig {
     pub(crate) ops: &'static [Operand],
@@ -241,9 +289,7 @@ impl Program {
     }
 
     pub(crate) fn authenticate(self, blob: &[u8]) -> Result<Authenticated<'_>> {
-        self.spec
-            .authenticate(Kernel::elf(blob, ".text")?)
-            .map_err(|e| format!("authenticate {}: {e}", self.file).into())
+        Ok(admit_object(self.file, self.spec, blob, None)?)
     }
 }
 
@@ -353,12 +399,7 @@ pub(crate) type Build = (&'static str, &'static str, [u8; 48]);
 
 impl Pinned {
     pub(crate) fn authenticate(self, blob: &[u8], words: Option<U32Slice>) -> Result<Authenticated<'_>> {
-        let kernel = Kernel::elf(blob, ".text")?;
-        match words {
-            Some(words) => self.spec.authenticate_u32_slice(kernel, words),
-            None => self.spec.authenticate(kernel),
-        }
-        .map_err(|e| format!("authenticate {}: {e}", self.file).into())
+        Ok(admit_object(self.file, self.spec, blob, words)?)
     }
 
     /// The program with its object replaced by the build `builds` has for it, if any.
@@ -650,9 +691,7 @@ impl TableKernel {
     }
 
     fn authenticate<'a>(&self, blob: &'a [u8]) -> Result<Authenticated<'a>> {
-        self.spec()
-            .authenticate(Kernel::elf(blob, ".text")?)
-            .map_err(|e| format!("authenticate {}: {e}", self.file).into())
+        Ok(admit_object(self.file, self.spec(), blob, None)?)
     }
 }
 
@@ -719,6 +758,12 @@ pub(crate) struct TableKernels<'k> {
 }
 
 impl TableKernels<'_> {
+    /// The kernels of `defs` on no card.
+    #[cfg(test)]
+    pub(crate) fn on_host(defs: &'static [TableKernel]) -> Self {
+        Self { defs, code: vec![], handles: vec![] }
+    }
+
     /// Where the kernels are on the card, for [`TableTexts::staged`].
     pub(crate) fn handles(&self) -> Vec<StagedKernel> {
         self.handles.clone()
@@ -758,13 +803,138 @@ impl TableKernels<'_> {
     }
 }
 
+/// Kernel objects for host tests of the loaders.
+#[cfg(test)]
+pub(crate) mod fixtures {
+    /// A 32-bit little-endian object with `text` as its only executable section.
+    pub(crate) fn object_of(text: &[u8]) -> Vec<u8> {
+        const HEADER: usize = 52;
+        const NAMES: &[u8] = b"\0.text\0.names\0";
+        let names = HEADER + text.len();
+        let table = (names + NAMES.len()).next_multiple_of(4);
+        let mut out = vec![0; HEADER];
+        out[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        let half = |out: &mut [u8], at: usize, v: u16| out[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        half(&mut out, 16, 1); // relocatable
+        half(&mut out, 18, 3); // the SDK marks its objects EM_386
+        half(&mut out, 20, 1);
+        out[32..36].copy_from_slice(&(table as u32).to_le_bytes());
+        for (at, v) in [(40, HEADER as u16), (46, 40), (48, 3), (50, 2)] {
+            half(&mut out, at, v);
+        }
+        out.extend_from_slice(text);
+        out.extend_from_slice(NAMES);
+        out.resize(table, 0);
+        // Name, type, flags, address, offset, size, link, info, alignment and entry size.
+        for section in [
+            [0; 10],
+            [1, 1, 6, 0, HEADER as u32, text.len() as u32, 0, 0, 4, 0],
+            [7, 3, 0, 0, names as u32, NAMES.len() as u32, 0, 0, 1, 0],
+        ] {
+            out.extend(section.iter().flat_map(|w: &u32| w.to_le_bytes()));
+        }
+        out
+    }
+
+    /// Whether `why` names `file` as a kernel whose text is not the pinned one.
+    pub(crate) fn is_pin_mismatch(why: &str, file: &str) -> bool {
+        why.starts_with(&format!("authenticate {file}: the .text of this kernel object does not match the pin compiled into this engine"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::fixtures::{is_pin_mismatch, object_of};
     use g2cf_exec::{
         arena::Arena,
-        tpc::Element::{Bf16, F32},
+        tpc::Element::{Bf16, F32, U32},
     };
+
+    const TEXT: [u8; 32] = [0; 32];
+    /// A contract for `text` with one operand, which no launch of these tests uses.
+    fn contract(text: &[u8], operands: &'static [Operand]) -> KernelSpec<'static> {
+        KernelSpec { text_sha384: g2cf_proto::crypto::sha384(text), operands, scalar_words: 1, validate: |_, _, _| Ok(()) }
+    }
+    const WORDS: U32Slice = U32Slice { output: 0, offset_scalar: 0, words: 1 };
+
+    #[test]
+    fn another_text_is_refused_with_its_file_both_digests_and_the_way_out() {
+        let (good, other) = (contract(&TEXT, &[Output(U32)]), object_of(&[1; 32]));
+        for words in [None, Some(WORDS)] {
+            assert!(admit_object("some_kernel.o", good, &object_of(&TEXT), words).is_ok());
+            let why = admit_object("some_kernel.o", good, &other, words).err().unwrap();
+            assert!(is_pin_mismatch(&why, "some_kernel.o"), "{why}");
+            let hex = |text: &[u8]| g2cf_proto::crypto::sha384(text).iter().map(|b| format!("{b:02x}")).collect::<String>();
+            assert!(why.contains(&format!("(.text SHA-384 {}, pinned {})", hex(&[1; 32]), hex(&TEXT))), "{why}");
+            for part in ["make -C kernels", "--kernels", "update its pin"] {
+                assert!(why.contains(part), "{part}: {why}");
+            }
+            assert!(why.contains(&format!("The SDK refused it with: {}.", PacketError::Job)), "{why}");
+            assert!(why.contains("check the launch contract and whether the SDK excludes that instruction text"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_text_does_not_hide_a_wrong_contract() {
+        // The SDK refuses these slot words before it looks at the digest. Both faults are told.
+        let bad = contract(&TEXT, &[Output(F32)]);
+        let why = admit_object("some_kernel.o", bad, &object_of(&[1; 32]), Some(WORDS)).err().unwrap();
+        assert!(is_pin_mismatch(&why, "some_kernel.o"), "{why}");
+        assert!(why.contains(&PacketError::Job.to_string()), "{why}");
+        // The right text alone does not help, and the refusal that is left speaks of no pin.
+        let why = admit_object("some_kernel.o", bad, &object_of(&TEXT), Some(WORDS)).err().unwrap();
+        assert_eq!(why, format!("authenticate some_kernel.o: {}", PacketError::Job));
+    }
+
+    #[test]
+    fn a_refusal_for_another_reason_keeps_that_reason() {
+        let object = object_of(&TEXT);
+        let refused = |spec, object: &[u8], words| admit_object("some_kernel.o", spec, object, words).err().unwrap();
+        // The pinned text under contracts that the SDK refuses, one of them with the error of a wrong text.
+        let why = refused(contract(&TEXT, &[Output(F32)]), &object, Some(WORDS));
+        assert_eq!(why, format!("authenticate some_kernel.o: {}", PacketError::Job));
+        let why = refused(contract(&TEXT, &[]), &object, None);
+        assert_eq!(why, format!("authenticate some_kernel.o: {}", PacketError::Length));
+        // A text that is no whole number of instructions is malformed before it is another one.
+        let why = refused(contract(&TEXT, &[Output(U32)]), &object_of(&[0; 36]), None);
+        assert_eq!(why, format!("authenticate some_kernel.o: {}", PacketError::Length));
+        // Files that hold no text to compare.
+        for bad in [&b"not an object"[..], &object[..object.len() - 1], &object_of(&[])] {
+            let why = refused(contract(&TEXT, &[Output(U32)]), bad, None);
+            assert!(why.starts_with("authenticate some_kernel.o: not a kernel object"), "{why}");
+            assert!(!is_pin_mismatch(&why, "some_kernel.o"), "{why}");
+        }
+    }
+
+    #[test]
+    fn every_shared_loader_names_the_kernel_of_another_build() {
+        static TABLE: [TableKernel; 1] = [TableKernel {
+            file: "third_kernel.o",
+            pin: ZERO_PIN,
+            operands: &[Output(F32)],
+            scalars: 0,
+            validate: |_, _, _| Ok(()),
+        }];
+        let dir = crate::gguf::tests::temp_dir("abi-pins");
+        for file in ["first_kernel.o", "second_kernel.o", "third_kernel.o"] {
+            std::fs::write(dir.join(file), object_of(&TEXT)).unwrap();
+        }
+        let program = signature!("first_kernel.o", ZERO_PIN, ONE, [], Output(F32) => [64]);
+        let pinned = Pinned { file: "second_kernel.o", spec: program.spec, scalars: &[], space: ONE };
+        let mut texts = Texts::new();
+        let refused = [
+            ("first_kernel.o", texts.load(program, &dir).err().unwrap()),
+            ("second_kernel.o", texts.load_pinned(pinned, None, &dir).err().unwrap()),
+            ("third_kernel.o", TableTexts::load(&TABLE, &dir).err().unwrap()),
+        ];
+        // Nothing of a refused kernel is left to stage.
+        assert!(texts.programs.is_empty() && texts.pinned.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+        for (file, why) in refused {
+            assert!(is_pin_mismatch(&why.to_string(), file), "{why}");
+        }
+    }
 
     const ZERO_PIN: [u8; 48] = pin(
         "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f",

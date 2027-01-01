@@ -2,13 +2,16 @@
 // Each point owns one complete 128-channel interval and all rows of it, as before. With 8 or more rows, rows are
 // processed 8 at a time with one coordinate register per row in flight (all loads, then all multiplies, then all
 // stores), so the load -> multiply -> store chains overlap; the remaining rows take the one-row loop.
+// Points past the last 128 channels do nothing: a step of one row gives every core a box, so that no core starts the next
+// kernel late.
 void main(tensor x, tensor s, tensor y, int rows)
 {
     const int5 off = get_index_space_offset();
     const int5 size = get_index_space_size();
+    const int end = s_i32_min(off[0] + size[0], (get_dim_size(x, 0) + 127) >> 7);
     if (rows >= 8) {
         const int full = rows / 8;
-        for (int b = off[0]; b < off[0] + size[0]; ++b) {
+        for (int b = off[0]; b < end; ++b) {
             const bfloat128 sv = v_bf16_ld_tnsr_b(((int5){128 * b, 0, 0, 0, 0}), s);
             int5 c0 = {128 * b, 0, 0, 0, 0};
             int5 c1 = {128 * b, 1, 0, 0, 0};
@@ -51,7 +54,7 @@ void main(tensor x, tensor s, tensor y, int rows)
         }
         return;
     }
-    for (int b = off[0]; b < off[0] + size[0]; ++b) {
+    for (int b = off[0]; b < end; ++b) {
         const bfloat128 sv = v_bf16_ld_tnsr_b(((int5){128 * b, 0, 0, 0, 0}), s);
         for (int t = 0; t < rows; ++t) {
             const int5 c = {128 * b, t, 0, 0, 0};

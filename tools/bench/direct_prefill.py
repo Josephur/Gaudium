@@ -28,12 +28,14 @@ def sizes(max_input):
     return sorted({min(n, max_input) for n in SIZES})
 
 
-def fixture(n, count):
+SUFFIX = ("\nEnd of log. In order, what are the unique six digit verification codes for "
+          "the Falcon, Sunrise, and Fern teams? Give all three codes on the first line, "
+          "then repeat them with their teams in three numbered full sentences.")
+
+
+def fixture(n, count, suffix=SUFFIX):
     rng = random.Random(1669 + n)
     prefix = "Read these log entries and use them to answer the request after the log.\n"
-    suffix = ("\nEnd of log. In order, what are the unique six digit verification codes for "
-              "the Falcon, Sunrise, and Fern teams? Give all three codes on the first line, "
-              "then repeat them with their teams in three numbered full sentences.")
     colors = ["red", "cyan", "coral", "cobalt", "jade", "navy", "gray"]
     status = ["ship", "hold", "test", "ready", "wait", "received", "tagged"]
     lines = [

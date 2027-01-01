@@ -6,17 +6,15 @@
 //! - Channel lane orders (`W_v`, `qn_w`, `kn_w`, `conv_w`, `norm_w`) are the verified `lane128` / `lane256`.
 //! - The byte accounting of a load goes through `core::hbm` in five categories.
 
-use std::collections::BTreeMap;
 use std::time::Instant;
 
 use crate::engine::direct_gdn;
 use crate::engine::packer::WeightPacker;
 use crate::model_spec::{ModelFamily, ModelSpec};
 use crate::safetensors::SafetensorsStore;
-use crate::graph::GraphBuilder as NeutralGraph;
-use crate::synapse::ffi::SynDataType;
-use crate::synapse::graph::{GraphBuilder, TensorId};
-use crate::synapse::ops::u32_params;
+use crate::graph::DataType;
+use crate::graph::{GraphBuilder, TensorId};
+use crate::graph::ops::u32_params;
 
 pub mod prefill;
 pub use crate::engine::shared::prefix_cache;
@@ -65,6 +63,7 @@ pub(crate) const DIRECT_DRAFTING: crate::engine::shared::spec::DirectDrafting =
         multi_lane_width: Some(DIRECT_LANE_WIDTH),
         fixed_widths: &[],
         beside_widths: None,
+        lookup: None,
     };
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -115,7 +114,7 @@ pub(crate) fn open_weights(
 
 /// Helper: plain `Qwen3RMSNorm` (`!norm_plus1`) or zero-centered (`norm_plus1`) using Synapse built-ins.
 fn add_rmsnorm(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     w_name: &str,
@@ -124,21 +123,21 @@ fn add_rmsnorm(
 ) -> TensorId {
     let hid = spec.hidden;
     let eps = spec.rms_eps as f32;
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[hid]);
     let y_persist = !gb.fp8_weights() || spec.is_moe() || y_name == "h_final";
     let y = if y_persist {
-        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[hid, t])
+        gb.add_persistent_tensor(y_name, DataType::Bf16, &[hid, t])
     } else {
-        gb.add_intermediate(y_name, SynDataType::Bf16, &[hid, t])
+        gb.add_intermediate(y_name, DataType::Bf16, &[hid, t])
     };
-    let ir = gb.add_intermediate(format!("{y_name}_ir"), SynDataType::Float, &[1, t]);
+    let ir = gb.add_intermediate(format!("{y_name}_ir"), DataType::Float, &[1, t]);
     if spec.norm_plus1 {
         gb.op_rms_norm_bf16(format!("{y_name}_norm"), x, w, y, ir, eps, true);
     } else {
-        let ones = gb.get_or_add_persistent_tensor("norm_ones", SynDataType::Bf16, &[hid]);
-        let yn = gb.add_intermediate(format!("{y_name}_n"), SynDataType::Bf16, &[hid, t]);
+        let ones = gb.get_or_add_persistent_tensor("norm_ones", DataType::Bf16, &[hid]);
+        let yn = gb.add_intermediate(format!("{y_name}_n"), DataType::Bf16, &[hid, t]);
         gb.op_rms_norm_bf16(format!("{y_name}_norm"), x, ones, yn, ir, eps, false);
-        let w2 = gb.add_intermediate(format!("{y_name}_w2"), SynDataType::Bf16, &[hid, 1]);
+        let w2 = gb.add_intermediate(format!("{y_name}_w2"), DataType::Bf16, &[hid, 1]);
         gb.op_reshape(format!("{y_name}_wrs"), w, w2);
         gb.op_mult_bf16(format!("{y_name}_wmul"), yn, w2, y);
     }
@@ -148,7 +147,7 @@ fn add_rmsnorm(
 /// Helper: fused residual add + RMSNorm (`gaudium_fused_add_norm`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn add_fused_add_norm(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     a: TensorId,
     b: TensorId,
@@ -162,7 +161,7 @@ pub(crate) fn add_fused_add_norm(
 
 #[allow(clippy::too_many_arguments)]
 fn add_fused_add_norm_as(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     a: TensorId,
     b: TensorId,
@@ -174,16 +173,16 @@ fn add_fused_add_norm_as(
     y_persist: bool,
 ) -> (TensorId, TensorId) {
     let hid = spec.hidden;
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[hid]);
     let sum = if sum_persist {
-        gb.add_persistent_tensor(sum_name, SynDataType::Bf16, &[hid, t])
+        gb.add_persistent_tensor(sum_name, DataType::Bf16, &[hid, t])
     } else {
-        gb.add_intermediate(sum_name, SynDataType::Bf16, &[hid, t])
+        gb.add_intermediate(sum_name, DataType::Bf16, &[hid, t])
     };
     let y = if y_persist {
-        gb.add_persistent_tensor(y_name, SynDataType::Bf16, &[hid, t])
+        gb.add_persistent_tensor(y_name, DataType::Bf16, &[hid, t])
     } else {
-        gb.add_intermediate(y_name, SynDataType::Bf16, &[hid, t])
+        gb.add_intermediate(y_name, DataType::Bf16, &[hid, t])
     };
     let params = if spec.norm_plus1 {
         u32_params(&[t as u32])
@@ -202,7 +201,7 @@ fn add_fused_add_norm_as(
 
 /// Plans `gaudium_fused_add_norm_fp8` (unfused, 2-output FP8-only, or 3-output BF16+FP8).
 pub(crate) fn plan_fp8_add_norm(
-    gb: &NeutralGraph,
+    gb: &GraphBuilder,
     spec: &ModelSpec,
     fused_anorm: bool,
     consumer_fp8: bool,
@@ -223,7 +222,7 @@ pub(crate) fn plan_fp8_add_norm(
 
 /// Whether the graph + model support `gaudium_gdn_post_fp8` (default 27B GDN shape, SiLU gate, FP8).
 pub(crate) fn can_fuse_gdn_post_fp8(
-    gb: &NeutralGraph,
+    gb: &GraphBuilder,
     spec: &ModelSpec,
     spfx: &str,
     wpfx: &str,
@@ -248,7 +247,7 @@ pub(crate) fn can_fuse_gdn_post_fp8(
 
 /// Whether the graph + model support `gaudium_attn_post_f32_fp8` (default 27B attention shape, FP8).
 pub(crate) fn can_fuse_attn_post_fp8(
-    gb: &NeutralGraph,
+    gb: &GraphBuilder,
     spec: &ModelSpec,
     slot_count: usize,
     spfx: &str,
@@ -276,7 +275,7 @@ pub(crate) fn can_fuse_attn_post_fp8(
 /// returns `(sum, y_xq)`.
 #[allow(clippy::too_many_arguments)]
 fn add_fused_add_norm_fp8(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     res: TensorId,
@@ -288,17 +287,17 @@ fn add_fused_add_norm_fp8(
     write_y: bool,
 ) -> (TensorId, TensorId) {
     let hid = spec.hidden;
-    let w = gb.get_or_add_persistent_tensor(w_name, SynDataType::Bf16, &[hid]);
-    let cs = gb.get_or_add_persistent_tensor(format!("{y_site}_cs"), SynDataType::Float, &[1]);
+    let w = gb.get_or_add_persistent_tensor(w_name, DataType::Bf16, &[hid]);
+    let cs = gb.get_or_add_persistent_tensor(format!("{y_site}_cs"), DataType::Float, &[1]);
     let sum = if sum_persist {
-        gb.add_persistent_tensor(sum_name, SynDataType::Bf16, &[hid, t])
+        gb.add_persistent_tensor(sum_name, DataType::Bf16, &[hid, t])
     } else {
-        gb.add_intermediate(sum_name, SynDataType::Bf16, &[hid, t])
+        gb.add_intermediate(sum_name, DataType::Bf16, &[hid, t])
     };
-    let y_xq = gb.add_intermediate(format!("{y_site}_xq"), SynDataType::Fp8_143, &[hid, t]);
+    let y_xq = gb.add_intermediate(format!("{y_site}_xq"), DataType::Fp8_143, &[hid, t]);
     let params = u32_params(&[t as u32]);
     if write_y {
-        let y = gb.add_intermediate(y_site, SynDataType::Bf16, &[hid, t]);
+        let y = gb.add_intermediate(y_site, DataType::Bf16, &[hid, t]);
         gb.add_node(
             "gaudium_fused_add_norm_fp8",
             format!("{sum_name}_an"),
@@ -324,7 +323,7 @@ pub(crate) use crate::engine::shared::wave_graph::{add_linear_bf16, add_linear_b
 /// Shared post-attention residual + norm + SwiGLU MLP + tail residual (+ optional fused next norm).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_post_and_mlp(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     attn: TensorId,
@@ -370,9 +369,9 @@ pub(crate) fn append_post_and_mlp(
         )
     } else {
         let x2 = if keep_moe {
-            gb.add_persistent_tensor(format!("{lpfx}x2"), SynDataType::Bf16, &[hid, t])
+            gb.add_persistent_tensor(format!("{lpfx}x2"), DataType::Bf16, &[hid, t])
         } else {
-            gb.add_intermediate(format!("{lpfx}x2"), SynDataType::Bf16, &[hid, t])
+            gb.add_intermediate(format!("{lpfx}x2"), DataType::Bf16, &[hid, t])
         };
         gb.op_add_bf16(format!("{lpfx}x2_add"), x, attn, x2);
         let h2 = add_rmsnorm(
@@ -393,7 +392,7 @@ pub(crate) fn append_post_and_mlp(
 /// SwiGLU MLP (dense or MoE) + tail residual (+ optional fused next norm), starting from `(x2, h2)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_mlp_body(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x2: TensorId,
     h2: TensorId,
@@ -440,12 +439,12 @@ pub(crate) fn append_mlp_body(
         t,
         &format!("{lpfx}up"),
     );
-    let act = gb.add_intermediate(format!("{lpfx}act"), SynDataType::Bf16, &[inter, t]);
+    let act = gb.add_intermediate(format!("{lpfx}act"), DataType::Bf16, &[inter, t]);
     gb.op_silu_bf16(format!("{lpfx}silu"), gate, act);
     let m = if keep_cal {
-        gb.add_persistent_tensor(format!("{lpfx}m"), SynDataType::Bf16, &[inter, t])
+        gb.add_persistent_tensor(format!("{lpfx}m"), DataType::Bf16, &[inter, t])
     } else {
-        gb.add_intermediate(format!("{lpfx}m"), SynDataType::Bf16, &[inter, t])
+        gb.add_intermediate(format!("{lpfx}m"), DataType::Bf16, &[inter, t])
     };
     gb.op_mult_bf16(format!("{lpfx}mul"), act, up, m);
 
@@ -462,8 +461,8 @@ pub(crate) fn append_mlp_body(
     // DeepStack: the rows of an image are added to the layer's result, so they join its last addend
     let mo = match gb.take_deep_rows() {
         Some(name) => {
-            let rows = gb.add_persistent_tensor(name, SynDataType::Bf16, &[hid, t]);
-            let sum = gb.add_intermediate(format!("{lpfx}mo_deep"), SynDataType::Bf16, &[hid, t]);
+            let rows = gb.add_persistent_tensor(name, DataType::Bf16, &[hid, t]);
+            let sum = gb.add_intermediate(format!("{lpfx}mo_deep"), DataType::Bf16, &[hid, t]);
             gb.op_add_bf16(format!("{lpfx}deep_add"), mo, rows, sum);
             sum
         }
@@ -512,7 +511,7 @@ pub(crate) fn append_mlp_body(
     if fused_anorm {
         if let Some((next_w, next_h)) = wnext_norm {
             // `out` stays persistent for step taps (`L<l>_out`) and drafter taps; `h_final` stays
-            // persistent for MTP chain consumers (`mtp::build_chain_step_graph_kd`, `head_scratch`),
+            // persistent for the MTP drafter that reads it (`mtp::append_step_drafter_slots`),
             // while intermediate layers' `h_next` can be compiler-placed in FP8.
             let (out, h_next) = add_fused_add_norm_as(
                 gb,
@@ -529,7 +528,7 @@ pub(crate) fn append_mlp_body(
             return (out, Some(h_next));
         }
     }
-    let out = gb.add_persistent_tensor(format!("{lpfx}out"), SynDataType::Bf16, &[hid, t]);
+    let out = gb.add_persistent_tensor(format!("{lpfx}out"), DataType::Bf16, &[hid, t]);
     gb.op_add_bf16(format!("{lpfx}out_add"), x2, mo, out);
     (out, None)
 }
@@ -537,7 +536,7 @@ pub(crate) fn append_mlp_body(
 /// Appends one full-attention layer (`DH = 128` plain Qwen3 OR `DH = 256` gated Qwen3.5/3.8).
 #[allow(clippy::too_many_arguments)]
 fn append_attn_layer(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -572,7 +571,7 @@ fn append_attn_layer(
 /// The input norm (unless fused into the previous layer: `h_pre`) and the q / K / V projections
 /// of a full-attention layer over `t` rows: `(qg {qg_dim, t}, k {kv_dim, t}, v {kv_dim, t})`.
 pub(crate) fn append_attn_proj(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -624,7 +623,7 @@ pub(crate) fn append_attn_proj(
 /// prefix for one stream, one prefix per lane in a batched step.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_attn_core(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     qg: TensorId,
     k: TensorId,
@@ -671,7 +670,7 @@ pub(crate) struct AttnSlot {
 /// stage can run beside another's vector stage. One slot is [`append_attn_core`]'s graph.
 /// Returns each slot's `core {nh * dh, t}`.
 pub(crate) fn append_attn_core_slots(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     slots: &[AttnSlot],
     wpfx: &str,
@@ -699,8 +698,8 @@ pub(crate) fn append_attn_core_slots(
         "gaudium_attn_post_f32"
     };
 
-    let qn_w = gb.get_or_add_persistent_tensor(format!("{wpfx}qn_w"), SynDataType::Float, &[dh]);
-    let kn_w = gb.get_or_add_persistent_tensor(format!("{wpfx}kn_w"), SynDataType::Float, &[dh]);
+    let qn_w = gb.get_or_add_persistent_tensor(format!("{wpfx}qn_w"), DataType::Float, &[dh]);
+    let kn_w = gb.get_or_add_persistent_tensor(format!("{wpfx}kn_w"), DataType::Float, &[dh]);
     // [kv8] the cache dtype of this layer (q block, caches and P) and its scale table (the
     // layer's, shared by every slot)
     let kv = kv8::AttnKv::of(gb, spec, wpfx);
@@ -727,7 +726,7 @@ pub(crate) fn append_attn_core_slots(
         let vscale = if kv.is_k8v4() {
             let vs = gb.add_persistent_tensor(
                 format!("{spfx}vscale"),
-                SynDataType::Bf16,
+                DataType::Bf16,
                 &[kv.v_scale_dim0(dh), KV_CHUNK, b],
             );
             gb.mark_kept(vs);
@@ -757,15 +756,15 @@ pub(crate) fn append_attn_core_slots(
     let s16_asked = std::env::var("GAUDIUM_VERIFY_S16").is_ok_and(|v| v == "1");
     let s16 = crate::decisions::kv_half_core_taken(s16_asked, kv8::cache_dtype(spec, wpfx));
     let sdt = if s16 {
-        SynDataType::Bf16
+        DataType::Bf16
     } else {
-        SynDataType::Float
+        DataType::Float
     };
     let mut q_src_s: Vec<TensorId> = Vec::with_capacity(slots.len());
     for (sl, &(qb, _, _, _)) in slots.iter().zip(&st) {
         if s16 {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
-            let qs = gb.add_intermediate(format!("{spfx}qs16"), SynDataType::Bf16, &[dh, r, b]);
+            let qs = gb.add_intermediate(format!("{spfx}qs16"), DataType::Bf16, &[dh, r, b]);
             gb.add_node("gaudium_attn_qs16", format!("{spfx}qs16"), &[qb], &[qs], &[]);
             q_src_s.push(qs);
         } else {
@@ -795,7 +794,7 @@ pub(crate) fn append_attn_core_slots(
             let (spfx, r) = (&sl.spfx, gq * sl.t);
             let pm = gb.add_intermediate(format!("{spfx}P"), kv.p_dt, &[KV_CHUNK, r, b]);
             let stats =
-                gb.add_intermediate(format!("{spfx}stats"), SynDataType::Float, &[64, 2, r, b]);
+                gb.add_intermediate(format!("{spfx}stats"), DataType::Float, &[64, 2, r, b]);
             if s16 {
                 let sm_params = u32_params(&[sl.t as u32, nch as u32, 0u32, 0u32, 1u32]);
                 gb.add_node(
@@ -823,7 +822,7 @@ pub(crate) fn append_attn_core_slots(
             let (spfx, r) = (&sl.spfx, gq * sl.t);
             let v_for_pv = if let Some(vs) = vscale {
                 let vtmp =
-                    gb.add_intermediate(format!("{spfx}v4dq"), SynDataType::Bf16, &[dh, KV_CHUNK, b]);
+                    gb.add_intermediate(format!("{spfx}v4dq"), DataType::Bf16, &[dh, KV_CHUNK, b]);
                 gb.add_node(
                     "gaudium_attn_v4dq",
                     format!("{spfx}v4dq"),
@@ -836,7 +835,7 @@ pub(crate) fn append_attn_core_slots(
                 vcache
             };
             let ao_part =
-                gb.add_intermediate(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
+                gb.add_intermediate(format!("{spfx}ao_part"), DataType::Float, &[dh, r, b]);
             gb.op_batch_gemm(format!("{spfx}pv"), pm, v_for_pv, ao_part, false, false);
             part_s.push(ao_part);
         }
@@ -844,7 +843,7 @@ pub(crate) fn append_attn_core_slots(
         let mut ao_s = Vec::with_capacity(slots.len());
         for ((sl, &ao_part), &(_, stats)) in slots.iter().zip(&part_s).zip(&pm_s) {
             let (spfx, r) = (&sl.spfx, gq * sl.t);
-            let ao = gb.add_intermediate(format!("{spfx}ao"), SynDataType::Float, &[dh, r, nkv]);
+            let ao = gb.add_intermediate(format!("{spfx}ao"), DataType::Float, &[dh, r, nkv]);
             let comb_params = u32_params(&[nch as u32, 1u32]);
             gb.add_node(
                 g_acomb,
@@ -861,12 +860,12 @@ pub(crate) fn append_attn_core_slots(
             if can_fuse_attn_post_fp8(gb, spec, slots.len(), spfx, wpfx) {
                 let cs = gb.get_or_add_persistent_tensor(
                     format!("{wpfx}core_cs"),
-                    SynDataType::Float,
+                    DataType::Float,
                     &[1],
                 );
                 let core_xq = gb.add_intermediate(
                     format!("{spfx}core_xq"),
-                    SynDataType::Fp8_143,
+                    DataType::Fp8_143,
                     &[nh * dh, sl.t],
                 );
                 gb.add_node(
@@ -879,11 +878,11 @@ pub(crate) fn append_attn_core_slots(
                 cores.push(core_xq);
             } else {
                 let core = if gb.fp8_weights() {
-                    gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, sl.t])
+                    gb.add_intermediate(format!("{spfx}core"), DataType::Bf16, &[nh * dh, sl.t])
                 } else {
                     gb.add_persistent_tensor(
                         format!("{spfx}core"),
-                        SynDataType::Bf16,
+                        DataType::Bf16,
                         &[nh * dh, sl.t],
                     )
                 };
@@ -921,7 +920,7 @@ pub(crate) fn append_attn_core_slots(
                     gb,
                     vs,
                     &format!("{spfx}vs"),
-                    SynDataType::Bf16,
+                    DataType::Bf16,
                     kv.v_scale_dim0(dh),
                     KV_CHUNK,
                     nkv,
@@ -946,7 +945,7 @@ pub(crate) fn append_attn_core_slots(
                 let pg = gb.add_intermediate(format!("{gp}P"), kv.p_dt, &[KV_CHUNK, r, bg]);
                 let stg = gb.add_intermediate(
                     format!("{gp}stats"),
-                    SynDataType::Float,
+                    DataType::Float,
                     &[64, 2, r, bg],
                 );
                 if s16 {
@@ -971,7 +970,7 @@ pub(crate) fn append_attn_core_slots(
                 let v_for_pv = if let Some(ref sv) = vsv {
                     let vtmp = gb.add_intermediate(
                         format!("{gp}v4dq"),
-                        SynDataType::Bf16,
+                        DataType::Bf16,
                         &[dh, KV_CHUNK, bg],
                     );
                     gb.add_node(
@@ -987,7 +986,7 @@ pub(crate) fn append_attn_core_slots(
                 };
                 let ag = gb.add_intermediate(
                     format!("{gp}ao_part"),
-                    SynDataType::Float,
+                    DataType::Float,
                     &[dh, r, bg],
                 );
                 gb.op_batch_gemm(format!("{gp}pv"), pg, v_for_pv, ag, false, false);
@@ -995,15 +994,15 @@ pub(crate) fn append_attn_core_slots(
                 sts.push(stg);
             }
             let ao_part =
-                gb.add_intermediate(format!("{spfx}ao_part"), SynDataType::Float, &[dh, r, b]);
+                gb.add_intermediate(format!("{spfx}ao_part"), DataType::Float, &[dh, r, b]);
             let stats = gb.add_intermediate(
                 format!("{spfx}stats"),
-                SynDataType::Float,
+                DataType::Float,
                 &[64, 2, r, b],
             );
             gb.op_concat(format!("{spfx}ao_cat"), &aops, ao_part, 2);
             gb.op_concat(format!("{spfx}st_cat"), &sts, stats, 3);
-            let ao = gb.add_intermediate(format!("{spfx}ao"), SynDataType::Float, &[dh, r, nkv]);
+            let ao = gb.add_intermediate(format!("{spfx}ao"), DataType::Float, &[dh, r, nkv]);
             let comb_params = u32_params(&[nch as u32, 1u32]);
             gb.add_node(
                 g_acomb,
@@ -1019,12 +1018,12 @@ pub(crate) fn append_attn_core_slots(
             if can_fuse_attn_post_fp8(gb, spec, slots.len(), spfx, wpfx) {
                 let cs = gb.get_or_add_persistent_tensor(
                     format!("{wpfx}core_cs"),
-                    SynDataType::Float,
+                    DataType::Float,
                     &[1],
                 );
                 let core_xq = gb.add_intermediate(
                     format!("{spfx}core_xq"),
-                    SynDataType::Fp8_143,
+                    DataType::Fp8_143,
                     &[nh * dh, sl.t],
                 );
                 gb.add_node(
@@ -1037,11 +1036,11 @@ pub(crate) fn append_attn_core_slots(
                 cores.push(core_xq);
             } else {
                 let core = if gb.fp8_weights() {
-                    gb.add_intermediate(format!("{spfx}core"), SynDataType::Bf16, &[nh * dh, sl.t])
+                    gb.add_intermediate(format!("{spfx}core"), DataType::Bf16, &[nh * dh, sl.t])
                 } else {
                     gb.add_persistent_tensor(
                         format!("{spfx}core"),
-                        SynDataType::Bf16,
+                        DataType::Bf16,
                         &[nh * dh, sl.t],
                     )
                 };
@@ -1056,7 +1055,7 @@ pub(crate) fn append_attn_core_slots(
 /// Appends one Gated DeltaNet (`linear_attention`) layer (`Qwen3.5/3.8`).
 #[allow(clippy::too_many_arguments)]
 fn append_linear_layer(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -1088,7 +1087,7 @@ fn append_linear_layer(
 /// The input norm (unless fused into the previous layer: `h_pre`) and the input projections of a
 /// Gated DeltaNet layer over `t` rows: `(qkvz {qkvz_dim, t}, ba {ba_dim, t})`.
 pub(crate) fn append_linear_proj(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     x: TensorId,
     h_pre: Option<TensorId>,
@@ -1128,7 +1127,7 @@ pub(crate) fn append_linear_proj(
 /// unnormalised rows lets a K=0 slot join the replay slots for their common projection.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_recurrence(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -1146,17 +1145,17 @@ pub(crate) fn append_gdn_recurrence(
     let hvp = spec.gdn_hvp();
 
     let conv_w =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_w"), SynDataType::Float, &[qkv, 4]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_w"), DataType::Float, &[qkv, 4]);
     let conv_b =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_b"), SynDataType::Float, &[qkv]);
-    let cs_in = gb.add_persistent_tensor(format!("{spfx}cs_in"), SynDataType::Float, &[qkv, 3, 1]);
-    let cs_out = gb.add_persistent_tensor(format!("{spfx}cs_out"), SynDataType::Float, &[qkv, 3]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}conv_b"), DataType::Float, &[qkv]);
+    let cs_in = gb.add_persistent_tensor(format!("{spfx}cs_in"), DataType::Float, &[qkv, 3, 1]);
+    let cs_out = gb.add_persistent_tensor(format!("{spfx}cs_out"), DataType::Float, &[qkv, 3]);
     let cs_ckpt =
-        gb.add_persistent_tensor(format!("{spfx}cs_ckpt"), SynDataType::Float, &[qkv, 3, 1]);
+        gb.add_persistent_tensor(format!("{spfx}cs_ckpt"), DataType::Float, &[qkv, 3, 1]);
 
-    let q = gb.add_persistent_tensor(format!("{spfx}q"), SynDataType::Float, &[dl, hv, t]);
-    let k = gb.add_persistent_tensor(format!("{spfx}k"), SynDataType::Float, &[dl, hv, t]);
-    let v = gb.add_persistent_tensor(format!("{spfx}v"), SynDataType::Float, &[dl, hv, t]);
+    let q = gb.add_persistent_tensor(format!("{spfx}q"), DataType::Float, &[dl, hv, t]);
+    let k = gb.add_persistent_tensor(format!("{spfx}k"), DataType::Float, &[dl, hv, t]);
+    let v = gb.add_persistent_tensor(format!("{spfx}v"), DataType::Float, &[dl, hv, t]);
     let zero_flag = u32_params(&[0u32]);
     gb.add_node(
         "gaudium_gdn_prep",
@@ -1166,11 +1165,11 @@ pub(crate) fn append_gdn_recurrence(
         &zero_flag,
     );
 
-    let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), SynDataType::Float, &[hvp]);
+    let a_log = gb.get_or_add_persistent_tensor(format!("{wpfx}A_log"), DataType::Float, &[hvp]);
     let dt_bias =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), SynDataType::Float, &[hvp]);
-    let eg = gb.add_persistent_tensor(format!("{spfx}eg"), SynDataType::Float, &[hvp, t]);
-    let beta = gb.add_persistent_tensor(format!("{spfx}beta"), SynDataType::Float, &[hvp, t]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}dt_bias"), DataType::Float, &[hvp]);
+    let eg = gb.add_persistent_tensor(format!("{spfx}eg"), DataType::Float, &[hvp, t]);
+    let beta = gb.add_persistent_tensor(format!("{spfx}beta"), DataType::Float, &[hvp, t]);
     gb.add_node(
         "gaudium_gdn_gate",
         format!("{spfx}gdn_gate"),
@@ -1180,15 +1179,15 @@ pub(crate) fn append_gdn_recurrence(
     );
 
     let s_in =
-        gb.add_persistent_tensor(format!("{spfx}S_in"), SynDataType::Float, &[64, 256, hv, 1]);
+        gb.add_persistent_tensor(format!("{spfx}S_in"), DataType::Float, &[64, 256, hv, 1]);
     let s_out =
-        gb.add_persistent_tensor(format!("{spfx}S_out"), SynDataType::Float, &[64, 256, hv]);
+        gb.add_persistent_tensor(format!("{spfx}S_out"), DataType::Float, &[64, 256, hv]);
     let s_ckpt = gb.add_persistent_tensor(
         format!("{spfx}S_ckpt"),
-        SynDataType::Float,
+        DataType::Float,
         &[64, 256, hv, 1],
     );
-    let o = gb.add_persistent_tensor(format!("{spfx}o"), SynDataType::Float, &[dl, hv, t]);
+    let o = gb.add_persistent_tensor(format!("{spfx}o"), DataType::Float, &[dl, hv, t]);
     gb.add_node(
         "gaudium_gdn_f32",
         format!("{spfx}gdn"),
@@ -1206,7 +1205,7 @@ pub(crate) fn append_gdn_recurrence(
 /// for one stream, one prefix per lane in a batched step.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn append_gdn_core(
-    gb: &mut NeutralGraph,
+    gb: &mut GraphBuilder,
     spec: &ModelSpec,
     qkvz: TensorId,
     ba: TensorId,
@@ -1218,23 +1217,23 @@ pub(crate) fn append_gdn_core(
     let hv = spec.gdn_v_heads;
     let dl = spec.gdn_v_dim;
     if spec.chunk_slots > 0 && t == 1 {
-        let cursor = gb.get_or_add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
-        let core = gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t]);
+        let cursor = gb.get_or_add_persistent_tensor("cursor", DataType::Int32, &[1]);
+        let core = gb.add_persistent_tensor(format!("{spfx}core"), DataType::Bf16, &[hv * dl, t]);
         direct_gdn::graph::one(gb, spec, [qkvz, ba, slot, cursor], None, spec.chunk_slots, wpfx, spfx, None, core);
         return core;
     }
     let o = append_gdn_recurrence(gb, spec, qkvz, ba, slot, wpfx, spfx, t);
     let zero_flag = u32_params(&[0u32]);
     let norm_w =
-        gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), SynDataType::Float, &[dl]);
+        gb.get_or_add_persistent_tensor(format!("{wpfx}norm_w"), DataType::Float, &[dl]);
     if can_fuse_gdn_post_fp8(gb, spec, spfx, wpfx) {
         let cs = gb.get_or_add_persistent_tensor(
             format!("{wpfx}core_cs"),
-            SynDataType::Float,
+            DataType::Float,
             &[1],
         );
         let core_xq =
-            gb.add_intermediate(format!("{spfx}core_xq"), SynDataType::Fp8_143, &[hv * dl, t]);
+            gb.add_intermediate(format!("{spfx}core_xq"), DataType::Fp8_143, &[hv * dl, t]);
         gb.add_node(
             "gaudium_gdn_post_fp8",
             format!("{spfx}gdn_post"),
@@ -1244,7 +1243,7 @@ pub(crate) fn append_gdn_core(
         );
         return core_xq;
     }
-    let core = gb.add_persistent_tensor(format!("{spfx}core"), SynDataType::Bf16, &[hv * dl, t]);
+    let core = gb.add_persistent_tensor(format!("{spfx}core"), DataType::Bf16, &[hv * dl, t]);
     gb.add_node(
         "gaudium_gdn_post",
         format!("{spfx}gdn_post"),
@@ -1259,9 +1258,9 @@ pub(crate) fn append_gdn_core(
 pub fn build_embed_graph(spec: &ModelSpec, t: u64) -> GraphBuilder {
     let mut gb = GraphBuilder::new(format!("g_qwen_embed_T{t}"));
     let table =
-        gb.add_persistent_tensor("embed_table", SynDataType::Bf16, &[spec.hidden, spec.vocab]);
-    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[t]);
-    let x0 = gb.add_persistent_tensor("x0", SynDataType::Bf16, &[spec.hidden, t]);
+        gb.add_persistent_tensor("embed_table", DataType::Bf16, &[spec.hidden, spec.vocab]);
+    let ids = gb.add_persistent_tensor("ids", DataType::Int32, &[t]);
+    let x0 = gb.add_persistent_tensor("x0", DataType::Bf16, &[spec.hidden, t]);
     gb.op_gather_bf16("embed", table, ids, x0, 1);
     gb
 }
@@ -1278,10 +1277,10 @@ pub fn build_prefill_attn_layer_graph(
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
-    let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
-    let rope_c = gb.add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
-    let rope_s = gb.add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let x_in = gb.add_persistent_tensor("x_in", DataType::Bf16, &[spec.hidden, t]);
+    let cursor = gb.add_persistent_tensor("cursor", DataType::Int32, &[1]);
+    let rope_c = gb.add_persistent_tensor("rope_c", DataType::Float, &[128, lmax]);
+    let rope_s = gb.add_persistent_tensor("rope_s", DataType::Float, &[128, lmax]);
     let _ = append_attn_layer(
         &mut gb, spec, x_in, None, cursor, rope_c, rope_s, "L_", t, nch, false, None,
     );
@@ -1298,22 +1297,12 @@ pub fn build_prefill_linear_layer_graph(
     for (k, h) in elf_hashes {
         gb.record_kernel_elf_hash(k, h);
     }
-    let x_in = gb.add_persistent_tensor("x_in", SynDataType::Bf16, &[spec.hidden, t]);
+    let x_in = gb.add_persistent_tensor("x_in", DataType::Bf16, &[spec.hidden, t]);
     // `[state slot 0, valid rows]`: the conv prep and the recurrence stop at the valid rows, so a
     // tile padded past the prompt's end leaves the states as its prompt rows do
-    let slot = gb.get_or_add_persistent_tensor("pf_rows", SynDataType::Int32, &[2]);
+    let slot = gb.get_or_add_persistent_tensor("pf_rows", DataType::Int32, &[2]);
     let _ = append_linear_layer(&mut gb, spec, x_in, None, slot, "L_", t, false, None);
     gb
-}
-
-/// Neutral monolithic `n_layers`-deep decode step graph `g_qwen_step_C{nch}` (`T = 1`).
-pub(crate) fn build_decode_step_graph_ir(
-    spec: &ModelSpec,
-    lmax: u64,
-    nch: u64,
-    elf_hashes: &[(String, String)],
-) -> NeutralGraph {
-    build_decode_step_graph_as_ir(spec, lmax, nch, elf_hashes, false)
 }
 
 /// Builds the monolithic `n_layers`-deep decode step graph `g_qwen_step_C{nch}` (`T = 1`)
@@ -1324,17 +1313,17 @@ pub fn build_decode_step_graph(
     nch: u64,
     elf_hashes: &[(String, String)],
 ) -> GraphBuilder {
-    build_decode_step_graph_as_ir(spec, lmax, nch, elf_hashes, false).into()
+    build_decode_step_graph_as(spec, lmax, nch, elf_hashes, false)
 }
 
-fn build_decode_step_graph_as_ir(
+fn build_decode_step_graph_as(
     spec: &ModelSpec,
     lmax: u64,
     nch: u64,
     elf_hashes: &[(String, String)],
     sampled: bool,
-) -> NeutralGraph {
-    let mut gb = NeutralGraph::new(if sampled {
+) -> GraphBuilder {
+    let mut gb = GraphBuilder::new(if sampled {
         format!("g_qwen_sstep_C{nch}")
     } else {
         format!("g_qwen_step_C{nch}")
@@ -1345,20 +1334,20 @@ fn build_decode_step_graph_as_ir(
 
     let table = gb.get_or_add_persistent_tensor(
         "embed_table",
-        SynDataType::Bf16,
+        DataType::Bf16,
         &[spec.hidden, spec.vocab],
     );
-    let ids = gb.add_persistent_tensor("ids", SynDataType::Int32, &[1]);
-    let cursor = gb.add_persistent_tensor("cursor", SynDataType::Int32, &[1]);
-    let rope_c = gb.get_or_add_persistent_tensor("rope_c", SynDataType::Float, &[128, lmax]);
-    let rope_s = gb.get_or_add_persistent_tensor("rope_s", SynDataType::Float, &[128, lmax]);
+    let ids = gb.add_persistent_tensor("ids", DataType::Int32, &[1]);
+    let cursor = gb.add_persistent_tensor("cursor", DataType::Int32, &[1]);
+    let rope_c = gb.get_or_add_persistent_tensor("rope_c", DataType::Float, &[128, lmax]);
+    let rope_s = gb.get_or_add_persistent_tensor("rope_s", DataType::Float, &[128, lmax]);
     let slot = if spec.n_linear_layers() > 0 {
-        Some(gb.get_or_add_persistent_tensor("zero_slot", SynDataType::Int32, &[1]))
+        Some(gb.get_or_add_persistent_tensor("zero_slot", DataType::Int32, &[1]))
     } else {
         None
     };
 
-    let mut x = gb.add_persistent_tensor("x0", SynDataType::Bf16, &[spec.hidden, 1]);
+    let mut x = gb.add_persistent_tensor("x0", DataType::Bf16, &[spec.hidden, 1]);
     gb.op_gather_bf16("embed", table, ids, x, 1);
 
     let mut h_pre: Option<TensorId> = None;
@@ -1409,7 +1398,7 @@ fn build_decode_step_graph_as_ir(
         crate::engine::sampler::append_sampler(&mut gb, logits, spec.vocab, 1, &at, "tokens");
         return gb;
     }
-    let tokens = gb.add_persistent_tensor("tokens", SynDataType::Int32, &[1, 1]);
+    let tokens = gb.add_persistent_tensor("tokens", DataType::Int32, &[1, 1]);
     gb.op_argmax_bf16("argmax", logits, tokens, 0);
     gb
 }

@@ -598,7 +598,7 @@ fn allowed(drafts: &[i32], best: usize, widths: &[u64], left: usize) -> usize {
         _ if left < 2 => 1,
         &[k] => k as usize + 1,
         _ if drafts.is_empty() => 2,
-        _ => best,
+        _ => best.min(widths.iter().max().map_or(1, |&k| k as usize + 1)),
     }
 }
 
@@ -662,14 +662,6 @@ fn plain_step(own: &[usize], mut shared: impl Iterator<Item = usize>, need: usiz
         return Some(SharedWidth::OWN_ROW);
     }
     shared.any(|t| t == 1).then_some(1)
-}
-
-/// Whether the program that lists a step's rows found no room beside all others: neither its commands, nor its
-/// code, which goes to the top of the command pages.
-// TODO(proof #1217): only what the session refuses before it changes anything counts; an upload or a check that failed ends the load.
-fn no_room_for_lists(e: &str) -> bool {
-    const CODE: [&str; 2] = ["shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window"];
-    short_of_pages(e) || !e.contains(super::super::cleanup::ALSO) && CODE.iter().any(|c| e.contains(c))
 }
 
 /// The bytes of the drafter of `cfg` at its context (`None`: it has none).
@@ -1091,7 +1083,7 @@ impl<'a, 'b> Lanes<'a, 'b> {
         // TODO(proof #1217): the lists come behind all else a load has, and a load never fails for want of command pages for them.
         let lister = match Lister::build(s.s, &cfg.kernels_dir, VOCAB as u32, &launches) {
             Ok(lister) => lister,
-            Err(e) if no_room_for_lists(&e.to_string()) => {
+            Err(e) if no_room(&e.to_string()) => {
                 eprintln!("[gaudium] Qwen4 Direct lanes: no room in the command pages for the lists of a step's rows ({} free): a request that picks from them reads whole rows", s.s.free_command_pages());
                 listed.clear();
                 Lister::none()
@@ -1471,6 +1463,8 @@ impl LaneEngine for Lanes<'_, '_> {
         for ((ask, widths), most) in asks.iter().zip(&widths).zip(most) {
             let drafts = &turns[ask.lane].next.tokens;
             let mut input = verify_block(ask.last, drafts, widths, ask.left, most)?;
+            // (rows behind the number of drafts the request takes are no rows of it)
+            input.truncate(ask.params.draft_tokens.most().saturating_add(1));
             // (a lane whose drafter has not run yet repeats its last token)
             ask.preview(if drafts.is_empty() { &[] } else { &input })?;
             used.push(input.len());
@@ -2309,16 +2303,6 @@ mod tests {
         assert_eq!(loaded_drafts(&[1, 2, 8], &OWN, false).unwrap(), DRAFTS);
     }
 
-    #[test]
-    fn a_load_goes_on_without_lists_only_where_they_find_no_room() {
-        let full = ["shared HBM top pages occupied by active prepared DAGs", "insufficient shared HBM for kernel code window", "insufficient free shared HBM command pages"];
-        assert!(full.iter().all(|e| no_room_for_lists(e)));
-        let broken = ["kernel code readback mismatch", "upload kernel code: DMA timed out", "invalid packet length or count", "release a list: a program is lost"];
-        assert!(!broken.iter().any(|e| no_room_for_lists(e)));
-        let lost = super::super::super::cleanup::finish::<()>(Err(full[2].into()), "release a list", Err("a program is lost".into())).unwrap_err();
-        assert!(!no_room_for_lists(&lost.to_string()));
-    }
-
     /// The targets of copies, those that several of them write once.
     fn targets<'a>(lists: impl IntoIterator<Item = &'a Vec<(Span, Span)>>) -> Vec<Span> {
         let all = lists.into_iter().flatten().map(|(_, to)| ((to.address(), to.bytes()), *to));
@@ -2850,7 +2834,7 @@ mod tests {
         assert_eq!((c.max_ctx, c.direct_tall, c.prefix_slots), (32_768, Some(true), 3));
         assert!(memory.planned() <= hbm_limit().unwrap());
         // places for parked prompts come behind all of that, as many as their bytes and the card hold
-        let park = Some(crate::prefix_park::Config { bytes: 4 << 30, rows: 16_384, copy: Default::default() });
+        let park = Some(crate::prefix_park::Config { bytes: 4 << 30, rows: 16_384 });
         let (c, parked, _) = planned(&EngineConfig { park, ..cfg(16, 32_768, 3) }, &spec, false).unwrap();
         let (n, rows) = c.park_told.unwrap();
         assert!(n > 0 && rows == 16_384 && parked.planned() <= hbm_limit().unwrap() && parked.planned() - memory.planned() <= 4 << 30, "{n}");

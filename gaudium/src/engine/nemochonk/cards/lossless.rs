@@ -11,7 +11,7 @@ use crate::engine::nemochonk::{
     spec::{NemoChonkSpec, TensorDtype, TensorSpec},
 };
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::recipe_cache::Sha256;
+use crate::sha256::Sha256;
 use g2cf_exec::{
     arena::Span,
     runtime::dag::{DagSession, ResidentBuffer},
@@ -710,6 +710,7 @@ mod tests {
                             &spec,
                             FormatVars {
                                 fp8: Some("1"),
+                                draft_head: Some("full-fp8"),
                                 ..opts.vars()
                             }
                         )

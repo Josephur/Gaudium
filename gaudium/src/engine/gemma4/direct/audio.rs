@@ -764,7 +764,7 @@ mod tests {
             one("enter", &|b, g| enter(b, g, &t, l)) + &one("layer", &|b, g| layer(b, g, &t, l)) + &one("leave", &|b, g| leave(b, g, &t, l))
         };
         let all: String = layouts(&t).iter().map(of).collect();
-        assert_eq!(&crate::synapse::recipe_cache::sha256_hex(all.as_bytes())[..16], "09373c62ef6f23bd");
+        assert_eq!(&crate::sha256::sha256_hex(all.as_bytes())[..16], "09373c62ef6f23bd");
     }
 
     /// The bytes of a size's buffers are its own but for the live layer and the weights.

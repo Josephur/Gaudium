@@ -56,9 +56,13 @@ pub struct Qwen3Config {
     pub fp8_cache: Option<PathBuf>,
     /// [moe/fp8] Calibration load: BF16 graphs, every prefill records the GEMM input sites.
     pub fp8_calibrate: bool,
+    /// The parts of the weights that an option of their own names (`engine/part_formats.rs`).
+    pub parts: crate::engine::part_formats::PartFormats,
     /// Device precision of the readout matrix (`--lm-head`, `engine/lm_head.rs`): BF16 (default)
     /// or the opt-in FP8 codes.
     pub lm_head: crate::engine::lm_head::LmHeadPrecision,
+    /// Whether `--lm-head` named that precision, or it is the default.
+    pub lm_head_named: bool,
     /// [moe] Requested MoE execution form (`--moe-form`: `auto`, `dense`, `routed`).
     pub moe_form: crate::decisions::IkMoeForm,
     /// [moe] Routed MoE form: stacked BF16 experts read through the vendor expert-select node
@@ -143,7 +147,7 @@ pub struct Qwen3Config {
     pub hbm_limit_bytes: Option<u64>,
     /// Multi-card inter-stage transport config for NemoChonk (default: `HostMemory`, network firmware OFF).
     pub nemochonk_transport: crate::engine::multi_card::transport::TransportConfig,
-    /// Optional shared slot populated if [`HpuDevice::drop`] fails to confirm clean teardown.
+    /// Optional shared slot filled when the owner of the card cannot confirm a clean teardown.
     pub teardown_err: Option<std::sync::Arc<std::sync::Mutex<Option<String>>>>,
     /// Asks this load to end before the engine is ready (an unload, a switch to another model).
     pub load_stop: crate::signals::LoadStop,
@@ -185,7 +189,9 @@ impl Qwen3Config {
             fp8_act: None,
             fp8_cache: None,
             fp8_calibrate: false,
+            parts: Default::default(),
             lm_head: crate::engine::lm_head::LmHeadPrecision::Bf16,
+            lm_head_named: false,
             moe_form: crate::decisions::IkMoeForm::IkMoeAuto,
             moe_routed: false,
             moe_cache_mb: 0,

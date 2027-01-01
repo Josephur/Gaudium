@@ -6,7 +6,6 @@ use super::*;
 impl GraphBuilder {
     pub fn new(recipe_name: impl Into<String>) -> Self {
         let recipe_name = recipe_name.into();
-        let gc_settings = env_gc_settings(&recipe_name);
         Self {
             recipe_name,
             device_type: DeviceType::Gaudi2,
@@ -17,7 +16,7 @@ impl GraphBuilder {
             graph_attrs: Vec::new(),
             no_pipeline_mgmt: false,
             no_persistent_reuse: false,
-            gc_settings,
+            gc_settings: Vec::new(),
             kernel_elf_hashes: Vec::new(),
             user_exec_group: None,
             node_exec_orders: Vec::new(),

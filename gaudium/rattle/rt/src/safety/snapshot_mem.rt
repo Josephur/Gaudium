@@ -9,6 +9,7 @@ pub(crate) fn usable(total: u64, driver_base: u64, spare: u64) -> Option<u64>
     ensures within { (r : ℕ) → result ≡ Some r → r ≤ total }
     ensures exact { (r : ℕ) → result ≡ Some r → driver_base + spare ≤ total → r + (driver_base + spare) ≡ total }
     ensures nothing { (r : ℕ) → result ≡ Some r → total ≤ driver_base + spare → r ≡ 0 }
+    ensures none { result ≡ None → 18446744073709551615 < driver_base + spare }
 {
     let Some(taken) = sum(driver_base, spare) else { return None };
     Some(if taken <= total { total - taken } else { 0 })
@@ -30,9 +31,47 @@ pub(crate) fn fit(planned: u64, usable: u64) -> Fit
     if planned <= usable { Fit { fits: true, amount: usable - planned } } else { Fit { fits: false, amount: planned - usable } }
 }
 
+/// `hbm_fit_ok`: whether the answer is a margin. For the answer that `fit` gives a plan, that is whether the plan fits.
+pub(crate) fn fit_ok(f: Fit) -> bool
+    ensures the_answer { result ≡ f.fits }
+    ensures only_a_plan_that_fits {
+        (planned : ℕ) → (usable : ℕ) → (f.fits ≡ true → planned + f.amount ≡ usable) → result ≡ true → planned ≤ usable
+    }
+    ensures every_plan_that_fits {
+        (planned : ℕ) → (usable : ℕ) → (f.fits ≡ false → (usable + f.amount ≡ planned) × (0 < f.amount)) →
+        planned ≤ usable → result ≡ true
+    }
+{
+    f.fits
+}
+
+/// `hbm_fit_reconstruct_lhs`: the plan with its margin, or what is usable with the shortfall. For the answer that `fit`
+/// gives a plan this is `fit_rhs`. It is not for any other margin or shortfall, and none past 64 bits.
+pub(crate) fn fit_lhs(f: Fit, planned: u64, usable: u64) -> Option<u64>
+    ensures with_the_margin { (r : ℕ) → result ≡ Some r → f.fits ≡ true → r ≡ planned + f.amount }
+    ensures with_the_shortfall { (r : ℕ) → result ≡ Some r → f.fits ≡ false → r ≡ usable + f.amount }
+    ensures no_margin { result ≡ None → f.fits ≡ true → 18446744073709551615 < planned + f.amount }
+    ensures no_shortfall { result ≡ None → f.fits ≡ false → 18446744073709551615 < usable + f.amount }
+    ensures a_plan_that_fits_balances { f.fits ≡ true → planned + f.amount ≡ usable → result ≡ Some usable }
+    ensures a_plan_too_large_balances { f.fits ≡ false → usable + f.amount ≡ planned → result ≡ Some planned }
+    ensures no_other_margin_balances { f.fits ≡ true → result ≡ Some usable → planned + f.amount ≡ usable }
+    ensures no_other_shortfall_balances { f.fits ≡ false → result ≡ Some planned → usable + f.amount ≡ planned }
+{
+    if f.fits { sum(planned, f.amount) } else { sum(usable, f.amount) }
+}
+
+/// `hbm_fit_reconstruct_rhs`: what is usable for a margin, the plan for a shortfall.
+pub(crate) fn fit_rhs(f: Fit, planned: u64, usable: u64) -> u64
+    ensures of_a_margin { f.fits ≡ true → result ≡ usable }
+    ensures of_a_shortfall { f.fits ≡ false → result ≡ planned }
+{
+    if f.fits { usable } else { planned }
+}
+
 /// `ln_plan_bytes`: `n` lanes beside what they share.
 pub(crate) fn plan_bytes(n: u64, lane_bytes: u64, shared: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ shared + n * lane_bytes }
+    ensures none { result ≡ None → 18446744073709551615 < shared + n * lane_bytes }
 {
     let Some(lanes) = product(n, lane_bytes) else { return None };
     sum(shared, lanes)
@@ -46,8 +85,9 @@ pub(crate) const NO_NUMBER: u8 = 2;
 /// `ln_plan_fits`.
 pub(crate) fn plan_fits(n: u64, lane_bytes: u64, shared: u64, usable: u64) -> u8
     ensures fits { result ≡ 1 → shared + n * lane_bytes ≤ usable }
-    ensures short { result ≡ 0 → usable < shared + n * lane_bytes }
+    ensures short { result ≡ 0 → (usable < shared + n * lane_bytes) × (shared + n * lane_bytes ≤ 18446744073709551615) }
     ensures flag { result ≤ 2 }
+    ensures no_number { result ≡ 2 → 18446744073709551615 < shared + n * lane_bytes }
 {
     match plan_bytes(n, lane_bytes, shared) {
         Some(bytes) => if bytes <= usable { FITS } else { SHORT },
@@ -75,9 +115,129 @@ pub(crate) fn host_budget_fits(budget: u64, pinned: u64, available: u64) -> bool
     pinned <= available && budget <= available - pinned
 }
 
+/// The bytes of each kind, in the order of `HbmLedger`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Ledger {
+    weights: u64,
+    kv: u64,
+    checkpoints: u64,
+    scratch: u64,
+    other: u64,
+}
+
+// The kinds, in the order of `HbmCat`.
+pub(crate) const WEIGHTS: u8 = 0;
+pub(crate) const KV: u8 = 1;
+pub(crate) const CHECKPOINTS: u8 = 2;
+pub(crate) const SCRATCH: u8 = 3;
+pub(crate) const OTHER: u8 = 4;
+
+/// `hbm_ledger_empty`: nothing of any kind.
+pub(crate) fn ledger_empty() -> Ledger
+    ensures weights { result.weights ≡ 0 }
+    ensures kv { result.kv ≡ 0 }
+    ensures checkpoints { result.checkpoints ≡ 0 }
+    ensures scratch { result.scratch ≡ 0 }
+    ensures other { result.other ≡ 0 }
+{
+    Ledger { weights: 0, kv: 0, checkpoints: 0, scratch: 0, other: 0 }
+}
+
+/// The ledger after a charge, or as it was with the reason why there was none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Charged {
+    state: u8,
+    ledger: Ledger,
+}
+
+pub(crate) const CHARGED: u8 = 0;
+/// The bytes of this kind would not fit 64 bits.
+pub(crate) const PAST_64_BITS: u8 = 1;
+/// The number names no kind. Rust cannot ask for one.
+pub(crate) const NO_KIND: u8 = 2;
+
+/// `hbm_ledger_add`: `bytes` more of one kind, and every other kind as it was. All five together may be past 64 bits:
+/// `ledger_total` finds that, not a charge.
+pub(crate) fn ledger_add(l: Ledger, kind: u8, bytes: u64) -> Charged
+    ensures a_state { result.state ≤ 2 }
+    ensures weights {
+        result.state ≡ 0 → kind ≡ 0 → (result.ledger.weights ≡ l.weights + bytes) × (result.ledger.kv ≡ l.kv) ×
+        (result.ledger.checkpoints ≡ l.checkpoints) × (result.ledger.scratch ≡ l.scratch) × (result.ledger.other ≡ l.other)
+    }
+    ensures kv {
+        result.state ≡ 0 → kind ≡ 1 → (result.ledger.weights ≡ l.weights) × (result.ledger.kv ≡ l.kv + bytes) ×
+        (result.ledger.checkpoints ≡ l.checkpoints) × (result.ledger.scratch ≡ l.scratch) × (result.ledger.other ≡ l.other)
+    }
+    ensures checkpoints {
+        result.state ≡ 0 → kind ≡ 2 → (result.ledger.weights ≡ l.weights) × (result.ledger.kv ≡ l.kv) ×
+        (result.ledger.checkpoints ≡ l.checkpoints + bytes) × (result.ledger.scratch ≡ l.scratch) × (result.ledger.other ≡ l.other)
+    }
+    ensures scratch {
+        result.state ≡ 0 → kind ≡ 3 → (result.ledger.weights ≡ l.weights) × (result.ledger.kv ≡ l.kv) ×
+        (result.ledger.checkpoints ≡ l.checkpoints) × (result.ledger.scratch ≡ l.scratch + bytes) × (result.ledger.other ≡ l.other)
+    }
+    ensures other {
+        result.state ≡ 0 → kind ≡ 4 → (result.ledger.weights ≡ l.weights) × (result.ledger.kv ≡ l.kv) ×
+        (result.ledger.checkpoints ≡ l.checkpoints) × (result.ledger.scratch ≡ l.scratch) × (result.ledger.other ≡ l.other + bytes)
+    }
+    ensures exactly_the_bytes {
+        result.state ≡ 0 →
+        result.ledger.weights + result.ledger.kv + result.ledger.checkpoints + result.ledger.scratch + result.ledger.other ≡
+        l.weights + l.kv + l.checkpoints + l.scratch + l.other + bytes
+    }
+    ensures weights_past { result.state ≡ 1 → kind ≡ 0 → 18446744073709551615 < l.weights + bytes }
+    ensures kv_past { result.state ≡ 1 → kind ≡ 1 → 18446744073709551615 < l.kv + bytes }
+    ensures checkpoints_past { result.state ≡ 1 → kind ≡ 2 → 18446744073709551615 < l.checkpoints + bytes }
+    ensures scratch_past { result.state ≡ 1 → kind ≡ 3 → 18446744073709551615 < l.scratch + bytes }
+    ensures other_past { result.state ≡ 1 → kind ≡ 4 → 18446744073709551615 < l.other + bytes }
+    ensures no_kind { 4 < kind → result.state ≡ 2 }
+    ensures only_no_kind { result.state ≡ 2 → 4 < kind }
+    ensures as_it_was {
+        0 < result.state → (result.ledger.weights ≡ l.weights) × (result.ledger.kv ≡ l.kv) ×
+        (result.ledger.checkpoints ≡ l.checkpoints) × (result.ledger.scratch ≡ l.scratch) × (result.ledger.other ≡ l.other)
+    }
+{
+    if kind > OTHER {
+        return Charged { state: NO_KIND, ledger: l };
+    }
+    let had = match kind {
+        WEIGHTS => l.weights,
+        KV => l.kv,
+        CHECKPOINTS => l.checkpoints,
+        SCRATCH => l.scratch,
+        _ => l.other,
+    };
+    let Some(has) = sum(had, bytes) else { return Charged { state: PAST_64_BITS, ledger: l } };
+    let ledger = match kind {
+        WEIGHTS => Ledger { weights: has, kv: l.kv, checkpoints: l.checkpoints, scratch: l.scratch, other: l.other },
+        KV => Ledger { weights: l.weights, kv: has, checkpoints: l.checkpoints, scratch: l.scratch, other: l.other },
+        CHECKPOINTS => Ledger { weights: l.weights, kv: l.kv, checkpoints: has, scratch: l.scratch, other: l.other },
+        SCRATCH => Ledger { weights: l.weights, kv: l.kv, checkpoints: l.checkpoints, scratch: has, other: l.other },
+        _ => Ledger { weights: l.weights, kv: l.kv, checkpoints: l.checkpoints, scratch: l.scratch, other: has },
+    };
+    Charged { state: CHARGED, ledger }
+}
+
+/// `hbm_ledger_matches`: whether two ledgers have the same bytes of every kind.
+pub(crate) fn ledger_matches(l: Ledger, said: Ledger) -> bool
+    ensures every_kind {
+        result ≡ true → (l.weights ≡ said.weights) × (l.kv ≡ said.kv) × (l.checkpoints ≡ said.checkpoints) ×
+        (l.scratch ≡ said.scratch) × (l.other ≡ said.other)
+    }
+    ensures whenever_they_do {
+        l.weights ≡ said.weights → l.kv ≡ said.kv → l.checkpoints ≡ said.checkpoints → l.scratch ≡ said.scratch →
+        l.other ≡ said.other → result ≡ true
+    }
+{
+    l.weights == said.weights && l.kv == said.kv && l.checkpoints == said.checkpoints && l.scratch == said.scratch && l.other == said.other
+}
+
 /// `hbm_ledger_total`: the five kinds of bytes of the ledger together.
 pub(crate) fn ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ weights + kv + checkpoints + scratch + other }
+    ensures none { result ≡ None → 18446744073709551615 < weights + kv + checkpoints + scratch + other }
 {
     let Some(a) = sum(scratch, other) else { return None };
     let Some(b) = sum(checkpoints, a) else { return None };
@@ -91,6 +251,8 @@ pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
     ensures near { (r : ℕ) → result ≡ Some r → 0 < align → r < x + align }
     ensures whole { (r : ℕ) → result ≡ Some r → 0 < align → r % align ≡ 0 }
     ensures plain { (r : ℕ) → result ≡ Some r → align ≡ 0 → r ≡ x }
+    ensures unaligned { result ≡ None → (0 < align) × (0 < x % align) }
+    ensures none { result ≡ None → 18446744073709551615 + x % align < x + align }
 {
     if align == 0 {
         return Some(x);
@@ -105,6 +267,8 @@ pub(crate) fn align_up(x: u64, align: u64) -> Option<u64>
 /// `kv_row_bytes`: a row of `heads` heads of `width` elements of `elem` bytes.
 pub(crate) fn kv_row_bytes(heads: u64, width: u64, elem: u64) -> Option<u64>
     ensures exact { (r : ℕ) → result ≡ Some r → r ≡ heads * width * elem }
+    ensures elements_fit { (r : ℕ) → result ≡ Some r → heads * width ≤ 18446744073709551615 }
+    ensures none { result ≡ None → heads * width ≤ 18446744073709551615 → 18446744073709551615 < heads * width * elem }
 {
     let Some(elements) = product(heads, width) else { return None };
     product(elements, elem)
@@ -118,10 +282,58 @@ pub(crate) fn range_inside(off: u64, len: u64, bytes: u64) -> bool
     off <= bytes && len <= bytes - off
 }
 
+/// Where rows lie in a buffer, or that they are not all inside it.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Rows {
+    pub(crate) ok: bool,
+    pub(crate) off: u64,
+    pub(crate) len: u64,
+}
+
+/// `kv_rows_span`: `count` rows of `row_bytes` bytes from row `start` on, in a buffer of `bytes` bytes.
+pub(crate) fn rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64) -> Rows
+    ensures these_rows { result.ok ≡ true → (result.off ≡ start * row_bytes) × (result.len ≡ count * row_bytes) }
+    ensures inside { result.ok ≡ true → result.off + result.len ≤ bytes }
+    ensures some { result.ok ≡ true → 0 < result.len }
+    ensures inside_the_context {
+        (rows : ℕ) → result.ok ≡ true → 0 < row_bytes → bytes ≡ rows * row_bytes → start + count ≤ rows
+    }
+    ensures before_the_rows_after { (at : ℕ) → result.ok ≡ true → start + count ≤ at → result.off + result.len ≤ at * row_bytes }
+    ensures each { 0 < count → 0 < row_bytes → (start + count) * row_bytes ≤ bytes → result.ok ≡ true }
+{
+    let none = Rows { ok: false, off: 0, len: 0 };
+    let Some(off) = product(start, row_bytes) else { return none };
+    let Some(len) = product(count, row_bytes) else { return none };
+    if len > 0 && range_inside(off, len, bytes) { Rows { ok: true, off, len } } else { none }
+}
+
+/// `code_slots_left`: the kernels that may still be staged into the `total` pages that they share with commands, at 16
+/// pages each, with one and a half times the `control` pages kept for commands, and 2,048 at least.
+pub(crate) fn code_slots_left(total: u64, control: u64) -> u64
+    ensures room_for_commands { 0 < result → (2048 + result * 16 ≤ total) × (control + control / 2 + result * 16 ≤ total) }
+    ensures behind_each_one {
+        (staged : ℕ) → staged < result → (2048 ≤ total - (staged + 1) * 16) × (control + control / 2 ≤ total - (staged + 1) * 16)
+    }
+    ensures all_that_fit {
+        (total < 2048 + (result + 1) * 16) ⊎ (total < control + control / 2 + (result + 1) * 16)
+    }
+{
+    let half = control / 2;
+    let asked = match sum(control, half) {
+        Some(pages) => pages,
+        None => u64::MAX,
+    };
+    let kept = if asked < 2048 { 2048 } else { asked };
+    if total <= kept { 0 } else { (total - kept) / 16 }
+}
+
 /// `kv_piece_len`: the next piece of `len` bytes of which `done` are copied.
 pub(crate) fn piece_len(done: u64, len: u64, piece: u64) -> u64
+    ensures exhausted { len ≤ done → result ≡ 0 }
     ensures no_more { result ≤ piece }
     ensures inside { done ≤ len → done + result ≤ len }
+    ensures all_that_fits { result < piece → done ≤ len → done + result ≡ len }
 {
     let left = if done <= len { len - done } else { 0 };
     if piece < left { piece } else { left }
@@ -135,6 +347,21 @@ pub extern "C" fn gr_safety_usable(total: u64, driver_base: u64, spare: u64) -> 
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_safety_fit(planned: u64, usable: u64) -> Fit {
     fit(planned, usable)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_fit_ok(fits: bool, amount: u64) -> bool {
+    fit_ok(Fit { fits, amount })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_fit_lhs(fits: bool, amount: u64, planned: u64, usable: u64) -> Num {
+    num(fit_lhs(Fit { fits, amount }, planned, usable))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_fit_rhs(fits: bool, amount: u64, planned: u64, usable: u64) -> u64 {
+    fit_rhs(Fit { fits, amount }, planned, usable)
 }
 
 #[unsafe(no_mangle)]
@@ -158,6 +385,23 @@ pub extern "C" fn gr_safety_host_budget_fits(budget: u64, pinned: u64, available
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_ledger_empty(out: &mut Ledger) {
+    *out = ledger_empty();
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_ledger_add(l: &Ledger, kind: u8, bytes: u64, out: &mut Ledger) -> u8 {
+    let after = ledger_add(*l, kind, bytes);
+    *out = after.ledger;
+    after.state
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_ledger_matches(l: &Ledger, said: &Ledger) -> bool {
+    ledger_matches(*l, *said)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn gr_safety_ledger_total(weights: u64, kv: u64, checkpoints: u64, scratch: u64, other: u64) -> Num {
     num(ledger_total(weights, kv, checkpoints, scratch, other))
 }
@@ -175,6 +419,16 @@ pub extern "C" fn gr_safety_kv_row_bytes(heads: u64, width: u64, elem: u64) -> N
 #[unsafe(no_mangle)]
 pub extern "C" fn gr_safety_range_inside(off: u64, len: u64, bytes: u64) -> bool {
     range_inside(off, len, bytes)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_rows_span(start: u64, count: u64, row_bytes: u64, bytes: u64, out: &mut Rows) {
+    *out = rows_span(start, count, row_bytes, bytes);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gr_safety_code_slots_left(total: u64, control: u64) -> u64 {
+    code_slots_left(total, control)
 }
 
 #[unsafe(no_mangle)]

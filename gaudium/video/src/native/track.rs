@@ -409,7 +409,7 @@ mod tests {
         assert_eq!(taken(&p[0], &[2, 4]), [(0, false), (1, false), (2, true)]);
         assert_eq!(taken(&p[1], &[2, 4]), [(4, true)]);
         assert_eq!(taken(&p[0], &[5]).len(), 6);
-        assert_eq!([taken(&p[1], &[5]), taken(&p[2], &[5])], [[], []]);
+        assert!(taken(&p[1], &[5]).is_empty() && taken(&p[2], &[5]).is_empty());
     }
 
     /// Stands in for a decoder: starts at a key frame, leaves out what leans on the part before it, and

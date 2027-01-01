@@ -49,7 +49,6 @@ class DriverCli(unittest.TestCase):
         "environment-check": [],
         "process-check": [],
         "panic-check": [],
-        "stream-check": [],
         "decoder-check": [],
     }
 
@@ -370,7 +369,7 @@ class ClientBuild(unittest.TestCase):
             guard_obj = guard[guard.index("-o") + 1]
             host = next(cmd for cmd in calls if "-pie" in cmd)
             asm_leaves = [arg for arg in host if arg.endswith((".S", ".s")) and arg.startswith("gaudium/")]
-            self.assertEqual(len(asm_leaves), 9)
+            self.assertEqual(len(asm_leaves), 8)
             self.assertIn(guard_obj, host)
             self.assertEqual(sorted([*asm_leaves, f"gaudium/{native.PROCESSOR_CHECK}"]), sorted({
                 "gaudium/" + leaf for group in native.ASSEMBLY.values() for leaf in group}))
@@ -395,7 +394,7 @@ class ClientBuild(unittest.TestCase):
             ("environment-check", "process-check", "panic-check", "host-check", "decoder-check"),
             [native.PROCESS_ASM, native.PANIC_PARK_ASM],
         )
-        leaves |= {"stream-check": [native.STREAM_ASM], "checkpoint": []}
+        leaves |= {"checkpoint": []}
         self.assertEqual(set(leaves), set(native.PROGRAMS) - set(native.ENGINE_PROGRAMS))
         for program, required in leaves.items():
             with self.subTest(program=program), tempfile.TemporaryDirectory() as folder:
@@ -445,13 +444,6 @@ class ClientBuild(unittest.TestCase):
                         self.assertNotEqual(digest, native.source_snapshot(crates)[0])
                         (root / name).write_bytes(b"original")
 
-    def test_stream_contract_hashes_only_its_module_test_and_leaf(self):
-        files = {path.relative_to(native.ENGINE.parent).as_posix()
-                 for crate in native.PROGRAMS["stream-check"] for path in native.crate_files(*crate)}
-        self.assertEqual(files, {
-            "gaudium/card/src/synapse/xfer/stream.rs", "gaudium/card/tests/stream_contract.rs",
-            "gaudium/" + native.STREAM_ASM})
-
     def test_every_leaf_beside_an_engine_source_is_linked(self):
         crates = native.PROGRAMS["gaudium"]
         found = {path.relative_to(native.ENGINE).as_posix()
@@ -461,7 +453,6 @@ class ClientBuild(unittest.TestCase):
         self.assertIn(native.PROCESSOR_CHECK, found)
         self.assertIn(native.PROCESS_ASM, found)
         self.assertIn(native.PANIC_PARK_ASM, found)
-        self.assertIn(native.STREAM_ASM, found)
         self.assertLessEqual(found, set(linked))
         self.assertEqual(len(linked), len(set(linked)))
 

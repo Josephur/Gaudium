@@ -161,7 +161,9 @@ pub(super) fn check_draft_k(cfg: &ServerConfig) -> Result<(), String> {
         own.direct_family = own.direct_family.or_else(|| direct::family_of(id));
     }
     check_draft_k_target(&cfg)
-        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.".into())
+        .map_err(|_| "The server was started with --draft-k, and no other model drafts with it. Keep this model's drafter, or start the server without --draft-k.")?;
+    // TODO(proof #1217): a change that the start would refuse for `--draft-tokens` is refused before the restart.
+    super::draft_tokens::check_start(&cfg)
 }
 
 /// What a passed check knows of the load.
@@ -177,7 +179,8 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         let mut cfg = cfg.clone();
         let dir = cfg.models.iter().find(|m| m.id == id).ok_or("Unknown model")?.dir.clone();
         crate::nic::options::set_several_models(serves_several_models(&cfg));
-        let direct = direct::admit(&mut cfg, id, hbm).transpose()?.is_some();
+        let plan = direct::plan(&mut cfg, id, hbm).transpose().map_err(direct::Refusal::text)?;
+        let direct = plan.is_some();
         if cfg.mock_engine.is_none()
             || ModelText::open(&dir)
                 .and_then(|t| t.spec())
@@ -188,6 +191,8 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         }
         let ctx = served_max_ctx(&cfg, id, &dir);
         vision_serve_of(&cfg, id, &dir, ctx)?;
+        room::has_its_images(&cfg, id, &dir, ctx)?;
+        room::has_its_kept(&cfg, id, plan.as_ref().map(|p| p.kept))?;
         if direct || cfg.mock_engine.is_some() {
             let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
             return Ok(Checked { planned: direct, images_left_out });
@@ -203,13 +208,13 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
 
 /// The contexts a model offers, and what is known about them before a load.
 #[derive(Debug, PartialEq)]
-struct Limits {
+pub(super) struct Limits {
     /// Ascending sizes for the slider, up to the model's own limit. All can be asked for.
     stops: Vec<u64>,
     /// The largest size that passed the checks (0: none did).
-    fits: u64,
+    pub(super) fits: u64,
     /// Why the next larger size is refused.
-    reason: Option<String>,
+    pub(super) reason: Option<String>,
 }
 
 /// Sizes tried at once between the largest one admitted and the next one refused.
@@ -217,7 +222,7 @@ const TRIES: u64 = 7;
 
 /// Offers the powers of two and `cap`, and finds the largest admitted size to one KV chunk.
 // TODO(proof #1217): `cap` is always offered, and `fits` was admitted.
-fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
+pub(super) fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
     let mut stops: Vec<u64> =
         std::iter::successors(Some(KV_CHUNK), |n| n.checked_mul(2)).take_while(|&n| n < cap).collect();
     stops.push(cap);

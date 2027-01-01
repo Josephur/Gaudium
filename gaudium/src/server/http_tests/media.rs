@@ -972,6 +972,7 @@ mod cases {
                 ("tiny".into(), opt(&|o| o.vision_patches = Some(64))),
             ],
             draft_k: Vec::new(),
+            draft_tokens: None,
             draft_step: crate::engine::step_opts::StepOpts::default(),
             vision: true,
             vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
@@ -1188,6 +1189,7 @@ mod cases {
                 ),
             ],
             draft_k: Vec::new(),
+            draft_tokens: None,
             draft_step: crate::engine::step_opts::StepOpts::default(),
             vision: true,
             vision_max_patches: DEFAULT_VISION_MAX_PATCHES,
@@ -1583,9 +1585,129 @@ mod cases {
                     expected.push(Lane(1, usize::from(both), step, shared));
                 }
                 assert_eq!(trace, expected);
+                // Each request has one terminal line of its own, whatever its neighbour did.
+                let ended = |seed: u64| {
+                    let key = format!("model=\"{id}\" size=");
+                    let lines = images::ENDINGS.lock().unwrap();
+                    let mine = lines
+                        .iter()
+                        .filter(|l| l.contains(&key) && l.contains(&format!(" seed={seed} ")))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    assert_eq!(mine.len(), 1, "{lines:?}");
+                    mine[0].split_once(" steps=").unwrap().1.to_owned()
+                };
+                let whole = |n: usize| format!("{n}/{n} ended=complete");
+                assert_eq!(ended(seed + 1), whole(steps[1]));
+                if interrupt {
+                    assert_eq!(ended(seed), format!("1/{} ended=client-cancelled", steps[0]));
+                } else {
+                    assert_eq!(ended(seed), whole(steps[0]));
+                }
                 assert!(images.resident() && !images.closed());
             }
         }
         assert!(images.unload().unwrap());
+    }
+
+    /// A lane whose observation cannot be published, or whose projection cannot be released, fails its
+    /// group, also when its client leaves or the server is asked to end at that moment. Without the
+    /// error the same two reasons stop a lane and nothing else, and its healthy neighbour goes on.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn qwen_image_failure_and_stop_of_a_lane_are_told_apart() {
+        use crate::engine::qwen_image::host::{Event::Open, Hold::{self, *}, Probe};
+        static DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum By {
+            Nothing,
+            Client,
+            Shutdown,
+        }
+        const PATH: &str = "/v1/images/generations";
+        let mut h = harness();
+        let mut cfg = h.state.cfg.clone();
+        cfg.kernels_dir = "flow".into();
+        cfg.per_model.clear();
+        cfg.models = vec![ModelSpecEntry { id: "observed".into(), dir: "observed".into() }];
+        let opts = ModelRunOptions { parallel: Some(2), ..Default::default() };
+        cfg.per_model.push(("observed".into(), opts));
+        let probe = Probe::default();
+        let mut service = images::Service::scripted(cfg, probe.clone());
+        service.shutdown_by(|| DOWN.load(Ordering::Acquire));
+        Arc::get_mut(&mut h.state).unwrap().images = Some(service);
+        let images = h.state.images.as_ref().unwrap();
+        let body = |seed: u64| {
+            format!(r#"{{"model":"observed","prompt":"red","seed":{seed},"size":"208x160","steps":3,"stream":true}}"#)
+        };
+        let ended = |seed: u64| {
+            let key = format!("model=\"observed\" size=208x160 seed={seed} ");
+            wait_until("terminal line", || images::ENDINGS.lock().unwrap().iter().any(|l| l.contains(&key)));
+            let lines = images::ENDINGS.lock().unwrap();
+            let mine: Vec<_> = lines.iter().filter(|l| l.contains(&key)).collect();
+            assert_eq!(mine.len(), 1, "{lines:?}");
+            mine[0].split_once(" steps=").unwrap().1.to_owned()
+        };
+        let read = |mut client: TcpStream| {
+            let mut raw = vec![];
+            client.read_to_end(&mut raw).unwrap();
+            split_response(&raw).2
+        };
+        let mut resident = false;
+        let cases: [(Hold, By, bool, &str, &str); 10] = [
+            (SecondStep, By::Nothing, true, "1/3 ended=error", "1/3 ended=error"),
+            (SecondStep, By::Client, true, "1/3 ended=error", "1/3 ended=error"),
+            (SecondStep, By::Shutdown, true, "1/3 ended=error", "1/3 ended=error"),
+            (SecondStep, By::Client, false, "2/3 ended=client-cancelled", "3/3 ended=complete"),
+            (SecondStep, By::Shutdown, false, "2/3 ended=shutdown", "1/3 ended=shutdown"),
+            (Prompt, By::Client, false, "0/3 ended=client-cancelled", "3/3 ended=complete"),
+            (Prompt, By::Shutdown, false, "0/3 ended=shutdown", "0/3 ended=shutdown"),
+            (Prompt, By::Nothing, true, "0/3 ended=error", "0/3 ended=error"),
+            (Prompt, By::Client, true, "0/3 ended=error", "0/3 ended=error"),
+            (Prompt, By::Shutdown, true, "0/3 ended=error", "0/3 ended=error"),
+        ];
+        for (n, (at, by, fault, left, right)) in cases
+        .into_iter()
+        .enumerate()
+        {
+            let seed = 500 + 10 * n as u64;
+            let reached = probe.hold(at, by != By::Nothing, fault);
+            h.state.turns.set_gate(true);
+            let first = send_raw(&h.state, PATH, &body(seed));
+            wait_until("first image ticket", || images.waiting("observed") == 1);
+            let second = send_raw(&h.state, PATH, &body(seed + 1));
+            wait_until("second image ticket", || images.waiting("observed") == 2);
+            h.state.turns.set_gate(false);
+            reached.recv_timeout(Duration::from_secs(10)).unwrap();
+            let first = match by {
+                By::Client => {
+                    drop(first);
+                    None
+                }
+                By::Shutdown => {
+                    DOWN.store(true, Ordering::Release);
+                    Some(first)
+                }
+                By::Nothing => Some(first),
+            };
+            let case = format!("{at:?} {by:?} fault={fault}");
+            assert_eq!((ended(seed).as_str(), ended(seed + 1).as_str()), (left, right), "{case}");
+            for (client, how) in [(first, left), (Some(second), right)] {
+                let Some(client) = client else { continue };
+                let reply = read(client);
+                let whole = how.ends_with("complete");
+                assert_eq!(reply.contains("b64_json"), whole, "{case}: {reply}");
+                assert_eq!(reply.contains("image generation failed"), !whole, "{case}: {reply}");
+            }
+            wait_until("release image slots", || images.slots() == "[]");
+            DOWN.store(false, Ordering::Release);
+            // A failed group closes its worker, and the next one opens another. A stop keeps it.
+            let opens = probe.events.lock().unwrap().drain(..).filter(|e| matches!(e, Open(_))).count();
+            assert_eq!(opens, usize::from(!resident), "{case}");
+            resident = !fault;
+            wait_until("worker after the group", || images.resident() == resident);
+            assert!(!images.closed(), "{case}");
+        }
+        assert_eq!(images.unload().unwrap(), resident);
     }
 }

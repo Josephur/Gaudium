@@ -1,12 +1,15 @@
 //! `--own-card-lock` and `--h6 auto` on the command line. Every start here is told of a card that is a plain file or of
 //! a queue that does not exist, so none can open a device.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use std::path::Path;
-use std::process::Command;
+use gaudium_base::process::Command;
 
 /// What the program says and its exit code, in a process with nothing in its environment but `vars`.
 fn run(args: &[&str], card: &Path, vars: &[(&str, &str)]) -> (String, Option<i32>) {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_gaudium"));
+    let mut cmd = Command::new(bin_path::gaudium());
     cmd.args(args).env_clear().env("GAUDIUM_CARD_CONTROL", format!("scan:{}", card.display()));
     let out = cmd.env("TMPDIR", card.parent().unwrap()).envs(vars.iter().copied()).output().unwrap();
     (String::from_utf8_lossy(&out.stderr).into_owned(), out.status.code())

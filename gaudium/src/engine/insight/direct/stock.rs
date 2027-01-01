@@ -7,7 +7,7 @@ use super::{
 use crate::{
     engine::shared::{lease::Lease, nic_profile::Wide, session_size},
     nic::{layout as fw, options, start::check_image},
-    synapse::scal_fw::STOCK_DIR,
+    scal_fw::STOCK_DIR,
 };
 use g2cf_exec::{
     firmware::{Deployment, Plan, Role},

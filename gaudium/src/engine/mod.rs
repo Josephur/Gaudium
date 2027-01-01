@@ -61,6 +61,8 @@ mod direct_order;
 pub(crate) mod direct_schedule;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod direct_close;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub mod direct_doctor;
 #[doc(hidden)]
 pub mod direct_left;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -76,7 +78,7 @@ pub(crate) mod direct_host;
 pub mod host_table;
 mod direct_files;
 mod restore_or_read;
-mod direct_prefix;
+pub(crate) mod direct_prefix;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod direct_state;
 pub(crate) use direct_prefix::{note, quietly};
@@ -146,6 +148,7 @@ pub mod step_opts;
 pub mod w4;
 pub(crate) mod teacher_force;
 pub mod option_support;
+pub mod part_formats;
 pub mod direct_target;
 pub mod direct_open;
 pub use direct_open::{

@@ -520,6 +520,7 @@ pub fn translate_with(body: &JsonValue, known: &[JsonValue]) -> R<Translated> {
         // the day a template that writes the date is told
         "gaudium_date",
         "gaudium_method",
+        super::super::draft_tokens::FIELD,
         "gaudium_a2ui",
         // the generated token ids in the reply's details (exactness checks between runs)
         "gaudium_return_tokens",

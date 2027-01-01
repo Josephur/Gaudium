@@ -1,10 +1,97 @@
 -- What the contracts of `src/` are stated with.
 
-from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌
+from Prim.Native.Nat use ℕ, min, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+use Rattle.core.specs.Numbers.F64.Plain as plain_floats
+from RattleFloats.Value use val
+from RattleIeee.Arithmetic use add, div, mul, sub
+from RattleIeee.Compare use le, lt
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, binary64, fin
+from RattleIntegers.Integer use negsuc, pos
+use reals.Rational.Rat as Rat
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
 from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
 
 -- The caches of one shelf together (`src/retention/sizing.rt`): `chunks` chunks of each, of which one has the bytes
 -- that the list gives for its cache.
 abbrev pub on_shelf : (chunks : ℕ) → List ℕ → ℕ
 on_shelf _ [] = 0
 on_shelf chunks (chunk ∷ rest) = chunks * chunk + on_shelf chunks rest
+
+-- Of requests with these funds, those that can pay `part` (`src/safety/draft_budget.rt`): 1 for each whose funds are more.
+abbrev pub payers : (part : ℕ) → List ℕ → ℕ
+payers _ [] = 0
+payers part (funds ∷ rest) = min 1 (funds - part) + payers part rest
+
+-- The draft budget as the engine counts it (`src/safety/draft_budget.rt`), on the exact values of `f64`: every operation
+-- gives the float nearest to its result, ties to even. The constants are floats too: 1, 16, 1/2 and 3/2, and `share`, the
+-- float that 0.007 is read as.
+abbrev pub none : Float
+none = fin false 0 (pos 0)
+
+abbrev pub one : Float
+one = fin false 1 (pos 0)
+
+abbrev pub most : Float
+most = fin false 1 (pos 4)
+
+abbrev pub half : Float
+half = fin false 1 (negsuc 0)
+
+abbrev pub dearest_look : Float
+dearest_look = fin false 3 (negsuc 0)
+
+abbrev pub share : Float
+share = fin false 8070450532247929 (negsuc 59)
+
+-- `share` less 2 ^ -46: what an admitted step leaves at least, whatever its operations round off.
+abbrev pub margin : Float
+margin = fin false 8070450532231545 (negsuc 59)
+
+-- 2 ^ -1000 and 2 ^ 1000.
+abbrev pub shortest : Float
+shortest = fin false 1 (negsuc 999)
+
+abbrev pub longest : Float
+longest = fin false 1 (pos 1000)
+
+-- From `low` to `high`, and so neither a NaN nor infinite.
+abbrev pub From : (low high x : Float) → Type 0
+From low high x = (le low x ≡ true) × (le x high ≡ true)
+
+-- What `saw` charges at all: a finite time above 0.
+abbrev pub is_price : Float → Bool
+is_price ms = plain_floats.is_finite ms && lt none ms
+
+-- `!(ms / plain - 1.0 > balance)`, the test of `choose`.
+abbrev pub admits : (balance ms plain : Float) → Bool
+admits balance ms plain = not (lt balance (sub binary64 (div binary64 ms plain) one))
+
+-- `balance + SHARE * steps + 1.0 + kept as f64 - steps`, of `saw`.
+abbrev pub left_of : (balance steps : Float) → (kept : ℕ) → Float
+left_of balance steps kept =
+    sub binary64
+      (add binary64 (add binary64 (add binary64 balance (mul binary64 share steps)) one)
+        (of_int binary64 (pos kept)))
+      steps
+
+abbrev pub after_charge : (balance ms plain : Float) → (kept : ℕ) → Float
+after_charge balance ms plain kept =
+    let left = left_of balance (div binary64 ms plain) kept in
+    cond (is_price ms && is_price plain) (cond (lt left most) left most) balance
+
+-- `ms.clamp(plain, (1.0 + LOOK_MOST) * plain)`, of `StepTook::beside`.
+abbrev pub beside : (ms plain : Float) → Float
+beside ms plain =
+    let dearest = mul binary64 dearest_look plain in
+    cond (lt ms plain) plain (cond (lt dearest ms) dearest ms)
+
+-- A step is charged in full, in exact numbers: what is left and the steps charged are at most the balance, `share` of the
+-- steps and a plain step for each token, and 2 ^ -41 for all that was rounded. So a million steps make 5e-7 of a plain one.
+abbrev pub InFull : (balance ms plain : Float) → (kept : ℕ) → (left : Float) → Type 0
+InFull balance ms plain kept left =
+    let steps = val (div binary64 ms plain) in
+    Rat.◌≤◌ (Rat.◌+◌ (val left) steps)
+      (Rat.◌+◌ (Rat.◌+◌ (Rat.◌+◌ (Rat.◌+◌ (val balance) (Rat.◌*◌ (val share) steps)) Rat.𝟙) (Rat.nat kept))
+        (Rat.◌//◌ 1 (2 ^ 41)))

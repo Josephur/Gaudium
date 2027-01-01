@@ -79,6 +79,7 @@ fn response_channel(
 struct Ticket {
     input: Input,
     cancel: Cancel,
+    stop: Arc<Stop>,
     events: mpsc::SyncSender<Event>,
 }
 
@@ -150,17 +151,15 @@ impl Service {
             Err(e) => return write_error(io, 400, "invalid_request_error", &e),
         };
         let stream = input.stream;
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stop = stopped.clone();
-        let cancel: Cancel =
-            Arc::new(move || stop.load(Ordering::Acquire) || crate::signals::term_requested());
+        let stop = Arc::new(Stop::new(self.shutdown));
         let (events, rx) = response_channel(stream, total);
         let Some(drive) = self.pending.join(
             id,
             m.lanes,
             Ticket {
                 input,
-                cancel,
+                cancel: owner_cancel(&stop),
+                stop: stop.clone(),
                 events,
             },
         ) else {
@@ -183,8 +182,7 @@ impl Service {
                     self.pending.take(id, m.lanes, Duration::ZERO);
                 }
             }
-            receive(io, stream, rx);
-            stopped.store(true, Ordering::Release);
+            receive(io, stream, rx, &stop);
         });
     }
 
@@ -198,6 +196,7 @@ impl Service {
         for Ticket {
             input,
             cancel,
+            stop,
             events,
         } in group
         {
@@ -222,17 +221,20 @@ impl Service {
             }
             let run = crate::observatory::new_id();
             let slot = self.slot.start(jobs.len(), &run, id, total);
+            let ending = Arc::new(Ending::new(&run, id, &request, total, stop.clone()));
+            let steps = ending.clone();
             let alias = id.to_owned();
             let precision = m.precision();
             let tx = events.clone();
             let progress = Box::new(move |step, sample: Option<Observation>| {
-                if let Some(sample) = sample {
-                    crate::observatory::publish(sample.record(&run, &alias, precision, step)?)?;
-                }
+                observe(sample, &run, &alias, precision, step)?;
                 slot.publish(step);
+                steps.step(step);
                 if stream {
-                    tx.try_send(Event::Step(step))
-                        .map_err(|_| "image stream unavailable".to_string())?;
+                    tx.try_send(Event::Step(step)).map_err(|_| {
+                        stop.give_up();
+                        CANCELLED.to_string()
+                    })?;
                 }
                 Ok(())
             });
@@ -245,6 +247,7 @@ impl Service {
                 cancel,
                 progress,
                 done: Box::new(move |result| {
+                    ending.log(&result);
                     let _ = events.try_send(Event::End(result));
                 }),
             });
@@ -264,7 +267,20 @@ impl Service {
     }
 }
 
-fn receive(io: &mut Conn, stream: bool, rx: mpsc::Receiver<Event>) {
+/// The owner learns from the HTTP thread that a client left, and never touches its connection.
+fn owner_cancel(stop: &Arc<Stop>) -> Cancel {
+    let stop = stop.clone();
+    Arc::new(move || stop.asked(|| false))
+}
+
+fn receive(io: &mut Conn, stream: bool, rx: mpsc::Receiver<Event>, stop: &Stop) {
+    deliver(io, stream, &rx);
+    // Before the receiver goes, because the owner may notice that first.
+    stop.asked(|| io.peer_closed());
+    stop.give_up();
+}
+
+fn deliver(io: &mut Conn, stream: bool, rx: &mpsc::Receiver<Event>) {
     let mut steps = None;
     // Poll on the HTTP thread. The owner must never wait for a TLS
     // stream lock held by a slow progress write.
@@ -308,6 +324,7 @@ fn qwen_image_groups_are_bounded_and_alias_local() {
     let ticket = |gone: bool| Ticket {
         input: parse(false, "", br#"{"prompt":"red"}"#).unwrap(),
         cancel: Arc::new(move || gone),
+        stop: Arc::new(Stop::new(|| false)),
         events: mpsc::sync_channel(1).0,
     };
     assert_eq!(pending.join("base", 2, ticket(true)), Some(true));
@@ -359,7 +376,7 @@ fn qwen_image_replies_never_cross_or_depend_on_a_stalled_stream() {
     b.try_send(Event::End(Ok(b"blue".to_vec()))).unwrap();
     let response = |stream, rx| {
         let out = Arc::new(Mutex::new(vec![]));
-        receive(&mut Conn::memory(out.clone()), stream, rx);
+        receive(&mut Conn::memory(out.clone()), stream, rx, &Stop::new(|| false));
         let bytes = out.lock().unwrap().clone();
         String::from_utf8(bytes).unwrap()
     };
@@ -373,19 +390,28 @@ fn qwen_image_replies_never_cross_or_depend_on_a_stalled_stream() {
     assert!(response(false, rejected).contains("503"));
 }
 
-#[test]
-fn qwen_image_disconnected_client_releases_its_receiver_while_owner_is_busy() {
+/// A server side connection and its client.
+#[cfg(test)]
+fn connected() -> (Conn, TcpStream) {
     use std::io::Write;
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     client
         .write_all(b"POST /v1/images/generations HTTP/1.1\r\n")
         .unwrap();
-    let mut io = Conn::open(listener.accept().unwrap().0, None, 0).unwrap();
+    let io = Conn::open(listener.accept().unwrap().0, None, 0).unwrap();
+    (io, client)
+}
+
+#[test]
+fn qwen_image_disconnected_client_releases_its_receiver_while_owner_is_busy() {
+    let (mut io, client) = connected();
     let (tx, rx) = mpsc::sync_channel(1);
     let (closed, wait) = mpsc::channel();
     let handler = thread::spawn(move || {
-        receive(&mut io, false, rx);
+        let stop = Stop::new(|| false);
+        receive(&mut io, false, rx, &stop);
+        assert_eq!(stop.outcome::<()>(&Err(CANCELLED.into())), "client-cancelled");
         closed.send(()).unwrap();
     });
     drop(client);
@@ -395,6 +421,68 @@ fn qwen_image_disconnected_client_releases_its_receiver_while_owner_is_busy() {
         Err(mpsc::TrySendError::Disconnected(_))
     ));
     handler.join().unwrap();
+}
+
+/// The owner sees the shutdown, and the client closes its connection while the owner still cleans
+/// up. Both orders on real connections, and the same two for the owner of a single lane, which
+/// looks at the connection itself.
+#[test]
+fn qwen_image_shutdown_and_disconnect_keep_the_reason_that_came_first() {
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    fn down() -> bool {
+        DOWN.load(Ordering::Acquire)
+    }
+    let request = parse(false, "", br#"{"prompt":"red","size":"256x256","seed":5}"#)
+        .unwrap()
+        .request;
+    let cancelled = Err(CANCELLED.to_string());
+    for single in [false, true] {
+        for shutdown_first in [true, false] {
+            DOWN.store(false, Ordering::Release);
+            let stop = Arc::new(Stop::new(down));
+            let ending = Ending::new("r", "quick", &request, 8, stop.clone());
+            ending.step(3);
+            let (mut io, client) = connected();
+            let watch = io.try_clone().unwrap();
+            let shared = owner_cancel(&stop);
+            let owner = || {
+                if single {
+                    stop.asked(|| watch.peer_closed())
+                } else {
+                    shared()
+                }
+            };
+            let (_events, rx) = mpsc::sync_channel(1);
+            // The HTTP thread returns once it saw the client leave.
+            let leave = move |client: TcpStream, stop: &Stop| {
+                drop(client);
+                let until = Instant::now() + Duration::from_secs(5);
+                while !io.peer_closed() {
+                    assert!(Instant::now() < until);
+                    thread::yield_now();
+                }
+                if !single {
+                    receive(&mut io, true, rx, stop);
+                }
+            };
+            assert!(!owner());
+            if shutdown_first {
+                DOWN.store(true, Ordering::Release);
+                assert!(owner());
+                leave(client, &stop);
+            } else {
+                leave(client, &stop);
+                assert!(owner());
+                DOWN.store(true, Ordering::Release);
+            }
+            assert!(owner());
+            let why = if shutdown_first { "shutdown" } else { "client-cancelled" };
+            assert_eq!(
+                ending.line(&cancelled),
+                format!("image request run=r model=\"quick\" size=256x256 seed=5 steps=3/8 ended={why}")
+            );
+        }
+    }
 }
 
 #[test]

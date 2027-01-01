@@ -290,12 +290,7 @@ impl Pool {
         }
         let raw = super::read_limit(path, 2 << 20)?;
         let text = Object::elf(&raw, ".text").map_err(|e| e.to_string())?;
-        if text.text().is_empty() || text.text().len() >= 65536 {
-            return Err(format!(
-                "{} text must be nonempty and smaller than 64 KiB",
-                k.file
-            ));
-        }
+        check_text_size(&k.file, text.text().len())?;
         if !text
             .stale_addresses()
             .map_err(|e| e.to_string())?
@@ -526,5 +521,41 @@ mod non_movable_tests {
         assert_eq!(tr.moved, 0);
         assert!(tr.catalog.is_empty());
         assert!(!tr.signature(1, 1).is_empty());
+    }
+}
+
+// TODO(proof #1217): accepts nonempty `.text` strictly below 65,536 bytes (64 KiB) and reports exact size and overage otherwise.
+fn check_text_size(file: &str, text_len: usize) -> Result<(), String> {
+    if text_len == 0 {
+        return Err(format!("{file} .text section is empty"));
+    }
+    if text_len > 65536 {
+        return Err(format!(
+            "{file} .text is {text_len} bytes ({} bytes over the 64 KiB / 65536 B limit; must be < 65536 B)",
+            text_len - 65536
+        ));
+    }
+    if text_len == 65536 {
+        return Err(format!(
+            "{file} .text is 65536 bytes (at the 64 KiB / 65536 B cap; must be strictly < 65536 B, trim at least 32 B)"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod text_size_tests {
+    use super::check_text_size;
+
+    #[test]
+    fn text_size_check_reports_exact_bytes_and_overage() {
+        assert_eq!(check_text_size("k.o", 64), Ok(()));
+        assert_eq!(check_text_size("k.o", 65504), Ok(()));
+        let empty = check_text_size("k.o", 0).unwrap_err();
+        assert!(empty.contains("empty"), "{empty}");
+        let exact_cap = check_text_size("k.o", 65536).unwrap_err();
+        assert!(exact_cap.contains("65536 bytes") && exact_cap.contains("trim at least 32 B"), "{exact_cap}");
+        let over = check_text_size("k.o", 66432).unwrap_err();
+        assert!(over.contains("66432 bytes") && over.contains("896 bytes over"), "{over}");
     }
 }

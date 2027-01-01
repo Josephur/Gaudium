@@ -7,6 +7,8 @@
 //  0 qkvz {.., 1} BF16: q, k, v of every channel     1 conv_w {QKV, 4}   2 cs {QKV, 3, ring}   3 slot {1}: the row of the ring to go on behind
 //  4 ba {128, 1} BF16   5 A_log {64}   6 dt_bias {64}   7 z BF16: its last 128 HV channels are the output's gate   8 norm_w {128}
 //  9 cursor {1}: the position of the row     (-DFP8_OUT: 10 scale {1})
+//  -DSCALED: behind it the BF16 scale {Z} of every channel of qkvz, a raw FP8 product that also holds the gate. Each load of it is
+//  then the one BF16 multiplication of direct_chscale.
 //  then kept {QKV, 3}: the conv state behind the row, S, KP and P as in gdn_grid, core {128 HV, 1} BF16 or FP8.
 //  -DGDN_SIDES: one program for every step, as gdn_prepgs. There is no operand 2, and kept {QKV, 3, 2R} has two sides of R rows. The slot names the
 //  row to go on behind, 0..2R-1, and the row behind this one goes to the other side's row 0. The caller checks the slot before every launch.
@@ -37,12 +39,21 @@ __local__ float64 VZ[8];                   // [4 h]: v, then the gate of value h
 #define INTO 0   // (a literal: the compiler packs these stores better)
 #endif
 // The convolution of block j (128 channels) and its SiLU. The conv state behind the row goes to `kept`, row `into`, where `keeps`.
-static inline float128 conv(tensor qkvz, tensor conv_w, tensor cs, tensor kept, int slot, int into, int j, bool keeps) {
+#ifdef SCALED
+#define CHS tensor chs,
+#define CHS_ARG chs,
+#define LDQ(c_, from) v_bf16_mul_b(v_bf16_ld_tnsr_b((int5){c_, 0, 0, 0, 0}, from), v_bf16_ld_tnsr_b((int5){c_, 0, 0, 0, 0}, chs))
+#else
+#define CHS
+#define CHS_ARG
+#define LDQ(c_, from) v_bf16_ld_tnsr_b((int5){c_, 0, 0, 0, 0}, from)
+#endif
+static inline float128 conv(tensor qkvz, CHS tensor conv_w, tensor cs, tensor kept, int slot, int into, int j, bool keeps) {
     const int a = 128 * j, b = a + 64;
 #define LD2(t, r, p) pair(v_f32_ld_tnsr_b((int5){a, r, p, 0, 0}, t), v_f32_ld_tnsr_b((int5){b, r, p, 0, 0}, t))
     const float128 w3 = LD2(conv_w, 3, 0), w2 = LD2(conv_w, 2, 0), w1 = LD2(conv_w, 1, 0), w0 = LD2(conv_w, 0, 0);
     const float128 x3 = LD2(cs, 0, slot), x2 = LD2(cs, 1, slot), x1 = LD2(cs, 2, slot);
-    const float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){a, 0, 0, 0, 0}, qkvz));
+    const float128 x = v_convert_bf16_to_f32_all_b(LDQ(a, qkvz));
     float128 y;
     y.v1 = v_f32_mac_b(w3.v1, x.v1, 0.f); y.v2 = v_f32_mac_b(w3.v2, x.v2, 0.f);
     y.v1 = v_f32_mac_b(w2.v1, x1.v1, y.v1); y.v2 = v_f32_mac_b(w2.v2, x1.v2, y.v2);
@@ -188,7 +199,7 @@ static inline Out row(tensor S, tensor KP, tensor P, int h0, int t, int par, int
 #else
 #define BANK tensor cs,
 #endif
-void main(tensor qkvz, tensor conv_w, BANK tensor slot, tensor ba, tensor A_log, tensor dt_bias, tensor z, tensor norm_w, tensor cursor, SCALE
+void main(tensor qkvz, tensor conv_w, BANK tensor slot, tensor ba, tensor A_log, tensor dt_bias, tensor z, tensor norm_w, tensor cursor, SCALE CHS
           tensor kept, tensor S, tensor KP, tensor P, tensor core)
 {
     const int5 idx = get_index_space_offset(), isz = get_index_space_size(), zero = {0, 0, 0, 0, 0};
@@ -208,15 +219,15 @@ void main(tensor qkvz, tensor conv_w, BANK tensor slot, tensor ba, tensor A_log,
         // sigmoids: SiLU of the convolutions, beta, the gate of the output
 #pragma nounroll
         for (int h = 0; h < 2; ++h) {
-            const float128 v = conv(qkvz, conv_w, cs, kept, from, into, 2 * GDN_HK + h0 + h, true);
+            const float128 v = conv(qkvz, CHS_ARG conv_w, cs, kept, from, into, 2 * GDN_HK + h0 + h, true);
             VZ[4 * h] = v.v1; VZ[4 * h + 1] = v.v2;
-            const float128 g = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){z0 + 128 * (h0 + h), 0, 0, 0, 0}, z));
+            const float128 g = v_convert_bf16_to_f32_all_b(LDQ(z0 + 128 * (h0 + h), z));
             VZ[4 * h + 2] = GATE(g.v1); VZ[4 * h + 3] = GATE(g.v2);
         }
 #pragma nounroll
         for (int i = 0; i < KEYS; ++i) {
             const int kh = (h0 + i) / GDN_REP; const bool keeps = h0 + i == kh * GDN_REP;
-            const float128 q = conv(qkvz, conv_w, cs, kept, from, into, kh, keeps), k = conv(qkvz, conv_w, cs, kept, from, into, GDN_HK + kh, keeps);
+            const float128 q = conv(qkvz, CHS_ARG conv_w, cs, kept, from, into, kh, keeps), k = conv(qkvz, CHS_ARG conv_w, cs, kept, from, into, GDN_HK + kh, keeps);
             QK[4 * i] = q.v1; QK[4 * i + 1] = q.v2; QK[4 * i + 2] = k.v1; QK[4 * i + 3] = k.v2;
         }
         const float128 f = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(zero, ba));

@@ -326,16 +326,18 @@ pub(super) fn lower_product(
                 let block = sub(b, 2 * width * columns * i as u64, 2 * width * columns)?;
                 let c = exact(tensor(sum)?, 4 * rows * columns)?;
                 plans.push(
-                    Fp32Gemm::new(
-                        m,
-                        k,
-                        n,
-                        BLayout::Kn,
-                        bf16(a, k),
-                        bf16(block, n),
-                        Fp32Matrix::new(c.address(), c.bytes(), n),
-                    )
-                    .map_err(|e| e.to_string())?,
+                    crate::engine::direct_dense::preserve_qualified_short_rows(
+                        Fp32Gemm::new(
+                            m,
+                            k,
+                            n,
+                            BLayout::Kn,
+                            bf16(a, k),
+                            bf16(block, n),
+                            Fp32Matrix::new(c.address(), c.bytes(), n),
+                        )
+                        .map_err(|e| e.to_string())?,
+                    ),
                 );
             }
             Fp32Batch::new(&plans).map_err(|e| e.to_string())?;

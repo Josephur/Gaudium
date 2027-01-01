@@ -1,6 +1,7 @@
 // Unit tests of the NIC-core readouts' state (no DOM): node --test ui/test/
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { insightTabs, shownTab, insightOffered, insightWanted, anyInsight, optionsOff, observatoryUnavailable, decodeHeat, applyInsight, chunkRange, minimapGrid, chunkAt, radarSnapshot, TRAIL_KEEP, heatAlpha,
   probeValue, probeShare, yesStrength, mindSnapshot, mindView, tokenLabel, MIND_KEEP } from '../js/lib/insight.js';
 import { buildBody } from '../js/lib/api.js';
@@ -33,6 +34,14 @@ test('a model loaded without a feature the server runs for others says why, and 
   assert.equal(both.radar, true);
   assert.equal(both.mind, null);
   assert.deepEqual(both.unavailable, [{ feature: 'Mind reader', why: '--mind-reader: the probes are for another model' }]);
+  // per-model mind reader turned off at start or on the model page shows its reason without asking for readouts
+  for (const why of ['turned off for this model (--mind-reader <model id>=off)', 'turned off for this model']) {
+    const offProps = { insight: { request_field: 'gaudium_insight', decided: false, radar: { enabled: false }, mind_reader: { enabled: false, unavailable: why }, steer: { enabled: false } } };
+    const offOffered = insightOffered(offProps);
+    assert.equal(anyInsight(offOffered), false);
+    assert.equal(insightWanted(offProps, {}), false);
+    assert.deepEqual(offOffered.unavailable, [{ feature: 'Mind reader', why }]);
+  }
   // multi-card Rule 8 options_off surfaces Observatory and other disabled NIC-core flags with their reason
   const multi = {
     insight: {
@@ -44,7 +53,7 @@ test('a model loaded without a feature the server runs for others says why, and 
     },
     options_off: [
       { flag: '--observatory', why: '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models' },
-      { flag: '--flight-recorder-nic', why: '--flight-recorder-nic uses ARC 47, reserved for inter-card exchanges on 4-card models' },
+      { flag: '--direct-nic', why: '--direct-nic uses ARC 47, reserved for inter-card exchanges on 4-card models' },
     ],
   };
   assert.equal(observatoryUnavailable(multi), '--observatory uses ARC 49, reserved for inter-card exchanges on 4-card models');
@@ -276,4 +285,9 @@ test('the name of every feature that can be missing has a tab', () => {
   const off = { enabled: false, unavailable: 'x' };
   const offered = insightOffered({ insight: { radar: off, mind_reader: off, steer: off }, options_off: [{ flag: '--observatory', why: 'x' }] });
   assert.deepEqual(insightTabs({ offered }).map((t) => t.title), offered.unavailable.map((u) => u.feature));
+});
+
+test('no tab of the live view is hidden past the edge', () => {
+  const css = readFileSync(new URL('../css/app.css', import.meta.url), 'utf8');
+  assert.match(css, /\.insight-tabs \{ flex-wrap: wrap;/, 'its scroll bar is hidden, so a row that does not wrap hides tabs without a sign');
 });

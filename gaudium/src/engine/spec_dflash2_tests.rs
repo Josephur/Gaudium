@@ -4,7 +4,7 @@ use crate::engine::shared::drafts::dspine::tests::target_27b;
 use crate::engine::shared::drafts::dflash2::tests::*;
 use crate::engine::shared::drafts::dflash2::*;
 use crate::safetensors::SafetensorsStore;
-use crate::synapse::graph::GraphBuilder;
+use crate::graph::GraphBuilder;
 use super::dflash2_step::{build_step_graph, build_step_graph_as};
 
 #[test]

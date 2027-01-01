@@ -1,8 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod Hostmem ⦃this_target : ThisTarget⦄ where
 from Rattle.gaudium_rt.crate.given use
-    hostmem-admission-peak-given
-from RattleGenerated.Prelude use Some, false, length, true, ℕ, ◌+◌, ◌<◌, ◌≤◌, ◌≡◌
+    hostmem-admission-peak-given, hostmem-free_blocks-allowed-given, hostmem-free_blocks-counts-given,
+    hostmem-free_blocks-find-given, hostmem-free_blocks-list-given, hostmem-free_blocks-nodes-given,
+    hostmem-free_blocks-order_of-given, hostmem-free_blocks-range_with-given, hostmem-free_blocks-stands_at-given,
+    hostmem-free_blocks-total-given, hostmem-free_blocks-word-given
+from Rattle.gaudium_rt.types use hostmem-free_blocks-LIST, hostmem-free_blocks-NORMAL
+from RattleGenerated.Prelude use Some, false, length, true, ℕ, ◌+◌, ◌-◌, ◌*◌, ◌^◌, ◌<◌, ◌≤◌, ◌≡◌, ◌≢◌, ◌⊎◌
 from native.List use get_elem?
 
 -- Through index `i`: `kept` never exceeds `best.bytes`, `best.stage` is valid when `found`,
@@ -22,4 +26,73 @@ hostmem-admission-peak = record {
       (s.keeps + s.scratch ≤ 18446744073709551615 → s.keeps + s.scratch ≤ now.best.bytes) ×
       (18446744073709551615 < s.keeps + s.scratch → now.best.bytes ≡ 18446744073709551615) ×
       (now.best.found ≡ true → at < now.best.stage → s.keeps + s.scratch < now.best.bytes));
+}
+
+-- `size` is a page doubled `order` times, and with fewer doublings it was too small.
+abbrev pub hostmem-free_blocks-order_of {𝓁} : hostmem-free_blocks-order_of-given {𝓁, _}
+hostmem-free_blocks-order_of = record {
+  loop-size = λ now. (0 < now.args.page) × (now.size ≡ now.args.page * 2 ^ now.order) × (now.order ≤ 21) ×
+    ((less : ℕ) → less < now.order → now.args.page * 2 ^ less < 2097152);
+}
+
+abbrev pub hostmem-free_blocks-stands_at {𝓁} : hostmem-free_blocks-stands_at-given {𝓁, _}
+hostmem-free_blocks-stands_at = record {
+  loop-i = λ now. (now.i ≤ length now.word.now) ×
+    ((i : ℕ) → i < now.i → get_elem? now.text.now (now.at + i) ≡ get_elem? now.word.now i);
+}
+
+-- Only spaces before the word, and none in it.
+abbrev pub hostmem-free_blocks-word {𝓁} : hostmem-free_blocks-word-given {𝓁, _}
+hostmem-free_blocks-word = record {
+  loop-start = λ now. (now.from ≤ now.start) × (now.start ≤ now.end) ×
+    ((at : ℕ) → (byte : ℕ) → now.from ≤ at → at < now.start → get_elem? now.text.now at ≡ Some byte → (byte ≡ 32) ⊎ (byte ≡ 9));
+  loop-stop = λ now. (now.start ≤ now.stop) × (now.stop ≤ now.end) ×
+    ((at : ℕ) → (byte : ℕ) → now.start ≤ at → at < now.stop → get_elem? now.text.now at ≡ Some byte → (byte ≢ 32) × (byte ≢ 9));
+}
+
+abbrev pub hostmem-free_blocks-find {𝓁} : hostmem-free_blocks-find-given {𝓁, _}
+hostmem-free_blocks-find = record {
+  loop-at = λ now. (now.from ≤ now.at) × (now.at ≤ now.end) ×
+    ((at : ℕ) → now.from ≤ at → at < now.at → get_elem? now.text.now at ≢ Some now.byte);
+}
+
+abbrev pub hostmem-free_blocks-list {𝓁} : hostmem-free_blocks-list-given {𝓁, _}
+hostmem-free_blocks-list = record {
+  loop-one = λ now. (now.at ≤ now.end) × (now.count ≤ length now.out.old) × (length now.out.old ≡ length now.args.out.old);
+}
+
+-- No line that begins before this turn's is the list.
+abbrev pub hostmem-free_blocks-allowed {𝓁} : hostmem-free_blocks-allowed-given {𝓁, _}
+hostmem-free_blocks-allowed = record {
+  loop-at = λ now. (now.at ≤ length now.status.now) ×
+    ((at : ℕ) → at < now.at → ((at ≡ 0) ⊎ ((0 < at) × (get_elem? now.status.now (at - 1) ≡ Some 10))) →
+      ((i : ℕ) → i < 18 → get_elem? now.status.now (at + i) ≡ get_elem? hostmem-free_blocks-LIST i) → ⊥);
+}
+
+abbrev pub hostmem-free_blocks-range_with {𝓁} : hostmem-free_blocks-range_with-given {𝓁, _}
+hostmem-free_blocks-range_with = record {
+  loop-i = λ now. (now.i ≤ length now.ranges.now) ×
+    ((i : ℕ) → (r : _) → i < now.i → get_elem? now.ranges.now i ≡ Some r → (now.node < r.first) ⊎ (r.last < now.node));
+}
+
+abbrev pub hostmem-free_blocks-counts {𝓁} : hostmem-free_blocks-counts-given {𝓁, _}
+hostmem-free_blocks-counts = record {
+  loop-next = λ now. now.at ≤ now.end;
+}
+
+-- Every node written so far stands at a `Normal` of the text, and a range of the list has it.
+abbrev pub hostmem-free_blocks-nodes {𝓁} : hostmem-free_blocks-nodes-given {𝓁, _}
+hostmem-free_blocks-nodes = record {
+  loop-at = λ now. (now.at ≤ length now.text.now) × (now.count ≤ length now.out.old) × (length now.out.old ≡ length now.args.out.old) ×
+    ((at : ℕ) → (node : _) → at < now.count → get_elem? now.out.old at ≡ Some node →
+      ((i : ℕ) → i < 6 → get_elem? now.text.now (node.zone + i) ≡ get_elem? hostmem-free_blocks-NORMAL i) ×
+      (now.every ≡ false → (node.range < length now.ranges.now) ×
+        ((r : _) → get_elem? now.ranges.now node.range ≡ Some r → (r.first ≤ node.node) × (node.node ≤ r.last))));
+}
+
+abbrev pub hostmem-free_blocks-total {𝓁} : hostmem-free_blocks-total-given {𝓁, _}
+hostmem-free_blocks-total = record {
+  loop-i = λ now. (now.i ≤ length now.nodes.now) ×
+    (now.sum ≡ 0 → (at : ℕ) → (node : _) → at < now.i → get_elem? now.nodes.now at ≡ Some node → node.blocks ≡ 0) ×
+    (((at : ℕ) → (node : _) → get_elem? now.nodes.now at ≡ Some node → node.blocks ≡ 0) → now.sum ≡ 0);
 }

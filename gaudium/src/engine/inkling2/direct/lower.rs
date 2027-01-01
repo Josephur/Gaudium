@@ -294,6 +294,28 @@ pub(crate) struct Lowered {
     pub transposed: BTreeMap<String, [u64; 2]>,
 }
 
+impl Lowered {
+    /// This graph and `next` behind it as one: a program of both needs no launch between them. What `next`
+    /// reads of this one goes through persistent buffers, whose bytes order the operations ([`super::bind::edges`]).
+    // TODO(proof #1217): every operand of next names the buffer it named, and no operation of next
+    // comes before one of this graph.
+    pub(crate) fn then(mut self, next: Self) -> Result<Self, String> {
+        let (buffers, ops) = (self.buffers.len(), self.ops.len());
+        self.buffers.extend(next.buffers);
+        self.ops.extend(next.ops.into_iter().map(|mut op| {
+            op.inputs.iter_mut().chain(&mut op.outputs).for_each(|v| v.buffer += buffers);
+            op
+        }));
+        self.control.extend(next.control.into_iter().map(|(a, b)| (a + ops, b + ops)));
+        for (name, dims) in next.transposed {
+            if self.transposed.insert(name.clone(), dims).is_some_and(|d| d != dims) {
+                return Err(format!("{name} is stored transposed in two shapes"));
+            }
+        }
+        Ok(self)
+    }
+}
+
 fn words(bytes: &[u8]) -> Vec<u32> {
     bytes
         .chunks(4)
@@ -726,7 +748,8 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
                     let y = y.subspan(out * c0, y.bytes() - out * c0).map_err(|e| e.to_string())?;
                     Ok(if p.f32_out {
                         let y = Fp32Matrix::new(y.address(), y.bytes(), p.n);
-                        Operation::Fp32(Fp32Gemm::new(r, kk, nn, p.b, bf(x, kk), bf(w, pitch_b), y).map_err(e)?)
+                        let g = Fp32Gemm::new(r, kk, nn, p.b, bf(x, kk), bf(w, pitch_b), y).map_err(e)?;
+                        Operation::Fp32(direct_dense::preserve_qualified_short_rows(g))
                     } else {
                         if p.b != BLayout::Kn {
                             return Err(format!("{p:?}: a BF16 product takes B as [K, N]"));

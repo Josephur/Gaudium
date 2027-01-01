@@ -3,11 +3,12 @@
 //! The private Rapid binary uses the engine's normal Direct worker per rank.
 mod group;
 mod live;
+mod live_wire;
 mod rank;
 use super::super::placement::{arena_budget, check_chain_scratch, plan_direct, CardStagePlan};
 use crate::engine::fp8_graph::WeightPrecision;
 use crate::engine::nemochonk::cards::prefill_cache::PrefillOptions;
-use crate::engine::nemochonk::cards::stage_loader::{MeasuredLoad, StageBalance, BF16_JOIN_ENV};
+use crate::engine::nemochonk::cards::stage_loader::{MeasuredLoad, NamedParts, StageBalance, BF16_JOIN_ENV};
 use crate::engine::nemochonk::runtime::engine::{arena_tile_rows, resolve_prefill_tile_policy};
 use crate::engine::nemochonk::runtime::scheduler::SchedulerConfig;
 use crate::engine::nemochonk::spec::{IndexerCacheFormat, StatePlanOpts};
@@ -92,7 +93,7 @@ fn chain_room(spec: &NemoChonkSpec, a: &StageArenaPlan) -> Result<(), String> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct RequestedFormats {
     precision: Option<WeightPrecision>,
-    auto_layout: bool,
+    named: NamedParts,
     settings: FormatSettings,
     index: Option<IndexerCacheFormat>,
     bf16_join: Option<bool>,
@@ -128,34 +129,37 @@ fn parse_formats_file(raw: &str) -> Result<RequestedFormats, String> {
         }
         match key {
             "precision" => {
-                if val.eq_ignore_ascii_case("auto") {
-                    req.auto_layout = true;
-                    req.precision = Some(WeightPrecision::Auto);
+                req.precision = Some(if val == "auto" {
+                    WeightPrecision::Auto
                 } else {
-                    let parsed = WeightPrecision::parse(val).ok_or_else(|| {
-                        format!(
-                            "invalid precision {val:?} (auto, bf16, hybrid-moe-fp8, fp8, fp8-all)"
-                        )
-                    })?;
-                    req.precision = Some(parsed);
-                }
+                    WeightPrecision::parse(val).ok_or_else(|| format!("invalid precision {val:?}"))?
+                });
             }
             "experts" => {
-                if val.eq_ignore_ascii_case("file") || val.eq_ignore_ascii_case("bf16") {
-                    req.settings.moe_v2 = Some("0".into());
-                } else if val.eq_ignore_ascii_case("fp8-v2") {
-                    req.settings.moe_v2 = Some("1".into());
-                } else {
-                    return Err(format!(
-                        "experts must be file, bf16, or fp8-v2, not {val:?}"
-                    ));
-                }
+                let format = match val {
+                    "fp8-v2" => "fp8",
+                    other => other,
+                };
+                req.named.parts.set("--experts", format)?;
             }
-            "dense" => req.settings.dense = Some(val.to_owned()),
-            "mixers" => req.settings.mixers = Some(val.to_owned()),
+            "dense" => req.named.parts.set("--dense", val)?,
+            "mixers" | "recurrent" => {
+                if req.named.parts.recurrent.is_some() {
+                    return Err("duplicate recurrent format option".into());
+                }
+                req.named.parts.set("--recurrent", val)?;
+            }
+            "attention" => req.named.parts.set("--attention", val)?,
+            "latent" => req.named.parts.set("--latent", val)?,
             "mixers-bf16" => req.settings.mixers_bf16 = Some(val.to_owned()),
             "full-fp8" => req.settings.full_fp8 = Some(val.to_owned()),
-            "target-head" => req.settings.target_head = Some(val.to_owned()),
+            "target-head" => {
+                req.named.target_head_fp8 = Some(match val {
+                    "bf16" => false,
+                    "fp8" => true,
+                    _ => return Err(format!("target-head must be bf16 or fp8, not {val:?}")),
+                });
+            }
             "index" => {
                 if val.eq_ignore_ascii_case("bf16") {
                     req.index = Some(IndexerCacheFormat::Bf16);
@@ -213,11 +217,8 @@ fn parse_formats_file(raw: &str) -> Result<RequestedFormats, String> {
 fn resolve_formats_from(
     spec: &NemoChonkSpec,
     requested: Option<RequestedFormats>,
-    cards: usize,
-    reports: bool,
     env_settings: FormatSettings,
     env_join: Option<&str>,
-    require_env_join_match: bool,
 ) -> Result<RapidFormats, String> {
     let (formats, settings, index, bf16_join) = match requested {
         Some(mut req) => {
@@ -243,51 +244,19 @@ fn resolve_formats_from(
             if wants_fp8_mode && req.settings.draft_head.is_none() {
                 req.settings.draft_head = Some("0".into());
             }
-            let (formats, settings) = if req.auto_layout {
-                StageFormats::for_layout(
-                    spec,
-                    WeightPrecision::Auto,
-                    req.settings,
-                    cards,
-                    1,
-                    reports,
-                    req.bf16_join == Some(true),
-                )?
-            } else {
-                StageFormats::of_load(
-                    spec,
-                    req.precision.unwrap_or(WeightPrecision::Auto),
-                    req.settings,
-                )?
-            };
-            let join_str = req.bf16_join.map(|b| if b { "1" } else { "0" });
-            let _ = formats.bf16_join(join_str, false, None)?;
-            if require_env_join_match {
-                if let Some(want) = join_str {
-                    if env_join != Some(want) {
-                        return Err(format!(
-                            "bundle/formats sets bf16-join={want}, which requires {BF16_JOIN_ENV}={want} in the session environment"
-                        ));
-                    }
-                }
-            }
+            let (formats, settings) = StageFormats::of_named(
+                spec, req.precision.unwrap_or(WeightPrecision::Auto), req.settings, &req.named,
+            )?;
             (formats, settings, req.index, req.bf16_join)
         }
         None => {
-            let join_requested = env_join == Some("1");
-            let (formats, settings) = StageFormats::for_layout(
-                spec,
-                WeightPrecision::Auto,
-                env_settings,
-                cards,
-                1,
-                reports,
-                join_requested,
+            let (formats, settings) = StageFormats::of_load(
+                spec, WeightPrecision::Auto, with_measured_experts(env_settings, env_join == Some("1")),
             )?;
-            let _ = formats.bf16_join(env_join, false, None)?;
             (formats, settings, None, None)
         }
     };
+    formats.bf16_join(bf16_join.map(join_word).or(env_join), false, None)?;
     if formats.lbf16_trunk || formats.lbf16_drafter {
         return Err(
             "lbf16-trunk and lbf16-drafter are not supported in Rapid; measure directly under AGENTS.md §5"
@@ -302,13 +271,14 @@ fn resolve_formats_from(
     })
 }
 
+pub(super) fn join_word(join: bool) -> &'static str {
+    if join { "1" } else { "0" }
+}
+
 pub(super) fn resolve_rapid_formats(
     spec: &NemoChonkSpec,
     root: &Path,
     kernels: &Path,
-    cards: usize,
-    reports: bool,
-    require_env_join_match: bool,
 ) -> Result<RapidFormats, String> {
     let raw = optional(&root.join("formats"), MAX_BASELINE)?;
     let requested = raw.as_deref().map(parse_formats_file).transpose()?;
@@ -316,11 +286,8 @@ pub(super) fn resolve_rapid_formats(
     let resolved = resolve_formats_from(
         spec,
         requested,
-        cards,
-        reports,
         FormatSettings::from_env(),
         env_join.as_deref(),
-        require_env_join_match,
     )?;
     if resolved.formats.lbf16_head {
         crate::engine::nemochonk::cards::lossless::authenticate(&resolved.formats, kernels)?;
@@ -397,7 +364,6 @@ impl Session {
         let live_mode = rounds == 0;
         let wait_max = if live_mode { 900 } else { 120 };
         if !(1..=group::MAX_CARDS).contains(&cards)
-            || (live_mode && cards != 1)
             || (!live_mode && !(1..=group::MAX_ROUNDS).contains(&rounds))
             || !(2..=20).contains(&samples)
             || (live_mode && wait == 0)
@@ -596,12 +562,12 @@ impl group::Rounds for Replay<'_> {
 }
 
 thread_local! {
-    pub(super) static HANDED: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+    pub(super) static HANDED: RefCell<Option<(String, u64, Option<bool>)>> = const { RefCell::new(None) };
 }
 
 /// What the start of a worker group passes to every worker: the bundle and the session reserve.
 // TODO(proof #1217): no worker of this binary is spawned without the bundle and reserve of one coordinator call.
-pub(super) fn handed() -> Result<(String, u64), String> {
+pub(super) fn handed() -> Result<(String, u64, Option<bool>), String> {
     HANDED
         .take()
         .ok_or_else(|| {
@@ -808,12 +774,14 @@ pub(super) fn preflight(
     if let Some(j) = run.bf16_join {
         words.push(format!("bf16-join={}", u8::from(j)));
     }
-    // The engine by itself gives such a load its wide command area and wider prompt tiles
-    // (`direct_owner::nemo_area`: one lane on one card, in the formats and up to the context they
-    // were measured with). This runner keeps the common area, so its control is then the program
-    // of the engine with that area switched off, and the report has to say so.
-    // TODO(proof #1217): a load the engine would serve from its wide command area is never reported as the served program.
-    let wide = run.cards == 1
+    // On one card (`wide_tiles_measured`), the engine serves this exact non-MTP K=0 load from its
+    // wide command area (`served=wide-tiles`). On four-card Flash, Rapid runs the K=0 trunk without
+    // MTP (which the engine itself also runs in the 128 MiB common command area), while served
+    // single-lane Flash with active built-in MTP and a full FP8 draft head uses the wide command
+    // area (`served=flash-mtp-wide-tiles`); the report distinguishes both explicitly.
+    // TODO(proof #1217): `served=wide-tiles` is emitted only when this exact non-MTP load would
+    // itself be served from the wide command area; four-card Flash notes its MTP+FP8-head wide route separately.
+    let one_card_wide = run.cards == 1
         && formats.wide_tiles_measured(
             run.kv == KvCacheFormat::Bf16,
             MeasuredLoad {
@@ -821,12 +789,25 @@ pub(super) fn preflight(
                 checkpoints: false,
             },
         );
+    let flash_mtp_wide = run.cards == 4
+        && run.kv == KvCacheFormat::Bf16
+        && run.context <= crate::engine::nemochonk::runtime::engine::NEMOCHONK_MAX_CTX
+        && spec.mtp.is_some()
+        && [state.indexer_format, state.mtp_indexer_format]
+            == [crate::engine::nemochonk::spec::IndexerCacheFormat::Fp8Group128; 2]
+        && formats.flash_v2_hybrid_measured(spec, false);
+    let served_tag = if one_card_wide {
+        "\tserved=wide-tiles"
+    } else if flash_mtp_wide {
+        "\tserved=flash-mtp-wide-tiles"
+    } else {
+        ""
+    };
     println!(
-        "RAPID\tformats\t{}\tkv={}\tindex={}{}",
+        "RAPID\tformats\t{}\tkv={}\tindex={}{served_tag}",
         words.join("\t"),
         run.kv.label(),
         state.indexer_format.label(),
-        if wide { "\tserved=wide-tiles" } else { "" }
     );
     let mut expected = Vec::new();
     let mut chain = Ok(());
@@ -911,6 +892,49 @@ pub(super) fn check_kernels(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// `settings` with the FP8 experts of the guide, unless one of them names the experts or joined BF16 experts were asked
+/// for (`join`). No other setting decides about the experts.
+fn with_measured_experts(mut settings: FormatSettings, join: bool) -> FormatSettings {
+    let named = settings.moe_v2.is_some() || settings.fp8.is_some() || settings.full_fp8.is_some();
+    if !named && !join {
+        settings.moe_v2 = Some("1".into());
+    }
+    settings
+}
+
+pub(super) fn probe_card_budgets(
+    cards: usize,
+    pci: &str,
+) -> Result<(Vec<String>, Vec<CardBudget>), String> {
+    let pcis = parse_pci_list(pci)?;
+    group::check_cards(
+        cards,
+        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
+    )?;
+    let resolved = resolve_pci_cards(&pcis)?;
+    let actual = resolved
+        .iter()
+        .map(|p| p.pci.canonical())
+        .collect::<Vec<_>>();
+    group::check_cards(cards, &actual)?;
+    let mut dram = u64::MAX;
+    for info in &resolved {
+        dram = info
+            .probe_hw()
+            .map(|p| p.dram_size_bytes)
+            .filter(|&x| x > 0)
+            .ok_or("HBM probe failed")?
+            .min(dram);
+    }
+    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
+    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
+    let budgets = resolved
+        .iter()
+        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
+        .collect();
+    Ok((actual, budgets))
+}
+
 fn command(args: &[String]) -> Result<(), String> {
     if args == ["kernels"] {
         for (file, pin) in program::pins() {
@@ -923,23 +947,7 @@ fn command(args: &[String]) -> Result<(), String> {
     };
     let (model, kernels) = (Path::new(model), Path::new(kernels));
     let spec = NemoChonkSpec::from_dir(model).map_err(|e| e.to_string())?;
-    // The formats of this load as the engine's own launcher resolves them, with what it chooses
-    // by itself for the layout. An off-card check plans for the report firmware every Rapid job loads.
-    // TODO(proof #1217): coordinator and workers resolve one set of formats, the one the engine's launcher gives this layout.
-    let cards = text(&Path::new(root).join("session"), 256)?
-        .split_whitespace()
-        .nth(7)
-        .and_then(|c| c.parse::<usize>().ok())
-        .ok_or("invalid session. Regenerate with tools/rapid plan")?;
-    let reports = mode == "check" || g2cf_exec::runtime::dag_report_preflight().is_ok();
-    let rapid_formats = resolve_rapid_formats(
-        &spec,
-        Path::new(root),
-        kernels,
-        cards,
-        reports,
-        mode != "check",
-    )?;
+    let rapid_formats = resolve_rapid_formats(&spec, Path::new(root), kernels)?;
     let (formats, settings) = (rapid_formats.formats, rapid_formats.settings);
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels)?;
@@ -985,32 +993,7 @@ fn command(args: &[String]) -> Result<(), String> {
     run.queue = PathBuf::from(hook);
     run.available()?;
     run.gate("check")?;
-    let pcis = parse_pci_list(pci)?;
-    group::check_cards(
-        run.cards,
-        &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>(),
-    )?;
-    let resolved = resolve_pci_cards(&pcis)?;
-    let actual = resolved
-        .iter()
-        .map(|p| p.pci.canonical())
-        .collect::<Vec<_>>();
-    group::check_cards(run.cards, &actual)?;
-    let mut dram = u64::MAX;
-    for info in &resolved {
-        dram = info
-            .probe_hw()
-            .map(|p| p.dram_size_bytes)
-            .filter(|&x| x > 0)
-            .ok_or("HBM probe failed")?
-            .min(dram);
-    }
-    // The engine cuts the stages for the smallest card of the group, so the preflight does too.
-    // TODO(proof #1217): coordinator and workers plan from one capacity, so their stage boundaries agree.
-    let budgets = resolved
-        .iter()
-        .map(|info| CardBudget::from_dram_bytes(info.pci.clone(), dram, false))
-        .collect();
+    let (actual, budgets) = probe_card_budgets(run.cards, pci)?;
     let (expected, room) = preflight(&spec, &formats, &run, budgets)?;
     run.chain = room;
     admitted(&run, &rounds)?;
@@ -1039,12 +1022,14 @@ fn command(args: &[String]) -> Result<(), String> {
         settings,
         // Every load of this runner stays in the common command area, on the profile of its job.
         wide_profile: None,
+        preserve_sram_b: false,
+        flash_single_wide: false,
     };
     let clock = Instant::now();
     let root = run.root.canonicalize().map_err(|e| e.to_string())?;
     let opened = run.attempt(|s| {
         let root = root.to_str().ok_or("non-UTF8 bundle path")?.to_owned();
-        HANDED.set(Some((root, s.reserve.unwrap_or(u64::MAX))));
+        HANDED.set(Some((root, s.reserve.unwrap_or(u64::MAX), s.bf16_join)));
         live_worker::spawn_with_readers(&launch, &spec, None, None, None)
     });
     let (cluster, _) = opened.map_err(|e| run.refuse(e))?;
@@ -1139,46 +1124,46 @@ mod tests {
         // scored, picked, pinned_kernel, bound_kernel, handed, stage_arena, check_worker,
         // install and worker each have one caller. The dead-code check catches their loss.
         // Add them here if they gain a second caller.
+        // Identify each call by the start of its argument. Plain and Compact
+        // programs issue separately, so checking just the count can miss a
+        // duplicated hook in one branch and a missing hook in the other.
+        let issue = "rapid::issue(";
         let sites = [
             (
                 "prefill cache",
                 include_str!("../nemochonk/cards/prefill_cache/compile.rs"),
-                None,
+                issue,
+                &["order.issue("][..],
             ),
             (
                 "joined decode",
                 include_str!("../nemochonk/cards/decode_stage_join/compile.rs"),
-                None,
+                issue,
+                &["nodes)"][..],
             ),
             (
                 "wide MoE decode",
                 include_str!("../nemochonk/cards/decode_cache/wide_moe.rs"),
-                None,
+                issue,
+                &["if sched.is_v2()", "wired)"][..],
             ),
             (
                 "chained prefill",
                 include_str!("../nemochonk/cards/direct_stage/prefill_chain.rs"),
-                None,
+                issue,
+                &["wired)", "match priority"][..],
             ),
             (
                 "stage open",
                 include_str!("../nemochonk/cards/direct_stage/backend/open.rs"),
-                Some(["\"schedule\",", "\"prewarm\","]),
+                "rapid::opened(",
+                &["\"schedule\",", "\"prewarm\","][..],
             ),
         ];
-        for (site, source, open_settings) in sites {
-            let hook = if open_settings.is_some() {
-                "rapid::opened("
-            } else {
-                "rapid::issue("
-            };
+        for (site, source, hook, expected) in sites {
             let calls: Vec<_> = source.match_indices(hook).collect();
-            assert_eq!(
-                calls.len(),
-                open_settings.map_or(1, |settings| settings.len()),
-                "{site}: {hook}"
-            );
-            for (index, (at, _)) in calls.into_iter().enumerate() {
+            assert_eq!(calls.len(), expected.len(), "{site}: {hook}");
+            for ((at, _), &prefix) in calls.into_iter().zip(expected) {
                 let (previous, statement) = source[..at].rsplit_once('\n').unwrap();
                 assert!(
                     !statement.trim_start().starts_with("//"),
@@ -1189,14 +1174,8 @@ mod tests {
                     Some(r#"#[cfg(feature = "rapid-stage")]"#),
                     "{site}: {hook} needs its feature gate"
                 );
-                if let Some(settings) = open_settings {
-                    let args = source[at + hook.len()..].trim_start();
-                    assert!(
-                        args.starts_with(settings[index]),
-                        "{site}: expected {}",
-                        settings[index]
-                    );
-                }
+                let args = source[at + hook.len()..].trim_start();
+                assert!(args.starts_with(prefix), "{site}: expected {hook}{prefix}");
             }
         }
     }
@@ -1244,6 +1223,38 @@ mod tests {
         assert!(read.is_empty());
     }
 
+    /// Of all settings of a load, the three that name the experts decide about them. Each other one, on or off, is kept
+    /// and leaves the FP8 experts of the guide alone.
+    #[test]
+    fn only_a_setting_that_names_the_experts_decides_about_them() {
+        use super::{with_measured_experts, FormatSettings, StageFormats};
+        use crate::engine::nemochonk::cards::stage_loader::{FP8_MODE_ENV, FULL_FP8_ENV, MOE_V2_ENV};
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        let set = |name: &str, value: &str| FormatSettings::from_fields(FormatSettings::NAMES.map(|n| if n == name { value.to_owned() } else { String::new() }));
+        let experts = |s: &FormatSettings| StageFormats::resolve(&spec, s.vars()).map(|f| f.v2_experts);
+        let measured = with_measured_experts(FormatSettings::default(), false);
+        assert_eq!((measured.clone(), experts(&measured)), (set(MOE_V2_ENV, "1"), Ok(true)));
+        assert_eq!(with_measured_experts(FormatSettings::default(), true), FormatSettings::default(), "joined BF16 experts");
+        for name in FormatSettings::NAMES {
+            for value in ["0", "1", "bf16", "fp8"] {
+                let own = set(name, value);
+                let with = with_measured_experts(own.clone(), false);
+                if [MOE_V2_ENV, FP8_MODE_ENV, FULL_FP8_ENV].contains(&name) {
+                    assert_eq!(with, own, "{name}={value} names the experts");
+                    continue;
+                }
+                assert_eq!(with, FormatSettings { moe_v2: Some("1".into()), ..own }, "{name}={value}");
+                // (a value that this setting does not take, or packed weights beside FP8 experts, is refused with a reason)
+                if let Ok(fp8) = experts(&with) {
+                    assert!(fp8, "{name}={value}");
+                }
+            }
+        }
+        for (name, value) in [("GAUDIUM_NEMO_LBF16_DRAFTER", "0"), ("GAUDIUM_DRAFT_SHORTLIST", "0"), ("GAUDIUM_NEMO_DRAFTER_LAYERS", "bf16"), ("GAUDIUM_NEMO_MTP_MOE_V2", "0"), ("GAUDIUM_NEMO_DENSE", "bf16")] {
+            assert_eq!(experts(&with_measured_experts(set(name, value), false)), Ok(true), "{name}={value}");
+        }
+    }
+
     #[test]
     fn card_worker_exit_keeps_clean_drain_after_sigterm() {
         assert_eq!(finish_card_worker(Ok(()), Ok(())), Ok(()));
@@ -1259,6 +1270,18 @@ mod tests {
             finish_card_worker(Err("drain failed".into()), Err("signal restore failed")),
             Err("drain failed (signal restore failed)".into())
         );
+    }
+
+    #[test]
+    fn no_bundle_keeps_the_explicit_expert_format_with_shortlist_off() {
+        use super::{resolve_formats_from, FormatSettings};
+        let spec = crate::engine::nemochonk::spec::tests::nano_spec_for_tests();
+        for (expert, fp8) in [("0", false), ("1", true)] {
+            let settings = FormatSettings { moe_v2: Some(expert.into()), draft_head: Some("0".into()), ..FormatSettings::default() };
+            let load = resolve_formats_from(&spec, None, settings.clone(), None).unwrap();
+            assert_eq!(load.formats.v2_experts, fp8);
+            assert_eq!(load.settings, settings);
+        }
     }
 
     #[test]
@@ -1280,11 +1303,8 @@ mod tests {
         let resolved = resolve_formats_from(
             &spec,
             Some(req),
-            1,
-            true,
             FormatSettings::default(),
             None,
-            false,
         )
         .unwrap();
         assert!(!resolved.formats.v2_experts);
@@ -1302,16 +1322,13 @@ mod tests {
         assert!(summary.iter().any(|(k, v)| *k == "experts" && v == "file"));
         assert!(summary.iter().any(|(k, v)| *k == "index" && v == "bf16"));
 
-        // Per-part experts=bf16 alias also yields file experts without auto-FP8.
-        let req = parse_formats_file("experts=bf16\ndense=fp8\n").unwrap();
+        // Named file experts stay in file format beside FP8 dense weights.
+        let req = parse_formats_file("experts=file\ndense=fp8\n").unwrap();
         let resolved = resolve_formats_from(
             &spec,
             Some(req),
-            1,
-            true,
             FormatSettings::default(),
             None,
-            false,
         )
         .unwrap();
         assert!(!resolved.formats.v2_experts);
@@ -1322,11 +1339,8 @@ mod tests {
         let fp8 = resolve_formats_from(
             &spec,
             Some(req),
-            1,
-            true,
             FormatSettings::default(),
             None,
-            false,
         )
         .unwrap();
         assert!(fp8.formats.v2_experts);
@@ -1339,11 +1353,8 @@ mod tests {
         let full = resolve_formats_from(
             &spec,
             Some(req),
-            1,
-            true,
             FormatSettings::default(),
             None,
-            false,
         )
         .unwrap();
         assert!(full.formats.full_fp8 && full.formats.v2_experts);
@@ -1351,32 +1362,26 @@ mod tests {
         assert_eq!(full.formats.moe_latent, DensePrecision::Fp8);
         assert_eq!(full.formats.draft_head.resident_fp8_vocab, 0);
 
-        // Explicit auto opts back into layout automatic V2 experts on 1-card Nano.
+        // Explicit auto uses the checkpoint default.
         let req = parse_formats_file("precision=auto\n").unwrap();
         let auto = resolve_formats_from(
             &spec,
             Some(req),
-            1,
-            true,
             FormatSettings::default(),
             None,
-            false,
         )
         .unwrap();
-        assert!(auto.formats.v2_experts);
+        assert!(!auto.formats.v2_experts);
 
-        // Contradictions, drafter options, and lbf16-trunk are all refused cleanly.
+        // A named expert format overrides the bundle precision preset.
         let bad = parse_formats_file("precision=bf16\nexperts=fp8-v2\n").unwrap();
         assert!(resolve_formats_from(
             &spec,
             Some(bad),
-            1,
-            true,
             FormatSettings::default(),
             None,
-            false
         )
-        .is_err());
+        .unwrap().formats.v2_experts);
         for bad_line in [
             "draft-head=full-fp8\n",
             "drafter-layers=fp8\n",
@@ -1394,39 +1399,11 @@ mod tests {
                 "expected refusal for {bad_line:?}"
             );
         }
-        // bf16-join=1 with fp8-v2 is refused; bf16-join=0 requires matching env on card open.
         let join_fp8 = parse_formats_file("experts=fp8-v2\nbf16-join=1\n").unwrap();
-        assert!(resolve_formats_from(
-            &spec,
-            Some(join_fp8),
-            1,
-            true,
-            FormatSettings::default(),
-            Some("1"),
-            false
-        )
-        .is_err());
+        assert!(resolve_formats_from(&spec, Some(join_fp8), FormatSettings::default(), None).is_err());
         let join_bf16 = parse_formats_file("precision=bf16\nbf16-join=0\n").unwrap();
-        assert!(resolve_formats_from(
-            &spec,
-            Some(join_bf16.clone()),
-            1,
-            true,
-            FormatSettings::default(),
-            None,
-            true
-        )
-        .is_err());
-        assert!(resolve_formats_from(
-            &spec,
-            Some(join_bf16),
-            1,
-            true,
-            FormatSettings::default(),
-            Some("0"),
-            true
-        )
-        .is_ok());
+        let own = resolve_formats_from(&spec, Some(join_bf16), FormatSettings::default(), Some("1")).unwrap();
+        assert_eq!(own.bf16_join, Some(false));
 
         // stage_arena admits BF16 file experts and chain_room refuses chaining without V2 FP8 experts.
         let state = spec

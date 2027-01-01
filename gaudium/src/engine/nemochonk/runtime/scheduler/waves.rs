@@ -102,7 +102,7 @@ impl Cohorts {
                     && cfg.builtin_mtp_depth > 0
                     && cfg.prompt_lookup_max == 0
                     && (!cfg.adaptive_depth
-                        || a.job.params.spec_k.or(a.job.params.force_draft_k).is_some())
+                        || a.fixed_drafts())
                     && a.spec_enabled()
                     && a.pending_drafts.is_none()
                     && a.draft_capacity(cfg.max_ctx) > 0
@@ -204,12 +204,16 @@ impl Cohorts {
         stages: usize,
     ) -> Option<Self> {
         let mut prior = [0u16; u16::BITS as usize];
+        // Include in-flight and pending-draft lanes. The ready draft mask alone
+        // can be empty during verification. Wider verifies cost more preparation.
+        let mut ordinary = true;
         for (i, a) in lanes.iter().enumerate() {
             if let Some(a) = a {
+                ordinary &= !a.spec_enabled();
                 prior[i] = a.grouped;
             }
         }
-        Self::partition_sticky_masks(&prior, live, ready, draft, stages)
+        Self::partition_sticky_masks(&prior, live, ready, draft, stages, ordinary)
     }
 
     fn partition_sticky_masks(
@@ -218,12 +222,14 @@ impl Cohorts {
         ready: u16,
         draft: u16,
         stages: usize,
+        ordinary: bool,
     ) -> Option<Self> {
         if live.count_ones() < 2 {
             return None;
         }
         let mut out = Self::empty();
         let mut used = 0usize;
+        let mut leaders = 0u16;
         let mut seen = 0u16;
         for (i, &mask) in prior.iter().enumerate() {
             let bit = 1u16 << i;
@@ -244,11 +250,39 @@ impl Cohorts {
                 m &= m - 1;
             }
             if agreed {
-                out.admit(mask, ready, draft);
+                if ordinary {
+                    leaders |= bit;
+                } else {
+                    out.admit(mask, ready, draft);
+                }
                 live &= !mask;
                 seen |= mask;
                 used += 1;
             }
+        }
+        // Staggered prompt completions can leave a pipeline permanently full
+        // of pairs. Join whole cohorts only when we can spare a wave. Reapply
+        // readiness to the union so a busy member cannot be issued twice.
+        // TODO(proof #1217): unions preserve disjoint coverage and the width
+        // bound, and never reduce the number of intact waves below stages.
+        while leaders != 0 {
+            let first = leaders.trailing_zeros() as usize;
+            leaders &= leaders - 1;
+            let mut mask = prior[first];
+            if used > stages && mask.count_ones() as usize <= PACKED_MAX_LANES / 2 {
+                let mut peers = leaders;
+                while peers != 0 {
+                    let peer = peers.trailing_zeros() as usize;
+                    if (mask | prior[peer]).count_ones() as usize <= PACKED_MAX_LANES {
+                        mask |= prior[peer];
+                        leaders &= !(1 << peer);
+                        used -= 1;
+                        break;
+                    }
+                    peers &= peers - 1;
+                }
+            }
+            out.admit(mask, ready, draft);
         }
         out.balance(live, ready, draft, stages.saturating_sub(used).max(1));
         Some(out)
@@ -546,21 +580,47 @@ mod tests {
         };
         for (n, width) in [(8usize, 2usize), (16, 4)] {
             let mut live = ((1u32 << n) - 1) as u16;
-            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 4).unwrap());
+            let (init, prior) = collect(Cohorts::partition_sticky_masks(&[0; 16], live, live, 0, 4, true).unwrap());
             assert_eq!(init.len(), 4);
             assert!(init.iter().all(|m| m.count_ones() as usize == width));
             // Retire waves one by one: remaining intact waves never split.
             for retired in 0..3 {
                 live &= !init[retired];
-                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 4).unwrap());
+                let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, live, live, 0, 4, true).unwrap());
                 assert_eq!(kept, init[(retired + 1)..]);
             }
             // Retiring one member of wave 0 preserves waves 1..3 intact.
             let partial = (((1u32 << n) - 1) as u16) ^ 1;
-            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 4).unwrap());
+            let (kept, _) = collect(Cohorts::partition_sticky_masks(&prior, partial, partial, 0, 4, true).unwrap());
             assert_eq!(kept[0], init[0] ^ 1);
             assert_eq!(&kept[1..], &init[1..]);
         }
+    }
+
+    #[test]
+    fn staggered_pairs_join_without_reissuing_busy_lanes() {
+        let mut prior = [0; 16];
+        for n in 5..=16 {
+            let live = ((1u32 << n) - 1) as u16;
+            let plan = Cohorts::partition_sticky_masks(&prior, live, live, 0, 4, true).unwrap();
+            prior = plan.cohort_of;
+        }
+        let plan = Cohorts::partition_sticky_masks(&prior, u16::MAX, u16::MAX, 0, 4, true).unwrap();
+        assert_eq!(plan.eligible.count_ones(), 4);
+        assert!(plan.cohort_of.iter().all(|m| m.count_ones() == 4));
+
+        let pairs = std::array::from_fn(|i| 3u16 << (i & !1));
+        let pending = Cohorts::partition_sticky_masks(&pairs, 0xffff, 0xfffe, 0, 4, true).unwrap();
+        assert_eq!(pending.cohort_of[0], 0xf);
+        assert_eq!(pending.eligible & 0xf, 0);
+        assert_eq!(pending.groups[4], 0xf0);
+        for draft in [0, 0x30] {
+            let verify = Cohorts::partition_sticky_masks(&pairs, 0xffff, 0xffff, draft, 4, false).unwrap();
+            assert_eq!(verify.cohort_of, pairs);
+        }
+        assert_eq!(pending.cohort_of[4], 0xf0);
+        let drain = Cohorts::partition_sticky_masks(&pairs, 0xff, 0xff, 0, 4, true).unwrap();
+        assert_eq!(&drain.cohort_of[..8], &pairs[..8]);
     }
 
     #[test]

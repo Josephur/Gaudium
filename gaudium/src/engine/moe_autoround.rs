@@ -390,22 +390,24 @@ impl ArPlan {
 
         let mut hot = 0u64;
         let mut hot_rows = 0u64;
-        if allow_hot && budget_bytes > base_total && pass_rows > 0 {
-            if mp_pass_ok(k, pass_rows, crate::engine::moe_pack::MAX_PASS_IDS) == Some(true) {
-                if let Some(need) = mp_entries(k, pass_rows) {
-                    if let Some(slots) = ar_hot_slots(
-                        ar_layers,
-                        ne,
-                        eb,
-                        base_total,
-                        budget_bytes,
-                        need,
-                        crate::engine::moe_pack::MAX_HOT_TABLE,
-                    ) {
-                        if slots > 0 {
-                            hot = slots;
-                            hot_rows = pass_rows;
-                        }
+        if allow_hot
+            && budget_bytes > base_total
+            && pass_rows > 0
+            && mp_pass_ok(k, pass_rows, crate::engine::moe_pack::MAX_PASS_IDS) == Some(true)
+        {
+            if let Some(need) = mp_entries(k, pass_rows) {
+                if let Some(slots) = ar_hot_slots(
+                    ar_layers,
+                    ne,
+                    eb,
+                    base_total,
+                    budget_bytes,
+                    need,
+                    crate::engine::moe_pack::MAX_HOT_TABLE,
+                ) {
+                    if slots > 0 {
+                        hot = slots;
+                        hot_rows = pass_rows;
                     }
                 }
             }

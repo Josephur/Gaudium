@@ -262,6 +262,7 @@ pub fn translate(
         "coupled",
         "draft_trunc",
         "gaudium_method",
+        super::super::draft_tokens::FIELD,
         "gaudium_a2ui",
         "gaudium_return_tokens",
         "gaudium_loop_guard",

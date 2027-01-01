@@ -33,7 +33,6 @@
 use super::prefix_cache::{shared_rows, ImageId, PrefixCache};
 use super::*;
 use crate::prefix_park::Config;
-pub use crate::synapse::device::HbmCopyStats;
 use crate::decisions::{
     hc_piece_len, hc_ring_floor, hc_save_ok, pc_boundary, pc_grant_checked, pc_request_may_reuse,
     pk_is_free, pk_may_plan_layout, pk_may_read, pk_must_park,
@@ -45,6 +44,23 @@ use crate::decisions::{
 };
 
 pub use crate::engine::shared::park::{ParkPlan, ParkReport};
+
+/// What one copy between two places of the card's memory did.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HbmCopyStats {
+    /// On the network DMA engines (else ordinary device-to-device copies).
+    pub edma: bool,
+    pub bytes: u64,
+    pub ranges: u64,
+    pub commands: u64,
+    /// Draining the device's streams before the copy.
+    pub drain_s: f64,
+    /// Encoding and handing over the commands.
+    pub submit_s: f64,
+    /// Waiting for the copy to end.
+    pub wait_s: f64,
+    pub wall_s: f64,
+}
 
 /// The geometry of an engine's K/V rows, state and rings, as a load knows it before it
 /// allocates.
@@ -622,7 +638,6 @@ mod tests {
         Config {
             bytes: (gb * (1u64 << 30) as f64) as u64,
             rows,
-            copy: Default::default(),
         }
     }
 

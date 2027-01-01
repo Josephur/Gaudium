@@ -12,9 +12,9 @@ pub(crate) use super::lower::{STEER_DIR, STEER_DOSE, STEER_IN};
 use super::{draft, lower};
 use crate::engine::direct_steer::DOSE_CELL_BYTES;
 use crate::engine::inkling2::{
-    build_embed_graph_ir, build_final_graph_ir, build_head_graph_ir, is_hist_name, is_kv_name,
-    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph_ir,
-    try_build_lanes_step_graph, try_build_step_graph_ir, IkDims, CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
+    build_embed_graph, build_final_graph, build_head_graph, is_hist_name, is_kv_name,
+    is_prefill_special, is_weight_name, source_buffers_keep, split_name, try_build_app_graph,
+    try_build_lanes_step_graph, try_build_step_graph, IkDims, CURSOR_BYTES, IK_CHUNK, PF_DUMMIES,
 };
 use crate::engine::direct_experts::pieces;
 use crate::engine::direct_lanes::LaneKeep;
@@ -382,10 +382,10 @@ fn prompt_shapes(d: &IkDims, tile: u64, max_ctx: u64) -> Vec<(u64, u64)> {
 /// The prompt graphs of a tile: embedding, the final mix, the head and every application kind of
 /// [`prompt_shapes`].
 fn prompt_graphs(d: &IkDims, tile: u64, max_ctx: u64) -> Result<Vec<GraphBuilder>, String> {
-    let mut g = vec![build_embed_graph_ir(d, tile, &[]), build_final_graph_ir(d, tile, &[]), build_head_graph_ir(d, &[])];
+    let mut g = vec![build_embed_graph(d, tile, &[]), build_final_graph(d, tile, &[]), build_head_graph(d, &[])];
     for (t, nch) in prompt_shapes(d, tile, max_ctx) {
         for kind in d.kinds() {
-            g.push(try_build_app_graph_ir(d, kind, t, max_ctx, nch, &[])?);
+            g.push(try_build_app_graph(d, kind, t, max_ctx, nch, &[])?);
         }
     }
     Ok(g)
@@ -516,7 +516,7 @@ fn step_private<'a>(d: &'a IkDims, p: &'a Plan) -> impl Fn(&str) -> bool + 'a {
 /// The step of `t` rows that a lane of load `p` takes alone over `nch` chunks of its context. A load that
 /// steers has its `gaudium_steer` projection behind the application.
 pub(crate) fn lane_lower(d: &IkDims, p: &Plan, nch: u64, t: u64) -> Result<lower::Lowered, String> {
-    let g = try_build_step_graph_ir(d, p.max_ctx, nch, t, &[])?;
+    let g = try_build_step_graph(d, p.max_ctx, nch, t, &[])?;
     if p.taps.every {
         return step_lower_steered(&g, p.steer_app, d.hid);
     }
@@ -552,8 +552,13 @@ pub(crate) fn steps_scratch(d: &IkDims, p: &Plan) -> Result<u64, String> {
     let block = d.drafter.as_ref().map_or(1, |c| c.block);
     let mut steps: Vec<(u64, usize, u64)> = own.iter().flat_map(|&nch| lane_rows(d).map(move |t| (nch, 1, t))).collect();
     steps.extend(shared.iter().flat_map(|&nch| shared_shapes(p.lanes, block).map(move |(n, t)| (nch, n, t))));
+    let drafter = super::draft::geom(d, p.max_ctx, p.tile)?;
     let need = |&(nch, n, t): &(u64, usize, u64)| -> Result<u64, String> {
-        let l = if n == 1 { lane_lower(d, p, nch, t)? } else { lanes_lower(d, p, nch, t, n)? };
+        let l = match &drafter {
+            _ if n > 1 => lanes_lower(d, p, nch, t, n)?,
+            Some(g) => super::draft::step(g, d, p, nch, t)?,
+            None => lane_lower(d, p, nch, t)?,
+        };
         Ok(bind::scratch(&l)?.1)
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -854,7 +859,7 @@ mod tests {
         // What the applications of `t` rows over 1, 2, .. chunks need, whole or in halves.
         let needs = |fp8: bool, t: u64, halves: bool| -> Vec<u64> {
             let d = IkDims { attend: if halves { 0 } else { u64::MAX }, ..draft::tests::drafting(fp8) };
-            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph_ir(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
+            let need = |nch| d.kinds().into_iter().map(|k| of(&try_build_app_graph(&d, k, t, longest, nch, &[]).unwrap())).max().unwrap();
             (1..=tile_chunks(&d, t, longest)).map(need).collect()
         };
         let mut all = std::collections::BTreeMap::new();
@@ -1038,7 +1043,7 @@ mod tests {
             let lengths: std::collections::BTreeSet<u64> = (1..=most).flat_map(|n| [crate::engine::inkling2::step_bucket(n, most), if lanes > 1 { lanes_chunks(n, most) } else { 1 }]).collect();
             for &nch in &lengths {
                 for t in lane_rows(&d) {
-                    let need = fits(lane_lower(&d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
+                    let need = fits(draft::step(&g, &d, &p, nch, t).unwrap(), &|| format!("a step of {t} rows over {nch} chunks"));
                     (own, first) = (own.max(need), if (nch, t) == (most, 8) { need } else { first });
                     if t > 1 {
                         fits(draft::block(&g, nch, t, 1).unwrap(), &|| format!("a block for {t} rows over {nch} chunks"));
@@ -1063,7 +1068,7 @@ mod tests {
     #[test]
     fn the_prompt_head_writes_the_readout() {
         let d = mini_routed(MAX_TILE);
-        let l = lower::lower_with(&build_head_graph_ir(&d, &[]), &prompt_scratch).unwrap();
+        let l = lower::lower_with(&build_head_graph(&d, &[]), &prompt_scratch).unwrap();
         let b = l.buffers.iter().find(|b| b.name == READOUT).expect("the head names its readout");
         assert!(b.persistent);
         assert!(l.buffers.iter().any(|b| b.name == "logits" && !b.persistent));
@@ -1072,7 +1077,7 @@ mod tests {
     /// A tensor another graph of the load reads from its buffer is no scratch of the one that writes it.
     #[test]
     fn scratch_with_the_name_of_a_buffer_is_refused() {
-        let l = lower::lower_with(&build_head_graph_ir(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
+        let l = lower::lower_with(&build_head_graph(&mini_routed(MAX_TILE), &[]), &prompt_scratch).unwrap();
         let mut arena = g2cf_exec::arena::Arena::hbm(0x1001_6000_0000_0000, 8 << 30).unwrap();
         let mut span = |bytes: u64| arena.persistent(up(bytes).unwrap(), bind::ALIGN).unwrap();
         let area = span(bind::scratch(&l).unwrap().1);

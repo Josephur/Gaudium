@@ -353,7 +353,7 @@ fn published(root: &Path, moe: bool) {
     let dir = root.join(name);
     check_export(&dir, moe);
     let index = fs::read(dir.join("model.safetensors.index.json")).unwrap();
-    assert_eq!(crate::synapse::recipe_cache::sha256_hex(&index), digest);
+    assert_eq!(crate::sha256::sha256_hex(&index), digest);
     assert_eq!(
         crate::safetensors::indexed_shards(&index).unwrap().len(),
         shards
