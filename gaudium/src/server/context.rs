@@ -190,6 +190,7 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
         }
         let ctx = served_max_ctx(&cfg, id, &dir);
         vision_serve_of(&cfg, id, &dir, ctx)?;
+        room::has_its_images(&cfg, id, &dir, ctx)?;
         if direct || cfg.mock_engine.is_some() {
             let images_left_out = cfg.per_model.iter().find(|(k, _)| k == id).and_then(|(_, o)| o.images_left_out.clone());
             return Ok(Checked { planned: direct, images_left_out });
@@ -205,13 +206,13 @@ fn check_on(cfg: &ServerConfig, id: &str, hbm: Option<u64>) -> Result<Checked, S
 
 /// The contexts a model offers, and what is known about them before a load.
 #[derive(Debug, PartialEq)]
-struct Limits {
+pub(super) struct Limits {
     /// Ascending sizes for the slider, up to the model's own limit. All can be asked for.
     stops: Vec<u64>,
     /// The largest size that passed the checks (0: none did).
-    fits: u64,
+    pub(super) fits: u64,
     /// Why the next larger size is refused.
-    reason: Option<String>,
+    pub(super) reason: Option<String>,
 }
 
 /// Sizes tried at once between the largest one admitted and the next one refused.
@@ -219,7 +220,7 @@ const TRIES: u64 = 7;
 
 /// Offers the powers of two and `cap`, and finds the largest admitted size to one KV chunk.
 // TODO(proof #1217): `cap` is always offered, and `fits` was admitted.
-fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
+pub(super) fn limits(cap: u64, admit: impl Fn(u64) -> Result<(), String> + Sync) -> Limits {
     let mut stops: Vec<u64> =
         std::iter::successors(Some(KV_CHUNK), |n| n.checked_mul(2)).take_while(|&n| n < cap).collect();
     stops.push(cap);

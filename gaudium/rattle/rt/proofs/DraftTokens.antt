@@ -1,0 +1,37 @@
+from RattleGenerated.Prelude use ThisTarget, inl, inr
+mod DraftTokens ⦃this_target : ThisTarget⦄ where
+-- The goals of `safety::draft_tokens` that the default tactic leaves: what a loop that saw every width says of any
+-- one of them, and what the list of marks holds at an entry after a write.
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound, at_set
+from Rattle.gaudium_rt.crate.needs use
+    safety-draft_tokens-cover-returns-clause-narrowest-goal,
+    safety-draft_tokens-cover-returns-clause-none-goal,
+    safety-draft_tokens-mark-loop-i-preserved-goal,
+    safety-draft_tokens-mark-returns-clause-each-goal,
+    safety-draft_tokens-widest-returns-clause-none_wider-goal
+
+-- A loaded width is before the place where the loop ends.
+pub safety-draft_tokens-widest-returns-clause-none_wider {𝓁} : safety-draft_tokens-widest-returns-clause-none_wider-goal {𝓁}
+safety-draft_tokens-widest-returns-clause-none_wider known = λ at k loaded.
+  grind (known.loop-i.invariant.1 at k, at_bound known.args.loaded.now at loaded, loaded)
+
+pub safety-draft_tokens-cover-returns-clause-narrowest {𝓁} : safety-draft_tokens-cover-returns-clause-narrowest-goal {𝓁}
+safety-draft_tokens-cover-returns-clause-narrowest known = λ found at k loaded room.
+  grind (known.loop-i.invariant.2 found at k, at_bound known.args.loaded.now at loaded, loaded, room)
+
+pub safety-draft_tokens-cover-returns-clause-none {𝓁} : safety-draft_tokens-cover-returns-clause-none-goal {𝓁}
+safety-draft_tokens-cover-returns-clause-none known = λ missing at k loaded.
+  grind (known.loop-i.invariant.3 missing at k, at_bound known.args.loaded.now at loaded, loaded)
+
+-- The mark that a turn writes is the answer for its width, and every mark before it stays what it was.
+pub safety-draft_tokens-mark-loop-i-preserved {𝓁} : safety-draft_tokens-mark-loop-i-preserved-goal {𝓁}
+safety-draft_tokens-mark-loop-i-preserved known = λ at k runs below in_loaded in_out.
+  elim (at_set known.loop-i.out known.loop-i.i at known.serves-out.result in_out) [
+    | inl written ↦ grind (written.0, written.1)
+    | inr before ↦ known.loop-i.invariant at k runs (grind (before.0)) in_loaded before.1
+  ]
+
+-- An entry that both lists have is before the place where the loop ends.
+pub safety-draft_tokens-mark-returns-clause-each {𝓁} : safety-draft_tokens-mark-returns-clause-each-goal {𝓁}
+safety-draft_tokens-mark-returns-clause-each known = λ at k runs in_loaded in_out.
+  grind (known.loop-i.invariant at k runs, at_bound known.args.loaded.now at in_loaded, at_bound known.args.out.new at in_out, in_loaded, in_out)

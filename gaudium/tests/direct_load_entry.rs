@@ -1,6 +1,9 @@
 //! Hardware-free integration tests for the shared standalone Direct loader (`engine::load_engine`
 //! and `engine::DirectLoad`) matched against the CLI standalone modes.
 
+#[path = "support/bin_path.rs"]
+mod bin_path;
+
 use gaudium::engine::direct_target::DirectTarget;
 use gaudium::engine::option_support::DirectEngine;
 use gaudium::engine::qwen3::spec::{SpecConfig, SpecMethod};
@@ -8,7 +11,7 @@ use gaudium::engine::{load_engine, DirectLoad, EngineConfig};
 use gaudium::model_spec::ModelFamily;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use gaudium_base::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -101,7 +104,7 @@ impl Drop for Scratch {
 }
 
 fn cli_stderr(model_dir: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_gaudium"))
+    let out = Command::new(bin_path::gaudium())
         .env_remove("GAUDIUM_H6")
         .env_remove("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT")
         .env_remove("GAUDIUM_QUEUE_CONFIG")
@@ -156,11 +159,12 @@ impl Children {
             let dir = std::env::temp_dir().join(format!("gaudium-direct-entry-child-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             let (path, log) = (dir.join("gaudium"), dir.join("started"));
-            let real = env!("CARGO_BIN_EXE_gaudium");
+            let real = bin_path::gaudium();
             fs::write(
                 &path,
                 format!(
-                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{real}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n",
+                    "#!/bin/sh\n[ \"$1\" = --child-contract ] && exec '{}' \"$@\"\necho \"$@\" >> '{}'\nexit 7\n",
+                    real.display(),
                     log.display(),
                 ),
             )
@@ -759,7 +763,7 @@ fn an_embedder_starts_its_workers_from_the_program_it_names() {
     assert!(said.contains("REFUSED") && said.contains("is not the gaudium program of this build"), "{said}");
     assert_eq!(runs(), 2);
 
-    let gaudium = PathBuf::from(env!("CARGO_BIN_EXE_gaudium"));
+    let gaudium = bin_path::gaudium();
     let said = client(&dir, &h6, &[("GAUDIUM_CHILD_PROGRAM", &gaudium)]);
     assert!(said.contains("ADMITTED"), "{said}");
     assert_eq!(runs(), 1);
@@ -1501,7 +1505,7 @@ fn a_refused_load_starts_no_calibration_and_an_admitted_one_starts_one() {
         q4_batch_prof.lanes = 2;
         q4_batch_prof.precision = WeightPrecision::Fp8All;
         q4_batch_prof.step.profile =
-            vec![gaudium::synapse::profiler::ProfileWindow::parse("1-2").unwrap()];
+            vec![gaudium::profiler::ProfileWindow::parse("1-2").unwrap()];
         let err = DirectLoad::with_h6(&h6)
             .prepare(&q4_batch_prof)
             .err()
@@ -1780,8 +1784,8 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
     let act_path = s.0.join("nc-draft-act.txt");
     let cal_path = s.0.join("nc-draft-cal.txt");
     for (flag, extra_args) in [
-        ("--draft-fp8", vec!["--draft-fp8", "on"]),
-        // (taken by name since #1203: this checkpoint has no drafter for it)
+        // (both are taken by name since #1203: this checkpoint has no drafter for them)
+        ("no MTP block", vec!["--draft-fp8", "on"]),
         ("no MTP block", vec!["--draft-head", "fp8"]),
         ("--draft-fp8-act", vec!["--draft-fp8-act", act_path.to_str().unwrap()]),
         ("--draft-fp8-calibrate", vec!["--draft-fp8-calibrate", cal_path.to_str().unwrap()]),
@@ -1808,7 +1812,7 @@ fn explicit_drafter_settings_are_not_silently_dropped() {
         draft_k: vec![],
     });
     for (flag, mutate) in [
-        ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
+        ("no MTP block", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
         ("no MTP block", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(gaudium::engine::step_opts::DraftHead::Fp8))),
         ("--draft-fp8-act", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_act = Some(act_path.clone()))),
         ("--draft-fp8-calibrate", Box::new(|c: &mut EngineConfig| c.step.draft_fp8_calibrate = Some(cal_path.clone()))),

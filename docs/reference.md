@@ -283,7 +283,7 @@ Usage: gaudium run --model <checkpoint> [options]
   --max-new <N>       Reply limit (default: 64 tokens)
   --max-ctx <N>       Context capacity (default: 4096 tokens)
   --temperature <F>   Sampling temperature (default: 0, greedy)
-  --precision <p>     Model-specific weight format (default: auto)
+  --precision <p>     Weight format (default: as the checkpoint stores it)
 
 The checkpoint selects its Direct engine.
 Legacy spelling: --generate. See gaudium --help-all for backend and model options.
@@ -299,7 +299,7 @@ Usage: gaudium serve --model <id>=<checkpoint> [options]
   --max-ctx <N>           Default context capacity (4096 tokens)
   --model-ctx <id>=<N>    Override context for one alias
   --parallel <N|id=N>     Lanes globally or per alias (default: 1)
-  --precision <id>=<p>    Weight format for one alias (default: auto)
+  --precision <id>=<p>    Weight format for one alias (default: as stored)
   --ui-dir <dir>          Web UI directory (GAUDIUM_UI_DIR, default ./ui if present)
 
 Each checkpoint selects its Direct engine.
@@ -347,8 +347,9 @@ Usage:
   gaudium --doctor                          Check Gaudi 2 host readiness without opening the
                                             card (kernel >= 6.8 iommu=pt, wedged D-state
                                             /dev/accel/accel* holders, /dev/infiniband/uverbs*
-                                            accessibility, NIC pcs_link_toggles, and host
-                                            sysctl/THP summary; respects --no-comm-layer).
+                                            accessibility, NIC pcs_link_toggles, free 2 MiB
+                                            blocks of host memory, and host sysctl/THP
+                                            summary; respects --no-comm-layer).
                                             Exit 0 clean, 2 warnings, 1 blocked
   gaudium --doctor --on-card <kernel_dir>   The same, then one small calculation on the card
                                             with the compiled kernels, checked bit for bit
@@ -361,15 +362,12 @@ Usage:
                                             model is loaded; docs/nic-cores.md).
                                             --nic-selftest-worker is its internal second
                                             process
-  gaudium --q4-direct-w12 <capture>       Replay a Qwen4 BF16 layer-0 projection on
-                                            stock SCAL with SRAM and HBM weights.
-                                            Requires Linux x86-64, an exclusive lease,
+  gaudium --q4-direct-experts <capture> <kernels>
+                                            Replay Qwen4 BF16 experts through the layer 0
+                                            sum on stock SCAL. Requires pinned kernels,
+                                            Linux x86-64, an exclusive lease,
                                             GAUDI_CARD_OWNER, GAUDI_CARDLOCK_DIR and the
                                             pinned full-sram.json SCAL_CFG_OVERRIDE_PATH.
-  gaudium --q4-direct-experts <capture> <kernels>
-                                            Replay BF16 experts through the layer 0 sum.
-                                            Requires a new capture, pinned kernels
-                                            and the same lease and SCAL setup as above.
   gaudium --q4-direct-dag <capture> <kernels>
                                             Compare one resident expert graph with four
                                             stages using the same BF16 expert capture.
@@ -393,23 +391,19 @@ Usage:
                                             Verify full BF16 output rows and greedy IDs
                                             with a separate V5 Compact lease and the
                                             same checkpoint as --q4-save-readout.
-  gaudium --q4-direct-hot <capture> <model>
-                                            Check Qwen4 projections and attention from
-                                            a capture with the same checkpoint and lease.
-  gaudium --q4-direct-hc <capture> <model> <kernels> <H6>
-                                            Replay BF16 hyper-connections with a private
-                                            H6 table under a separate stock SCAL lease.
   GAUDIUM_Q4_CAPTURE_HOT, GAUDIUM_Q4_CAPTURE_W12
                                             Retired: a start that has one says so and goes
                                             on. No build records a <capture> of the Qwen4
-                                            replays above any more. They read existing files.
+                                            expert replays above any more. They read
+                                            existing files.
   gaudium --apply-template <model_dir> <request.json|->
                                             Print the prompt a chat request renders to with
                                             the model's own chat template (host only; a GGUF
                                             model: its tokenizer.chat_template)
   gaudium --generate-image --model <pipeline> --prompt <text> --output <new.png>
                         Experimental Qwen-Image 2.1 / Turbo on stock Direct-SCAL.
-                        --precision auto|bf16|fp8, --size WIDTHxHEIGHT (1024x1024),
+                        --precision bf16|fp8 (default: as stored),
+                        --size WIDTHxHEIGHT (1024x1024),
                         --steps N (base 40, Turbo 8), --seed N (0), --rgba for alpha.
                         FP8 saves memory. In a 512x512 Turbo test it was slower
                         than BF16 and less faithful to the reference image.
@@ -425,7 +419,8 @@ Usage:
                         --image-latents <new.f32> saves final HWC (64 channels),
                         little-endian, before VAE scaling. Single renders only.
                         --rapid-image flow|vae|both screens a candidate against the
-                        control on one load with fresh conditioning. Requires --kernels.
+                        control on one load with fresh conditioning. vae replays the
+                        served BF16 VAE packing (duplicate, exactness only). Requires --kernels.
                         Edits require --kernels <dir> and GAUDIUM_H6 (coefficients).
                         --serve --model <id>=<pipeline> --precision <id>=bf16|fp8
                         serves image aliases with --parallel 1 to 16 (kernels above 1).
@@ -556,7 +551,7 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         The full-attention layer whose keys and queries the radar reads
                         (on Inkling 2: a global application of the looped trunk;
                         default: the one nearest to four fifths of the depth)
-  --mind-reader [auto | <probes file> | <model id>=auto | <model id>=<probes file>]
+  --mind-reader [on | auto | off | <probes file> | <model id>=on|auto|off|<probes file>]
                         Off by default. Needs a staged NIC profile:
                         --direct-nic or --q4-direct-nic. One NIC core runs
                         the file's linear probes on the hidden state of every generated
@@ -570,11 +565,14 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         are not for, is handled the same way; graphs as for
                         --context-radar), tokens and speed stay as they are. A plain file is
                         for every model it was made for; <model id>=<file>
-                        (repeatable, one per id) gives a model probes of its own, and a
-                        model with neither has the mind reader off (/props says why).
+                        (repeatable, one per id) gives a model probes of its own,
+                        <model id>=on turns it on for that model (taking the plain file
+                        when one fits, else auto), <model id>=off leaves it off at start,
+                        and the model page can switch it on or off per model (/props
+                        reports each model's state).
                         A one-lane Direct model that the plain file does not fit, or
                         that it was not calibrated for, runs as with auto. With no file, or with
-                        auto, a Direct model makes its own probes the first time
+                        on or auto, a Direct model makes its own probes the first time
                         gaudium --serve loads it (at most 160 built-in prompts and
                         300 s, before the load is ready; never inside a request) and
                         keeps them in <model dir>-gaudium-pc/probes.json, keyed on the
@@ -684,12 +682,7 @@ gaudium --load-threads 8 --prompt-store /var/tmp/prompts --serve ...):
                         to 1048576); id=N for one model, as --prefix-park-gb. A longer
                         prompt is parked up to its last kept position inside that; needs
   --prefix-park-gb for the same model
-  --prefix-park-copy <d2d|edma>
-                        How parked rows are copied on the card (default: d2d, the
-                        runtime's device-to-device copies). edma: the card's idle
-                        network DMA engines. The Direct engines, which are all there
-                        are, copy by their own eDMA programs and read neither value;
-                        needs --prefix-park-gb
+  --prefix-park-copy <d2d|edma>  Retired. Direct engines copy parked prefixes with their own programs.
   --prompt-store <dir>  For tests of long contexts, opt-in (default: off): a request
                         whose prompt starts like one saved in <dir> (absolute; made
                         for its user only) copies that part from disk and reads only
@@ -740,7 +733,8 @@ Serve options:
   --max-ctx <N>         Context capacity, multiple of 4096 (default: 4096): the total
                         of a model's --parallel slots, each of which gets an equal
                         share in whole chunks of 4096 (--max-ctx 1048576 --parallel 4:
-                        262144 per slot); an embedding model's input limit is not split
+                        262144 per slot). A slot's share is also the longest input
+                        of an embedding model
   --cache-dir <dir>     Stage Direct --weight-patch views here (default temporary folder)
                         and cache DSpine tables for Qwen. GAUDIUM_RECIPE_CACHE is
                         retired: it named the folder of compiled recipes.
@@ -837,8 +831,10 @@ Serve options:
                         Needs GAUDIUM_CARD_LAUNCH, and does not go with the card
                         queue, embeddings or DFusion
   --parallel <N|id=N>   Requests a model runs at once (default: 1; at most 16 for
-                        generation, up to 64 for embedding models and on the Direct
-                        engine; pass <id>=<N> for a
+                        generation, up to 64 on the Direct engine; an embedding
+                        model takes any number that the context and the card
+                        memory allow, and joins the short texts of up to N
+                        requests; pass <id>=<N> for a
                         single model on mixed servers): each in a
                         lane of its own (its own K/V rows, recurrent state and prefix
                         reuse), the decoding lanes in each compatible group
@@ -925,7 +921,7 @@ Serve options:
                         one behind the turn before; then that whole conversation.
                         /props counts both. A budget that does
                         not fit in what is available is refused at start with the
-                        numbers. While a model is loaded, 256 MiB of pinned transfer
+                        numbers. While a model is loaded, 90 MiB of transfer
                         buffers come on top, and 128 MiB for a moment at each load;
                         all of it is asked for against what the host has left at that
                         moment, and an engine that cannot have it serves without the
@@ -1068,8 +1064,7 @@ Serve options:
                         without raising): levels of minimal, low, medium, high,
                         xhigh, max, or none for no effort setting. /props advertises
                         them; a request's reasoning_effort goes to the nearest one
-  --precision <id=p>    Weight precision of model <id>: auto (default: the format the
-                        checkpoint is stored in), bf16, fp8 (a
+  --precision <id=p>    Weight format of model <id>: bf16, fp8 (a
                         BF16 checkpoint is quantised at load per output channel; give
                         its activation-scale table with --fp8-act). fp8 covers every
                         matrix of the layers; of Qwen4 it covers the routed experts
@@ -1084,12 +1079,17 @@ Serve options:
                         lbf16 (opt-in lossless BF16 compression, 1-lane Direct
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of
-                        raw BF16; refused on other routes)
+                        raw BF16; refused on other routes).
+                        Default: the format the checkpoint is stored in. The engine
+                        never picks one, so auto is refused
+  --experts <id=p> / --dense <id=p> / --recurrent <id=p> / --attention <id=p> /
+  --latent <id=p> / --draft-experts <id=p>
+                        Weight format of one part of model <id>, bf16 or fp8, which
+                        wins over --precision for that part (see under --generate)
   --lm-head <id=p>      Readout-matrix (lm_head) precision of model <id>: bf16 (default),
-                        fp8 or fp8-amax (opt-in FP8 codes for an untied Qwen3-family or
-                        Qwen4-MoE model with FP8 weights or hybrid-moe-fp8: half the
-                        matrix's bytes; its K=0 stream is its own and the reference of
-                        its drafter; see --lm-head under generate)
+                        fp8 (opt-in for NemoChonk or an untied Qwen3 model with FP8
+                        weights: half the matrix's bytes; its K=0 stream is its own
+                        and the reference of its drafter; see --lm-head under generate)
   --draft-k <N[,N..]>   DSpine drafts verified per launch (default: 7,15 adaptive)
                         Requires a served DSpine model. MTP, DFlash2 and assistant
                         models keep their engine defaults on mixed servers.
@@ -1593,7 +1593,12 @@ Engine environment variables:
                         on a Direct model, every other one runs unchanged while the
                         card notes when each vector core starts and stops, and the
                         others give the times of their queues. Programs with eDMA
-                        and no TPC signal always give queue times. Each process writes
+                        and no TPC signal always give queue times. So does a program
+                        that no marked step timed by its queues before, or that
+                        took under 500 us on the card: the check of the card's
+                        clock against the host's is not reliable for so short a
+                        capture. Start each window at an even step, e.g.
+                        0,2;14,2. Each process writes
                         <file>.<process id>, a line of JSON a program. Marked steps
                         take longer, their tokens are the same, and the load does not
                         count its memory traffic. The matrix engines give no signals:
@@ -1683,6 +1688,9 @@ Qwen prefill environment variables:
   GAUDIUM_DIRECT_BF16_TAILS  0 = keep four pages in the last attention group of
                         Qwen3 Direct 512-row prompt tiles over BF16 keys and values.
                         By default spare command pages let the tile skip unseen pages.
+                        Zero also keeps scores and probabilities in HBM. With spare
+                        command pages, routed FP8 loads can use SRAM for full groups
+                        unless step profiling needs the command space.
   GAUDIUM_DIRECT_QK_AHEAD  0 = start every 4-page attention program of a 512-row
                         prompt tile with its own first score product. Default on:
                         the previous program of the tile computes it while its last
@@ -1766,7 +1774,8 @@ Generate options:
                         with --precision fp8 and such a table, with FP8 weights over
                         BF16 KV: any context that is a multiple of 4096 up to 262144.
                         For Qwen3.8-27B:
-                        Use BF16 or FP8 weights with a BF16 head. A single lane
+                        Use BF16 or FP8 weights. With FP8 weights the output
+                        layer can be FP8 too (--lm-head fp8). A single lane
                         supports any context that is a multiple of 4096 up to
                         262144; above 4096 it runs the 262144-position programs,
                         with K/V caches sized to the context in 16384-row groups.
@@ -1964,7 +1973,7 @@ Generate options:
                         Use --lanes <n> for concurrency, --prompts <file> for JSONL
                         requests and --out <file> for JSONL results. Qwen3 needs at
                         least 2 lanes (one runs with --q3-direct), and takes
-                        --precision, --fp8-act and --fp8-cache.
+                        --precision, --fp8-act, --fp8-cache and --lm-head.
                         It takes --kv-cache bf16, bf16-fp8 or fp8. Qwen4 also
                         accepts --input and --output as aliases. With --lanes 1, Qwen4
                         processes up to 64 prompt tokens per step, then one token
@@ -2024,14 +2033,16 @@ Generate options:
                         file), hybrid-moe-fp8 (GAUDIUM_NEMO_FP8=1: FP8 experts) or fp8
                         (also GAUDIUM_NEMO_DENSE=fp8 and GAUDIUM_NEMO_MIXERS=fp8);
                         attention and the experts' latent projections are BF16 without
-                        GAUDIUM_NEMO_FULL_FP8=1, the target's head without
-                        GAUDIUM_NEMO_TARGET_HEAD=fp8, the drafter's layers without
-                        GAUDIUM_NEMO_DRAFTER_LAYERS=fp8 and the drafter's head without
-                        --draft-head. Cards, slots, context and free memory never
+                        --attention fp8 and --latent fp8 (or GAUDIUM_NEMO_FULL_FP8=1), the
+                        target's head without --lm-head fp8 (GAUDIUM_NEMO_TARGET_HEAD=fp8),
+                        the drafter's layers without --draft-fp8 1
+                        (GAUDIUM_NEMO_DRAFTER_LAYERS=fp8) and the drafter's head without
+                        --draft-head. --experts, --dense, --recurrent, --attention, --latent
+                        and --draft-experts name one part each and win over --precision.
+                        Cards, slots, context and free memory never
                         change a format: what does not fit is refused.
-                        A GAUDIUM_NEMO_* setting
-                        that contradicts the word refuses the load before a card is
-                        opened; auto leaves the formats to those settings. With --serve,
+                        A GAUDIUM_NEMO_* setting that contradicts an option refuses the
+                        load before a card is opened. With --serve,
                         pass --nemochonk-direct-model <id> (repeatable) and
                         --precision <id>=<p>.
                         Host transport supports Context Radar, Mind Reader and
@@ -2085,6 +2096,8 @@ Generate options:
                         routers, decay, beta and index projections, norms, embeddings, the
                         drafter's layers and the target's head stay BF16 or FP32 (the last
                         two have variables of their own), and a part's own variable wins,
+                        GAUDIUM_NEMO_ATTENTION=bf16|fp8 and GAUDIUM_NEMO_LATENT=bf16|fp8 for
+                        one of those two alone (as --attention and --latent),
                         GAUDIUM_NEMO_MIXERS_BF16=<block,...> for blocks whose mixer stays
                         BF16 in a load that has it in FP8,
                         GAUDIUM_NEMO_DRAFTER_LAYERS=bf16|fp8 for the products of the
@@ -2179,6 +2192,11 @@ Generate options:
                         GAUDIUM_NEMO_MOE_SRAM=0|1 for dense and shared ReLU² in SRAM
                         on 256/512/1024-row cached tiles and routed activations where
                         they fit in 1-8 row joined V2 steps, default 0,
+                        GAUDIUM_NEMO_V2_COMPACT_MME=0|1 to route 16+-row V2 FP8-143 SRAM-B
+                        expert slots with Compact MME trains that skip empty slots and clip
+                        partial slot rows when both MME controllers support SRAM-B and pitches;
+                        joined writing plans keep single-chunk blocks embedded static
+                        (default 0 for static FP32 products, set 1 to test routing),
                         GAUDIUM_NEMO_ASYNC_BORDERS=1 for two buffers per card border, so that a
                         transfer overlaps the work on the next tile or step (default 0: one),
                         GAUDIUM_NEMO_BF16_JOIN=0|1 to put the BF16 experts of writing
@@ -2244,13 +2262,17 @@ Generate options:
                         GAUDIUM_NEMO_PREFILL_POOL_PIN=1; a name that is set keeps its value,
                         GAUDIUM_NEMO_WIDE_COMMANDS=0 keeps the engine from choosing that wide command
                         area itself: unset, a load of one lane on one card without a reader, with V2
-                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144 and
+                        FP8 experts beside BF16 mixers and BF16 K/V, a total context of at most 262,144
+                        (or one lane on four-card Flash up to 1,048,576 context with active built-in
+                        MTP, a full FP8 draft head and an FP8 index) and
                         no prompt store or GAUDIUM_NEMO_PREFIX_CHECKPOINTS=1, starts its stage workers
-                        on a private copy of their staged Reports profile with the SDK's wide patch if
+                        on a private copy of their staged Reports (or four-card SramB) profile with the SDK's wide patch if
                         the plan with 96 MiB more on the card fits, and in the common area with a line
-                        in the log if not. On the same conditions, Nano with MTP and an FP8 index
-                        can also use the wide area for two to four lanes with 1,024-row tiles, no
-                        mixer split, slot height 32 and pool pinning off. Conflicting overrides
+                        in the log if not. On the same conditions, loads with MTP, a full FP8 draft
+                        head and an FP8 index also use the wide area with 1,024-row tiles, no mixer
+                        split, slot height 32 and pool pinning off for two to four lanes on one-card
+                        Nano or (on a staged Reports or SramB profile) two or more lanes on four-card
+                        Flash (up to 262,144 context per slot and 1,048,576 total context). Conflicting overrides
                         keep the common area. Set GAUDIUM_NEMO_WIDE_COMMANDS=0 to opt out,
                         GAUDIUM_NEMO_PREFILL_SLOT_H=32|64 for opt-in 64-token stacked-row V2 FP8
                         prefill slots (default 32; 64 uses 2x64 bit-exact MME tiles with fewer
@@ -2382,6 +2404,10 @@ Generate options:
                         prompt tile with its engine and times, and prints the time of
                         that step; --profile-at <pos> takes the step at another
                         position (its result is meaningless, its work is not).
+                        Each of chain.tsv, step.tsv, draft.tsv and prompt.tsv is
+                        written as it is measured and ends with "# complete", or
+                        with "# incomplete: <reason>". A failure on the card stops
+                        the profile and the command exits with an error.
                         --time-at <pos,...> times the widest prompt tile at
                         each position, its graphs by kind and the steps by draft
                         count, without reading up to there.
@@ -2730,8 +2756,7 @@ Generate options:
   --no-cache            Accepted for compatibility (Direct compiles no Synapse recipes)
   --build-cache         Retired. Direct engines compile no Synapse recipes.
   --build-cache-chunks <csv>  Retired. Direct engines compile no Synapse recipes.
-  --precision <p>       Weight precision: auto (default: FP8 for a checkpoint of FP8 codes,
-                        else BF16), bf16 (an FP8 checkpoint is dequantised at load), fp8
+  --precision <p>       Weight format: bf16 (an FP8 checkpoint is dequantised at load), fp8
                         (a BF16 checkpoint, Gemma 4 and Qwen4-MoE included, is quantised
                         at load per output channel, and so is a GGUF model of any tensor
                         type, decoded first. Needs the model's activation scales: a
@@ -2749,21 +2774,33 @@ Generate options:
                         Muse Glimmer only: ~10.9 GiB less card memory, bit-exact BF16
                         tokens, 0.73-0.77x decode and 0.71-0.83x prefill speed of raw
                         BF16, cached under <model>-gaudium-pc/lbf16; refused elsewhere).
+                        Default: the format the checkpoint is stored in. The engine never
+                        picks one, so auto is refused: leave the option out or name the format
+  --experts <p>         Format of the routed experts: bf16, fp8 or file (the low-bit codes a
+                        checkpoint such as Inkling 2 or NemoChonk stores)
+  --dense <p>           Format of the dense feed-forward blocks and the shared experts
+  --recurrent <p>       Format of the wide products of the recurrent mixers
+  --attention <p>       Format of the attention's projections
+  --latent <p>          Format of the projections into and out of the experts' latent space
+  --draft-experts <p>   Format of the routed experts of a NemoChonk drafter
+                        bf16 or fp8 each. An option wins over --precision for its part and
+                        changes no other. NemoChonk has a format for each part. The other
+                        families run their layers in one format and the experts in another at
+                        most, and refuse what they cannot run with the reason
   --ple-tier <SPEC>       Qwen4 PLE storage: auto, hbm, ram, nvme or a comma-separated
                         split such as hbm:20%,ram:50%,nvme or ram:16g,nvme. On Direct
                         Qwen4, auto/ram/nvme load in the background after ready with
                         parallel disk reads for uncached rows; HBM tiers are refused.
-  --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default), fp8 (opt-in:
+  --lm-head <p>         Readout-matrix (lm_head) precision: bf16 (default) or fp8 (opt-in:
                         fp8_143 codes with one power-of-two scale per vocabulary row, read
-                        by an FP8 GEMM: half the matrix's HBM and bytes read per step) or
-                        fp8-amax (the same, each row scaled by its own amax / 240). For an
-                        untied dense or mixture-of-experts Qwen3-family or Qwen4-MoE model
-                        running FP8 weights or hybrid-moe-fp8; any other load is refused
+                        by an FP8 GEMM: half the matrix's HBM and bytes read per step).
+                        For NemoChonk, or Qwen3, Qwen3.6 and Qwen3.8 with FP8 weights
+                        and untied embeddings, on one or several lanes. Other loads fail
                         with the reason. The cast scale of the final-norm rows is derived
                         from the norm's weight (no calibration). A precision of its own:
                         its K=0 stream is not the BF16 head's, and it is the reference of
                         its speculation. A DSpine drafter keeps a BF16 copy of the matrix
-                        for its base scores
+                        for its base scores (docs/lm-head-fp8.md)
   --fp8-act <file>      FP8 activation-scale table (or GAUDIUM_FP8_ACT; default:
                         <model_dir>-gaudium-pc/act_scales_lc.txt)
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices (or GAUDIUM_FP8_CACHE)
@@ -2891,8 +2928,8 @@ lines, the largest |K| and |V| per kv head; FP8 K/V takes its V multipliers from
   --out <file>          Table to write (default: <model_dir>-gaudium-pc/kv_scales.txt)
   --max-ctx <N>         Context capacity, multiple of 4096 (default and least: what the
                         longest prompt needs, with the engine's reserve)
-  --precision <p>       Weight precision of the measuring load, as the served one: auto
-                        (default), bf16, fp8 or fp8-all (every matrix of Qwen4)
+  --precision <p>       Weight precision of the measuring load, as the served one: bf16,
+                        fp8 or fp8-all (every matrix of Qwen4; default: as stored)
   --fp8-act <file>      FP8 activation-scale table of an fp8 load
   --fp8-cache <dir>     Cache directory for the quantised FP8 matrices
   --cache-dir <dir>     Accepted for compatibility (Direct compiles no Synapse recipes)
@@ -3001,6 +3038,10 @@ or reads it to rewrite a file.
 | `GAUDIUM_TEST_CARDS` | `media::probe::tests::every_open_card_answers_for_itself` (`--ignored`, opens the cards) | The compute nodes of the cards to open, separated by commas (`/dev/accel/accel2,/dev/accel/accel5`): each one's own control node must answer for it, and with several open a question that names none must be refused. Only inside a job that holds these cards. |
 | `GAUDIUM_TEST_TABLE_DIR` | `engine::qwen4_ple::tests::a_card_that_reads_the_one_table` (`--ignored`) | Folder of the small checkpoint whose lookup table is read. Set by the test that starts this one as a process of its own |
 | `GAUDIUM_TEST_STALLED_EXIT` | `live_report::tests::stalled_exit_child` (in `gaudium-card`) | Set by the parent test to the folder containing the live report and the blocked destination. |
+| `GAUDIUM_TEST_DEST_ROOT` | `live_report::tests::device_child` (in `gaudium-card`) | Set by the parent test to the temporary root holding the private `site` and `job` destination directories. |
+| `GAUDIUM_TEST_BIN_GAUDIUM` | integration tests in `gaudium/tests/` via `support/bin_path.rs` | Optional path to the `gaudium` binary when running whole-engine integration tests outside Cargo (falls back to `CARGO_BIN_EXE_gaudium`). |
+| `GAUDIUM_TEST_BIN_RAPID_FAMILY` | `gaudium/tests/rapid_child_exits.rs` via `support/bin_path.rs` | Optional path to the `rapid-family` binary when running integration tests outside Cargo (falls back to `CARGO_BIN_EXE_rapid-family`). |
+| `GAUDIUM_TEST_BIN_RAPID_STAGE` | `gaudium/tests/rapid_child_exits.rs` via `support/bin_path.rs` | Optional path to the `rapid-stage` binary when running integration tests outside Cargo (falls back to `CARGO_BIN_EXE_rapid-stage`). |
 | `GAUDIUM_TEST_PANIC_SERVER` | the tests in `src/server/panic_tests.rs` (feature `rattle-trial`) | Set by the tests themselves for the processes they start: the case, its limits and its folder. |
 | `GAUDIUM_TEST_DIRECT_PREFIX_CLOSE_CASE` | `engine::direct_prefix::tests::direct_prefix_card_open_guard_child` (feature `rattle`) | Set by the test `direct_prefix_executes_openrattle_before_card_open_and_falls_back_after` for the processes it starts: which implementation plans the transfers (`rattle`, `both` or `rust`). |
 | `GAUDIUM_TEST_RAPID_SIGCHLD` | `a_clean_worker_exit_remains_waitable` in `tests/rapid_child_exits.rs` | The parent test sets this to `default` or `ignored` so the child can check its inherited SIGCHLD disposition before restoring it. |

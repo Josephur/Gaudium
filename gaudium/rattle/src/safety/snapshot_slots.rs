@@ -39,6 +39,12 @@ extern "C" {
     fn gr_safety_grant_checked(slots: u64, slot_bytes: u64, planned: u64, usable: u64) -> Num;
     fn gr_safety_slot_step(state: u8, epoch: u64, op: u8, arg: u64) -> Slot;
     fn gr_safety_slot_access(state: u8) -> u8;
+    fn gr_safety_pool_init(cap: u64) -> Pool;
+    fn gr_safety_pool_allocated(allocated: u64, free: u64) -> u64;
+    fn gr_safety_pool_free(allocated: u64, free: u64) -> u64;
+    fn gr_safety_pool_total(allocated: u64, free: u64) -> Num;
+    fn gr_safety_pool_can_acquire(allocated: u64, free: u64, req: u64) -> bool;
+    fn gr_safety_pool_can_release(allocated: u64, free: u64, rel: u64) -> bool;
     fn gr_safety_pool_acquire(allocated: u64, free: u64, req: u64) -> Pool;
     fn gr_safety_pool_release(allocated: u64, free: u64, rel: u64) -> Pool;
 }
@@ -73,6 +79,43 @@ pub fn slot_readable(state: u8) -> bool {
 #[inline]
 pub fn slot_writable(state: u8) -> bool {
     unsafe { gr_safety_slot_access(state) == 2 }
+}
+
+/// As `vdec_slot_init`: the slots taken and the free ones. Never none.
+#[inline]
+pub fn pool_init(cap: u64) -> Option<(u64, u64)> {
+    let pool = unsafe { gr_safety_pool_init(cap) };
+    pool.ok.then_some((pool.allocated, pool.free))
+}
+
+/// As `vdec_slot_allocated`.
+#[inline]
+pub fn pool_allocated(allocated: u64, free: u64) -> u64 {
+    unsafe { gr_safety_pool_allocated(allocated, free) }
+}
+
+/// As `vdec_slot_free`.
+#[inline]
+pub fn pool_free(allocated: u64, free: u64) -> u64 {
+    unsafe { gr_safety_pool_free(allocated, free) }
+}
+
+/// As `vdec_slot_total`. None where Rust ends the process: the counts do not fit 64 bits together.
+#[inline]
+pub fn pool_total(allocated: u64, free: u64) -> Option<u64> {
+    unsafe { gr_safety_pool_total(allocated, free) }.get()
+}
+
+/// As `vdec_slot_can_acquire`.
+#[inline]
+pub fn pool_can_acquire(allocated: u64, free: u64, req: u64) -> bool {
+    unsafe { gr_safety_pool_can_acquire(allocated, free, req) }
+}
+
+/// As `vdec_slot_can_release`.
+#[inline]
+pub fn pool_can_release(allocated: u64, free: u64, rel: u64) -> bool {
+    unsafe { gr_safety_pool_can_release(allocated, free, rel) }
 }
 
 /// As `vdec_slot_acquire`: the slots taken and the free ones afterwards.

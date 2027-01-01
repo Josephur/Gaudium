@@ -115,7 +115,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
     let mut exit_on_card_fault = None;
     let mut stop_limit = None;
     let mut max_choices = gaudium::server::DEFAULT_MAX_CHOICES;
-    let mut profile: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     // `<id>=<path>` options are collected per served model id.
     fn model_opt<'a>(
         per_model: &'a mut Vec<(String, ModelRunOptions)>,
@@ -270,12 +270,12 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             "--precision" => {
                 let raw = options.scoped_value()?;
                 let (opts, p) = model_opt(&mut per_model, &raw, "--precision")?;
-                opts.precision =
-                    Some(p.to_str().and_then(WeightPrecision::parse).ok_or_else(|| {
-                        format!(
-                            "--precision expects <model id>=auto|bf16|fp8|fp8-all|hybrid-moe-fp8|lbf16, got '{raw}'"
-                        )
-                    })?);
+                opts.precision = Some(WeightPrecision::named(&p.to_string_lossy()).map_err(|e| format!("{raw}: {e}"))?);
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                let raw = options.scoped_value()?;
+                let (opts, word) = model_opt(&mut per_model, &raw, option)?;
+                opts.parts.set(option, &word.to_string_lossy())?;
             }
             "--lm-head" => {
                 let raw = options.scoped_value()?;
@@ -284,7 +284,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
                     p.to_str()
                         .and_then(gaudium::engine::lm_head::LmHeadPrecision::parse)
                         .ok_or_else(|| {
-                            format!("--lm-head expects <model id>=bf16|fp8|fp8-amax, got '{raw}'")
+                            format!("--lm-head expects <model id>=bf16|fp8, got '{raw}'")
                         })?,
                 );
             }
@@ -552,7 +552,7 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile.push(gaudium::synapse::profiler::ProfileWindow::parse(&options.value()?)?)
+                profile.push(gaudium::profiler::ProfileWindow::parse(&options.value()?)?)
             }
             "--lazy" => lazy = true,
             "--turn-prefill" => turn_prefill = true,
@@ -1334,6 +1334,11 @@ pub(super) fn run_serve(args: &[String], turn: &mut super::turn::Turn) -> Result
         }
         if image_only && !managed_registry {
             return gaudium::server::images::serve(cfg, &serve_flags);
+        }
+    }
+    if !managed_registry {
+        for (id, _) in &gaudium::nic::options::configured().probes_by_model {
+            gaudium::server::require_model_alias(&cfg.models, id)?;
         }
     }
     // Live managed starts check the installed patches once the registry has bound every owner.

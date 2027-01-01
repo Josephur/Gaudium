@@ -60,9 +60,14 @@ use std::time::{Duration, Instant};
 
 pub use super::LIVE_SDK_REV;
 
-/// Maximum per-peer payload bytes supported in a single `ExchangeStepSpec` (`16 MiB`).
-/// Covers Flash-422B decode borders (`10-40 KiB`) and single-stream `T=1,024` prefill (`10.0 MiB`).
-pub const MAX_LIVE_EXCHANGE_BYTES: u64 = MAX_EXCHANGE_BYTES as u64;
+/// Maximum per-peer payload bytes admitted by Gaudium's qualified scale-up RoCEv2 transport
+/// contract in a single `ExchangeStepSpec` (`16 MiB`).
+///
+/// Covers Flash-422B decode borders (`10-40 KiB`) and single-stream `T=1,024` prefill
+/// (`10.0 MiB`) while preserving Gaudium's `16 MiB` border-bank layout even when `G2CFirm-SDK`
+/// exposes a wider `MAX_EXCHANGE_BYTES` ceiling (`64 MiB`).
+pub const MAX_LIVE_EXCHANGE_BYTES: u64 = 16 << 20;
+const _: () = assert!(MAX_LIVE_EXCHANGE_BYTES <= MAX_EXCHANGE_BYTES as u64);
 /// Resident program directory capacity per port in `nic-up-prog` (`24` slots).
 pub const MAX_LIVE_RESIDENT_SLOTS: usize = MAX_RESIDENT_PROGRAMS;
 /// Default cutoff above which `ExchangePlan` stripes across all 3 HLS2 ports (`8,192 B`).

@@ -18,9 +18,8 @@ use std::collections::{BTreeMap};
 use std::path::Path;
 
 use crate::engine::fp8_graph::WeightPrecision;
-use crate::engine::fp8_pack::{act_path_of, load_act_table_kept, load_hybrid_moe_act_table, ExtPacker};
+use crate::engine::fp8_pack::{act_path_of, load_act_table_kept, load_hybrid_moe_act_table};
 use crate::engine::mme_moe;
-use crate::engine::packer::WeightPacker;
 use crate::engine::qwen4_ple::{find_ple_embedding_prefixes, PleConfig, Qwen4Ple};
 use crate::engine::shared::drafts::dflash2::{self, DFlash2};
 use crate::engine::shared::kv::KV_CHUNK;
@@ -1112,7 +1111,7 @@ pub(in crate::engine) mod tests {
 
     #[test]
     fn attention_projection_splits_down_then_injection_columns() {
-        use crate::graph::DataType as SynDataType;
+        use crate::graph::DataType;
 
         let spec = spec_35b();
         let hc = spec.qwen4.as_ref().unwrap();
@@ -1120,7 +1119,7 @@ pub(in crate::engine) mod tests {
         let mut gb = GraphBuilder::new("test_hc");
         gb.set_mme_wave(true);
         let rw = hc.hc_count * spec.hidden;
-        let r = gb.add_persistent_tensor("R", SynDataType::Bf16, &[rw, rows]);
+        let r = gb.add_persistent_tensor("R", DataType::Bf16, &[rw, rows]);
         let (_, inj) = graphs::append_hc_read(
             &mut gb, r, "L0_ahc_", "ahc_", spec.hidden, hc.hc_count, hc.hc_lowrank, true, rows,
         );

@@ -13,6 +13,7 @@
 //!    direct_kernel_sources`. It records nothing unless every object is built from the current
 //!    source and has a pinned text.
 
+use g2cf_exec::kernel::Kernel;
 use g2cf_proto::crypto::sha384;
 use gaudium::sha256::sha256_hex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -151,6 +152,9 @@ fn checked(
     let mut out = BTreeMap::new();
     for object in objects {
         let data = fs::read(kernels.join(object)).unwrap_or_else(|e| panic!("{object}: {e}"));
+        if let Err(e) = Kernel::elf(&data, ".text") {
+            stale.push(format!("{object}: Kernel::elf rejected .text: {e}"));
+        }
         if let Some(at) = stale_s0(section(&data, ".text", object)) {
             stale.push(format!("{object}: {at:#x} reads S0 right behind a move into it"));
         }
@@ -293,6 +297,136 @@ fn checkout_directory_named_direct_does_not_pull_in_non_direct_kernels() {
     assert_eq!(
         objects,
         BTreeSet::from(["direct_only_gaudi2.o".to_string(), "lbf16_only_gaudi2.o".to_string()])
+    );
+}
+
+#[test]
+fn checked_rejects_an_object_that_kernel_elf_refuses_by_name() {
+    let base = std::env::temp_dir().join(format!(
+        "gaudium-direct-kernel-elf-gate-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    let kernels_dir = base.join("kernels");
+    let src_dir = base.join("src");
+    fs::create_dir_all(&kernels_dir).unwrap();
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let src_bytes = b"// test kernel source\n";
+    fs::write(src_dir.join("sqz_fixture_gaudi2.c"), src_bytes).unwrap();
+
+    let bundle = |lo: u128, hi: u128| {
+        let mut out = [0u8; 32];
+        out[..16].copy_from_slice(&lo.to_le_bytes());
+        out[16..].copy_from_slice(&hi.to_le_bytes());
+        out
+    };
+    let alu_nop: u128 = (63 << 2) | (63 << 45);
+    let mem_nop: u128 = (31 << 18) | (31 << 61);
+    let halt_lo: u128 = (32 << 2) | (32 << 45);
+    // Permitted bounded ST_TNSR (Store-slot opcode 11) with SW_PARTIAL (bit 74).
+    let st_tnsr_partial_mem: u128 =
+        (31 << 18) | (0x82 << 45) | (1 << 53) | (11 << 61) | (1 << 74);
+    // Prohibited ST_TNSR_SQZ (Store-slot opcode 22 = 0x16).
+    let st_tnsr_sqz_mem: u128 = (31 << 18) | (0x82 << 45) | (1 << 53) | (22 << 61);
+
+    let make_elf = |text_bytes: &[u8], partial_store_mask: u16| -> Vec<u8> {
+        let shstrtab = b"\0.shstrtab\0.text\0.source\0.tpc_metadata\0";
+        let mut meta = [0u8; 262];
+        meta[..4].copy_from_slice(&20u32.to_le_bytes());
+        meta[42..44].copy_from_slice(&partial_store_mask.to_le_bytes());
+
+        let mut elf = vec![0u8; 52];
+        elf[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        elf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+        elf[40..42].copy_from_slice(&52u16.to_le_bytes());
+        let shstr_off = elf.len() as u32;
+        elf.extend_from_slice(shstrtab);
+        while elf.len() % 4 != 0 {
+            elf.push(0);
+        }
+        let text_off = elf.len() as u32;
+        elf.extend_from_slice(text_bytes);
+        let src_off = elf.len() as u32;
+        elf.extend_from_slice(src_bytes);
+        let meta_off = elf.len() as u32;
+        elf.extend_from_slice(&meta);
+        while elf.len() % 4 != 0 {
+            elf.push(0);
+        }
+        let shoff = elf.len() as u32;
+        let push_shdr =
+            |buf: &mut Vec<u8>, name: u32, sh_type: u32, flags: u32, offset: u32, size: u32| {
+                let start = buf.len();
+                buf.resize(start + 40, 0);
+                buf[start..start + 4].copy_from_slice(&name.to_le_bytes());
+                buf[start + 4..start + 8].copy_from_slice(&sh_type.to_le_bytes());
+                buf[start + 8..start + 12].copy_from_slice(&flags.to_le_bytes());
+                buf[start + 16..start + 20].copy_from_slice(&offset.to_le_bytes());
+                buf[start + 20..start + 24].copy_from_slice(&size.to_le_bytes());
+            };
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, 1, 3, 0, shstr_off, shstrtab.len() as u32);
+        push_shdr(&mut elf, 11, 1, 6, text_off, text_bytes.len() as u32); // .text (ALLOC|EXEC)
+        push_shdr(&mut elf, 17, 1, 0, src_off, src_bytes.len() as u32); // .source
+        push_shdr(&mut elf, 25, 1, 0, meta_off, meta.len() as u32); // .tpc_metadata
+        elf[32..36].copy_from_slice(&shoff.to_le_bytes());
+        elf[46..48].copy_from_slice(&40u16.to_le_bytes());
+        elf[48..50].copy_from_slice(&5u16.to_le_bytes());
+        elf[50..52].copy_from_slice(&1u16.to_le_bytes());
+        elf
+    };
+
+    // 1. Bounded ST_TNSR partial store with non-zero `.tpc_metadata` partialStore=0x0004 is admitted.
+    let ok_text = [
+        &bundle(alu_nop, st_tnsr_partial_mem)[..],
+        &bundle(halt_lo, mem_nop)[..],
+    ]
+    .concat();
+    fs::write(kernels_dir.join("ok_partial_gaudi2.o"), make_elf(&ok_text, 0x0004)).unwrap();
+    let ok_pin: String = sha384(&ok_text).iter().map(|b| format!("{b:02x}")).collect();
+    let ok_built = checked(
+        &kernels_dir,
+        &src_dir,
+        &BTreeSet::from(["ok_partial_gaudi2.o".to_string()]),
+        &BTreeSet::from([ok_pin.clone()]),
+    );
+    assert_eq!(
+        ok_built.get("ok_partial_gaudi2.o").map(String::as_str),
+        Some("sqz_fixture_gaudi2.c")
+    );
+
+    // 2. Prohibited ST_TNSR_SQZ (opcode 0x16) is rejected by name even when partialStore == 0.
+    let sqz_text = [
+        &bundle(alu_nop, st_tnsr_sqz_mem)[..],
+        &bundle(halt_lo, mem_nop)[..],
+    ]
+    .concat();
+    fs::write(kernels_dir.join("bad_sqz_gaudi2.o"), make_elf(&sqz_text, 0x0000)).unwrap();
+    let sqz_pin: String = sha384(&sqz_text).iter().map(|b| format!("{b:02x}")).collect();
+    let objects = BTreeSet::from([
+        "ok_partial_gaudi2.o".to_string(),
+        "bad_sqz_gaudi2.o".to_string(),
+    ]);
+    let pins = BTreeSet::from([ok_pin, sqz_pin]);
+
+    let panicked = std::panic::catch_unwind(|| {
+        let _ = checked(&kernels_dir, &src_dir, &objects, &pins);
+    });
+    let _ = fs::remove_dir_all(&base);
+    let err = panicked.expect_err("checked() must fail when Kernel::elf detects ST_TNSR_SQZ");
+    let msg = err
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| err.downcast_ref::<&str>().copied())
+        .unwrap_or("");
+    assert!(
+        msg.contains("bad_sqz_gaudi2.o")
+            && !msg.contains("ok_partial_gaudi2.o")
+            && msg.contains("ST_TNSR_SQZ")
+            && msg.contains("0x16"),
+        "expected named ST_TNSR_SQZ (0x16) rejection, got: {msg}"
     );
 }
 

@@ -45,7 +45,7 @@ use super::*;
 use save_behind::Behind;
 pub(crate) use save_behind::{Goal, Share};
 use crate::cache_ram::{digest128, EngineId, HostCache, SharedCache};
-use crate::synapse::xfer::{Piece, XferStats};
+use crate::xfer::{Piece, XferStats};
 use crate::decisions::{
     hc_cache_span, hc_cache_tiles, hc_calibrate_bytes, hc_clean_hi, hc_clean_join_hi,
     hc_clean_join_lo, hc_clean_lo, hc_copy_wins, hc_layout, hc_loses_unsaved, hc_must_flush,

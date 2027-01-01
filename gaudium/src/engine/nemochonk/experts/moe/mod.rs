@@ -20,13 +20,11 @@
 //! 7. Fused wide-residual write (`nc_wres_write2` or `nc_wres_write2_s`) updates `r_post_mixer`
 //!    with `u_routed + u_shared` and learned per-stream write/retention factors -> `r_out [D, S, T]`.
 
-mod block;
 mod config;
 mod mtp;
 mod shortcut;
 mod stages;
 
-pub use block::{NemoChonkExpertsBlock, MOE_FP8_REQUIRED_KERNELS, MOE_REQUIRED_KERNELS};
 pub use config::{MoeBlockConfig, MoeScratchLayout};
 pub use mtp::{emit_mtp_moe, MtpMoeConfig, MtpMoeScratchLayout};
 pub use shortcut::emit_shortcut_moe;

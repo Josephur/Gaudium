@@ -79,7 +79,8 @@ pub(super) fn run_generate_with(
     let mut verbose = false;
     let mut precision = WeightPrecision::Auto;
     let mut ple_tier = None;
-    let mut lm_head = gaudium::engine::lm_head::LmHeadPrecision::Bf16;
+    let mut parts = gaudium::engine::part_formats::PartFormats::default();
+    let mut lm_head = None;
     let mut fp8_act: Option<PathBuf> = None;
     let mut fp8_cache: Option<PathBuf> = None;
     let mut kv_dtype = gaudium::decisions::KvDtype::KvBf16;
@@ -124,7 +125,7 @@ pub(super) fn run_generate_with(
     let mut embed_mode = false;
     let mut embed_batch = gaudium::engine::embed::DEFAULT_EMBED_BATCH;
     let mut embed_pooling: Option<gaudium::model_spec::PoolingType> = None;
-    let mut profile_windows: Vec<gaudium::synapse::profiler::ProfileWindow> = Vec::new();
+    let mut profile_windows: Vec<gaudium::profiler::ProfileWindow> = Vec::new();
     let mut draft_vocab_set = false;
     let mut draft_fp8: Option<bool> = None;
     let mut draft_head = None;
@@ -366,7 +367,7 @@ pub(super) fn run_generate_with(
             }
             "--profile-steps" => {
                 options.repeatable();
-                profile_windows.push(gaudium::synapse::profiler::ProfileWindow::parse(
+                profile_windows.push(gaudium::profiler::ProfileWindow::parse(
                     &options.value()?,
                 )?)
             }
@@ -631,15 +632,16 @@ pub(super) fn run_generate_with(
             "--no-cache" => no_cache = true,
             "--precision" => {
                 let s = options.value()?;
-                precision = WeightPrecision::parse(&s).ok_or_else(|| {
-                    format!("invalid --precision '{s}' (auto, bf16, fp8, fp8-all, hybrid-moe-fp8, lbf16)")
-                })?;
+                precision = WeightPrecision::named(&s)?;
+            }
+            option @ ("--experts" | "--dense" | "--recurrent" | "--attention" | "--latent" | "--draft-experts") => {
+                parts.set(option, &options.value()?)?;
             }
             "--ple-tier" => ple_tier = Some(options.value()?.parse()?),
             "--lm-head" => {
                 let s = options.value()?;
-                lm_head = gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
-                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16, fp8, fp8-amax)"))?;
+                lm_head = Some(gaudium::engine::lm_head::LmHeadPrecision::parse(&s)
+                    .ok_or_else(|| format!("invalid --lm-head '{s}' (bf16 or fp8)"))?);
             }
             "--fp8-act" => fp8_act = Some(options.path()?),
             "--fp8-cache" => fp8_cache = Some(options.path()?),
@@ -1354,7 +1356,8 @@ pub(super) fn run_generate_with(
     cfg.verbose = verbose;
     cfg.precision = precision;
     cfg.ple_tier = ple_tier;
-    cfg.lm_head = lm_head;
+    (cfg.lm_head, cfg.lm_head_named) = (lm_head.unwrap_or_default(), lm_head.is_some());
+    cfg.parts = parts;
     cfg.fp8_act = fp8_act;
     cfg.fp8_cache = fp8_cache;
     cfg.kv_dtype = kv_dtype;

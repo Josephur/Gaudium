@@ -9,7 +9,7 @@ use crate::engine::shared::spec::SpecInfo;
 use crate::engine::qwen3_traffic::StepDtypes;
 use crate::live_report::{LaunchRec, RequestSummary};
 use crate::model_spec::{ModelSpec, MoeSlots};
-use crate::graph::DataType as SynDataType;
+use crate::graph::DataType;
 
 /// The drafter of a served model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,7 +22,7 @@ pub(super) struct DrafterFacts {
     pub samples: bool,
     pub tree: Option<String>,
     /// Data type of the drafter's own matrices (known once the engine is loaded).
-    pub matrix: Option<SynDataType>,
+    pub matrix: Option<DataType>,
     /// Directory name of the drafter checkpoint.
     pub checkpoint: Option<String>,
 }
@@ -260,19 +260,19 @@ pub(super) fn keep_launches(sum: &mut RequestSummary, decode: u64) -> bool {
     true
 }
 
-pub(super) fn dtype_label(d: SynDataType) -> &'static str {
+pub(super) fn dtype_label(d: DataType) -> &'static str {
     match d {
-        SynDataType::Bf16 => "BF16",
-        SynDataType::Fp8_143 => "FP8",
-        SynDataType::Fp8_152 => "FP8 (fp8_152)",
-        SynDataType::Float => "F32",
-        SynDataType::Fp16 => "FP16",
-        SynDataType::Int8 => "INT8",
-        SynDataType::Uint8 => "UINT8",
-        SynDataType::Int32 => "INT32",
-        SynDataType::Uint32 => "UINT32",
-        SynDataType::Int64 => "INT64",
-        SynDataType::Uint64 => "UINT64",
+        DataType::Bf16 => "BF16",
+        DataType::Fp8_143 => "FP8",
+        DataType::Fp8_152 => "FP8 (fp8_152)",
+        DataType::Float => "F32",
+        DataType::Fp16 => "FP16",
+        DataType::Int8 => "INT8",
+        DataType::Uint8 => "UINT8",
+        DataType::Int32 => "INT32",
+        DataType::Uint32 => "UINT32",
+        DataType::Int64 => "INT64",
+        DataType::Uint64 => "UINT64",
     }
 }
 
@@ -360,7 +360,7 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
         return out;
     }
     let matrix = dt.and_then(|d| d.matrix).map(|d| {
-        if facts.lbf16_weights && d == SynDataType::Bf16 {
+        if facts.lbf16_weights && d == DataType::Bf16 {
             "LBF16"
         } else {
             dtype_label(d)
@@ -409,7 +409,7 @@ fn precision_json(spec: &ModelSpec, facts: &RunFacts, dt: Option<&StepDtypes>) -
     }
     // StepDtypes samples the key tensor (none: no full attention). A family whose graphs are not described
     // here runs what its load settled on.
-    let own = if crate::decisions::kv_is_fp8(facts.kv_dtype) { SynDataType::Fp8_143 } else { SynDataType::Bf16 };
+    let own = if crate::decisions::kv_is_fp8(facts.kv_dtype) { DataType::Fp8_143 } else { DataType::Bf16 };
     if let Some(kv) = dt.map_or(Some(own), |d| d.kv) {
         // With k8v4 the values are packed separately.
         let label = if crate::decisions::kv_is_k8v4(facts.kv_dtype) {
@@ -869,7 +869,7 @@ mod tests {
             draft_k: ks.to_vec(),
             samples: true,
             tree: None,
-            matrix: Some(SynDataType::Bf16),
+            matrix: Some(DataType::Bf16),
             checkpoint: Some("Model-DSpine-b16".into()),
         }
     }
@@ -1117,7 +1117,7 @@ mod tests {
             ..facts.clone()
         };
         let dtl = crate::engine::qwen3_traffic::step_dtypes(&run_spec(&spec, &lm8)).unwrap();
-        assert_eq!(dtl.head, Some(SynDataType::Fp8_143));
+        assert_eq!(dtl.head, Some(DataType::Fp8_143));
         let vl = json::parse_json(&model_desc_json("m", "ckpt", &spec, 4096, &lm8, Some(&dtl))).unwrap();
         assert_eq!(
             vl.get("precision").and_then(|p| p.get("weights")).and_then(|x| x.as_str()),

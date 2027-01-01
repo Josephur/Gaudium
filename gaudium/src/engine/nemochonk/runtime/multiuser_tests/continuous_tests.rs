@@ -258,7 +258,7 @@ fn staggered_streams_replenish_slots_without_leaking_state() {
     // other tests and exercise the real forwarding and run-filtered snapshot.
     const CHILD: &str = "NEMO_INTERLEAVE_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
+        let out = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),

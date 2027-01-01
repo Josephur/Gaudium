@@ -414,6 +414,38 @@ fn active(base: &Path) -> Result<String, String> {
     }
 }
 
+/// Only the server names an edit. A caller may repeat its request, even with the same settings.
+fn remember(base: &Path, id: &str, lines: &str) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .map_err(|e| format!("Cannot name the settings change: {e}"))?;
+    let name = format!("{:032x}", u128::from_le_bytes(bytes));
+    let text = format!(
+        r#"{{"change":{},"id":{},"before":{},"after":{}}}"#,
+        jq(&name), jq(id), jq(&active(base)?), jq(lines)
+    );
+    publish(base, "change", &text).map_err(|e| e.to_string())?;
+    Ok(name)
+}
+
+/// The registry as it was before the change `name`, all of it at once. Refused when that is not the last change that
+/// the server took, whoever made the later one and for whichever model.
+// TODO(proof #1217): what goes back is the state before the named change, and only while its own result is in force.
+fn earlier(base: &Path, id: &str, name: &str) -> Result<String, String> {
+    let kept = fs::read_to_string(base.join("change")).ok().and_then(|t| json::parse_json(&t).ok());
+    let text = |k: &str| kept.as_ref().and_then(|v| v.get(k)).and_then(JsonValue::as_str);
+    match text("before") {
+        Some(before) if text("change") == Some(name)
+            && text("id") == Some(id)
+            && !base.join("pending").try_exists().map_err(|e| e.to_string())?
+            && !base.join("trial").try_exists().map_err(|e| e.to_string())?
+            && text("after") == Some(&active(base)?) => Ok(before.into()),
+        _ => Err("The settings were changed again in between, so the earlier ones are not put back.".into()),
+    }
+}
+
 /// Replace `name` in the registry with `text`, private to the server's user. A power cut leaves
 /// the old file or the new one, never a part.
 pub(super) fn publish(base: &Path, name: &str, text: &str) -> std::io::Result<()> {
@@ -461,7 +493,12 @@ pub(super) fn restore_with(
     // TODO(proof #1217): every alias the command line names is served or was skipped as
     // an accepted registration, no saved record alone fails a start, and a start refused here arms
     // no trial for `commit`.
-    let named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
+    let mut named: Vec<String> = cfg.per_model.iter().map(|(id, _)| id.clone()).collect();
+    for (id, _) in &crate::nic::options::configured().probes_by_model {
+        if !named.iter().any(|n| n == id) {
+            named.push(id.clone());
+        }
+    }
     let trial = restore_checked(cfg, &base, selection, &context::capacity_for, &|cfg, selection, skipped| {
         let was_skipped = |id: &str| skipped.iter().any(|entry| entry.id == id);
         for id in &named {
@@ -604,14 +641,14 @@ fn restore_lines(
     let old = |line: &str| !trial || accepted.lines().any(|l| l == line);
     // (of each kind the last line counts, with whether it is new)
     type Kept<T> = Option<(T, bool)>;
-    let mut models = Vec::<(String, Kept<u64>, Kept<JsonValue>)>::new();
+    let mut models = Vec::<(String, Kept<room::Room>, Kept<JsonValue>)>::new();
     for (line, (id, load)) in loads.iter().filter_map(|l| Some((l, load_entry(l)?))) {
         let i = models.iter().position(|(own, ..)| *own == id).unwrap_or_else(|| {
             models.push((id, None, None));
             models.len() - 1
         });
         match load {
-            Load::Context(ctx) => models[i].1 = Some((ctx, !old(line))),
+            Load::Context(room) => models[i].1 = Some((room, !old(line))),
             Load::Formats(v) => models[i].2 = Some((v, !old(line))),
         }
     }
@@ -856,7 +893,7 @@ fn restore_lines(
             .any(|d| d.id == id && d.deferred_draft_err.is_some());
         let alone = |ctx, choice| with_load_cap(cfg, &id, ctx, choice, cap_of).ok();
         let context_only = || alone(ctx, None).filter(|_| !has_deferred_draft && !rem_ctx && choice.is_some() && !new_choice && (!new_ctx || formats::apply(cfg, &id, choice.as_ref().unwrap()).is_err()));
-        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && !rem_fmt && (!new_choice || context::with(cfg, &id, ctx.unwrap()).is_err()));
+        let formats_only = || alone(None, choice.as_ref()).filter(|_| ctx.is_some() && choice.is_some() && !new_ctx && !rem_fmt && (!new_choice || room::with(cfg, &id, ctx.unwrap()).is_err()));
         let (kept, lost) = match context_only() {
             Some(next) => (Some(next), true),
             None => (formats_only(), false),
@@ -939,15 +976,15 @@ fn restore_lines(
     Ok((trial, unread.take(), skipped))
 }
 
-/// `cfg` with the context and the formats that the registry keeps for model `id`.
+/// `cfg` with the room and the formats that the registry keeps for model `id`.
 fn with_load(
     cfg: &ServerConfig,
     id: &str,
-    ctx: Option<u64>,
+    ctx: Option<room::Room>,
     choice: Option<&JsonValue>,
 ) -> Result<ServerConfig, String> {
     let next = match ctx {
-        Some(ctx) => context::with(cfg, id, ctx)?.0,
+        Some(ctx) => room::with(cfg, id, ctx)?.0,
         None => cfg.clone(),
     };
     match choice {
@@ -960,7 +997,7 @@ fn with_load(
 fn with_load_cap(
     cfg: &ServerConfig,
     id: &str,
-    ctx: Option<u64>,
+    ctx: Option<room::Room>,
     choice: Option<&JsonValue>,
     cap_of: &dyn Fn(&ServerConfig, &str) -> Result<Option<u64>, String>,
 ) -> Result<ServerConfig, String> {
@@ -972,7 +1009,8 @@ fn with_load_cap(
 
 /// What an entry changes of the load of a served model.
 enum Load {
-    Context(u64),
+    /// (with the slots and the images that belong to it)
+    Context(room::Room),
     Formats(JsonValue),
 }
 
@@ -984,7 +1022,7 @@ fn load_entry(line: &str) -> Option<(String, Load)> {
     }
     let load = match v.get("formats") {
         Some(choice) => Load::Formats(choice.clone()),
-        None => Load::Context(v.get("context")?.as_u64()?),
+        None => Load::Context(room::Room::of_record(&v)?),
     };
     Some((field(&v, "id").to_string(), load))
 }
@@ -1274,14 +1312,18 @@ pub(super) fn handle_in(
             return write_error(stream, 409, "invalid_request_error", "Wait for the model to load.");
         }
         let id = field(v, "id");
-        let described = || match choice {
-            _ if action == "load_options" => formats::describe(served, id, v, &roots),
-            Some(choice) => {
-                let choice = formats::asked(served, id, choice, &roots)?;
-                formats::refuse_unbuilt(served, id, &choice)?;
-                context::describe(state, &formats::with(served, id, &choice)?, id)
+        let described = || {
+            // (sizes and formats are checked with the slots and the images on the screen)
+            let mut seen = room::on_screen(served, id, v)?;
+            let parts = (action == "load_options").then(|| formats::describe(&seen, id, v, &roots)).transpose()?;
+            if let Some(choice) = choice {
+                let choice = formats::asked(&seen, id, choice, &roots)?;
+                formats::refuse_unbuilt(&seen, id, &choice)?;
+                seen = formats::with(&seen, id, &choice)?;
             }
-            None => context::describe(state, served, id),
+            let Some(parts) = parts else { return context::describe(state, &seen, id) };
+            let room = room::describe(state, &seen, id, v.get("context").and_then(JsonValue::as_u64))?;
+            Ok(format!("{},{room}}}", parts.strip_suffix('}').ok_or("The choices could not be described.")?))
         };
         return match described() {
             Ok(data) => write_json(stream, 200, &data),
@@ -1289,6 +1331,7 @@ pub(super) fn handle_in(
         };
     }
     let (mut refused, mut notice) = (400, None);
+    let mut change = None;
     let _edit = EDIT.lock().unwrap_or_else(|e| e.into_inner());
     let result = (|| -> Result<Option<String>, String> {
         let id = label(field(v, "id"))?;
@@ -1330,6 +1373,11 @@ pub(super) fn handle_in(
             register(served, base, v, sel.as_mut(), choice, &roots, preflight)?
         } else if matches!(action, "set_context" | "set_formats") {
             String::new()
+        } else if action == "undo" {
+            let name = super::load_origin::client_tag(v.get("change").and_then(JsonValue::as_str))
+                .ok_or("Name the change to take back.")?;
+            lines = earlier(base, id, name)?;
+            String::new()
         } else {
             let saved = heads(state, id, asked(id)?.as_ref(), &roots)?;
             let mut name = label(field(v, "head"))?.to_string();
@@ -1357,11 +1405,11 @@ pub(super) fn handle_in(
             lines = format!("{lines}{record}\n");
         }
         // a head, a context and the formats change together in one restart
-        let sized = action == "set_context" || v.get("context").is_some();
+        let sized = action == "set_context" || (action != "undo" && room::changes(v));
         if action == "set_formats" && choice.is_none() {
             return Err("Choose the formats to load.".into());
         }
-        if action != "register" && (sized || choice.is_some()) {
+        if !matches!(action, "register" | "undo") && (sized || choice.is_some()) {
             let id = &state.models[state.model_named(id).ok_or("Unknown model")?].id;
             let mut next = served.clone();
             if !record.is_empty() {
@@ -1369,10 +1417,9 @@ pub(super) fn handle_in(
             }
             let mut kept = Vec::new();
             if sized {
-                let asked = v.get("context").and_then(JsonValue::as_u64).ok_or("Enter a context length in tokens.")?;
-                let (sized, ctx) = context::with(&next, id, asked)?;
+                let (sized, room) = room::with(&next, id, room::asked(&next, id, v)?)?;
                 next = sized;
-                kept.push(format!(r#"{{"context":{ctx},"id":{}}}"#, jq(id)));
+                kept.push(room.record(id));
             }
             if let Some(choice) = choice {
                 let (line, chosen) = formats::record(&next, id, &formats::asked(&next, id, choice, &roots)?)?;
@@ -1399,6 +1446,12 @@ pub(super) fn handle_in(
         // (held until the trial is written, so no request starts in between)
         let _slot = idle().inspect_err(|_| refused = 409)?;
         publish(base, CHOSEN, &chosen).map_err(|e| e.to_string())?;
+        if action == "undo" {
+            // TODO(proof #1217): consume the record under EDIT before publishing even a byte-identical restore.
+            publish(base, "change", "").map_err(|e| e.to_string())?;
+        } else {
+            change = Some(remember(base, id, &lines)?);
+        }
         publish(base, "pending", &lines).map_err(|e| e.to_string())?;
         Ok(None)
     })();
@@ -1406,7 +1459,7 @@ pub(super) fn handle_in(
         Err(msg) => write_error(stream, refused, "invalid_request_error", &msg),
         Ok(Some(data)) => write_json(stream, 200, &data),
         Ok(None) => {
-            write_json(stream, 200, &format!(r#"{{"restarting":true,"notice":{}}}"#, notice.as_deref().map_or("null".into(), jq)));
+            write_json(stream, 200, &format!(r#"{{"restarting":true,"change":{},"notice":{}}}"#, change.as_deref().map_or("null".into(), jq), notice.as_deref().map_or("null".into(), jq)));
             crate::signals::term_flag().store(true, Ordering::Release);
         }
     }

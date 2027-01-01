@@ -242,6 +242,7 @@ takes video also takes MP4 and WebM files. Who decodes them depends on
 |---|---|---|
 | H.264 with CABAC coding (most files) | processor | processor |
 | H.264 with a missing picture (damaged, or left out on purpose) | processor | processor |
+| H.264 with a unit whose first bit says that it is damaged | processor | processor |
 | H.264 with CAVLC coding | processor | card |
 | HEVC (Main, Main 10) | HTTP 400; with `--vdec-cpu-hevc` the processor | card |
 | VP9 (profiles 0 and 2) | HTTP 400 | card |
@@ -250,8 +251,12 @@ The processor also takes what the card would get when no loaded model
 lends its decoder cores, as long as it is H.264. HEVC on the processor is
 off by default. With `--vdec-cpu-hevc` the processor treats HEVC like
 H.264, and with `auto` it also gets the HEVC videos that the card does not
-take: those with a side of up to 32 pixels, with stored (PCM) blocks or
-with unequal bit depths. All formats need
+take: those with a side of up to 32 pixels, with stored (PCM) blocks,
+with unequal bit depths or with a unit whose first bit says that it is
+damaged. Without the option there is no processor to turn to, and the
+request ends with an error when the decoding comes to such a unit. One in
+a part of the file that is not decoded, such as the tail behind the last
+frame that is asked for, goes unnoticed. All formats need
 progressive pictures in 4:2:0 with 8 or 10 bits a sample, up to 4096
 pixels a side. On the card each side must be larger than 75 pixels in
 VP9 and 32 in HEVC; H.264 with a side of 16 pixels goes to the processor.
@@ -677,7 +682,8 @@ repeats itself ends at `--max-new`.
   `supports_thinking_off`: whether `enable_thinking: false` is taken; `false`: it is refused,
   parallel calls, reasoning and its effort levels), `modalities` and the image / video limits a request
   must fit, `bos_token` / `eos_token`, `total_slots` (lanes), `model_desc`, `prefix_cache`, `cache_ram`
-  (null for a model whose engine keeps nothing in the host-RAM tier), and which optional features the
+  (null for a model whose engine keeps nothing in the host-RAM tier), `max_choices` (the highest `n` of a chat
+  completion, `--max-choices`), and which optional features the
   server offers (`a2ui`, `xray`, the NIC-core `insight`, ghost drafts, `cors_proxy_enabled`). After the
   model's first load, `options_off` lists each load option asked for (and `--observatory`) that its engine does not honour
   (`{"flag", "why"}`): a server of several models serves that model without it, and a process that
@@ -726,6 +732,20 @@ repeats itself ends at `--max-new`.
   loaded (a file is gone) is not swapped silently: the model starts with the options of the command line and its profile in
   `setup` has the reason in `formatsLost`. A later change of only the context drops such a choice, because the
   new context was not checked with it; the screen says so before the restart. Both actions need the rights of `set_context`.
+- `{"action": "undo", "id", "change"}` puts back, in one restart, everything the last change of the registry replaced: context, slots,
+  images, formats and draft. Send the same model `id` and the `change` ID returned by the server for that edit.
+  Only the server assigns IDs. It ignores a `change` sent with a new edit. Undo works once, even after an identical
+  save, and only until the next edit of any model. If a load fails, the page asks for undo only when it received
+  the ID. If the restart lost that reply, the page asks you to check the current settings.
+- Slots and images go beside the context: `set_context`, `set_formats` and `select_head` take `slots` (any number that fits, the
+  parallel slots that share the context) and `images` (`on`: on the card, `host`: on the server's processor, `off`).
+  With one of them `context` must be there too, because all three are planned from the same memory. Left out keeps
+  what was chosen before, `null` goes back to `--parallel` and `--model-vision` of the start. They never change a format:
+  a choice that does not fit is refused with the reason, and images that were asked for are never left out silently.
+  `context_limits` and `load_options` take both and answer for them. `load_options` adds `slots` (`value`: chosen, or null;
+  `start`; `most` that the context can be split into; `fits`, the largest number that passes the checks; `reason` for the next
+  one) and `vision` (null for a model without images, else `value`, `start` and the `options`, each with the reason it is
+  `refused` for, or null). A profile of `setup` has the choices as `slotsSet` and `imagesSet`.
 - The restart of `set_formats`, `set_context`, `select_head` or `register` loads the model of the change by itself, once,
   also when the page that asked is gone. `disabled_taps` and `client` mean what they mean for `load`.
 - With a model registry, every other start loads the model that a person loaded last with the button of the page, with
@@ -820,7 +840,7 @@ whole budget, and a Direct alias serves the lanes asked or refuses to start. The
 admits and reports with the per-slot figure; the slots together never exceed the total. A split that
 leaves part of the budget unused (whole chunks per slot) is logged at start with the nearest totals that
 split exactly. A total below one chunk per slot is refused at start with the smallest total that works.
-An embedding model's context is its input limit and is not split.
+An embedding model's context is split the same way: a slot's share is the longest input it takes.
 
 The API reports the split: `context_length` in `GET /v1/models` and `n_ctx` elsewhere are one slot's
 share, and `meta.context_budget` (also in `info` of `GET /gaudium/engine`) is
@@ -909,4 +929,13 @@ python3 tools/quality/check_embeddings.py --url http://127.0.0.1:8080 --model my
 ```
 
 Clients that send one text after the other share tiles too: behind an answer the card waits up to 3 ms for the
-clients just answered. A client alone never waits.
+clients just answered. A client alone never waits. At most `--parallel` requests share a read: with one slot
+every request is read by itself, and its texts still share tiles. The slots cost no card memory of their own;
+the context of one slot does. [Measured with 1 and 16 slots](measurements/qwen3-embedding-slots/README.md).
+
+To compare two loads, keep the record of the first and check the second against it:
+
+```bash
+python3 tools/quality/check_embeddings.py --url $URL --slots 1 --clients 16 --out one.json
+python3 tools/quality/check_embeddings.py --url $URL --slots 16 --clients 16 --same-as one.json --rate
+```

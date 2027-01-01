@@ -1,12 +1,26 @@
-//! Decisions of this crate that exist in Rattle too (`gaudium/rattle/rt/src/safety/`), each asked of both: numbers at
+//! Decisions of this crate that exist in Rattle too (`gaudium/rattle/rt/src/safety/`, and
+//! `hostmem/free_blocks.rt`), each asked of both: numbers at
 //! the limits of 64 bits and around each other, and every state with every event. Where Rust ends the process over a
 //! number that does not fit, Rattle says that there is none. One file for each module of Rattle.
 #![cfg(feature = "rattle")]
 use gaudium_both::both::{self, Dice, Part, Same};
 use std::panic::{catch_unwind, resume_unwind, UnwindSafe};
 
+mod cache_pieces;
+mod cache_store;
+mod free_blocks;
+mod draft_head;
+mod heap_table;
+mod lanes;
+mod lm_head;
+mod load_parts;
 mod nic_core;
+mod prefix_reuse;
 mod radar;
+mod slabs;
+mod snapshot_mem;
+mod snapshot_slots;
+mod v2_moe_sram;
 
 const EDGES: [u64; 22] = [
     0, 1, 2, 3, 4, 7, 8, 127, 128, 4095, 4096, 1 << 20, (1 << 28) - 1, 1 << 28, (1 << 32) - 1, 1 << 32, 96 << 30, 1 << 62,

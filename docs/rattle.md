@@ -75,6 +75,28 @@ The default builds without a crate cache. On a trusted runner, add `--cache DIRE
 
 The gate builds the native engine, runs its version and linked decoder checks, and runs the allocator and signals, startup environment, subprocess, panic-guard, checkpoint, and decoder contracts on the CPU. Exit status 0 means all requested checks passed, 1 identifies the failed phase, and 2 means the command-line arguments were invalid. Hosted CI runs `tools/check-native --source-only`, which catches Rust-only Unix process launch extensions outside the shared process boundary and test-only code.
 
+### Unit tests with OpenRattle
+
+`tools/rattle/native test` compiles the inner crates with their `#[cfg(test)]` code and runs their `#[test]` functions. It uses the pinned compiler and the test harness of the same checkout. Cargo and rustc take no part.
+
+```sh
+export RATTLE_HOME=/path/to/openrattle/rattle
+tools/rattle/native test --sdk /path/to/built/sdk    # all inner crates
+tools/rattle/native test files text                  # these need no SDK
+```
+
+The crates are `decisions`, `files`, `text`, `both`, `base`, `pictures`, `video` and `card`. The engine crate and the tests in the `tests/` folders are not covered. Before any test starts, the compiler's test list is compared with the `#[test]` functions that the runner finds in the sources by itself: the same qualified names, and for each the same `#[ignore]` and `#[should_panic]`. If they differ, no test of that crate starts. Ignored tests never run here, because some open a card. A `#[should_panic]` test passes when it panics. One with an expected message is refused, as this runner does not compare messages yet. Each test runs in a process of its own with the crate's folder as its working directory and a limit of 120 seconds. It gets none of the caller's `GAUDIUM_`, `GAUDI_`, `HABANA_` and `HLS_` variables, so `GAUDIUM_TEST_CARDS` cannot reach it. Every crate is compiled from its sources, without the crate cache. The link is unproved, so a pass is a test result and no proof.
+
+[`native_units.json`](../tools/rattle/native_units.json) states what is expected, each entry with its reason:
+
+- `known_failures`: a test that fails, and a text that it prints. It must panic and print that text.
+- `left_out`: a `#[test]` in the sources that this build does not contain, for example behind the feature `rattle`.
+- `does_not_build`: a crate whose tests the compiler refuses, with the step and a part of the message. The run names it as not covered.
+
+Every difference fails the run: a new failure, a known failure that passes or fails in another way, a disagreement between the compiler's list and the sources, a crate that builds again, and an entry that matches nothing. So does a crate that builds and has no passing test, and a run in which no test passed. Remove an entry in the change that repairs its test.
+
+`tools/check-native --unit-tests` runs the same command after the host contracts. Without that option neither the host check nor hosted CI runs these tests.
+
 ### How `tools/rattle/cargo` and `tools/rattle/join-cc` Work
 
 1. `tools/rattle/cargo` validates the OpenRattle checkout via `tools/rattle/identity.py --mode build` and builds a content-based cache key covering `gaudium/rattle/rt/{src,proofs,BUILD.bazel,MODULE.bazel}`, `gaudium/rattle/{Cargo.toml,build.rs,src}`, `tools/rattle/*`, the OpenRattle commit, compiler SHA-256, aggregate stdlib SHA-256, Cargo feature (`rattle` vs. `rattle-trial`), and `RATTLE_TABLE_SPACE`.

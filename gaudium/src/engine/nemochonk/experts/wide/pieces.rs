@@ -224,6 +224,12 @@ pub(super) enum SubProg {
     Mode1PostRouted,
     Mode1PostShared1,
     Mode1PostShared2,
+    /// Standalone plain pre-routing + `V2Split2Row` sub-program before staged multi-chunk V2 waves,
+    /// keeping `V2Chunk` sub-programs passthrough-free so full chunks share one Compact run table.
+    V2Pre,
+    /// Single-node 128-byte-aligned compute eDMA copy staging one chunk's route words from the
+    /// planner's staging slab into the shared active route window before `V2Chunk`.
+    V2RouteCopy { word_off: u32, copy_bytes: u32 },
     /// V2 FP8-143 living-row chunk sub-program (`prepare_tiled_windows_reusing` over 2 banks):
     /// `T = 1..=8` runs in 1 single sub-program (`with_pre = true, with_post = true`);
     /// wide prompts (`T = 16..=1,024`) split cleanly into `<= 2,048`-row chunks so `s_h`/`s_a2`

@@ -28,6 +28,7 @@ pub(super) struct DirectFront {
     load: usize,
     retired: Option<&'static str>,
     breaker: Option<&'static str>,
+    asks_taps: bool,
     observatory: bool,
     observatory_trace: bool,
     generation_first: bool,
@@ -83,9 +84,14 @@ impl DirectFront {
         self.steer > 0
     }
 
-    /// Whether a readout tap is among them.
+    /// Whether a readout tap option is among them.
     pub(super) fn taps(&self) -> bool {
         self.taps > 0
+    }
+
+    /// Whether the options ask for at least one active NIC tap (excluding `off`-only mind reader).
+    pub(super) fn asks_taps(&self) -> bool {
+        self.asks_taps
     }
 
     /// Whether the options ask for prompt rows, decode rows, or both.
@@ -414,6 +420,7 @@ pub(super) fn parse_front(args: &mut Vec<String>) -> Option<(DirectFront, impl F
         load: direct_load_args,
         retired,
         breaker,
+        asks_taps: nic_options.asks_taps(),
         observatory,
         observatory_trace,
         generation_first,
@@ -550,7 +557,10 @@ fn check_tap_files() {
     let o = gaudium::nic::options::get();
     for file in o.probes_file.iter().chain(o.probes_by_model.iter().map(|(_, f)| f)) {
         // (probes a model calibrates itself are made and read at its load)
-        if gaudium::nic::options::probes_auto(file) {
+        if gaudium::nic::options::probes_auto(file)
+            || gaudium::nic::options::probes_on(file)
+            || gaudium::nic::options::probes_off(file)
+        {
             continue;
         }
         if let Err(e) = gaudium::nic::probes::load(file) {

@@ -202,6 +202,12 @@ impl WideMoeSchedule {
                 let done = self.emit_shared_second(launcher, cfg, w, Vec::new(), &mut nodes)?;
                 self.emit_residual(launcher, cfg, w, r_post_mixer, r_out, done, &mut nodes)?;
             }
+            SubProg::V2Pre => {
+                self.emit_v2_pre_only(launcher, cfg, w, r_block_in, &mut nodes)?;
+            }
+            SubProg::V2RouteCopy { word_off, copy_bytes } => {
+                self.emit_v2_route_copy(*word_off, *copy_bytes, &mut nodes)?;
+            }
             SubProg::V2Chunk(chunk) => {
                 let residuals = [r_block_in, r_post_mixer, r_out];
                 self.emit_v2_chunk(launcher, cfg, w, residuals, *chunk, None, &mut Default::default(), &mut nodes)?;

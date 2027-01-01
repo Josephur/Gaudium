@@ -402,11 +402,23 @@ fn server() -> i32 {
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
-    eprintln!("PORT {}", listener.local_addr().unwrap().port());
+    write_port(&mut std::io::stderr(), listener.local_addr().unwrap().port());
     super::super::accept_requests(&h.state, &listener);
     let served = super::super::shut_down(&h.state, &listener, None);
     eprintln!("CLOSED {served:?} {:?}", teardown.lock().unwrap());
     super::super::fault_exit::end_code(served.is_err())
+}
+
+/// Says the server's port in one write. Its worker writes to the same file, and `eprintln!` writes a line in pieces: a
+/// message about a fault, which starts with a line break, could come between `PORT ` and the number.
+fn write_port(out: &mut impl Write, port: u16) {
+    out.write_all(format!("PORT {port}\n").as_bytes()).unwrap();
+}
+
+/// The port that a server's output names, or `None` while the line with it is not complete.
+fn port_in(err: &str) -> Option<u16> {
+    let (line, _) = err.split_once("PORT ")?.1.split_once('\n')?;
+    Some(line.parse().unwrap_or_else(|e| panic!("no port in {line:?}: {e}\n{err}")))
 }
 
 struct Run {
@@ -452,11 +464,15 @@ impl Run {
         }
     }
 
+    /// The port of the server, as soon as it has written the whole line.
+    fn port(&mut self) -> u16 {
+        self.until(|r| port_in(&r.err()).is_some());
+        port_in(&self.err()).unwrap()
+    }
+
     /// What `GET path` answers.
     fn get(&mut self, path: &str) -> String {
-        self.until(|r| r.err().contains("PORT "));
-        let err = self.err();
-        let port: u16 = err.split_once("PORT ").unwrap().1.lines().next().unwrap().parse().unwrap();
+        let port = self.port();
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(c, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
@@ -467,9 +483,7 @@ impl Run {
 
     /// What `POST path` with JSON `body` answers.
     fn post_json(&mut self, path: &str, body: &str) -> String {
-        self.until(|r| r.err().contains("PORT "));
-        let err = self.err();
-        let port: u16 = err.split_once("PORT ").unwrap().1.lines().next().unwrap().parse().unwrap();
+        let port = self.port();
         let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
         c.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
         write!(
@@ -503,6 +517,35 @@ fn counting(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     dir
+}
+
+/// A read of the output can end anywhere in the line with the port: it counts only once its line break is there.
+#[test]
+fn the_port_is_read_only_from_a_complete_line() {
+    let (before, line) = ("OPEN\n", "PORT 43211\n");
+    let all = format!("{before}{line}CLOSED Ok(()) None\n");
+    for read in 0..=all.len() {
+        let whole = read >= before.len() + line.len();
+        assert_eq!(port_in(&all[..read]), whole.then_some(43211), "{:?}", &all[..read]);
+    }
+}
+
+/// Nothing that the worker writes can come between the parts of the line with the port: it has only one.
+#[test]
+fn the_port_is_said_in_one_write() {
+    struct Writes(Vec<Vec<u8>>);
+    impl Write for Writes {
+        fn write(&mut self, part: &[u8]) -> std::io::Result<usize> {
+            self.0.push(part.to_vec());
+            Ok(part.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Writes(Vec::new());
+    write_port(&mut out, 43211);
+    assert_eq!(out.0, [b"PORT 43211\n"]);
 }
 
 /// The server waits for the whole drain, up to `--stop-limit`, and the guard for the server.

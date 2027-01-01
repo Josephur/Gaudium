@@ -377,14 +377,23 @@ impl rapid_family::Resident for Adapter<'_> {
         if !prefix.is_empty() {
             self.prefill(prefix).map_err(|e| e.to_string())?;
             // Greedy serving already has the last pick on the card. Stage Rapid's forced token before timing.
-            let id = self
-                .tokens
-                .get(prefix.len())
-                .ok_or("missing Gemma decode token")?;
-            self.r.set_token(*id as u32).map_err(|e| e.to_string())?;
-            self.held = Some((*id as u32, false));
+            if let Some(&id) = self.tokens.get(prefix.len()) {
+                self.r.set_token(id as u32).map_err(|e| e.to_string())?;
+                self.held = Some((id as u32, false));
+            }
         }
         Ok(())
+    }
+    fn stage_decode_token(&mut self, id: i32) -> Result<(), String> {
+        let id = token(id, self.r.layout.d.vocab)?;
+        if self.held.map(|held| held.0) != Some(id) {
+            self.r.set_token(id).map_err(|e| e.to_string())?;
+            self.held = Some((id, false));
+        }
+        Ok(())
+    }
+    fn heartbeat(&self, detail: &str) {
+        self.owner.live.set_phase("ready", detail);
     }
     fn forward(&mut self, ids: &[i32], pos: usize, decode: bool) -> Result<(), String> {
         match (decode, ids) {

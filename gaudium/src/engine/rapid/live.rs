@@ -1,100 +1,20 @@
-//! Open-ended Unix-socket live Rapid session for real-time single-candidate screening.
+//! Open-ended Unix-socket live Rapid session for real-time single-candidate screening (1..=8 cards).
+use super::live_wire::{
+    append_ledger, effective_rate, format_priority_change, gate_from_code, parse_priority, request_samples,
+    phase_str, read_line_json, refused_json, round2, round3, write_atomic, write_line_json, Gate,
+    Signatures, SocketGuard, DRIFT_LIMIT_PCT, IDLE_TELEMETRY_SECS, LEADER_CHECK_PCT, MAX_TRY_SECS,
+};
 use super::plan::{self, Phase, Trial};
 use super::*;
-use crate::json::{parse_json, JsonValue};
-use std::collections::VecDeque;
-use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader};
+use crate::json::JsonValue;
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 
-/// Queue return code signalling a clean yield to a waiting higher-priority job.
-const QUEUE_YIELD: i32 = 75;
-/// Maximum JSON request line accepted on the live Unix socket (64 KiB).
-const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// Bounded signature-dedup cache size so long sessions never leak memory.
-const MAX_SIGNATURES: usize = 4096;
 /// Tiles filled per queue `begin..end` slice during a deep prefix fill (stays well under 180 s).
 const PREFIX_FILL_SLICE_TILES: usize = 16;
-/// Maximum seconds any single try arm may run before failing the session watchdog.
-const MAX_TRY_SECS: u64 = 150;
-/// Periodic idle heartbeat refresh interval so telemetry stays well inside watch.py (20 s) and queue (90 s) limits.
-const IDLE_TELEMETRY_SECS: u64 = 5;
-/// Relative control drift percentage above which a trial window is flagged unstable.
-const DRIFT_LIMIT_PCT: f64 = 3.0;
-/// Minimum improvement over the current control that triggers an immediate paired control check.
-const LEADER_CHECK_PCT: f64 = 0.5;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Gate {
-    Ok,
-    Yield,
-}
 
 fn gate(s: &Session, op: &str) -> Result<Gate, String> {
-    match s.gate_code(op)? {
-        0 => Ok(Gate::Ok),
-        QUEUE_YIELD => Ok(Gate::Yield),
-        code => Err(format!("queue {op} returned exit {code}. Draining")),
-    }
-}
-
-struct SocketGuard {
-    sock: PathBuf,
-    ready: Option<PathBuf>,
-}
-
-impl SocketGuard {
-    /// Bind a fresh Unix socket and take cleanup ownership only after `bind` succeeds.
-    fn bind(sock: &Path) -> Result<(UnixListener, Self), String> {
-        let listener =
-            UnixListener::bind(sock).map_err(|e| format!("bind {}: {e}", sock.display()))?;
-        Ok((
-            listener,
-            Self {
-                sock: sock.to_path_buf(),
-                ready: None,
-            },
-        ))
-    }
-
-    fn arm_ready(&mut self, ready: PathBuf) {
-        self.ready = Some(ready);
-    }
-}
-
-impl Drop for SocketGuard {
-    fn drop(&mut self) {
-        if let Some(ready) = &self.ready {
-            let _ = fs::remove_file(ready);
-        }
-        let _ = fs::remove_file(&self.sock);
-    }
-}
-
-#[derive(Default)]
-struct Signatures {
-    map: BTreeMap<String, String>,
-    order: VecDeque<String>,
-}
-
-impl Signatures {
-    fn get(&self, sig: &str) -> Option<&str> {
-        self.map.get(sig).map(String::as_str)
-    }
-
-    fn insert(&mut self, sig: String, id: String) {
-        if self.map.contains_key(&sig) {
-            return;
-        }
-        while self.order.len() >= MAX_SIGNATURES {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
-            }
-        }
-        self.order.push_back(sig.clone());
-        self.map.insert(sig, id);
-    }
+    gate_from_code(op, s.gate_code(op)?)
 }
 
 struct Workload {
@@ -114,12 +34,14 @@ struct Workload {
     kernels_tsv: PathBuf,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BudgetInfo {
     free_pages: usize,
     total_pages: usize,
     control_cmd_pages: usize,
     code_slots_left: usize,
-    host_bytes: usize,
+    host_bytes_max: usize,
+    host_bytes_total: usize,
 }
 
 impl BudgetInfo {
@@ -131,13 +53,37 @@ impl BudgetInfo {
                 .parse()
                 .map_err(|_| "malformed budget counter".into())
         };
+        let free_pages = next(&mut parts)?;
+        let total_pages = next(&mut parts)?;
+        let control_cmd_pages = next(&mut parts)?;
+        let code_slots_left = next(&mut parts)?;
+        let host_bytes = next(&mut parts)?;
         Ok(Self {
-            free_pages: next(&mut parts)?,
-            total_pages: next(&mut parts)?,
-            control_cmd_pages: next(&mut parts)?,
-            code_slots_left: next(&mut parts)?,
-            host_bytes: next(&mut parts)?,
+            free_pages,
+            total_pages,
+            control_cmd_pages,
+            code_slots_left,
+            host_bytes_max: host_bytes,
+            host_bytes_total: host_bytes,
         })
+    }
+
+    /// Combine per-rank budgets conservatively across a multi-card group: tightest free headroom
+    /// (`min`), largest per-rank control/host footprint (`max`), and summed whole-session host pool.
+    // TODO(proof #1217): a multi-rank budget never overstates any single card's free pages or code slots, and never understates per-rank max or whole-session total host pool bytes.
+    fn aggregate(replies: &[String]) -> Result<Self, String> {
+        let mut iter = replies.iter();
+        let mut acc = Self::parse(iter.next().ok_or("missing budget reply")?)?;
+        for raw in iter {
+            let other = Self::parse(raw)?;
+            acc.free_pages = acc.free_pages.min(other.free_pages);
+            acc.total_pages = acc.total_pages.min(other.total_pages);
+            acc.control_cmd_pages = acc.control_cmd_pages.max(other.control_cmd_pages);
+            acc.code_slots_left = acc.code_slots_left.min(other.code_slots_left);
+            acc.host_bytes_max = acc.host_bytes_max.max(other.host_bytes_max);
+            acc.host_bytes_total = acc.host_bytes_total.saturating_add(other.host_bytes_total);
+        }
+        Ok(acc)
     }
 }
 
@@ -182,19 +128,16 @@ impl LiveState {
     }
 
     fn append_ledger(&self, entry: &JsonValue) {
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.ledger)
-        {
-            let _ = writeln!(f, "{}", entry.dump()).and_then(|()| f.flush());
-        }
+        append_ledger(&self.ledger, entry);
     }
 
     fn status_json(&self, s: &Session, state: &str) -> JsonValue {
         let mut fields = vec![
             ("ok".into(), JsonValue::Bool(true)),
             ("state".into(), JsonValue::Str(state.into())),
+            ("runner".into(), JsonValue::Str("rapid-stage".into())),
+            ("family".into(), JsonValue::Str("nemochonk".into())),
+            ("cards".into(), JsonValue::Int(s.cards as i64)),
             ("load_s".into(), round3(self.load_us as f64 / 1e6)),
             (
                 "prefix_fill_s".into(),
@@ -236,12 +179,17 @@ impl LiveState {
             ),
             (
                 "host_pool_bytes".into(),
-                JsonValue::Int(self.budget.host_bytes as i64),
+                JsonValue::Int(self.budget.host_bytes_total as i64),
+            ),
+            (
+                "host_pool_bytes_max_rank".into(),
+                JsonValue::Int(self.budget.host_bytes_max as i64),
             ),
             ("context".into(), JsonValue::Int(s.context as i64)),
             ("settings".into(), JsonValue::Str(s.settings.clone())),
         ];
         if let Some(w) = &self.workload {
+            let pipeline = w.control.depth(s.cards).unwrap_or(1);
             fields.push((
                 "workload".into(),
                 JsonValue::Object(vec![
@@ -252,6 +200,7 @@ impl LiveState {
                     ("prefix".into(), JsonValue::Int(w.control.prefix as i64)),
                     ("rows".into(), JsonValue::Int(w.control.rows as i64)),
                     ("tile".into(), JsonValue::Int(w.control.tile as i64)),
+                    ("pipeline".into(), JsonValue::Int(pipeline as i64)),
                     ("samples".into(), JsonValue::Int(w.samples as i64)),
                     (
                         "control_every".into(),
@@ -289,48 +238,6 @@ impl LiveState {
     }
 }
 
-fn effective_rate(tries: u64, total_seconds: f64) -> f64 {
-    if tries == 0 || total_seconds <= 0.0 || !total_seconds.is_finite() {
-        return 0.0;
-    }
-    (tries as f64) * 3600.0 / total_seconds
-}
-
-fn round2(v: f64) -> JsonValue {
-    JsonValue::Float((v * 100.0).round() / 100.0)
-}
-
-fn round3(v: f64) -> JsonValue {
-    JsonValue::Float((v * 1000.0).round() / 1000.0)
-}
-
-fn phase_str(p: Phase) -> &'static str {
-    match p {
-        Phase::Prefill => "prefill",
-        Phase::Decode => "decode",
-    }
-}
-
-fn refused_json(cmd: &str, id: &str, status: &str, reason: &str, slots: usize) -> JsonValue {
-    JsonValue::Object(vec![
-        ("ok".into(), JsonValue::Bool(false)),
-        ("cmd".into(), JsonValue::Str(cmd.into())),
-        ("id".into(), JsonValue::Str(id.into())),
-        ("status".into(), JsonValue::Str(status.into())),
-        ("exact".into(), JsonValue::Bool(false)),
-        ("reason".into(), JsonValue::Str(reason.into())),
-        ("session_alive".into(), JsonValue::Bool(true)),
-        ("code_slots_left".into(), JsonValue::Int(slots as i64)),
-    ])
-}
-
-fn write_atomic(path: &Path, body: &str) -> Result<String, String> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
-    Ok(hex(&g2cf_proto::crypto::sha384(body.as_bytes())))
-}
-
 fn opt_flag(v: Option<bool>) -> &'static str {
     match v {
         None => "-",
@@ -339,32 +246,10 @@ fn opt_flag(v: Option<bool>) -> &'static str {
     }
 }
 
-fn parse_priority(obj: Option<&JsonValue>) -> Result<[i32; 6], String> {
-    let Some(v) = obj else {
-        return Ok([0; 6]);
-    };
-    let entries = v
-        .as_object()
-        .ok_or("priority must be a JSON object of feature weights")?;
-    let names = ["matrix", "depth", "fanout", "bytes", "position", "locality"];
-    let mut w = [0i32; 6];
-    for (k, val) in entries {
-        let idx = names
-            .iter()
-            .position(|&n| n == k)
-            .ok_or_else(|| format!("unknown priority key {k:?}"))?;
-        let n = val
-            .as_i64()
-            .ok_or_else(|| format!("priority {k} must be an integer"))?;
-        if !(-1024..=1024).contains(&n) {
-            return Err(format!("priority {k} must be in -1024..=1024"));
-        }
-        w[idx] = n as i32;
-    }
-    Ok(w)
-}
-
-fn build_control_line(req: &JsonValue) -> Result<(String, usize, usize, Option<String>), String> {
+fn build_control_line(
+    req: &JsonValue,
+    cards: usize,
+) -> Result<(String, usize, usize, Option<String>), String> {
     let phase = req
         .get("phase")
         .and_then(JsonValue::as_str)
@@ -387,8 +272,15 @@ fn build_control_line(req: &JsonValue) -> Result<(String, usize, usize, Option<S
         .unwrap_or_else(|| rows.min(MAX_ROWS));
     let chain = req.get("chain").and_then(JsonValue::as_bool);
     let time = req.get("time").and_then(JsonValue::as_bool);
+    let pipeline = match req.get("pipeline") {
+        Some(v) => Some(v.as_u64().ok_or("pipeline must be a positive integer")? as usize),
+        None => None,
+    };
     if phase == "decode" && chain.is_some() {
         return Err("decode workload does not accept chain".into());
+    }
+    if phase == "decode" && pipeline.is_some() {
+        return Err("decode workload does not accept pipeline".into());
     }
     let samples = req
         .get("samples")
@@ -408,13 +300,17 @@ fn build_control_line(req: &JsonValue) -> Result<(String, usize, usize, Option<S
         .get("prompt_path")
         .and_then(JsonValue::as_str)
         .map(str::to_owned);
-    let line = format!(
+    let mut line = format!(
         "control\t{phase}\t{prefix}\t{rows}\t{tile}\t{}\t-\t{}\t0,0,0,0,0,0\t-\t-\t-",
         opt_flag(chain),
         opt_flag(time)
     );
-    // Validate syntax immediately before touching card state.
-    let _ = Trial::parse(&line)?;
+    if let Some(d) = pipeline {
+        line.push_str(&format!("\t{d}"));
+    }
+    // Validate syntax and multi-card pipeline depth immediately before touching card state.
+    let parsed = Trial::parse(&line)?;
+    parsed.depth(cards)?;
     Ok((line, samples, control_every, prompt_path))
 }
 
@@ -429,7 +325,7 @@ struct ParsedTry {
     force_control: bool,
 }
 
-fn parse_try_request(req: &JsonValue, w: &Workload) -> Result<ParsedTry, String> {
+fn parse_try_request(req: &JsonValue, w: &Workload, cards: usize) -> Result<ParsedTry, String> {
     let id = req
         .get("id")
         .and_then(JsonValue::as_str)
@@ -455,6 +351,21 @@ fn parse_try_request(req: &JsonValue, w: &Workload) -> Result<ParsedTry, String>
     let time = match req.get("time") {
         Some(v) => Some(v.as_bool().ok_or("time must be true or false")?),
         None => base_time,
+    };
+    let explicit_pipeline = match req.get("pipeline") {
+        Some(v) => Some(v.as_u64().ok_or("pipeline must be a positive integer")? as usize),
+        None => None,
+    };
+    if control.phase == Phase::Decode && explicit_pipeline.is_some() {
+        return Err("decode try does not accept pipeline".into());
+    }
+    let pipeline = match explicit_pipeline {
+        Some(d) => Some(d),
+        None if control.phase == Phase::Prefill && tile > 0 => {
+            let limit = cards.min(control.rows / tile);
+            control.pipeline.map(|d| d.min(limit.max(1)))
+        }
+        None => None,
     };
     let weights = parse_priority(req.get("priority"))?;
     let scores = weights
@@ -510,24 +421,19 @@ fn parse_try_request(req: &JsonValue, w: &Workload) -> Result<ParsedTry, String>
         k_pins.join(",")
     };
     let order_col = order_hash.as_deref().unwrap_or("-");
-    let plan_line = format!(
+    let mut plan_line = format!(
         "{id}\t{phase}\t{}\t{}\t{tile}\t{}\t-\t{}\t{scores}\t{target_col}\t{pin_col}\t{order_col}",
         control.prefix,
         control.rows,
         opt_flag(chain),
         opt_flag(time)
     );
+    if let Some(d) = pipeline {
+        plan_line.push_str(&format!("\t{d}"));
+    }
     let trial = Trial::parse(&plan_line)?;
-    let samples = match req.get("samples") {
-        Some(v) => {
-            let n = v.as_u64().ok_or("samples must be an integer")? as usize;
-            if !(2..=20).contains(&n) {
-                return Err("samples must be in 2..=20".into());
-            }
-            n
-        }
-        None => w.samples,
-    };
+    trial.depth(cards)?;
+    let samples = request_samples(req, w.samples)?;
     let force = req.get("force").and_then(JsonValue::as_bool).unwrap_or(false);
     let force_control = req
         .get("force_control")
@@ -547,21 +453,17 @@ fn parse_try_request(req: &JsonValue, w: &Workload) -> Result<ParsedTry, String>
     if req.get("tile").is_some() {
         changes.push(format!("tile={tile}"));
     }
+    if let Some(d) = explicit_pipeline {
+        changes.push(format!("pipeline={d}"));
+    }
     if let Some(c) = req.get("chain").and_then(JsonValue::as_bool) {
         changes.push(format!("chain={}", u8::from(c)));
     }
     if let Some(tm) = req.get("time").and_then(JsonValue::as_bool) {
         changes.push(format!("time={}", u8::from(tm)));
     }
-    if weights.iter().any(|&v| v != 0) {
-        let names = ["matrix", "depth", "fanout", "bytes", "position", "locality"];
-        let kv: Vec<String> = names
-            .iter()
-            .zip(weights)
-            .filter(|(_, v)| *v != 0)
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        changes.push(format!("priority({})", kv.join(",")));
+    if let Some(pri) = format_priority_change(weights) {
+        changes.push(pri);
     }
     if let Some(h) = &order_hash {
         changes.push(format!("order={}", &h[..h.len().min(12)]));
@@ -584,6 +486,18 @@ fn parse_try_request(req: &JsonValue, w: &Workload) -> Result<ParsedTry, String>
         force,
         force_control,
     })
+}
+
+/// Median of per-sample summed worker compute time across all ranks (matches `results.py`).
+fn summed_stage_compute_ns(stages: &[replay::Evidence]) -> u128 {
+    let samples = stages.iter().map(|st| st.times.len()).min().unwrap_or(0);
+    if samples == 0 {
+        return 0;
+    }
+    let totals: Vec<u128> = (0..samples)
+        .map(|i| stages.iter().map(|st| u128::from(st.times[i])).sum())
+        .collect();
+    plan::median_ns(&totals)
 }
 
 fn run_arm(
@@ -692,14 +606,7 @@ fn run_arm(
             break;
         }
     }
-    let compute_ns = trace
-        .stages
-        .first()
-        .map(|st| {
-            let v: Vec<u128> = st.times.iter().map(|&x| u128::from(x)).collect();
-            plan::median_ns(&v)
-        })
-        .unwrap_or(0);
+    let compute_ns = summed_stage_compute_ns(&trace.stages);
     let mut totals = [0usize; 4];
     for st in &trace.stages {
         totals[0] += st.graphs;
@@ -727,9 +634,71 @@ fn run_arm(
 }
 
 fn fetch_budget(b: &mut replay::Cluster, op: &str) -> Result<BudgetInfo, String> {
-    let replies = b.send(op)?;
-    let first = replies.first().ok_or("missing budget reply")?;
-    BudgetInfo::parse(first)
+    BudgetInfo::aggregate(&b.send(op)?)
+}
+
+struct PreparedWorkload {
+    line: String,
+    control: Trial,
+    samples: usize,
+    control_every: usize,
+    prompt_label: String,
+    pending_tokens: Option<Vec<i32>>,
+}
+
+/// Validate a live `workload` request transactionally without mutating `s.tokens` or active state.
+fn prepare_workload_with<F>(
+    s: &Session,
+    req: &JsonValue,
+    vocab_size: u64,
+    encode_prompt: F,
+) -> Result<PreparedWorkload, String>
+where
+    F: FnOnce(&Path) -> Result<Vec<i32>, String>,
+{
+    let (line, samples, control_every, prompt_path) = build_control_line(req, s.cards)?;
+    let control = Trial::parse(&line)?;
+    if control.phase == Phase::Prefill {
+        control.depth(s.cards)?;
+    }
+    if control.chain {
+        if let Err(e) = &s.chain {
+            return Err(format!(
+                "workload chains experts, which this load has no room for: {e}. Raise --reserve-mib or leave chain out"
+            ));
+        }
+    }
+    let (pending_tokens, prompt_label) = if let Some(path_str) = prompt_path {
+        let p = Path::new(&path_str);
+        let encoded = encode_prompt(p)?;
+        if encoded.is_empty()
+            || encoded
+                .iter()
+                .any(|&i| i < 0 || i as u64 >= vocab_size)
+        {
+            return Err("empty prompt or out-of-vocabulary token".into());
+        }
+        let label = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("custom")
+            .to_owned();
+        (Some(encoded), label)
+    } else {
+        (None, "session".to_owned())
+    };
+    let candidate_len = pending_tokens
+        .as_deref()
+        .map_or(s.tokens.len(), <[i32]>::len);
+    control.check_input(candidate_len, s.context)?;
+    Ok(PreparedWorkload {
+        line,
+        control,
+        samples,
+        control_every,
+        prompt_label,
+        pending_tokens,
+    })
 }
 
 fn handle_workload(
@@ -738,86 +707,65 @@ fn handle_workload(
     st: &mut LiveState,
     req: &JsonValue,
 ) -> Result<(JsonValue, bool), String> {
-    let (line, samples, control_every, prompt_path) = match build_control_line(req) {
-        Ok(v) => v,
-        Err(e) => return Ok((refused_json("workload", "workload", "refused", &e, st.budget.code_slots_left), false)),
-    };
-    let control = Trial::parse(&line)?;
-    let prompt_label = if let Some(path_str) = prompt_path {
-        let p = Path::new(&path_str);
+    let prepared = match prepare_workload_with(s, req, st.vocab_size, |p| {
+        let raw = text(p, 16 << 20)?;
         let tok = crate::tokenizer::Tokenizer::from_model_dir(&st.model_dir)
             .map_err(|e| e.to_string())?;
-        let raw = match text(p, 16 << 20) {
-            Ok(r) => r,
-            Err(e) => {
-                return Ok((
-                    refused_json("workload", "workload", "refused", &e, st.budget.code_slots_left),
-                    false,
-                ));
-            }
-        };
-        let encoded = tok.encode(&raw, false);
-        if encoded.is_empty()
-            || encoded
-                .iter()
-                .any(|&i| i < 0 || i as u64 >= st.vocab_size)
-        {
+        Ok(tok.encode(&raw, false))
+    }) {
+        Ok(v) => v,
+        Err(e) => {
             return Ok((
-                refused_json(
-                    "workload",
-                    "workload",
-                    "refused",
-                    "empty prompt or out-of-vocabulary token",
-                    st.budget.code_slots_left,
-                ),
+                refused_json("workload", "workload", "refused", &e, Some(st.budget.code_slots_left)),
                 false,
             ));
         }
-        s.tokens = encoded;
-        p.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("custom")
-            .to_owned()
-    } else {
-        "session".to_owned()
     };
-    if let Err(e) = control.check_input(s.tokens.len(), s.context) {
+    if gate(s, "begin")? == Gate::Yield {
         return Ok((
-            refused_json("workload", "workload", "refused", &e, st.budget.code_slots_left),
-            false,
+            refused_json("workload", "workload", "yielding", "queue requested card", Some(st.budget.code_slots_left)),
+            true,
         ));
     }
+    let PreparedWorkload {
+        line,
+        control,
+        samples,
+        control_every,
+        prompt_label,
+        pending_tokens,
+    } = prepared;
     let plan_path = s.root.join("live-control.plan");
     let pin = write_atomic(&plan_path, &format!("{line}\n"))?;
-    if gate(s, "begin")? == Gate::Yield {
-        return Ok((refused_json("workload", "workload", "yielding", "queue requested card", st.budget.code_slots_left), true));
-    }
     b.barrier(&format!("live_workload {} {pin}", plan_path.display()))?;
     let fill_start = Instant::now();
     let mut yielded = false;
     let total_tiles = control.prefix.div_ceil(MAX_ROWS);
     let mut done_tiles = 0usize;
-    for (i, block) in s.tokens[..control.prefix].chunks(MAX_ROWS).enumerate() {
-        if crate::signals::term_requested() || s.root.join("STOP").exists() {
-            let _ = gate(s, "end");
-            return Err("stop requested during prefix fill".into());
-        }
-        b.tile(i * MAX_ROWS, block)?;
-        done_tiles += 1;
-        if done_tiles % PREFIX_FILL_SLICE_TILES == 0 && done_tiles < total_tiles {
-            if gate(s, "end")? == Gate::Yield || gate(s, "check")? == Gate::Yield {
-                yielded = true;
-                break;
+    {
+        let active_tokens: &[i32] = pending_tokens.as_deref().unwrap_or(&s.tokens);
+        for (i, block) in active_tokens[..control.prefix].chunks(MAX_ROWS).enumerate() {
+            if crate::signals::term_requested() || s.root.join("STOP").exists() {
+                let _ = gate(s, "end");
+                return Err("stop requested during prefix fill".into());
             }
-            if gate(s, "begin")? == Gate::Yield {
-                yielded = true;
-                break;
+            b.tile(i * MAX_ROWS, block)?;
+            done_tiles += 1;
+            if done_tiles % PREFIX_FILL_SLICE_TILES == 0 && done_tiles < total_tiles {
+                if gate(s, "end")? == Gate::Yield || gate(s, "check")? == Gate::Yield {
+                    yielded = true;
+                    break;
+                }
+                if gate(s, "begin")? == Gate::Yield {
+                    yielded = true;
+                    break;
+                }
             }
         }
     }
     if yielded {
         return Ok((
-            refused_json("workload", "workload", "yielding", "queue requested card during prefix fill", st.budget.code_slots_left),
+            refused_json("workload", "workload", "yielding", "queue requested card during prefix fill", Some(st.budget.code_slots_left)),
             true,
         ));
     }
@@ -825,18 +773,30 @@ fn handle_workload(
     st.last_prefix_fill_us = fill_us;
     st.total_prefix_fill_us = st.total_prefix_fill_us.saturating_add(fill_us);
     b.barrier("live_save")?;
+    let prev_tokens = pending_tokens.map(|t| std::mem::replace(&mut s.tokens, t));
     // Unscored warm-up + graph/kernel capture, then scored control baseline.
-    let prime = run_arm(s, b, &control, 0, samples, None, None, None, 0, true, true)?;
-    if !prime.exact {
-        let _ = gate(s, "end");
-        return Err(format!("control warm-up failed ({})", prime.status));
-    }
+    let prime = match run_arm(s, b, &control, 0, samples, None, None, None, 0, true, true) {
+        Ok(p) if p.exact => p,
+        Ok(p) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            let _ = gate(s, "end");
+            return Err(format!("control warm-up failed ({})", p.status));
+        }
+        Err(e) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            return Err(e);
+        }
+    };
     st.workload_index += 1;
     prime.trace.save(&s.root, st.workload_index)?;
     let graphs_tsv = s.root.join(format!("graphs-{:03}.tsv", st.workload_index));
     let kernels_tsv = s.root.join(format!("kernels-{:03}.tsv", st.workload_index));
     let reference = (prime.tokens, prime.bits);
-    let scored = run_arm(
+    let scored = match run_arm(
         s,
         b,
         &control,
@@ -848,11 +808,22 @@ fn handle_workload(
         0,
         true,
         false,
-    )?;
-    if !scored.exact {
-        let _ = gate(s, "end");
-        return Err(format!("control baseline failed ({})", scored.status));
-    }
+    ) {
+        Ok(sc) if sc.exact => sc,
+        Ok(sc) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            let _ = gate(s, "end");
+            return Err(format!("control baseline failed ({})", sc.status));
+        }
+        Err(e) => {
+            if let Some(old) = prev_tokens {
+                s.tokens = old;
+            }
+            return Err(e);
+        }
+    };
     st.budget = fetch_budget(b, "live_mark_cmd")?;
     let yield_after = gate(s, "end")? == Gate::Yield;
     st.controls += 1;
@@ -891,19 +862,6 @@ fn handle_workload(
     Ok((reply, yield_after))
 }
 
-fn parse_control_samples(req: &JsonValue, default: usize) -> Result<usize, String> {
-    match req.get("samples") {
-        Some(v) => {
-            let n = v.as_u64().ok_or("samples must be an integer")? as usize;
-            if !(2..=20).contains(&n) {
-                return Err("samples must be in 2..=20".into());
-            }
-            Ok(n)
-        }
-        None => Ok(default),
-    }
-}
-
 fn handle_control(
     s: &Session,
     b: &mut replay::Cluster,
@@ -912,11 +870,11 @@ fn handle_control(
 ) -> Result<(JsonValue, bool), String> {
     let Some(w) = st.workload.as_mut() else {
         return Ok((
-            refused_json("control", "control", "refused", "set a workload first", st.budget.code_slots_left),
+            refused_json("control", "control", "refused", "set a workload first", Some(st.budget.code_slots_left)),
             false,
         ));
     };
-    let samples = match parse_control_samples(req, w.samples) {
+    let samples = match request_samples(req, w.samples) {
         Ok(n) => n,
         Err(e) => {
             return Ok((
@@ -927,7 +885,7 @@ fn handle_control(
     };
     if gate(s, "begin")? == Gate::Yield {
         return Ok((
-            refused_json("control", "control", "yielding", "queue requested card", st.budget.code_slots_left),
+            refused_json("control", "control", "yielding", "queue requested card", Some(st.budget.code_slots_left)),
             true,
         ));
     }
@@ -991,19 +949,30 @@ fn handle_try(
     req: &JsonValue,
 ) -> Result<(JsonValue, bool), String> {
     let Some(w) = st.workload.as_mut() else {
-        let reply = refused_json("try", "try", "refused", "set a workload first", st.budget.code_slots_left);
+        let reply = refused_json("try", "try", "refused", "set a workload first", Some(st.budget.code_slots_left));
         st.append_ledger(&reply);
         return Ok((reply, false));
     };
-    let parsed = match parse_try_request(req, w) {
+    let parsed = match parse_try_request(req, w, s.cards) {
         Ok(p) => p,
         Err(e) => {
             let id = req.get("id").and_then(JsonValue::as_str).unwrap_or("try");
-            let reply = refused_json("try", id, "refused", &e, st.budget.code_slots_left);
+            let reply = refused_json("try", id, "refused", &e, Some(st.budget.code_slots_left));
             st.append_ledger(&reply);
             return Ok((reply, false));
         }
     };
+    if parsed.trial.chain {
+        if let Err(e) = &s.chain {
+            let reason = format!(
+                "{} chains experts, which this load has no room for: {e}. Raise --reserve-mib or leave chain out",
+                parsed.id
+            );
+            let reply = refused_json("try", &parsed.id, "refused", &reason, Some(st.budget.code_slots_left));
+            st.append_ledger(&reply);
+            return Ok((reply, false));
+        }
+    }
     let req_path = s.root.join("live-try.req");
     let pin = write_atomic(&req_path, &parsed.staging_body)?;
     let prep_replies = b.send(&format!("live_prepare {} {pin}", req_path.display()))?;
@@ -1016,13 +985,13 @@ fn handle_try(
         } else {
             "refused"
         };
-        let reply = refused_json("try", &parsed.id, status, msg, st.budget.code_slots_left);
+        let reply = refused_json("try", &parsed.id, status, msg, Some(st.budget.code_slots_left));
         st.append_ledger(&reply);
         return Ok((reply, false));
     }
     if gate(s, "begin")? == Gate::Yield {
         return Ok((
-            refused_json("try", &parsed.id, "yielding", "queue requested card", st.budget.code_slots_left),
+            refused_json("try", &parsed.id, "yielding", "queue requested card", Some(st.budget.code_slots_left)),
             true,
         ));
     }
@@ -1128,7 +1097,6 @@ fn handle_try(
     let w_phase = phase_str(w.control.phase);
     let w_prefix = w.control.prefix;
     let w_rows = w.control.rows;
-    let w_ctrl_ms = w.control_med_ns;
     st.budget = fetch_budget(b, "live_budget")?;
     let yield_after = gate(s, "end")? == Gate::Yield;
     let wall_ms = wall_start.elapsed().as_secs_f64() * 1000.0;
@@ -1188,37 +1156,10 @@ fn handle_try(
         parsed.id,
         arm.status,
         arm.med_ns as f64 / 1e6,
-        w_ctrl_ms as f64 / 1e6,
+        paired_control_ns as f64 / 1e6,
         delta
     ));
     Ok((reply, yield_after))
-}
-
-fn read_line_json(stream: &mut UnixStream) -> Result<JsonValue, String> {
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|e| format!("socket timeout: {e}"))?;
-    let mut reader = BufReader::new(stream);
-    let mut buf = Vec::new();
-    let mut line = String::new();
-    let mut limited = (&mut reader).take(MAX_REQUEST_BYTES as u64 + 1);
-    limited
-        .read_until(b'\n', &mut buf)
-        .map_err(|e| format!("socket read: {e}"))?;
-    if buf.is_empty() {
-        return Err("empty request".into());
-    }
-    if buf.len() > MAX_REQUEST_BYTES {
-        return Err("request exceeds 64 KiB".into());
-    }
-    line.push_str(std::str::from_utf8(&buf).map_err(|_| "request is not valid UTF-8")?);
-    parse_json(line.trim()).map_err(|e| e.to_string())
-}
-
-fn write_line_json(stream: &mut UnixStream, value: &JsonValue) {
-    let mut line = value.dump();
-    line.push('\n');
-    let _ = stream.write_all(line.as_bytes()).and_then(|()| stream.flush());
 }
 
 pub(super) fn run(args: &[String]) -> Result<(), String> {
@@ -1237,8 +1178,11 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
     let spec = spec.with_scan(&formats, true)?;
     check_kernels(kernels_path)?;
     let mut s = Session::read(Path::new(root), Path::new(prompt), model_path, &spec)?;
-    if s.rounds != 0 || s.cards != 1 {
-        return Err("live mode requires rounds=0 and cards=1 in session file".into());
+    if s.rounds != 0 || !(1..=group::MAX_CARDS).contains(&s.cards) {
+        return Err(format!(
+            "live mode requires rounds=0 and 1..={} cards in session file",
+            group::MAX_CARDS
+        ));
     }
     s.deadline = u64::MAX; // Rolling live lease controlled by queue hook (exit 75), TERM, and idle cutoff.
     s.queue = PathBuf::from(hook);
@@ -1247,20 +1191,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         println!("RAPID\tclosed");
         return Ok(());
     }
-    let pcis = parse_pci_list(pci)?;
-    group::check_cards(1, &pcis.iter().map(|p| p.canonical()).collect::<Vec<_>>())?;
-    let resolved = resolve_pci_cards(&pcis)?;
-    let actual: Vec<String> = resolved.iter().map(|p| p.pci.canonical()).collect();
-    let dram = resolved[0]
-        .probe_hw()
-        .map(|p| p.dram_size_bytes)
-        .filter(|&x| x > 0)
-        .ok_or("HBM probe failed")?;
-    let budgets = vec![CardBudget::from_dram_bytes(
-        resolved[0].pci.clone(),
-        dram,
-        false,
-    )];
+    let (actual, budgets) = probe_card_budgets(s.cards, pci)?;
     let (expected, room) = preflight(&spec, &formats, &s, budgets)?;
     s.chain = room;
     let launch = LiveClusterLaunch {
@@ -1274,7 +1205,11 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         tile_rows: MAX_ROWS as u32,
         include_mtp: false,
         verify_transport: false,
-        transport_kind: TransportKind::SingleCard,
+        transport_kind: if s.cards == 1 {
+            TransportKind::SingleCard
+        } else {
+            TransportKind::HostMemory
+        },
         allow_network_firmware: false,
         tap_cfg: None,
         live_tag_prefix: std::env::var("GAUDI_LIVE_TAG").map_err(|_| "no group grant tag")?,
@@ -1283,6 +1218,8 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
         vision_max_patches: 0,
         settings,
         wide_profile: None,
+        preserve_sram_b: false,
+        flash_single_wide: false,
     };
     let clock = Instant::now();
     let root_canon = s.root.canonicalize().map_err(|e| e.to_string())?;
@@ -1357,7 +1294,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                             Err(e) => {
                                 write_line_json(
                                     &mut stream,
-                                    &refused_json("request", "request", "refused", &e, st.budget.code_slots_left),
+                                    &refused_json("request", "request", "refused", &e, Some(st.budget.code_slots_left)),
                                 );
                                 continue;
                             }
@@ -1418,7 +1355,7 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
                                         "request",
                                         "refused",
                                         &format!("unknown live command {other:?}"),
-                                        st.budget.code_slots_left,
+                                        Some(st.budget.code_slots_left),
                                     ),
                                 );
                             }
@@ -1459,7 +1396,9 @@ pub(super) fn run(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::live_wire::MAX_SIGNATURES;
     use super::*;
+    use crate::json::parse_json;
 
     #[test]
     fn live_workload_and_try_json_parsing() {
@@ -1467,13 +1406,31 @@ mod tests {
             r#"{"cmd":"workload","phase":"prefill","prefix":245760,"rows":1024,"samples":3,"control_every":5}"#,
         )
         .unwrap();
-        let (line, samples, every, prompt) = build_control_line(&req).unwrap();
+        let (line, samples, every, prompt) = build_control_line(&req, 1).unwrap();
         assert_eq!((samples, every, prompt), (3, 5, None));
         let control = Trial::parse(&line).unwrap();
         assert_eq!((control.phase, control.prefix, control.rows, control.tile), (Phase::Prefill, 245_760, 1024, 1024));
 
         let bad_decode = parse_json(r#"{"cmd":"workload","phase":"decode","chain":true}"#).unwrap();
-        assert!(build_control_line(&bad_decode).is_err());
+        assert!(build_control_line(&bad_decode, 1).is_err());
+        let bad_decode_pipe = parse_json(r#"{"cmd":"workload","phase":"decode","pipeline":2}"#).unwrap();
+        assert!(build_control_line(&bad_decode_pipe, 4).is_err());
+
+        // Multi-card 4-card Flash prefill with explicit pipeline depth.
+        let mc_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":4096,"tile":1024,"pipeline":2,"samples":3,"control_every":5}"#,
+        )
+        .unwrap();
+        let (mc_line, _, _, _) = build_control_line(&mc_req, 4).unwrap();
+        let mc_control = Trial::parse(&mc_line).unwrap();
+        assert_eq!((mc_control.rows, mc_control.tile, mc_control.pipeline), (4096, 1024, Some(2)));
+        assert_eq!(mc_control.depth(4), Ok(2));
+        // Pipeline exceeding available cards is refused immediately.
+        let too_deep = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":4096,"tile":1024,"pipeline":5}"#,
+        )
+        .unwrap();
+        assert!(build_control_line(&too_deep, 4).is_err());
 
         let w = Workload {
             control,
@@ -1495,14 +1452,38 @@ mod tests {
             r#"{"cmd":"try","id":"cand-1","priority":{"matrix":128,"depth":1},"force":true}"#,
         )
         .unwrap();
-        let parsed = parse_try_request(&try_req, &w).unwrap();
+        let parsed = parse_try_request(&try_req, &w, 1).unwrap();
         assert_eq!(parsed.id, "cand-1");
         assert!(parsed.force);
         assert_eq!(parsed.trial.weights.0[0], 128);
         assert_eq!(parsed.trial.weights.0[1], 1);
 
         let reserved = parse_json(r#"{"cmd":"try","id":"control"}"#).unwrap();
-        assert!(parse_try_request(&reserved, &w).is_err());
+        assert!(parse_try_request(&reserved, &w, 1).is_err());
+
+        // Multi-card try inherits/overrides pipeline and validates against card count.
+        let mc_w = Workload {
+            control: mc_control,
+            samples: 3,
+            control_every: 5,
+            prompt_label: "stream".into(),
+            expected_tokens: vec![1],
+            expected_bits: vec![0],
+            control_sig: "abc".into(),
+            control_med_ns: 250_000_000,
+            control_compute_ns: 248_000_000,
+            control_drift_pct: 0.0,
+            since_control: 0,
+            signatures: Signatures::default(),
+            graphs_tsv: PathBuf::from("graphs-001.tsv"),
+            kernels_tsv: PathBuf::from("kernels-001.tsv"),
+        };
+        let mc_try = parse_json(r#"{"cmd":"try","id":"pipe-4","pipeline":4}"#).unwrap();
+        let mc_parsed = parse_try_request(&mc_try, &mc_w, 4).unwrap();
+        assert_eq!(mc_parsed.trial.pipeline, Some(4));
+        assert!(mc_parsed.change.contains("pipeline=4"));
+        let mc_bad = parse_json(r#"{"cmd":"try","id":"pipe-5","pipeline":5}"#).unwrap();
+        assert!(parse_try_request(&mc_bad, &mc_w, 4).is_err());
     }
 
     #[test]
@@ -1511,8 +1492,7 @@ mod tests {
         for i in 0..(MAX_SIGNATURES + 25) {
             sigs.insert(format!("sig-{i}"), format!("id-{i}"));
         }
-        assert_eq!(sigs.map.len(), MAX_SIGNATURES);
-        assert!(sigs.get("sig-0").is_none());
+        assert_eq!(sigs.get("sig-0"), None);
         assert_eq!(
             sigs.get(&format!("sig-{}", MAX_SIGNATURES + 24)),
             Some(format!("id-{}", MAX_SIGNATURES + 24).as_str())
@@ -1524,7 +1504,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_parser_handles_valid_and_invalid_replies() {
+    fn budget_parser_and_multirank_aggregation_are_conservative() {
         let b = BudgetInfo::parse("30000 32768 4000 1673 1048576").unwrap();
         assert_eq!(
             (
@@ -1532,11 +1512,56 @@ mod tests {
                 b.total_pages,
                 b.control_cmd_pages,
                 b.code_slots_left,
-                b.host_bytes
+                b.host_bytes_max,
+                b.host_bytes_total
             ),
-            (30000, 32768, 4000, 1673, 1048576)
+            (30000, 32768, 4000, 1673, 1048576, 1048576)
         );
         assert!(BudgetInfo::parse("30000 32768").is_err());
+        let replies = vec![
+            "30000 32768 4000 1673 1048576".to_owned(),
+            "28000 32768 5500 1200 2097152".to_owned(),
+            "29500 30000 4200 1500 524288".to_owned(),
+        ];
+        let agg = BudgetInfo::aggregate(&replies).unwrap();
+        assert_eq!(
+            agg,
+            BudgetInfo {
+                free_pages: 28000,
+                total_pages: 30000,
+                control_cmd_pages: 5500,
+                code_slots_left: 1200,
+                host_bytes_max: 2097152,
+                host_bytes_total: 1048576 + 2097152 + 524288,
+            }
+        );
+        let pair = BudgetInfo::aggregate(&[
+            "30000 32768 4000 1673 2097152".to_owned(),
+            "30000 32768 4000 1673 2097152".to_owned(),
+        ])
+        .unwrap();
+        assert_eq!(pair.host_bytes_max, 2097152);
+        assert_eq!(pair.host_bytes_total, 4194304);
+        assert!(BudgetInfo::aggregate(&[]).is_err());
+    }
+
+    #[test]
+    fn multicard_stage_compute_sums_per_sample_before_median() {
+        let mk = |times: Vec<u64>| replay::Evidence {
+            times,
+            ..Default::default()
+        };
+        assert_eq!(summed_stage_compute_ns(&[]), 0);
+        // Single rank equals its own median.
+        assert_eq!(summed_stage_compute_ns(&[mk(vec![100, 300, 200])]), 200);
+        // Four ranks: per-sample sums are [40, 80, 60] -> median 60.
+        let stages = vec![
+            mk(vec![10, 20, 15]),
+            mk(vec![10, 20, 15]),
+            mk(vec![10, 20, 15]),
+            mk(vec![10, 20, 15]),
+        ];
+        assert_eq!(summed_stage_compute_ns(&stages), 60);
     }
 
     #[test]
@@ -1567,7 +1592,7 @@ mod tests {
 
     #[test]
     fn refused_json_tags_command_for_budget_and_local_refusals() {
-        let rep = refused_json("try", "k1", "code-budget-full", "pool full", 0);
+        let rep = refused_json("try", "k1", "code-budget-full", "pool full", Some(0));
         assert_eq!(rep.get("ok").and_then(JsonValue::as_bool), Some(false));
         assert_eq!(rep.get("cmd").and_then(JsonValue::as_str), Some("try"));
         assert_eq!(rep.get("id").and_then(JsonValue::as_str), Some("k1"));
@@ -1578,16 +1603,109 @@ mod tests {
     #[test]
     fn control_samples_override_is_bounded() {
         let def = parse_json(r#"{"cmd":"control"}"#).unwrap();
-        assert_eq!(parse_control_samples(&def, 5).unwrap(), 5);
+        assert_eq!(request_samples(&def, 5).unwrap(), 5);
         let custom = parse_json(r#"{"cmd":"control","samples":7}"#).unwrap();
-        assert_eq!(parse_control_samples(&custom, 5).unwrap(), 7);
+        assert_eq!(request_samples(&custom, 5).unwrap(), 7);
         for bad in [
             r#"{"cmd":"control","samples":1}"#,
             r#"{"cmd":"control","samples":21}"#,
             r#"{"cmd":"control","samples":"5"}"#,
         ] {
             let v = parse_json(bad).unwrap();
-            assert!(parse_control_samples(&v, 5).is_err(), "{bad} should be refused");
+            assert!(request_samples(&v, 5).is_err(), "{bad} should be refused");
         }
+    }
+
+    #[test]
+    fn refused_workload_is_transactional_and_preserves_active_tokens() {
+        let initial_tokens: Vec<i32> = (0..2048).map(|i| (i % 97) + 1).collect();
+        let s = Session {
+            root: PathBuf::from("/tmp"),
+            rounds: 0,
+            samples: 3,
+            wait: 60,
+            reserve: None,
+            context: 8192,
+            kv: KvCacheFormat::Bf16,
+            cards: 4,
+            tokens: initial_tokens.clone(),
+            pool: Pool::default(),
+            references: group::References::default(),
+            queue: PathBuf::new(),
+            deadline: u64::MAX,
+            tiles: SchedulerConfig::for_cluster(1, 8192, 1024, 4),
+            chain: Err("no scratch".into()),
+            settings: String::new(),
+        };
+        // Simulate an active workload already running on s.tokens (prefix=0, rows=1024).
+        let active_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"samples":3,"control_every":5}"#,
+        )
+        .unwrap();
+        let active = prepare_workload_with(&s, &active_req, 1000, |_| unreachable!()).unwrap();
+        let active_wl = Workload {
+            control: active.control,
+            samples: active.samples,
+            control_every: active.control_every,
+            prompt_label: active.prompt_label,
+            expected_tokens: vec![1],
+            expected_bits: vec![0],
+            control_sig: "sig0".into(),
+            control_med_ns: 100_000_000,
+            control_compute_ns: 99_000_000,
+            control_drift_pct: 0.0,
+            since_control: 0,
+            signatures: Signatures::default(),
+            graphs_tsv: PathBuf::from("graphs-001.tsv"),
+            kernels_tsv: PathBuf::from("kernels-001.tsv"),
+        };
+
+        // 1. Short --prompt-path is refused without mutating s.tokens.
+        let short_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"prompt_path":"/tmp/short.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Ok(vec![5; 16])).is_err());
+        assert_eq!(s.tokens, initial_tokens);
+
+        // 2. Empty prompt, OOV token, missing file, bad chain, bad pipeline, and >context all refuse without mutation.
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Ok(vec![])).is_err());
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Ok(vec![1000; 2048])).is_err());
+        assert!(prepare_workload_with(&s, &short_req, 1000, |_| Err("missing prompt".into())).is_err());
+        let bad_chain = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"chain":true,"prompt_path":"/tmp/long.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &bad_chain, 1000, |_| Ok(vec![9; 2048])).is_err());
+        let bad_pipe = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":4096,"tile":1024,"pipeline":5,"prompt_path":"/tmp/long.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &bad_pipe, 1000, |_| Ok(vec![9; 4096])).is_err());
+        let over_ctx = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":7680,"rows":1024,"prompt_path":"/tmp/long.txt"}"#,
+        )
+        .unwrap();
+        assert!(prepare_workload_with(&s, &over_ctx, 1000, |_| Ok(vec![9; 9000])).is_err());
+        assert_eq!(s.tokens, initial_tokens);
+
+        // 3. Old active workload's control & try indexing still succeed against intact s.tokens.
+        active_wl.control.check_input(s.tokens.len(), s.context).unwrap();
+        let active_slice = &s.tokens[active_wl.control.prefix..active_wl.control.prefix + active_wl.control.rows];
+        assert_eq!(active_slice.len(), 1024);
+        assert_eq!(active_slice, &initial_tokens[..1024]);
+        let try_req = parse_json(r#"{"cmd":"try","id":"after-refusal","priority":{"matrix":64}}"#).unwrap();
+        let parsed = parse_try_request(&try_req, &active_wl, s.cards).unwrap();
+        parsed.trial.check_input(s.tokens.len(), s.context).unwrap();
+
+        // 4. Valid --prompt-path prepares pending_tokens without mutating s.tokens until commit.
+        let ok_req = parse_json(
+            r#"{"cmd":"workload","phase":"prefill","prefix":0,"rows":1024,"prompt_path":"/tmp/valid.txt"}"#,
+        )
+        .unwrap();
+        let ok_prep = prepare_workload_with(&s, &ok_req, 1000, |_| Ok(vec![42; 1500])).unwrap();
+        assert_eq!(ok_prep.prompt_label, "valid.txt");
+        assert_eq!(ok_prep.pending_tokens.as_deref(), Some(&vec![42; 1500][..]));
+        assert_eq!(s.tokens, initial_tokens);
     }
 }

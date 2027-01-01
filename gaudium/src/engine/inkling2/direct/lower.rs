@@ -748,7 +748,8 @@ pub(crate) fn products(p: Matrix, a: Span, b: Span, c: Span) -> Result<Vec<Opera
                     let y = y.subspan(out * c0, y.bytes() - out * c0).map_err(|e| e.to_string())?;
                     Ok(if p.f32_out {
                         let y = Fp32Matrix::new(y.address(), y.bytes(), p.n);
-                        Operation::Fp32(Fp32Gemm::new(r, kk, nn, p.b, bf(x, kk), bf(w, pitch_b), y).map_err(e)?)
+                        let g = Fp32Gemm::new(r, kk, nn, p.b, bf(x, kk), bf(w, pitch_b), y).map_err(e)?;
+                        Operation::Fp32(direct_dense::preserve_qualified_short_rows(g))
                     } else {
                         if p.b != BLayout::Kn {
                             return Err(format!("{p:?}: a BF16 product takes B as [K, N]"));

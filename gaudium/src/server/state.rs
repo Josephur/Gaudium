@@ -147,7 +147,7 @@ pub struct ServerConfig {
     pub max_choices: u64,
     /// Device-trace windows (`--profile-steps`) of the batched launches of a model served with
     /// lanes; empty = none.
-    pub profile: Vec<crate::synapse::profiler::ProfileWindow>,
+    pub profile: Vec<crate::profiler::ProfileWindow>,
     /// Bounds of the in-memory store of past responses (`--response-store`,
     /// `--response-store-mb`; 0 entries = off).
     pub response_store: ResponseStoreLimits,
@@ -206,6 +206,8 @@ pub struct ModelRunOptions {
     /// Weight precision instead of the automatic one (`fp8` quantises a BF16 checkpoint at
     /// load, with its activation-scale table from `fp8_act`).
     pub precision: Option<crate::engine::fp8_graph::WeightPrecision>,
+    /// The parts of the weights that an option of their own names (`--experts`, `--dense`, ...).
+    pub parts: crate::engine::part_formats::PartFormats,
     /// Readout-matrix precision (`--lm-head`): `None` keeps the BF16 head.
     pub lm_head: Option<crate::engine::lm_head::LmHeadPrecision>,
     /// Speculative decoding with the model's own MTP head (no drafter checkpoint).
@@ -240,6 +242,8 @@ pub struct ModelRunOptions {
     pub images_left_out: Option<String>,
     /// The options the model screen's choice of formats replaced (`None`: it runs those of the start).
     pub(crate) started: Option<Box<formats::Started>>,
+    /// The slots and images chosen on the model screen, with the options they replaced (`None`: those of the start).
+    pub(crate) room: Option<Box<room::Chosen>>,
     /// Why the formats kept in the registry were not applied at this start.
     pub(crate) formats_lost: Option<String>,
     /// The reasoning-effort levels instead of the ones read from the model's chat template.
@@ -282,6 +286,7 @@ impl Default for ModelRunOptions {
             draft_lookup: None,
             draft_tokens: None,
             precision: None,
+            parts: Default::default(),
             lm_head: None,
             own_mtp: false,
             moe_form: None,
@@ -297,6 +302,7 @@ impl Default for ModelRunOptions {
             images_by_default: false,
             images_left_out: None,
             started: None,
+            room: None,
             formats_lost: None,
             effort_levels: None,
             kv_dtype: None,

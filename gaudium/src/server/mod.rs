@@ -111,6 +111,7 @@ mod proxy;
 mod fusion;
 mod direct;
 mod context;
+mod room;
 mod setup;
 mod formats;
 mod registry;

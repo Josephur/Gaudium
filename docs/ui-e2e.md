@@ -53,6 +53,14 @@ the server once; a load started elsewhere is named as such; the button offers no
 an outage keeps the choice and ends by itself; a stop of about five minutes (with the pauses of the page sped up)
 is waited for, and the screen says what the server waits for. `--shots <folder>` keeps pictures of the states.
 
+## Several answers (no binary, no model, no card)
+
+`node ui/e2e/answers.mjs` runs the page against a stand-in server that streams the chunks of a request with `n` as
+the real one does, in about 15 s. It checks: one answer is the default; three interleaved answers become three
+branches that can be read while they are written; the chat goes on from the one on the screen; a reload keeps all of
+them; no tool runs before the chat goes on with the answer that asks for it; Stop keeps what was written; a refused
+request leaves one reply with the reason; the panel says what does not go together. `--shots <folder>` keeps pictures.
+
 ## The microphone recorder (needs an audio model on the card)
 
 The mock engine takes no audio, so the recorder has its own script, against a running server whose model

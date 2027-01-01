@@ -15,9 +15,10 @@ def read_manifest(path):
         return tomllib.load(manifest)
 
 
-def resolve(engine, selected=(RELEASE,)):
-    """Return {package: features} as Cargo enables them for `selected` features of `gaudium`.
+def resolve(engine, selected=(RELEASE,), root=ROOT, tests=False):
+    """Return {package: features} as Cargo enables them for `selected` features of the package `root`.
 
+    `engine` is the folder of that package. `tests` adds the features that its dev-dependencies ask for.
     A feature the native build cannot take is refused by name, never left out.
     """
     selected = tuple(selected)
@@ -55,7 +56,7 @@ def resolve(engine, selected=(RELEASE,)):
             elif not package.endswith("?"):
                 refuse(f"it needs the package {package}")
 
-    load(ROOT, engine)
+    load(root, engine)
     for name, manifest in packages.items():
         if "default" in manifest.get("features", {}):
             enable(name, "default", "default")
@@ -63,6 +64,11 @@ def resolve(engine, selected=(RELEASE,)):
             if dependency in packages:
                 for feature in about.get("features", ()):
                     enable(dependency, feature, f"{dependency}/{feature}")
+    for dependency, about in packages[root].get("dev-dependencies", {}).items() if tests else ():
+        if dependency not in packages:
+            raise identity.IdentityError(f"the tests of {root} need the package {dependency}")
+        for feature in about.get("features", ()):
+            enable(dependency, feature, f"{dependency}/{feature}")
     for feature in selected:
-        enable(ROOT, feature, feature)
+        enable(root, feature, feature)
     return {name: sorted(features) for name, features in enabled.items()}

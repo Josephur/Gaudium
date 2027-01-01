@@ -1156,6 +1156,9 @@ fn a_load_its_owner_refuses_measures_no_scales() {
         ]
     };
     let mut q3 = both();
+    // (Qwen3 has an FP8 output layer, with scales that are powers of two)
+    q3.pop();
+    q3.push(refused("readout", |c, _| c.lm_head = crate::engine::lm_head::LmHeadPrecision::Fp8Amax, "powers of two"));
     q3.push(refused("context", |c, _| c.max_ctx = 5000, "4096"));
     q3.push(refused("batch context", |c, _| (c.lanes, c.max_ctx) = (2, 5000), "4096"));
     q3.push(refused("expert form", |c, _| c.precision = WeightPrecision::HybridMoeFp8, "BF16 and FP8"));
@@ -1246,7 +1249,7 @@ fn scales_are_measured_on_the_images_of_the_worker() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .envs([(ALONE, "1"), (NAMES[0], "/server/config.json"), (NAMES[1], "/server/images"), (NAMES[2], "/server/debug")])
             .env_remove("GAUDIUM_FP8_ACT")
@@ -1377,7 +1380,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
     use std::os::unix::fs::PermissionsExt;
     const ALONE: &str = "TEST_CALIBRATION_STRIPS_DRAFTER_ENV";
     if std::env::var_os(ALONE).is_none() {
-        let run = std::process::Command::new(std::env::current_exe().unwrap())
+        let run = gaudium_base::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("GAUDIUM_DRAFT_FP8", "0")
@@ -1488,7 +1491,7 @@ fn first_load_calibration_child_strips_parent_drafter_env() {
 fn prepare_enforces_kernel_and_firmware_gates_before_calibration_under_synthetic_hbm() {
     const ALONE: &str = "TEST_PREPARE_GATES_SYNTHETIC_HBM";
     if std::env::var_os(ALONE).is_none() {
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()])
             .env(ALONE, "1")
             .env("HABANA_VISIBLE_DEVICES", "");
@@ -1614,7 +1617,7 @@ fn a_load_in_this_process_is_checked_on_its_own_images() {
     const NAMES: [&str; 3] = ["SCAL_CFG_OVERRIDE_PATH", "HABANA_SCAL_BIN_PATH", "HABANA_SCAL_DEBUG_BIN_PATH"];
     if std::env::var_os(ALONE).is_none() {
         // (what names images holds for the whole process)
-        let mut run = std::process::Command::new(std::env::current_exe().unwrap());
+        let mut run = gaudium_base::process::Command::new(std::env::current_exe().unwrap());
         run.args(["--exact", std::thread::current().name().unwrap()]).env(ALONE, "1");
         for name in NAMES.into_iter().chain(["GAUDIUM_FP8_ACT", "GAUDIUM_CARDS", "GAUDIUM_Q4_DIRECT_PREFILL_COMMIT"]) {
             run.env_remove(name);
@@ -2347,7 +2350,7 @@ fn qwen4_explicit_drafter_settings_and_missing_drafter_are_refused() {
         base.cards = Some("01:00.0".into());
         base.spec = spec;
         // (the options that name a part of the drafter are taken where there is one)
-        let takes = |flag: &str| flag == "--draft-head" && base.spec.is_some();
+        let takes = |flag: &str| matches!(flag, "--draft-head" | "--draft-fp8") && base.spec.is_some();
         for (flag, mutate) in [
             ("--draft-fp8", Box::new(|c: &mut EngineConfig| c.step.draft_fp8 = Some(true)) as Box<dyn Fn(&mut EngineConfig)>),
             ("--draft-head", Box::new(|c: &mut EngineConfig| c.step.draft_head = Some(DraftHead::Fp8))),
@@ -2891,7 +2894,7 @@ fn qwen3_direct_refuses_all_unsupported_dspine_steering_and_step_flags() {
 #[test]
 fn qwen4_batch_refuses_profile_steps_while_one_lane_keeps_it() {
     use crate::engine::qwen4::direct;
-    use crate::synapse::profiler::ProfileWindow;
+    use crate::profiler::ProfileWindow;
     let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::set(&[("GAUDIUM_Q4_DIRECT_PREFILL_COMMIT", None), ("GAUDIUM_FP8_ACT", None)]);
     let root = TempDir::new("q4-batch-profile");

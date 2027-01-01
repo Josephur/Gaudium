@@ -2250,7 +2250,7 @@ mod tests {
     #[test]
     fn a_table_kept_once_serves_two_processes_and_outlives_a_dead_one() {
         use std::io::{BufRead, BufReader};
-        use std::process::{Child, ChildStdout, Command, Stdio};
+        use gaudium_base::process::{Child, Command, Stdio};
         let cfg = tiny_cfg();
         for dtype in dtypes() {
             let dir = temp_dir(&format!("one-table-{}", dtype.size()));
@@ -2276,10 +2276,10 @@ mod tests {
                 let out = BufReader::new(c.stdout.take().unwrap());
                 (c, out)
             };
-            let until = |out: &mut BufReader<ChildStdout>, what: &str| {
+            fn until<R: std::io::BufRead>(out: &mut R, what: &str) {
                 let found = out.lines().map(Result::unwrap).any(|l| l.contains(what));
                 assert!(found, "a card ended before {what:?}");
-            };
+            }
             let mut cards: Vec<(Child, _)> = [false, true].map(card).into();
             cards.iter_mut().for_each(|(_, out)| until(out, "CARD reads"));
             assert_eq!(kept.loaded_chunks(), 0, "nothing loads before the cards have their weights");
